@@ -388,6 +388,17 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.1.0: every build reads a request's members in the order the client wrote them
+
+**What changed.** Every build of the `extenddb` binary keeps the order in which the client wrote the members of each JSON object in a request. 1.0.0 kept that order only in the MongoDB build and in a build of the whole workspace, such as `cargo build --release` at the root of the repository. The other builds read each object in name order. Three maps also change on every build: `ExpressionAttributeValues`, `ExpressionAttributeNames` and a PartiQL parameter map. Their checks now visit the members in the order that a Java `HashMap` of the map yields them. DynamoDB checks the values of `ExpressionAttributeValues` and the members of a parameter map in that order. A deployment sees these effects:
+
+- On the PostgreSQL, SQLite and Cassandra builds, a request with type faults in two members gets the fault of the member written first. DynamoDB gives the same answer. 1.0.0 answered the fault of the member first by name.
+- On every build, a request with two faults in one of the three maps can get another refusal than 1.0.0 gave.
+- On the PostgreSQL, SQLite and Cassandra builds, the `/health` answer and other JSON that the code builds list their keys in code order. 1.0.0 listed them in name order. A client that reads the JSON by key sees no difference.
+- A stored `ClientRequestToken` can stop matching after the upgrade. This happens when the 1.0.0 server kept the client's order. The server compares a hash of the request's `TransactItems` with the hash it stored for the token. 1.1.0 hashes a copy with the members of every object sorted by name. The other 1.0.0 builds hashed the same bytes, so their stored tokens still match. After the upgrade, a retry with the same token gets `IdempotentParameterMismatchException` for every write ExecuteTransaction. ExtendDB builds the transaction of an ExecuteTransaction with its members out of name order. A TransactWriteItems gets the exception when its members were not in name order. The mismatch lasts while the store keeps the token, at most 10 minutes on MongoDB.
+
+**Who is affected.** A client that sends a request with two faults, on any backend. A client that retries a TransactWriteItems or a write ExecuteTransaction with the same `ClientRequestToken` across the upgrade. That applies to the MongoDB build and to a build of the whole workspace. No catalog migration is required.
+
 ### v1.0.0: Cassandra reads and writes at `LOCAL_QUORUM`
 
 **What changed.** The Cassandra backend runs its reads and writes at `LOCAL_QUORUM`. 0.1.15 ran many of them at `ONE`, the driver's default, in each area: items (the reads of GetItem, Query and Scan among them), transactions, TTL, streams, the catalog, IAM and `init`. A read with `ConsistentRead` `false` also runs at `LOCAL_QUORUM`. A lightweight transaction runs Paxos at `LOCAL_SERIAL` and commits at `LOCAL_QUORUM`. 0.1.15 ran many of its lightweight transactions at those levels already, and others, among them the admin user creation and most IAM writes, at the driver's defaults, `SERIAL` and `ONE`. Batches ran at `LOCAL_QUORUM` before and still do. No setting changes these levels (#945).
