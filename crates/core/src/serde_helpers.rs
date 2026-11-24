@@ -81,10 +81,19 @@ enum MapKind {
 /// The checks come in Amazon `DynamoDB`'s order (measured 2026-11-19). A
 /// value of the wrong JSON type is refused first, the first one written,
 /// because the service refuses it while it reads the request's JSON.
-/// `wrong_type` finds such a value and `convert` gives its refusal. Then come
-/// the keys and the values, the values first in `ExpressionAttributeNames`.
-/// Both are visited in the order a Java `HashMap` of the map yields them (see
-/// [`crate::map_order::hash_map_order`]).
+/// `wrong_type` finds such a value and `convert` gives the first refusal it
+/// meets in the value. For a value whose first problem is its type, that is
+/// the type fault. For a value with another problem ahead of it, such as an
+/// empty member of an `M` ahead of a member of the wrong type, it is the
+/// other refusal, where the service refuses the type (measured 2026-11-23).
+///
+/// Then come the keys and the values, the values first in
+/// `ExpressionAttributeNames`. Both are visited in the order a Java `HashMap`
+/// of the map yields them (see [`crate::map_order::hash_map_order`]). The
+/// service checks the values of `ExpressionAttributeValues` in that order.
+/// For the keys and the names the order is `ExtendDB`'s choice: for two
+/// malformed keys of `ExpressionAttributeValues` and for two empty names,
+/// the service named either member from one send to the next.
 fn deserialize_placeholder_map<'de, D, T>(
     deserializer: D,
     prefix: char,

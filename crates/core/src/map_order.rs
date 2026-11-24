@@ -7,10 +7,14 @@
 /// order the request sends them: the iteration order of a Java `HashMap`
 /// filled from the request's map. The service prints the maps of a statement
 /// list's echo in this order (measured 2026-11-02 on maps of 2, 3, 4, 6, 12,
-/// 13, 24 and 48 members). It checks the members of one
-/// `ExpressionAttributeValues` map and of one PartiQL parameter map in this
-/// order too (measured 2026-11-12 and 2026-11-19 on maps of 2, 3 and 4
-/// members).
+/// 13, 24 and 48 members). It checks the values of one
+/// `ExpressionAttributeValues` map and the members of one PartiQL parameter
+/// map in this order too (measured 2026-11-12 and 2026-11-19 on maps of 2, 3
+/// and 4 members). For two malformed keys of `ExpressionAttributeValues` and
+/// for two empty names of `ExpressionAttributeNames`, the service named
+/// either member from one send to the next. `ExtendDB` checks the keys of
+/// both placeholder maps, and the names, in this order too, by its own
+/// choice.
 ///
 /// The table has the smallest power of two of buckets at or above
 /// `size / 0.75` rounded up. A key sits in the bucket its Java
