@@ -58,6 +58,21 @@ fn validate_placeholder_key(
     Ok(())
 }
 
+/// The placeholder map that [`deserialize_placeholder_map`] reads. Its kind
+/// fixes the steps in which the two maps differ (measured 2026-11-19).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapKind {
+    /// `ExpressionAttributeNames`. A name that is not a string is refused
+    /// first, and an empty name ahead of a malformed key. A JSON null is
+    /// neither: an empty name beside it is refused. The message for a key
+    /// that is too long gives the size of the key.
+    Names,
+    /// `ExpressionAttributeValues`. A value the attribute value model cannot
+    /// read is refused first, and a malformed key ahead of an empty value. A
+    /// JSON null is not such a value: an empty value beside it is refused.
+    Values,
+}
+
 /// Deserialize a placeholder map, sharing the structure check (non-empty map,
 /// well-formed keys). The caller supplies the per-type value checks and the
 /// conversion. Values arrive as raw `serde_json::Value` so a value error can
@@ -67,17 +82,14 @@ fn validate_placeholder_key(
 /// value of the wrong JSON type is refused first, the first one written,
 /// because the service refuses it while it reads the request's JSON.
 /// `wrong_type` finds such a value and `convert` gives its refusal. Then come
-/// the keys and the values, the values first when `values_before_keys`. Both
-/// are visited in the order a Java `HashMap` of the map yields them (see
+/// the keys and the values, the values first in `ExpressionAttributeNames`.
+/// Both are visited in the order a Java `HashMap` of the map yields them (see
 /// [`crate::map_order::hash_map_order`]).
-#[allow(clippy::too_many_arguments)]
 fn deserialize_placeholder_map<'de, D, T>(
     deserializer: D,
     prefix: char,
     field_name: &str,
-    include_size_in_too_long: bool,
-    wrong_type: impl Fn(&Value) -> bool,
-    values_before_keys: bool,
+    kind: MapKind,
     check_value: impl Fn(&str, &Value) -> Result<(), String>,
     convert: impl Fn(Value) -> Result<T, serde_json::Error>,
 ) -> Result<Option<HashMap<String, T>>, D::Error>
@@ -90,22 +102,26 @@ where
     if raw.is_empty() {
         return Err(de::Error::custom(format!("{field_name} must not be empty")));
     }
+    let wrong_type = |value: &Value| match kind {
+        MapKind::Names => !value.is_string() && !value.is_null(),
+        MapKind::Values => !value.is_null() && check_types(value).is_err(),
+    };
     for value in raw.values().filter(|value| wrong_type(value)) {
         convert(value.clone()).map_err(de::Error::custom)?;
     }
     let members = crate::map_order::hash_map_order(raw);
-    if values_before_keys {
+    if kind == MapKind::Names {
         for (key, value) in &members {
             check_value(key, value).map_err(de::Error::custom)?;
         }
     }
     for (key, _) in &members {
-        validate_placeholder_key(key, prefix, field_name, include_size_in_too_long)
+        validate_placeholder_key(key, prefix, field_name, kind == MapKind::Names)
             .map_err(de::Error::custom)?;
     }
     let mut out = HashMap::with_capacity(members.len());
     for (key, value) in members {
-        if !values_before_keys {
+        if kind == MapKind::Values {
             check_value(&key, &value).map_err(de::Error::custom)?;
         }
         let converted = convert(value).map_err(de::Error::custom)?;
@@ -130,12 +146,7 @@ where
         deserializer,
         '#',
         "ExpressionAttributeNames",
-        true,
-        // A name that is not a string is refused first, and an empty name
-        // ahead of a malformed key. A JSON null is neither: an empty name
-        // beside it is refused (measured 2026-11-19).
-        |value| !value.is_string() && !value.is_null(),
-        true,
+        MapKind::Names,
         |key, value| {
             // Only a genuine empty *string* is rejected. A non-string falls
             // through to `convert` -> type error -> SerializationException,
@@ -168,13 +179,7 @@ where
         deserializer,
         ':',
         "ExpressionAttributeValues",
-        false,
-        // A value the attribute value model cannot read is refused first,
-        // and a malformed key ahead of an empty value. A JSON null is not
-        // such a value: an empty value beside it is refused (measured
-        // 2026-11-19).
-        |value| !value.is_null() && check_types(value).is_err(),
-        false,
+        MapKind::Values,
         |key, value| {
             // Empty AttributeValue (no datatype). Caught here so the error names
             // its key. Mirrors the empty-object check in `types::attribute_value`;
