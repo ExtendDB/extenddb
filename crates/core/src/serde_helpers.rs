@@ -467,10 +467,11 @@ mod tests {
     }
 
     /// Two faults in one map, the members of `first` written ahead of those
-    /// of `second` and after them, and the refusal the service gave in both
-    /// orders (measured 2026-11-12 and 2026-11-19). The map's own order is
-    /// name order in this crate's tests, and the order written in a build
-    /// with serde_json's `preserve_order` feature.
+    /// of `second` and after them, and the refusal `ExtendDB` gives for the
+    /// member the service named in both orders (measured 2026-11-12 and
+    /// 2026-11-19). The map's own order is name order in this crate's tests,
+    /// and the order written in a build with serde_json's `preserve_order`
+    /// feature.
     #[test]
     fn two_faults_in_one_map_are_refused_as_the_service_refuses_them() {
         let empty_value = |key: &str| {
@@ -521,7 +522,9 @@ mod tests {
                 "values",
                 r#"":b":{"NULL":false}"#,
                 r#"":a":{}"#,
-                "Null attribute value types must have the value of true".to_owned(),
+                "One or more parameter values were invalid: Null attribute value types \
+                 must have the value of true"
+                    .to_owned(),
             ),
             // A JSON null is not a value of the wrong type.
             ("values", r#"":b":{}"#, r#"":a":null"#, empty_value(":b")),
@@ -535,7 +538,11 @@ mod tests {
                 } else {
                     values_err(&json)
                 };
-                assert!(msg.contains(&refusal), "{json}: {msg}");
+                // serde_json ends the message with the position of the fault.
+                let msg = msg
+                    .rsplit_once(" at line ")
+                    .map_or(msg.as_str(), |(m, _)| m);
+                assert_eq!(msg, refusal, "{json}");
             }
         }
     }
