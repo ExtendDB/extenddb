@@ -272,7 +272,7 @@ impl BackupTableDefinition {
     /// and switching an on-demand table to PROVISIONED with UpdateTable leaves
     /// its GSIs so, so their backups must restore. The service cannot produce
     /// such a backup; the choice is ExtendDB's. Any other GSI throughput below
-    /// 1 is left for `validate_create_table` to refuse. An on-demand backup
+    /// 1 is left for `validate_recorded_table` to refuse. An on-demand backup
     /// restored as PROVISIONED keeps its GSIs without throughput here; the
     /// engine refuses that unless a `GlobalSecondaryIndexOverride` supplies
     /// each index's throughput, as the service does.
@@ -388,7 +388,7 @@ impl BackupRestoreSource {
     /// for a legacy backup, the keys, billing mode, and throughput) with the
     /// request's billing, throughput, and SSE overrides applied. The engine
     /// applies the index and on-demand overrides to the result and validates
-    /// it with `validate_create_table`.
+    /// it with `validate_recorded_table`.
     #[must_use]
     pub fn restore_input(
         &self,
@@ -605,7 +605,7 @@ impl From<&BackupRestoreSource> for RestoreSource {
 /// defaulting, the on-demand normalization, `TableClass` not restored), and
 /// the legacy restore's 5/5 for a provisioned source with no throughput. The
 /// engine applies the index and on-demand overrides to the result and
-/// validates it with `validate_create_table`. `vector_indexes` is the
+/// validates it with `validate_recorded_table`. `vector_indexes` is the
 /// manifest's list when it is non-empty (a target without vector support has
 /// refused it before this is called), else `None`; the recorded SSE
 /// description maps back to the specification the backends derive it from
