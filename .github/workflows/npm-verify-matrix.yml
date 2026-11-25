@@ -1,6 +1,8 @@
 # Verifies a published npm release of the ExtendDB dev launcher from the
-# public registry, on every platform it ships for. Shared by npm-publish.yml,
-# which calls it after a candidate publish and again before a promotion.
+# public registry, on every platform it ships for. npm-publish.yml calls it
+# after a candidate publish and again before a promotion.
+# npm-verify-dryrun.yml calls it on a pull request, against the release the
+# registry serves as `latest`.
 #
 # One leg per platform package, each on its NATIVE runner and holding no
 # credentials. Each leg installs `@extenddb/dev@X.Y.Z` into an empty
@@ -19,8 +21,9 @@
 # CodeQL's actions/cache-poisoning/poisonable-step query flags the checkout
 # below for the same reason it flags npm-build-matrix.yml: a dispatch-time ref
 # is checked out in the default branch's context. The same two properties
-# make it unexploitable here: the caller's gate has proved the SHA is an
-# ancestor of origin/main, and no step reads or writes the Actions cache
+# make it unexploitable here: each caller proves the SHA is an ancestor of
+# origin/main before the call (the gate of npm-publish.yml, the released job
+# of npm-verify-dryrun.yml), and no step reads or writes the Actions cache
 # (no actions/cache, no `cache:` input on setup-node). Keep both true.
 name: npm verify matrix
 
