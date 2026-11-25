@@ -149,16 +149,16 @@ deliberate second step, each a separately approved workflow run):
 4. Dispatch `npm-publish` again with the same tag and `action: promote`. The
    gate additionally requires every package of the release to be on the
    registry at `X.Y.Z` with a provenance attestation whose signed statement
-   names this repository and `npm-publish.yml`, and refuses to move `latest`
-   backwards; the five verify legs run again; then, after a second reviewer
-   approval, the run re-reads every `latest`, adds and removes a transient
-   tag on every package (a write, which proves the OIDC credential and the
-   dist-tag permission on each entry before `latest` moves), moves `latest`
-   to `X.Y.Z` on each platform package and the launcher with `npm dist-tag
-   add` over the same OIDC credential, and reads every tag back from the
-   registry. No maintainer login or token is involved. Re-running `promote`
-   for the version `latest` already holds exercises the whole path and
-   leaves every durable tag as it was.
+   names this repository, `npm-publish.yml` and `main`, and refuses to move
+   `latest` backwards; the five verify legs run again; then, after a second
+   reviewer approval, the run re-reads every `latest`, adds and removes a
+   transient tag on every package (a write, which proves the OIDC credential
+   and the dist-tag permission on each entry before `latest` moves), moves
+   `latest` to `X.Y.Z` on each platform package and the launcher with `npm
+   dist-tag add` over the same OIDC credential, and reads every tag back from
+   the registry. No maintainer login or token is involved. Re-running
+   `promote` for the version `latest` already holds exercises the whole path
+   and leaves every durable tag as it was.
 
 Anyone with dispatch rights dispatches either step; a reviewer of the `npm`
 environment other than the dispatcher approves each run. The release does

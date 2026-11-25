@@ -40,8 +40,9 @@
 #             `candidate` it refuses a version already on the registry. For
 #             `promote` it requires every package of the release to be on
 #             the registry at exactly that version, each with a provenance
-#             attestation whose signed statement names this repository and
-#             this workflow file, and refuses to move `latest` backwards.
+#             attestation whose signed statement names this repository, this
+#             workflow file and `main`, and refuses to move `latest`
+#             backwards.
 #
 #             The launcher versions WITH the server, off the same `vX.Y.Z` tag
 #             the container release uses, because the five platform packages
@@ -278,18 +279,19 @@ jobs:
                 || { echo "::error::@extenddb/${pkg}@${VERSION} is not on the registry"; exit 1; }
               # A provenance attestation exists only for a publish from CI
               # with provenance; its signed SLSA statement names the
-              # repository and workflow file that ran the publish. Require
-              # both to be this one, so a version published by any other
-              # route (a maintainer machine, another repository's workflow)
-              # is not promoted by this path.
+              # repository, workflow file and ref that ran the publish.
+              # Require all three to be this one on main, so a version
+              # published by any other route (a maintainer machine, another
+              # repository's workflow, another branch) is not promoted by
+              # this path.
               ATT_URL=$(jq -r --arg v "$VERSION" '.versions[$v].dist.attestations.url // empty' <<<"$DOC")
               [[ -n "$ATT_URL" ]] \
                 || { echo "::error::@extenddb/${pkg}@${VERSION} carries no provenance attestation"; exit 1; }
               WORKFLOW=$(curl -fsSL "$ATT_URL" \
                 | jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload' \
                 | base64 -d \
-                | jq -c '.predicate.buildDefinition.externalParameters.workflow | {repository, path}')
-              EXPECTED='{"repository":"https://github.com/ExtendDB/extenddb","path":".github/workflows/npm-publish.yml"}'
+                | jq -c '.predicate.buildDefinition.externalParameters.workflow | {repository, path, ref}')
+              EXPECTED='{"repository":"https://github.com/ExtendDB/extenddb","path":".github/workflows/npm-publish.yml","ref":"refs/heads/main"}'
               [[ "$WORKFLOW" == "$EXPECTED" ]] \
                 || { echo "::error::@extenddb/${pkg}@${VERSION} was attested by ${WORKFLOW}, not by this workflow"; exit 1; }
               # Forwards only. `latest` already at this version is allowed
