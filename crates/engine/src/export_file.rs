@@ -4,7 +4,8 @@
 //! Writing an `ExportTableToPointInTime` file, and removing it when the export
 //! does not complete.
 //!
-//! `handle_export_table` creates the file with `create_new` and hands it to
+//! `handle_export_table` hands the request to `import_export::files`. That
+//! module creates the file with `create_new` and hands it to
 //! [`write_export_file`], which writes one line per item and returns only
 //! once the file is complete on disk. tokio's `File` runs each write on the
 //! blocking pool and reports its error to the next write or flush on the
