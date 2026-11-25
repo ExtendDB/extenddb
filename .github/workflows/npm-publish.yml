@@ -117,7 +117,8 @@
 #   Environment:          npm
 #   Allowed actions:      npm publish, and "Allow npm dist-tag" (the promote
 #                         job needs it; without it the dist-tag step fails
-#                         naming that setting; needs npm CLI 11.21.0 or later)
+#                         naming that setting; needs npm CLI 11.21.0 or later
+#                         in the 11 line, or 12.2.0 or later)
 # Every field is matched exactly, the workflow filename included, so renaming
 # this file breaks publishing until the six entries are updated.
 #
@@ -529,12 +530,14 @@ jobs:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
-      # dist-tag over trusted publishing needs npm 11.21.0 or later; the Node
-      # 22 image bundles npm 10, and an older 11 would fall back to looking
-      # for a token and fail with ENEEDAUTH, which reads like a missing
-      # secret. Pinned: this is the one tool that performs the credentialed
-      # write, and everything else in this file is pinned by SHA. Bump it on
-      # purpose; the floor check stays so a wrong bump fails by name.
+      # dist-tag over trusted publishing needs npm 11.21.0 or later in the 11
+      # line, or 12.2.0 or later (12.0 and 12.1 lack it); the Node 22 image
+      # bundles npm 10. An npm without it does no OIDC exchange, so the probe
+      # step below would fail with an exchange error that does not name the
+      # npm version. Pinned: this is the one tool that performs the
+      # credentialed write, and everything else in this file is pinned by
+      # SHA. Bump it on purpose; the floor check stays so a wrong bump fails
+      # by name.
       - name: Install the pinned npm that can manage dist-tags over OIDC
         run: |
           set -euo pipefail
@@ -542,7 +545,7 @@ jobs:
           node -e '
             const v = process.argv[1];
             const [maj, min] = v.split(".").map(Number);
-            if (maj < 11 || (maj === 11 && min < 21)) { console.error("npm " + v + " is below 11.21.0"); process.exit(1); }
+            if (maj < 11 || (maj === 11 && min < 21) || (maj === 12 && min < 2)) { console.error("npm " + v + " cannot manage dist-tags over OIDC; that needs 11.21.0 or later in the 11 line, or 12.2.0 or later"); process.exit(1); }
           ' "$(npm --version)"
           npm --version
 
