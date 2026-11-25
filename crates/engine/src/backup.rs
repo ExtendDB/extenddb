@@ -1233,7 +1233,7 @@ pub fn check_restore_name_and_overrides(
 /// (measured on DynamoDB in us-east-1 on 21 Nov 2026: 0.5 is answered as
 /// 0) and a figure past the 64-bit range is saturated. The parse of the
 /// override still refuses a figure above `i64::MAX` and a fraction of 1 or
-/// more, which #1167 changes.
+/// more.
 fn capacity_units(units: &serde_json::Number) -> i64 {
     // `as` truncates a float toward zero and saturates it at the 64-bit bounds.
     units
