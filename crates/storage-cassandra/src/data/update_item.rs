@@ -23,9 +23,14 @@ const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 /// Maximum OCC retry attempts before giving up.
 const OCC_MAX_RETRIES: u32 = 20;
 /// Base sleep for OCC backoff in milliseconds.
-const OCC_BASE_DELAY_MS: u64 = 2;
-/// Exponent cap for OCC backoff (max sleep = base * 2^cap = 16ms).
-const OCC_EXP_CAP: u32 = 3;
+///
+/// The window and its cap match `ttl_claim_backoff` in `delete_item.rs`, which
+/// DeleteItem and PutItem use for the same version check. A window capped at
+/// 16 ms let 50 writers on one item meet each other again on every retry, and
+/// under load some writer lost all of its attempts (issue #878).
+const OCC_BASE_DELAY_MS: u64 = 4;
+/// Exponent cap for OCC backoff (max sleep = base * 2^cap = 256ms).
+const OCC_EXP_CAP: u32 = 6;
 
 impl CassandraEngine {
     /// Implementation of `DataEngine::update_item`.
