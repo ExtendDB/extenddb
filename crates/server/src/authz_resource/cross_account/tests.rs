@@ -379,17 +379,17 @@ fn shape_checks_come_first_only_for_a_known_account() {
     );
     // A backup ARN with a table segment outside the pattern: "Access is
     // denied" in an account the catalog does not hold (measured 2026-11-22
-    // on the three operations), the segment's answer in one it holds
-    // (derived); a well-formed one gets the owner-only answer.
+    // on the three operations), and the owner-only answer in one it holds,
+    // as a well-formed one gets (measured 2026-11-25 with an account that
+    // exists, on DescribeBackup and RestoreTableFromBackup).
     let segment = BACKUP.replace("table/t/", "table/a b/");
     let owner = ("ValidationException", OWNER_ONLY.to_owned());
-    let invalid_backup = ("ValidationException", "Invalid Backup ARN".to_owned());
     for op in ["DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"] {
-        for (arn, known_answer) in [(BACKUP, &owner), (segment.as_str(), &invalid_backup)] {
+        for arn in [BACKUP, segment.as_str()] {
             let input = json!({ "BackupArn": arn });
             assert_eq!(
                 message(&answer(op, &input, op, arn, true, p, R)),
-                *known_answer,
+                owner,
                 "{op} {arn}"
             );
             assert_eq!(
