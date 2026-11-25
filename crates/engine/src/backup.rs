@@ -138,8 +138,11 @@ pub fn check_restore_backup_arn(body: &Value, account_id: &str) -> Result<(), Dy
 /// authorizes on the ARN's account before it reads the backup. An ARN of
 /// fewer fields, or with an empty resource, passes here and gets `Invalid
 /// Backup ARN` from the shape check. Measured on DynamoDB in us-east-1 on
-/// 22 Nov 2026 with DescribeBackup, DeleteBackup and RestoreTableFromBackup.
-/// An absent member is an empty one. Reads no storage.
+/// 22 Nov 2026 with DescribeBackup, DeleteBackup and RestoreTableFromBackup,
+/// for an account that does not exist. This check reads no catalog: for an
+/// account that exists the service answers the owner-only
+/// `ValidationException` (measured on 25 Nov 2026). An absent member is an
+/// empty one. Reads no storage.
 pub fn check_backup_arn_account(body: &Value, account_id: &str) -> Result<(), DynamoDbError> {
     let backup_arn = body
         .get("BackupArn")

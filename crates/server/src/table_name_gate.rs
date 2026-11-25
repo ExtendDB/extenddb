@@ -68,8 +68,11 @@
 //!   every check of a value, whatever the name and the account (measured
 //!   2026-11-21).
 //! - A DescribeBackup, DeleteBackup or RestoreTableFromBackup `BackupArn` of
-//!   another account is `Access is denied` before its shape (measured
-//!   2026-11-22, `extenddb_engine::check_backup_arn_account`).
+//!   another account is `Access is denied` before its shape, as DynamoDB
+//!   answers for an account that does not exist (measured 2026-11-22,
+//!   `extenddb_engine::check_backup_arn_account`). That check reads no
+//!   catalog; for an account that exists DynamoDB answers the owner-only
+//!   ValidationException (measured 2026-11-25).
 //! - A RestoreTableFromBackup `TargetTableName` or `BackupArn`, a
 //!   DescribeBackup or DeleteBackup `BackupArn` and a
 //!   DescribeContinuousBackups or UpdateContinuousBackups `TableName` that
