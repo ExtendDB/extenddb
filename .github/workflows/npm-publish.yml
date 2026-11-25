@@ -498,8 +498,14 @@ jobs:
       platforms: ${{ needs.gate.outputs.platforms }}
 
   promote:
-    if: ${{ inputs.action == 'promote' && !inputs.dry_run }}
+    # `build` and `publish` are skipped on a promote dispatch, and a skip
+    # applies to every job after it in the needs chain unless the job's own
+    # condition names a status function. Without `!cancelled()` here the
+    # implicit `success()` is false and the promotion is skipped silently.
     needs: [gate, verify]
+    if: >-
+      ${{ !cancelled() && inputs.action == 'promote' && !inputs.dry_run
+          && needs.gate.result == 'success' && needs.verify.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Second approval of the run: the same protected environment that gates
