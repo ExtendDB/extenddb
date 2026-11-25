@@ -45,10 +45,7 @@ runs:
         DRY_RUN: ${{ inputs.dry-run }}
       run: |
         set -euo pipefail
-        # Fixed positions: no input can pass for another argument.
-        if ! OUT=$(python3 -I devtools/release-commit resolve "$RAW_TAG" "$RAW_COMMIT" "$DRY_RUN" 2>&1); then
-          echo "::error::${OUT%%$'\n'*}"
-          printf '%s\n' "$OUT" | tail -n +2
-          exit 1
-        fi
-        echo "$OUT" >> "$GITHUB_OUTPUT"
+        # Fixed positions: no input can pass for another argument. The
+        # script writes its own ::error:: line, and set -e ends the step on
+        # its exit code.
+        python3 -I devtools/release-commit resolve "$RAW_TAG" "$RAW_COMMIT" "$DRY_RUN" >> "$GITHUB_OUTPUT"
