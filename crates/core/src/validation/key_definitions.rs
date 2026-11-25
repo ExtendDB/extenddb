@@ -136,6 +136,13 @@ pub fn spread_hash(name: &str) -> u32 {
     hash ^ (hash >> 16)
 }
 
+/// The bucket count of a `java.util.HashMap` sized up front for `n` keys: the
+/// smallest power of two not below `ceil(n / 0.75)`.
+#[must_use]
+pub fn presized_buckets(n: usize) -> usize {
+    (n * 4).div_ceil(3).next_power_of_two()
+}
+
 /// The order in which the service lists the names of a key schema or of
 /// `AttributeDefinitions`: the iteration order of a `java.util.HashMap` with
 /// load factor 0.75, sized for the list up front, into which the names go in
@@ -155,7 +162,7 @@ pub fn spread_hash(name: &str) -> u32 {
 /// not, as the table for 12 names starts with 16 buckets and the one for 13
 /// with 32 (measured 2026-11-25).
 fn listed<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut buckets = (names.len() * 4).div_ceil(3).next_power_of_two();
+    let mut buckets = presized_buckets(names.len());
     let mut seen = HashSet::new();
     let mut entries: Vec<(&str, usize)> = Vec::new();
     for name in names {
