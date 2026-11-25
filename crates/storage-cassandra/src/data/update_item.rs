@@ -12,6 +12,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{parse_sk, pk_to_text, sk_column};
 
 use super::ddl::data_table_name;
+use super::delete_item::{sleep_below, ttl_claim_window_ms};
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
 use crate::cassandra_util::{Stmt, batch};
@@ -22,15 +23,18 @@ const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 
 /// Maximum OCC retry attempts before giving up.
 const OCC_MAX_RETRIES: u32 = 20;
-/// Base sleep for OCC backoff in milliseconds.
+
+/// The window, in milliseconds, that the retry after zero-based attempt
+/// `attempt` sleeps below.
 ///
-/// The window and its cap match `ttl_claim_backoff` in `delete_item.rs`, which
-/// DeleteItem and PutItem use for the same version check. A window capped at
-/// 16 ms let 50 writers on one item meet each other again on every retry, and
-/// under load some writer lost all of its attempts (issue #878).
-const OCC_BASE_DELAY_MS: u64 = 4;
-/// Exponent cap for OCC backoff (max sleep = base * 2^cap = 256ms).
-const OCC_EXP_CAP: u32 = 6;
+/// UpdateItem uses the window of `ttl_claim_backoff`, which PutItem and
+/// DeleteItem use for their version check, and keeps its own larger attempt
+/// count. The old window, 2 ms doubling to 16 ms, slept at most 286 ms over
+/// all retries; 50 concurrent `ADD` calls on one item then used every attempt
+/// on a busy node. This window sleeps at most 3,836 ms over all retries.
+fn occ_window_ms(attempt: u32) -> u64 {
+    ttl_claim_window_ms(attempt)
+}
 
 impl CassandraEngine {
     /// Implementation of `DataEngine::update_item`.
@@ -108,9 +112,7 @@ impl CassandraEngine {
                     if attempt == OCC_MAX_RETRIES {
                         return Err(StorageError::TransactionConflict(message));
                     }
-                    let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                    let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                    sleep_below(occ_window_ms(attempt)).await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -203,9 +205,7 @@ impl CassandraEngine {
                     // than failing the caller's write.
                     Err(StorageError::TransactionConflict(_)) => {
                         if attempt < OCC_MAX_RETRIES {
-                            let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                            let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                            tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                            sleep_below(occ_window_ms(attempt)).await;
                         }
                         continue;
                     }
@@ -257,9 +257,7 @@ impl CassandraEngine {
 
             // Lost the race — back off and retry.
             if attempt < OCC_MAX_RETRIES {
-                let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                sleep_below(occ_window_ms(attempt)).await;
             }
         }
 
@@ -558,5 +556,35 @@ impl CassandraEngine {
         }
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OCC_MAX_RETRIES, occ_window_ms};
+    use crate::data::delete_item::ttl_claim_window_ms;
+
+    #[test]
+    fn occ_window_starts_at_4_ms_and_stops_at_256_ms() {
+        assert_eq!(occ_window_ms(0), 4);
+        assert_eq!(occ_window_ms(6), 256);
+        assert_eq!(occ_window_ms(OCC_MAX_RETRIES), 256);
+    }
+
+    #[test]
+    fn occ_window_equals_the_put_and_delete_window() {
+        for attempt in 0..=OCC_MAX_RETRIES {
+            assert_eq!(occ_window_ms(attempt), ttl_claim_window_ms(attempt));
+        }
+    }
+
+    /// The loop sleeps after each lost attempt but the last. With the 16 ms
+    /// window those sleeps added up to at most 286 ms, and 50 writers on one
+    /// item used every attempt on a busy node.
+    #[test]
+    fn occ_retries_sleep_at_most_3836_ms_in_all() {
+        let worst: u64 = (0..OCC_MAX_RETRIES).map(occ_window_ms).sum();
+        assert_eq!(worst, 3_836);
+        assert!(worst >= 2_000, "worst case sleep {worst} ms");
     }
 }
