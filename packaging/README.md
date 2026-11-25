@@ -102,6 +102,11 @@ The binary every platform package ships is the slim dev-mode build:
 cargo build --release --locked --no-default-features --features sqlite,dev-mode -p extenddb
 ```
 
+`release-publish.yml` runs steps 3 to 5 when a release PR merges
+("Publishing with release-publish.yml" below). The steps below are the
+manual flow, for a release by hand ("Releasing by hand"); each dispatch
+waits for one approval.
+
 Flow (mirrors the container release: candidate first, promotion is a
 deliberate second step):
 
@@ -116,7 +121,8 @@ deliberate second step):
    regenerate the four license notices, and bump `npm/package.json` to
    match. A hand release that leaves the manifest behind makes
    `prepare-release-pr` refuse every later release PR. Tag that commit
-   `vX.Y.Z` and push the tag. The tagged commit itself must carry the matching
+   `vX.Y.Z` and push the tag (once only the App may create `v*` tags, an
+   admin does this; see "Releasing by hand"). The tagged commit itself must carry the matching
    `npm/package.json`. The launcher runs only a binary of its own release.
    On a tag whose `package.json` lags the workspace version, the launcher
    tests would fail on every build leg. The publish gate refuses such a tag
@@ -166,8 +172,9 @@ deliberate second step):
    The gate validates shape, existence, ancestry against `main`, and the
    version match. Five native runners build, smoke test, and run the full
    launcher suite against their own binary. Only after all five pass does the
-   reviewer-gated `npm` environment release the token, and everything is
-   published with `--provenance` under the `candidate` dist-tag. Nothing
+   publish job enter the `npm` environment, which npm's trusted publishing
+   names, and everything is published with `--provenance` under the
+   `candidate` dist-tag. Nothing
    reaches `latest`.
 4. Verify the candidate from a clean machine:
    `npm install @extenddb/dev@candidate` and run a smoke script in both storage
@@ -182,10 +189,11 @@ deliberate second step):
 One-time registry and repo setup, in order: create the npm org `extenddb`.
 The launcher ships as the scoped `@extenddb/dev` rather than an unscoped
 `extenddb`, because npm's package-name similarity filter refuses the latter
-against the long-established `extend` package. Then create a granular
-automation token scoped to the `@extenddb` scope with publish permission only,
-and create the GitHub environment `npm` with deployment branch rule `main`,
-required reviewers, and the token as `NPM_TOKEN`.
+against the long-established `extend` package. Then create the GitHub
+environment `npm` with deployment branch rule `main`, and on each package a
+GitHub trusted publisher for `npm-publish.yml` with environment `npm`
+(`.github/workflows/npm-publish.yml` has the details). No npm token is
+stored.
 
 ### The release PR
 
@@ -298,11 +306,11 @@ branch, and merge it with no merge to `main` in between. Merging it creates
 the tag `vX.Y.Z` on the merge commit and a draft GitHub release whose body
 is the changelog section. If the tag already existed on another commit,
 release-please keeps it and the run fails; do not publish that tag or its
-draft release. Then publish as for a tag pushed by hand: steps 3 to 5,
-`promote-image` for the container images, and "Releasing to crates.io"
-below. Publish the draft release when
-the promotions are done, with `gh release edit vX.Y.Z --draft=false
---latest`.
+draft release. When the tag is on the merge commit, the run dispatches
+`release-publish.yml`, which publishes the tag ("Publishing with
+release-publish.yml" below). The manual procedure of steps 3 to 5,
+`promote-image` and "Releasing to crates.io" stays for recovery
+("Releasing by hand" below).
 
 A `v*` tag made by hand also stops releases. On a commit on `main`, at or
 above the release PR's version, it makes `prepare-release-pr` refuse every
@@ -357,6 +365,227 @@ tags as before.
   `release.yml` is skipped, so `release.yml` can be on `main` before the
   rest of the setup. Set it only after `release-pr` is a required check.
 
+### Publishing with release-publish.yml
+
+Merging the release PR creates the tag and the draft release, and the
+`publish` job of that `release.yml` run dispatches `release-publish.yml`
+from `main` with the tag. The run publishes the tag. When `release.yml`
+fails before its `publish` job, nothing is dispatched: read that run, and
+if the tag is on the merge commit, dispatch `release-publish.yml` with the
+tag (it then needs an approval). The automatic dispatch uses
+`GITHUB_TOKEN`, so the run's actor is `github-actions[bot]`.
+Anyone with write access can also dispatch it, to retry a release:
+
+```
+gh workflow run release-publish.yml --ref main -f tag=vX.Y.Z
+```
+
+The run starts from a dispatch, not from `workflow_run`: crates.io refuses
+trusted publishing from a `workflow_run` run. A dispatch on `main` also
+keeps the signing identity (`<called file>@refs/heads/main`, trigger
+`workflow_dispatch`), the environments' branch rule and the trusted
+publisher entries as they are.
+
+What maintainers do for a release, in order:
+
+1. Merge a PR that names the version in the upgrade manual ("The release PR"
+   above). This push to `main` rebuilds the release PR.
+2. Wait until `release-pr` passes on the release PR. The rehearsal it waits
+   for includes the crates.io plan and package steps.
+3. Review the release PR: the version, the changelog, the migration freeze,
+   and the manual. Approving it is the decision to release: once queued,
+   it merges and publishes without another step. Approve it and queue it
+   while no other PR is queued.
+4. Watch the `release-publish` run. It needs no approval.
+5. Read the draft release, add the highlights, and publish it with the `gh
+   release edit` command in the summary of the `notes` job. This is the one
+   step after the approval that a person takes.
+
+The run does what steps 3 to 5 of the manual procedure and the container
+release do by hand:
+
+1. `target` checks the tag. With `require_rehearsal` (the default), the
+   tagged commit's tree must be the tree of the release PR's head, and that
+   head's rehearsal must have passed. A release PR merged outside the
+   queue after `main` moved therefore does not publish.
+2. `release-image` for each backend image, `release-dev-image` and
+   `npm-publish`, called with the tag.
+3. One verify job per artifact. For each backend candidate and the dev image:
+   the revision and version labels, the keyless signature (from
+   `release-image`, `release-dev-image` or `sign-image` on `main`, in
+   `ExtendDB/extenddb`), and `extenddb version`. For npm: each platform
+   package has the version, `@extenddb/dev@X.Y.Z` installs, `npm audit
+   signatures` finds a verified registry signature and provenance
+   attestation on it and its linux-x64 package, and it starts in memory and
+   file mode.
+4. `promote-image` for each backend image, after that image's verify job,
+   with the digest its release run returned. `latest` moves only when the tag
+   is the highest `vX.Y.Z` tag whose commit is on `main`.
+5. `npm-latest` moves `latest` on the six npm packages, after the npm verify
+   job, when `latest` moves. It fails without moving any when a package's
+   `latest` is already above the version.
+6. `release-crates`, after the PostgreSQL image is promoted.
+7. `notes` writes the behavior changes, the image digests read back from
+   Docker Hub and the `cosign verify` command into the draft release, between
+   two HTML comment markers, so a rerun replaces its own block. It does not
+   edit a published release.
+
+A failure in one artifact stops that artifact's later jobs and `notes`. A
+PostgreSQL image failure also stops `crates`, because its gate reads the
+promoted `extenddb-postgres:X.Y.Z`. A higher `vX.Y.Z` tag on `main`, a stray
+one included, keeps `latest` where it is on the backend images and npm; the
+run still ends green, and the `target` job shows a warning. The dev image
+moves its own `latest` unless Docker Hub has a higher published version,
+whatever the git tags say.
+
+Approvals. The approval of the release PR is the decision to release. The
+`main` ruleset asks for one approval of the last push, and the App makes
+that push, so any code owner can approve it. After that, the run that
+`release.yml` dispatches needs no step by a person: the publishing
+environments `dockerhub`, `ghcr`, `npm` and `crates-io` have no required
+reviewers.
+
+A run that a person starts needs two people, the one who starts it and one
+approver, and one approval. Each publishing workflow that a person can
+dispatch (`release-publish`, `release-image`, `release-dev-image`,
+`npm-publish`, `promote-image`, `release-crates`, `sign-image`,
+`ghcr-mirror`, and a dispatch of `dockerhub-description`) starts with an
+`approval` job, and its other jobs wait for it:
+
+- For a run that a person dispatched, the job runs in the `release-approval`
+  environment, which has required reviewers and `prevent_self_review`. Its
+  step, the composite action `.github/actions/second-person-approval` that
+  all nine workflows share, then reads the run's approvals and fails unless
+  someone other than the run's actor and its triggering actor approved. It
+  also fails when the actor is a bot (a workflow dispatched the run, which
+  only the automatic release path may do) and on a rerun ("Re-run all
+  jobs"); dispatch a new run instead. "Re-run failed jobs" does not rerun a
+  passed approval job.
+- When `release-publish` calls the other workflows (it sets their
+  `workflow_call` input `called`, which a dispatch cannot set), and for dry
+  runs and rehearsals, the job runs in `release-auto`, an environment with no
+  protection rules, and checks nothing. It always runs, because a skipped
+  job would skip every job after it. So a release by hand also takes one
+  approval.
+
+`release-publish` needs no approval only for a run whose actor and
+triggering actor are `github-actions[bot]` (a dispatch made with
+`GITHUB_TOKEN`) and that keeps `require_rehearsal`. Another workflow could
+make such a dispatch, but `target` then publishes only a tag on a merged,
+rehearsed release PR, which the release PR's approval already covered.
+
+Two limits. `GITHUB_TOKEN` itself can push to GHCR (`packages: write`) and
+make attestations, so a workflow on any branch that asks for those
+permissions can write a `ghcr.io/extenddb/*` tag without an approval; the
+approval gate covers Docker Hub, npm, crates.io and the signing identity.
+And a manual dispatch that waits for its approval holds its concurrency
+group, so the automatic run's call of the same workflow waits behind it:
+approve or cancel a manual run before a release PR merges.
+
+Recovery. "Re-run failed jobs" on the same run finishes a release while the
+build artifacts exist (one day). `npm-publish` skips a package version that
+is on npm with the same contents, so a rerun also finishes a partial npm
+publish. A new dispatch finishes a release only if nothing was published
+yet: `release-image` refuses a candidate that its run did not build, and
+`npm-publish` refuses a version that is on npm with other contents, which
+rebuilt binaries can give. "Re-run failed jobs" also needs `target` and
+`approval` to have passed: a person's rerun of either asks for an approval
+and is then refused, so dispatch a new run. "Re-run all jobs" is refused the
+same way. If a newer release moved npm `latest` before a rerun, `npm-latest`
+fails without moving it and `notes` does not run: publish the draft with
+`--latest=false` and add its tables by hand. Do not dispatch while the run
+for the tag is pending or running: a second run for the tag waits for it,
+and then fails for the same reasons. To stop a release, cancel its run and
+disable the workflow (`gh workflow disable release-publish.yml`); otherwise
+anyone with write access can start the approved release again, by rerunning
+`release.yml`'s `publish` job or by a dispatch from another workflow.
+Otherwise finish by hand: `promote-image` with the digest and candidate tag
+from the run's summary, the `npm dist-tag` commands of step 5 of the npm
+flow, and "Releasing to crates.io" below.
+
+Partial releases. Once the candidates are published, the backend and npm
+candidates and the dev image, with `latest`, are public. A verify job that finds a defect stops only its own
+artifact's promotion, and the version is then released in part. The tag
+cannot move, so the next release fixes the defect, and the upgrade manual
+records which artifacts of the version were published.
+
+Setup, in this order (this section and "The release PR" above):
+
+1. As #1464 merges: the merge settings and the required check
+   `conventional`. As #1468 merges: the required check `release-pr`.
+2. Before this workflow merges: the environment `release-approval`, with
+   deployment branch rule `branch: main`, the maintainers who may approve a
+   manual release as required reviewers, "Prevent self-review" on, and
+   "Allow administrators to bypass configured protection rules" off. A job
+   that names a missing environment creates it with no protection rules;
+   the approval step then finds no approval and every manual run fails.
+3. After this workflow merges: remove the required reviewers from
+   `dockerhub`, `ghcr`, `npm` and `crates-io`, keeping their branch rule
+   `branch: main`. Until then, every run also waits for those reviewers at
+   each wave, as the manual dispatches do today. Removing them before this
+   merges would leave today's manual dispatches with no second person.
+   `release-auto` needs no setup; the first run that names it creates it.
+4. Switch the release PR on ("The release PR", one-time setup): the App,
+   the `release-please` environment, the `release-tag-creation` ruleset,
+   the release branch ruleset, and last `RELEASE_APP_CLIENT_ID`. Until the
+   variable is set, releases are made by hand ("Releasing by hand").
+5. Within two days before the first run of `release-publish.yml`, add the
+   trusted publishers: before you approve the first release PR, or before a
+   whole release by hand ("Releasing by hand"), whichever comes first. npm
+   and crates.io match a trusted publisher against the workflow that
+   started the run, which is `release-publish.yml`. Add a
+   second trusted publisher to each of the six npm packages: repository
+   `ExtendDB/extenddb`, workflow `release-publish.yml`, environment `npm`,
+   allowed actions `npm publish` and `npm dist-tag`. npm gives an entry
+   created after 2026-09-03 only `npm stage publish` until these two are
+   selected, and an entry expires when nothing publishes through it within
+   two days of its creation. Add one to each crate as well: workflow
+   `release-publish.yml`, environment `crates-io`. The existing entries of
+   `npm-publish.yml` and `release-crates.yml` stay, so their manual
+   dispatches keep working.
+
+The AWS roles `ExtendDBDockerHubPublisher` and
+`ExtendDBEcrPublicGitHubPublisher` trust the `dockerhub` and `ghcr`
+environments through the OIDC `sub` claim,
+`repo:ExtendDB/extenddb:environment:<name>`. A called job has the same
+`sub`, and the trust policies do not name a workflow file, so they do not
+change. If the repository later opts in to immutable subject claims, `sub`
+changes for every workflow and both policies must change with it.
+
+### Releasing by hand
+
+Each step of a release can still be done by a maintainer, with one
+approval for each dispatch:
+
+- A failed run: "Re-run failed jobs", or a dispatch of `release-publish.yml`
+  from `main` with the tag ("Recovery" above).
+- One artifact: `release-image`, `release-dev-image`, `npm-publish`,
+  `promote-image` and `release-crates` keep their dispatch triggers, and a
+  dispatch from `main` with the tag publishes that artifact as in the
+  manual procedure (steps 3 to 5, `promote-image`, "Releasing to
+  crates.io"). `npm-publish` and `release-crates` keep their own trusted
+  publisher entries; the image workflows use the AWS roles and Docker Hub.
+- A whole release: a maintainer opens a PR that makes the release-please
+  changes by hand, as for 1.0.0 and 1.1.0 (step 1 of the npm flow lists
+  them, `.release-please-manifest.json` included). After it merges, push
+  the tag `vX.Y.Z` on its merge commit, create the draft release that
+  `notes` fills (`gh release create vX.Y.Z --draft --verify-tag --notes
+  ""`), and dispatch `release-publish.yml` with the tag and
+  `require_rehearsal` cleared: `gh workflow run release-publish.yml --ref
+  main -f tag=vX.Y.Z -f require_rehearsal=false`.
+- A run of `release-publish.yml` (a whole release, or a dispatch after a
+  failed run) needs the trusted publishers of setup step 5. Without them
+  npm and crates.io refuse to publish after the images are promoted, so
+  the version ships in part. Until they exist, release one artifact at a
+  time (the item above).
+- Once `RELEASE_APP_CLIENT_ID` is set, two of those steps need an admin.
+  `release-pr` fails such a PR in the merge queue, because it changes the
+  manifest and is not release-please's branch: an admin merges it outside
+  the queue, or takes `release-pr` off the required checks for that merge
+  and puts it back after. And only the App may create `v*` tags
+  (`release-tag-creation`): an admin adds a bypass to that ruleset, pushes
+  the tag, and removes the bypass.
+
 ## Releasing to crates.io
 
 The workspace crates publish to crates.io together, at the workspace
@@ -379,28 +608,26 @@ later version:
 
 ### Repository settings for crates.io
 
-The release depends on two settings of this repository. Check both before
+The release depends on these settings of this repository. Check them before
 you add a trusted publisher on crates.io. A job that names a missing
 environment creates it with no protection rules.
 
-- The environment `crates-io` has the four required reviewers of the other
-  release environments, with prevent self-review. So the maintainer who
-  dispatches a run cannot approve it. The environment allows deployments
-  from `main` only, and it holds no secrets. Admin bypass is off for
-  `crates-io`. crates.io never replaces a version, so even an administrator
-  needs the approval of a second maintainer to publish.
+- The environment `crates-io` allows deployments from `main` only, and it
+  holds no secrets. A dispatched `release-crates` run waits first for its
+  `approval` job, in `release-approval`, which has required reviewers and
+  prevent self-review, so the maintainer who dispatches a run cannot
+  approve it ("Approvals" under "Publishing with release-publish.yml").
 
   ```bash
-  gh api repos/ExtendDB/extenddb/environments/crates-io \
+  gh api repos/ExtendDB/extenddb/environments/release-approval \
     --jq '{can_admins_bypass, rules: [.protection_rules[] | {type, prevent_self_review, reviewers: [.reviewers[]? | .reviewer.login // .reviewer.slug]}]}'
   gh api repos/ExtendDB/extenddb/environments/crates-io/deployment-branch-policies \
     --jq '.branch_policies[] | "\(.type):\(.name)"'
   ```
 
-  The first command prints `can_admins_bypass` false, and a
-  `required_reviewers` rule with `prevent_self_review` true and the same
-  reviewers as the environment `npm`. The second command prints only
-  `branch:main`.
+  The first command prints `can_admins_bypass` false and a
+  `required_reviewers` rule with `prevent_self_review` true. The second
+  command prints only `branch:main`.
 - The tag ruleset `protect-release-tags` is active on `refs/tags/v*`. It
   blocks the deletion and the update of those tags, and it has no bypass
   actors. So a release tag cannot move to another commit.
@@ -418,7 +645,9 @@ environment creates it with no protection rules.
 
 ### Each release
 
-After `promote-image` promotes the images of the release:
+`release-publish.yml` calls `release-crates` after the PostgreSQL
+promotion. By hand, after `promote-image` promotes the images of the
+release:
 
 1. A maintainer dispatches the `release-crates` workflow
    (`.github/workflows/release-crates.yml`) from `main`, with the release
@@ -439,8 +668,9 @@ After `promote-image` promotes the images of the release:
    `devtools/check-crate-packages`. It records the SHA-256 of the package of
    each crate that crates.io receives, the tagged commit and the toolchain,
    in the artifact `crate-sha256`.
-6. When the plan has a crate to publish, a reviewer approves the
-   `crates-io` environment. The `publish` job packages the crates again
+6. When the plan has a crate to publish, the `publish` job enters the
+   `crates-io` environment (a dispatched run was approved before its gate,
+   in its `approval` job). The `publish` job packages the crates again
    without compiling them, and it runs `devtools/check-crate-packages`. It
    stops unless each package has the recorded SHA-256.
 7. Then the `publish` job receives a crates.io token through trusted
@@ -462,7 +692,7 @@ After `promote-image` promotes the images of the release:
 
 The plan of the `publish` job decides between steps 8 and 9, because the
 script reads crates.io again before its first upload. A token run can
-publish the gate's new crate while the job waits for its approval. The job
+publish the gate's new crate between the gate and the `publish` job. The job
 then publishes the rest of the release, and `index` and `smoke` run. When
 the run skips `publish`, the gate's plan decides.
 
@@ -475,12 +705,17 @@ Trusted publishing cannot create a crate. So a release that adds a crate
 takes three runs:
 
 1. The `release-crates` run publishes the crates before the new crate, and
-   it stops before the new crate.
+   it stops before the new crate. In an automatic release this is the
+   `crates` job of the `release-publish` run, which fails there.
 2. A maintainer publishes the new crate with an API token, as the next
    section describes. That run skips each crate that crates.io has at this
    version, and it stops before the next crate that needs a new version.
-3. A second dispatch of `release-crates` publishes the rest of the release.
-   Its gate fails until the new crate requires trusted publishing.
+3. A second dispatch of `release-crates`, with its approval, publishes the
+   rest of the release. Its gate fails until the new crate requires trusted
+   publishing. In an automatic release, use "Re-run failed jobs" on the
+   `release-publish` run instead: its `crates` job then publishes the rest,
+   and `notes` runs. A new `release-publish` dispatch would fail, because
+   the images are already published.
 
 When a crate that crates.io has comes between two new crates, steps 2 and
 3 repeat for the second new crate.
@@ -573,12 +808,12 @@ own the crates.
      the team is a member of `extendb-committers` or an owner of the
      ExtendDB organization. That maintainer also grants crates.io the GitHub
      scope `read:org`.
-   - Add a GitHub trusted publisher: repository owner `ExtendDB`,
+   - Add two GitHub trusted publishers: repository owner `ExtendDB`,
      repository name `extenddb`, workflow filename `release-crates.yml`,
-     and `crates-io` in the field "Environment name (optional)". The form
-     marks the environment as optional. Fill it in, because a publisher
-     without it gives a token to a run of `release-crates.yml` from any
-     branch.
+     and the same with `release-publish.yml`, each with `crates-io` in the
+     field "Environment name (optional)". The form marks the environment
+     as optional. Fill it in, because a publisher without it gives a token
+     to a run of that workflow from any branch.
    - Select "Require trusted publishing for all new versions", so that
      crates.io refuses a new version published with an API token.
 8. After the first publish, check that docs.rs built the library crates.

@@ -18,7 +18,9 @@ access can create a v* tag on any commit, so a tag off REF does not count,
 and neither does a tag of another shape, such as v1.02.0.
 
 release.yml uses this script for the version of the release PR and the
-highest release before it.
+highest release before it, and release-publish.yml for the tag it publishes
+and the highest release, which decides whether `latest` moves. So the two
+agree on which tags are releases.
 """
 
 import re

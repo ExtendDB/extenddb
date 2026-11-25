@@ -36,7 +36,9 @@
 # The called workflows' publish jobs ask for id-token, packages and
 # attestations write, and a caller must grant at least what a called job
 # asks for, even when that job is skipped. No job of a dry run requests a
-# token, and the environments those jobs name accept only main.
+# token, and the environments those jobs name accept only main. Each call
+# also grants contents and actions read, which the called workflow's
+# approval job needs, even though a called run skips its check.
 
 name: release rehearsal
 
@@ -133,11 +135,13 @@ jobs:
     needs: target
     permissions:
       contents: read
+      actions: read
       id-token: write
       packages: write
       attestations: write
     uses: ./.github/workflows/release-image.yml
     with:
+      called: true
       tag: ${{ needs.target.outputs.tag }}
       image: extenddb-postgres
       dry_run: true
@@ -147,11 +151,13 @@ jobs:
     needs: target
     permissions:
       contents: read
+      actions: read
       id-token: write
       packages: write
       attestations: write
     uses: ./.github/workflows/release-image.yml
     with:
+      called: true
       tag: ${{ needs.target.outputs.tag }}
       image: extenddb-mongodb
       dry_run: true
@@ -161,11 +167,13 @@ jobs:
     needs: target
     permissions:
       contents: read
+      actions: read
       id-token: write
       packages: write
       attestations: write
     uses: ./.github/workflows/release-image.yml
     with:
+      called: true
       tag: ${{ needs.target.outputs.tag }}
       image: extenddb-cassandra
       dry_run: true
@@ -175,11 +183,13 @@ jobs:
     needs: target
     permissions:
       contents: read
+      actions: read
       id-token: write
       packages: write
       attestations: write
     uses: ./.github/workflows/release-dev-image.yml
     with:
+      called: true
       tag: ${{ needs.target.outputs.tag }}
       dry_run: true
       commit: ${{ needs.target.outputs.commit }}
@@ -188,9 +198,11 @@ jobs:
     needs: target
     permissions:
       contents: read
+      actions: read
       id-token: write
     uses: ./.github/workflows/npm-publish.yml
     with:
+      called: true
       tag: ${{ needs.target.outputs.tag }}
       dry_run: true
       commit: ${{ needs.target.outputs.commit }}
