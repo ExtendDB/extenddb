@@ -1080,7 +1080,7 @@ const UNSUPPORTED_RESTORE_TABLE_OVERRIDE_FIELDS: [&str; 1] = ["VectorIndexOverri
 /// The rule that depends only on the request itself: a PROVISIONED override
 /// needs a throughput. Checked before anything is read from storage, after
 /// the `BackupArn`'s id and region. DynamoDB checks it after it reads the
-/// backup (#1097).
+/// backup.
 fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), DynamoDbError> {
     if matches!(overrides.billing_mode, Some(BillingMode::Provisioned))
         && overrides.provisioned_throughput.is_none()
@@ -1450,7 +1450,7 @@ where
     // checks, then the overrides, parsed, each index override's name and the
     // PROVISIONED rule. DynamoDB answers a bad override name only after the
     // ARN's account and the target name (measured on 20 Nov 2026), and the
-    // PROVISIONED rule after it reads the backup (#1097).
+    // PROVISIONED rule after it reads the backup.
     let target_table_name = pitr::table_name_member(body, "TargetTableName")?;
     check_restore_name_and_overrides(body, target_table_name, table_name_bounds(limits))?;
     let backup_arn = BackupArnSpellings::new(&backup_arn?, region);
