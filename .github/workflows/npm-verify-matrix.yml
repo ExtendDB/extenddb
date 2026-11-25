@@ -220,7 +220,7 @@ jobs:
           # The suite requires ../index.js, so it is copied beside the
           # INSTALLED launcher and run there: the launcher under test is the
           # one npm delivered, not the checkout's. The published package does
-          # not ship the suite (files whitelist), hence the copy. On Windows
+          # not ship the suite (files allowlist), hence the copy. On Windows
           # node needs a native path; `pwd -W` gives one under Git Bash.
           cp -R "${GITHUB_WORKSPACE}/packaging/npm/test" node_modules/@extenddb/dev/test
           HERE=$(pwd -W 2>/dev/null || pwd)

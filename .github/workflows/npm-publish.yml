@@ -448,7 +448,7 @@ jobs:
             # Stage the binary at the package root, where the launcher's
             # require.resolve contract expects it, plus the licence files
             # Apache-2.0 section 4 requires in every distribution. npm
-            # includes LICENSE and NOTICE regardless of the files whitelist.
+            # includes LICENSE and NOTICE regardless of the files allowlist.
             cp "artifacts/bin-${pkg}/${bin}" "${dir}/${bin}"
             chmod +x "${dir}/${bin}"
             cp LICENSE NOTICE "${dir}/"
