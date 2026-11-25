@@ -105,6 +105,9 @@
 #     other ref cannot read the token at all.
 #   Required reviewers: the candidate publish and the promotion must each be
 #     approved before they run.
+#   Admin bypass: turn off "Allow administrators to bypass configured
+#     protection rules", as on `crates-io`, so an administrator's own
+#     dispatch also waits for another reviewer.
 #   Secrets: none. Authentication is npm trusted publishing (OIDC), so there
 #     is no token to store, leak, or rotate. The environment gate is still
 #     load-bearing: npm matches the environment name as part of the trust

@@ -162,7 +162,17 @@ deliberate second step, each a separately approved workflow run):
 
 Anyone with dispatch rights dispatches either step; a reviewer of the `npm`
 environment other than the dispatcher approves each run. The release does
-not depend on one maintainer's npm account.
+not depend on one maintainer's npm account. Admin bypass must be off for
+`npm`, as it is for `crates-io`, so an administrator's own dispatch also
+waits for another reviewer. Check it with the same command as for
+`crates-io`:
+
+```bash
+gh api repos/ExtendDB/extenddb/environments/npm \
+  --jq '{can_admins_bypass, rules: [.protection_rules[] | {type, prevent_self_review, reviewers: [.reviewers[]? | .reviewer.login // .reviewer.slug]}]}'
+```
+
+It prints `can_admins_bypass` false once the setting is off.
 
 One-time registry and repo setup, in order: create the npm org `extenddb`.
 The launcher ships as the scoped `@extenddb/dev` rather than an unscoped
@@ -171,11 +181,12 @@ against the long-established `extend` package. Publish each of the six
 packages once as a `0.0.0` placeholder under the `placeholder` dist-tag from a
 maintainer machine (npm needs the package to exist before a trusted publisher
 can be configured). Create the GitHub environment `npm` with deployment branch
-rule `main` and required reviewers; it holds no secrets. Then on npmjs.com,
-for each of the six packages, add a trusted publisher for GitHub Actions
-(organization `ExtendDB`, repository `extenddb`, workflow `npm-publish.yml`,
-environment `npm`) with `npm publish` and "Allow npm dist-tag" both allowed;
-the promote step fails naming that setting if it is off.
+rule `main`, required reviewers and admin bypass off; it holds no secrets.
+Then on npmjs.com, for each of the six packages, add a trusted publisher for
+GitHub Actions (organization `ExtendDB`, repository `extenddb`, workflow
+`npm-publish.yml`, environment `npm`) with `npm publish` and "Allow npm
+dist-tag" both allowed; the promote step fails naming that setting if it is
+off.
 
 ## Releasing to crates.io
 
