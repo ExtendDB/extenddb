@@ -137,29 +137,32 @@ pub fn spread_hash(name: &str) -> u32 {
 }
 
 /// The order in which the service lists the names of a key schema or of
-/// `AttributeDefinitions`: the iteration order of a `java.util.HashMap`
-/// created with 4 buckets and load factor 0.75, into which the names go in
-/// request order. A name's bucket is its [`spread_hash`] masked by
-/// `buckets - 1`. The table doubles when it holds more names than three
-/// quarters of its buckets, and when a bucket that holds eight or more names
-/// takes another while the table has fewer than 64 buckets. The names come out
-/// bucket by bucket, in insertion order within a bucket (measured 2026-11-25,
-/// with lists of up to nine names in one bucket). A repeated name keeps its
-/// first position, as `HashMap::put` does. No measured list repeats a name.
+/// `AttributeDefinitions`: the iteration order of a `java.util.HashMap` with
+/// load factor 0.75, sized for the list up front, into which the names go in
+/// request order. For `n` names the table starts with the smallest power of
+/// two not below `ceil(n / 0.75)` buckets. A name's bucket is its
+/// [`spread_hash`] masked by `buckets - 1`. The table doubles when a bucket
+/// that holds eight or more names takes another while the table has fewer
+/// than 64 buckets. The names come out bucket by bucket, in insertion order
+/// within a bucket (measured 2026-11-25, with lists of up to 21 names and up
+/// to ten names in one bucket). A repeated name keeps its first position, as
+/// `HashMap::put` does. No measured list repeats a name.
 ///
 /// Not modelled: a bucket that holds eight or more names and takes another
 /// while the table has 64 or more buckets. `HashMap` turns that bucket into a
-/// tree, which it iterates in another order. That needs at least 11 names,
-/// nine or more of them in one bucket.
-fn listed<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+/// tree, which it iterates in another order. A list of 13 names with ten in
+/// one bucket reaches it, and a list of 12 names with ten in one bucket does
+/// not, as the table for 12 names starts with 16 buckets and the one for 13
+/// with 32 (measured 2026-11-25).
+fn listed<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut buckets = (names.len() * 4).div_ceil(3).next_power_of_two();
     let mut seen = HashSet::new();
-    let mut entries: Vec<(&str, u32)> = Vec::new();
-    let mut buckets: u32 = 4;
+    let mut entries: Vec<(&str, usize)> = Vec::new();
     for name in names {
         if !seen.insert(name) {
             continue;
         }
-        let spread = spread_hash(name);
+        let spread = spread_hash(name) as usize;
         let mask = buckets - 1;
         let crowded = buckets < 64
             && entries
@@ -168,7 +171,7 @@ fn listed<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
                 .count()
                 >= 8;
         entries.push((name, spread));
-        if crowded || entries.len() > (buckets / 4 * 3) as usize {
+        if crowded {
             buckets *= 2;
         }
     }
@@ -291,8 +294,11 @@ mod tests {
     }
 
     /// Request order in, the service's order out (measured 2026-11-25). The
-    /// last two lists put nine and eight names in one bucket of a 16-bucket
-    /// table: the ninth makes the table double, the eighth does not.
+    /// `kaaa` lists put nine and eight names in one bucket of a 16-bucket
+    /// table: the ninth makes the table double, the eighth does not. The lists
+    /// of 20 and 21 names start at 32 buckets, and the ninth name in one
+    /// bucket makes the table double. The list of 12 names starts at 16
+    /// buckets, and its ten names in one bucket make it double twice.
     #[test]
     fn lists_follow_the_measured_order() {
         for (request, service) in [
@@ -314,8 +320,37 @@ mod tests {
                 "kaaa kaaq kabb kabr kacc kacs kadd kadt",
                 "kaaa kaaq kabb kabr kacc kacs kadd kadt",
             ),
+            (
+                "qaav qacx qaez qala qanc qape qarg qati qavk h00 h01 h02 h03 h04 h05 h06 h07 h09 \
+                 h10 h11",
+                "h10 h11 h01 h00 h03 h02 h05 h04 h07 h06 h09 qaav qacx qaez qala qanc qape qarg \
+                 qati qavk",
+            ),
+            (
+                "qaav qacx qaez qala qanc qape qarg qati qavk h00 h01 h02 h03 h04 h05 h06 h07 h09 \
+                 h10 h11 h12",
+                "h10 h12 h11 h01 h00 h03 h02 h05 h04 h07 h06 h09 qaav qacx qaez qala qanc qape \
+                 qarg qati qavk",
+            ),
+            (
+                "zbaa zbcc zbee zbgg zbii zbkk zbmm zboo zbqq m00 m01 m02 m03 m05 m06 m07 m08 m09 \
+                 m10 m11",
+                "m11 m10 m00 m02 m01 zbaa zbcc zbee zbgg zbii zbkk zbmm zboo zbqq m03 m06 m05 m08 \
+                 m07 m09",
+            ),
+            (
+                "zbaa zbcc zbee zbgg zbii zbkk zbmm zboo zbqq m00 m01 m02 m03 m05 m06 m07 m08 m09 \
+                 m10 m11 m12",
+                "m11 m10 m12 m00 m02 m01 zbaa zbcc zbee zbgg zbii zbkk zbmm zboo zbqq m03 m06 m05 \
+                 m08 m07 m09",
+            ),
+            (
+                "qaav qacx qaez qala qanc qape qarg qati qavk h08 h00 h01",
+                "h01 h00 qaav qacx qaez qala qanc qape qarg qati qavk h08",
+            ),
         ] {
-            assert_eq!(listed(request.split(' ')).join(" "), service, "{request}");
+            let names: Vec<&str> = request.split(' ').collect();
+            assert_eq!(listed(names.into_iter()).join(" "), service, "{request}");
         }
     }
 }
