@@ -125,9 +125,6 @@ where
     // Waits for the last write and returns its error, which `sync_all` would
     // not (see the module comment).
     file.flush().await.map_err(|_| cannot_write())?;
-    // Defence in depth, no test: an fsync failure cannot be injected without
-    // a faulty filesystem, and the fsync matters only across a crash or a
-    // power loss.
     file.sync_all().await.map_err(|_| cannot_write())?;
     sync_parent(path).await.map_err(|_| cannot_write())?;
 

@@ -393,6 +393,23 @@ mod unix {
         assert_no_file(&path);
     }
 
+    /// A file whose fsync fails: the export answers `Cannot write export
+    /// file`. A pipe stands in for the file. Its writes and its flush
+    /// succeed, and its fsync fails (`EINVAL` on Linux), so the error comes
+    /// from the file's sync and from no other call.
+    #[tokio::test]
+    async fn a_file_whose_sync_fails_answers_cannot_write() {
+        let dir = Dir::new();
+        let path = dir.join("export.json");
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let writer = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        let mut file = tokio::fs::File::from_std(writer);
+        let err = write_export_file(&mut file, &path, 3, pages(vec![items(3)]))
+            .await
+            .unwrap_err();
+        assert!(is_cannot_write(&err), "{err:?}");
+    }
+
     /// A directory without read permission (`0300`) cannot be opened for its
     /// sync, although the file can be created and written in it (write and
     /// search permission). The export logs a warning and answers with its
