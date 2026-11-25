@@ -13,12 +13,14 @@
 //! partition key and, for a row with one, its sort key), with up to twice as
 //! many rows each time and at most [`RUN_READ_ROWS`] (or the read's own
 //! LIMIT, if larger). A Query reads on the same way inside its partition,
-//! after the last row's sort key. Cassandra counts a tombstone for each
-//! deleted row in the partitions a read passes, so every read of a Scan
-//! call, the first one included, that Cassandra refuses with a read failure
-//! (for example `READ_TOO_MANY_TOMBSTONES`) is tried again with half as many
-//! rows, down to one, and the later reads in the same call stay at that
-//! size. A Query's reads after its first read get the same retry.
+//! after the last row's sort key, but selects only the sort key and the
+//! write time of `item_data`. From the first row with a write time, it reads
+//! the items with the LIMIT of its first read. Cassandra counts a tombstone
+//! for each deleted row in the partitions a read passes, so every read of a
+//! Scan call, the first one included, that Cassandra refuses with a read
+//! failure (for example `READ_TOO_MANY_TOMBSTONES`) is tried again with half
+//! as many rows, down to one, and the later reads in the same call stay at
+//! that size. A Query's reads after its first read get the same retry.
 
 use cdrs_tokio::error::Error as CdrsError;
 use cdrs_tokio::frame::message_error::ErrorType;
@@ -62,6 +64,14 @@ pub(super) fn row_items(rows: &[Row], context: &str) -> Result<Vec<Item>, Storag
         .map(|row| row_item(row, context))
         .filter_map(Result::transpose)
         .collect()
+}
+
+/// Whether `row`, read with `writetime(item_data) AS written`, holds an item.
+pub(super) fn row_written(row: &Row) -> Result<bool, StorageError> {
+    let written: Option<i64> = row
+        .get_by_name("written")
+        .map_err(|error| StorageError::Internal(format!("query parse written failed: {error}")))?;
+    Ok(written.is_some())
 }
 
 /// The position of a base-table row, to read on after it: its partition key

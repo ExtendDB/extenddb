@@ -30,7 +30,7 @@ use super::query_helpers::{
     query_with_pk_sks,
 };
 use super::resolve_expr_to_av;
-use super::rows::{RUN_READ_ROWS, read_halving, row_items, row_sort_key, rows_of};
+use super::rows::{RUN_READ_ROWS, read_halving, row_items, row_sort_key, row_written, rows_of};
 use super::sk_range::SkRange;
 use crate::CassandraEngine;
 use crate::cassandra_util;
@@ -669,9 +669,12 @@ impl CassandraEngine {
         // prepared_txn_id = null` lands on an item deleted after the
         // transaction read it. When every row of a full base-table read holds
         // no item, the read goes on after the last row's sort key, with the
-        // key condition's bound on the far side. Each further read takes up to
-        // twice as many rows and at most `max(RUN_READ_ROWS, LIMIT + 1)`, and
-        // is read again with half the rows when Cassandra refuses it.
+        // key condition's bound on the far side, and selects only the sort
+        // key and the write time of `item_data`. Each such read takes up to
+        // twice as many rows and at most `max(RUN_READ_ROWS, LIMIT + 1)`. From
+        // the first row with a write time, a read of `item_data` takes LIMIT +
+        // 1 rows, as the first read does. Each read after the first is read
+        // again with half the rows when Cassandra refuses it.
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         let actual_limit = limit.map_or(1_000_000_usize, |l| l.max(0) as usize);
         let fetch_limit = actual_limit + 1;
@@ -679,31 +682,56 @@ impl CassandraEngine {
         let mut rows = rows;
         let mut read_limit = fetch_limit;
         let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
+        // Whether `rows` holds only sort keys and write times.
+        let mut passing = false;
         let (items, full) = loop {
             let full = rows.len() >= read_limit;
-            let resume = match (read_on_sk, rows.last()) {
-                (Some(sk_type), Some(row)) if full => Some((sk_type, row_sort_key(row, sk_type)?)),
-                _ => None,
+            // The row to read on from, and whether to read the items from it.
+            let (items, next) = if passing {
+                let first = rows
+                    .iter()
+                    .map(|row| Ok(row_written(row)?.then_some((row, true))))
+                    .find_map(Result::transpose)
+                    .transpose()?;
+                (Vec::new(), first)
+            } else {
+                (row_items(&rows, "query")?, None)
             };
-            let items = row_items(&rows, "query")?;
+            let next = next.or(rows
+                .last()
+                .filter(|_| full && items.is_empty())
+                .map(|row| (row, false)));
+            let (Some(sk_type), Some((row, take))) = (read_on_sk, next) else {
+                break (items, full);
+            };
             // A static-only row has no sort key: its partition holds no
             // other row, so nothing follows it.
-            let Some((sk_type, Some(after))) = resume.filter(|_| items.is_empty()) else {
+            let Some(from) = row_sort_key(row, sk_type)? else {
                 break (items, full);
             };
             let col = sk_column(sk_type);
             let (cmp, dir) = if forward { (">", "ASC") } else { ("<", "DESC") };
+            let (select, eq, wanted) = if take {
+                ("item_data", "=", fetch_limit)
+            } else {
+                (
+                    "writetime(item_data) AS written",
+                    "",
+                    read_limit.saturating_mul(2),
+                )
+            };
             let far_clause = far_bound
                 .as_ref()
                 .map(|(op, _)| format!(" AND {col} {op} ?"))
                 .unwrap_or_default();
             let read_on = format!(
-                "SELECT item_data, {col} FROM {account_keyspace}.{table_name} \
-                 WHERE pk = ? AND {col} {cmp} ?{far_clause} ORDER BY {col} {dir}"
+                "SELECT {select}, {col} FROM {account_keyspace}.{table_name} \
+                 WHERE pk = ? AND {col} {cmp}{eq} ?{far_clause} ORDER BY {col} {dir}"
             );
-            let mut values = vec![Value::from(pk_text.as_str()), after];
+            let mut values = vec![Value::from(pk_text.as_str()), from];
             values.extend(far_bound.iter().map(|(_, value)| value.clone()));
-            read_limit = read_limit.saturating_mul(2).min(ceiling);
+            read_limit = wanted.min(ceiling);
+            passing = !take;
             let (session, read_on, values) = (&session, &read_on, &values);
             rows = read_halving(&mut read_limit, &mut ceiling, move |limit| {
                 let values = values.clone();

@@ -12,9 +12,10 @@
 //! come back short because of them, but while items remain it carries a
 //! LastEvaluatedKey, so a reader paging on from the last item reads every
 //! item. A run of such rows is read on after its last row, in reads of at
-//! most 1,000 rows (or the read's own LIMIT, if larger), and no row is read
-//! twice. The GSI backfill reads the rest of a partition after a page that
-//! ends inside it.
+//! most 1,000 rows (or the read's own LIMIT, if larger) that take only the
+//! sort key and the write time of `item_data`. The items are then read from
+//! the first row that holds one, with the LIMIT of the first read. The GSI
+//! backfill reads the rest of a partition after a page that ends inside it.
 
 use cdrs_tokio::types::value::Value;
 use extenddb_core::expression::{
@@ -239,9 +240,9 @@ async fn test_query_past_a_row_without_an_item_in_a_large_partition() {
 }
 
 /// 3,000 rows without an item ahead of two items. With Limit 1, the reads
-/// take 2, 4, 8 and so on up to 512 rows, then 1,000, and the 11th read
-/// reaches the items. A read again from the start with a doubled LIMIT takes
-/// 13 reads, and reads that stay at 2 rows take 1,500.
+/// take 2, 4, 8 and so on up to 512 rows, then 1,000. The 11th read reaches
+/// the items, and a 12th read takes them. A read again from the start with a
+/// doubled LIMIT takes 13 reads, and reads that stay at 2 rows take 1,502.
 #[tokio::test]
 async fn test_query_past_a_long_run_of_rows_without_an_item() {
     if crate::helpers::skip_without_cassandra() {
@@ -263,7 +264,7 @@ async fn test_query_past_a_long_run_of_rows_without_an_item() {
         (vec!["s0".to_string()], Some(at("s0")))
     );
     let reads = partition_reads(&engine, &table).await - before;
-    assert!(reads <= 11, "limit 1: {reads} reads");
+    assert!(reads <= 12, "limit 1: {reads} reads");
     assert_eq!(read_all(&engine, &table, true, 1).await, ["s0", "s1"]);
     assert_eq!(
         query(&engine, &table, false, Some(5), None).await,
@@ -324,11 +325,12 @@ async fn max_rows_per_read_at_limit_128(
 
 /// Rows without an item ahead of 300 items, read with Limit 128. With 1,030
 /// such rows the reads take 129, 258 and 516 rows, then up to 1,000, which
-/// reaches the items. With 3,500, the reads after the read of 516 rows take
-/// up to 1,000 rows each. No read returns more than 1,000 rows. A read again
-/// from the start with a doubled LIMIT ends with a read that returns every
-/// row of the partition (1,330 and 3,800). Reads that double without the cap
-/// of 1,000 rows return 1,865 rows in the fifth read of the second shape.
+/// reaches the items, then 129 rows from the first item. With 3,500, the
+/// reads after the read of 516 rows take up to 1,000 rows each. No read
+/// returns more than 1,000 rows. A read again from the start with a doubled
+/// LIMIT ends with a read that returns every row of the partition (1,330 and
+/// 3,800). Reads that double without the cap of 1,000 rows return 1,865 rows
+/// in the fifth read of the second shape.
 #[tokio::test]
 async fn test_query_past_a_run_of_rows_without_an_item_reads_1000_rows_at_most() {
     if crate::helpers::skip_without_cassandra() {
@@ -346,6 +348,64 @@ async fn test_query_past_a_run_of_rows_without_an_item_reads_1000_rows_at_most()
         assert!(
             max <= 1_109.0,
             "{claims} rows without an item: one read returned {max} rows"
+        );
+    }
+}
+
+/// Rows without an item ahead of `Limit + 1` items, then a row whose
+/// `item_data` is not JSON, which fails a Query whose read holds it. The
+/// reads on take only the sort key and the write time of `item_data`, and
+/// the read from the first item takes `Limit + 1` rows, so the Query answers
+/// the items. A read on that selects `item_data` holds that row: its LIMIT
+/// is 4 for Limit 1, 22 for Limit 10 and 1000 for Limit 128.
+#[tokio::test]
+async fn test_query_past_rows_without_an_item_reads_limit_plus_one_items() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    for (name, forward, limit, claims) in [
+        ("QueryReadLimitForward", true, 1_usize, 2),
+        ("QueryReadLimitBackward", false, 10, 11),
+        ("QueryReadLimitChunk", true, 128, 1030),
+    ] {
+        let table = TestTable::new(&engine, name, true).await;
+        let first = if forward { "a" } else { "z" };
+        let claim_keys: Vec<String> = (0..claims).map(|i| format!("{first}{i:04}")).collect();
+        futures::stream::iter(&claim_keys)
+            .for_each_concurrent(32, |sk| claim(&engine, &table, sk))
+            .await;
+        let mut items: Vec<String> = (1..=limit + 1).map(|i| format!("s{i:04}")).collect();
+        futures::stream::iter(&items)
+            .for_each_concurrent(32, |sk| put(&engine, &table, at(sk)))
+            .await;
+        // The row after the items in the order of the read.
+        let after = if forward {
+            format!("s{:04}", limit + 2)
+        } else {
+            "s0000".to_string()
+        };
+        engine
+            .session_arc()
+            .query_with_values(
+                format!(
+                    "UPDATE {} SET item_data = 'not JSON' WHERE pk = 'p' AND sk_s = ?",
+                    crate::helpers::data_table(&engine, &table)
+                ),
+                cdrs_tokio::query_values!(after.as_str()),
+            )
+            .await
+            .expect("row that is not JSON");
+        if !forward {
+            items.reverse();
+        }
+        let last = at(&items[limit - 1]);
+        items.truncate(limit);
+        let limit = i64::try_from(limit).expect("limit");
+        assert_eq!(
+            query(&engine, &table, forward, Some(limit), None).await,
+            (items, Some(last)),
+            "{name}"
         );
     }
 }
