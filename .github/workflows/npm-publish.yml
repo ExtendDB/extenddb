@@ -22,8 +22,8 @@
 #              write, so it proves the credential and the dist-tag permission
 #              on each entry. Re-running for the version `latest` already
 #              holds therefore exercises the whole path (`npm dist-tag add`
-#              alone would return before any request) and leaves every
-#              durable tag as it was.
+#              alone would skip the write) and leaves every durable tag as
+#              it was.
 #
 # With the `dry_run` input the run ends after the build jobs: the gates and
 # the five native builds, smoke tests and launcher suites run as for a
@@ -567,28 +567,45 @@ jobs:
       - name: Prove the dist-tag write permission on every package before latest moves
         run: |
           set -euo pipefail
-          # `npm dist-tag add` returns before any request when the tag already
-          # holds the version, and npm's OIDC helper turns a failed exchange
-          # into an anonymous read, so a re-run for the version latest already
-          # holds exits 0 without ever using the credential. A transient tag
-          # is a write: adding it exercises the OIDC exchange and the "Allow
-          # npm dist-tag" setting on each of the six entries, and removing it
-          # leaves the registry as it was. If one entry lacks the permission
-          # this fails here, before `latest` has moved on any package.
+          # When the tag already holds the version, `npm dist-tag add` does
+          # the OIDC exchange and reads the tags, then skips the write, and a
+          # failed exchange does not fail it: npm's OIDC helper logs the
+          # failure and carries on without a credential. So a re-run for the
+          # version latest already holds exits 0 without proving the dist-tag
+          # permission. A transient tag is a write: adding it exercises the
+          # OIDC exchange and the "Allow npm dist-tag" setting on each of the
+          # six entries, and removing it leaves the registry as it was. If one
+          # entry lacks the permission this fails here, before `latest` has
+          # moved on any package.
           PROBE="promote-probe-${GITHUB_RUN_ID}"
+          # A failed read-back or rm must not leave the probe tag on the
+          # registry: a new dispatch has another run id and would never
+          # remove it. A package whose tags cannot be read counts as
+          # carrying the probe tag.
+          remove_probe_tags() {
+            for pkg in $PLATFORMS dev; do
+              if ! curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -e --arg t "$PROBE" 'has($t) | not' >/dev/null; then
+                npm dist-tag rm "@extenddb/${pkg}" "$PROBE" \
+                  || echo "::warning::@extenddb/${pkg}: ${PROBE} may still be on the registry; remove it with: npm dist-tag rm @extenddb/${pkg} ${PROBE}"
+              fi
+            done
+          }
+          trap remove_probe_tags EXIT
           for pkg in $PLATFORMS dev; do
-            # npm's OIDC helper never throws: a failed exchange (trust entry
-            # mismatch, environment mismatch, id-token permission missing) is
-            # logged at verbose level and the command carries on without a
-            # credential, so the exchange is asserted from the log line npm
-            # writes on success; a probe that then fails names the right
-            # half (the exchange, or the dist-tag permission on the PUT).
-            npm dist-tag add "@extenddb/${pkg}@${VERSION}" "$PROBE" --loglevel=verbose 2>&1 | tee probe.log
+            # npm exits non-zero when the registry refuses the PUT, so the
+            # step keeps its status and reads the log before it fails: no
+            # success line in the log means the exchange failed, otherwise
+            # the dist-tag request failed.
+            STATUS=0
+            npm dist-tag add "@extenddb/${pkg}@${VERSION}" "$PROBE" --loglevel=verbose >probe.log 2>&1 || STATUS=$?
+            cat probe.log
             grep -q 'oidc Successfully retrieved and set token' probe.log \
               || { echo "::error::@extenddb/${pkg}: the OIDC exchange did not succeed (check the trusted publisher entry: workflow npm-publish.yml, environment npm)"; exit 1; }
+            [[ "$STATUS" -eq 0 ]] \
+              || { echo "::error::@extenddb/${pkg}: npm dist-tag add failed after the OIDC exchange (npm's error is above; on E401 or E403, enable \"Allow npm dist-tag\" on this entry)"; exit 1; }
             READ=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r --arg t "$PROBE" '.[$t] // empty' || echo unavailable)
             [[ "$READ" == "$VERSION" ]] \
-              || { echo "::error::@extenddb/${pkg}: probe tag did not land (read '${READ}'); the dist-tag write did not take (is \"Allow npm dist-tag\" enabled on this entry?)"; exit 1; }
+              || { echo "::error::@extenddb/${pkg}: npm reported the probe tag written, and the registry reads '${READ}'"; exit 1; }
             npm dist-tag rm "@extenddb/${pkg}" "$PROBE"
             echo "@extenddb/${pkg}: OIDC exchange and dist-tag write proved"
           done
