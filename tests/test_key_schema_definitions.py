@@ -12,8 +12,8 @@ Create:
 - Then the table's key schema, or the created index's, against the
   definitions: more keys than there are definitions answers ``Invalid
   KeySchema: Some index key attribute have no definition``, and a HASH and a
-  RANGE element on one name answers ``Both the Hash Key and the Range Key
-  element in the KeySchema have the same name``.
+  RANGE element on one name, in either order, answers ``Both the Hash Key and
+  the Range Key element in the KeySchema have the same name``.
 - Then a name defined twice answers ``Attribute Name is duplicated: <name>``,
   naming the name whose second definition comes first.
 - On CreateTable each key schema follows in turn, the table's, each LSI's and
@@ -133,6 +133,8 @@ UPDATE_TABLE = [
     ("same_name_before_duplicate", "g:S g:S", keys("g:HASH g:RANGE"), SAME_NAME),
     ("count_before_same_name", "g:S", keys("g:HASH g:RANGE"), INVALID),
     ("same_name", "g:S x:S", keys("g:HASH g:RANGE"), SAME_NAME),
+    ("same_name_range_first", "g:S x:S", keys("g:RANGE g:HASH"), SAME_NAME),
+    ("same_name_range_first_before_duplicate", "g:S g:S", keys("g:RANGE g:HASH"), SAME_NAME),
 ]
 
 
@@ -186,6 +188,8 @@ CREATE_TABLE = [
     ("count_before_same_name", "pk:S", keys("pk:HASH pk:RANGE"), [], [], INVALID),
     ("same_name", "pk:S x:S", keys("pk:HASH pk:RANGE"), [], [], SAME_NAME),
     ("same_name_before_duplicate", "pk:S pk:S", keys("pk:HASH pk:RANGE"), [], [], SAME_NAME),
+    ("same_name_range_first", "pk:S x:S", keys("pk:RANGE pk:HASH"), [], [], SAME_NAME),
+    ("same_name_range_first_before_duplicate", "pk:S pk:S", keys("pk:RANGE pk:HASH"), [], [], SAME_NAME),
     ("duplicate_before_table_hash_first", "pk:S sk:S sk:S", keys("sk:RANGE pk:HASH"), [], [],
      "Attribute Name is duplicated: sk"),
     ("duplicate_before_table_range_second", "pk:S sk:S sk:S", keys("pk:HASH sk:HASH"), [], [],

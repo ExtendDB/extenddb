@@ -9,9 +9,9 @@
 //!
 //! 1. A key schema with more keys than there are definitions answers
 //!    `Invalid KeySchema: Some index key attribute have no definition`.
-//! 2. A key schema whose HASH and RANGE elements name one attribute answers
-//!    `Both the Hash Key and the Range Key element in the KeySchema have the
-//!    same name`.
+//! 2. A key schema whose HASH and RANGE elements name one attribute, in
+//!    either order, answers `Both the Hash Key and the Range Key element in
+//!    the KeySchema have the same name`.
 //! 3. A name defined twice answers `Attribute Name is duplicated: <name>`,
 //!    naming the name whose second definition comes first in the list.
 //! 4. A key with no definition answers `Some index key attributes are not
@@ -31,7 +31,7 @@
 use std::collections::HashSet;
 
 use crate::error::DynamoDbError;
-use crate::types::{AttributeDefinition, KeySchemaElement, KeyType};
+use crate::types::{AttributeDefinition, KeySchemaElement};
 
 /// Rule 1's sentence.
 const KEY_SCHEMA_WITHOUT_DEFINITION: &str =
@@ -56,7 +56,7 @@ pub fn validate_definition_count(
 }
 
 /// Rule 2: refuse a two-element key schema whose HASH and RANGE elements name
-/// one attribute.
+/// one attribute, in either order.
 ///
 /// # Errors
 ///
@@ -65,10 +65,9 @@ pub fn validate_definition_count(
 pub fn validate_hash_and_range_differ(
     key_schema: &[KeySchemaElement],
 ) -> Result<(), DynamoDbError> {
-    if let [hash, range] = key_schema
-        && hash.key_type == KeyType::Hash
-        && range.key_type == KeyType::Range
-        && hash.attribute_name == range.attribute_name
+    if let [first, second] = key_schema
+        && first.key_type != second.key_type
+        && first.attribute_name == second.attribute_name
     {
         return Err(DynamoDbError::ValidationException(
             "Both the Hash Key and the Range Key element in the KeySchema have the same name"
@@ -180,7 +179,7 @@ fn listed<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ScalarAttributeType;
+    use crate::types::{KeyType, ScalarAttributeType};
 
     fn defs(names: &[&str]) -> Vec<AttributeDefinition> {
         names
@@ -240,12 +239,22 @@ mod tests {
         assert!(validate_definition_count(&ks("g", Some("r")), &defs(&["pk", "x"])).is_ok());
     }
 
+    /// A HASH and a RANGE on one name, in either order (measured 2026-11-25).
+    /// Two elements of one key type on one name get another sentence on the
+    /// service, which this rule does not give.
     #[test]
     fn a_hash_and_a_range_on_one_name_is_refused() {
-        assert_eq!(
-            message(validate_hash_and_range_differ(&ks("g", Some("g")))),
-            "Both the Hash Key and the Range Key element in the KeySchema have the same name"
-        );
+        let mut reversed = ks("g", Some("g"));
+        reversed.reverse();
+        for schema in [ks("g", Some("g")), reversed] {
+            assert_eq!(
+                message(validate_hash_and_range_differ(&schema)),
+                "Both the Hash Key and the Range Key element in the KeySchema have the same name"
+            );
+        }
+        let mut two_hash = ks("g", Some("g"));
+        two_hash[1].key_type = KeyType::Hash;
+        assert!(validate_hash_and_range_differ(&two_hash).is_ok());
         assert!(validate_hash_and_range_differ(&ks("g", Some("r"))).is_ok());
         assert!(validate_hash_and_range_differ(&ks("g", None)).is_ok());
     }
