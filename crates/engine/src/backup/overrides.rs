@@ -212,12 +212,13 @@ impl IndexOverrides {
     /// The member path of each member the model requires of an index entry
     /// (the three of an LSI entry, which a GSI entry has first) that an
     /// entry of `body` does not carry, a null being an absent member, at the
-    /// paths [`Self::check_index_names`] uses. Measured on DynamoDB in
-    /// us-east-1 on 21 Nov 2026. An entry that is not an object is left to
-    /// [`Self::parse`].
+    /// paths [`Self::check_index_names`] uses: the entries of the LSI list
+    /// first, then those of the GSI list. Measured on DynamoDB in us-east-1
+    /// on 21 Nov 2026, and the order of the two lists on 25 Nov 2026. An
+    /// entry that is not an object is left to [`Self::parse`].
     pub(super) fn missing_members(body: &Value) -> Vec<String> {
         let mut paths = Vec::new();
-        for (field, kind) in [(GSI_FIELD, "global"), (LSI_FIELD, "local")] {
+        for (field, kind) in [(LSI_FIELD, "local"), (GSI_FIELD, "global")] {
             let entries = body.get(field).and_then(Value::as_array).into_iter();
             for (n, entry) in entries.flatten().enumerate() {
                 let Some(entry) = entry.as_object() else {

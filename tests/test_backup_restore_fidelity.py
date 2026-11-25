@@ -2562,12 +2562,14 @@ def test_a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
 # entry, an SSEType outside its enum and a fraction (read as its integer
 # part) are clauses of the restore's one validation message: after the
 # TargetTableName's length text, before the backup id. A missing member is
-# `Value null`; the index override clauses come after the name's clause. An
-# empty VectorIndexOverride is no override. Measured on DynamoDB in us-east-1
-# on 21 Nov 2026, each request twice, with the caller's account; no backup
-# exists. Columns: the overrides, the TargetTableName (None for a valid one),
-# the backup id (None for one of the right shape), and the clauses in order
-# or the whole answer.
+# `Value null`, and so is a null one; the index override clauses come after
+# the name's clause, the LSI list first. An empty VectorIndexOverride is no
+# override. Measured on DynamoDB in us-east-1 on 21 Nov 2026, each request
+# twice, with the caller's account; no backup exists. The row of both index
+# override lists and the row of a null ReadCapacityUnits were measured the
+# same way on 25 Nov 2026. Columns: the overrides, the TargetTableName (None
+# for a valid one), the backup id (None for one of the right shape), and the
+# clauses in order or the whole answer.
 _NULL = "Value null at '{}' failed to satisfy constraint: Member must not be null"
 _W_NULL = _NULL.format("provisionedThroughputOverride.writeCapacityUnits")
 _R_NULL = _NULL.format("provisionedThroughputOverride.readCapacityUnits")
@@ -2616,6 +2618,10 @@ _OVERRIDE_MEMBER_ROWS = [
     ({"VectorIndexOverride": []}, None, None, _NOT_FOUND),
     ({"VectorIndexOverride": []}, "a b", None, [_PAT]),
     ({"VectorIndexOverride": []}, None, "bad", _NOT_VALID),
+    ({"GlobalSecondaryIndexOverride": [{}], "LocalSecondaryIndexOverride": [{}]}, None, None,
+     [*_LSI, *_GSI]),
+    ({"ProvisionedThroughputOverride": {"ReadCapacityUnits": None, "WriteCapacityUnits": 1}},
+     None, None, [_R_NULL]),
 ]
 
 

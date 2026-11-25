@@ -4963,11 +4963,13 @@ fn throughput_override_under_pay_per_request_is_refused() {
 /// missing or short `TargetTableName`, then one message with the model's
 /// clauses (each throughput member missing or below 1, a fraction read as
 /// its integer part, the billing mode's enum, the SSE type's enum, the
-/// name's pattern, each member an index override entry is missing), then
-/// the `BackupArn`'s id, then the PROVISIONED rule. An empty
-/// `VectorIndexOverride` is no override. Measured on DynamoDB in us-east-1
-/// on 21 Nov 2026; the `{0, 0}` row on 13 and 14 Nov 2026 (#1048). Only the
-/// type of a `SerializationException` is checked (#1012).
+/// name's pattern, each member an index override entry is missing, the LSI
+/// list first), then the `BackupArn`'s id, then the PROVISIONED rule. An
+/// empty `VectorIndexOverride` is no override. Measured on DynamoDB in
+/// us-east-1 on 21 Nov 2026; the `{0, 0}` row on 13 and 14 Nov 2026
+/// (#1048); the rows of both index override lists and of a null throughput
+/// member on 25 Nov 2026. Only the type of a `SerializationException` is
+/// checked (#1012).
 #[tokio::test]
 async fn a_restore_checks_its_members_in_the_services_order() {
     let at = |value: &str, path: &str, c: &str| {
@@ -5067,6 +5069,11 @@ async fn a_restore_checks_its_members_in_the_services_order() {
     let lsi_empty = json!({ "LocalSecondaryIndexOverride": [{}] });
     let sse_bad = json!({ "SSESpecificationOverride": { "SSEType": "BAD" } });
     let no_vector = json!({ "VectorIndexOverride": [] });
+    let both_lists = json!({ "GlobalSecondaryIndexOverride": [{}],
+        "LocalSecondaryIndexOverride": [{}] });
+    let both_nulls = [&lsi_nulls[1..], &gsi_nulls[1..]].concat();
+    let r_null_w1 = json!({ "ProvisionedThroughputOverride":
+        { "ReadCapacityUnits": null, "WriteCapacityUnits": 1 } });
     let named_pat = many(&[&pat, &gsi_nulls[2], &gsi_nulls[3]]);
     // (BackupArn, TargetTableName, overrides, answer); a null member stands
     // for an absent one.
@@ -5161,6 +5168,10 @@ async fn a_restore_checks_its_members_in_the_services_order() {
         row("x", &spaced, &sse_bad, invalid.clone()),
         row(&own, &spaced, &no_vector, one(&pat)),
         row(&bad_id, &ok, &no_vector, not_valid.clone()),
+        // The entries of the LSI list before those of the GSI list, and a
+        // null throughput member as a missing one (25 Nov 2026).
+        row(&own, &ok, &both_lists, many(&both_nulls)),
+        row(&own, &ok, &r_null_w1, one(&r_null)),
     ]);
     for (backup_arn, target, overrides, expected) in rows {
         let mut body = overrides.clone();
