@@ -2433,20 +2433,24 @@ def caller_account(dynamodb_client) -> str:
         _cleanup(dynamodb_client, None, name)
 
 
-# A BackupArn of six fields with a non-empty resource whose account field is
-# not the caller's, an empty one included, whatever the partition, the
-# service and the table segment: AccessDeniedException "Access is denied"
-# before any other check of it. Fewer fields, an empty resource or the
-# caller's own account: the shape answer, ValidationException "Invalid Backup
-# ARN". Measured on DynamoDB in us-east-1 on 22 Nov 2026 with DescribeBackup
-# for every row; with DeleteBackup for the first three, the empty account,
-# the IAM role and the `a b` segment of another account, and `x` and the
-# caller's own table ARN (21 Nov 2026); with RestoreTableFromBackup for the
-# empty account, the five fields, the empty resource and the `a b` segment of
-# another account, and the S3 ARN, another account's backup ARN, `x` and the
-# caller's own table ARN (21 Nov 2026). Each row is sent to the three
-# operations, which answered alike on every row measured on more than one.
-# `{own}` is the caller's account; no backup exists.
+# A BackupArn of six fields with a non-empty resource whose account field
+# names an account that does not exist, an empty one included, whatever the
+# partition, the service and the table segment: AccessDeniedException "Access
+# is denied" before any other check of it. Fewer fields, an empty resource or
+# the caller's own account: the shape answer, ValidationException "Invalid
+# Backup ARN". Measured on DynamoDB in us-east-1 on 22 Nov 2026 with
+# DescribeBackup for every row; with DeleteBackup for the first three, the
+# empty account, the IAM role and the `a b` segment of another account, and
+# `x` and the caller's own table ARN (21 Nov 2026); with
+# RestoreTableFromBackup for the empty account, the five fields, the empty
+# resource and the `a b` segment of another account, and the S3 ARN, another
+# account's backup ARN, `x` and the caller's own table ARN (21 Nov 2026); and
+# on 25 Nov 2026 with RestoreTableFromBackup for the us-west-2, aws-cn and
+# 300-character rows, `arn:aws` and the caller's `a b` segment, and with
+# DeleteBackup for the us-west-2 row, the caller's `a b` segment and the
+# empty resource. Each row is sent to the three operations, which answered
+# alike on every row measured on more than one. `{own}` is the caller's
+# account; no backup exists.
 _DENIED = ("AccessDeniedException", "Access is denied")
 _INVALID_ARN = ("ValidationException", "Invalid Backup ARN")
 _BACKUP_ARN_ACCOUNT_ROWS = [
