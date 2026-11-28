@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Fails when a file of the repository holds an AWS account ID that is not an
+example ID:
+
+    devtools/check-account-ids [repository root]
+    devtools/check-account-ids --selftest
+
+The check runs on the whole git work tree that holds the given directory
+(the current directory by default). It reads each file that `git ls-files
+--cached --others --exclude-standard` lists, so a new file counts before it
+is committed. It
+skips a file that is not UTF-8 text, and the data files (.sql, .json, .txt)
+under crates/*/tests/fixtures/released/ and crates/*/tests/fixtures/golden/:
+released builds and migration runs wrote these, with random account IDs.
+
+An account ID here is a run of exactly 12 digits with no letter or digit
+directly before or after it, or 12 digits in three groups of four with one
+hyphen or space between the groups. A longer number, a hex digest, a commit
+SHA and the last group of a UUID hold no account ID. An underscore is not a
+letter, so `<name>_account_<ID>` holds one.
+
+An account ID passes when it is one of these:
+  - an ID in EXAMPLE_IDS;
+  - twelve of one digit, three groups of four equal digits (the other example
+    IDs of the AWS documentation have this form), or six leading zeros;
+  - PROJECT_ACCOUNT, in a file under .github/workflows/.
+
+For each other ID the check prints the file, line and column and only the
+last four digits, so a CI log does not repeat the ID.
+
+Exit code 0: every account ID passes.
+Exit code 1: an account ID does not pass.
+Exit code 2: the check did not complete (git failed, a file could not be
+read, it found no file, or the arguments are wrong).
+
+--selftest runs the cases of SelfTest, each on a temporary git work tree.
+"""
+import contextlib
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+# 123456789012 is the example ID of the AWS documentation; the tests also use
+# 123456789013 and 210987654321. The bootstrapper generates random IDs
+# between 100000000000 and 999999999999.
+EXAMPLE_IDS = frozenset({"123456789012", "123456789013", "210987654321", "100000000000"})
+EXAMPLE_FORMS = re.compile(r"(\d)\1{11}|(\d)\2{3}(\d)\3{3}(\d)\4{3}|0{6}\d{6}")
+# The account of the roles that workflows assume through OIDC, written in two
+# halves so that the check does not find it in this file.
+PROJECT_ACCOUNT = "975306" + "274793"
+WORKFLOWS = ".github/workflows/"
+FIXTURE_DATA = re.compile(r"crates/[^/]+/tests/fixtures/(released|golden)/.*\.(sql|json|txt)")
+
+ACCOUNT_ID = re.compile(r"(?<![0-9A-Za-z])[0-9]{12}(?![0-9A-Za-z])")
+GROUPED = re.compile(r"(?<![0-9A-Za-z-])(?<![0-9] )([0-9]{4})([- ])([0-9]{4})\2([0-9]{4})(?![0-9A-Za-z-])(?! [0-9])")
+UUID = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
+def git(root: str, *args: str) -> bytes:
+    return subprocess.run(["git", "-C", root, *args], capture_output=True, check=True).stdout
+
+
+def tracked_files(top: str) -> list:
+    out = git(top, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    return sorted({os.fsdecode(p) for p in out.split(b"\0") if p})
+
+
+def read_text(root: str, path: str):
+    """The file's text, or None for a binary or non-UTF-8 file, a directory
+    (a submodule or a link to one), or a file that the work tree no longer has."""
+    try:
+        with open(os.path.join(root, path), "rb") as f:
+            data = f.read()
+        return None if b"\0" in data else data.decode("utf-8")
+    except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError):
+        return None
+
+
+def account_ids(text: str):
+    """(line, column, ID) for each account ID in the text."""
+    for number, line in enumerate(text.splitlines(), 1):
+        line = UUID.sub(lambda m: "-" * len(m.group(0)), line)
+        for m in ACCOUNT_ID.finditer(line):
+            yield number, m.start() + 1, m.group(0)
+        for m in GROUPED.finditer(line):
+            yield number, m.start() + 1, m.group(1) + m.group(3) + m.group(4)
+
+
+def passes(value: str, path: str) -> bool:
+    if value in EXAMPLE_IDS or EXAMPLE_FORMS.fullmatch(value):
+        return True
+    return value == PROJECT_ACCOUNT and path.startswith(WORKFLOWS)
+
+
+def check(root: str) -> tuple:
+    top = os.fsdecode(git(root, "rev-parse", "--show-toplevel").rstrip(b"\n"))
+    count, findings = 0, []
+    for path in tracked_files(top):
+        text = None if FIXTURE_DATA.fullmatch(path) else read_text(top, path)
+        if text is None:
+            continue
+        count += 1
+        shown = os.fsencode(path).decode("utf-8", "backslashreplace")
+        for line, column, value in account_ids(text):
+            if not passes(value, path):
+                findings.append(f"{shown}:{line}:{column}: account ID ending in {value[-4:]} is not an example ID")
+    return count, findings
+
+
+def main(argv: list) -> int:
+    if argv[1:] == ["--selftest"]:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(SelfTest)
+        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    if len(argv) > 2 or argv[1:2] and argv[1].startswith("-"):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    root = argv[1] if len(argv) == 2 else "."
+    try:
+        count, findings = check(root)
+    except subprocess.CalledProcessError as e:
+        print(f"error: git failed in {root}: {e.stderr.decode('utf-8', 'backslashreplace').strip()}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if count == 0:
+        print(f"error: {root} has no file to check", file=sys.stderr)
+        return 2
+    print(f"Files checked: {count}.")
+    if findings:
+        print("\n".join(findings))
+        what = "account ID is not an example ID" if len(findings) == 1 else "account IDs are not example IDs"
+        print(f"{len(findings)} {what}. Use an example ID such as 123456789012 or 444455556666 "
+              "(see EXAMPLE_IDS and EXAMPLE_FORMS in devtools/check-account-ids).")
+        return 1
+    print("Every account ID is an example ID.")
+    return 0
+
+
+OTHER = "246813" + "579135"  # in no list; split like PROJECT_ACCOUNT
+
+
+def write_tree(top: str, files: dict) -> None:
+    subprocess.run(["git", "init", "-q", top], check=True)
+    for path, content in files.items():
+        full = os.path.join(top, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+    git(top, "add", "-f", "-A")
+
+
+class SelfTest(unittest.TestCase):
+    def run_check(self, files: dict) -> list:
+        with tempfile.TemporaryDirectory() as top:
+            write_tree(top, files)
+            count, findings = check(top)
+            self.assertEqual(count, len([p for p in files if not FIXTURE_DATA.fullmatch(p) and p != "blob.bin"]))
+            return findings
+
+    def test_example_ids_pass(self):
+        self.assertEqual(self.run_check({"a.rs": (
+            'arn:aws:iam::123456789012:role/r "444455556666" x_account_111122223333\n'
+            '"111111111111" "222233334444" "000000000003" "210987654321"\n')}), [])
+
+    def test_another_id_fails_with_its_place_and_only_its_last_four_digits(self):
+        findings = self.run_check({"src/a.rs": f'\nlet arn = "arn:aws:iam::{OTHER}:role/r";\n'})
+        self.assertEqual(findings, ["src/a.rs:2:25: account ID ending in 9135 is not an example ID"])
+        self.assertNotIn(OTHER, "\n".join(findings))
+
+    def test_an_id_after_an_underscore_and_an_id_in_groups_count(self):
+        grouped = f"{OTHER[:4]}-{OTHER[4:8]}-{OTHER[8:]} and {OTHER[:4]} {OTHER[4:8]} {OTHER[8:]}"
+        self.assertEqual(len(self.run_check({"k.rs": f'"cui_account_{OTHER}"\n{grouped}\n'})), 3)
+
+    def test_digits_of_longer_numbers_digests_shas_and_uuids_do_not_count(self):
+        self.assertEqual(self.run_check({"a.txt": (
+            f"1{OTHER} {OTHER}9 ab{OTHER} {OTHER}ff 2026-{OTHER[:4]}-{OTHER[4:8]}-{OTHER[8:]}\n"
+            f"4111 {OTHER[:4]} {OTHER[4:8]} {OTHER[8:]} and {OTHER[:4]} {OTHER[4:8]} {OTHER[8:]} 19\n"
+            "uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9\n"
+            f"550e8400-e29b-41d4-a716-{OTHER}\n")}), [])
+
+    def test_fixture_data_is_skipped_and_fixture_scripts_are_checked(self):
+        self.assertEqual(self.run_check({
+            "crates/s/tests/fixtures/released/0.1.0/catalog.sql": f"INSERT INTO accounts VALUES ('{OTHER}');\n",
+            "crates/s/tests/fixtures/golden/0001.txt": f"{OTHER}\tdefault\n",
+        }), [])
+        self.assertEqual(len(self.run_check({
+            "crates/s/tests/fixtures/released/seed.py": f'ACCOUNT = "{OTHER}"\n',
+            "docs/tests/fixtures/released/notes.txt": f"{OTHER}\n",
+        })), 2)
+
+    def test_a_subdirectory_as_the_root_checks_the_whole_work_tree(self):
+        with tempfile.TemporaryDirectory() as top:
+            write_tree(top, {
+                "crates/s/tests/fixtures/released/0.1.0/catalog.sql": f"('{OTHER}')\n",
+                "crates/a.rs": f'"{OTHER}"\n',
+            })
+            self.assertEqual(check(os.path.join(top, "crates"))[1],
+                             ["crates/a.rs:1:2: account ID ending in 9135 is not an example ID"])
+
+    def test_the_project_account_passes_only_in_workflows(self):
+        arn = f"role-to-assume: arn:aws:iam::{PROJECT_ACCOUNT}:role/Publisher\n"
+        self.assertEqual(self.run_check({".github/workflows/release.yml": arn}), [])
+        self.assertEqual(len(self.run_check({".github/actions/a/action.yml": arn})), 1)
+
+    def test_a_binary_file_is_skipped(self):
+        self.assertEqual(self.run_check({"blob.bin": b"\0" + OTHER.encode(), "a.md": "text\n"}), [])
+
+    def test_the_command_exits_with_the_code_of_the_check(self):
+        with tempfile.TemporaryDirectory() as top, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            write_tree(top, {})
+            self.assertEqual(main(["check", top]), 2)
+            write_tree(top, {"a.rs": '"123456789012"\n'})
+            self.assertEqual(main(["check", top]), 0)
+            write_tree(top, {"b.rs": f'"{OTHER}"\n'})
+            self.assertEqual(main(["check", top]), 1)
+            self.assertEqual(main(["check", os.path.join(top, "missing")]), 2)
+            self.assertEqual(main(["check", "--root"]), 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
