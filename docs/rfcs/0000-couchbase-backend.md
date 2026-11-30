@@ -1,14 +1,23 @@
 # RFC-0000: Couchbase Storage Backend
 
-- Status: Draft (revision 6, 2026-11-26: most engineering items of revision 3
-  are implemented in the reference repository `[ref-repo]`, which no reviewer
-  can read yet, so rows 2.4, 3.5, 4.1, 4.3, 5.2 and 6.2 of the acceptance table
-  stay OPEN. Open parts remain in engineering items 1, 2, 5 and 8, item 13 is
-  blocked on the pin, and item 15 is two OPEN gaps, Gap A (visibility after a
-  commit, no code) and Gap B (the idempotency-token read after an unknown
-  outcome, fixed in the unknown-outcome arm only). The commit-point hold has no
-  item of its own: it is OPEN in row 5.2, in "DynamoDB Streams" and in item 1,
-  because its gate failed both runs; see "Engineering items of revision 3")
+- Status: Draft (revision 7, 2026-11-28: corrects two statements of
+  revisions 5 and 6 (the rule for taking over a `committing` lease, and what
+  `destroy` drops) and names three more defects of the code behind revision 6
+  that are now fixed; see "Corrections in revision 7" under "Transactions".
+  Most engineering items of
+  revision 3 are implemented in the reference repository `[ref-repo]`, which no
+  reviewer can read yet, so rows 2.4, 3.5, 4.1, 4.3, 5.2 and 6.2 of the
+  acceptance table stay OPEN. Open parts remain in engineering items 1, 2, 5
+  and 8, item 13 is blocked on the pin, and item 15 is two OPEN gaps, Gap A
+  (visibility after a commit: the three single-item commit paths now keep
+  their lease until the commit is visible, but the failure paths, a
+  post-commit failure or a timed-out visibility wait, are still open,
+  including a plain write after the 30 s `committed` lease has lapsed while
+  unstaging is still pending) and Gap B (the
+  idempotency-token read after an unknown outcome, fixed in the unknown-outcome
+  arm only). The commit-point hold has no item of its own: it is OPEN in row
+  5.2, in "DynamoDB Streams" and in item 1, because its gate failed both runs;
+  see "Engineering items of revision 3")
 - Author: @suravarjjala
 - Created: 2026-11-04
 - FCP ends: —
@@ -98,7 +107,10 @@ backend build that produced it:
   commits; see "Alignment with upstream `main`"). Its full run on 2026-11-24
   against backend `201f03f` `[ref-repo]` (the demo stack, same file exclusions): top-level
   **1,211 passed, 6 failed, 16 skipped, 1 xfail** of 1,234 collected, and
-  `tests/python/` **331 / 331** `[ref-repo]`. The six: four `aws:SourceIp` loopback cases
+  `tests/python/` **331 / 331** `[ref-repo]`; on the revision-7 fix branch,
+  **1,214 passed, 6 failed (the same six), 16 skipped, 1 xfail** and
+  **331 / 331** (see "Runs behind revision 7"). The six: four `aws:SourceIp`
+  loopback cases
   (`test_abac.py` ×3, `test_auth_integration.py` ×1) that require the server to
   see the client on 127.0.0.1, which a server behind Docker Desktop's bridge
   on the machine that ran it does not (an environment limit of that run; the
@@ -121,7 +133,12 @@ backend build that produced it:
   (see "DynamoDB Streams"); the figures once quoted for it are withdrawn as
   untraceable. Round 4 changed the lease and the fence
   afterwards; that work is on a branch of the reference repository that is
-  pushed to the private repository and not merged `[ref-repo]`.
+  pushed to the private repository and not merged `[ref-repo]`. The code
+  behind revision 7 (the takeover rule, the scoped `destroy`, the visibility
+  wait on the single-item commit paths and the other fixes named below) is
+  the fix commit `bf67ee2` `[ref-repo]`, pushed to the private repository
+  and not merged; what was run, and on which commit, is under "Testing"
+  ("Runs behind revision 7").
 - QE `[ref-repo]`: a 343-case Couchbase-specific test plan (`docs/qe/testcases.md`) run
   against a real multi-node cluster; every failure traced to code and fixed or
   filed (`docs/qe/qe-report.md`). No acknowledged write was lost in any
@@ -263,6 +280,7 @@ document in `_default._default` (see "Catalog and data migrations").
 | `t_<tid>` (tier 2) / `acct_<id>.t_<tid>` (tier 3) | per-table or per-account placement on the isolation ladder (§ "Multi-tenancy") |
 | `stream_records`, `stream_seq` | DynamoDB Streams records (and skip markers) and the per-shard sequence counters |
 | `idempotency` | `TransactWriteItems` client request tokens (10-minute retention) |
+| `reindex_queue` | keys of documents edited from the Couchbase side (written by an Eventing function), which the reindex reconciler rewrites |
 | `txn_atr` | query-service transaction records (created on first use) |
 | `txn_leases` | the per-item leases that transactions and plain writes take before writing (see "Transactions") |
 | `extenddb_migrations` | the data store's migration ledger |
@@ -279,10 +297,33 @@ this backend, from before the ledger. It is not `Uninitialized` and not
 and `migrate --yes` adopts it (the baseline body reads that document).
 `WrittenByOlderRelease` is the later state, a ledger row for migration 1
 followed by a write of a release that predates the ledger, and needs `migrate
---yes --reconverge`. `verify` is the readiness probe. `destroy` drops exactly
-the scopes, collections and indexes that the catalog and the ledgers record, by
-name from those records, never by pattern, and leaves anything else in the
-bucket alone.
+--yes --reconverge`. `verify` is the readiness probe.
+
+`destroy` drops only what the backend itself owns, and has no `--force`. It
+refuses, and drops nothing, unless the `catalog` scope exists and holds the
+catalog version document; a bucket with no catalog is refused even when it has
+a `data` scope, because nothing then records what the backend created. With a
+catalog it drops, by name: the per-table collections the catalog records; a
+per-account scope whole only when every collection in it is a recorded table
+collection, and otherwise only the recorded collections in it; the backend's
+own fixed `data` collections, from one list shared with `init` (`items`,
+the stream, idempotency, reindex-queue and transaction-record collections,
+and `txn_leases`, which the engine creates on first use); the `data` scope
+itself only when nothing else is left in it; and the `catalog` scope last,
+since it is the record a retry needs. The `catalog` scope is dropped whole,
+with no check of what else is in it: its version document is taken as proof
+that the scope is the backend's, so a collection someone else adds to
+`catalog` is dropped with it. Indexes go with their collections. The
+per-account Couchbase users the backend created for tier 3 are dropped first
+when the operator's RBAC credential is configured, and are listed in the log
+for the operator otherwise. Other scopes, and collections in `data` or in a
+per-account scope that the backend did not record, are left alone.
+Revisions 5 and 6 said that `destroy` already worked this way; the code they
+cited did not (see "Corrections in revision 7"). A matching test decides
+which indexes are the backend's (the keyspace and a generated name must both
+be its own) wherever the backend enumerates indexes by name: the descending
+twins it adds at server start and the base-index migration only touch
+indexes that pass it.
 
 ### Catalog and data migrations
 
@@ -518,8 +559,10 @@ only when the keys are aligned with the index order and does not scan an index
 in reverse ("Index pushdowns"), so the base index and every GSI and LSI index
 have a **descending twin** (`<name>_desc`, every range column `DESC`) that the
 descending statement uses; the twins are created, built and dropped with
-their siblings, `ensure_desc_twins` gives an existing deployment's indexes
-their twins at server start, the twins count in the index budget (see
+their siblings, `ensure_desc_twins` gives an existing deployment's own indexes
+their twins at server start (only indexes that pass the ownership test under
+"Bucket layout"; it no longer touches another application's `idx_*` index),
+the twins count in the index budget (see
 "Multi-tenancy"), and descending paging is in the tests
 (`tests/test_desc_paging.py`: base table, GSI, LSI and range queries across
 several pages). Measured: `EXPLAIN` of a descending Query plans on
@@ -540,7 +583,11 @@ eventual read served as strong and no mode that weakens one, so the out-of-tree
 metadata reads are strong. The engine rejects `ConsistentRead=true` on a GSI
 with DynamoDB's `ValidationException`, so the backend neither advertises nor
 exposes strong GSI reads; that index reads happen to see every committed write
-at `request_plus` is an implementation property, not a promise.
+at `request_plus` is an implementation property, not a promise. One
+observation does not fit this and is not explained: under heavy load a scan
+of a new GSI missed items whose documents already carried the index column,
+and returned them minutes later (see "Global and Local Secondary Indexes",
+engineering item 5, **OPEN**).
 
 ### Writes and conditional writes
 
@@ -555,7 +602,8 @@ jittered backoff.
 conditional write that loses every attempt to other plain writers answers
 503 `ServiceUnavailable`, which the SDKs retry, as the MongoDB backend does
 after its 50 attempts; `TransactionConflictException` is answered only when the
-item is held by a `TransactWriteItems` lease (see "Transactions"). An
+item is held by a `TransactWriteItems` lease, or by a `committing` lease that
+cannot be taken over yet (see "Transactions"). An
 unconditional `PutItem` with `ReturnValues=ALL_OLD` takes the same loop, since
 the old image must be the one the write replaced; at exhaustion it has written
 nothing and answers 503. A bare unconditional `PutItem` or `DeleteItem` with no
@@ -610,7 +658,10 @@ that left the index `CREATING`. Before its backfill the worker waits, with the
 same drain helper and the same 30 s cap as the fenced pass, for the writes
 counted before it to finish; on a timeout it warns, leaves the mark and the
 index `CREATING`, backfills nothing, and retries at the next interval (`38eeab5`
-`[ref-repo]`, round-5 branch). The 75 s is not what makes this safe: no longest
+`[ref-repo]`, round-5 branch). It clears the mark only when its drain, its
+backfill and the flip to `ACTIVE` all succeeded; a failed flip leaves the mark
+for the next interval (`bf67ee2` `[ref-repo]`, a unit test of that
+decision only). The 75 s is not what makes this safe: no longest
 in-flight time is claimed, and the wait is what a worker pass after a drain
 timeout depends on. The wait is built, not unit-tested (the helper needs a
 running engine).
@@ -632,26 +683,50 @@ than reusing key info cached earlier in its drain. A drain that times out leaves
 the index `CREATING` for the worker's pass instead of flipping it. Each
 backfilled item, and each document the reindex reconciler rewrites, is rewritten
 under the item's `plain` lease, like any plain write, and what the rewrite does
-depends on the lease it finds (`e7f94b0`, `84c30aa` `[ref-repo]`, round-5
-branch): on a `transact_write` lease it skips the item at once (the reconciler
-leaves it queued and logs it; the backfill counts it skipped); on a
-`transact_get` or `plain` lease it waits up to 10 s and then skips; on a
-`committing` lease (a committed transaction not yet visible to KV reads, or one
-whose outcome was unknown) it takes the lease over by CAS and rewrites in a
-query-service transaction, with one `replace-expect` carrying the CAS it read,
-which is the path of an escalated plain write, so a `committing` lease does not
-hold an index `CREATING`. A skipped item makes the fenced pass leave the index
-`CREATING`, and the worker retries every 30 s, so an item skipped on a
-`transact_write` lease, or on a `plain` or `transact_get` lease still held after
-10 s, keeps the index `CREATING` until a pass finds it free (the first backfill
-on the request path ignores that count, so `UpdateTable` does not fail on it).
-The takeover of a `committing` lease by a background rewrite was not exercised
-(it needs a harness that holds a commit between its commit point and its
-unstaging) and is built, not unit-tested; the unit tests cover the lease
-arithmetic only. The takeover (`replace_at_cas`) is a third commit path with
-no visibility wait, and its callers delete the lease on every outcome, a failed
-or unknown commit included, which breaks the rule that an unknown commit keeps
-its `committing` leases (Gap A, engineering item 15, **OPEN**). The counter is
+depends on the lease it finds, by the one takeover rule under "Transactions"
+(`bf67ee2` `[ref-repo]`): on a `transact_write` lease it skips the item
+at once (the reconciler leaves it queued and logs it; the backfill counts it
+skipped); on a `transact_get` or `plain` lease it waits up to 10 s and then
+skips; on a `committing` lease whose `commit_by` has not passed it waits up to
+10 s and then skips, except the first backfill on the request path, which
+skips such an item at once instead of holding `UpdateTable` for 10 s; on a
+`committed` lease, or a `committing` lease at or after its `commit_by`, it
+takes the lease over by CAS, waits up to 2 s for the item's KV image to equal
+a transactional read of it, and rewrites in a query-service transaction with
+one `replace-expect` carrying the CAS it read (`replace_at_cas`, the path of
+an escalated plain write). If the item does not settle within the 2 s, it puts
+the original lease back and skips the item. The rewrite marks its own lease
+`committing` before `COMMIT WORK` and keeps or releases it by the outcome, as
+every single-item commit does (see "Transactions"). A skipped item makes the
+fenced pass leave the index `CREATING` (`reconcile_gsi` returns an error on any
+skipped item, so the flip is not reached), and the worker retries every 30 s,
+so an item skipped on a `transact_write` lease, on a `plain` or `transact_get`
+lease still held after 10 s, or on a `committing` lease before its `commit_by`,
+keeps the index `CREATING` until a pass finds it free or past `commit_by` (the
+first backfill on the request path ignores that count and never flips, so
+`UpdateTable` does not fail on it). Measured in a probe on the three-node
+harness `[ref-repo]`, not a guarantee: with an item under a held `committing`
+lease, at the default `txtimeout` the index went `ACTIVE` about 100 to 105 s
+after `UpdateTable` returned (the worker's pass, 116 s and 118 s after the
+mark in two runs), and at a 1 s `txtimeout` 21.1 to 21.3 s after the mark, the
+`commit_by` at that timeout. Those 19 probe runs were made before the
+request-path backfill skipped such an item at once. With the skip, the
+rewritten test passed 3 of 3 at a 1 s `txtimeout` on a single node on the
+final code (`3988255` on the fix branch, whose backend and tests are the same
+as the pushed commit `bf67ee2`) `[ref-repo]`: the skip was logged about 4 ms before `UpdateTable`
+returned, with no lease wait; the call still took 10.5 to 11.6 s, all of it
+building the index (13.5 to 18 s before the skip); and the index went
+`ACTIVE` 21.1 to 21.2 s after the mark. In those 22 runs it never went
+`ACTIVE` before `commit_by`. The bound holds only while the lease resolves.
+If a `committing` lease (a commit whose outcome stayed unknown) is never
+released and the item never settles, every pass puts the lease back and
+skips, and the index stays `CREATING` until the lease's 24 h expiry. If the
+commit point is known to have passed, the lease is `committed`, and a
+`committed` lease lapses 30 s after it is written; a pass after that clears
+it with no settle and rewrites the item with a plain KV write, which, if the
+item's unstaging is still pending, Couchbase's cleanup can later overwrite
+(see "The takeover rule" and engineering item 15, Gap A (d)). Both are
+failure-path cases, not closed (engineering items 5 and 15). The counter is
 per server process; with one server per catalog it covers every writer. The
 sub-document fast path reads the same key info and refuses any attribute an
 index names, so it is covered by the same fence.
@@ -667,12 +742,14 @@ past the point where a pass that waited for nothing would have run its second
 backfill and flipped the index. While the write is held the test asserts that
 the index is still `CREATING`; it then releases the write and requires that the
 write lands with the index column, that the index goes `ACTIVE` and that a query
-on it returns the held item (`7cc900a`, round-5 branch `[ref-repo]`). Tess-2 to
-Tess-6 are runs of `tests/test_fault_hooks.py` on a `fault-hooks` build on the
-single-node demo stack (`PutItem` only), one run each; the held-write test
-passed on every one, on the earlier form of the test in Tess-2 to Tess-5 and on
-the rewritten form in Tess-6 `[ref-repo]`. Negative control (Tess-7, same stack and
-build, `[ref-repo]`): with the early return added to the one function both drain
+on it returns the held item (`7cc900a`, round-5 branch `[ref-repo]`). Five
+runs of `tests/test_fault_hooks.py` on a `fault-hooks` build on the
+single-node demo stack (`PutItem` only), one run each, passed the held-write
+test, the first four on the earlier form of the test and the fifth on the
+rewritten form `[ref-repo]`; on the revision-7 fix branch the whole file gave 10
+passed and 3 skipped, twice (see "Runs behind revision 7"). Negative control
+(same stack and build, `[ref-repo]`): with the early return added to the one
+function both drain
 waits share, so that neither the fenced pass nor the worker's pass waits, the
 rewritten test failed at "index left CREATING while a write was held: ACTIVE" in
 two of three runs, and failed once with a client read timeout that has no
@@ -681,10 +758,53 @@ once, in 8.5 s. That shows a fence with no drain fails this test. It does not
 show that a short or partial drain, or a fault in only one of the two passes, is
 caught (both were removed together), nor the multi-server case. The
 guard before the view read, the transaction guard, the reconciler change, the
-worker's drain wait, the in-flight counter and the background `committing`
-takeover are built, not unit-tested (no test touches them; the takeover is not
-exercised), with no dedicated test; the reconciler held-write test is a skipped
-stub (**OPEN**).
+worker's drain wait and the in-flight counter are built, not unit-tested (no
+test touches them), with no dedicated test; the reconciler held-write test is
+a skipped stub (**OPEN**). The background `committing` takeover has a
+`fault-hooks` test that holds a lease `committing` and requires the index to
+stay `CREATING` until `commit_by` (the probe figures above); its rewritten
+form, which polls for `ACTIVE` instead of checking once after a fixed sleep,
+passed 3 of 3 at a 1 s `txtimeout` on the final code (single node; the test is
+skipped at other timeouts).
+
+`tests/test_gsi_fence.py` is not a clean pass. It failed 3 times in about 83
+runs at commits of the revision-7 fix branch, each time while another heavy
+job loaded the same machine: once with 33,727 of 133,727 items missing from
+the `ACTIVE` index, once with the failure text lost, and once in a diagnostic
+under deliberate heavy load (two write loops, CPU and disk load), where it
+failed 1 of 40 runs. 50 runs at four commits under lighter load, including
+three parallel write loops, passed, and 20 runs at an older commit under the
+diagnostic's heavy load passed; 1 failure in 40 against 0 in 20 is not a
+different rate at these counts `[ref-repo]`.
+
+No fence race was observed. In the diagnostic's failure, 243 of 100,243 items
+(one contiguous run from one of the four writers) were absent from the index
+scan that the test runs when the index goes `ACTIVE`. Every one of them
+already carried the index column in KV, the catalog said `ACTIVE`, and a
+`request_plus` SQL++ count through the index and a `Query` on the index a few
+minutes later both returned all 100,243. A fence race would leave the column
+absent, and on at most one in-flight item per writer, so the failure does not
+fit one. What it shows is a scan, which the backend runs at `request_plus`
+(see "Consistency" under "Reads: GetItem, Query, Scan"), that missed items whose documents
+already carried the column. The cause is **OPEN**: either the indexer's
+visibility lagged, or the consistency the backend asks for is not what the
+query path applied. The failure coincided with heavy load on the machine;
+that is not shown to be its cause. The first failure (33,727 missing, a
+quarter of the items) is unexplained; nothing was kept from it to check
+whether those items carried the column. Both questions are in engineering
+item 5, and row 2.4 stays OPEN for them as well as for the reference
+repository. I do not claim the fence is race-free.
+
+One question about the fence is open and untested, from reading the code
+only: the backfill finds items by a SQL++ scan, so an insert still staged
+under a lease is not seen and is not counted as skipped. After a clean commit
+this cannot hold the flip early, because the writer's in-flight guard is
+held until its visibility wait ends, and a successful `COMMIT WORK` has
+unstaged the insert by then. After a post-commit failure or a visibility wait
+that timed out, the guard drops while the insert may still be staged, so the
+fenced pass could flip the index `ACTIVE` without it; the item would then be
+missing from scans of the new index until the worker's pass about 75 to 105 s
+later re-scans and backfills it (engineering item 5).
 
 `index_num_replicas` sets `num_replica` on every index the backend creates,
 failing closed when the cluster has too few index nodes. Multi-part RANGE keys
@@ -732,38 +852,122 @@ stale "no transactions here" view.
   64 bytes, under Couchbase's 246-byte key limit whatever the item key. It is
   taken with a KV insert (fail-if-exists, which is the whole mechanism) and
   carries `id` (a per-request id), `op` (`transact_write`, `transact_get`,
-  `plain`, or `committing`) and `exp` (wall-clock milliseconds, compared on
-  every server that reads it; the native expiry is the backstop). A lease is
-  three KV operations around a write: the insert, a get that reads it back with
-  its CAS, and a remove by that CAS, which checks the owner `id` first. Every
-  lease insert, replace and remove carries the backend's `durability`
-  (`majority` by default), so a lease is not lost in a failover unless the
-  operator turned durability off. The native expiry is 10 s for a transaction's
-  lease (renewed), 30 s for a plain KV write's, `txtimeout` plus 20 s for a
-  plain write that runs as a query-service transaction, and 24 h for
-  `committing`.
+  `plain`, `committing` or `committed`), `exp` (wall-clock milliseconds,
+  compared on every server that reads it; the native expiry is the backstop),
+  on a `committing` lease `commit_by` (below), and, when the request has a
+  `ClientRequestToken`, `tok`, the SHA-256 of the account and the token (the
+  token itself is not stored). A lease is three KV operations around a write:
+  the insert, a get that reads it back with its CAS, and a remove by that CAS,
+  which checks the owner `id` first. Every lease insert, replace and remove
+  carries the backend's `durability` (`majority` by default), so a lease is
+  not lost in a failover unless the operator turned durability off. The native
+  expiry is 10 s for a transaction's lease (renewed), 30 s for a plain KV
+  write's, `txtimeout` plus 20 s when taken for a plain write that runs as a
+  query-service transaction (an upper bound: while the transaction runs the
+  lease is renewed every 3.3 s to 10 s past the renewal, so after the first
+  renewal it lapses 10 s after the last one), 24 h for `committing` and
+  30 s (the 15 s visibility bound plus 15 s) for `committed`. A taker that
+  puts a lease back after a failed settle restores it as it was, so that does
+  not extend its expiry.
+- **The takeover rule.** A `committing` lease is written just before `COMMIT
+  WORK`, so it can mean "the commit may still be in flight" as well as
+  "committed, not yet visible to KV reads". It carries `commit_by` = the
+  instant it was marked + `txtimeout` + 15 s (the HTTP slack the backend
+  allows a `COMMIT WORK` the query service is still finishing) + 5 s, which is
+  50 s after the mark at the default `txtimeout`. A `committed` lease is
+  written only once the commit point is known to have passed (`COMMIT WORK`
+  returned success, or the token proves it) while the bodies are not yet
+  visible to KV reads. One rule, used by every taker (a `TransactWriteItems`,
+  a plain write, a background rewrite): a `committed` lease may be taken over
+  at once; a `committing` lease only at or after its `commit_by`; no other
+  live lease ever (`takeover_allowed`, `bf67ee2` `[ref-repo]`). Before
+  `commit_by` a `committing` lease is waited on like any live lease. A taker
+  that takes a lease over by CAS then waits up to 2 s for the item's KV image
+  to equal a transactional read of it (the commit unstaged), and decides only
+  from that image; if it does not settle, the taker puts the original lease
+  back and gives up (a `TransactWriteItems` cancels with `TransactionConflict`
+  on that item, a plain write answers 503 with nothing written, a background
+  rewrite skips the item). `TransactGetItems` never takes a lease over. Two
+  assumptions carry the rule, and neither is checked against Couchbase's
+  documentation: (A1) the query service does not pass a transaction's commit
+  point later than `txtimeout` after `BEGIN WORK` plus the 15 s slack; (A2)
+  the clocks involved, the ExtendDB server's (which writes `commit_by` and
+  compares it) and the query node's (which times `txtimeout`), differ by less
+  than the 5 s margin. No run has held a `COMMIT WORK` past `commit_by`, so
+  what happens if A1 fails is not tested (engineering item 1). The rule
+  trades availability for that safety: until `commit_by` (50 s at the default
+  `txtimeout`) a `TransactWriteItems` on the item cancels after 2 s and a
+  plain write answers `TransactionConflictException` after 10 s. If the
+  commit point passed but the item does not settle (its unstaging stuck, for
+  example after a node failure), every taker's settle fails (503 for a plain
+  write, a skip for a background rewrite) only while the lease is live. In
+  that case the lease is `committed` (written after a post-commit failure, a
+  visibility wait that reached 15 s, or an unknown outcome that the token
+  resolved as committed), and a `committed` lease lapses 30 s after it is
+  written, which is 30 s after `COMMIT WORK` answered on the post-commit
+  arm and 45 s after it on the timed-out-wait arm. Once it has lapsed, the
+  next plain write or background rewrite clears it with no settle and takes a
+  fresh `plain` lease; on a table without a stream the write is then a plain
+  KV write. If the item's unstaging is still pending at that moment, that
+  write lands on a document that still carries the committed transaction's
+  staged mutation (a non-transactional write during a transaction, which
+  Couchbase's transactions documentation says can be overwritten by the
+  transaction's updates), and the cleanup that later completes the unstaging
+  can overwrite it: an acknowledged write could be lost. A `committing` lease whose outcome
+  stays unknown is cleared the same way at its 24 h expiry. This is **OPEN**
+  (engineering item 15, Gap A (d)): it needs unstaging that stays incomplete
+  for more than 30 s after the lease is marked `committed`, and no run has produced that
+  state. A three-node probe (fault-hooks image, `commit.postcommit` injection) showed
+  the lapse itself: the `committed` markers, those on `ConditionCheck` items included,
+  expired after 30 s; a `PutItem` 2 s later took the marker over and ran as a query
+  transaction, and a `PutItem` 32 s later was a plain KV write with no wait for
+  unstaging. It could not reach a lost write, because every existing fault hook injects
+  after a finished `COMMIT`, so no document was still staged. A hook that holds a
+  document staged would be needed.
 - A **`TransactWriteItems`** takes a lease on every target item, including
-  `ConditionCheck` items and keys that do not exist yet, in sorted order, within
-  2 s (past it the transaction answers `TransactionCanceledException` with
-  `TransactionConflict` on the items it could not lease), stages its writes, and
+  `ConditionCheck` items and keys that do not exist yet, in sorted order, and
+  stages its writes. A live foreign `transact_write` lease cancels it at once;
+  a `plain` or `transact_get` lease, or a `committing` lease before its
+  `commit_by`, is waited on for up to 2 s. A cancellation names only the
+  contended item: `TransactionConflict` at that action and `None` at every
+  other, in input order, as DynamoDB does. A request with a
+  `ClientRequestToken` waits on a lease only when the lease's `tok` is its own
+  (a concurrent retry of the same request); any other holder is a conflict. It
   renews every lease every 3.3 s by a CAS replace from its own task. Before
   `COMMIT WORK` it verifies by CAS that it still owns every lease; a lease it
-  lost (a renewal failed, or expired) makes it `ROLLBACK WORK` and answer the
-  same cancellation, so nothing it staged reaches a document while anything else
-  may be writing. Then it rewrites its leases to `op = "committing"` by CAS and
-  sends `COMMIT WORK`. Couchbase's commit is eventually consistent for KV
-  readers: `COMMIT WORK` can return before every document is unstaged. For every
-  CAS-pinned action (a replace or delete that carries the CAS it read) the
-  backend deletes the `committing` leases, and answers success, only after a KV
-  read of the written document shows the committed body, or its absence for a
-  delete, within 15 s `[ref-repo]`. Past 15 s the success is still answered and
-  the leases stay `committing` until the next writer ends them (below). An
-  action that does not pin a document by CAS (an unconditional `Put`, a `Put`
-  that only requires the key to be absent, an unconditional `Delete`, a
-  `ConditionCheck`) gets no such wait, so a transaction made only of those
-  deletes its leases when `COMMIT WORK` returns: that gap is Gap A, **OPEN**
-  (engineering item 15). Every lease delete is a CAS remove that checks the
-  owner id first.
+  lost (a renewal failed, or expired) makes it `ROLLBACK WORK` and answer a
+  cancellation, so nothing it staged reaches a document while any other
+  ExtendDB writer holds the item's lease. Where no contended item is known (a
+  lease lost at that check, a failed `COMMIT WORK`, or an exhausted attempt
+  budget), that cancellation marks every action `TransactionConflict`. Then it
+  rewrites its leases to `committing` with `commit_by` by CAS and sends
+  `COMMIT WORK`. A successful `COMMIT WORK` answers only after every
+  document's unstaging write has succeeded; an unstaging failure after the
+  commit point is reported as a post-commit failure (Couchbase error 17018).
+  This rests on reading the source of the transaction library the query
+  service uses, and on the assumption that the query service's `COMMIT WORK`
+  answers only after that library's commit callback; it was not verified at
+  the query service itself and is not taken from Couchbase documentation. It
+  is consistent with every probe below (among them 800 single-node rounds of
+  a `ConditionCheck` followed at once by a `PutItem` on the same item, with
+  no lost write, and 2,400 rounds of the same on the three-node harness at
+  `durability = majority`, plain and stream-enabled tables, sequential,
+  concurrent and hammer modes, with no lost acknowledged write and no commit
+  visibility wait that read a document twice; engineering item 15). After a successful
+  `COMMIT WORK` the backend deletes the leases, and answers success, only
+  after a KV read of every staged document (a put, a create, a replace, a
+  delete, and the idempotency token) shows the committed body, or its absence
+  for a delete, within 15 s; that read is therefore a check, not the guard.
+  Past 15 s the success is still answered and the leases are rewritten
+  `committed`. On a post-commit failure the leases are rewritten `committed`
+  and success is answered at once, with no visibility wait (Gap A, engineering item 15). A
+  `ConditionCheck` restages its identical image, so no body comparison can
+  show it unstaged; on a successful commit it is unstaged before the leases
+  go, and after a post-commit failure or a timed-out wait its lease is
+  `committed` like the others (Gap A, engineering item 15).
+  The whole request, leases included, runs detached from the client
+  connection, so a client that drops the request does not strand its leases.
+  Every lease delete is a CAS remove that checks the owner id first.
 - A **plain write** (`PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`)
   takes the same lease with `op = "plain"` before it writes and deletes it
   after; a bare `PutItem` becomes lease insert, KV write, lease get, lease
@@ -772,22 +976,26 @@ stale "no transactions here" view.
   transaction holds the item; a `transact_get` or `plain` lease is retried with
   jittered backoff until the 10 s deadline (there is no attempt count on the
   lease wait; the 64 attempts belong to the CAS loops), and the write answers 503
-  at its end; a `committing` lease (a committed transaction not yet visible to
-  KV reads, or one whose outcome was unknown) is taken over by CAS, and the
-  write runs as a query-service transaction, which Couchbase orders after the
-  committed one, holding the lease across it. That escalated write, and every
-  single-item write on a stream-enabled table, commits through `COMMIT WORK` and
-  deletes its lease when it returns, with no wait for the commit to be visible
-  to KV reads, and so does a background rewrite (the GSI backfill or the
-  reindex reconciler) that took a `committing` lease over (`replace_at_cas`):
-  that is Gap A (engineering item 15, **OPEN**), so the next plain write is an
-  ordinary one only once that commit is visible.
-- A **transaction** that meets a `committing` lease does not cancel: a
-  `TransactWriteItems` takes the lease over by CAS; a `TransactGetItems` waits on
-  it for 2 s of its 5 s (the committing cut), then reads that key inside a
-  throwaway query transaction, which sees the committed version, and repeats the
-  whole read until two passes agree, all inside the same 5 s (see
-  "TransactGetItems").
+  at its end; a `committing` lease before its `commit_by` is waited on the
+  same way, and at the 10 s deadline the write answers
+  `TransactionConflictException`, since a transaction is ongoing for the item;
+  a `committed` lease, or a `committing` lease at or after its `commit_by`, is
+  taken over by the rule above, and the write runs as a query-service
+  transaction, which Couchbase orders after the committed one, holding the
+  lease across it. That escalated write, and every single-item write on a
+  stream-enabled table, marks its own lease `committing` with `commit_by`
+  before `COMMIT WORK` and, when it returns, releases the lease only on a
+  definite "not committed" or on a commit that a KV read shows within 15 s;
+  it rewrites the lease `committed` on a commit that is not yet visible, and
+  leaves it `committing` when the outcome is unknown. A background rewrite
+  that took a lease over (`replace_at_cas`) follows the same table
+  (`bf67ee2` `[ref-repo]`).
+- A **`TransactGetItems`** that meets a `committing` or `committed` lease does
+  not take it over: it waits on it for 2 s of its 5 s (the committing cut),
+  then reads that key inside a throwaway query transaction, which sees the
+  latest committed version (before a still-running commit reaches its commit
+  point, that is the version before it), and repeats the whole read until two
+  passes agree, all inside the same 5 s (see "TransactGetItems").
 - **A lease is a bound, not a fence.** A plain write finishes well inside its
   lease in normal operation, and a transaction checks its own leases by CAS
   before it commits, but nothing re-checks a plain write's lease between taking
@@ -804,28 +1012,87 @@ stale "no transactions here" view.
   A `TransactWriteItems` that cannot take its leases, whose condition fails,
   that rolls back, whose lease is lost, or whose `txtimeout` expires before the
   commit point deletes the leases it holds before it answers, so a plain write
-  after it is not refused until the 10 s expiry. A commit that is not yet visible
-  to KV reads, and a commit whose outcome is unknown, deliberately keep their
-  `committing` leases, so the next writer orders itself after a transaction that
-  may have applied. Single-item writes that run as a transaction (escalated
-  writes, stream-enabled tables, background takeovers) delete their lease on
-  every outcome, an unknown one included (Gap A, **OPEN**). A request abandoned
-  by its client mid-transaction is not
-  covered by a release; the native expiry (10 s, or 24 h for `committing`) is the
-  backstop, and whether the server detaches the request from the connection is
-  not checked.
+  after it is not refused until the 10 s expiry. A commit that is not yet
+  visible to KV reads keeps its leases as `committed`, and a commit whose
+  outcome is unknown keeps them `committing`, so the next writer orders itself
+  after a transaction that may have applied, for as long as the lease is live
+  (30 s for `committed`, 24 h for `committing`; what follows a lapse is under
+  "The takeover rule"). Single-item writes that run as a
+  transaction (escalated writes, stream-enabled tables, background takeovers)
+  follow the same rule. A request abandoned by its client mid-transaction
+  still releases its leases, because the request runs detached; a panic
+  inside the detached section skips the release, and the native expiry (10 s,
+  or 24 h for `committing`) is the backstop.
 
 The outcomes for one key, both orders:
 
 | First | Second | Outcome |
 |---|---|---|
 | `TransactWriteItems` holds the lease | `PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem` on it | the plain write answers `TransactionConflictException`; the transaction commits |
-| `TransactWriteItems` is committed but not yet visible to KV readers (or its node failed before it unstaged) | a plain write on it | the plain write finds the `committing` lease, takes it over by CAS, runs as a transaction ordered after the committed one, and succeeds |
-| `TransactWriteItems` is committed but not yet visible to KV readers | a second `TransactWriteItems` on the item | the second takes the `committing` lease over by CAS and stages against the committed image |
+| `TransactWriteItems` has marked its leases `committing` and sent `COMMIT WORK`, and `commit_by` has not passed (the commit may still be in flight, or its outcome is unknown) | a plain write on it | the plain write waits on the lease; if `commit_by` passes within its 10 s it takes the lease over as below, otherwise it answers `TransactionConflictException` |
+| `TransactWriteItems` is committed but not yet visible to KV readers (lease `committed`), or its `committing` lease is past `commit_by` | a plain write on it | the plain write takes the lease over by CAS, waits up to 2 s for the item to settle, runs as a transaction ordered after the committed one, and succeeds; if the item does not settle it puts the lease back and answers 503 with nothing written |
+| `TransactWriteItems` committed, its unstaging still pending (after a node failure), and its `committed` lease has lapsed (30 s after it was written) | a plain write on it, table without a stream | the plain write clears the lapsed lease with no settle, takes a fresh lease and makes a plain KV write, which succeeds; the cleanup that completes the unstaging can then overwrite it (**OPEN**, Gap A (d), engineering item 15) |
+| `TransactWriteItems` has marked its leases `committing`, before `commit_by` | a second `TransactWriteItems` on the item | the second waits up to 2 s and then answers `TransactionCanceledException` with `TransactionConflict` on that item only |
+| `TransactWriteItems` is committed but not yet visible to KV readers (lease `committed`), or past `commit_by` | a second `TransactWriteItems` on the item | the second takes the lease over by CAS, waits for the item to settle, and stages against the committed image |
 | `PutItem` holds the lease | `TransactWriteItems` on the item | the transaction retries its lease for up to 2 s (the plain write holds it for milliseconds), then stages against the new image |
 | `PutItem` commits | `TransactWriteItems` on the item | the transaction reads the new image, evaluates its conditions against it, commits |
-| `TransactWriteItems` holds the lease | a second `TransactWriteItems` on it | the second fails to take the lease within 2 s and answers `TransactionCanceledException` with `TransactionConflict` on that item |
-| `TransactWriteItems` creates a key that does not exist | a `PutItem` of that key | the key's lease was taken before the insert was staged, so the `PutItem` answers `TransactionConflictException`; the staged insert's invisibility to plain actors never matters because no ExtendDB writer writes without the lease, the background writers included (the GSI backfill and the reindex reconciler rewrite under the item's lease, see "Global and Local Secondary Indexes"); the exceptions are a write from the Couchbase side, through SQL++, Eventing, Mobile or XDCR, which takes no lease and, made while a transaction is in progress, can interfere with the transaction's updates or be overwritten by them (Couchbase's transactions documentation, above), and a plain write stalled past its lease, which is the bound described above |
+| `TransactWriteItems` holds the lease | a second `TransactWriteItems` on it | the second does not wait: it releases the leases it holds and answers `TransactionCanceledException` with `TransactionConflict` on that item and `None` on the others (unless both carry the same `ClientRequestToken`, when the second waits for the first) |
+| `TransactWriteItems` creates a key that does not exist | a `PutItem` of that key | the key's lease was taken before the insert was staged, so the `PutItem` answers `TransactionConflictException`; the staged insert's invisibility to plain actors never matters because no ExtendDB writer writes without the lease, the background writers included (the GSI backfill and the reindex reconciler rewrite under the item's lease, see "Global and Local Secondary Indexes"); the exceptions are a write from the Couchbase side, through SQL++, Eventing, Mobile or XDCR, which takes no lease and, made while a transaction is in progress, can interfere with the transaction's updates or be overwritten by them (Couchbase's transactions documentation, above), a plain write stalled past its lease, which is the bound described above, and a plain write after a `committed` lease has lapsed while unstaging is still pending (see "The takeover rule"; **OPEN**, Gap A (d)) |
+
+**Corrections in revision 7.** Two statements of revisions 5 and 6 were
+wrong, and the text above and "Bucket layout" replace them. Three more defects
+were in the code behind revision 6 and are fixed in the revision-7 code.
+
+1. *The takeover rule.* Revisions 5 and 6 said that any writer that meets a
+   `committing` lease takes it over at once. In the reference code that rule
+   let a second `TransactWriteItems` take over the leases of a first one whose
+   `COMMIT WORK` had not yet reached its commit point. On a three-node cluster
+   (data, index and query on each node, bucket with one replica, `durability
+   = majority`, Couchbase Server 8.0.0) the upstream test
+   `tests/test_transact_absent_item_isolation.py` failed 4 of its 5 tests on
+   every one of 5 runs, and a two-transaction driver saw 34 to 40 of 40 rounds
+   in which both transactions committed (write skew between a `ConditionCheck`
+   of an absent item and a `Put`); on a single node it saw 0. The likely
+   cause, which the change addresses, is that takeover rule: a read by the
+   second transaction could still see the state before the first one's
+   commit. We found no defect in Couchbase; the defect was the backend's
+   lease rule. With the rule above (`bf67ee2` `[ref-repo]`) the same
+   three-node configuration gave 0 rounds in which both committed (240 rounds
+   of the plain-table driver and 240 of the stream-table one), and the
+   upstream test passed 10 of 10 runs. The fix is time-based: it rests on the
+   assumptions A1 and A2 above, and no run has held a `COMMIT WORK` past its
+   `commit_by`, so that case is not tested. The revision-7 code also makes a
+   lease conflict's cancellation reasons name only the contended item; in the
+   code behind revision 6 a lease conflict marked every action, and one path
+   could return a single reason whatever the number of actions.
+2. *`destroy`.* Revisions 5 and 6 said that `destroy` drops only what the
+   catalog records. That described the intended behaviour, not the reference
+   code then (`f4f293d` `[ref-repo]`). That code refused only when a
+   `catalog` scope was present with no version document and was not
+   half-built (a `catalog` scope with an empty `settings` collection counted
+   as half-built and was dropped). Otherwise it dropped every per-account
+   scope the catalog recorded, whole, whatever it held, and then dropped the
+   `data` scope whole, whatever it held, foreign collections included, on
+   every `destroy`: with a correctly initialised catalog, with a half-built
+   one, and with no `catalog` scope at all. "Bucket layout" now states what `destroy` does in the
+   revision-7 code, including that it still drops the `catalog` scope whole;
+   the code was run on throwaway buckets (see "Runs behind revision 7").
+3. *Also defective in the code behind revision 6, fixed in `bf67ee2`
+   `[ref-repo]`.* (a) A restore target was written `ACTIVE` before its copy
+   started, and the restore's later patches and its cleanup found the table
+   by name; the target is now born `CREATING` and acted on by table id (see
+   "Backup and restore"). (b) The stream reader could stall forever: after
+   more than 64 consecutive aged sequence numbers with no record and no skip
+   marker, every poll re-probed the same numbers and returned nothing, so
+   revision 6's "resolves them over several polls" was not true of that code
+   (see "DynamoDB Streams"). (c) The descending twins were created for any
+   `idx_*` index in the bucket, other applications' included, at every server
+   start; they are now made only for the backend's own indexes.
+
+The reference implementation is pre-release and private. Revision 5's PR
+description put the commit-point hold under engineering item 13; revision 6
+already corrected that, and the hold is reported under row 5.2, "DynamoDB
+Streams" and item 1.
 
 **TransactGetItems.** SQL++ transactions run at read committed with a monotonic
 atomic view, which does not by itself make a multi-item read serializable. The
@@ -845,13 +1112,20 @@ than failing, and goes in the differences document). The read has one deadline
 of 5 s, taken before its first lease, for acquiring the leases and for the
 agreement passes together, plus an allowance of 3 s for one pass already running
 (an estimate, not measured), so the read ends within 8 s of its first lease, 2 s
-inside the 10 s lease; the leases are not renewed. Within the deadline it waits
+inside the 10 s lease. Since revision 7 the read also renews its leases while
+its passes run, bounds each pass at the 3 s allowance (a pass that overruns
+cancels the read with `TransactionConflict`, never a torn result), and after
+its last pass checks that every lease is still its own and live, cancelling
+the read if one is not (`bf67ee2` `[ref-repo]`; revision 6 said the
+leases were not renewed). Within the deadline it waits
 on a `transact_write` lease or on another `transact_get` lease, and then answers
-`TransactionCanceledException` with `TransactionConflict`, as DynamoDB cancels a
-read that meets an ongoing transaction. A key whose lease is `committing` is
+`TransactionCanceledException` with `TransactionConflict` on the contended
+item, as DynamoDB cancels a read that meets an ongoing transaction. A key
+whose lease is `committing` or `committed` is
 waited on for the deadline minus the 3 s allowance, that is 2 s from the start
 (the committing cut), and is then read inside a throwaway query transaction,
-which sees the committed version; the whole set is read again until two passes
+which sees the latest committed version (the version before a commit that has
+not yet reached its commit point); the whole set is read again until two passes
 agree, all inside the same 5 s deadline. The deadline is checked before each
 pass, and once it has passed the read is cancelled the same way. Every return
 path of the section that holds the leases deletes them, and the section runs
@@ -865,8 +1139,11 @@ WORK` without a token, then a `TransactGetItems` that must return the committed
 value): it passed on a `fault-hooks` build on the single-node demo stack in
 2.03 s (the whole test, against a 4 s bound), and with the cut reverted to the
 deadline it failed in both runs after about 5.3 s with `TransactionConflict`,
-the old behaviour (Tess-8, `[ref-repo]`). On a very slow cluster a pass over 100 keys could still
-outlast the 3 s allowance and the lease; that is not measured. A `ConditionCheck`
+the old behaviour `[ref-repo]`. A `fault-hooks` test that holds the read
+between two of its key reads while a writer commits (the torn-pair case)
+passed on the revision-7 fix branch `[ref-repo]`. On a very slow cluster a pass over
+100 keys can outlast the 3 s allowance; the read is then cancelled rather than
+answered, and how often that happens is not measured. A `ConditionCheck`
 item in `TransactWriteItems` is leased like every other target, so a plain write
 to it between the check and the commit meets the lease and is refused.
 
@@ -903,10 +1180,12 @@ its in-transaction token create then meets `Exists`, which retries until its
 `TransactionConflict` instead of a replay. That is from the code, not a run. The
 writes are not applied twice, provided a query transaction's insert sees a
 committed, not yet unstaged, token as existing, which is not tested. If the
-token is there with the request's fingerprint, the backend waits for the
-written documents to be visible to KV reads, but only for the CAS-pinned actions
-(Gap A: the other actions get no wait; see "Plain writes and transactions on one
-document"), and answers success; otherwise it answers 500
+token is there with the request's fingerprint, the backend waits for every
+staged document to be visible to KV reads and then deletes the leases, or
+rewrites them `committed` when that wait fails or the request has a
+`ConditionCheck` (whose identical restaged image no comparison can show
+unstaged; Gap A, see "Plain writes and transactions on one document"), and
+answers success; otherwise it answers 500
 `InternalServerError` ("commit outcome unknown, not retried") with the query
 service's error in the server log and leaves the leases `committing`, so the
 next writer orders itself after the transaction if it did commit. A client
@@ -995,8 +1274,17 @@ by **reading the number's record by key inside a query-service transaction**
 committed version as soon as the transaction record says committed, whatever
 the state of unstaging or of a node that has not been failed over. If that
 read finds the record, it is delivered; if it finds nothing, the number is
-skipped; if the read fails, the stop stays. A call makes at most 64 such reads;
-a shard with more open gaps resolves them over several polls. Couchbase gives
+skipped; if the read fails, the stop stays. A call makes at most 64 such reads
+and records how far the numbers it probed were empty, so the next call
+continues after them; a shard with more open gaps resolves them over several
+polls. The code behind revision 6 did not record that, so after more than 64
+consecutive empty aged numbers every poll re-probed the same ones and the
+reader stalled (see "Corrections in revision 7"); `tests/test_stream_trim.py`
+`[ref-repo]` covers the fix. One consequence is a difference from DynamoDB:
+an iterator below the trimmed horizon (records and skip markers older than
+the 24-hour retention are deleted) moves forward silently over the trimmed
+numbers, where DynamoDB answers `TrimmedDataAccessException`; it belongs in
+the differences document. Couchbase gives
 no bound on cleanup after a node failure, so no age alone resolves a number.
 The iterator only ever moves over the contiguous resolved prefix, so a record
 that commits late is still delivered, exactly once, and `LATEST` and
@@ -1045,29 +1333,47 @@ reader's transactional path ran. This is **OPEN** and is not a pass.
 
 The reviewer asked for a gate on a state seen after the freeze begins: a KV get
 misses a filler record that a transactional read by key returns. That state
-has not been observed on the version tested: on Couchbase 8.0.4, single node,
-two probes (Pip, Quin) found no staged state observable from outside a
+has not been observed in any probe: on the single-node demo stack,
+two probes found no staged state observable from outside a
 transaction `[ref-repo]` (see engineering item 15), so no KV-miss,
-transactional-hit state has been seen to gate on. A harness that lands the
+transactional-hit state has been seen to gate on. A later probe on the
+three-node harness (Couchbase 8.0.0, `durability = majority`) did see a
+partial state, but only during unstaging, before the writer's call returned
+(see engineering item 15); it did not take a transactional read at that
+instant, so it does not meet the gate either. A harness that lands the
 freeze between the commit point and unstaging is still owed. The record counts
 quoted in revision 4 could not be traced to a run and are withdrawn.
 
 **Single-item writes on a stream-enabled table** take the item's lease like a
 write on any table (see "Plain writes and transactions on one document") and
 then run as a query-service transaction, so the lease's expiry is `txtimeout`
-plus the HTTP slack plus 5 s rather than the 30 s of a single KV write. Two that
+plus the HTTP slack plus 5 s rather than the 30 s of a single KV write (an
+upper bound: it is renewed while the transaction runs, to 10 s past each
+renewal). Two that
 meet on one key do not meet at the document: the second waits on the first's
 lease, retrying within the 10 s bound, and writes after the first has released
 it, so both succeed, which is what
 `test_racing_puts_on_a_stream_table_all_succeed` expects, and at the end of the
-bound the write answers 503. The paths that can still conflict at the document
-are a writer that takes no lease (a write from the Couchbase side), a holder
-stalled past its lease (the bound described above), and a second write that
-starts after the first's `COMMIT WORK` returned and before its commit is visible
-(Gap A, **OPEN**); between ExtendDB's own lease-holding writers no other is
-known. `TransactionConflictException` is answered only
-when the lease says `transact_write`, which is how a write tells a transaction
-from another single-item write. The shard counter is a plain atomic
+bound the write answers 503. The first write marks its lease `committing`
+before its `COMMIT WORK` and releases it only once the commit is visible to a
+KV read (or rewrites it `committed`, or keeps it `committing` on an unknown
+outcome), so a second write no longer starts between the first's `COMMIT
+WORK` and the visibility of its commit; revision 6 listed that path under
+Gap A. The paths that can still conflict at the document are a writer that
+takes no lease (a write from the Couchbase side) and a holder stalled past
+its lease (the bound described above). Between ExtendDB's own lease-holding
+writers no other is known after a successful commit; after a post-commit
+failure or a visibility wait that timed out, the next writer within the
+`committed` lease's 30 s takes it over and orders itself after the committed
+transaction through Couchbase's own conflict check, which is not tested; a
+writer after those 30 s no longer orders itself after the transaction, and
+on a table without a stream, if the unstaging is still pending then, its KV
+write can be overwritten by cleanup (Gap A (b) and (d), engineering item 15,
+both **OPEN**). `TransactionConflictException` is answered when
+the lease says `transact_write`, which is how a write tells a transaction
+from another single-item write, and when a `committing` lease is still
+before its `commit_by` at the end of the 10 s bound (a commit whose outcome
+is unknown). The shard counter is a plain atomic
 increment, so writers of different keys do not contend on it.
 
 `GetRecords` paginates on `idx_stream_shard_seq`; a 24-hour retention is
@@ -1098,7 +1404,7 @@ with principal and resource tags, `LeadingKeys` fine-grained access, permission
 boundaries, AssumeRole sessions) is upstream's; the backend persists the
 primitives.
 
-**Secrets.** The backend uses `main`'s code and nothing of its own: access-key
+**Secrets.** The in-tree backend uses `main`'s code and nothing of its own: access-key
 secrets are encrypted through `extenddb_storage::secret_cipher` on aws-lc-rs
 (ADR-0026), under the server's `SecretKeys` built at startup through
 `server_components::load_secret_keys`, either the catalog key or the active DEK
@@ -1110,8 +1416,20 @@ and supports `[auth.encryption] key_file` for a KEK outside the bucket, which
 is the recommended production setting since a bucket backup must not contain
 the key that decrypts its access keys. The out-of-tree `aes-gcm` dependency and
 the `EXTENDDB_ENCRYPTION_KEY[_FILE]` / `_PREVIOUS` settings are dropped, and
-`key_conformance` runs in the crate's live tests. Login rate limiting fails
-closed on a Couchbase error.
+`key_conformance` runs in the crate's live tests. The rest of this paragraph
+describes the out-of-tree reference code (revision 7, `bf67ee2`
+`[ref-repo]`), not the in-tree crate, which uses `main`'s per-row AAD. In
+the reference code an access key's secret is encrypted with the key id, the
+account and the principal as its AAD, so a secret copied to another key,
+account or principal does not decrypt; a secret in the older form (bound to
+the key id only, or stored in plain text) is accepted only when the operator
+sets `EXTENDDB_ALLOW_LEGACY_ACCESS_KEY_SECRETS=1`, and is rewritten in the
+bound form on first use; without it the request fails with a 500, not a
+403. When counting failed logins fails, login rate limiting fails closed
+(the login is treated as over the limit), except in two cases where it
+counts only the failures the server holds in memory (those it could not
+store): the attempts collection does not exist yet, or the operator has
+opted into fail-open with `EXTENDDB_RATE_LIMIT_FAIL_OPEN=1`.
 
 ### Backup and restore
 
@@ -1131,6 +1449,23 @@ engine's paged `Scan` with no point in time, and import goes through the normal
 write path; neither needs anything from the backend beyond `Scan` and
 `PutItem`. Backup's adopt pass picks up `_xdb`-less documents edited from the
 Couchbase side through a partial index rather than a sequential scan.
+
+In the revision-7 code a restore target is written `CREATING` when it is
+created, and is hidden from the data plane until the copy has finished: a
+data-plane request to it answers `ResourceNotFoundException`, and
+`DeleteTable` on it answers `ResourceInUseException`. The restore stamps the
+target with its owner and a heartbeat every 30 s, and acts on it, including
+its cleanup after a failure, by table id, not by name; a target whose
+heartbeat has been silent for 900 s (a restore killed mid-copy) is deleted by
+the janitor by table id. A backup copy is stamped the same way, flips to
+`AVAILABLE` by CAS only from `CREATING`, re-checks the source table's id
+after the copy, and `DeleteBackup` refuses a backup that is still `CREATING`.
+In the code behind revision 6 a restore target was `ACTIVE` before its copy
+started, and its later patches and its cleanup found it by name (see
+"Corrections in revision 7"). Restore, backup and delete ran live on a single
+node (see "Runs behind revision 7"); the `CREATING` window was too short to
+observe there, so the refusals while `CREATING` and the 900 s reaper are
+unit-tested only.
 
 ### Server model and background workers
 
@@ -1368,12 +1703,27 @@ definitions), `crates/auth/`, or `crates/core/`.
   bound; the README row states it as a known limit, and the sizing guidance in
   `docs/perf-pass-plan.md` is the per-instance one.
 - **The lease cost.** Every plain write takes the item's lease: an insert, then
-  a read and a remove, three KV operations added to its write, each with the
-  backend's durability level. The one-node demo-stack figures of revision 4
-  predate the lease on every table and are withdrawn. The figures for the
-  README row come from the performance cluster's YCSB workload A on a
-  replicated bucket at `durability = majority`, with the lease on every table;
-  that run has not been made, and it is a condition of FCP.
+  a read and a remove, three KV operations added to its write; the insert and
+  the remove carry the backend's durability level. The one-node demo-stack
+  figures of revision 4 predate the lease on every table and are withdrawn.
+  Measured for revision 7 `[ref-repo]` on the three-node harness (three
+  Couchbase Server 8.0.0 nodes, each running data, index and query; bucket
+  with one replica; `durability = majority`), a non-transactional table, 300
+  put, update and delete cycles run one after another and then by 8 threads,
+  3 runs each, the revision-7 fix branch against the commit just before the
+  lease went onto every table: the Couchbase data-service counters, summed
+  over the three nodes (active and replica copies together, so not
+  attributable operation by operation), showed 3.0 sets and 1.33 deletes per
+  write against 1.0 and 0.33 without the lease; the median latency of a
+  sequential write was 5.6 to 6.4 ms against 4.5 to 5.7 ms, about 1 ms more;
+  with 8 threads the median run gave about 26% less throughput (594 against
+  803 operations per second) and the mean of the three runs about 12% less
+  (629 against 719), with ranges that overlap (583 to 711 against 538 to
+  815). The difference between runs of the same build is as large as the
+  difference between the builds, and another
+  test stack ran on the same machine during these runs, so these are measured
+  figures from one harness, not a benchmark. The performance cluster's YCSB
+  workload A with the lease on every table has not been run.
 - Connection-pool metrics are not emitted: the Couchbase SDK owns pooling and
   does not expose per-acquire latency (couchbaselabs/extenddb-couchbase#178 `[ref-repo]`).
 
@@ -1381,7 +1731,7 @@ definitions), `crates/auth/`, or `crates/core/`.
 
 | Layer | What | Where |
 |---|---|---|
-| Unit | number encoding, item round-trip, sidecar, key forging, policy hardening | `cargo test --lib`: 274 passed, 0 failed (278 with the `fault-hooks` feature) on the round-5 branch after its last item, 269 and 273 on the round-4 branch `[ref-repo]` |
+| Unit | number encoding, item round-trip, sidecar, key forging, policy hardening, the takeover rule and `commit_by` arithmetic, the lease-outcome table, `destroy`'s decision and the index ownership test | `cargo test --lib`: 341 passed, 0 failed (345 with the `fault-hooks` feature) on the final code (`3988255`, the same code as `bf67ee2`); 274 and 278 on the round-5 branch `[ref-repo]` |
 | Storage-invariant lint | stale top-level `_pk`/`_sk` reads, hand-built keys, unescaped `LIKE` | `scripts/lint-storage-invariants.sh` `[ref-repo]`, per PR |
 | Conformance | upstream `tests/test_*.py` 912 + 1 xfail, `tests/python/` 331, web console 30 | `CONFORMANCE.md` `[ref-repo]`; the Jenkins nightly's sweep `[ref-repo]` |
 | Backend tests | transaction rollback (7), DynamoDB head-to-head parity, encoding edges | `tests/` `[ref-repo]` |
@@ -1389,6 +1739,52 @@ definitions), `crates/auth/`, or `crates/core/`.
 | HA | failover race, sweep under failover, query-txn multinode | `scripts/ha-test.sh` and friends, nightly `[ref-repo]` |
 | QE | 343-case plan, 23 areas, executable `qe/tests/`; cluster-ops on a real 3-node cluster | `docs/qe/`, Jenkins `extenddb-couchbase-qe-cluster-ops` `[ref-repo]` |
 | Interop | five client apps in four languages, reverse ETL, Couchbase-side ops matrix | `examples/`, `scripts/cb_to_ddb.py`, `docs/couchbase-side-operations.md` `[ref-repo]` |
+
+**Runs behind revision 7.** Every row is `[ref-repo]`. The code behind
+revision 7 is pushed as the single commit `bf67ee2`; its backend and tests
+are the same as the fix-branch commit `3988255`, called "the final code"
+below. Most rows ran on the fix branch one or more commits before the final
+code (the fence runs span several commits, as their row says). The last two
+commits before it change only the request-path backfill's handling of a
+`committing` lease before its `commit_by` (it now skips the item at once
+instead of waiting 10 s) and the backfill test itself. On the final code
+the unit tests (341, and 345 with `fault-hooks`) and the rewritten backfill
+test (3 of 3) ran, and nothing else. "Single node" is the demo stack (one Couchbase Server 8.0.0 node,
+`durability = none`); "three nodes" is the harness (three Couchbase Server
+8.0.0 nodes each running data, index and query, bucket with one replica,
+`durability = majority`). The full upstream suite and the parity suite ran
+on a single node at `durability = none`, where the write skew of
+"Corrections in revision 7" did not show; on three nodes only the
+transaction files, the write-skew test, the skew driver and the checks below
+ran. The full suite on three nodes has not been run (**OPEN**). Several
+single-node runs shared the machine with the three-node harness.
+
+| Suite or check | Where | Result |
+|---|---|---|
+| Upstream `tests/test_*.py` at the pin `7b828b0`, same exclusions as under "Evidence" | single node | 1,214 passed, 6 failed, 16 skipped, 1 xfail, and 2 deselected (the two `test_gsi_async.py` tests that drive the host CLI, deselected by the runbook); 1,237 ran, 3 more than the baseline's 1,234, which is not yet traced; the 6 are the four `aws:SourceIp` loopback cases and the two `test_stream_table_reuse.py` cases of the baseline, and nothing else failed |
+| Upstream `tests/python/` (parity) | single node | 331 / 331 |
+| Upstream `tests/test_transact_absent_item_isolation.py` (the write-skew test) | three nodes | 10 runs, 5 of 5 tests passed in each, 5.5 to 12 s per run |
+| Upstream `tests/test_transact*.py` and `tests/python/test_transactions.py` | three nodes | 63 / 63 and 16 / 16 |
+| Two-transaction skew driver (`ConditionCheck` of an absent item plus a `Put`, two variants) | three nodes | rounds in which both transactions committed: 0 of 240 on a plain table and 0 of 240 on a stream-enabled table (34 to 40 of 40 per run before the change); cancellation reasons as long as the transaction, naming only the contended item |
+| A `TransactWriteItems` abandoned by its client after 1 to 19 ms | three nodes | 0 of 30 keys blocked for more than 1 s afterwards (longest 0.062 s) |
+| Commit visibility waits (debug log) | three nodes | 839 waits: median 0 ms, p99 2 ms, maximum 4 ms, none reached the 15 s bound |
+| Lease cost | three nodes | see "Performance characteristics" |
+| `tests/test_txn_lease.py`, `tests/test_stream_trim.py`, `tests/test_restore_lifecycle.py` | single node | 8 / 8, 1 / 1, 3 / 3 |
+| `tests/test_destroy_lifecycle.py` (each test on its own throwaway bucket) | single node | 3 / 3 |
+| `tests/test_fault_hooks.py` on a `fault-hooks` build, default `txtimeout` | single node | 10 passed, 3 skipped (twice); the skipped are the reconciler stub and two tests that need a 1 s `txtimeout` |
+| The same file at a 1 s `txtimeout` | single node | the takeover test (refused before `commit_by`, taken over after) passed; two tests that hold a transaction longer than 1 s fail at that setting by design of the test; the backfill test failed 4 of 4 in its old form, which a probe showed to be a timing fault of the test, not of the fence (see "Global and Local Secondary Indexes"); its rewritten form passed 3 of 3 on the final code, the index going `ACTIVE` 21.1 to 21.2 s after the mark, never before `commit_by` |
+| `tests/test_gsi_fence.py` | single node | 3 failures in about 83 runs on the fix branch, each under heavy load on the machine; no fence race observed, cause of the missed scan OPEN; see "Global and Local Secondary Indexes" |
+| Live checks on throwaway buckets | single node | backup create, restore and delete; IAM user, group and role delete; a table refused (no shared fallback) when its collection-tier scope is missing; a plaintext legacy access-key secret refused unless explicitly allowed |
+
+Not run live: the `CREATING` window of a backup (the conditional flip to
+`AVAILABLE` and `DeleteBackup` refusing a `CREATING` backup are unit-tested
+only); a filtered vector search over a pool larger than the exact-scan limit
+(vector search is out of this RFC); a held or crashed unstaging window
+(engineering item 15), including a `committed` lease that lapses while the
+unstaging is still pending (Gap A (d)); a `COMMIT WORK` held past its
+`commit_by` (assumption A1); the full upstream suite on three nodes; `tests/test_fault_hooks.py` in
+full on the final code; whether the per-account Couchbase users that
+`destroy` drops lose access after a new `init`.
 
 ## RFC-0003 acceptance criteria
 
@@ -1401,11 +1797,14 @@ repository's own `[ref-repo]`. Six criteria (2.4, 3.5, 4.1, 4.3, 5.2 and 6.2)
 are marked OPEN: their evidence is in the reference repository, which no
 reviewer can read yet, and they close when a reviewer has read it. Open
 engineering parts: items 1, 2, 5 and 8 (their OPEN parts), item 13 (blocked on
-the pin), item 15 (Gap A, visibility after a commit, no code; Gap B, the token
-read after an unknown outcome, fixed in the unknown-outcome arm only). The
+the pin), item 15 (Gap A, visibility after a commit: the commit paths now
+keep their lease until the commit is visible, and readers after a timed-out
+wait or after a post-commit failure remain open, as does a plain write after
+the 30 s `committed` lease has lapsed while unstaging is still pending; Gap B, the token read after an
+unknown outcome, fixed in the unknown-outcome arm only). The
 commit-point hold has no engineering item of its own: it is OPEN in row 5.2 and
 in item 1 (its gate failed both runs). Gap A
-leaves an OPEN part in rows 4.4 and 4.5 and Gap B in row 3.3; the items and
+leaves an OPEN part in row 4.5 and Gap B in row 3.3; the items and
 their state are under "Engineering items of
 revision 3" below.
 
@@ -1425,7 +1824,7 @@ revision 3" below.
 | 2.1 | Duplicate index keys | There is no separate index entry: the derived keys live in the item document and the Couchbase GSI indexes the document itself, so identity is the base document key | IX-04, upstream `test_put_item_create_race.py` (GSI and LSI tables) |
 | 2.2 | Stale entry prevention | Every write path rebuilds `_xdb` through `item_to_document`; the sub-document fast path is refused for any key or index attribute | IX-09, upstream `test_query_scan.py` GSI cases, stress "GSI query after updating a key attribute" |
 | 2.3 | Sparse semantics and type validation | The shared validators in `crates/core/src/validation` reject a wrong-type or empty index key with `ValidationException`; a missing attribute yields no derived key and the GSI `WHERE` excludes it | IX-03, DT-20, upstream `test_gsi_attribute_definitions.py` |
-| 2.4 | Backfill on UpdateTable | `UpdateTable` creates and builds the index and backfills once, then writes the catalog row `CREATING`; a fenced second pass on the same server waits for the catalog freshness window and for the writes then in flight on that server, backfills again and flips `ACTIVE`; the server's GSI worker repeats it 75 s after the publish, after waiting for the writes counted before it to drain (30 s cap), and flips a still-`CREATING` index (implemented in `f4f293d` `[ref-repo]`, fence hardened on the round-4 branch; see "Global and Local Secondary Indexes") | **OPEN** until a reviewer reads the reference repository. IX-07 `[ref-repo]`, `tests/test_gsi_fence.py` `[ref-repo]` (racing writers; the upstream `gsi_async*` files spawn their own server and are outside the endpoint sweep, so IX-07 is the gate), and the held-write test in `tests/test_fault_hooks.py` `[ref-repo]` (`PutItem` only, on a `fault-hooks` build; engineering item 5 says what has no test) |
+| 2.4 | Backfill on UpdateTable | `UpdateTable` creates and builds the index and backfills once, then writes the catalog row `CREATING`; a fenced second pass on the same server waits for the catalog freshness window and for the writes then in flight on that server, backfills again and flips `ACTIVE`; the server's GSI worker repeats it 75 s after the publish, after waiting for the writes counted before it to drain (30 s cap), and flips a still-`CREATING` index; an item under a `committing` lease keeps the index `CREATING` until a pass at or after its `commit_by`, or, if the item never settles, until the lease's 24 h expiry; a `committed` lease lapses after 30 s, after which a pass rewrites the item by KV even if its unstaging is still pending (Gap A (d), engineering item 15) (implemented in `f4f293d` `[ref-repo]`, fence hardened on the round-4 branch and in `bf67ee2`; see "Global and Local Secondary Indexes") | **OPEN** until a reviewer reads the reference repository, and for the unexplained missed scan in `tests/test_gsi_fence.py` (engineering item 5). IX-07 `[ref-repo]`, `tests/test_gsi_fence.py` `[ref-repo]` (racing writers; failed 3 times in about 83 runs on the fix branch, each under heavy load on the machine, with no fence race observed, see "Global and Local Secondary Indexes"; the upstream `gsi_async*` files spawn their own server and are outside the endpoint sweep, so IX-07 is the gate), and the held-write test in `tests/test_fault_hooks.py` `[ref-repo]` (`PutItem` only, on a `fault-hooks` build; engineering item 5 says what has no test) |
 | 2.5 | Transactional index maintenance | Transactional writes rewrite the whole document, derived keys included, inside the query-service transaction | TX-01, TX-13, upstream `test_transaction_operations.py` |
 | 2.6 | Index query pagination | `LastEvaluatedKey` carries index and base keys; the resume bound is merged with, not substituted for, the key condition | IX-06, QS-07, upstream `test_read_paging.py` |
 | 2.7 | ConsistentRead on GSI | Rejected by the engine with `ValidationException`; the backend exposes no strong-read option for index reads (see "Reads") | IX-10, QS-20 |
@@ -1438,18 +1837,18 @@ revision 3" below.
 | 3.1 | All-or-nothing | One query-service transaction carries the data writes (with their derived index columns), the stream records, and the idempotency create; `COMMIT` or nothing, and the backend issues `ROLLBACK WORK` on any failed statement | TX-01 to TX-03, `tests/test_transaction_rollback.py` (cross-table, rollback completeness, crash mid-transaction) |
 | 3.2 | Stream records in transaction | `stream_txn_write` appends the records to the same transaction as the writes | ST-04, TX-13, upstream `test_streams.py` |
 | 3.3 | Idempotency token atomicity | The token document `<account>#<token>` is read first (replay or mismatch by fingerprint, 600 s retention), then **recorded as a fail-if-exists create inside the same transaction as the writes**. Two concurrent requests with the same fresh token race on that create; exactly one commits, the loser's "exists" is mapped to replay or mismatch. Token and data commit or roll back together, and a cancelled transaction releases its token; **OPEN** in part (Gap B, engineering item 15): the pre-check, the `Exists` arm and the lease-wait poll read the token outside a transaction | TX-05, TX-06, upstream `test_idempotency_account_scope.py`, `test_conditional_atomicity.py`, `tests/test_transaction_rollback.py` |
-| 3.4 | CancellationReasons fidelity | Per-operation reasons in input order; `ALL_OLD` item attached on condition failure | TX-02, CR-12, upstream `test_transaction_operations.py`, `test_transact_expression_validation.py` |
-| 3.5 | TransactGetItems isolation | Every read key is leased, present or absent, in sorted order, then read by KV with the leases held and released afterwards (see "Transactions"); no document is rewritten, so a plain create of an absent key meets the lease. A read that cannot take its leases within its 5 s deadline is cancelled with `TransactionConflict` | **OPEN** until a reviewer reads the reference repository. TX-07 `[ref-repo]`, upstream `test_transact_get_snapshot.py`, `tests/test_txn_lease.py` `[ref-repo]` (a `TransactWriteItems` creates and updates a pair under three `TransactGetItems` readers: never torn across an absent key; and a `PutItem` creates the absent key during a `TransactGetItems`, on a plain and a stream-enabled table; 8 of 8 passed on the demo stack, 2026-11-25) |
+| 3.4 | CancellationReasons fidelity | Per-operation reasons in input order, as many as the transaction has actions; a lease conflict names only the contended item (`TransactionConflict` there, `None` elsewhere; revision 6's code marked every action); where no contended item is known (a lease lost at the pre-commit check, a failed `COMMIT WORK`, an exhausted attempt budget) every action is marked `TransactionConflict`; `ALL_OLD` item attached on condition failure | TX-02, CR-12, upstream `test_transaction_operations.py`, `test_transact_expression_validation.py`, `test_transact_write_conflict.py::test_conflict_reason_names_only_the_contended_item` (passed on the three-node harness on the revision-7 fix branch `[ref-repo]`) |
+| 3.5 | TransactGetItems isolation | Every read key is leased, present or absent, in sorted order, then read by KV with the leases held, renewed while the passes run and checked after the last pass, and released afterwards (see "Transactions"); no document is rewritten, so a plain create of an absent key meets the lease. A read that cannot take its leases within its 5 s deadline, whose pass overruns 3 s, or whose lease is no longer its own after the last pass is cancelled with `TransactionConflict` | **OPEN** until a reviewer reads the reference repository. TX-07 `[ref-repo]`, upstream `test_transact_get_snapshot.py`, `tests/test_txn_lease.py` `[ref-repo]` (a `TransactWriteItems` creates and updates a pair under three `TransactGetItems` readers: never torn across an absent key; and a `PutItem` creates the absent key during a `TransactGetItems`, on a plain and a stream-enabled table; 8 of 8 passed on the demo stack, 2026-11-25) |
 
 ### 4. Concurrency and isolation
 
 | # | Criterion | How the backend meets it | Evidence |
 |---|---|---|---|
-| 4.1 | Unconditional writes never fail under contention | A bare unconditional `PutItem` with no `ReturnValues` takes the item's lease (a KV insert), makes one KV write and removes the lease (a read and a CAS remove): there is no CAS on the item and no retry of the write itself, and the last writer wins. **This differs from RFC-0003 4.1** ("two concurrent unconditional `PutItem` calls both succeed"), and the two cases are stated separately. (1) Between plain writes on a table without a stream: the second waits on the first's lease with jittered backoff and answers 503 at the end of a 10 s bound; the lease is held for one KV write, so in practice two racing calls both succeed, and one fails only if the other holds the item for more than 10 s; a plain write that crashed leaves its lease until it expires (30 s), and writes to that key can answer 503 until then. (2) On a stream-enabled table the lease spans a query-service transaction (up to `txtimeout` plus 20 s): the same 10 s bound and 503 apply to a writer that waits on it, and a crashed holder blocks its key for that long. Both are recorded in the `docs/differences-from-dynamodb.md` rows that the implementation PR adds (`main` has no Couchbase entry yet). Sharing the lease between plain writers, so that only a transaction excludes them, is the alternative; it is a follow-up if the reviewers prefer it. What a plain write answers when it meets a transaction's lease is under "Transactions". With `ALL_OLD` it is a CAS loop of 64 attempts / 10 s that answers 503 at exhaustion, as MongoDB does; no CAS detail is client-visible (`cas_contended`) | **OPEN** until a reviewer reads the reference repository. The tests that race bare puts on one key are in upstream `test_put_item_create_race.py` (8 writers, 15 rounds, every put must succeed): `::test_racing_puts_on_a_gsi_table_leave_only_the_final_entry`, `::test_racing_puts_on_an_lsi_table_leave_only_the_final_entry` and `::test_racing_puts_on_a_stream_table_all_succeed`, with `::test_racing_puts_with_all_old_all_succeed` for the `ALL_OLD` loop. Recorded run: the file 9 passed at the pin `7b828b0`, single-node demo stack, durability none `[ref-repo]` (Tess-6 re-ran it, 9 passed). `test_concurrency.py::test_parallel_inserts` is not evidence here (its threads write distinct keys), and `TestAtomicCounter::test_atomic_counter`, which passed 1 of 1 on the same run, belongs to row 4.4. No test drives two plain writers into the 10 s bound or a crashed lease. CR-03 `[ref-repo]` |
+| 4.1 | Unconditional writes never fail under contention | A bare unconditional `PutItem` with no `ReturnValues` takes the item's lease (a KV insert), makes one KV write and removes the lease (a read and a CAS remove): there is no CAS on the item and no retry of the write itself, and the last writer wins. **This differs from RFC-0003 4.1** ("two concurrent unconditional `PutItem` calls both succeed"), and the two cases are stated separately. (1) Between plain writes on a table without a stream: the second waits on the first's lease with jittered backoff and answers 503 at the end of a 10 s bound; the lease is held for one KV write, so in practice two racing calls both succeed, and one fails only if the other holds the item for more than 10 s; a plain write that crashed leaves its lease until it expires (30 s), and writes to that key can answer 503 until then. (2) On a stream-enabled table the lease spans a query-service transaction (up to `txtimeout` plus 20 s): the same 10 s bound and 503 apply to a writer that waits on it, and a crashed holder blocks its key for that long. Both are recorded in the `docs/differences-from-dynamodb.md` rows that the implementation PR adds (`main` has no Couchbase entry yet). Sharing the lease between plain writers, so that only a transaction excludes them, is the alternative; it is a follow-up if the reviewers prefer it. What a plain write answers when it meets a transaction's lease is under "Transactions". With `ALL_OLD` it is a CAS loop of 64 attempts / 10 s that answers 503 at exhaustion, as MongoDB does; no CAS detail is client-visible (`cas_contended`) | **OPEN** until a reviewer reads the reference repository. The tests that race bare puts on one key are in upstream `test_put_item_create_race.py` (8 writers, 15 rounds, every put must succeed): `::test_racing_puts_on_a_gsi_table_leave_only_the_final_entry`, `::test_racing_puts_on_an_lsi_table_leave_only_the_final_entry` and `::test_racing_puts_on_a_stream_table_all_succeed`, with `::test_racing_puts_with_all_old_all_succeed` for the `ALL_OLD` loop. Recorded run: the file 9 passed at the pin `7b828b0`, single-node demo stack, durability none `[ref-repo]` (a second run, 9 passed). `test_concurrency.py::test_parallel_inserts` is not evidence here (its threads write distinct keys), and `TestAtomicCounter::test_atomic_counter`, which passed 1 of 1 on the same run, belongs to row 4.4. No test drives two plain writers into the 10 s bound or a crashed lease. After a `COMMIT WORK` whose outcome is unknown, writes to its keys are unavailable until `commit_by` (50 s at the default `txtimeout`): a plain write answers `TransactionConflictException` after 10 s, a `TransactWriteItems` cancels after 2 s (see "The takeover rule"). CR-03 `[ref-repo]` |
 | 4.2 | Conditional writes: correct error on race | The CAS loop re-evaluates the condition against the winner's image and returns `ConditionalCheckFailedException` | CC-01, upstream `test_put_item_create_race.py::test_racing_puts_check_their_condition_against_the_winner`, `::test_racing_conditional_creates_have_one_winner` |
-| 4.3 | Transaction conflict mapping | A plain write meeting a `transact_write` lease returns `TransactionConflictException`; a transaction that cannot take its leases in 2 s returns `TransactionCanceledException` with `TransactionConflict`; a plain write meeting a `transact_get` or `plain` lease retries and answers 503 at its 10 s bound; plain-writer contention never surfaces as a transaction conflict (implemented `[ref-repo]`; see "Transactions") | **OPEN** until a reviewer reads the reference repository. TX-08 `[ref-repo]`, CC-09 `[ref-repo]`, upstream `test_transact_write_conflict.py`, `scripts/write-race-test.py` `[ref-repo]`, `tests/test_txn_lease.py` `[ref-repo]`, the three-node harness's commit-point hold `[ref-repo]` |
-| 4.4 | UpdateItem serializes | CAS read-modify-write with jittered backoff; arithmetic and `ADD` never take the sub-document path; on a stream-enabled table each write is a transaction that holds the item's lease, so two on one key do not meet at the document: the second waits on the lease and writes after the first releases it, and both succeed (the paths that can still conflict at the document are listed under "DynamoDB Streams"; Gap A, engineering item 15, leaves this row **OPEN** in part: three commit paths release without a visibility wait, the background takeover of a `committing` lease included) | CC-02, CC-03, `scripts/concurrency-property-test.py` (`prop_add_counter`, `prop_optlock_counter`), upstream `test_concurrency.py::TestAtomicCounter::test_atomic_counter` |
-| 4.5 | Read-your-writes | `GetItem` is a KV get served by the active vbucket; no replica reads. **OPEN** in part (Gap A, engineering item 15): a commit through `COMMIT WORK` that is not waited on for visibility (the escalated plain write, a single-item write on a stream-enabled table, a background takeover of a `committing` lease) can release its lease before a KV read shows it; the window was not observed on Couchbase 8.0.4 | CC-04, CR-06 |
+| 4.3 | Transaction conflict mapping | A plain write meeting a `transact_write` lease returns `TransactionConflictException`, and so does one that waits out its 10 s bound behind a `committing` lease before its `commit_by`; a transaction that meets a foreign `transact_write` lease, or cannot take its other leases in 2 s, returns `TransactionCanceledException` with `TransactionConflict` on the contended item only; a plain write meeting a `transact_get` or `plain` lease retries and answers 503 at its 10 s bound; plain-writer contention never surfaces as a transaction conflict (implemented `[ref-repo]`; see "Transactions") | **OPEN** until a reviewer reads the reference repository. TX-08 `[ref-repo]`, CC-09 `[ref-repo]`, upstream `test_transact_write_conflict.py`, `scripts/write-race-test.py` `[ref-repo]`, `tests/test_txn_lease.py` `[ref-repo]`, the three-node harness's commit-point hold `[ref-repo]` |
+| 4.4 | UpdateItem serializes | CAS read-modify-write with jittered backoff; arithmetic and `ADD` never take the sub-document path; on a stream-enabled table each write is a transaction that holds the item's lease, so two on one key do not meet at the document: the second waits on the lease and writes after the first releases it, and both succeed; the first keeps its lease until its commit is visible to a KV read (`bf67ee2` `[ref-repo]`; revision 6 left this row OPEN in part because three commit paths released without that wait), and the paths that can still conflict at the document are listed under "DynamoDB Streams" | CC-02, CC-03, `scripts/concurrency-property-test.py` (`prop_add_counter`, `prop_optlock_counter`), upstream `test_concurrency.py::TestAtomicCounter::test_atomic_counter` |
+| 4.5 | Read-your-writes | `GetItem` is a KV get served by the active vbucket; no replica reads. Every commit path now keeps its lease until a KV read shows the commit, for up to 15 s (`bf67ee2` `[ref-repo]`). **OPEN** in part (Gap A, engineering item 15): a `GetItem` or `Query` does not look at the lease, so after a commit reported as a post-commit failure (success is answered at once, with no visibility wait) or a visibility wait that reached its 15 s bound (success answered, lease `committed`), a read may still see the earlier image. In a three-node probe that froze a query node mid-unstaging, the items were partly unstaged for about 1 s, and the call answered success on a post-commit failure after the node resumed, by which time every item was visible; no stale read after an answer was observed. In 839 waits on the three-node harness none reached the bound (median 0 ms, maximum 4 ms) `[ref-repo]`. Also **OPEN** (Gap A (d)): if unstaging is still pending when the 30 s `committed` lease lapses, a later plain write on a table without a stream is a KV write that cleanup can overwrite, so a read after that write's success could see the transaction's image; not observed, and a three-node probe of it is still to be run | CC-04, CR-06 |
 
 ### 5. DynamoDB Streams
 
@@ -1523,26 +1922,27 @@ The items revision 3 listed as open, with their state in the reference
 repository (commits on its `main`, dated 2026-11-25 UTC, are marked
 `[ref-repo]`; work on the round-4 branch, which is pushed to the private
 repository and not merged, keeps its commit ids and the same `[ref-repo]` mark,
-round-5 work is on the branch `fix/round5` `[ref-repo]`, and each row says what
-ran and what did not):
+round-5 work is on the branch `fix/round5` `[ref-repo]`, the revision-7 work
+is the fix commit `bf67ee2` `[ref-repo]`, and each row says what ran and
+what did not):
 
 | # | Item | State |
 |---|---|---|
-| 1 | The lease on every plain write path, the `committing` state, the transactional escalation, the pre-commit lease check with rollback | Implemented: the first form, with a per-table `transactional` flag, in `5e8462b` `[ref-repo]`; the lease on every table, without the flag and held until the commit is visible (for CAS-pinned actions only: item 15 is OPEN), in `bb94b2c` `[ref-repo]`. `tests/test_txn_lease.py` `[ref-repo]` (8 tests; passed 8 of 8 on the demo stack on 2026-11-25, round-4 branch): plain updates racing transfers (balance conserved, no acknowledged update lost, transactions keep committing), the create race on a key a transaction creates, `TransactGetItems` never torn across an absent key, `PutItem`s against a read lease all acknowledged. These check answers and invariants; they do not show that a plain write inserts its lease, because a write that only read the lease would pass whenever the race is not hit. The test that would, holding a `PutItem` after its lease insert while a transaction commits on the key, is not written: the `fault-hooks` build (`tests/test_fault_hooks.py` `[ref-repo]`, hooks compiled out of release builds) holds a write after its catalog-view read, not after its lease insert. **OPEN** for that test. Three-node harness commit-point hold `[ref-repo]`: a query engine frozen 60 s under the load; run twice on the round-4 branch, the invariants passed and the gate failed both times (0 records resolved by a transactional read; counts under "DynamoDB Streams"); revision 4's counts could not be traced to a run and stay withdrawn. Plain-lease loop deadline: fixed in code (`a44e465` on the round-4 branch `[ref-repo]`). `take_plain_lease_opts` checks the 10 s deadline at the top of every loop iteration through a pure `deadline_passed`, so every retry branch reaches it; a KV operation already started may finish after the deadline, so the bound is about 10 s. The test covers only the pure function (the loop has no clock injection); the retry branches themselves are not run. Tess-5 re-ran `tests/test_txn_lease.py` (8 passed) on the final code (HEAD `7f5ae94` of the round-4 branch, single-node demo stack `[ref-repo]`) |
+| 1 | The lease on every plain write path, the `committing` state, the transactional escalation, the pre-commit lease check with rollback | Implemented: the first form, with a per-table `transactional` flag, in `5e8462b` `[ref-repo]`; the lease on every table, without the flag and held until the commit is visible, in `bb94b2c` `[ref-repo]`; the takeover rule (`committed` at once, `committing` only at or after `commit_by`), the token hash in the lease and the visibility wait on every staged document and every single-item commit path in `bf67ee2` `[ref-repo]` (see "Plain writes and transactions on one document"; the takeover test, refused before `commit_by` and taken over after, passed at a 1 s `txtimeout` on a `fault-hooks` build, and the three-node runs are under "Runs behind revision 7"; no run has held a `COMMIT WORK` past its `commit_by`, so the rule's assumption A1 is not tested, **OPEN**). `tests/test_txn_lease.py` `[ref-repo]` (8 tests; passed 8 of 8 on the demo stack on 2026-11-25, round-4 branch): plain updates racing transfers (balance conserved, no acknowledged update lost, transactions keep committing), the create race on a key a transaction creates, `TransactGetItems` never torn across an absent key, `PutItem`s against a read lease all acknowledged. These check answers and invariants; they do not show that a plain write inserts its lease, because a write that only read the lease would pass whenever the race is not hit. The test that would, holding a `PutItem` after its lease insert while a transaction commits on the key, is not written: the `fault-hooks` build (`tests/test_fault_hooks.py` `[ref-repo]`, hooks compiled out of release builds) holds a write after its catalog-view read, not after its lease insert. **OPEN** for that test. Three-node harness commit-point hold `[ref-repo]`: a query engine frozen 60 s under the load; run twice on the round-4 branch, the invariants passed and the gate failed both times (0 records resolved by a transactional read; counts under "DynamoDB Streams"); revision 4's counts could not be traced to a run and stay withdrawn. Plain-lease loop deadline: fixed in code (`a44e465` on the round-4 branch `[ref-repo]`). `take_plain_lease_opts` checks the 10 s deadline at the top of every loop iteration through a pure `deadline_passed`, so every retry branch reaches it; a KV operation already started may finish after the deadline, so the bound is about 10 s. The test covers only the pure function (the loop has no clock injection); the retry branches themselves are not run. `tests/test_txn_lease.py` passed 8 of 8 again on the final round-4 code (`7f5ae94`) and on the revision-7 fix branch, single-node demo stack `[ref-repo]` |
 | 2 | The transactional read that resolves an aged stream number; `LATEST` and `AT_TIMESTAMP` no later than the first unresolved number | The read is implemented (`5e8462b` `[ref-repo]`) and not exercised by the commit-point hold, which ran twice and resolved 0 records by a transactional read (see "DynamoDB Streams"). The narrower skip-marker rule (an answer to `COMMIT WORK` that is not recognised is an unknown outcome and writes no marker) is built and unit-tested only, with no dedicated test. **OPEN** for `AT_TIMESTAMP`: it is a DynamoDB Streams iterator type that `main` supports from #468 (`6aef346f`) and the pinned engine (`7b828b0`) does not have. In-tree, `first_sequence_number_at_or_after` returns the first unresolved number when one precedes the first record at or after the timestamp, because a record that commits late may carry a timestamp at or after it; that is in-tree design with no code at the pin, and its acceptance is `tests/test_streams_at_timestamp.py` on `main` once the pin moves |
 | 3 | The `UpdateItem` fast path falls back above 16 sub-document operations | Implemented (`b0c272f` `[ref-repo]`), unit-tested at 8, 9 and 8 + `REMOVE` |
-| 4 | `TransactGetItems` leases on every read key, absent or present, read by KV, with one 5 s deadline for acquisition and passes together plus a 3 s pass allowance (`3ffb3df` `[ref-repo]`); a `committing` lease is detected after 2 s and read transactionally inside the same deadline | Implemented (`5e8462b`, reworked in `bb94b2c`) `[ref-repo]`, `tests/test_txn_lease.py` `[ref-repo]` (passed, see item 1), including a `PutItem` that creates an absent key during `TransactGetItems` on a plain and on a stream-enabled table |
-| 5 | The GSI backfill fence | Implemented (`f4f293d` `[ref-repo]`, then hardened on the round-4 branch `[ref-repo]`): the first backfill on the request path, `CREATING`, the fenced second pass (the freshness window, then this server's in-flight writes, counted per generation: single-item writes before their catalog-view read, `TransactWriteItems`, and the reindex reconciler's rewrites; a drain timeout leaves the index `CREATING`), the worker's pass at 75 s, which now waits for the writes counted before it to drain (`38eeab5` `[ref-repo]`), `ACTIVE`. A backfill takes a `committing` lease over by CAS and rewrites in a transaction; an item under a `transact_write` lease (or a `plain` or `transact_get` lease held past 10 s) is skipped and the index stays `CREATING` until the worker's next pass finds it free (`e7f94b0`, `84c30aa` `[ref-repo]`). Tests: `tests/test_gsi_fence.py` `[ref-repo]` (racing writers; passed 1 of 1); the held-write test, which holds a `PutItem` after its catalog-view read for the freshness window plus 3.5 s past the publish, asserts the index is still `CREATING`, and then requires the item to carry the index column (`tests/test_fault_hooks.py` `[ref-repo]`, on a `fault-hooks` build, `PutItem` only), passed on five `fault-hooks` runs (Tess-2 to Tess-5 on the earlier form, Tess-6 on the rewritten form with its `CREATING` assertion; see "Global and Local Secondary Indexes"); the reconciler held-write test is a skipped stub. The worker's drain wait, the in-flight counter, the `TransactWriteItems` guard (C2), the reconciler's per-document key-info read (C3) and the background `committing` takeover are built, not unit-tested (no test touches them), with no dedicated test, and the takeover was not exercised. **OPEN** for those four |
+| 4 | `TransactGetItems` leases on every read key, absent or present, read by KV, with one 5 s deadline for acquisition and passes together plus a 3 s pass allowance (`3ffb3df` `[ref-repo]`); a `committing` lease is detected after 2 s and read transactionally inside the same deadline | Implemented (`5e8462b`, reworked in `bb94b2c`) `[ref-repo]`, `tests/test_txn_lease.py` `[ref-repo]` (passed, see item 1), including a `PutItem` that creates an absent key during `TransactGetItems` on a plain and on a stream-enabled table. Since revision 7 the leases are renewed while the passes run, each pass is bounded at 3 s, every lease is checked after the last pass, and a `committed` lease is treated like a `committing` one (`bf67ee2` `[ref-repo]`); a `fault-hooks` test that holds the read between two key reads while a writer commits passed `[ref-repo]` |
+| 5 | The GSI backfill fence | Implemented (`f4f293d` `[ref-repo]`, then hardened on the round-4 branch and in `bf67ee2` `[ref-repo]`): the first backfill on the request path, `CREATING`, the fenced second pass (the freshness window, then this server's in-flight writes, counted per generation: single-item writes before their catalog-view read, `TransactWriteItems`, and the reindex reconciler's rewrites; a drain timeout leaves the index `CREATING`), the worker's pass at 75 s, which waits for the writes counted before it to drain (`38eeab5` `[ref-repo]`) and clears its mark only when the drain, the backfill and the flip all succeeded, `ACTIVE`. A backfill takes a `committed` lease, or a `committing` lease at or after its `commit_by`, over by CAS and rewrites in a transaction; an item under a `transact_write` lease, a `plain` or `transact_get` lease held past 10 s, or a `committing` lease before its `commit_by` is skipped and the index stays `CREATING` until a later pass finds it free (the request-path backfill skips a pre-`commit_by` `committing` item at once). Measured in probes, not a guarantee: with a held `committing` lease the index went `ACTIVE` about 100 to 105 s after `UpdateTable` returned at the default `txtimeout`, and never before `commit_by` in 22 runs (19 before the request-path skip, 3 after it). If a `committing` item never settles, the index stays `CREATING` until the lease's 24 h expiry (a failure-path bound, **OPEN**); under a `committed` lease, which lapses after 30 s, a pass then clears the lease with no settle and rewrites the item by KV, which cleanup can overwrite if the unstaging is still pending (item 15, Gap A (d), **OPEN**). Tests: `tests/test_gsi_fence.py` `[ref-repo]` (racing writers; failed 3 times in about 83 runs on the fix branch, each under heavy load on the machine; in the one failure examined, a `request_plus` scan missed 243 items that already carried the index column and returned them minutes later; no fence race was observed, and the cause, indexer visibility lag or the consistency applied on the query path, is **OPEN**, as is the earlier failure with 33,727 missing; see "Global and Local Secondary Indexes"); the held-write test, which holds a `PutItem` after its catalog-view read for the freshness window plus 3.5 s past the publish, asserts the index is still `CREATING`, and then requires the item to carry the index column (`tests/test_fault_hooks.py` `[ref-repo]`, on a `fault-hooks` build, `PutItem` only), passed on five earlier `fault-hooks` runs and in the two full runs of that file on the revision-7 fix branch; the backfill-takeover test (it needs a 1 s `txtimeout`) failed 4 of 4 in its old form from a timing fault of the test, and its rewritten form passed 3 of 3 on the final code; the reconciler held-write test is a skipped stub. The worker's drain wait, the in-flight counter, the `TransactWriteItems` guard (C2) and the reconciler's per-document key-info read (C3) are built, not unit-tested (no test touches them), with no dedicated test. Untested question, from reading the code: after a post-commit failure or a timed-out visibility wait, an insert may still be staged when its writer's in-flight guard drops; the backfill's SQL++ scan does not see it, so the fenced pass could flip `ACTIVE` without it, and the item would be missing from scans of the index until the worker's pass about 75 to 105 s later (after a clean commit this cannot happen, because the insert is unstaged before the guard drops). **OPEN** for those four, for that question, for the missed scan and for the 24 h bound |
 | 6 | The 100-action, 4 MB `TransactWriteItems` on `NEW_AND_OLD_IMAGES`; the answer below the query service's `memory-quota`; the unknown-outcome answers | Implemented. On the one-node demo stack at the default `memory-quota` (0) and `EXTENDDB_DURABILITY=none` (a one-node bucket cannot run a higher level), a 100-action request of about 4 MB (100 `Put`s of about 40 KB) on a stream-enabled table with `NEW_AND_OLD_IMAGES` committed in 0.67 s; at a `memory-quota` of 1 MB the query service raised "Transaction memory (N) exceeded quota (M)" (code 17016), the backend answered 503 `ServiceUnavailable` and nothing was written (observed on the round-4 branch, 2026-11-25) `[ref-repo]`. The same error at `COMMIT WORK` is classed an unknown outcome: unit-tested only. An ambiguous `COMMIT WORK` with a token resolved to success and applied the writes once, and a same-token retry did not apply them again: passed on a `fault-hooks` build (`tests/test_fault_hooks.py` `[ref-repo]`). The `txtimeout` answer (503, nothing written) has unit tests of its mapping and a script that does not assert the 503 or that nothing was written; no live test asserts both |
 | 7 | The descending twin indexes, counted in the budget, descending paging in the tests | Implemented (`f4f293d` `[ref-repo]`); `tests/test_desc_paging.py` `[ref-repo]`; `EXPLAIN` confirms the twin serves a descending Query without a sort |
-| 8 | Cluster-wide scope, collection and index counting under the create lock, twins and replicas included, and the TTL index; `LimitExceededException` | Implemented (`f4f293d` `[ref-repo]`). The TTL index takes the same lock and budget at a cost of `1 + index_num_replicas`, including the rebuild of an out-of-date TTL index, which drops, re-checks existence, runs the budget check and then creates, all under the create lock (`d75f669` `[ref-repo]`, round-4 branch; coverage is a unit test of the cost arithmetic only, and the rebuild path was NOT run live, because it needs an out-of-date index; if the budget check or the create fails after the drop, the table has no TTL index until the next attempt). A TTL live check on the final code (HEAD `7f5ae94`, single-node demo stack `[ref-repo]`) enabled TTL on a fresh table and the sweeper deleted the 5 expired items and left the 4 others; the `idx_ttl` index itself was not inspected. Whether `system:indexes` lists a replica as a row of its own is not checked on a cluster with replicas, so the used count may be of definitions where the limit is of instances (**OPEN**). The measured shared-tier bound is still to be published (unresolved question 1) |
-| 9 | `destroy` from the catalog; the foreign-store check; adoption by `migrate --yes`; the lock in `_default._default` | `destroy` and the foreign-store refusal implemented (`f4f293d` `[ref-repo]`); adoption and the lock location are the in-tree migrations module |
+| 8 | Cluster-wide scope, collection and index counting under the create lock, twins and replicas included, and the TTL index; `LimitExceededException` | Implemented (`f4f293d` `[ref-repo]`). The TTL index takes the same lock and budget at a cost of `1 + index_num_replicas`, including the rebuild of an out-of-date TTL index, which drops, re-checks existence, runs the budget check and then creates, all under the create lock (`d75f669` `[ref-repo]`, round-4 branch; coverage is a unit test of the cost arithmetic only, and the rebuild path was NOT run live, because it needs an out-of-date index; if the budget check or the create fails after the drop, the table has no TTL index until the next attempt). A TTL live check on the final round-4 code (HEAD `7f5ae94`, single-node demo stack `[ref-repo]`) enabled TTL on a fresh table and the sweeper deleted the 5 expired items and left the 4 others; the `idx_ttl` index itself was not inspected. Whether `system:indexes` lists a replica as a row of its own is not checked on a cluster with replicas, so the used count may be of definitions where the limit is of instances (**OPEN**). The measured shared-tier bound is still to be published (unresolved question 1) |
+| 9 | `destroy` from the catalog; the foreign-store check; adoption by `migrate --yes`; the lock in `_default._default` | `destroy` as described under "Bucket layout": it refuses without a catalog and its version document, has no `--force`, and drops only the recorded table collections, the backend's own fixed `data` collections from one list shared with `init` (`txn_leases` included), an account scope whole only when all of it is recorded, `data` only when nothing foreign is left in it, and `catalog` last and whole, whatever else is in it (its version document is the proof of ownership) (`bf67ee2` `[ref-repo]`; revision 6 cited `f4f293d`, whose `destroy` dropped the `data` scope whole, whatever it held, with or without a catalog, and every recorded per-account scope whole; see "Corrections in revision 7"). Unit tests of the decision; `tests/test_destroy_lifecycle.py` passed 3 of 3 on throwaway buckets, and, on an earlier commit of the fix branch, a bucket with a foreign `data` collection and no catalog was refused with the collection left in place `[ref-repo]`. The index ownership test (keyspace and generated name) gates the descending twins made at server start and the base-index migration. Adoption and the lock location are the in-tree migrations module |
 | 10 | CAS exhaustion answers 503; the `docs/differences-from-dynamodb.md` rows | The out-of-tree loops already answered 503 (`cas_contended`); revision 3's text was wrong. The rows come with the implementation PR, with the hot-key observation under Drawbacks |
 | 11 | The hashed-key read compares the stored encoded keys; a partition key containing `\|S#` in the separator-collision test | Implemented (`b0c272f` `[ref-repo]`) |
-| 12 | The lease cost and the hot-key refusal counts | Not measured with the lease on every table: the one-node figures of revision 4 predate it and are withdrawn. The multi-node YCSB workload A figures (at `durability = majority`) and the refusal counts (plain writes acknowledged, `TransactionConflictException` and 503, with the transaction side split the same way) are a condition of FCP. `scripts/txn-commitpoint-test.py` `[ref-repo]` prints the plain writers' answers, but its transaction side merges 503 into cancellations and a run that includes the freeze is not a steady state, so a run without a freeze and with the split counters is needed. RFC-0003 4.1, 4.3 and 4.4 are reported against those counts when they exist |
+| 12 | The lease cost and the hot-key refusal counts | The per-write cost was measured on the three-node harness at `durability = majority` (see "Performance characteristics": about 1 ms on the sequential median; with 8 threads about 26% less throughput in the median run and about 12% less on the mean of three, with run-to-run spread as large as the difference). The performance cluster's YCSB workload A with the lease on every table, and the refusal counts (plain writes acknowledged, `TransactionConflictException` and 503, with the transaction side split the same way), have not been run. `scripts/txn-commitpoint-test.py` `[ref-repo]` prints the plain writers' answers, but its transaction side merges 503 into cancellations and a run that includes the freeze is not a steady state, so a run without a freeze and with the split counters is needed. RFC-0003 4.1, 4.3 and 4.4 are reported against those counts when they exist |
 | 13 | `tests/test_gsi_multi_range_query.py` on `main` (64 tests collected at `f49c5f82` and on `main`) against the per-part columns, with `couchbase` not in `FIRST_RANGE_ONLY_BACKENDS` (defined in both `tests/test_gsi_multi_range_query.py` and `tests/test_fgac_leading_keys.py`) | **OPEN**, blocked on the pin: the engine at `7b828b0` predates `f49c5f82` (which adds `resolve_multipart_with`) and refuses a multi-condition Query on a one-HASH, several-RANGE GSI before the backend sees it. Done when the pin is at or after `f49c5f82`, the suite gives 63 passed, 1 skipped and 0 failed out of 64 on the three-node harness `[ref-repo]` (its `TestFirstRangeOnlyBackends` case skips itself on a backend that serves every RANGE attribute), and the engine revision and the count are recorded here |
 | 14 | The lint item 6.2 | Done (`b0c272f` `[ref-repo]`) |
-| 15 | Gap A: the visibility wait covers every commit path. Gap B: the token read after an unknown outcome sees a committed token | **OPEN**. **Gap A (visibility).** After a commit the backend deletes the `committing` leases only once a KV read shows the committed body, but it waits only for the actions that pin a document by CAS (a conditional or pinned write or delete). An unconditional `Put`, a create, an unconditional `Delete` and a `ConditionCheck` are not waited on, and three commit paths do not wait at all: the escalated plain write, every single-item write on a stream-enabled table, and a background rewrite (the GSI backfill or the reindex reconciler) that took a `committing` lease over through `replace_at_cas`, commit through `COMMIT WORK` and delete their lease when it returns, whatever the outcome, an unknown one included, which breaks the rule that an unknown commit keeps its `committing` leases. A `ConditionCheck` rewrites the identical image, so no body comparison can show it unstaged. Gap A leaves rows 4.4 and 4.5 **OPEN** in part. It closes with a wait for the unpinned actions and for the three commit paths, and with the takeover keeping its `committing` lease on a failed or unknown commit, and a harness that lands a freeze between the commit point and unstaging, to show the wait is needed and sufficient. **Gap B (token read).** The unknown-outcome arm of `TransactWriteItems` is fixed: it reads the token with `txn_peek` (`3231463` `[ref-repo]`), present with the request's fingerprint means committed, and anything else (absent, another fingerprint, a read failure) answers 500 with the leases kept; the decision is unit-tested, the staged-token case is not tested end to end. **OPEN** for the retry path: three token reads are still outside a transaction, the pre-check and the `Exists` arm (SQL++ `USE KEYS` fetches) and the poll while a foreign lease is held under the same token (a KV get, every 50 ms), and each can miss a committed token that is not yet unstaged. From the code, not a run: a miss sends the request on to stage again, its in-transaction token create meets `Exists`, which retries until its 1.5 s deadline and answers a retryable `TransactionConflict` instead of a replay; the writes are not applied twice provided a query transaction's insert sees a committed, not yet unstaged, token as existing, which is not tested. Gap B leaves row 3.3 **OPEN** in part (the mapping to row 3.3 is this revision's reading) and closes when all three of the retry path's token reads use a transactional read. **What was probed.** On Couchbase 8.0.4, single node (Pip, Quin `[ref-repo]`), a document mutated in an open query transaction shows no transaction xattr (`$XTOC` empty, `txn` and `_txn` absent); a KV read and an out-of-transaction `SELECT` see the old body; and the commit was visible at the first sample, 1 to 4 ms after `COMMIT WORK` returned. The window the transactions documentation describes was NOT observed here, and a held or crashed unstaging window was not tested; this does not show that the window cannot exist |
+| 15 | Gap A: the visibility wait covers every commit path. Gap B: the token read after an unknown outcome sees a committed token | **OPEN**. **Gap A (visibility).** In the revision-7 code (`bf67ee2` `[ref-repo]`) a `TransactWriteItems` deletes its leases only once a KV read shows every staged document (a put, a create, a replace, a delete, and the idempotency token) as committed, within 15 s. A successful `COMMIT WORK` answers only after every unstaging write succeeded (an unstaging failure is a post-commit failure, 17018), so on a clean commit that read is a check, not the guard; this rests on reading the source of the transaction library the query service uses and on the assumption that the query service answers only after that library's commit callback, which was not verified at the query service itself and is not taken from Couchbase documentation; every probe here is consistent with it. Past 15 s, or on a post-commit failure, it answers success and rewrites the leases `committed`; on a post-commit failure it answers at once, with no visibility wait. The next taker takes a `committed` lease over at once after waiting up to 2 s for the item to settle. The three single-item commit paths that revision 6 named (the escalated plain write, every single-item write on a stream-enabled table, and a background rewrite that took a lease over through `replace_at_cas`) now mark their lease `committing` before `COMMIT WORK` and release it only on a definite "not committed" or a commit a KV read shows; an unknown outcome keeps it `committing`. That closes the parts of Gap A that revision 6 listed for rows 4.4 and 4.5 except the failure paths, which stay **OPEN**: (a) a `GetItem` or `Query` does not look at the lease, so after a commit reported as a post-commit failure (no wait at all) or a wait that reached its 15 s bound, a read can still see the earlier image; what the client sees is a stale `GetItem` or `Query` after a success (row 4.5). (b) After either of those, the next writer of an item takes the `committed` lease over without being able to tell whether the item is unstaged (for a `ConditionCheck` item, which restages its identical image, no comparison can tell), and writes through a query-service transaction, which Couchbase's write-write conflict check orders after the committed one; that ordering is not tested. While the item's lease is live, a plain KV write from ExtendDB does not land on a staged item: before the commit point the lease refuses it, after a successful commit nothing is staged (on the assumption above), and while a `committed` lease is live the write is escalated as in (b) (a single-node probe on the fix branch at `durability = none`, 800 rounds of a `ConditionCheck` followed at once by a `PutItem` on the same item and a run with a concurrent writer, lost no acknowledged write `[ref-repo]`; that probe cannot reach the failure paths). (c) After either failure, an insert still staged can be missed by a GSI backfill's scan until the worker's next pass (engineering item 5). (d) The `committed` lease lapses 30 s after it is written (45 s after `COMMIT WORK` returned on the timed-out-wait arm), and a taker's failed settle does not extend it. If the item's unstaging is still pending after that (it needs a node failure after the commit point, and Couchbase gives no bound for cleanup then), the next plain write on a table without a stream, or a background rewrite, clears the lapsed lease with no settle and makes a plain KV write onto the document that still carries the staged mutation; the cleanup that completes the unstaging can then overwrite that write, so an acknowledged write could be lost. A `committing` lease whose outcome stays unknown is cleared the same way at 24 h. No run has produced unstaging that stays pending for 30 s; a three-node probe of this case is still to be run. Possible code changes, not made: settle before clearing a lapsed `committed` or `committing` lease, or escalate instead of writing by KV, or give `committed` the long expiry at the cost of 503s while unstaging stays stuck. Measured on the three-node harness `[ref-repo]`: 839 visibility waits, median 0 ms, p99 2 ms, maximum 4 ms, none reached the bound. The wait compares bodies by value; an earlier form compared them exactly and, on about 5 to 15% of commits, waited the full 15 s for the token document, likely because the stored token's computed timestamp did not compare equal, before the fix that compares the token by its string fields (not directly observed: no timeout has recurred to show the differing field). Gap A closes when a read checks the lease (or the success, a post-commit failure included, waits until the commit is visible), the ordering in (b) is tested, and a lapsed lease is no longer cleared without a settle (d), with a harness that lands a freeze between the commit point and unstaging. **Gap B (token read).** The unknown-outcome arm of `TransactWriteItems` is fixed: it reads the token with `txn_peek` (`3231463` `[ref-repo]`), present with the request's fingerprint means committed, and anything else (absent, another fingerprint, a read failure) answers 500 with the leases kept; the decision is unit-tested, the staged-token case is not tested end to end. **OPEN** for the retry path: three token reads are still outside a transaction, the pre-check and the `Exists` arm (SQL++ `USE KEYS` fetches) and the poll while a foreign lease is held under the same token (a KV get, every 50 ms), and each can miss a committed token that is not yet unstaged. From the code, not a run: a miss sends the request on to stage again, its in-transaction token create meets `Exists`, which retries until its 1.5 s deadline and answers a retryable `TransactionConflict` instead of a replay; the writes are not applied twice provided a query transaction's insert sees a committed, not yet unstaged, token as existing, which is not tested. Gap B leaves row 3.3 **OPEN** in part (the mapping to row 3.3 is this revision's reading) and closes when all three of the retry path's token reads use a transactional read. **What was probed.** On the single-node demo stack, two probes `[ref-repo]` found that a document mutated in an open query transaction shows no transaction xattr (`$XTOC` empty, `txn` and `_txn` absent); a KV read and an out-of-transaction `SELECT` see the old body; and the commit was visible at the first sample, 1 to 4 ms after `COMMIT WORK` returned. On the three-node harness (Couchbase 8.0.0, `durability = majority`) a probe polling every 5 ms during 40 transactions of 50 items `[ref-repo]` saw, before the writer's call returned, a partial state by `SELECT` in 40 of 40 and by KV in 33 of 40 (unstaging took a median of 18 ms, at most 36 ms, by `SELECT`); after the call returned, KV, `SELECT` and the call's answer never disagreed (0 of 40). A query engine frozen 40 ms after the commit was sent left a partial state for about 1 s, after which another node completed the unstaging while the engine stayed frozen, and the call answered success after the engine resumed. So the window the transactions documentation describes exists during unstaging; it was not seen after a successful answer, and a node failure after the commit point that lasts longer than about 1 s was not tested; this does not show that the window cannot outlast an answer |
 
 Two `init` fixes came out of the three-node harness and are in `f4f293d` `[ref-repo]`:
 the base index's twin was created before the collection existed on a fresh
@@ -1585,9 +1985,13 @@ propagates to another's manifest, a pre-existing multi-node race.
   RFC.
 - **The lease on every table.** A plain write takes the item's lease: an insert
   before the write, then a read and a remove after it, three KV operations
-  around the write instead of one, each with the backend's durability level.
-  There is no per-table flag and no way to turn the lease off (see
-  "Performance characteristics" for what is and is not measured). Under a
+  around the write instead of one; the insert and the remove carry the
+  backend's durability level. There is no per-table flag and no way to turn
+  the lease off. Measured on a three-node harness at `durability = majority`,
+  it added about 1 ms to the sequential median; with 8 threads the median run
+  gave about 26% less throughput and the mean of three runs about 12% less,
+  with run-to-run spread as large as the difference (see "Performance
+  characteristics"). Under a
   sustained transaction firehose on one item, plain writes to that item are
   refused with `TransactionConflictException` while a transaction holds the
   item's lease, which on a hot key can be most of the time. No count is quoted:
@@ -1667,14 +2071,17 @@ snapshots (8). What remains:
    a plain write that read the flag as unset could land while the first
    transaction committed the same key, and that race cannot be fenced from the
    backend alone, so every plain write takes the item's lease. The cost is a
-   lease insert, read and remove (three KV operations) around each write, each
-   with the backend's durability level. Whether the maintainers accept that on
-   every table, or want an opt-out for tables that never see a transaction
-   (which would need the fence the flag lacked), is the question. No figure is
-   quoted: the one-node figure of revision 4 predates the lease on every table
-   and is withdrawn, and the multi-node YCSB workload A measurement with the
-   lease on every table, at `durability = majority` on a replicated bucket, has
-   not been run (a condition of FCP).
+   lease insert, read and remove (three KV operations, two of them durable)
+   around each write. Whether the maintainers accept that on every table, or
+   want an opt-out for tables that never see a transaction (which would need
+   the fence the flag lacked), is the question. Measured on a three-node
+   harness at `durability = majority` on a bucket with one replica: about 1 ms
+   on the sequential median; with 8 threads about 26% less throughput in the
+   median run and about 12% less on the mean of three, with run-to-run spread
+   as large as the difference (see "Performance characteristics"). The
+   one-node figure of revision 4 predates the lease on every table and is
+   withdrawn, and the performance cluster's YCSB workload A with the lease on
+   every table has not been run.
 
 ## Prior art
 
