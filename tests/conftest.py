@@ -189,14 +189,16 @@ def create_and_cleanup_table(dynamodb_client, unique_table_name):
             dynamodb_client.delete_table(TableName=name)
         except dynamodb_client.exceptions.ResourceNotFoundException:
             continue
-        except dynamodb_client.exceptions.ResourceInUseException:
+        except dynamodb_client.exceptions.ResourceInUseException as e:
             # Table may be UPDATING (e.g., billing mode switch). Wait for
-            # ACTIVE then retry the delete.
-            wait_for_active(dynamodb_client, name)
-            try:
-                dynamodb_client.delete_table(TableName=name)
-            except dynamodb_client.exceptions.ResourceNotFoundException:
-                continue
+            # ACTIVE then retry the delete. A table the test already deleted
+            # is refused too while DELETING; then only wait for it to go.
+            if "Table is being deleted" not in str(e):
+                wait_for_active(dynamodb_client, name)
+                try:
+                    dynamodb_client.delete_table(TableName=name)
+                except dynamodb_client.exceptions.ResourceNotFoundException:
+                    continue
         # Wait for the table to be fully removed.
         wait_for_deleted(dynamodb_client, name)
 def wait_for_deleted(client, table_name: str, timeout: float = 300.0) -> None:
