@@ -822,11 +822,12 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
         open_gate(&mut gate).await;
         parked
     };
-    let ((numbered, numbered_at), read, parked) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(numbering, read, release)
-    })
-    .await
-    .expect("the numbering and the read finished");
+    let ((numbered, numbered_at), read, parked) =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(numbering, read, release)
+        })
+        .await
+        .expect("the numbering and the read finished");
     let (read, read_started, waited) = read.unwrap_or_else(|e| panic!("{e}"));
     if let Err(e) = parked {
         panic!("{e}; the read returned {read:?}");
