@@ -783,6 +783,11 @@ async fn the_worker_numbers_unread_shards_and_skips_a_locked_one() {
 /// numbering finished after that wait ran out, and then the next read returns
 /// the numbered record. The test does not control how long the server takes
 /// to commit the numbering once the gate opens.
+///
+/// "Finished" is when this client saw the commit acknowledged, not when the
+/// server committed, so a stall between the two can hide a read that ignored
+/// the commit. A commit in the last pause before the engine gives up also
+/// counts as late. Both gaps make the test more lenient, never stricter.
 #[tokio::test]
 async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
     let test = "a_read_during_a_numbering_succeeds_under_repeatable_read";
