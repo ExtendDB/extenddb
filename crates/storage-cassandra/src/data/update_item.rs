@@ -29,9 +29,10 @@ const OCC_MAX_RETRIES: u32 = 20;
 ///
 /// UpdateItem uses the window of `ttl_claim_backoff`, which PutItem and
 /// DeleteItem use for their version check, and keeps its own larger attempt
-/// count. The old window, 2 ms doubling to 16 ms, slept at most 286 ms over
+/// count. The old windows, 2 ms doubling to 16 ms, added up to 286 ms over
 /// all retries; 50 concurrent `ADD` calls on one item then used every attempt
-/// on a busy node. This window sleeps at most 3,836 ms over all retries.
+/// when five servers shared one Cassandra node (#878). These windows add up
+/// to 3,836 ms.
 fn occ_window_ms(attempt: u32) -> u64 {
     ttl_claim_window_ms(attempt)
 }
@@ -578,13 +579,12 @@ mod tests {
         }
     }
 
-    /// The loop sleeps after each lost attempt but the last. With the 16 ms
-    /// window those sleeps added up to at most 286 ms, and 50 writers on one
-    /// item used every attempt on a busy node.
+    /// The loop sleeps after each lost attempt but the last, each sleep below
+    /// its window. With the old 16 ms cap the windows added up to 286 ms, and
+    /// 50 writers on one item used every attempt in the five-server runs.
     #[test]
-    fn occ_retries_sleep_at_most_3836_ms_in_all() {
-        let worst: u64 = (0..OCC_MAX_RETRIES).map(occ_window_ms).sum();
-        assert_eq!(worst, 3_836);
-        assert!(worst >= 2_000, "worst case sleep {worst} ms");
+    fn occ_retry_windows_add_up_to_3836_ms() {
+        let windows: u64 = (0..OCC_MAX_RETRIES).map(occ_window_ms).sum();
+        assert_eq!(windows, 3_836);
     }
 }
