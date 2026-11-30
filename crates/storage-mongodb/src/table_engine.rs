@@ -745,9 +745,10 @@ impl MongoEngine {
 
         // Tags are keyed by the table ARN rather than table_id, so a table
         // recreated with the same name would inherit any left behind. They
-        // go in one transaction with the table metadata: ListTagsOfResource
-        // returns them for as long as the table reads DELETING (#604), as
-        // DynamoDB does.
+        // go in one transaction with the table metadata, so authorization's
+        // `aws:ResourceTag` reads still see them while the table reads
+        // DELETING (#604). ListTagsOfResource is unaffected: its existence
+        // check refuses a table that is not ACTIVE.
         self.delete_tags_and_table_doc(account_id, &input.table_name, &desc.table_arn)
             .await?;
 

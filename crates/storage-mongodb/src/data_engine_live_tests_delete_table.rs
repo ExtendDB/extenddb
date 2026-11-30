@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Live MongoDB tests of DeleteTable's tags (issue #604): the table's tags
-//! stay readable for as long as its catalog document says DELETING, and go
-//! with the document.
+//! stay in storage, where authorization reads `aws:ResourceTag`, for as long
+//! as its catalog document says DELETING, and go with the document.
 
 use bson::doc;
 use extenddb_core::types::{
