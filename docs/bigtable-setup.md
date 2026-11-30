@@ -6,7 +6,7 @@
 
 ## Prerequisites
 
-- Rust 1.91.1 or later
+- Rust 1.94.0 or later
 - For local development: the Google Cloud SDK `cbtemulator` binary (`gcloud components install bigtable`) or Docker (`gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators`)
 - For Google Cloud deployments:
   - A Cloud Bigtable instance (and optional second instance when separating catalog and data via `data_instance_id`)
@@ -24,7 +24,8 @@ Verify the compiled backend:
 
 ```bash
 ./target/release/extenddb version
-# extenddb 1.0.0 (bigtable)
+# extenddb 1.1.0
+# catalog migration 12 (bigtable)
 ```
 
 ## Local Setup (`cbtemulator`)

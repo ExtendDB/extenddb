@@ -151,6 +151,36 @@ fn parse_session_tags(v: &serde_json::Value) -> Vec<(String, String)> {
     }
 }
 
+fn decode_session_data_for_key(
+    v: &serde_json::Value,
+    expected_access_key_id: &str,
+) -> Option<SessionData> {
+    if v.get("access_key_id").and_then(serde_json::Value::as_str) != Some(expected_access_key_id) {
+        return None;
+    }
+    let session_policy = v
+        .get("session_policy")
+        .filter(|p| !p.is_null())
+        .map(|p| match p {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+    let session_tags = v
+        .get("session_tags")
+        .map(parse_session_tags)
+        .unwrap_or_default();
+    let created_at = v
+        .get("created_at")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_rfc3339)
+        .and_then(|dt| dt.format(&Rfc3339).ok());
+    Some(SessionData {
+        session_policy,
+        session_tags,
+        created_at,
+    })
+}
+
 fn session_expires_at(v: &serde_json::Value) -> Option<(i64, OffsetDateTime)> {
     if let Some(secs) = v.get("expires_unix").and_then(serde_json::Value::as_i64)
         && let Ok(dt) = OffsetDateTime::from_unix_timestamp(secs)
@@ -2773,63 +2803,40 @@ impl AuthorizationStore for BigtableCatalogStore {
 
     fn fetch_session_data(
         &self,
-        account_id: &str,
-        role_name: &str,
-        session_name: &str,
+        access_key_id: &str,
     ) -> BoxFuture<'_, OpResult<Option<SessionData>>> {
-        let account_id = account_id.to_owned();
-        let role_name = role_name.to_owned();
-        let session_name = session_name.to_owned();
+        let access_key_id = access_key_id.to_owned();
         Box::pin(async move {
-            let rows = self
-                .cat()
-                .scan_prefix(keys::IAM_SESSION_SCAN_PREFIX)
-                .await
-                .map_err(internal_op_err)?;
-            let now = OffsetDateTime::now_utc();
-            let mut latest: Option<(OffsetDateTime, serde_json::Value)> = None;
-            for (_, v) in rows {
-                if v.get("account_id").and_then(serde_json::Value::as_str) != Some(&account_id)
-                    || v.get("role_name").and_then(serde_json::Value::as_str) != Some(&role_name)
-                    || v.get("session_name").and_then(serde_json::Value::as_str)
-                        != Some(&session_name)
-                {
-                    continue;
-                }
-                if let Some((_, exp)) = session_expires_at(&v)
-                    && exp < now
-                {
-                    continue;
-                }
-                let created = parse_created_at(&v);
-                if latest.as_ref().is_none_or(|(prev, _)| created >= *prev) {
-                    latest = Some((created, v));
-                }
+            let idx_key = keys::iam_session_access_key(&access_key_id);
+            if access_key_id.is_empty()
+                || idx_key.len() > crate::data::encoding::row_key::MAX_ROW_KEY_SIZE
+            {
+                return Ok(None);
             }
-            let Some((_, v)) = latest else {
+            let cat = self.cat();
+            // `iam_session_ak:<access_key_id>` maps each role session's unique
+            // access key directly to its `iam_session:<session_token>` row, and
+            // the session row is returned whether or not it has expired
+            // (authentication rejects an expired session's key before
+            // authorization reads its session data).
+            let Some(idx_val) = cat.get(&idx_key).await.map_err(internal_op_err)? else {
                 return Ok(None);
             };
-            let session_policy =
-                v.get("session_policy")
-                    .filter(|p| !p.is_null())
-                    .map(|p| match p {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    });
-            let session_tags = v
-                .get("session_tags")
-                .map(parse_session_tags)
-                .unwrap_or_default();
-            let created_at = v
-                .get("created_at")
+            let Some(session_token) = idx_val
+                .get("session_token")
                 .and_then(serde_json::Value::as_str)
-                .and_then(parse_rfc3339)
-                .and_then(|dt| dt.format(&Rfc3339).ok());
-            Ok(Some(SessionData {
-                session_policy,
-                session_tags,
-                created_at,
-            }))
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(None);
+            };
+            let sess_key = keys::iam_session(session_token);
+            if sess_key.len() > crate::data::encoding::row_key::MAX_ROW_KEY_SIZE {
+                return Ok(None);
+            }
+            let Some(v) = cat.get(&sess_key).await.map_err(internal_op_err)? else {
+                return Ok(None);
+            };
+            Ok(decode_session_data_for_key(&v, &access_key_id))
         })
     }
 
@@ -2965,7 +2972,10 @@ impl extenddb_auth::CredentialStore for BigtableCredentialStore {
         &self,
         access_key_id: &str,
     ) -> Result<Option<extenddb_auth::StoredCredential>, DynamoDbError> {
-        if !access_key_id.starts_with("AKIA") && !access_key_id.starts_with("ASIA") {
+        if (!access_key_id.starts_with("AKIA") && !access_key_id.starts_with("ASIA"))
+            || keys::iam_session_access_key(access_key_id).len()
+                > crate::data::encoding::row_key::MAX_ROW_KEY_SIZE
+        {
             return Ok(None);
         }
 
@@ -2989,11 +2999,16 @@ impl extenddb_auth::CredentialStore for BigtableCredentialStore {
             let Some(session_token) = idx_val
                 .get("session_token")
                 .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
             else {
                 return Ok(None);
             };
+            let sess_key = keys::iam_session(session_token);
+            if sess_key.len() > crate::data::encoding::row_key::MAX_ROW_KEY_SIZE {
+                return Ok(None);
+            }
             let Some(sess) = cat
-                .get(&keys::iam_session(session_token))
+                .get(&sess_key)
                 .await
                 .map_err(|e| redacted_auth_error(access_key_id, "session read", e))?
             else {
@@ -3133,5 +3148,69 @@ mod tests {
             }
             other => panic!("expected InternalServerError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_session_data_returns_expired_and_live_rows_matching_access_key() {
+        let row = json!({
+            "session_token": "tok-1",
+            "access_key_id": "ASIA_TEST_EXPIRED",
+            "account_id": "111111111111",
+            "role_name": "AppRole",
+            "session_name": "reused-name",
+            "session_policy": {"Version": "2012-10-17", "Statement": []},
+            "session_tags": [{"Key": "env", "Value": "prod"}],
+            "expires_unix": 1_700_000_000_i64,
+            "expires_at": "2023-11-14T22:13:20Z",
+            "created_at": "2023-11-14T21:13:20.123456789Z",
+        });
+        let Some(decoded) = decode_session_data_for_key(&row, "ASIA_TEST_EXPIRED") else {
+            panic!("matching access_key_id must decode even when expired");
+        };
+        assert_eq!(
+            decoded.session_tags,
+            vec![("env".to_owned(), "prod".to_owned())]
+        );
+        assert_eq!(
+            decoded.created_at.as_deref(),
+            Some("2023-11-14T21:13:20.123456789Z")
+        );
+        assert!(decoded.session_policy.is_some());
+        assert!(decode_session_data_for_key(&row, "ASIA_TEST_OTHER").is_none());
+
+        let minimal = json!({
+            "access_key_id": "ASIA_TEST_MIN",
+            "session_policy": null,
+            "session_tags": null,
+            "created_at": "2026-01-01T00:00:00Z",
+        });
+        let Some(min_decoded) = decode_session_data_for_key(&minimal, "ASIA_TEST_MIN") else {
+            panic!("minimal session row must decode");
+        };
+        assert!(min_decoded.session_policy.is_none());
+        assert!(min_decoded.session_tags.is_empty());
+        assert_eq!(
+            min_decoded.created_at.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+
+        let str_policy_obj_tags = json!({
+            "access_key_id": "ASIA_TEST_STR",
+            "session_policy": "{\"Version\":\"2012-10-17\"}",
+            "session_tags": {"team": "storage"},
+            "created_at": "2026-06-01T12:00:00Z",
+        });
+        let Some(str_decoded) = decode_session_data_for_key(&str_policy_obj_tags, "ASIA_TEST_STR")
+        else {
+            panic!("string policy + object tags row must decode");
+        };
+        assert_eq!(
+            str_decoded.session_policy.as_deref(),
+            Some("{\"Version\":\"2012-10-17\"}")
+        );
+        assert_eq!(
+            str_decoded.session_tags,
+            vec![("team".to_owned(), "storage".to_owned())]
+        );
     }
 }

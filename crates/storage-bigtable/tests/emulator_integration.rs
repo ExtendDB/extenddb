@@ -2781,6 +2781,46 @@ async fn test_catalog_iam_secrets_metrics_conformance() {
         ),
         "expected ExpiredTokenException, got {expired_err:?}"
     );
+    {
+        use extenddb_storage::authorization_store::AuthorizationStore;
+        let oversized_asia = format!("ASIA{}", "X".repeat(4_100));
+        assert!(
+            cred_store
+                .lookup_credential(&oversized_asia)
+                .await
+                .expect("oversized ASIA returns Ok(None) rather than gRPC InvalidArgument")
+                .is_none()
+        );
+        assert!(
+            store
+                .fetch_session_data(live_asia_id)
+                .await
+                .expect("fetch live session data")
+                .is_some()
+        );
+        assert!(
+            store
+                .fetch_session_data(exp_asia_id)
+                .await
+                .expect("fetch expired session data")
+                .is_some(),
+            "fetch_session_data returns an expired session's row without re-checking expiry"
+        );
+        assert!(
+            store
+                .fetch_session_data("")
+                .await
+                .expect("fetch empty access_key_id")
+                .is_none()
+        );
+        assert!(
+            store
+                .fetch_session_data(&oversized_asia)
+                .await
+                .expect("fetch oversized access_key_id")
+                .is_none()
+        );
+    }
 
     store
         .delete_account(cred_acct)
@@ -2800,6 +2840,23 @@ async fn test_catalog_iam_secrets_metrics_conformance() {
             .expect("lookup deleted ASIA")
             .is_none()
     );
+    {
+        use extenddb_storage::authorization_store::AuthorizationStore;
+        assert!(
+            store
+                .fetch_session_data(live_asia_id)
+                .await
+                .expect("fetch deleted live session data")
+                .is_none()
+        );
+        assert!(
+            store
+                .fetch_session_data(exp_asia_id)
+                .await
+                .expect("fetch deleted expired session data")
+                .is_none()
+        );
+    }
 
     // 4. Full encryption-key command conformance (switch, rotate, rewrap, reset, CAS).
     extenddb_storage::key_conformance::run(
@@ -7724,7 +7781,7 @@ async fn test_drop_databases_foreign_safety_migrations_fencing_backup_and_auth_r
     let conn_str = cfg.connection_string();
     let uninit_check = extenddb_storage_bigtable::migrations::register_and_check(
         &conn_str,
-        "1.0.0",
+        env!("CARGO_PKG_VERSION"),
         Timing::PRODUCTION,
     )
     .await;
@@ -11700,4 +11757,388 @@ async fn test_query_begins_with_max_unicode_scalar_base_gsi_and_lsi() {
             assert_eq!(got, want, "{label} BETWEEN [{low:?}, {high:?}]");
         }
     }
+}
+
+#[tokio::test]
+async fn test_session_data_by_access_key_bootstrap_env_special_tokens_and_stream_refusal() {
+    use extenddb_storage::bootstrapper::{Bootstrapper, write_bootstrap_rows};
+    use extenddb_storage::migrations::{CatalogMigrations, RunKind, run_with_status};
+    use extenddb_storage::server_components::{KeySource, load_secret_keys};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    // 1. Role session data conformance (#1523): same-name sessions of one role
+    //    read their own policy, tags, and issue time by access key ID (including
+    //    expired sessions), and unknown access keys return None.
+    let unkeyed_store =
+        extenddb_storage_bigtable::BigtableCatalogStore::new(ctx.client.clone(), None);
+    let loaded_keys = load_secret_keys(&unkeyed_store, KeySource::CatalogKey)
+        .await
+        .expect("load catalog secret keys");
+    let store =
+        extenddb_storage_bigtable::BigtableCatalogStore::new(ctx.client.clone(), loaded_keys);
+    extenddb_storage::session_data_conformance::run(
+        &store,
+        "888877776667",
+        extenddb_storage::session_data_conformance::Expectations::default(),
+    )
+    .await;
+
+    // 2. Bootstrapper admin variables (#1349): `write_bootstrap_rows` passes an
+    //    empty `EXTENDDB_ADMIN_USER` or `EXTENDDB_ADMIN_PASSWORD` as unset,
+    //    treats a supplied password (with or without `EXTENDDB_ADMIN_USER`) as
+    //    environment-sourced (`generated_password: None, from_env: true`), and
+    //    re-runs idempotently.
+    let admin_cases = [
+        (Some(""), Some(""), "admin", false),
+        (None, Some("Supplied-pw-1"), "admin", true),
+        (Some("ops"), None, "ops", false),
+        (Some("ops"), Some("Supplied-pw-1"), "ops", true),
+    ];
+    for (row_idx, (env_user, env_pass, expected_name, expected_from_env)) in
+        admin_cases.into_iter().enumerate()
+    {
+        let suffix = &Uuid::new_v4().to_string().replace('-', "")[..8];
+        let cfg = BigtableStorageConfig {
+            project_id: format!("adm-proj-{suffix}"),
+            instance_id: format!("adm-inst-{suffix}"),
+            emulator_host: ctx.config.emulator_host.clone(),
+            ..BigtableStorageConfig::default()
+        };
+        let bootstrapper = BigtableBootstrapper::new(cfg);
+        let migrations = BigtableCatalogMigrations;
+        let target = bootstrapper.init_target();
+        let lock = migrations
+            .lock(&target, Duration::from_secs(10))
+            .await
+            .expect("lock fresh catalog");
+        let status = migrations
+            .status_under_lock(&lock, &target)
+            .await
+            .expect("status under lock");
+        run_with_status(
+            &migrations,
+            &status,
+            &lock,
+            env!("CARGO_PKG_VERSION"),
+            RunKind::Create,
+        )
+        .await
+        .expect("create baseline migrations");
+        bootstrapper.hold(&lock);
+        let admin_res = write_bootstrap_rows(&bootstrapper, env_user, env_pass).await;
+        let rerun_user = if expected_name == "admin" {
+            Some("")
+        } else {
+            Some(expected_name)
+        };
+        let rerun_res = write_bootstrap_rows(&bootstrapper, rerun_user, Some("")).await;
+        migrations.release(lock).await;
+
+        let admin = admin_res.expect("write_bootstrap_rows");
+        assert_eq!(
+            (
+                admin.username.as_str(),
+                admin.already_existed,
+                admin.from_env,
+                admin.generated_password.is_some(),
+            ),
+            (expected_name, false, expected_from_env, !expected_from_env),
+            "row {row_idx}"
+        );
+        let rerun = rerun_res.expect("idempotent write_bootstrap_rows");
+        assert_eq!(
+            (
+                rerun.username.as_str(),
+                rerun.already_existed,
+                rerun.from_env,
+                rerun.generated_password.is_none(),
+            ),
+            (expected_name, true, expected_from_env, true),
+            "rerun {row_idx}"
+        );
+    }
+
+    // 3. `ClientRequestToken` special characters and `stored_token` forms (#1375):
+    //    tokens carrying NUL, backslashes, control characters, and astral UTF-8
+    //    apply once, replay cleanly, reject payload mismatches, keep `x\0y`
+    //    distinct from `x\\0y`, and survive non-expired idempotency cleanup scans.
+    let tok_tbl = unique_name("idem_special_tokens");
+    ctx.engine
+        .create_table(
+            &ctx.account_id,
+            CreateTableInput {
+                table_name: tok_tbl.clone(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "pk".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                deletion_protection_enabled: Some(false),
+                ..CreateTableInput::default()
+            },
+        )
+        .await
+        .expect("create token table");
+    let tok_ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tok_tbl)
+        .await
+        .expect("table_key_info");
+    let maps = ExpressionMaps::default();
+    let special_tokens = [
+        "plain-token-1",
+        "\\0",
+        "😀😀\\0after-astral",
+        "\\\\\\\\",
+        "abc\x01\t\\0def",
+        "raw-\0-direct",
+    ];
+    for (idx, tok) in special_tokens.into_iter().enumerate() {
+        let mut item = Item::new();
+        item.insert("pk".into(), AttributeValue::S(format!("k-{idx}")));
+        item.insert("v".into(), AttributeValue::N("1".into()));
+        let ops = [TransactWriteOp::Put {
+            key_info: &tok_ki,
+            item: &item,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        ctx.engine
+            .transact_write_items(
+                &ops,
+                Some(IdempotencyKey {
+                    account_id: &ctx.account_id,
+                    token: tok,
+                    fingerprint: "fp-v1",
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("initial apply for token {tok:?}: {e:?}"));
+        let replay = ctx
+            .engine
+            .transact_write_items(
+                &ops,
+                Some(IdempotencyKey {
+                    account_id: &ctx.account_id,
+                    token: tok,
+                    fingerprint: "fp-v1",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(replay, Err(StorageError::IdempotentReplay)),
+            "expected IdempotentReplay for {tok:?}, got {replay:?}"
+        );
+        let mismatch = ctx
+            .engine
+            .transact_write_items(
+                &ops,
+                Some(IdempotencyKey {
+                    account_id: &ctx.account_id,
+                    token: tok,
+                    fingerprint: "fp-v2",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(mismatch, Err(StorageError::IdempotentMismatch)),
+            "expected IdempotentMismatch for {tok:?}, got {mismatch:?}"
+        );
+    }
+
+    // `stored_token("x\0y")` == `"x\\0y"` vs `stored_token("x\\0y")` == `"x\\\\0y"` must never collide.
+    for (idx, distinct_tok) in ["x\\0y", "x\\\\0y"].into_iter().enumerate() {
+        let mut item = Item::new();
+        item.insert("pk".into(), AttributeValue::S(format!("distinct-{idx}")));
+        let ops = [TransactWriteOp::Put {
+            key_info: &tok_ki,
+            item: &item,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        ctx.engine
+            .transact_write_items(
+                &ops,
+                Some(IdempotencyKey {
+                    account_id: &ctx.account_id,
+                    token: distinct_tok,
+                    fingerprint: "fp-distinct",
+                }),
+            )
+            .await
+            .expect("distinct escaped forms must both execute as separate transactions");
+    }
+
+    let cleaned = ctx
+        .engine
+        .cleanup_expired_idempotency_tokens(600)
+        .await
+        .expect("cleanup scan over special UTF-8/NUL idempotency keys");
+    assert_eq!(cleaned, 0);
+
+    // 4. Stream-state refusal precedes companion edits and writes no other
+    //    member (#963): on a table that never had a stream, one whose stream
+    //    was disabled, and one whose stream is already enabled, a refused
+    //    disable/enable alongside `TableClass`, `OnDemandThroughput`, or
+    //    `GlobalSecondaryIndexUpdates` answers the stream-state refusal and
+    //    leaves all stored table fields untouched.
+    let tbl_never = unique_name("stream_refuse_never");
+    let tbl_off = unique_name("stream_refuse_off");
+    let tbl_on = unique_name("stream_refuse_on");
+    for (name, with_stream) in [(&tbl_never, false), (&tbl_off, true), (&tbl_on, true)] {
+        ctx.engine
+            .create_table(
+                &ctx.account_id,
+                CreateTableInput {
+                    table_name: name.clone(),
+                    key_schema: vec![KeySchemaElement {
+                        attribute_name: "pk".to_owned(),
+                        key_type: KeyType::Hash,
+                    }],
+                    attribute_definitions: vec![
+                        AttributeDefinition {
+                            attribute_name: "pk".to_owned(),
+                            attribute_type: ScalarAttributeType::S,
+                        },
+                        AttributeDefinition {
+                            attribute_name: "g".to_owned(),
+                            attribute_type: ScalarAttributeType::S,
+                        },
+                    ],
+                    global_secondary_indexes: Some(vec![GsiInput {
+                        index_name: "gsi1".to_owned(),
+                        key_schema: vec![KeySchemaElement {
+                            attribute_name: "g".to_owned(),
+                            key_type: KeyType::Hash,
+                        }],
+                        projection: Projection {
+                            projection_type: ProjectionType::KeysOnly,
+                            non_key_attributes: None,
+                        },
+                        provisioned_throughput: None,
+                        warm_throughput: None,
+                    }]),
+                    billing_mode: Some(BillingMode::PayPerRequest),
+                    stream_specification: with_stream.then_some(StreamSpecification {
+                        stream_enabled: true,
+                        stream_view_type: Some(StreamViewType::KeysOnly),
+                    }),
+                    deletion_protection_enabled: Some(false),
+                    ..CreateTableInput::default()
+                },
+            )
+            .await
+            .expect("create stream refusal table");
+    }
+    ctx.engine
+        .update_table(
+            &ctx.account_id,
+            serde_json::from_value(serde_json::json!({
+                "TableName": tbl_off,
+                "StreamSpecification": {"StreamEnabled": false},
+            }))
+            .expect("disable input"),
+        )
+        .await
+        .expect("disable stream on tbl_off");
+
+    for name in [&tbl_never, &tbl_off] {
+        let companion_input: extenddb_core::types::UpdateTableInput =
+            serde_json::from_value(serde_json::json!({
+                "TableName": name,
+                "StreamSpecification": {"StreamEnabled": false},
+                "TableClass": "STANDARD_INFREQUENT_ACCESS",
+                "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 100},
+                "GlobalSecondaryIndexUpdates": [{
+                    "Update": {
+                        "IndexName": "gsi1",
+                        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
+                    }
+                }],
+            }))
+            .expect("companion update input");
+        match ctx
+            .engine
+            .update_table(&ctx.account_id, companion_input)
+            .await
+        {
+            Err(StorageError::Validation(msg)) => assert_eq!(
+                msg,
+                format!("Table has no stream to disable: TableName: {name}")
+            ),
+            other => panic!("expected Table has no stream to disable for {name}, got {other:?}"),
+        }
+        let desc = ctx
+            .engine
+            .describe_table(
+                &ctx.account_id,
+                DescribeTableInput {
+                    table_name: name.clone(),
+                },
+            )
+            .await
+            .expect("describe after refused disable");
+        assert!(desc.table_class_summary.is_none(), "{name} table_class");
+        assert!(desc.on_demand_throughput.is_none(), "{name} on_demand");
+    }
+
+    let enable_companion_input: extenddb_core::types::UpdateTableInput =
+        serde_json::from_value(serde_json::json!({
+            "TableName": tbl_on,
+            "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"},
+            "TableClass": "STANDARD_INFREQUENT_ACCESS",
+            "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 100},
+            "GlobalSecondaryIndexUpdates": [{
+                "Update": {
+                    "IndexName": "gsi1",
+                    "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
+                }
+            }],
+        }))
+        .expect("enable companion update input");
+    match ctx
+        .engine
+        .update_table(&ctx.account_id, enable_companion_input)
+        .await
+    {
+        Err(StorageError::Validation(msg)) => assert_eq!(
+            msg,
+            format!("Table already has an enabled stream: TableName: {tbl_on}")
+        ),
+        other => panic!("expected Table already has an enabled stream for {tbl_on}, got {other:?}"),
+    }
+    let desc_on = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: tbl_on.clone(),
+            },
+        )
+        .await
+        .expect("describe after refused enable");
+    assert!(
+        desc_on.table_class_summary.is_none(),
+        "{tbl_on} table_class"
+    );
+    assert!(desc_on.on_demand_throughput.is_none(), "{tbl_on} on_demand");
+    assert_eq!(
+        desc_on
+            .stream_specification
+            .as_ref()
+            .and_then(|s| s.stream_view_type),
+        Some(StreamViewType::KeysOnly)
+    );
 }

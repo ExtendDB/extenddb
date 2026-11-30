@@ -4030,7 +4030,17 @@ impl TableEngine for BigtableEngine {
                     return Err(StorageError::TableNotActive(input.table_name.clone()));
                 }
 
-                if let Some(updates) = &input.global_secondary_index_updates
+                let stream_precheck_ok = input.stream_specification.as_ref().is_none_or(|spec| {
+                    extenddb_storage::stream_lineage::stream_change(
+                        &input.table_name,
+                        initial_desc.stream_specification.as_ref(),
+                        spec,
+                    )
+                    .is_ok()
+                });
+
+                if stream_precheck_ok
+                    && let Some(updates) = &input.global_secondary_index_updates
                     && updates.iter().any(|u| u.create.is_some())
                 {
                     let building: Vec<String> = initial_desc
@@ -4156,6 +4166,109 @@ impl TableEngine for BigtableEngine {
                         return Err(StorageError::TableNotActive(
                             input_for_cas.table_name.clone(),
                         ));
+                    }
+
+                    // Decide any stream change before applying companion fields or GSI
+                    // updates so a refused disable/enable writes no other table member
+                    // (while still closing any open shards left behind by a prior
+                    // disable via `CatalogJsonAction::NoOp`).
+                    let mut stream_op = PendingStreamOp::None;
+                    if let Some(spec) = &input_for_cas.stream_specification {
+                        let label_to_close_prior =
+                            extenddb_storage::stream_lineage::disabled_stream_to_close(
+                                description.stream_specification.as_ref(),
+                                description.latest_stream_label.as_deref(),
+                                spec,
+                            )
+                            .map(str::to_owned);
+
+                        match extenddb_storage::stream_lineage::stream_change(
+                            &input_for_cas.table_name,
+                            description.stream_specification.as_ref(),
+                            spec,
+                        ) {
+                            Err(StorageError::Validation(msg)) => {
+                                if let Some(lbl) = label_to_close_prior {
+                                    stream_op = PendingStreamOp::RefuseAfterClosingDisabled {
+                                        table_id: description.table_id.clone(),
+                                        label_to_close: lbl,
+                                        refusal_message: msg,
+                                    };
+                                    return Ok((
+                                        CatalogJsonAction::NoOp,
+                                        (
+                                            data_table,
+                                            description,
+                                            Vec::new(),
+                                            Vec::new(),
+                                            stream_op,
+                                        ),
+                                    ));
+                                }
+                                return Err(StorageError::Validation(msg));
+                            }
+                            Err(other) => return Err(other),
+                            Ok(change) => {
+                                let next_spec =
+                                    extenddb_storage::stream_lineage::stored_specification(
+                                        change,
+                                        description.stream_specification.as_ref(),
+                                        spec,
+                                    );
+                                match change {
+                                    extenddb_storage::stream_lineage::StreamChange::Enable(
+                                        view,
+                                    ) => {
+                                        let (label, used_precreated) = match &pre_stream_for_cas {
+                                            Some((pre_tid, pre_lbl, pre_view))
+                                                if *pre_tid == description.table_id
+                                                    && *pre_view == view
+                                                    && description
+                                                        .latest_stream_label
+                                                        .as_deref()
+                                                        .is_none_or(|cur| {
+                                                            cur < pre_lbl.as_str()
+                                                        }) =>
+                                            {
+                                                (pre_lbl.clone(), true)
+                                            }
+                                            _ => (
+                                                extenddb_storage::stream_lineage::next_stream_label(
+                                                    description.latest_stream_label.as_deref(),
+                                                ),
+                                                false,
+                                            ),
+                                        };
+                                        let arn = crate::streams::build_stream_arn(
+                                            &region,
+                                            &acct_for_cas,
+                                            &input_for_cas.table_name,
+                                            &label,
+                                        );
+                                        description.latest_stream_arn = Some(arn);
+                                        description.latest_stream_label = Some(label.clone());
+                                        description.stream_specification = Some(next_spec);
+                                        stream_op = PendingStreamOp::Enable {
+                                            table_id: description.table_id.clone(),
+                                            label,
+                                            view,
+                                            label_to_close_prior,
+                                            used_precreated_shards: used_precreated,
+                                        };
+                                    }
+                                    extenddb_storage::stream_lineage::StreamChange::Disable => {
+                                        let label_to_close =
+                                            description.latest_stream_label.clone();
+                                        description.stream_specification = Some(next_spec);
+                                        stream_op = PendingStreamOp::Disable {
+                                            table_id: description.table_id.clone(),
+                                            label_to_close,
+                                            label_to_close_prior,
+                                        };
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     let stored_billing = description
@@ -4434,105 +4547,6 @@ impl TableEngine for BigtableEngine {
                         );
                     }
 
-                    let mut stream_op = PendingStreamOp::None;
-                    if let Some(spec) = &input_for_cas.stream_specification {
-                        let label_to_close_prior =
-                            extenddb_storage::stream_lineage::disabled_stream_to_close(
-                                description.stream_specification.as_ref(),
-                                description.latest_stream_label.as_deref(),
-                                spec,
-                            )
-                            .map(str::to_owned);
-
-                        match extenddb_storage::stream_lineage::stream_change(
-                            &input_for_cas.table_name,
-                            description.stream_specification.as_ref(),
-                            spec,
-                        ) {
-                            Err(StorageError::Validation(msg)) => {
-                                if let Some(lbl) = label_to_close_prior {
-                                    stream_op = PendingStreamOp::RefuseAfterClosingDisabled {
-                                        table_id: description.table_id.clone(),
-                                        label_to_close: lbl,
-                                        refusal_message: msg,
-                                    };
-                                    return Ok((
-                                        CatalogJsonAction::NoOp,
-                                        (
-                                            data_table,
-                                            description,
-                                            created_gsis,
-                                            deleted_gsi_names,
-                                            stream_op,
-                                        ),
-                                    ));
-                                }
-                                return Err(StorageError::Validation(msg));
-                            }
-                            Err(other) => return Err(other),
-                            Ok(change) => {
-                                let next_spec =
-                                    extenddb_storage::stream_lineage::stored_specification(
-                                        change,
-                                        description.stream_specification.as_ref(),
-                                        spec,
-                                    );
-                                match change {
-                                    extenddb_storage::stream_lineage::StreamChange::Enable(
-                                        view,
-                                    ) => {
-                                        let (label, used_precreated) = match &pre_stream_for_cas {
-                                            Some((pre_tid, pre_lbl, pre_view))
-                                                if *pre_tid == description.table_id
-                                                    && *pre_view == view
-                                                    && description
-                                                        .latest_stream_label
-                                                        .as_deref()
-                                                        .is_none_or(|cur| {
-                                                            cur < pre_lbl.as_str()
-                                                        }) =>
-                                            {
-                                                (pre_lbl.clone(), true)
-                                            }
-                                            _ => (
-                                                extenddb_storage::stream_lineage::next_stream_label(
-                                                    description.latest_stream_label.as_deref(),
-                                                ),
-                                                false,
-                                            ),
-                                        };
-                                        let arn = crate::streams::build_stream_arn(
-                                            &region,
-                                            &acct_for_cas,
-                                            &input_for_cas.table_name,
-                                            &label,
-                                        );
-                                        description.latest_stream_arn = Some(arn);
-                                        description.latest_stream_label = Some(label.clone());
-                                        description.stream_specification = Some(next_spec);
-                                        stream_op = PendingStreamOp::Enable {
-                                            table_id: description.table_id.clone(),
-                                            label,
-                                            view,
-                                            label_to_close_prior,
-                                            used_precreated_shards: used_precreated,
-                                        };
-                                    }
-                                    extenddb_storage::stream_lineage::StreamChange::Disable => {
-                                        let label_to_close =
-                                            description.latest_stream_label.clone();
-                                        description.stream_specification = Some(next_spec);
-                                        stream_op = PendingStreamOp::Disable {
-                                            table_id: description.table_id.clone(),
-                                            label_to_close,
-                                            label_to_close_prior,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     insert_table_description_into_row(&mut row, &description)?;
                     Ok((
                         CatalogJsonAction::Put(row),
@@ -4567,6 +4581,16 @@ impl TableEngine for BigtableEngine {
                     }
                 };
 
+            if matches!(
+                stream_op,
+                PendingStreamOp::RefuseAfterClosingDisabled { .. }
+            ) && !precreated_shadows.is_empty()
+                && let Ok(mut admin) = AdminClient::connect(&self.client).await
+            {
+                for s in &precreated_shadows {
+                    let _ = admin.delete_table(s).await;
+                }
+            }
             let used_precreated_shards = matches!(
                 stream_op,
                 PendingStreamOp::Enable {
