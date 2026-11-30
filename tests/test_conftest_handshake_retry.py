@@ -20,7 +20,7 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ConnectionClosedError, SSLError
 
-from conftest import call_with_handshake_retry
+from conftest import HandshakeRetryClient, call_with_handshake_retry
 
 
 def _self_signed_cert(tmp_path) -> tuple[str, str]:
@@ -226,4 +226,32 @@ def test_a_post_send_ssl_error_is_not_retried_despite_a_handshake_context(tmp_pa
         with pytest.raises(SSLError):
             call_with_handshake_retry(call, attempts=3)
     assert len(calls) == 1
+    assert _requests(got) == 1
+
+
+def test_a_wrapped_client_retries_a_handshake_failure_of_each_operation(capsys):
+    """Every operation of the wrapper goes through the retry, and `exceptions`
+    passes through. The listener fails every handshake, so the call is made
+    `attempts` times and the last error is raised."""
+    port = _listener(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+    inner = _client(f"https://127.0.0.1:{port}")
+    wrapped = HandshakeRetryClient(inner, attempts=3)
+    with pytest.raises(SSLError):
+        wrapped.put_item(TableName="t", Item={"pk": {"S": "a"}})
+    assert capsys.readouterr().out.count("retrying after a TLS handshake failure") == 2
+    assert wrapped.exceptions is inner.exceptions
+
+
+def test_a_wrapped_client_does_not_retry_a_failure_after_the_handshake(tmp_path):
+    cert, key = _self_signed_cert(tmp_path)
+    got = []
+
+    def handler(tls):
+        got.append(_read_request(tls))
+        _write_raw_bytes(tls)
+
+    with _tls_listener(cert, key, handler) as port:
+        wrapped = HandshakeRetryClient(_client(f"https://127.0.0.1:{port}"), attempts=3)
+        with pytest.raises(SSLError):
+            wrapped.list_tables()
     assert _requests(got) == 1

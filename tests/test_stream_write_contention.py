@@ -29,7 +29,7 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import HandshakeRetryClient, scoped_table
 
 WRITERS = 8
 OPS_PER_WRITER = 60
@@ -54,7 +54,9 @@ UNAVAILABLE_PAUSE = 0.05
 
 @pytest.fixture(scope="module")
 def raw_client(endpoint_url):
-    """A client that never retries, so every failure is seen."""
+    """A client that never retries, so every failure is seen, except that a
+    request whose TLS handshake failed is sent again (tests/conftest.py,
+    `call_with_handshake_retry`): the server never read it."""
     kwargs: dict = {
         "service_name": "dynamodb",
         "region_name": os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
@@ -67,7 +69,7 @@ def raw_client(endpoint_url):
         kwargs["endpoint_url"] = endpoint_url
         if endpoint_url.startswith("https://"):
             kwargs["verify"] = False
-    return boto3.client(**kwargs)
+    return HandshakeRetryClient(boto3.client(**kwargs))
 
 
 @pytest.fixture(scope="module")
@@ -115,6 +117,12 @@ def stream_gsi_table(dynamodb_client):
         StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"},
     ) as name:
         yield name
+
+
+def test_the_writers_client_retries_a_tls_handshake_failure(raw_client):
+    """The four race tests send their writes through `raw_client`; a handshake
+    failure of one writer's new connection must not fail the test (#1477)."""
+    assert isinstance(raw_client, HandshakeRetryClient)
 
 
 def _run_writers(count: int, body) -> list:

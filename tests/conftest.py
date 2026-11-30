@@ -13,6 +13,7 @@ REQ-TEST-002, REQ-TEST-003
 
 from __future__ import annotations
 
+import functools
 import os
 import ssl
 import sys
@@ -302,6 +303,23 @@ def call_with_handshake_retry(fn, *args, attempts: int = 4, **kwargs):
                 raise
             sys.stdout.write(f"retrying after a TLS handshake failure: {e!r}\n")
             time.sleep(0.05 * (attempt + 1))
+
+
+class HandshakeRetryClient:
+    """Wraps a boto3 client so that each operation goes through
+    `call_with_handshake_retry`. Use it only on a client built with
+    total_max_attempts=1, the case the retry is safe for. Attributes that are
+    not operations (`exceptions`, `meta`) pass through unchanged."""
+
+    def __init__(self, client, attempts: int = 4):
+        self._client = client
+        self._attempts = attempts
+
+    def __getattr__(self, name):
+        attr = getattr(self._client, name)
+        if not callable(attr):
+            return attr
+        return functools.partial(call_with_handshake_retry, attr, attempts=self._attempts)
 
 
 # Shared CLI/lifecycle fixture (used by lifecycle + GSI-queue integration tests).
