@@ -163,6 +163,8 @@ paths = ["$TMP_CANON"]
 [export]
 paths = ["$TMP_CANON"]
 
+# cassandra-pytest uploads this server's log as a public artifact on
+# failure. Keep the level at info: the log was checked for secrets at info.
 [logging]
 level  = "info"
 format = "pretty"
