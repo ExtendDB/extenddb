@@ -9,6 +9,7 @@ tests need no ExtendDB server.
 from __future__ import annotations
 
 import contextlib
+import copy
 import shutil
 import socket
 import ssl
@@ -114,15 +115,36 @@ def _requests(got: list[bytes]) -> int:
     return sum(1 for r in got if r.startswith(b"POST "))
 
 
+_open_listeners: list[socket.socket] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_listeners():
+    """Shut down and close every `_listener` socket a test opened."""
+    yield
+    while _open_listeners:
+        sock = _open_listeners.pop()
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        sock.close()
+
+
 def _listener(reply: bytes) -> int:
     """A listener that sends `reply` and closes each connection; its port."""
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     sock.listen(16)
 
+    _open_listeners.append(sock)
+
     def serve():
         while True:
-            conn, _ = sock.accept()
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
             try:
                 conn.recv(65536)
                 conn.sendall(reply)
@@ -255,3 +277,25 @@ def test_a_wrapped_client_does_not_retry_a_failure_after_the_handshake(tmp_path)
         with pytest.raises(SSLError):
             wrapped.list_tables()
     assert _requests(got) == 1
+
+
+def test_a_client_that_retries_by_itself_is_refused():
+    url = "https://127.0.0.1:1"
+    for retries in ({}, {"total_max_attempts": 3}, {"max_attempts": 2, "mode": "standard"}):
+        client = boto3.client(
+            "dynamodb",
+            region_name="us-east-1",
+            endpoint_url=url,
+            verify=False,
+            aws_access_key_id="x",
+            aws_secret_access_key="y",
+            config=Config(retries=retries),
+        )
+        with pytest.raises(ValueError, match="total_max_attempts"):
+            HandshakeRetryClient(client)
+    HandshakeRetryClient(_client(url))
+
+
+def test_copying_a_wrapper_does_not_recurse():
+    wrapped = HandshakeRetryClient(_client("https://127.0.0.1:1"))
+    assert copy.copy(wrapped)._client is wrapped._client

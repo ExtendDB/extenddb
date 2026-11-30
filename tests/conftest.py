@@ -307,15 +307,36 @@ def call_with_handshake_retry(fn, *args, attempts: int = 4, **kwargs):
 
 class HandshakeRetryClient:
     """Wraps a boto3 client so that each operation goes through
-    `call_with_handshake_retry`. Use it only on a client built with
-    total_max_attempts=1, the case the retry is safe for. Attributes that are
-    not operations (`exceptions`, `meta`) pass through unchanged."""
+    `call_with_handshake_retry`.
+
+    The client must be built with `retries={"total_max_attempts": 1, ...}`.
+    On a client that retries by itself, an earlier attempt can send the request
+    before a later handshake fails, and the retry here would send it again, so
+    the constructor refuses such a client.
+
+    Only an `SSLError` raised in a TLS handshake is retried. A TCP reset or an
+    EOF while the connection is made, and every error after the request was
+    sent, is raised at once. Attributes that are not callable (`exceptions`,
+    `meta`) pass through unchanged. `get_paginator` and `get_waiter` are
+    wrapped like an operation, but the paginator or waiter they return calls
+    the bare client, so its requests are not retried."""
 
     def __init__(self, client, attempts: int = 4):
+        retries = client.meta.config.retries or {}
+        if retries.get("total_max_attempts") != 1:
+            raise ValueError(
+                "HandshakeRetryClient needs a client built with "
+                f'retries={{"total_max_attempts": 1}}, got {retries!r}'
+            )
         self._client = client
         self._attempts = attempts
 
     def __getattr__(self, name):
+        # Called only for names not found on the wrapper. Without this check a
+        # copy or a pickle, which reads attributes before __init__ ran, would
+        # recurse on self._client.
+        if name == "_client" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         attr = getattr(self._client, name)
         if not callable(attr):
             return attr

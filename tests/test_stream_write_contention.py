@@ -119,9 +119,12 @@ def stream_gsi_table(dynamodb_client):
         yield name
 
 
-def test_the_writers_client_retries_a_tls_handshake_failure(raw_client):
-    """The four race tests send their writes through `raw_client`; a handshake
-    failure of one writer's new connection must not fail the test (#1477)."""
+def test_the_writers_client_is_the_handshake_retry_wrapper(raw_client):
+    """Checks the type only; the retry itself is covered in
+    test_conftest_handshake_retry.py. The four race tests send their writes
+    through `raw_client`, and a handshake failure of one writer's new
+    connection must not fail the test (#1477). The fixture needs no running
+    server."""
     assert isinstance(raw_client, HandshakeRetryClient)
 
 
