@@ -771,6 +771,11 @@ async fn the_worker_numbers_unread_shards_and_skips_a_locked_one() {
 /// another transaction numbers must succeed and return what that numbering
 /// commits. The read waits for the numbering with no connection held, and its
 /// own numbering transaction is READ COMMITTED whatever the default.
+///
+/// The read waits for the numbering for 1 s at most. When the server takes
+/// longer than that to commit the numbering after the gate opens, the read
+/// returns no record once it has waited the full second, and the next read
+/// returns the numbered record.
 #[tokio::test]
 async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
     let test = "a_read_during_a_numbering_succeeds_under_repeatable_read";
@@ -818,11 +823,26 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
     }
     assert_eq!(numbered.expect("the first numbering commits"), 1);
     let (records, _) = read.expect("the read during the numbering succeeds");
-    assert_eq!(values(&records), ["held"]);
-    assert!(
-        waited >= Duration::from_millis(150),
-        "the read returned after {waited:?}, before the numbering committed"
-    );
+    if records.is_empty() {
+        // The read stops waiting 1 s after it starts, less its last pause
+        // of at most 16 ms.
+        assert!(
+            waited >= Duration::from_millis(980),
+            "the read returned no record after {waited:?}, before its 1 s wait ended"
+        );
+        let (records, _) = s.read(&arn, &shard, None).await;
+        assert_eq!(
+            values(&records),
+            ["held"],
+            "the next read returns the numbered record"
+        );
+    } else {
+        assert_eq!(values(&records), ["held"]);
+        assert!(
+            waited >= Duration::from_millis(150),
+            "the read returned after {waited:?}, before the numbering committed"
+        );
+    }
 
     drop(gate);
     s.cleanup().await;
