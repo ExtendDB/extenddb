@@ -346,18 +346,19 @@ def test_a_delete_racing_a_create_of_the_same_index_row_leaves_the_indexes_agree
     after the delete. A create sent once next to a DeleteItem can also reach
     its condition check before the delete's write lands, in every round of a
     run on a slow runner, so the DeleteItem form resends the same way in the
-    rounds where the delete is sent first, and sends the create once in the
-    others, so its rounds still include a create refused by the item the
-    delete then removes. On a fast runner a DeleteItem can answer within the
-    2 ms the create is held back, so in its resend rounds the DeleteItem
-    form starts the create together with the delete. A round counts as a
-    create that landed after the delete only when that create was started
-    before the delete answered: once a successful delete has answered, the
-    attempt started after it always succeeds."""
+    even rounds, and sends the create once in the others, so its rounds still
+    include a create refused by the item the delete then removes. On a fast
+    runner a DeleteItem can answer within the 2 ms the create is held back,
+    so in its resend rounds the DeleteItem form starts the create together
+    with the delete. A round counts as a create that landed after the delete
+    only when that create was started before the delete answered: once a
+    successful delete has answered, the attempt started after it always
+    succeeds."""
     disagreements = []
     created = refused = 0
     for n in range(RACE_ROUNDS):
-        # `_race` holds the delete back in odd rounds and the create in even.
+        # `_race` holds the delete back in odd rounds. In even rounds it holds
+        # the create back only in the TransactWriteItems form.
         resend = delete_with == "TransactWriteItems" or n % 2 == 0
         pk = f"same-row-{delete_with}-{n}"
         gk = f"g-{pk}"
