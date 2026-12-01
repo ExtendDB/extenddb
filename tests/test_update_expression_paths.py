@@ -1,0 +1,124 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Dual-target wire tests for the document paths of one UpdateExpression.
+
+UpdateItem and a TransactWriteItems Update refuse an expression whose paths
+overlap (one is a prefix of the other) or conflict (they part where one names
+a map member and the other a list index), before the item is read, and write
+nothing. Path one is the last path that meets a later one, and path two is the
+earliest later path it meets. UpdateItem puts "1 validation error detected: "
+ahead of the text; TransactWriteItems does not.
+
+Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
+against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
+assertions. Every expected value was measured on the service in us-east-1 on
+2026-11-25, each request sent twice. Tables use the
+``extenddb-measure-uep-`` prefix and are deleted at the end.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from botocore.exceptions import ClientError
+
+from conftest import wait_for_active
+
+PATHS = (
+    "Invalid UpdateExpression: Two document paths {} with each other; must remove or "
+    "rewrite one of these paths; path one: {}, path two: {}"
+)
+PREFIX = "1 validation error detected: "
+VALUES = {":b": {"N": "1"}, ":z": {"N": "2"}}
+ITEM = {"a": {"M": {"b": {"N": "0"}}}}
+
+
+@pytest.fixture(scope="module")
+def table(dynamodb_client):
+    name = f"extenddb-measure-uep-{uuid.uuid4().hex[:12]}"
+    dynamodb_client.create_table(
+        TableName=name,
+        BillingMode="PAY_PER_REQUEST",
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+    )
+    try:
+        wait_for_active(dynamodb_client, name)
+        yield name
+    finally:
+        try:
+            dynamodb_client.delete_table(TableName=name)
+        except ClientError:
+            pass
+
+
+def _key(dynamodb_client, table, item):
+    key = {"pk": {"S": f"k-{uuid.uuid4().hex[:8]}"}}
+    if item is not None:
+        dynamodb_client.put_item(TableName=table, Item={**key, **item})
+    return key
+
+
+def _stored(dynamodb_client, table, key):
+    return dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True).get("Item")
+
+
+def _refusal(call):
+    with pytest.raises(ClientError) as excinfo:
+        call()
+    err = excinfo.value.response["Error"]
+    return err["Code"], err["Message"]
+
+
+@pytest.mark.parametrize(
+    ("expr", "item", "kind", "one", "two"),
+    [
+        ("SET a.b = :b, a[0] = :z", ITEM, "conflict", "[a, b]", "[a, [0]]"),
+        ("SET a[0] = :z, a.b = :b", ITEM, "conflict", "[a, [0]]", "[a, b]"),
+        ("SET a.b = :b, a[0] = :z", {"a": {"L": [{"N": "0"}]}}, "conflict", "[a, b]", "[a, [0]]"),
+        ("SET a.b = :b, a[0] = :z", None, "conflict", "[a, b]", "[a, [0]]"),
+        ("SET a.b = :b REMOVE a[0]", ITEM, "conflict", "[a, b]", "[a, [0]]"),
+        ("SET a = :b, a.b = :z", ITEM, "overlap", "[a]", "[a, b]"),
+        ("SET a.b = :b, a[0] = :z, a = :b", ITEM, "overlap", "[a, [0]]", "[a]"),
+        ("SET a = :b, a.b = :b, a[0] = :z", ITEM, "conflict", "[a, b]", "[a, [0]]"),
+        ("SET a.b = :b, a.c = :z, a = :b", ITEM, "overlap", "[a, c]", "[a]"),
+        ("SET a.b = :b, a[1] = :z, a[0] = :z", ITEM, "conflict", "[a, b]", "[a, [1]]"),
+    ],
+    ids=[
+        "conflict",
+        "conflict-reversed",
+        "conflict-on-a-list",
+        "conflict-without-item",
+        "conflict-across-clauses",
+        "overlap",
+        "overlap-after-conflict",
+        "conflict-after-overlap",
+        "last-path-is-path-one",
+        "earliest-later-path-is-path-two",
+    ],
+)
+def test_paths_that_meet_are_refused_before_anything_is_written(
+    dynamodb_client, table, expr, item, kind, one, two
+):
+    text = PATHS.format(kind, one, two)
+    key = _key(dynamodb_client, table, item)
+    before = _stored(dynamodb_client, table, key)
+    values = {k: v for k, v in VALUES.items() if k in expr}
+    update = {"TableName": table, "Key": key, "UpdateExpression": expr,
+              "ExpressionAttributeValues": values}
+    assert _refusal(lambda: dynamodb_client.update_item(**update)) == (
+        "ValidationException", PREFIX + text)
+    assert _refusal(lambda: dynamodb_client.transact_write_items(
+        TransactItems=[{"Update": update}])) == ("ValidationException", text)
+    assert _stored(dynamodb_client, table, key) == before
+
+
+def test_siblings_are_applied(dynamodb_client, table):
+    key = _key(dynamodb_client, table, ITEM)
+    dynamodb_client.update_item(TableName=table, Key=key,
+                                UpdateExpression="SET a.b = :b, a.c = :z",
+                                ExpressionAttributeValues=VALUES)
+    assert _stored(dynamodb_client, table, key)["a"] == {
+        "M": {"b": {"N": "1"}, "c": {"N": "2"}}}

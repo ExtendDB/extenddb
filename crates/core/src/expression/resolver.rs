@@ -341,6 +341,65 @@ pub fn validate_unused_attributes(
     Ok(())
 }
 
+/// Refuse an `UpdateExpression` whose document paths overlap or conflict, as
+/// DynamoDB does before it reads the item (measured 2026-11-25, us-east-1, on
+/// `UpdateItem` and `TransactWriteItems`).
+///
+/// Two paths, compared after `#name` resolution, meet when they share every
+/// step until one ends (they overlap) or until a step where one names a map
+/// member and the other a list index (they conflict). The paths are taken in
+/// expression order across all clauses. Path one is the last path that meets
+/// a later one, and path two is the earliest later path it meets.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the `Invalid
+/// UpdateExpression:` prefix.
+pub fn validate_update_paths(
+    actions: &[super::ast::UpdateAction],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    use super::ast::UpdateAction;
+    use super::projection::{ResolvedElement, render_path, resolve_paths};
+    let paths: Vec<Vec<PathElement>> = actions
+        .iter()
+        .map(|action| match action {
+            UpdateAction::Set { path, .. }
+            | UpdateAction::Remove { path }
+            | UpdateAction::Add { path, .. }
+            | UpdateAction::Delete { path, .. } => path.clone(),
+        })
+        .collect();
+    let resolved = resolve_paths(&paths, maps)?;
+    // `Some(true)` when the paths conflict, `Some(false)` when they overlap.
+    let meet = |a: &[ResolvedElement], b: &[ResolvedElement]| {
+        for (x, y) in a.iter().zip(b) {
+            if x != y {
+                return match (x, y) {
+                    (ResolvedElement::Attr(_), ResolvedElement::Index(_))
+                    | (ResolvedElement::Index(_), ResolvedElement::Attr(_)) => Some(true),
+                    _ => None,
+                };
+            }
+        }
+        Some(false)
+    };
+    for one in (0..resolved.len()).rev() {
+        for two in one + 1..resolved.len() {
+            if let Some(conflict) = meet(&resolved[one], &resolved[two]) {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "Invalid UpdateExpression: Two document paths {} with each other; must \
+                     remove or rewrite one of these paths; path one: {}, path two: {}",
+                    if conflict { "conflict" } else { "overlap" },
+                    render_path(&resolved[one]),
+                    render_path(&resolved[two]),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_expr_refs(
     expr: &super::ast::Expr,
     names: &mut std::collections::HashSet<String>,
@@ -888,5 +947,127 @@ mod tests {
         let mut out = Vec::new();
         collect_value_placeholders(&expr, &mut out);
         assert!(out.is_empty());
+    }
+
+    /// The refusal of `validate_update_paths` for an expression, with `:b`
+    /// and `:z` defined and `#x` and `#y` bound to `a`.
+    fn update_paths_err(expr: &str) -> String {
+        let names: HashMap<String, String> = [("x", "a"), ("y", "a")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into();
+        let values: HashMap<String, AttributeValue> = [("b", "1"), ("z", "2")]
+            .map(|(k, v)| (k.to_owned(), AttributeValue::N(v.to_owned())))
+            .into();
+        let maps = ExpressionMaps::new(names, values);
+        let actions = crate::expression::parse_update(&tokenize(expr).unwrap()).unwrap();
+        match validate_update_paths(&actions, &maps) {
+            Err(DynamoDbError::ValidationException(m)) => m,
+            other => panic!("{expr}: expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Each expression and the kind and paths DynamoDB names for it
+    /// (`UpdateItem`, us-east-1, 2026-11-25, each request sent twice).
+    #[test]
+    fn update_paths_answer_as_the_service() {
+        for (expr, kind, one, two) in [
+            ("SET a.b = :b, a[0] = :z", "conflict", "[a, b]", "[a, [0]]"),
+            ("SET a[0] = :z, a.b = :b", "conflict", "[a, [0]]", "[a, b]"),
+            (
+                "SET a.b.c = :b, a.b[0] = :z",
+                "conflict",
+                "[a, b, c]",
+                "[a, b, [0]]",
+            ),
+            ("SET a.b = :b REMOVE a[0]", "conflict", "[a, b]", "[a, [0]]"),
+            (
+                "SET #x.b = :b, #y[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a[0].b = :b, a[0][1] = :z",
+                "conflict",
+                "[a, [0], b]",
+                "[a, [0], [1]]",
+            ),
+            ("SET a = :b, a.b = :z", "overlap", "[a]", "[a, b]"),
+            (
+                "SET a.b = :b, a.c = :b, a[0] = :z",
+                "conflict",
+                "[a, c]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a.b = :b, a[0] = :z, a = :b",
+                "overlap",
+                "[a, [0]]",
+                "[a]",
+            ),
+            (
+                "SET a = :b, a.b = :b, a[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a[0] = :b, a[0] = :z",
+                "overlap",
+                "[a, [0]]",
+                "[a, [0]]",
+            ),
+            ("SET a = :b, a.b = :b, a.c = :z", "overlap", "[a]", "[a, b]"),
+            ("SET a.b = :b, a.c = :z, a = :b", "overlap", "[a, c]", "[a]"),
+            (
+                "SET a.b = :b, a[1] = :z, a[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [1]]",
+            ),
+            (
+                "SET a.b = :b, a[0] = :z, x = :b, x = :z",
+                "overlap",
+                "[x]",
+                "[x]",
+            ),
+            (
+                "SET x = :b, x = :z, a.b = :b, a[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a[0] = :z, a.b = :b, a.c = :b",
+                "conflict",
+                "[a, [0]]",
+                "[a, b]",
+            ),
+        ] {
+            assert_eq!(
+                update_paths_err(expr),
+                format!(
+                    "Invalid UpdateExpression: Two document paths {kind} with each other; \
+                     must remove or rewrite one of these paths; path one: {one}, path two: {two}"
+                ),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_paths_accept_siblings() {
+        let values: HashMap<String, AttributeValue> = [("b", "1"), ("z", "2")]
+            .map(|(k, v)| (k.to_owned(), AttributeValue::N(v.to_owned())))
+            .into();
+        let maps = ExpressionMaps::new(HashMap::new(), values);
+        for expr in [
+            "SET a.b = :b, a.c = :z",
+            "SET a[0] = :b, a[1] = :z",
+            "SET a = :b, b = :z",
+        ] {
+            let actions = crate::expression::parse_update(&tokenize(expr).unwrap()).unwrap();
+            assert!(validate_update_paths(&actions, &maps).is_ok(), "{expr}");
+        }
     }
 }

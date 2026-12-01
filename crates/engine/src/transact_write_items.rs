@@ -578,6 +578,7 @@ async fn prepare_write_op(
                 },
             )?;
         }
+        extenddb_core::expression::validate_update_paths(&actions, &maps)?;
         {
             let exprs: Vec<&extenddb_core::expression::Expr> = condition.iter().collect();
             extenddb_core::expression::validate_unused_attributes(

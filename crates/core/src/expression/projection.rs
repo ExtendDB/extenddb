@@ -125,13 +125,13 @@ fn prefix_projection_error(err: DynamoDbError) -> DynamoDbError {
 
 /// A path element after `#name` resolution.
 #[derive(PartialEq, Eq)]
-enum ResolvedElement {
+pub(crate) enum ResolvedElement {
     Attr(String),
     Index(usize),
 }
 
 /// Resolve `#name` references in parsed paths, rejecting index-start paths.
-fn resolve_paths(
+pub(crate) fn resolve_paths(
     paths: &[Vec<PathElement>],
     maps: &ExpressionMaps,
 ) -> Result<Vec<Vec<ResolvedElement>>, DynamoDbError> {
@@ -187,7 +187,7 @@ fn is_prefix(a: &[ResolvedElement], b: &[ResolvedElement]) -> bool {
 }
 
 /// Render a resolved path as DynamoDB does: `[a, [0], b]`.
-fn render_path(path: &[ResolvedElement]) -> String {
+pub(crate) fn render_path(path: &[ResolvedElement]) -> String {
     let parts: Vec<String> = path
         .iter()
         .map(|el| match el {
