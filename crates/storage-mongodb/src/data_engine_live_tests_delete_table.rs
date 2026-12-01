@@ -87,3 +87,81 @@ async fn live_delete_table_keeps_tags_while_deleting() {
     );
     finish(engine).await;
 }
+
+/// Concurrent DeleteTable calls race a CreateTable that reuses the name as
+/// soon as the first delete returns. A delete re-run after a write conflict
+/// must not remove the new table's document or its tags (LJMart11's review
+/// of #1446: 10 of 60 trials lost the new table when the delete matched the
+/// document by name alone).
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_delete_retry_spares_a_table_created_again() {
+    use futures::StreamExt;
+    use futures::stream::FuturesUnordered;
+
+    let engine = scratch_engine().await;
+    let tag = |value: &str| Tag {
+        key: "gen".to_owned(),
+        value: value.to_owned(),
+    };
+    let create = |value: &str| {
+        engine.create_table(
+            ACCOUNT,
+            CreateTableInput {
+                table_name: "r".to_owned(),
+                key_schema: vec![key("pk", KeyType::Hash)],
+                attribute_definitions: vec![def("pk", ScalarAttributeType::S)],
+                tags: Some(vec![tag(value)]),
+                ..Default::default()
+            },
+        )
+    };
+    for trial in 0..30 {
+        let arn = create("old").await.expect("create").table_arn;
+        let mut deletes: FuturesUnordered<_> = (0..8)
+            .map(|_| {
+                engine.delete_table(
+                    ACCOUNT,
+                    DeleteTableInput {
+                        table_name: "r".to_owned(),
+                    },
+                )
+            })
+            .collect();
+        // Wait for the first delete to finish, then create while the rest
+        // may still be retrying.
+        while let Some(result) = deletes.next().await {
+            if result.is_ok() {
+                break;
+            }
+        }
+        let (created, ()) = tokio::join!(create("new"), async {
+            while deletes.next().await.is_some() {}
+        });
+        created.expect("create again");
+        let survivor = engine
+            .describe_table_impl(ACCOUNT, "r")
+            .await
+            .unwrap_or_else(|e| panic!("trial {trial}: the new table is gone: {e:?}"));
+        assert_ne!(
+            survivor.table_status,
+            TableStatus::Deleting,
+            "trial {trial}"
+        );
+        assert_eq!(
+            engine.list_tags(&arn).await.expect("list"),
+            vec![tag("new")],
+            "trial {trial}: the new table keeps its own tags"
+        );
+        engine
+            .delete_table(
+                ACCOUNT,
+                DeleteTableInput {
+                    table_name: "r".to_owned(),
+                },
+            )
+            .await
+            .expect("clean up");
+    }
+    finish(engine).await;
+}

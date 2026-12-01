@@ -711,15 +711,27 @@ impl MongoEngine {
             )));
         }
 
-        // Mark as DELETING
+        // Mark as DELETING. Matched by table_id too: if another DeleteTable
+        // removed the table read above and a CreateTable reused the name, this
+        // call must not mark (and so strand) the new table. The table it read
+        // is already gone, so it answers as the concurrent deletes do.
         let tables_coll = self.catalog_db.collection::<Document>("tables");
-        tables_coll
+        let marked = tables_coll
             .update_one(
-                doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
+                doc! {
+                    "_id": { "account_id": account_id, "table_name": &input.table_name },
+                    "table_id": &desc.table_id,
+                },
                 doc! { "$set": { "table_status": "DELETING" } },
             )
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if marked.matched_count == 0 {
+            return Ok(TableDescription {
+                table_status: TableStatus::Deleting,
+                ..desc
+            });
+        }
 
         // Drop the data collection
         let coll_name = data_collection_name(&desc.table_id);
@@ -749,8 +761,13 @@ impl MongoEngine {
         // `aws:ResourceTag` reads still see them while the table reads
         // DELETING (#604). ListTagsOfResource is unaffected: its existence
         // check refuses a table that is not ACTIVE.
-        self.delete_tags_and_table_doc(account_id, &input.table_name, &desc.table_arn)
-            .await?;
+        self.delete_tags_and_table_doc(
+            account_id,
+            &input.table_name,
+            &desc.table_id,
+            &desc.table_arn,
+        )
+        .await?;
 
         Ok(TableDescription {
             table_status: TableStatus::Deleting,
@@ -760,11 +777,16 @@ impl MongoEngine {
 
     /// DeleteTable's last step: the table's tags and its catalog document,
     /// removed in one session transaction. A transaction that lost a write
-    /// conflict is re-run.
+    /// conflict is re-run. The document is matched by this table's id and
+    /// DELETING status, not by name alone: a re-run that lands after another
+    /// DeleteTable finished and a CreateTable reused the name must not delete
+    /// the new table or its tags, which share the ARN. When no document
+    /// matches, another DeleteTable already removed it and its tags.
     async fn delete_tags_and_table_doc(
         &self,
         account_id: &str,
         table_name: &str,
+        table_id: &str,
         table_arn: &str,
     ) -> Result<(), StorageError> {
         use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
@@ -779,21 +801,30 @@ impl MongoEngine {
                 .with_options(tx_options.clone())
                 .await
                 .map_err(internal)?;
-            let body: Result<(), TxErr> = async {
+            let body: Result<bool, TxErr> = async {
+                let removed = tables
+                    .delete_one(doc! {
+                        "_id": { "account_id": account_id, "table_name": table_name },
+                        "table_id": table_id,
+                        "table_status": "DELETING",
+                    })
+                    .session(&mut session)
+                    .await?;
+                if removed.deleted_count == 0 {
+                    return Ok(false);
+                }
                 tags.delete_many(doc! { "resource_arn": table_arn })
                     .session(&mut session)
                     .await?;
-                tables
-                    .delete_one(
-                        doc! { "_id": { "account_id": account_id, "table_name": table_name } },
-                    )
-                    .session(&mut session)
-                    .await?;
-                Ok(())
+                Ok(true)
             }
             .await;
             match body {
-                Ok(()) => match self.commit_write_transaction(&mut session, None).await? {
+                Ok(false) => {
+                    let _ = session.abort_transaction().await;
+                    return Ok(());
+                }
+                Ok(true) => match self.commit_write_transaction(&mut session, None).await? {
                     CommitOutcome::Committed => return Ok(()),
                     CommitOutcome::RerunBody(_) => backoff_sleep(attempt).await,
                 },
