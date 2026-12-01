@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use serde::de::{self, Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::types::{AttributeValue, Item};
+use crate::types::{AttributeValue, EMPTY_ATTRIBUTE_VALUE, Item, MULTI_ATTRIBUTE_VALUE};
 
 /// Maximum placeholder key length in bytes, including the `#` / `:` prefix.
 const MAX_PLACEHOLDER_KEY_BYTES: usize = 255;
@@ -152,22 +152,50 @@ where
     )
 }
 
-/// The `AttributeValue` type descriptors ExtendDB recognizes. A value with no
-/// member, or a single member outside this set, is "empty" to the service.
+/// The `AttributeValue` type descriptors ExtendDB recognizes.
 const KNOWN_DESCRIPTORS: &[&str] = &["S", "N", "B", "SS", "NS", "BS", "M", "L", "BOOL", "NULL"];
 
-/// DynamoDB's message for an `ExclusiveStartKey` value that is empty or
-/// carries only an unknown type descriptor: the service reports both as
-/// "empty", prefixed with the starting-key sentence. A recognized but invalid
-/// value (an empty number set, for one) keeps its own message with no prefix.
-/// Measured on DynamoDB (us-east-1, 2026-11-24).
-const INVALID_START_KEY_EMPTY: &str = "The provided starting key is invalid: Supplied \
-     AttributeValue is empty, must contain exactly one of the supported datatypes";
+/// The sentence DynamoDB puts ahead of a refusal of an `ExclusiveStartKey`
+/// value's shape.
+const INVALID_START_KEY: &str = "The provided starting key is invalid";
 
-/// Deserialize `ExclusiveStartKey` (Query and Scan). An empty value or one
-/// with only an unknown type descriptor answers [`INVALID_START_KEY_EMPTY`];
-/// any other malformed value keeps its own `AttributeValue` error, so an empty
-/// number set still answers "An number set may not be empty" with no prefix.
+/// Read one `ExclusiveStartKey` value, and each value nested in its `L` or
+/// `M`, as DynamoDB does (measured 2026-12-01, us-east-1). Members that are
+/// not descriptors, and descriptors whose payload is null, are ignored. A
+/// value with no other descriptor is "empty" and one with several is "more
+/// than one datatypes set". These two
+/// refusals carry the starting-key sentence. An empty `NS`, an `SS` with
+/// duplicates and a `NULL` of false keep their own text with no prefix.
+/// Elements of an `L` are read in order, so the first bad element decides the
+/// answer.
+fn start_key_value(value: Value) -> Result<AttributeValue, String> {
+    let Value::Object(object) = value else {
+        return serde_json::from_value(value).map_err(|e| e.to_string());
+    };
+    let mut known = object
+        .into_iter()
+        .filter(|(k, v)| !v.is_null() && KNOWN_DESCRIPTORS.contains(&k.as_str()));
+    let (key, value) = match (known.next(), known.next()) {
+        (None, _) => return Err(format!("{INVALID_START_KEY}: {EMPTY_ATTRIBUTE_VALUE}")),
+        (Some(_), Some(_)) => return Err(format!("{INVALID_START_KEY}: {MULTI_ATTRIBUTE_VALUE}")),
+        (Some(only), None) => only,
+    };
+    match (key.as_str(), value) {
+        ("L", Value::Array(elements)) => elements
+            .into_iter()
+            .map(start_key_value)
+            .collect::<Result<_, _>>()
+            .map(AttributeValue::L),
+        ("M", Value::Object(members)) => members
+            .into_iter()
+            .map(|(k, v)| start_key_value(v).map(|av| (k, av)))
+            .collect::<Result<_, _>>()
+            .map(AttributeValue::M),
+        (key, value) => crate::types::from_descriptor(key, value),
+    }
+}
+
+/// Deserialize `ExclusiveStartKey` (Query and Scan); see [`start_key_value`].
 /// A valid value deserializes as before.
 ///
 /// # Errors
@@ -182,19 +210,7 @@ where
     };
     let mut out = Item::new();
     for (name, value) in raw {
-        // The service reports an empty value, or one whose single member is
-        // not a known type descriptor, as "empty" with the starting-key
-        // prefix. A recognized descriptor with bad content (an empty number
-        // set, for one) keeps its own message. Decide on the value's shape,
-        // not on another layer's error text, so a member whose data merely
-        // contains "descriptor" is not mistaken for an unknown descriptor.
-        if let Some(obj) = value.as_object() {
-            let first_key = obj.keys().next().map_or("", String::as_str);
-            if obj.is_empty() || (obj.len() == 1 && !KNOWN_DESCRIPTORS.contains(&first_key)) {
-                return Err(de::Error::custom(INVALID_START_KEY_EMPTY));
-            }
-        }
-        let av = serde_json::from_value::<AttributeValue>(value).map_err(de::Error::custom)?;
+        let av = start_key_value(value).map_err(de::Error::custom)?;
         out.insert(name, av);
     }
     Ok(Some(out))
@@ -244,29 +260,67 @@ mod tests {
             .to_string()
     }
 
+    const NS_EMPTY: &str =
+        "One or more parameter values were invalid: An number set  may not be empty";
+
+    /// Each `pk` value and DynamoDB's answer to a Scan with it as the whole
+    /// `ExclusiveStartKey` (us-east-1, 2026-12-01, each sent twice).
     #[test]
-    fn start_key_empty_value_is_prefixed_empty() {
-        assert_eq!(
-            start_key_err(r#"{"key":{"pk":{},"sk":{"S":"x"}}}"#),
-            INVALID_START_KEY_EMPTY
-        );
+    fn start_key_value_shapes_answer_as_the_service() {
+        let empty = format!("{INVALID_START_KEY}: {EMPTY_ATTRIBUTE_VALUE}");
+        let multi = format!("{INVALID_START_KEY}: {MULTI_ATTRIBUTE_VALUE}");
+        let (empty, multi) = (empty.as_str(), multi.as_str());
+        let cases = [
+            (r#"{}"#, empty),
+            (r#"{"X":"1"}"#, empty),
+            (r#"{"X":"1","Y":"2"}"#, empty),
+            (r#"{"X":1}"#, empty),
+            (r#"{"s":"a"}"#, empty),
+            (r#"{"S":null}"#, empty),
+            (r#"{"S":null,"N":null}"#, empty),
+            (r#"{"L":null}"#, empty),
+            (r#"{"L":[{"S":null}]}"#, empty),
+            (r#"{"S":"a","N":"1"}"#, multi),
+            (r#"{"NULL":true,"BOOL":true}"#, multi),
+            (r#"{"L":[{}]}"#, empty),
+            (r#"{"L":[{"X":"1"}]}"#, empty),
+            (r#"{"L":[{"X":"1","Y":"2"}]}"#, empty),
+            (r#"{"L":[{"L":[{}]}]}"#, empty),
+            (r#"{"M":{"a":{}}}"#, empty),
+            (r#"{"M":{"a":{"X":"1"}}}"#, empty),
+            (r#"{"L":[{"S":"a","N":"1"}]}"#, multi),
+            (r#"{"NS":[]}"#, NS_EMPTY),
+            (r#"{"NS":[],"X":"1"}"#, NS_EMPTY),
+            (r#"{"L":[{"NS":[]}]}"#, NS_EMPTY),
+            (r#"{"L":[{"NS":[]},{}]}"#, NS_EMPTY),
+            (r#"{"L":[{},{"NS":[]}]}"#, empty),
+            (r#"{"L":[{"X":"1"},{"NS":[]}]}"#, empty),
+        ];
+        for (value, expected) in cases {
+            let json = format!(r#"{{"key":{{"pk":{value}}}}}"#);
+            assert_eq!(start_key_err(&json), expected, "pk = {value}");
+        }
     }
 
+    /// A member that is not a type descriptor is ignored beside one that is.
     #[test]
-    fn start_key_unknown_descriptor_is_prefixed_empty() {
-        // The service reports an unknown descriptor as "empty", same as {}.
-        assert_eq!(
-            start_key_err(r#"{"key":{"pk":{"X":"1"},"sk":{"S":"x"}}}"#),
-            INVALID_START_KEY_EMPTY
-        );
-    }
-
-    #[test]
-    fn start_key_empty_number_set_keeps_its_own_message_unprefixed() {
-        assert_eq!(
-            start_key_err(r#"{"key":{"pk":{"NS":[]},"sk":{"S":"x"}}}"#),
-            "One or more parameter values were invalid: An number set  may not be empty"
-        );
+    fn start_key_ignores_a_member_that_is_not_a_descriptor() {
+        for (value, expected) in [
+            (r#"{"S":"a","X":"1"}"#, AttributeValue::S("a".to_owned())),
+            (
+                r#"{"X":{"deep":1},"S":"a"}"#,
+                AttributeValue::S("a".to_owned()),
+            ),
+            (r#"{"NS":null,"S":"a"}"#, AttributeValue::S("a".to_owned())),
+            (
+                r#"{"L":[{"S":"a","X":"1"}]}"#,
+                AttributeValue::L(vec![AttributeValue::S("a".to_owned())]),
+            ),
+        ] {
+            let json = format!(r#"{{"key":{{"pk":{value}}}}}"#);
+            let parsed: TestStartKey = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.key.unwrap()["pk"], expected, "pk = {value}");
+        }
     }
 
     #[test]
@@ -277,18 +331,6 @@ mod tests {
             r#"{"key":{"pk":{"SS":["unknown AttributeValue type descriptor","unknown AttributeValue type descriptor"]}}}"#,
         );
         assert!(msg.contains("contains duplicates"), "{msg}");
-        assert!(!msg.contains("provided starting key"), "{msg}");
-    }
-
-    #[test]
-    fn start_key_nested_unknown_descriptor_is_passed_through() {
-        // Only a top-level unknown descriptor is "empty"; a nested one keeps
-        // its own error (the service behavior here was not measured).
-        let msg = start_key_err(r#"{"key":{"pk":{"L":[{"X":"1"}]}}}"#);
-        assert!(
-            msg.contains("unknown AttributeValue type descriptor"),
-            "{msg}"
-        );
         assert!(!msg.contains("provided starting key"), "{msg}");
     }
 

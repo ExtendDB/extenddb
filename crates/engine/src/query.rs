@@ -784,10 +784,14 @@ mod gate_tests;
 #[cfg(test)]
 mod exclusive_start_key_tests {
     use extenddb_core::error::DynamoDbError;
-    use extenddb_core::types::{QueryInput, ScanInput};
+    use extenddb_core::types::{
+        EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput, ScanInput,
+    };
     use serde_json::json;
 
-    const PREFIXED_EMPTY: &str = "The provided starting key is invalid: Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
+    fn prefixed(text: &str) -> String {
+        format!("The provided starting key is invalid: {text}")
+    }
 
     // The production deserialize path (serde_json::from_value + deserialize_error),
     // exactly as query.rs and scan.rs run it.
@@ -811,7 +815,9 @@ mod exclusive_start_key_tests {
     fn empty_value_is_prefixed_validation_exception() {
         for err in [query_err(json!({"pk": {}})), scan_err(json!({"pk": {}}))] {
             match err {
-                DynamoDbError::ValidationException(m) => assert_eq!(m, PREFIXED_EMPTY),
+                DynamoDbError::ValidationException(m) => {
+                    assert_eq!(m, prefixed(EMPTY_ATTRIBUTE_VALUE))
+                }
                 other => panic!("expected ValidationException, got {other:?}"),
             }
         }
@@ -822,7 +828,9 @@ mod exclusive_start_key_tests {
         let esk = json!({"pk": {"X": "1"}});
         for err in [query_err(esk.clone()), scan_err(esk)] {
             match err {
-                DynamoDbError::ValidationException(m) => assert_eq!(m, PREFIXED_EMPTY),
+                DynamoDbError::ValidationException(m) => {
+                    assert_eq!(m, prefixed(EMPTY_ATTRIBUTE_VALUE))
+                }
                 other => panic!("expected ValidationException, got {other:?}"),
             }
         }
@@ -844,14 +852,22 @@ mod exclusive_start_key_tests {
     }
 
     #[test]
-    fn nested_unknown_descriptor_is_not_prefixed() {
-        // Only a top-level unknown descriptor is "empty"; a nested one keeps
-        // the deserializer's own error (a SerializationException), as before.
-        match query_err(json!({"pk": {"L": [{"X": "1"}]}})) {
-            DynamoDbError::SerializationException(m) => {
-                assert!(!m.contains("provided starting key"), "{m}");
+    fn nested_and_multi_member_values_are_prefixed_validation_exceptions() {
+        for (esk, text) in [
+            (json!({"pk": {"L": [{"X": "1"}]}}), EMPTY_ATTRIBUTE_VALUE),
+            (json!({"pk": {"M": {"a": {}}}}), EMPTY_ATTRIBUTE_VALUE),
+            (json!({"pk": {"S": "a", "N": "1"}}), MULTI_ATTRIBUTE_VALUE),
+            (
+                json!({"pk": {"L": [{"S": "a", "N": "1"}]}}),
+                MULTI_ATTRIBUTE_VALUE,
+            ),
+        ] {
+            for err in [query_err(esk.clone()), scan_err(esk.clone())] {
+                match err {
+                    DynamoDbError::ValidationException(m) => assert_eq!(m, prefixed(text), "{esk}"),
+                    other => panic!("expected ValidationException for {esk}, got {other:?}"),
+                }
             }
-            other => panic!("expected SerializationException, got {other:?}"),
         }
     }
 
