@@ -42,9 +42,131 @@ const TTL_DROP_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// The pause between attempts, in which requests queued behind a timed-out
 /// attempt get their locks.
 const TTL_DROP_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
-/// How long `drop_ttl_index` keeps retrying a lock wait before it gives up.
-/// The index then stays, which only costs space: readiness is already off.
+/// How long one bounded TTL index drop keeps retrying a lock wait before it
+/// gives up. A disable that gives up still answers 200, and the index stays:
+/// every write still evaluates its `::BIGINT` cast of the old attribute. The
+/// TTL worker's pass (`drop_leftover_ttl_indexes`) retries the drop, and a
+/// re-enable on another attribute replaces it (`create_ttl_index`).
 const TTL_DROP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl PostgresEngine {
+    /// Drop the TTL index `index_name` from the data database.
+    ///
+    /// The drop needs ACCESS EXCLUSIVE, and while it waits, every later lock
+    /// request on the table queues behind it. So it waits only
+    /// `TTL_DROP_LOCK_TIMEOUT` per attempt, which bounds the stall a long
+    /// reader can cause, and retries until `TTL_DROP_BUDGET`.
+    async fn drop_ttl_index_bounded(&self, index_name: &str) -> Result<(), StorageError> {
+        let sql = format!("DROP INDEX IF EXISTS \"{index_name}\"");
+        let deadline = std::time::Instant::now() + TTL_DROP_BUDGET;
+        loop {
+            let mut tx = self
+                .data_pool
+                .begin()
+                .await
+                .map_err(|e| StorageError::Internal(format!("TTL index drop failed: {e}")))?;
+            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                .bind(format!("{}ms", TTL_DROP_LOCK_TIMEOUT.as_millis()))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StorageError::Internal(format!("TTL index drop failed: {e}")))?;
+            let dropped = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&mut *tx)
+                .await;
+            match dropped {
+                Ok(_) => {
+                    return tx.commit().await.map_err(|e| {
+                        StorageError::Internal(format!("TTL index drop failed: {e}"))
+                    });
+                }
+                Err(e) if data::lock_wait_failed(&e) && std::time::Instant::now() < deadline => {
+                    // Roll back and pause, so the requests queued behind
+                    // the timed-out wait run before the next attempt.
+                    drop(tx);
+                    tokio::time::sleep(TTL_DROP_RETRY_PAUSE).await;
+                }
+                Err(e) => {
+                    return Err(StorageError::Internal(format!(
+                        "TTL index drop failed: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// The TTL worker's retry of drops a disable gave up on: drop the TTL
+    /// index of every table whose TTL is disabled. Returns how many it
+    /// dropped; a drop that gives up again is left to the next pass. One
+    /// `pg_class` query on the data database finds the TTL indexes, normally
+    /// only those of tables with TTL enabled, and one catalog query keeps the
+    /// disabled ones. Each drop holds the table's
+    /// catalog row `FOR UPDATE` and rechecks that TTL is still off, so an
+    /// enable racing it waits and builds its own index after the drop; a row
+    /// another request holds is skipped until the next pass.
+    pub(crate) async fn drop_leftover_ttl_indexes(&self) -> Result<usize, StorageError> {
+        let prefix = format!("idx_ttl_{}", data::STORAGE_RELATION_PREFIX);
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT relname::text FROM pg_class WHERE relkind = 'i' AND starts_with(relname::text, $1)",
+        )
+        .bind(&prefix)
+        .fetch_all(&self.data_pool)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if names.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = names
+            .iter()
+            .filter_map(|n| n.strip_prefix(prefix.as_str()).map(str::to_owned))
+            .collect();
+        let disabled: Vec<String> = sqlx::query_scalar(
+            "SELECT table_id FROM tables WHERE table_id = ANY($1) AND ttl_attribute IS NULL",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+
+        let mut dropped = 0;
+        for table_id in disabled {
+            let mut row = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            let still_off: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM tables WHERE table_id = $1 AND ttl_attribute IS NULL \
+                 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(&table_id)
+            .fetch_optional(&mut *row)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            if still_off.is_none() {
+                continue;
+            }
+            if let Err(e) = self
+                .drop_ttl_index_bounded(&format!("{prefix}{table_id}"))
+                .await
+            {
+                tracing::debug!("TTL worker: leftover TTL index drop for {table_id}: {e}");
+                continue;
+            }
+            row.commit()
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            dropped += 1;
+        }
+        Ok(dropped)
+    }
+
+    /// [`Self::drop_leftover_ttl_indexes`], the TTL worker's pass, for tests.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn drop_leftover_ttl_indexes_for_tests(&self) -> Result<usize, StorageError> {
+        self.drop_leftover_ttl_indexes().await
+    }
+}
 
 impl MetadataEngine for PostgresEngine {
     fn describe_ttl(
@@ -304,8 +426,9 @@ impl MetadataEngine for PostgresEngine {
         let ttl_attribute = ttl_attribute.to_string();
         Box::pin(async move {
             Self::validate_account_id(&account_id)?;
-            let (table_id,): (String,) = sqlx::query_as(
-                "SELECT table_id FROM tables WHERE account_id = $1 AND table_name = $2",
+            let (table_id, current_attr): (String, Option<String>) = sqlx::query_as(
+                "SELECT table_id, ttl_attribute FROM tables \
+                 WHERE account_id = $1 AND table_name = $2",
             )
             .bind(&account_id)
             .bind(&table_name)
@@ -318,25 +441,32 @@ impl MetadataEngine for PostgresEngine {
             let bare_table = data_table.trim_matches('"');
             let index_name = format!("idx_ttl_{bare_table}");
 
-            // A CONCURRENTLY build that fails partway leaves an INVALID
-            // index behind, and IF NOT EXISTS would silently keep it on the
-            // retry — publishing readiness over an index that indexes
-            // nothing. Drop any invalid leftover before building.
-            let invalid: Option<(bool,)> = sqlx::query_as(
-                "SELECT i.indisvalid FROM pg_index i \
+            // IF NOT EXISTS below keeps any index of this name, so drop one
+            // that would be wrong to publish readiness over: an INVALID
+            // leftover of a CONCURRENTLY build that failed partway (it indexes
+            // nothing), or a valid one on another attribute, left by a disable
+            // whose bounded drop gave up. The name carries no attribute, so
+            // the definition is checked; the attribute allowlist
+            // (`validate_ttl_attribute_name`) admits no quote, so the literal
+            // is rendered as written. A stale task whose attribute is no
+            // longer the table's must not drop the current lifecycle's index;
+            // its readiness update below is fenced out anyway.
+            let existing: Option<(bool, String)> = sqlx::query_as(
+                "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i \
                  JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1",
             )
             .bind(&index_name)
             .fetch_optional(&self.data_pool)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-            if invalid == Some((false,)) {
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "DROP INDEX IF EXISTS \"{index_name}\""
-                )))
-                .execute(&self.data_pool)
-                .await
-                .map_err(|e| StorageError::Internal(format!("Drop invalid TTL index: {e}")))?;
+            let indexed = format!("(item_data -> '{ttl_attribute}'::text)");
+            if let Some((valid, def)) = existing
+                && (!valid || !def.contains(&indexed))
+                && current_attr.as_deref() == Some(ttl_attribute.as_str())
+            {
+                // On failure readiness stays off and the caller's deferral
+                // (or the TTL worker's next pass) retries the build.
+                self.drop_ttl_index_bounded(&index_name).await?;
             }
 
             let sql = format!(
@@ -400,46 +530,7 @@ impl MetadataEngine for PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-            // The drop needs ACCESS EXCLUSIVE, and while it waits, every later
-            // lock request on the table queues behind it. So it waits only
-            // `TTL_DROP_LOCK_TIMEOUT` per attempt, which bounds the stall a
-            // long reader can cause, and retries until `TTL_DROP_BUDGET`.
-            let sql = format!("DROP INDEX IF EXISTS \"{index_name}\"");
-            let deadline = std::time::Instant::now() + TTL_DROP_BUDGET;
-            loop {
-                let mut tx =
-                    self.data_pool.begin().await.map_err(|e| {
-                        StorageError::Internal(format!("TTL index drop failed: {e}"))
-                    })?;
-                sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-                    .bind(format!("{}ms", TTL_DROP_LOCK_TIMEOUT.as_millis()))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| StorageError::Internal(format!("TTL index drop failed: {e}")))?;
-                let dropped = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
-                    .execute(&mut *tx)
-                    .await;
-                match dropped {
-                    Ok(_) => {
-                        return tx.commit().await.map_err(|e| {
-                            StorageError::Internal(format!("TTL index drop failed: {e}"))
-                        });
-                    }
-                    Err(e)
-                        if data::lock_wait_failed(&e) && std::time::Instant::now() < deadline =>
-                    {
-                        // Roll back and pause, so the requests queued behind
-                        // the timed-out wait run before the next attempt.
-                        drop(tx);
-                        tokio::time::sleep(TTL_DROP_RETRY_PAUSE).await;
-                    }
-                    Err(e) => {
-                        return Err(StorageError::Internal(format!(
-                            "TTL index drop failed: {e}"
-                        )));
-                    }
-                }
-            }
+            self.drop_ttl_index_bounded(&index_name).await
         })
     }
 

@@ -284,3 +284,98 @@ async fn a_ttl_disable_behind_a_reader_does_not_stall_the_table_and_completes_af
     .cleanup()
     .await;
 }
+
+/// `pg_get_indexdef` of the TTL index, if there is one.
+async fn index_def(db: &PgPool) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT pg_get_indexdef(c.oid) FROM pg_class c \
+         WHERE c.relkind = 'i' AND c.relname LIKE 'idx_ttl_%'",
+    )
+    .fetch_optional(db)
+    .await
+    .expect("read the TTL index definition")
+}
+
+/// Enable TTL on `exp`, build its index, then disable TTL while a reader
+/// holds the table past the drop's budget, so the drop gives up and the
+/// `exp` index stays. The reader is released before this returns.
+async fn disable_with_a_given_up_drop(s: &Scratch) {
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "exp", true)
+        .await
+        .expect("enable TTL");
+    s.engine
+        .create_ttl_index(ACCOUNT, TABLE, "exp")
+        .await
+        .expect("build the TTL index");
+
+    let data = data_table(&s.db).await;
+    let mut reader = s.db.begin().await.expect("begin the reader");
+    sqlx::query(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {data}")))
+        .fetch_one(&mut *reader)
+        .await
+        .expect("read under the reader");
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "exp", false)
+        .await
+        .expect("disable TTL");
+    let gave_up = s.engine.drop_ttl_index(ACCOUNT, TABLE, "exp").await;
+    assert!(gave_up.is_err(), "the drop gives up behind the reader");
+    reader.commit().await.expect("release the reader");
+    let def = index_def(&s.db).await.expect("the exp index stays");
+    assert!(def.contains("'exp'::text"), "{def}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ttl_worker_drops_an_index_a_disable_left_behind() {
+    if base_conn().is_none() {
+        return skip("the_ttl_worker_drops_an_index_a_disable_left_behind");
+    }
+    let s = scratch().await;
+    let _ = table(&s, false).await;
+    disable_with_a_given_up_drop(&s).await;
+
+    let dropped = s
+        .engine
+        .drop_leftover_ttl_indexes_for_tests()
+        .await
+        .expect("the worker's pass");
+    assert_eq!(dropped, 1);
+    assert!(
+        !index_exists(&s.db).await,
+        "the leftover TTL index was dropped"
+    );
+    s.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_re_enable_on_another_attribute_replaces_an_index_a_disable_left_behind() {
+    if base_conn().is_none() {
+        return skip("a_re_enable_on_another_attribute_replaces_an_index_a_disable_left_behind");
+    }
+    let s = scratch().await;
+    let _ = table(&s, false).await;
+    disable_with_a_given_up_drop(&s).await;
+
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "exp2", true)
+        .await
+        .expect("re-enable TTL on exp2");
+    s.engine
+        .create_ttl_index(ACCOUNT, TABLE, "exp2")
+        .await
+        .expect("build the exp2 index");
+    let def = index_def(&s.db).await.expect("a TTL index");
+    assert!(def.contains("'exp2'::text"), "{def}");
+    assert!(!def.contains("'exp'::text"), "{def}");
+    let ready: Option<bool> = sqlx::query_scalar(
+        "SELECT ttl_index_ready FROM tables WHERE account_id = $1 AND table_name = $2",
+    )
+    .bind(ACCOUNT)
+    .bind(TABLE)
+    .fetch_one(&s.db)
+    .await
+    .expect("read readiness");
+    assert_eq!(ready, Some(true));
+    s.cleanup().await;
+}
