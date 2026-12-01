@@ -57,8 +57,8 @@ _ALLOWED_HOSTS = os.environ.get("EXTENDDB__SERVER__DEV_ALLOWED_HOSTS", "").lower
 _GUARD_MESSAGE = "Developer mode refused a request"
 # The answer to an unsigned ListTables that passed the host guard.
 _MISSING_TOKEN = {
-    "__type": "com.amazon.coral.service#MissingAuthenticationToken",
-    "message": "Missing Authentication Token",
+    "__type": "com.amazon.coral.service#MissingAuthenticationTokenException",
+    "message": "Request is missing Authentication Token",
 }
 _SECURITY_HEADERS = {
     "x-frame-options": "DENY",
