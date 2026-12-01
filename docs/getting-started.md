@@ -41,7 +41,7 @@ See [Local Development with Docker Compose](local-dev-docker-compose.md).
   - SQLite (embedded; nothing to install)
   - MongoDB 7.0+ with replica set (see `docs/local-mongodb-setup.md`)
   - Cassandra 4.1+ running locally (see `docs/cassandra-setup.md`)
-- Rust toolchain (1.91.1+)
+- Rust toolchain (1.94.0+)
 - AWS CLI v2 (for testing)
 - Python 3.10+ with virtual environment (see [Python Environment Setup](../README.md#python-environment-setup) in the README)
 
@@ -289,7 +289,7 @@ extenddb runs as a daemon (background process) and logs to syslog. On startup it
 
 ```bash
 ./target/release/extenddb serve --config extenddb.toml
-# extenddb 1.0.0 (catalog migration 12) starting on 127.0.0.1:18443
+# extenddb 1.1.0 (catalog migration 12) starting on 127.0.0.1:18443
 #   storage: postgres (postgresql://extenddb:***@localhost:5432/extenddb_catalog)
 ```
 
@@ -1393,7 +1393,7 @@ Each runner requires its tools to be installed. The runner checks prerequisites 
 
 ```bash
 ./target/release/extenddb version
-# extenddb 1.0.0
+# extenddb 1.1.0
 # catalog migration 12 (postgres)
 # commit abc1234
 # built 2026-04-17T12:00:00Z

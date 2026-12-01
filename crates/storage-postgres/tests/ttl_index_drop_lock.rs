@@ -48,9 +48,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -111,10 +111,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(2)
@@ -125,7 +127,7 @@ async fn scratch() -> Scratch {
     // database, so every shipped migration file from both directories is
     // applied to it, in filename order.
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -238,7 +240,7 @@ async fn a_ttl_disable_behind_a_reader_does_not_stall_the_table_and_completes_af
     // A reader: ACCESS SHARE on the data table, held until committed.
     let data = data_table(&s.db).await;
     let mut reader = s.db.begin().await.expect("begin the reader");
-    sqlx::query(&format!("SELECT count(*) FROM {data}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {data}")))
         .fetch_one(&mut *reader)
         .await
         .expect("read under the reader");
@@ -259,7 +261,7 @@ async fn a_ttl_disable_behind_a_reader_does_not_stall_the_table_and_completes_af
     // queues behind it; with one, it waits for at most one attempt.
     let probe = tokio::time::timeout(
         Duration::from_secs(2),
-        sqlx::query(&format!("SELECT count(*) FROM {data}")).fetch_one(&s.db),
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {data}"))).fetch_one(&s.db),
     )
     .await;
     assert!(probe.is_ok(), "a read queued behind the index drop");
