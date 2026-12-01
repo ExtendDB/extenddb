@@ -25,10 +25,10 @@ impl SqliteEngine {
         // A DELETING row is fetched too, so DeleteTable of a table that is
         // already being deleted is refused as the service refuses it, not
         // answered as a table that does not exist.
-        let row: Option<TableRow> = sqlx::query_as(&format!(
+        let row: Option<TableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TABLE_COLUMNS} FROM tables WHERE account_id = ? AND table_name = ? \
              AND table_status IN ('ACTIVE', 'CREATING', 'DELETING')"
-        ))
+        )))
         .bind(account_id)
         .bind(&input.table_name)
         .fetch_optional(&self.pool)
@@ -73,9 +73,9 @@ impl SqliteEngine {
             }
         }
 
-        let index_rows: Vec<IndexRow> = sqlx::query_as(&format!(
+        let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&self.pool)
         .await
