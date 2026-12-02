@@ -195,20 +195,15 @@ class TestDeleteTable:
         PostgreSQL a reader or writer holding the table leaves it there, and on
         SQLite a control_plane_delay_seconds of 1 or more, neither of which a
         test sharing the server can arrange without affecting other tests.
-        MongoDB and Cassandra remove a table in the request and never leave it
-        DELETING, so there the test does not apply.
+        MongoDB and Cassandra hold a table DELETING only while a request or the
+        restore reconciler removes it, so there the test does not apply.
         """
         create_and_cleanup_table(unique_table_name)
         if _is_real_dynamodb():
             dynamodb_client.delete_table(TableName=unique_table_name)
             _assert_deleting_refusal(dynamodb_client, unique_table_name)
             return
-        backend = configured_backend() or (
-            "postgres" if config_value("storage.postgres", "connection_string") else None
-        )
-        print(f"backend under test: {backend}")
-        if backend not in ("postgres", "sqlite"):
-            pytest.skip(f"backend {backend!r} never leaves a table DELETING")
+        backend = _deleting_catalog_backend()
         with _catalog_connection(backend) as catalog:
             _set_status(catalog, backend, unique_table_name, "DELETING")
             try:
@@ -228,13 +223,15 @@ class TestDeleteTable:
     # (measured on DynamoDB 2026-11-23, on-demand and provisioned tables with
     # and without indexes, a stream, a table class, KMS encryption and an
     # on-demand throughput cap). boto3 hides TableThroughputModeSummary, so it
-    # is not named here.
+    # is not named here. No shape below has a vector index, so VectorIndexes is
+    # listed for completeness; the core unit test covers its removal.
     DROPPED_WHILE_DELETING = (
         "AttributeDefinitions",
         "CreationDateTime",
         "GlobalSecondaryIndexes",
         "KeySchema",
         "LocalSecondaryIndexes",
+        "VectorIndexes",
         "WarmThroughput",
     )
     KEPT_WHILE_DELETING = (
@@ -324,7 +321,7 @@ class TestDeleteTable:
         DeleteTable's answer.
 
         On ExtendDB the DELETING state is written into the catalog directly
-        (see test_delete_of_a_deleting_table_returns_its_description), so the
+        (see test_delete_of_a_deleting_table_is_refused), so the
         test runs on PostgreSQL and SQLite only.
         """
         kwargs, extra_kept = self.SHAPES["on_demand_with_indexes"]
@@ -335,11 +332,7 @@ class TestDeleteTable:
             self._assert_deleting_shape(described["Table"], unique_table_name, extra_kept)
             wait_for_deleted(dynamodb_client, unique_table_name)
             return
-        backend = configured_backend() or (
-            "postgres" if config_value("storage.postgres", "connection_string") else None
-        )
-        if backend not in ("postgres", "sqlite"):
-            pytest.skip(f"backend {backend!r} never leaves a table DELETING")
+        backend = _deleting_catalog_backend()
         with _catalog_connection(backend) as catalog:
             _set_status(catalog, backend, unique_table_name, "DELETING")
             try:
@@ -347,6 +340,18 @@ class TestDeleteTable:
                 self._assert_deleting_shape(described["Table"], unique_table_name, extra_kept)
             finally:
                 _set_status(catalog, backend, unique_table_name, "ACTIVE")
+
+
+def _deleting_catalog_backend() -> str:
+    """The backend under test, or a skip unless it is one whose catalog the
+    DELETING tests can write (PostgreSQL or SQLite)."""
+    backend = configured_backend() or (
+        "postgres" if config_value("storage.postgres", "connection_string") else None
+    )
+    print(f"backend under test: {backend}")
+    if backend not in ("postgres", "sqlite"):
+        pytest.skip(f"backend {backend!r}: the test writes DELETING into a PostgreSQL or SQLite catalog")
+    return backend
 
 
 @contextlib.contextmanager
