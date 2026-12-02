@@ -38,8 +38,8 @@ pub(crate) fn read_items(
 ///
 /// The service's import reads a `B` value or a `BS` member only as canonical
 /// padded base64 (measured 2026-11-22), and the item deserializer reads other
-/// forms a request may send, so `check_binaries` reads the line with the
-/// standard decoder first.
+/// forms a request may send, so `check_binaries` reads each value of the
+/// item with the standard decoder first.
 fn read_dynamodb_json(reader: impl BufRead, max_items: u64) -> Result<Vec<Item>, DynamoDbError> {
     let mut items = Vec::new();
     for (line_num, line) in reader.lines().enumerate() {
@@ -69,7 +69,12 @@ fn read_dynamodb_json(reader: impl BufRead, max_items: u64) -> Result<Vec<Item>,
                 line_num + 1
             ))
         };
-        if check_binaries(&item_value, |text| BASE64.decode(text)).is_err() {
+        let canonical = item_value
+            .as_object()
+            .into_iter()
+            .flat_map(serde_json::Map::values)
+            .all(|value| check_binaries(value, |text| BASE64.decode(text)).is_ok());
+        if !canonical {
             return Err(invalid_item());
         }
         let item: Item = serde_json::from_value(item_value).map_err(|_| invalid_item())?;
