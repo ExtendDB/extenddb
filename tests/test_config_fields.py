@@ -78,6 +78,7 @@ class TestSSESpecification:
             pytest.param(None, {"SSEType": "KMS"}, True, id="kms-without-enabled"),
             pytest.param(SSE_KMS, SSE_KMS, True, id="kms-again"),
             pytest.param(SSE_KMS, {"Enabled": False}, False, id="disabled"),
+            pytest.param(SSE_KMS, {}, False, id="kms-empty"),
         ],
     )
     def test_update_table_records_sse(
