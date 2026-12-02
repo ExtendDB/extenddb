@@ -52,7 +52,10 @@ pub async fn handle_update_table(
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    // The service checks the table name before it answers the table class
+    // fault, as on CreateTable (measured 2026-12-02).
     if let Some(fault) = table_class {
+        extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
         return Err(fault);
     }
     enum_faults.check()?;

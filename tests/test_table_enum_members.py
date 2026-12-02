@@ -16,7 +16,8 @@ Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
   Its text there, such as "Unexpected field type", is not the text ExtendDB
   sends, so these rows check the exception only.
 - A TableClass outside its set gets the service's own sentence. A member of
-  the wrong JSON type and a table name of a bad length answer ahead of it.
+  the wrong JSON type and a table name of a bad length or a bad character
+  answer ahead of it, on CreateTable and on UpdateTable.
   It answers ahead of every member fault.
 - CreateTable refuses an SSEType outside its set and a KMSMasterKeyId of
   more than 2048 characters with the other member faults. After them it
@@ -236,7 +237,7 @@ ROWS = [
 ]
 
 # A TableClass or an SSESpecification the service refuses. PLAIN is the
-# table keyed on pk alone. The ct-table-class-name row sends its own
+# table keyed on pk alone. The rows with "name" in their id send their own
 # TableName.
 PLAIN = {**TABLE, "AttributeDefinitions": _defs("pk")}
 SSE_BOGUS = _refused("BOGUS", SSE_TYPE, SSE_SET)
@@ -299,6 +300,15 @@ ROWS += [
      {"BillingMode": "ALSO_BOGUS", "TableClass": "BOGUS"}, TABLE_CLASS),
     ("ut-table-class-defs", "UpdateTable",
      {"TableClass": "BOGUS", "AttributeDefinitions": "x"}, SERIALIZATION),
+    # UpdateTable checks the table name first too (measured 2 Dec 2026).
+    ("ut-table-class-name", "UpdateTable", {"TableName": NAME_256, "TableClass": "BOGUS"},
+     _too_long(NAME_256, "tableName", 255)),
+    ("ut-table-class-short-name", "UpdateTable", {"TableName": "ab", "TableClass": "BOGUS"},
+     ONE + _clause("ab", "tableName", "Member must have length greater than or equal to 3")),
+    ("ut-table-class-name-chars", "UpdateTable",
+     {"TableName": "tr04 bad!", "TableClass": "BOGUS"},
+     ONE + _clause("tr04 bad!", "tableName",
+                   "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")),
 ]
 
 

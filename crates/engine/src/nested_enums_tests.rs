@@ -277,6 +277,29 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             update(json!({"TableClass": "BOGUS", "AttributeDefinitions": "x"})),
             None,
         ),
+        // UpdateTable checks the table name first too (measured 2026-12-02).
+        (
+            update(json!({"TableName": name_256, "TableClass": "BOGUS"})),
+            too_long(&name_256, "tableName", 255),
+        ),
+        (
+            update(json!({"TableName": "ab", "TableClass": "BOGUS"})),
+            Some(format!(
+                "{ONE}{}",
+                clause("ab", "tableName", "Member must have length greater than or equal to 3")
+            )),
+        ),
+        (
+            update(json!({"TableName": "tr04 bad!", "TableClass": "BOGUS"})),
+            Some(format!(
+                "{ONE}{}",
+                clause(
+                    "tr04 bad!",
+                    "tableName",
+                    "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+                )
+            )),
+        ),
     ];
     for view in ["NEW_AND_OLD_IMAGE", "keys_only", "", "TOTAL"] {
         rows.push((update(stream(true, view)), refused(view, VIEW, VIEW_SET)));
