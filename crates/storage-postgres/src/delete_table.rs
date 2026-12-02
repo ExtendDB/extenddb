@@ -18,6 +18,7 @@
 
 use std::time::{Duration, Instant};
 
+use extenddb_core::error::{ErrorMessageKey, error_message};
 use extenddb_core::types::{DeleteTableInput, TableDescription, TableStatus};
 use extenddb_storage::error::StorageError;
 
@@ -72,10 +73,9 @@ impl PostgresEngine {
             tx.rollback()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
-            return Err(StorageError::IndexesInUse(format!(
-                "Attempt to change a resource which is still in use: Table is being \
-                 deleted: {}",
-                row.table_name
+            return Err(StorageError::IndexesInUse(error_message(
+                ErrorMessageKey::TableBeingDeleted,
+                &[&row.table_name],
             )));
         }
 

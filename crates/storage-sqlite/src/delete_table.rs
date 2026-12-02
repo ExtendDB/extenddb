@@ -7,6 +7,7 @@
 //! dropped immediately; otherwise the table is marked DELETING with a scheduled
 //! transition that the control-plane worker completes.
 
+use extenddb_core::error::{ErrorMessageKey, error_message};
 use extenddb_core::types::{DeleteTableInput, TableDescription, TableStatus};
 use extenddb_storage::error::StorageError;
 
@@ -230,9 +231,9 @@ impl SqliteEngine {
 /// The service's refusal of DeleteTable on a DELETING table (measured
 /// 2026-11-30).
 fn deleting_refusal(table_name: &str) -> StorageError {
-    StorageError::IndexesInUse(format!(
-        "Attempt to change a resource which is still in use: Table is being deleted: \
-         {table_name}"
+    StorageError::IndexesInUse(error_message(
+        ErrorMessageKey::TableBeingDeleted,
+        &[table_name],
     ))
 }
 
