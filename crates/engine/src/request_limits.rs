@@ -65,6 +65,9 @@ pub(crate) const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
 /// The constraint an empty string or list fails.
 pub(crate) const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
 
+/// The constraint a member the request does not carry fails.
+pub(crate) const NOT_NULL: &str = "Member must not be null";
+
 /// The constraint a value of 1 to `max` code points fails, if any. The
 /// `TransactWriteItems` token check and the PartiQL request checks share it.
 pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
@@ -248,7 +251,7 @@ pub(crate) fn check_batch_get(input: &BatchGetItemInput) -> Result<(), DynamoDbE
             .iter()
             .map(|t| {
                 format!(
-                    "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: Member must not be null"
+                    "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: {NOT_NULL}"
                 )
             })
             .collect(),
