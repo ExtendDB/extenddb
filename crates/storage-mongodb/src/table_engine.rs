@@ -760,7 +760,11 @@ impl MongoEngine {
         // go in one transaction with the table metadata, so authorization's
         // `aws:ResourceTag` reads still see them while the table reads
         // DELETING (#604). ListTagsOfResource is unaffected: its existence
-        // check refuses a table that is not ACTIVE.
+        // check refuses a table that is not ACTIVE. Nothing on MongoDB
+        // finishes a DeleteTable that stops before this step: the document,
+        // the tags and any collection not yet dropped stay until a client
+        // sends DeleteTable again, and until then a CreateTable into the
+        // name hits the document's `_id` and answers ResourceInUseException.
         self.delete_tags_and_table_doc(
             account_id,
             &input.table_name,
