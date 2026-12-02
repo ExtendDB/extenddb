@@ -864,7 +864,7 @@ impl TableDescription {
         if self.table_status == TableStatus::Deleting {
             self.key_schema.clear();
             self.attribute_definitions.clear();
-            self.creation_date_time = 0.0;
+            self.creation_date_time = None;
             self.warm_throughput = None;
             self.global_secondary_indexes = None;
             self.local_secondary_indexes = None;
@@ -930,10 +930,10 @@ pub struct TableDescription {
     #[serde(rename = "TableName")]
     pub table_name: String,
     // KeySchema, AttributeDefinitions and CreationDateTime are omitted while the
-    // table is DELETING ([`Self::prepare_for_response`] empties them), so they
-    // skip serialisation when empty or zero. A table has a key schema, and a
-    // creation time unless a backend could not read the stored one (SQLite and
-    // MongoDB then report 0.0, and the member is now omitted).
+    // table is DELETING ([`Self::prepare_for_response`] empties the first two
+    // and sets the time to `None`), so they skip serialisation when empty or
+    // `None`. Every other status has a key schema and a creation time (0.0 when
+    // a backend could not read the stored one, sent as before).
     #[serde(rename = "KeySchema", default, skip_serializing_if = "Vec::is_empty")]
     pub key_schema: Vec<KeySchemaElement>,
     #[serde(
@@ -947,9 +947,9 @@ pub struct TableDescription {
     #[serde(
         rename = "CreationDateTime",
         default,
-        skip_serializing_if = "is_zero_seconds"
+        skip_serializing_if = "Option::is_none"
     )]
-    pub creation_date_time: f64,
+    pub creation_date_time: Option<f64>,
     #[serde(rename = "TableSizeBytes")]
     pub table_size_bytes: i64,
     #[serde(rename = "ItemCount")]
@@ -1009,12 +1009,6 @@ pub struct TableDescription {
     /// wire member; see [`super::WarmThroughputRecord`]. Nothing acts on it.
     #[serde(skip)]
     pub warm_throughput_record: Option<super::WarmThroughputRecord>,
-}
-
-/// `skip_serializing_if` for a timestamp that is absent (zero).
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
-fn is_zero_seconds(seconds: &f64) -> bool {
-    *seconds == 0.0
 }
 
 /// Details of a restore reported on the restored table's description.
@@ -1664,7 +1658,7 @@ mod tests {
         let json = serde_json::to_value(&deleting).unwrap();
         let back: TableDescription = serde_json::from_value(json).unwrap();
         assert_eq!(back.table_status, TableStatus::Deleting);
-        assert!(back.key_schema.is_empty() && back.creation_date_time == 0.0);
+        assert!(back.key_schema.is_empty() && back.creation_date_time.is_none());
     }
 
     /// Wire shape: the timestamp member is omitted, not null, when absent,

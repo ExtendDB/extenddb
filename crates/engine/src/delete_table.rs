@@ -62,13 +62,13 @@ mod tests {
         let read_before_delete = TableDescription {
             table_name: "t".to_owned(),
             table_status: TableStatus::Active,
-            creation_date_time: 1_700_000_000.0,
+            creation_date_time: Some(1_700_000_000.0),
             ..Default::default()
         };
         let answer = deleting_description(read_before_delete);
         assert_eq!(answer.table_status, TableStatus::Deleting);
         assert_eq!(
-            answer.creation_date_time, 0.0,
+            answer.creation_date_time, None,
             "a DELETING answer has no CreationDateTime"
         );
     }
