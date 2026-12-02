@@ -278,7 +278,8 @@ function checkBinaryVersion(binary, env, cwd, deadline, timeoutMs) {
  * @param {number} [options.startupTimeoutMs]  The time budget of start(),
  *   shared by the binary's version check and the wait for the server to
  *   become healthy (default 15000). A health probe in flight at the deadline
- *   can add up to 1 s.
+ *   can add up to 1 s. When the server misses it, start() stops the
+ *   server it spawned before it rejects.
  * @returns {Promise<{endpoint: string, port: number, credentials: object,
  *                    region: string, storage: string, stop: () => Promise<void>}>}
  */
