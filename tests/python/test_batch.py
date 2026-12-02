@@ -447,6 +447,15 @@ def _read(consistent: str) -> dict:
     return {"Keys": [{"pk": {"S": "k0"}}], "ConsistentRead": consistent}
 
 
+def _put_x(value) -> list[dict]:
+    """A BatchWriteItem table value of one put, whose attribute x is `value`."""
+    return [{"PutRequest": {"Item": {"pk": {"S": "k0"}, "x": value}}}]
+
+
+SE = "SerializationException"
+VE = "ValidationException"
+
+
 # A batch over its table count, with the value of one table, or two, given in
 # `odd` and one request or key in every other table. DynamoDB answered a
 # SerializationException for a number in place of a table's value, a write
@@ -459,7 +468,13 @@ def _read(consistent: str) -> dict:
 # request map at 'requestItems', for BatchGetItem too (2026-11-21, 2026-11-25
 # and 2026-12-02), where ExtendDB gives BatchGetItem's clause at
 # 'RequestItems'. Against DynamoDB the test checks the text outside the quoted
-# map byte for byte and that the map names every table.
+# map byte for byte and that the map names every table. DynamoDB answered a
+# SerializationException for a value of another JSON type beside a boolean
+# string, a null or an attribute value fault in another table, in either
+# order, and for an array where an object goes, and the table count clause
+# for an attribute value {"S": null}, {"BOOL": "true"} or {} alone (measured
+# 2026-12-02). The table names are random, so the order of the two values by
+# name changes from run to run.
 @pytest.mark.parametrize(
     ("operation", "tables", "odd", "code"),
     [
@@ -488,6 +503,37 @@ def _read(consistent: str) -> dict:
         pytest.param(
             "BatchGetItem", 101, {5: _read("x")}, "SerializationException", id="get_read_x"
         ),
+        pytest.param(
+            "BatchGetItem", 101, {5: {"Keys": 1, "ConsistentRead": "true"}}, SE, id="get_keys_read"
+        ),
+        pytest.param("BatchGetItem", 101, {0: _read("true"), 5: 1}, SE, id="get_read_number"),
+        pytest.param("BatchGetItem", 101, {0: 1, 5: _read("true")}, SE, id="get_number_read"),
+        pytest.param("BatchGetItem", 101, {0: {"Keys": None}, 5: 1}, SE, id="get_null_number"),
+        pytest.param("BatchGetItem", 101, {0: 1, 5: {"Keys": None}}, SE, id="get_number_null"),
+        pytest.param(
+            "BatchWriteItem", 26, {0: _put_x({"S": None}), 5: 1}, SE, id="write_null_number"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {0: 1, 5: _put_x({"S": None})}, SE, id="write_number_null"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {0: _put_x({"BOOL": "true"}), 5: 1}, SE, id="write_bool_number"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {0: 1, 5: _put_x({"BOOL": "true"})}, SE, id="write_number_bool"
+        ),
+        pytest.param("BatchWriteItem", 26, {0: _put_x({}), 5: 1}, SE, id="write_empty_number"),
+        pytest.param("BatchWriteItem", 26, {0: 1, 5: _put_x({})}, SE, id="write_number_empty"),
+        pytest.param(
+            "BatchWriteItem", 26, {0: [{"PutRequest": {}}], 5: 1}, SE, id="write_no_item_number"
+        ),
+        pytest.param("BatchGetItem", 101, {5: []}, SE, id="get_array"),
+        pytest.param("BatchWriteItem", 26, {5: [[]]}, SE, id="write_array_request"),
+        pytest.param("BatchWriteItem", 26, {5: [{"PutRequest": []}]}, SE, id="write_array_put"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"S": 1})}, SE, id="write_s_number"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"S": None})}, VE, id="write_s_null"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"BOOL": "true"})}, VE, id="write_bool"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({})}, VE, id="write_empty_value"),
     ],
 )
 def test_batch_type_fault_over_the_table_count(
