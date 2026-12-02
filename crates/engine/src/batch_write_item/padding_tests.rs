@@ -127,7 +127,61 @@ async fn batch_write_item_alone_reads_a_binary_only_with_its_padding() {
                 "UpdateExpression": "SET b = :v", "ExpressionAttributeValues": {":v": {"B": "YQ"}}}),
          stored("YQ==")),
     ];
-    let (ctx, _dir) = context().await;
+    let (ctx, _dir) = tables().await;
+    let mut wrong = Vec::new();
+    for (row, operation, body, want) in rows {
+        let got = answer(&ctx, row, operation, body).await;
+        if got != want {
+            wrong.push(format!("{row}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The check reads only the items and keys, in the order the deserializer
+/// reads them. Measured on the service in us-east-1 on 2026-12-02, each
+/// request twice, on a table that does not exist. A `B` or `BS` member beside
+/// `Item`, `PutRequest` or `Key` is not read: the service answered
+/// `ResourceNotFoundException` (m1 to m3). A `BS` member that is not a
+/// string (m4), a string where an attribute value belongs (m5), and a value
+/// of the wrong JSON type ahead of a `B` without its padding (m6) get a
+/// `SerializationException` of the deserializer. Here each of these gets the
+/// answer of a `PutItem` of the same item. A `B` without its padding ahead of
+/// such a value gets the text of its length (m7).
+#[tokio::test]
+async fn batch_write_item_checks_the_padding_of_the_items_and_keys_alone() {
+    #[rustfmt::skip]
+    let rows: [(&str, Value, Option<Answer>); 7] = [
+        ("m1", json!({"PutRequest": {"Item": {"pk": {"S": "m1"}}, "B": "x"}}), Some(Ok(None))),
+        ("m2", json!({"PutRequest": {"Item": {"pk": {"S": "m2"}}}, "BS": ["x"]}), Some(Ok(None))),
+        ("m3", json!({"DeleteRequest": {"Key": {"pk": {"S": "m3"}}, "B": "x"}}), Some(Ok(None))),
+        ("m4", put(item("m4", json!({"BS": [{"B": "YQ"}]}))), None),
+        ("m5", put(json!({"pk": {"S": "m5"}, "B": "YQ"})), None),
+        ("m6", put(json!({"pk": {"S": 1}, "v": {"B": "YQ"}})), None),
+        ("m7", put(json!({"a": {"B": "YQ"}, "pk": {"S": 1}})), Some(length(2))),
+    ];
+    let (ctx, _dir) = tables().await;
+    let mut wrong = Vec::new();
+    for (row, request, want) in rows {
+        let want = match want {
+            Some(want) => want,
+            None => {
+                let item = request["PutRequest"]["Item"].clone();
+                let body = json!({"TableName": S_TABLE, "Item": item});
+                answer(&ctx, row, "PutItem", body).await
+            }
+        };
+        let got = answer(&ctx, row, "BatchWriteItem", batch(S_TABLE, request)).await;
+        if got != want {
+            wrong.push(format!("{row}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A context from [`context`] with the S table and the B table.
+async fn tables() -> (OperationContext, TempDir) {
+    let (ctx, dir) = context().await;
     for (table, kind) in [(S_TABLE, "S"), (B_TABLE, "B")] {
         let body = json!({
             "TableName": table,
@@ -139,18 +193,16 @@ async fn batch_write_item_alone_reads_a_binary_only_with_its_padding() {
             panic!("{table}: {e:?}");
         }
     }
-    let mut wrong = Vec::new();
-    for (row, operation, body, want) in rows {
-        let got = match dispatch(operation, body, &ctx, "").await {
-            Ok(_) => Ok(read_back(&ctx, row).await),
-            Err(DynamoDbError::SerializationException(message)) => Err(message),
-            Err(other) => Err(format!("{other:?}")),
-        };
-        if got != want {
-            wrong.push(format!("{row}: {got:?}"));
-        }
+    (ctx, dir)
+}
+
+/// The answer to `body`: the item `row` read back, or the refusal.
+async fn answer(ctx: &OperationContext, row: &str, operation: &str, body: Value) -> Answer {
+    match dispatch(operation, body, ctx, "").await {
+        Ok(_) => Ok(read_back(ctx, row).await),
+        Err(DynamoDbError::SerializationException(message)) => Err(message),
+        Err(other) => Err(format!("{other:?}")),
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The `B` text of attribute `b` of the item `row` in the S table, if any.

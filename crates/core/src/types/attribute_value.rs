@@ -173,12 +173,13 @@ pub fn is_base64_refusal(message: &str) -> bool {
     message.is_empty() || BASE64_TEXTS.iter().any(|text| message.starts_with(text))
 }
 
-/// Check every `B` text and `BS` member of a wire value with `decode`, at
-/// any depth. An operation whose decoder is not the deserializer's calls it
-/// on the raw JSON ahead of deserializing. Matching member names is safe: a
-/// value that deserializes holds attribute values there, and any other value
-/// is refused. A `B` or `BS` payload of another shape, such as the requests
-/// of a table of that name, is walked. `serde_json` caps the depth at 128.
+/// Check the `B` text and each string member of a `BS` of a wire attribute
+/// value with `decode`, in the values of its `M` and `L` too, in the order
+/// the deserializer reads them. An operation whose decoder is not the
+/// deserializer's calls it on the raw JSON ahead of deserializing. A payload
+/// of another JSON type, a `BS` member that is not a string and a value that
+/// is not a JSON object are left to the deserializer, which refuses them.
+/// `serde_json` caps the depth at 128.
 ///
 /// # Errors
 ///
@@ -188,24 +189,25 @@ pub fn check_binaries<E>(
     decode: fn(&str) -> Result<Vec<u8>, E>,
 ) -> Result<(), E> {
     use serde_json::Value;
-    match value {
-        Value::Object(members) => {
-            members
+    let Value::Object(members) = value else {
+        return Ok(());
+    };
+    members
+        .iter()
+        .try_for_each(|(tag, payload)| match (tag.as_str(), payload) {
+            ("B", Value::String(text)) => decode(text).map(drop),
+            ("BS", Value::Array(set)) => set
                 .iter()
-                .try_for_each(|(tag, payload)| match (tag.as_str(), payload) {
-                    ("B", Value::String(text)) => decode(text).map(drop),
-                    ("BS", Value::Array(set)) => set.iter().try_for_each(|member| match member {
-                        Value::String(text) => decode(text).map(drop),
-                        other => check_binaries(other, decode),
-                    }),
-                    _ => check_binaries(payload, decode),
-                })
-        }
-        Value::Array(items) => items
-            .iter()
-            .try_for_each(|item| check_binaries(item, decode)),
-        _ => Ok(()),
-    }
+                .filter_map(Value::as_str)
+                .try_for_each(|text| decode(text).map(drop)),
+            ("M", Value::Object(entries)) => entries
+                .values()
+                .try_for_each(|entry| check_binaries(entry, decode)),
+            ("L", Value::Array(items)) => items
+                .iter()
+                .try_for_each(|item| check_binaries(item, decode)),
+            _ => Ok(()),
+        })
 }
 
 impl<'de> Visitor<'de> for AttributeValueVisitor {
