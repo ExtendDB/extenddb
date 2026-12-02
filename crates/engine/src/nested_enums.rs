@@ -12,6 +12,11 @@
 //! naming each such member, in its own order, once the body is read
 //! (measured 2026-11-13, 2026-11-14, 2026-11-17 and 2026-11-18, us-east-1).
 //! So [`EnumFaults`] takes the faults out of the body before the read.
+//!
+//! The typed read takes a structure written as a JSON array and an enum
+//! written as a JSON object, which the service refuses while it reads the
+//! body (#1106). With a value replaced, such a member would no longer stop
+//! the read, so [`EnumFaults`] then refuses it as the service does.
 
 use serde_json::Value;
 
@@ -44,26 +49,80 @@ pub(crate) fn table_class_fault(body: &Value) -> Option<DynamoDbError> {
     })
 }
 
+/// The most faults one refusal lists, the first ones in the service's order.
+/// Its count then says 10 too (measured 2026-12-02 with twelve). The PartiQL
+/// request checks keep the same number, in a module behind the `partiql`
+/// feature.
+const MAX_FAULTS: usize = 10;
+
+/// The members of a `CreateTable` or `UpdateTable` body that the service
+/// reads as a structure. The typed read takes `SSESpecification` as any JSON
+/// value.
+const STRUCTURES: &[&str] = &[
+    "Create",
+    "Delete",
+    "OnDemandThroughput",
+    "Projection",
+    "ProvisionedThroughput",
+    "SSESpecification",
+    "StreamSpecification",
+    "Update",
+    "WarmThroughput",
+];
+
+/// The members that the service reads as a list of structures.
+const STRUCTURE_LISTS: &[&str] = &[
+    "AttributeDefinitions",
+    "GlobalSecondaryIndexUpdates",
+    "GlobalSecondaryIndexes",
+    "KeySchema",
+    "LocalSecondaryIndexes",
+    "ReplicaUpdates",
+    "Tags",
+];
+
+/// The members that the service reads as an enum.
+const ENUMS: &[&str] = &[
+    "AttributeType",
+    "BillingMode",
+    "KeyType",
+    "ProjectionType",
+    "SSEType",
+    "StreamViewType",
+    "TableClass",
+    "TableThroughputMode",
+];
+
 /// Each member outside its set or over its length: the value sent, the
 /// member's path and the constraint it fails.
 #[derive(Default)]
 pub(crate) struct EnumFaults(Vec<(String, String, String)>);
 
 impl EnumFaults {
-    pub(crate) fn create_table(body: &mut Value) -> Self {
+    pub(crate) fn create_table(body: &mut Value) -> Result<Self, DynamoDbError> {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexes", false);
         faults.sse_specification(body);
         faults.stream_view_type(body);
         faults.projections(body, "LocalSecondaryIndexes", false);
-        faults
+        faults.member_types(body)
     }
 
-    pub(crate) fn update_table(body: &mut Value) -> Self {
+    pub(crate) fn update_table(body: &mut Value) -> Result<Self, DynamoDbError> {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexUpdates", true);
         faults.stream_view_type(body);
-        faults
+        faults.member_types(body)
+    }
+
+    /// The record, or, when it replaced a value, the `SerializationException`
+    /// of a member of the wrong JSON type (see [`wrong_type`]), which the
+    /// service answers first.
+    fn member_types(self, body: &Value) -> Result<Self, DynamoDbError> {
+        if self.0.is_empty() {
+            return Ok(self);
+        }
+        wrong_type(body).map_or(Ok(self), Err)
     }
 
     pub(crate) fn check(&self) -> Result<(), DynamoDbError> {
@@ -73,6 +132,7 @@ impl EnumFaults {
         let faults: Vec<(&str, &str, &str)> = self
             .0
             .iter()
+            .take(MAX_FAULTS)
             .map(|(value, path, constraint)| (value.as_str(), path.as_str(), constraint.as_str()))
             .collect();
         let message = validation_errors(&faults);
@@ -136,6 +196,37 @@ impl EnumFaults {
             self.0.push((sent.to_owned(), path, constraint));
             *value = Value::from(valid[0]);
         }
+    }
+}
+
+/// The `SerializationException` for the first member, at any depth, that the
+/// service refuses while it reads the body: a structure that is not a JSON
+/// object, an element of a list of structures that is not an object, or an
+/// enum that is an object. A null member is absent. The service gives no
+/// message for a JSON array in place of a structure, and `Start of structure
+/// or map found where not expected` for an object in place of an enum
+/// (measured 2026-11-17, 2026-11-18 and 2026-12-02). The text here names the
+/// member.
+fn wrong_type(value: &Value) -> Option<DynamoDbError> {
+    match value {
+        Value::Array(elements) => elements.iter().find_map(wrong_type),
+        Value::Object(members) => members.iter().find_map(|(name, member)| {
+            let name = name.as_str();
+            let refused = !member.is_null()
+                && ((STRUCTURES.contains(&name) && !member.is_object())
+                    || (STRUCTURE_LISTS.contains(&name)
+                        && member
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|e| !e.is_object())))
+                    || (ENUMS.contains(&name) && member.is_object()));
+            if refused {
+                return Some(DynamoDbError::SerializationException(format!(
+                    "Start of structure or map found where not expected: {name}"
+                )));
+            }
+            wrong_type(member)
+        }),
+        _ => None,
     }
 }
 
