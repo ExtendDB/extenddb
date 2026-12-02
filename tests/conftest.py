@@ -314,9 +314,10 @@ class HandshakeRetryClient:
     before a later handshake fails, and the retry here would send it again, so
     the constructor refuses such a client.
 
-    Only an `SSLError` raised in a TLS handshake is retried. A TCP reset or an
-    EOF while the connection is made, and every error after the request was
-    sent, is raised at once. Attributes that are not callable (`exceptions`,
+    Only an `SSLError` raised in a TLS handshake is retried. That includes an
+    EOF that ends the handshake (`UNEXPECTED_EOF_WHILE_READING`), because no
+    request bytes were sent. Every other error, and every error after the
+    request was sent, is raised at once. Attributes that are not callable (`exceptions`,
     `meta`) pass through unchanged. `get_paginator` and `get_waiter` are
     wrapped like an operation, but the paginator or waiter they return calls
     the bare client, so its requests are not retried."""

@@ -186,6 +186,18 @@ def test_a_handshake_failure_is_retried_and_printed(capsys):
     assert capsys.readouterr().out.count("retrying after a TLS handshake failure") == 2
 
 
+def test_an_eof_in_the_handshake_is_retried(capsys):
+    """A listener that reads the client's first message and closes the
+    connection ends the handshake with an EOF. No request bytes were sent, so
+    the helper tries again; the last error is raised."""
+    port = _listener(b"")
+    call, calls = _counting(_client(f"https://127.0.0.1:{port}").list_tables)
+    with pytest.raises(SSLError, match="UNEXPECTED_EOF_WHILE_READING"):
+        call_with_handshake_retry(call, attempts=3)
+    assert len(calls) == 3
+    assert capsys.readouterr().out.count("retrying after a TLS handshake failure") == 2
+
+
 def test_a_connection_closed_without_an_answer_is_not_retried():
     port = _listener(b"")
     call, calls = _counting(_client(f"http://127.0.0.1:{port}").list_tables)
@@ -279,21 +291,27 @@ def test_a_wrapped_client_does_not_retry_a_failure_after_the_handshake(tmp_path)
     assert _requests(got) == 1
 
 
-def test_a_client_that_retries_by_itself_is_refused():
-    url = "https://127.0.0.1:1"
-    for retries in ({}, {"total_max_attempts": 3}, {"max_attempts": 2, "mode": "standard"}):
-        client = boto3.client(
-            "dynamodb",
-            region_name="us-east-1",
-            endpoint_url=url,
-            verify=False,
-            aws_access_key_id="x",
-            aws_secret_access_key="y",
-            config=Config(retries=retries),
-        )
-        with pytest.raises(ValueError, match="total_max_attempts"):
-            HandshakeRetryClient(client)
-    HandshakeRetryClient(_client(url))
+@pytest.mark.parametrize(
+    "retries",
+    [{}, {"total_max_attempts": 3}, {"max_attempts": 2, "mode": "standard"}],
+    ids=["default", "total_max_attempts_3", "max_attempts_2"],
+)
+def test_a_client_that_retries_by_itself_is_refused(retries):
+    client = boto3.client(
+        "dynamodb",
+        region_name="us-east-1",
+        endpoint_url="https://127.0.0.1:1",
+        verify=False,
+        aws_access_key_id="x",
+        aws_secret_access_key="y",
+        config=Config(retries=retries),
+    )
+    with pytest.raises(ValueError, match="total_max_attempts"):
+        HandshakeRetryClient(client)
+
+
+def test_a_client_with_one_attempt_is_accepted():
+    HandshakeRetryClient(_client("https://127.0.0.1:1"))
 
 
 def test_copying_a_wrapper_does_not_recurse():
