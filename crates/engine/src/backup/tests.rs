@@ -4852,37 +4852,24 @@ fn throughput_override_under_pay_per_request_is_refused() {
 fn invalid_provisioned_throughput_override_names_the_override_member() {
     // DynamoDB's answers, us-east-1, 2026-12-02, each request sent twice,
     // with a BackupArn that does not exist.
-    let clause = |value: &str, unit: &str| {
-        format!(
-            "Value '{value}' at 'provisionedThroughputOverride.{unit}' failed to satisfy \
-             constraint: Member must have value greater than or equal to 1"
-        )
-    };
     for (read, write, expected) in [
+        // RVL8RFABG2FJG4S65OFFT0KSOVVV4KQNSO5AEMVJF66Q9ASUAAJG
         (
             0,
             5,
-            format!(
-                "1 validation error detected: {}",
-                clause("0", "readCapacityUnits")
-            ),
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
+        // 0NHRH9U4POCH9F5HEL5K0LO74FVV4KQNSO5AEMVJF66Q9ASUAAJG
         (
             5,
             0,
-            format!(
-                "1 validation error detected: {}",
-                clause("0", "writeCapacityUnits")
-            ),
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
+        // F061E1DJNMH92C1I38DPHL0FM3VV4KQNSO5AEMVJF66Q9ASUAAJG
         (
             0,
             0,
-            format!(
-                "2 validation errors detected: {}; {}",
-                clause("0", "writeCapacityUnits"),
-                clause("0", "readCapacityUnits")
-            ),
+            "2 validation errors detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
     ] {
         let overrides = parse_restore_table_overrides(&json!({
@@ -5485,9 +5472,9 @@ async fn index_overrides_the_service_refuses_are_refused() {
             "{0, 0}",
             json!({ "GlobalSecondaryIndexOverride": [gsi_entry(Some((0, 0)))] }),
             // DynamoDB names `globalSecondaryIndexOverride.1.member...` and
-            // answers before it reads the backup. ExtendDB checks the index
-            // throughput on the restored definition, so only the constraint
-            // is pinned here.
+            // answers before it reads the backup (#1097). ExtendDB checks the
+            // index throughput on the restored definition, so only the
+            // constraint is pinned here.
             "failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
         (
