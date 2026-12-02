@@ -90,15 +90,20 @@ fn read_dynamodb_json(reader: impl BufRead, max_items: u64) -> Result<ReadItems,
 /// object without an `Item` member, and a `B` value or `BS` member that is
 /// not canonical padded base64 (measured 2026-11-22). The item deserializer
 /// reads other base64 forms a request may send, so `check_binaries` reads
-/// the item with the standard decoder first. An `Item` the deserializer
-/// refuses gets ExtendDB's own words.
+/// each value of the item with the standard decoder first. An `Item` the
+/// deserializer refuses gets ExtendDB's own words.
 fn read_line(line: &str) -> Result<Item, &'static str> {
     let mut parsed: Value = serde_json::from_str(line).map_err(|_| "Unexpected token")?;
     let item_value = parsed
         .get_mut("Item")
         .map(Value::take)
         .ok_or("Expected 'Item' top level container")?;
-    if check_binaries(&item_value, |text| BASE64.decode(text)).is_err() {
+    let canonical = item_value
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .all(|value| check_binaries(value, |text| BASE64.decode(text)).is_ok());
+    if !canonical {
         return Err("Expected a binary value in base64-encoded format");
     }
     serde_json::from_value(item_value).map_err(|_| "Invalid DynamoDB item")
