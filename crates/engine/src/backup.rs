@@ -20,7 +20,7 @@ use extenddb_core::backup_format::{BackupArn, check_store_prefix_table_name, is_
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BackupDescription, BackupSummary, BillingMode, CreateTableInput, GlobalSecondaryIndexInfo,
+    BackupDescription, BackupSummary, BillingMode, GlobalSecondaryIndexInfo,
     LocalSecondaryIndexInfo, ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails,
     SseDescription, StreamSpecification, TableDescription, TableStatus,
 };
@@ -1564,13 +1564,14 @@ fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), Dyna
         ));
     }
 
-    if let Some(throughput) = &overrides.provisioned_throughput {
-        let input = CreateTableInput {
-            billing_mode: Some(BillingMode::Provisioned),
-            provisioned_throughput: Some(throughput.clone()),
-            ..Default::default()
-        };
-        extenddb_core::validation::validate_provisioned_throughput(&input)?;
+    if let Some(throughput) = &overrides.provisioned_throughput
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            throughput.read_capacity_units,
+            throughput.write_capacity_units,
+            "provisionedThroughputOverride",
+        )
+    {
+        return Err(e);
     }
     Ok(())
 }

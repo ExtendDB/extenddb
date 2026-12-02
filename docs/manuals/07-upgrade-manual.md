@@ -1277,6 +1277,27 @@ No catalog migration is required.
 
 ---
 
+### v1.2.0: a capacity figure below 1 is refused with the member and the value
+
+**What changed.** A `ReadCapacityUnits` or `WriteCapacityUnits` below 1 is
+refused with Amazon DynamoDB's text, which names each member below 1 and its
+value, as in `1 validation error detected: Value '0' at
+'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member
+must have value greater than or equal to 1`. `CreateTable` names every such
+member of the table and of its global secondary indexes in one message, the
+indexes in position order first, as
+`globalSecondaryIndexes.<n>.member.provisionedThroughput.<member>`.
+`UpdateTable` names the table's members, and the `ProvisionedThroughputOverride`
+of `RestoreTableFromBackup` names `provisionedThroughputOverride.<member>`.
+1.1.0 answered `One or more parameter values were invalid: ReadCapacityUnits
+and WriteCapacityUnits must both be greater than or equal to 1 for table`
+(`for index: <name>` for an index), and `UpdateTable` answered `...must each be
+at least 1` (#1147).
+
+**Who is affected.** Clients that read the text of this `ValidationException`.
+The error type and the HTTP status do not change. No catalog migration is
+required.
+
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.

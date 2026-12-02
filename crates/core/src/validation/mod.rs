@@ -119,7 +119,6 @@ pub fn validate_create_table(
     validate_attribute_definitions(input)?;
     validate_provisioned_throughput(input)?;
     validate_gsi_provisioned_throughput(input)?;
-    validate_gsi_throughput_minimum(input)?;
     validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
@@ -180,12 +179,48 @@ pub fn validate_projected_attribute_total(projected: usize) -> Result<(), Dynamo
     Ok(())
 }
 
+/// The constraint the service names for a capacity figure below 1.
+const AT_LEAST_ONE: &str = "Member must have value greater than or equal to 1";
+
+/// Add a `(value, member path)` fault for each capacity figure below 1,
+/// `writeCapacityUnits` first, as the service lists them. `prefix` is the
+/// request path to the `ProvisionedThroughput`.
+fn below_minimum_faults(
+    read_capacity_units: i64,
+    write_capacity_units: i64,
+    prefix: &str,
+    faults: &mut Vec<(String, String)>,
+) {
+    for (value, unit) in [
+        (write_capacity_units, "writeCapacityUnits"),
+        (read_capacity_units, "readCapacityUnits"),
+    ] {
+        if value < 1 {
+            faults.push((value.to_string(), format!("{prefix}.{unit}")));
+        }
+    }
+}
+
+/// One `ValidationException` naming every fault, or `None` when there is none.
+fn below_minimum_error(faults: &[(String, String)]) -> Option<DynamoDbError> {
+    if faults.is_empty() {
+        return None;
+    }
+    let clauses: Vec<(&str, &str, &str)> = faults
+        .iter()
+        .map(|(value, path)| (value.as_str(), path.as_str(), AT_LEAST_ONE))
+        .collect();
+    Some(DynamoDbError::ValidationException(
+        crate::error::validation_errors(&clauses),
+    ))
+}
+
 /// DynamoDB's `ValidationException` for a `ReadCapacityUnits` or
 /// `WriteCapacityUnits` below 1, or `None` when both are at least 1.
 ///
-/// `prefix` is the request path to the `ProvisionedThroughput`, for a table
-/// `"provisionedThroughput"` and for the n-th global secondary index
-/// `"globalSecondaryIndexes.<n>.member.provisionedThroughput"`. The service
+/// `prefix` is the request path to the `ProvisionedThroughput`, such as
+/// `"provisionedThroughput"` for UpdateTable or
+/// `"provisionedThroughputOverride"` for RestoreTableFromBackup. The service
 /// writes one constraint clause per member below 1, `writeCapacityUnits`
 /// first, and counts them in the lead sentence.
 pub fn provisioned_below_minimum_error(
@@ -193,32 +228,14 @@ pub fn provisioned_below_minimum_error(
     write_capacity_units: i64,
     prefix: &str,
 ) -> Option<DynamoDbError> {
-    let mut clauses = Vec::new();
-    if write_capacity_units < 1 {
-        clauses.push(format!(
-            "Value '{write_capacity_units}' at '{prefix}.writeCapacityUnits' failed to satisfy \
-             constraint: Member must have value greater than or equal to 1"
-        ));
-    }
-    if read_capacity_units < 1 {
-        clauses.push(format!(
-            "Value '{read_capacity_units}' at '{prefix}.readCapacityUnits' failed to satisfy \
-             constraint: Member must have value greater than or equal to 1"
-        ));
-    }
-    if clauses.is_empty() {
-        return None;
-    }
-    let noun = if clauses.len() == 1 {
-        "validation error"
-    } else {
-        "validation errors"
-    };
-    Some(DynamoDbError::ValidationException(format!(
-        "{} {noun} detected: {}",
-        clauses.len(),
-        clauses.join("; ")
-    )))
+    let mut faults = Vec::new();
+    below_minimum_faults(
+        read_capacity_units,
+        write_capacity_units,
+        prefix,
+        &mut faults,
+    );
+    below_minimum_error(&faults)
 }
 
 /// Refuse an `UpdateTable` GSI `Create` throughput below 1 read or write
@@ -244,37 +261,6 @@ pub fn validate_index_throughput_minimum(
         }
         _ => Ok(()),
     }
-}
-
-/// Reject the first GSI of a PROVISIONED table whose `ProvisionedThroughput`
-/// has a member below 1, with the per-member [`provisioned_below_minimum_error`]
-/// and the index's 1-based position. A PAY_PER_REQUEST table's GSIs may carry
-/// no throughput at all, which [`validate_gsi_provisioned_throughput`] checks.
-fn validate_gsi_throughput_minimum(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    if input.billing_mode.unwrap_or(BillingMode::Provisioned) == BillingMode::PayPerRequest {
-        return Ok(());
-    }
-    for (i, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
-        if let Some(t) = gsi.provisioned_throughput.as_ref()
-            && let Some(e) = validation_below_minimum_for_index(i + 1, t)
-        {
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
-/// The per-member below-1 error for the `n`-th (1-based) global secondary
-/// index of a CreateTable, with the service's `globalSecondaryIndexes` path.
-fn validation_below_minimum_for_index(
-    n: usize,
-    throughput: &crate::types::ProvisionedThroughput,
-) -> Option<DynamoDbError> {
-    provisioned_below_minimum_error(
-        throughput.read_capacity_units,
-        throughput.write_capacity_units,
-        &format!("globalSecondaryIndexes.{n}.member.provisionedThroughput"),
-    )
 }
 
 #[cfg(test)]
@@ -1070,11 +1056,30 @@ pub fn validate_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
                     "No provisioned throughput specified for the table".to_owned(),
                 ));
             };
-            if let Some(e) = provisioned_below_minimum_error(
+            // The service names every capacity figure below 1 in one
+            // message: the GSIs in position order, then the table (measured
+            // 2026-12-02, us-east-1).
+            let mut faults = Vec::new();
+            for (i, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
+                if let Some(t) = &gsi.provisioned_throughput {
+                    below_minimum_faults(
+                        t.read_capacity_units,
+                        t.write_capacity_units,
+                        &format!(
+                            "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                            i + 1
+                        ),
+                        &mut faults,
+                    );
+                }
+            }
+            below_minimum_faults(
                 pt.read_capacity_units,
                 pt.write_capacity_units,
                 "provisionedThroughput",
-            ) {
+                &mut faults,
+            );
+            if let Some(e) = below_minimum_error(&faults) {
                 return Err(e);
             }
         }
@@ -3454,6 +3459,116 @@ mod tests {
              'globalSecondaryIndexes.2.member.provisionedThroughput.writeCapacityUnits' failed to \
              satisfy constraint: Member must have value greater than or equal to 1"
         );
+    }
+
+    /// The table's throughput and each GSI's, and DynamoDB's answer to the
+    /// CreateTable (us-east-1, 2026-12-02, each request sent twice): every
+    /// figure below 1 in one message, the GSIs in position order, then the
+    /// table.
+    #[test]
+    fn every_throughput_below_one_is_named_in_one_message() {
+        let limits = LimitsConfig::default();
+        let clause = |value: &str, path: &str| {
+            format!(
+                "Value '{value}' at '{path}' failed to satisfy constraint: Member must have \
+                 value greater than or equal to 1"
+            )
+        };
+        let gsi = |n: usize, unit: &str| {
+            format!("globalSecondaryIndexes.{n}.member.provisionedThroughput.{unit}")
+        };
+        let table = |unit: &str| format!("provisionedThroughput.{unit}");
+        let cases: [((i64, i64), &[(i64, i64)], Vec<String>); 6] = [
+            (
+                (0, 5),
+                &[(5, 0)],
+                vec![
+                    clause("0", &gsi(1, "writeCapacityUnits")),
+                    clause("0", &table("readCapacityUnits")),
+                ],
+            ),
+            (
+                (1, 1),
+                &[(0, 5), (5, 0)],
+                vec![
+                    clause("0", &gsi(1, "readCapacityUnits")),
+                    clause("0", &gsi(2, "writeCapacityUnits")),
+                ],
+            ),
+            (
+                (1, 1),
+                &[(0, 0), (0, 7)],
+                vec![
+                    clause("0", &gsi(1, "writeCapacityUnits")),
+                    clause("0", &gsi(1, "readCapacityUnits")),
+                    clause("0", &gsi(2, "readCapacityUnits")),
+                ],
+            ),
+            (
+                (0, 1),
+                &[(1, 1), (0, 7)],
+                vec![
+                    clause("0", &gsi(2, "readCapacityUnits")),
+                    clause("0", &table("readCapacityUnits")),
+                ],
+            ),
+            (
+                (0, 0),
+                &[(0, 0)],
+                vec![
+                    clause("0", &gsi(1, "writeCapacityUnits")),
+                    clause("0", &gsi(1, "readCapacityUnits")),
+                    clause("0", &table("writeCapacityUnits")),
+                    clause("0", &table("readCapacityUnits")),
+                ],
+            ),
+            (
+                (1, 1),
+                &[(1, 1), (1, 1), (0, -1)],
+                vec![
+                    clause("-1", &gsi(3, "writeCapacityUnits")),
+                    clause("0", &gsi(3, "readCapacityUnits")),
+                ],
+            ),
+        ];
+        for ((read, write), gsis, clauses) in cases {
+            let mut input = provisioned_with_gsi(None);
+            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+                read_capacity_units: read,
+                write_capacity_units: write,
+            });
+            let template = input.global_secondary_indexes.take().unwrap().remove(0);
+            input.global_secondary_indexes = Some(
+                gsis.iter()
+                    .enumerate()
+                    .map(|(i, &(r, w))| GsiInput {
+                        index_name: format!("gsi{}", i + 1),
+                        provisioned_throughput: Some(crate::types::ProvisionedThroughput {
+                            read_capacity_units: r,
+                            write_capacity_units: w,
+                        }),
+                        ..template.clone()
+                    })
+                    .collect(),
+            );
+            let noun = if clauses.len() == 1 {
+                "error"
+            } else {
+                "errors"
+            };
+            assert_eq!(
+                validate_create_table(&input, &limits)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "{} validation {noun} detected: {}",
+                    clauses.len(),
+                    clauses.join("; ")
+                ),
+                "table {:?}, GSIs {gsis:?}",
+                (read, write)
+            );
+        }
     }
 
     #[test]

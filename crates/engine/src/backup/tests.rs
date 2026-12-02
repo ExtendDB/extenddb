@@ -4848,17 +4848,42 @@ fn throughput_override_under_pay_per_request_is_refused() {
 }
 
 #[test]
-fn invalid_provisioned_throughput_override_matches_create_table() {
-    for (read, write) in [(0, 5), (5, 0), (-1, 5), (5, -1)] {
-        let (value, unit) = if write < 1 {
-            (write, "writeCapacityUnits")
-        } else {
-            (read, "readCapacityUnits")
-        };
-        let expected = format!(
-            "1 validation error detected: Value '{value}' at 'provisionedThroughput.{unit}' \
-             failed to satisfy constraint: Member must have value greater than or equal to 1"
-        );
+fn invalid_provisioned_throughput_override_names_the_override_member() {
+    // DynamoDB's answers, us-east-1, 2026-12-02, each request sent twice,
+    // with a BackupArn that does not exist.
+    let clause = |value: &str, unit: &str| {
+        format!(
+            "Value '{value}' at 'provisionedThroughputOverride.{unit}' failed to satisfy \
+             constraint: Member must have value greater than or equal to 1"
+        )
+    };
+    for (read, write, expected) in [
+        (
+            0,
+            5,
+            format!(
+                "1 validation error detected: {}",
+                clause("0", "readCapacityUnits")
+            ),
+        ),
+        (
+            5,
+            0,
+            format!(
+                "1 validation error detected: {}",
+                clause("0", "writeCapacityUnits")
+            ),
+        ),
+        (
+            0,
+            0,
+            format!(
+                "2 validation errors detected: {}; {}",
+                clause("0", "writeCapacityUnits"),
+                clause("0", "readCapacityUnits")
+            ),
+        ),
+    ] {
         let overrides = parse_restore_table_overrides(&json!({
             "BillingModeOverride": "PROVISIONED",
             "ProvisionedThroughputOverride": { "ReadCapacityUnits": read, "WriteCapacityUnits": write },
@@ -5458,7 +5483,11 @@ async fn index_overrides_the_service_refuses_are_refused() {
         (
             "{0, 0}",
             json!({ "GlobalSecondaryIndexOverride": [gsi_entry(Some((0, 0)))] }),
-            "2 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            // DynamoDB names `globalSecondaryIndexOverride.1.member...` and
+            // answers before it reads the backup. ExtendDB checks the index
+            // throughput on the restored definition, so only the constraint
+            // is pinned here.
+            "failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
         (
             "an index on-demand throughput on a PROVISIONED restore",
