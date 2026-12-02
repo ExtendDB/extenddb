@@ -49,7 +49,7 @@ pub(crate) fn ttl_claim_window_ms(attempt: u32) -> u64 {
 }
 
 /// Sleep a random time below `window_ms`.
-pub(crate) async fn sleep_below(window_ms: u64) {
+async fn sleep_below(window_ms: u64) {
     let sleep_ms = rand::random::<u64>() % window_ms.max(1);
     tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
 }

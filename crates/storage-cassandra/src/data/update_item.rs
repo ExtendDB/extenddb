@@ -12,7 +12,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{parse_sk, pk_to_text, sk_column};
 
 use super::ddl::data_table_name;
-use super::delete_item::{sleep_below, ttl_claim_window_ms};
+use super::delete_item::{ttl_claim_backoff, ttl_claim_window_ms};
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
 use crate::cassandra_util::{Stmt, batch};
@@ -24,29 +24,25 @@ const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 /// Maximum OCC retry attempts before giving up.
 const OCC_MAX_RETRIES: u32 = 20;
 
-/// The window, in milliseconds, that the retry after zero-based attempt
-/// `attempt` sleeps below.
+/// Sleep before the retry after zero-based attempt `attempt`, and return the
+/// window in milliseconds that the sleep is below. All three retry sites of
+/// `update_item_impl` sleep through this function, and it sleeps through
+/// `ttl_claim_backoff`, the function PutItem and DeleteItem use for their
+/// version check, so the windows cannot drift apart. UpdateItem keeps its own,
+/// larger attempt count.
 ///
-/// UpdateItem uses the window of `ttl_claim_backoff`, which PutItem and
-/// DeleteItem use for their version check, and keeps its own larger attempt
-/// count. The old windows, 2 ms doubling to 16 ms, added up to 286 ms over
-/// all retries; 50 concurrent `ADD` calls on one item then used every attempt
-/// when five servers shared one Cassandra node (#878). These windows add up
-/// to 3,836 ms.
-fn occ_window_ms(attempt: u32) -> u64 {
-    ttl_claim_window_ms(attempt)
-}
-
-/// Sleep a random time below the window of the retry after zero-based attempt
-/// `attempt`, and return that window in milliseconds. All three retry sites
-/// of `update_item_impl` sleep through this function.
+/// The window was 2 ms doubling to 16 ms and added up to 286 ms over all
+/// retries. Then some of 50 concurrent `ADD` calls on one item used every
+/// attempt when five servers shared one Cassandra node (144 of 100,000 calls
+/// in the runs of #878). The windows of `ttl_claim_window_ms` add up to
+/// 3,836 ms.
 ///
 /// A test that armed `record_update_item_sleeps` for `account_id` gets the
 /// window recorded and no sleep.
 async fn occ_backoff(account_id: &str, attempt: u32) -> u64 {
-    let window_ms = occ_window_ms(attempt);
+    let window_ms = ttl_claim_window_ms(attempt);
     if !crate::test_hooks::update_item_sleep_skipped(account_id, window_ms) {
-        sleep_below(window_ms).await;
+        ttl_claim_backoff(attempt).await;
     }
     window_ms
 }
@@ -585,29 +581,23 @@ impl CassandraEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{OCC_MAX_RETRIES, occ_window_ms};
+    use super::OCC_MAX_RETRIES;
     use crate::data::delete_item::ttl_claim_window_ms;
 
     #[test]
-    fn occ_window_starts_at_4_ms_and_stops_at_256_ms() {
-        assert_eq!(occ_window_ms(0), 4);
-        assert_eq!(occ_window_ms(6), 256);
-        assert_eq!(occ_window_ms(OCC_MAX_RETRIES), 256);
-    }
-
-    #[test]
-    fn occ_window_equals_the_put_and_delete_window() {
-        for attempt in 0..=OCC_MAX_RETRIES {
-            assert_eq!(occ_window_ms(attempt), ttl_claim_window_ms(attempt));
-        }
+    fn window_starts_at_4_ms_and_stops_at_256_ms() {
+        assert_eq!(ttl_claim_window_ms(0), 4);
+        assert_eq!(ttl_claim_window_ms(6), 256);
+        assert_eq!(ttl_claim_window_ms(OCC_MAX_RETRIES), 256);
     }
 
     /// The loop sleeps after each lost attempt but the last, each sleep below
     /// its window. With the old 16 ms cap the windows added up to 286 ms, and
-    /// 50 writers on one item used every attempt in the five-server runs.
+    /// some of 50 concurrent `ADD` calls on one item used every attempt in
+    /// the five-server runs.
     #[test]
-    fn occ_retry_windows_add_up_to_3836_ms() {
-        let windows: u64 = (0..OCC_MAX_RETRIES).map(occ_window_ms).sum();
+    fn retry_windows_add_up_to_3836_ms() {
+        let windows: u64 = (0..OCC_MAX_RETRIES).map(ttl_claim_window_ms).sum();
         assert_eq!(windows, 3_836);
     }
 }

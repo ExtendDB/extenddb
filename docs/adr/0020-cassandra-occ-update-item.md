@@ -34,7 +34,7 @@ Version-based OCC via LWT (option 1).
 
 - **Max retries:** 20, so 21 attempts
 - **Base delay:** 4 ms
-- **Backoff:** full jitter, `sleep = random(0, window)` with the window of `ttl_claim_window_ms` (`delete_item.rs`): 4 ms doubling to 256 ms. The 20 sleeps add up to at most 3,836 ms. The window sits in one function, `occ_window_ms`, and `occ_backoff` sleeps in it at all three retry sites of the loop.
+- **Backoff:** full jitter, `sleep = random(0, window)` with the window of `ttl_claim_window_ms` (`delete_item.rs`): 4 ms doubling to 256 ms. The 20 sleeps add up to at most 3,836 ms. UpdateItem sleeps through `ttl_claim_backoff`, the function PutItem and DeleteItem use, at all three retry sites of the loop (`occ_backoff`), so the windows cannot drift apart.
 - **Retry on:** `[applied] = false` (clean lost race) only
 - **Do not retry on:** Cassandra errors (timeout, unavailable) — propagate immediately
 
