@@ -17,6 +17,11 @@
 //! text as it is. A `DeleteItem` key and a `PutItem` `Expected` value give it
 //! after the prefix, and a `BatchWriteItem` `DeleteRequest` key lists the
 //! members as sent.
+//!
+//! The rows R13 to R15 were measured on 2026-12-02 in the same way. A set in
+//! a member beside `Item` that `PutRequest` does not model is not read
+//! (R13). An `SS` lists a control character and a combining mark as Rust's
+//! `Debug` prints them (R14, R15).
 
 use serde_json::{Value, json};
 
@@ -74,7 +79,7 @@ async fn each_operation_gives_its_duplicates_text() {
     let transact_put = |value: &Value| transact("Put", &put(item(value)));
     let key = json!({"pk": ss});
     #[rustfmt::skip]
-    let rows: [(&str, &str, Value, Answer); 29] = [
+    let rows: [(&str, &str, Value, Answer); 32] = [
         ("O1", "UpdateItem", update(&ss), single_write(sorted_ss)),
         ("O2", "UpdateItem", update(&bs), single_write(sorted_bs)),
         ("O3", "UpdateItem", update(&ns), single_write(no_list)),
@@ -130,6 +135,13 @@ async fn each_operation_gives_its_duplicates_text() {
          single_write(sorted_ss)),
         ("R10", "BatchWriteItem", json!({"RequestItems": {TABLE: [{"DeleteRequest": {"Key": key}}]}}),
          invalid("Input collection [b, a, b] contains duplicates.")),
+        ("R13", "BatchWriteItem",
+         json!({"RequestItems": {TABLE: [{"PutRequest": {"A": {"SS": ["q", "q"]}, "Item": item(&ss)}}]}}),
+         invalid("Input collection [b, a, b] contains duplicates.")),
+        ("R14", "PutItem", put(item(&json!({"SS": ["\t", "\n", "\u{1}", "\0", "\t"]}))),
+         single_write(r#"Input collection ["\0", "\u{1}", "\t", "\n", "\t"] contains duplicates."#)),
+        ("R15", "PutItem", put(item(&json!({"SS": ["\u{301}", "a\u{301}", "\u{301}"]}))),
+         single_write(r#"Input collection ["a\u{301}", "\u{301}", "\u{301}"] contains duplicates."#)),
     ];
     let (ctx, _dir) = context().await;
     let mut wrong = Vec::new();

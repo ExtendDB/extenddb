@@ -60,10 +60,11 @@ pub async fn handle_batch_write_item(
     // number set's text has no `One or more parameter values were invalid: `
     // and no period (measured 2026-11-22). The deserializer lists them
     // sorted, so its text is replaced with that of the first such set in the
-    // raw RequestItems, the set it refused. A number set's text names no
-    // member, so the walk skips number sets and the deserializer's text for
-    // one is replaced with that constant.
-    let as_sent = first_duplicates_as_sent(&body["RequestItems"]);
+    // items and keys, the set it refused: a set in a member that the
+    // deserializer skips is not read (measured 2026-12-02). A number set's
+    // text names no member, so the walk skips number sets and the
+    // deserializer's text for one is replaced with that constant.
+    let as_sent = written_values(&body["RequestItems"]).find_map(first_duplicates_as_sent);
     let input: BatchWriteItemInput =
         serde_json::from_value(body).map_err(|e| match crate::deserialize_error(e) {
             DynamoDbError::ValidationException(message) if is_listed_duplicates(&message) => {
