@@ -8,7 +8,7 @@ beside another such member or a member of the wrong JSON type on 17 and 18
 Nov and 2 Dec 2026. Each request went out twice with the same answer.
 
 - The service answers ``ValidationException`` with the enum text, the member
-  path and the set in its own order.
+  path and the set in its own order, at most ten faults.
 - A member of the wrong JSON type answers ``SerializationException`` first,
   and so does a structure written as a JSON array or an enum written as an
   object.
@@ -136,6 +136,23 @@ ROWS = [
       "GlobalSecondaryIndexUpdates": BAD_CREATE + [{"Create": _index("gsi2", "l", "keys_only")}]},
      _both(CREATE_FAULT,
            _projection("keys_only", "globalSecondaryIndexUpdates.2.member.create"))),
+    # The stream view type comes ahead of the LSIs (measured 17 Nov 2026 in
+    # bodies with four faults, and 30 Nov 2026 with these two).
+    ("ct-lsi-stream", "CreateTable",
+     {**TABLE, "AttributeDefinitions": _defs("pk", "sk", "l"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
+      "LocalSecondaryIndexes": [{**LSI, "Projection": {"ProjectionType": "keys_only"}}],
+      "StreamSpecification": _stream(True, "new_image")},
+     _both(_view("new_image"), _projection("keys_only", "localSecondaryIndexes.1.member"))),
+    # The service lists the first ten faults, and its count says 10 (measured
+    # 2 Dec 2026 with twelve).
+    ("ut-twelve-gsi-creates", "UpdateTable",
+     {"AttributeDefinitions": _defs(*(f"g{i}" for i in range(1, 13))),
+      "GlobalSecondaryIndexUpdates": [{"Create": _index(f"gsi{i}", f"g{i}", f"P{i}")}
+                                      for i in range(1, 13)]},
+     "10 validation errors detected: " + "; ".join(
+         _projection(f"P{i}", f"globalSecondaryIndexUpdates.{i}.member.create").removeprefix(ONE)
+         for i in range(1, 11))),
 ] + [
     (f"ut-stream-{view or 'empty'}", "UpdateTable",
      {"StreamSpecification": _stream(True, view)}, _view(view))
