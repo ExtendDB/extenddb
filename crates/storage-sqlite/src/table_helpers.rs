@@ -18,8 +18,8 @@ use crate::data;
 use crate::sqlite_util::parse_timestamp;
 use crate::store::SqliteEngine;
 
+sqlite_row_struct! {
 /// Catalog `tables` row (JSON columns as TEXT, timestamp as RFC 3339 TEXT).
-#[derive(sqlx::FromRow)]
 pub(crate) struct TableRow {
     pub table_name: String,
     pub key_schema: String,
@@ -40,9 +40,10 @@ pub(crate) struct TableRow {
     pub on_demand_throughput: Option<String>,
     pub warm_throughput: Option<String>,
 }
+}
 
+sqlite_row_struct! {
 /// Catalog `indexes` row.
-#[derive(sqlx::FromRow)]
 pub(crate) struct IndexRow {
     pub index_name: String,
     #[allow(dead_code)]
@@ -54,13 +55,14 @@ pub(crate) struct IndexRow {
     pub provisioned_throughput: Option<String>,
     pub warm_throughput: Option<String>,
 }
+}
 
+sqlite_row_struct! {
 /// A `vector_indexes` catalog row, in `FromRow` field order.
 ///
 /// Decoding stops at this struct: the rules that turn it into a wire shape are
 /// shared with the other backends in `extenddb_storage::vector_catalog`. The JSON
 /// columns are text here, so the conversion parses them into values.
-#[derive(sqlx::FromRow)]
 pub(crate) struct VectorIndexRow {
     pub index_name: String,
     #[allow(dead_code)]
@@ -72,6 +74,7 @@ pub(crate) struct VectorIndexRow {
     pub projection: String,
     pub index_status: String,
     pub backfilling: Option<i64>,
+}
 }
 
 impl VectorIndexRow {
@@ -160,9 +163,9 @@ impl SqliteEngine {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
-        let row: Option<TableRow> = sqlx::query_as(&format!(
+        let row: Option<TableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TABLE_COLUMNS} FROM tables WHERE account_id = ? AND table_name = ?"
-        ))
+        )))
         .bind(account_id)
         .bind(table_name)
         .fetch_optional(&mut *conn)
@@ -171,17 +174,17 @@ impl SqliteEngine {
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
 
-        let index_rows: Vec<IndexRow> = sqlx::query_as(&format!(
+        let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let vector_rows: Vec<VectorIndexRow> = sqlx::query_as(&format!(
+        let vector_rows: Vec<VectorIndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {VECTOR_INDEX_COLUMNS} FROM vector_indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&mut *conn)
         .await
@@ -379,7 +382,7 @@ impl SqliteEngine {
         let sql = format!("SELECT item_data FROM {base_table} ORDER BY pk LIMIT ? OFFSET ?");
         let mut offset: i64 = 0;
         loop {
-            let rows: Vec<(String,)> = sqlx::query_as(&sql)
+            let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(BATCH)
                 .bind(offset)
                 .fetch_all(&mut **tx)
