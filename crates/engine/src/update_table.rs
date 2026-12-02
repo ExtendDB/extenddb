@@ -52,10 +52,9 @@ pub async fn handle_update_table(
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
-    if let Some(spec) = &input.sse_specification {
+    if let Some(spec) = input.sse_specification.as_mut() {
         check_sse_member_types(spec)?;
     }
-    crate::create_table::read_sse_enabled(input.sse_specification.as_mut())?;
     // The service checks the table name before it answers the table class
     // fault, as on CreateTable (measured 2026-12-02).
     if let Some(fault) = table_class {
@@ -170,14 +169,16 @@ pub async fn handle_update_table(
             ));
     }
 
-    // `read_sse_enabled` has read an Enabled written as a string. The service
-    // reads a specification without Enabled that names SSEType or
-    // KMSMasterKeyId as one with Enabled true (measured 2026-11-18). The
-    // backends read Enabled as a boolean.
+    // `check_sse_member_types` has read an Enabled written as a string. The
+    // service reads a specification without Enabled that names SSEType or
+    // KMSMasterKeyId as one with Enabled true (measured 2026-11-18), and a
+    // null Enabled as absent (measured 2026-12-02: a null Enabled beside
+    // AES256 gets the AES256 sentence). The backends read Enabled as a
+    // boolean.
     if let Some(spec) = input.sse_specification.as_mut() {
         let named = |k: &str| spec.get(k).is_some_and(|v| !v.is_null());
-        let implied =
-            spec.get("Enabled").is_none() && (named("SSEType") || named("KMSMasterKeyId"));
+        let implied = spec.get("Enabled").is_none_or(Value::is_null)
+            && (named("SSEType") || named("KMSMasterKeyId"));
         let enabled = spec.get("Enabled").and_then(Value::as_bool).or(implied.then_some(true));
         if let (Some(enabled), Some(members)) = (enabled, spec.as_object_mut()) {
             members.insert("Enabled".to_owned(), Value::Bool(enabled));
@@ -434,21 +435,29 @@ fn projected_after_gsi_updates(
     )
 }
 
-/// Refuses an `SSESpecification` that is not a JSON object, or whose
-/// `SSEType` or `KMSMasterKeyId` is not a string, as the service refuses it
-/// while it reads the body (measured 2026-11-25: `"x"` gets `Unexpected
-/// field type` and an `SSEType` of 5 gets `NUMBER_VALUE cannot be converted
-/// to String`). The other texts are those of
+/// Refuses an `SSESpecification` that is not a JSON object, an `Enabled` that
+/// is not a boolean once [`crate::create_table::read_sse_enabled`] has read a
+/// string, and an `SSEType` or `KMSMasterKeyId` that is not a string, as the
+/// service refuses them while it reads the body. Measured 2026-11-25: `"x"`
+/// gets `Unexpected field type` and an `SSEType` of 5 gets `NUMBER_VALUE
+/// cannot be converted to String`. Measured 2026-12-02: an `Enabled` of 1 or
+/// 0 gets `NUMBER_VALUE cannot be converted to Boolean`, of `[true]` no
+/// message, and of `{}` the structure message. The other texts are those of
 /// [`crate::streams_iterator_params::check_member_types`].
-fn check_sse_member_types(spec: &Value) -> Result<(), DynamoDbError> {
+fn check_sse_member_types(spec: &mut Value) -> Result<(), DynamoDbError> {
     if !spec.is_object() {
         return Err(DynamoDbError::SerializationException(
             "Unexpected field type".to_owned(),
         ));
     }
+    crate::create_table::read_sse_enabled(Some(&mut *spec))?;
     crate::streams_iterator_params::check_member_types(
         spec,
-        &[("SSEType", "String"), ("KMSMasterKeyId", "String")],
+        &[
+            ("Enabled", "Boolean"),
+            ("SSEType", "String"),
+            ("KMSMasterKeyId", "String"),
+        ],
     )
 }
 

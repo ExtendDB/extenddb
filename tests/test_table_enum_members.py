@@ -26,8 +26,11 @@ Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
 - On a table created without an SSESpecification or with KMS, UpdateTable
   refuses the SSESpecification rows below with the sentences CreateTable
   uses. A specification without Enabled that names SSEType or
-  KMSMasterKeyId is read as one with Enabled true. An Enabled written as a
-  string is read as false when it is "false" and as true otherwise.
+  KMSMasterKeyId is read as one with Enabled true, and a null Enabled counts
+  as absent. An Enabled written as a string is read as a boolean: "true",
+  "t", "yes", "y" and "1" in any ASCII case as true, and "false", "f",
+  "no", "n" and "0" as false. Another string, and an Enabled of another
+  JSON type, get SerializationException.
   Enabled false on a table created without an SSESpecification gets a
   sentence of its own, after the table lookup. The table keeps its
   SSEDescription.
@@ -337,6 +340,47 @@ ROWS += [
       "AttributeDefinitions": _defs("g"),
       "SSESpecification": {"Enabled": True, "SSEType": "BOGUS"}},
      _both(SSE_BOGUS, _projection("BOGUS", "globalSecondaryIndexUpdates.1.member.create"))),
+]
+
+# Measured on 2 Dec 2026 on a table that does not exist, each body twice. An
+# Enabled written as a string reads as a boolean in any ASCII case, and
+# another string is refused. A null member counts as absent, so a null
+# Enabled beside an SSEType reads as Enabled true. An Enabled of another JSON
+# type is refused. The service sends no message for a list.
+AES256 = _invalid("SSEType AES256 is not supported")
+TYPE_DISABLED = _invalid("SSEType can not be specified if Enabled is false")
+UNEXPECTED_TOKEN = (SERIALIZATION, "Unexpected token received from parser")
+NUMBER_TO_BOOLEAN = (SERIALIZATION, "NUMBER_VALUE cannot be converted to Boolean")
+ROWS += [
+    (f"ut-sse-enabled-{enabled or 'empty'}-{sse_type.lower()}", "UpdateTable",
+     {"SSESpecification": {"Enabled": enabled, "SSEType": sse_type}}, expected)
+    for enabled, sse_type, expected in [
+        ("TRUE", "AES256", AES256), ("t", "AES256", AES256), ("1", "AES256", AES256),
+        ("FALSE", "KMS", TYPE_DISABLED), ("False", "KMS", TYPE_DISABLED),
+        ("no", "KMS", TYPE_DISABLED), ("f", "KMS", TYPE_DISABLED),
+        ("0", "KMS", TYPE_DISABLED), ("N", "KMS", TYPE_DISABLED),
+        ("", "KMS", UNEXPECTED_TOKEN), ("on", "KMS", UNEXPECTED_TOKEN),
+        ("maybe", "KMS", UNEXPECTED_TOKEN),
+    ]
+] + [
+    (f"ut-sse-{row_id}", "UpdateTable", {"SSESpecification": spec}, expected)
+    for row_id, spec, expected in [
+        ("enabled-null-kms", {"Enabled": None, "SSEType": "KMS"}, NOT_FOUND),
+        ("enabled-null-aes256", {"Enabled": None, "SSEType": "AES256"}, AES256),
+        ("enabled-number-kms", {"Enabled": 1, "SSEType": "KMS"}, NUMBER_TO_BOOLEAN),
+        ("enabled-number", {"Enabled": 1}, NUMBER_TO_BOOLEAN),
+        ("enabled-number-aes256", {"Enabled": 1, "SSEType": "AES256"}, NUMBER_TO_BOOLEAN),
+        ("enabled-zero-kms", {"Enabled": 0, "SSEType": "KMS"}, NUMBER_TO_BOOLEAN),
+        ("enabled-list-kms", {"Enabled": [True], "SSEType": "KMS"}, SERIALIZATION),
+        ("enabled-object-kms", {"Enabled": {}, "SSEType": "KMS"},
+         (SERIALIZATION, "Start of structure or map found where not expected")),
+        ("disabled-type-null", {"Enabled": False, "SSEType": None}, NOT_FOUND),
+        ("enabled-key-null", {"Enabled": True, "KMSMasterKeyId": None}, NOT_FOUND),
+        ("disabled-key-null", {"Enabled": False, "KMSMasterKeyId": None}, NOT_FOUND),
+        ("type-null", {"SSEType": None}, NOT_FOUND),
+        ("key-null", {"KMSMasterKeyId": None}, NOT_FOUND),
+        ("unknown-member", {"Foo": "x"}, NOT_FOUND),
+    ]
 ]
 
 # UpdateTable of an existing table keyed on pk alone, created without an

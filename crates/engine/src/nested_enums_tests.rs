@@ -494,23 +494,11 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             json!({"KMSMasterKeyId": "alias/no-such-key"}),
             invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
         ),
-        // An Enabled written as a string reads as false when it is "false",
-        // and as true otherwise (measured 2026-11-25).
+        // A null Enabled counts as absent (measured 2026-12-02).
         (
-            json!({"Enabled": "true", "SSEType": "AES256"}),
+            json!({"Enabled": null, "SSEType": "AES256"}),
             invalid("SSEType AES256 is not supported"),
         ),
-        (
-            json!({"Enabled": "yes", "SSEType": "AES256"}),
-            invalid("SSEType AES256 is not supported"),
-        ),
-        (
-            json!({"Enabled": "false", "SSEType": "KMS"}),
-            invalid("SSEType can not be specified if Enabled is false"),
-        ),
-        // A specification of the wrong JSON type (measured 2026-11-25).
-        (json!("x"), None),
-        (json!({"Enabled": true, "SSEType": 5}), None),
     ] {
         rows.push((update(json!({"SSESpecification": spec})), expected));
     }
@@ -536,8 +524,9 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     }
     // An Enabled written as a string reads as a boolean, in any ASCII case,
     // and another string is refused. The service reads these strings so on
-    // UpdateTable (measured 2026-12-02). These CreateTable rows assume the
-    // same read; no CreateTable was sent.
+    // UpdateTable (measured 2026-12-02, and "true", "yes" and "false" on
+    // 2026-11-25). The CreateTable rows assume the same read; no CreateTable
+    // was sent.
     let disabled = invalid("SSEType can not be specified if Enabled is false");
     let aes256 = invalid("SSEType AES256 is not supported");
     for (enabled, sse_type, expected) in [
@@ -557,6 +546,7 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         ("maybe", "KMS", None),
     ] {
         let spec = json!({"Enabled": enabled, "SSEType": sse_type});
+        rows.push((update(json!({"SSESpecification": spec})), expected.clone()));
         rows.push((sse(spec), expected));
     }
     rows
@@ -607,5 +597,42 @@ async fn sse_enabled_string_is_stored_as_read() {
             assert_eq!(m, "Unexpected token received from parser");
         }
         other => panic!("CreateTable answered {other:?}"),
+    }
+}
+
+/// UpdateTable refuses an SSESpecification member of the wrong JSON type, and
+/// an Enabled string it does not read as a boolean, with the service's text
+/// (measured 2026-11-25 for the first two rows and 2026-12-02 for the others,
+/// each body twice). The service sends no message for a list.
+#[tokio::test]
+async fn sse_member_type_texts() {
+    let ctx = context(None).await;
+    let number = "NUMBER_VALUE cannot be converted to Boolean";
+    for (spec, message) in [
+        (json!("x"), "Unexpected field type"),
+        (
+            json!({"Enabled": true, "SSEType": 5}),
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (json!({"Enabled": 1, "SSEType": "KMS"}), number),
+        (json!({"Enabled": 1}), number),
+        (json!({"Enabled": 1, "SSEType": "AES256"}), number),
+        (json!({"Enabled": 0, "SSEType": "KMS"}), number),
+        (json!({"Enabled": [true], "SSEType": "KMS"}), ""),
+        (
+            json!({"Enabled": {}, "SSEType": "KMS"}),
+            "Start of structure or map found where not expected",
+        ),
+        (
+            json!({"Enabled": "on", "SSEType": "KMS"}),
+            "Unexpected token received from parser",
+        ),
+    ] {
+        let (operation, body) = update(json!({"SSESpecification": spec}));
+        let shown = body.to_string();
+        match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, message, "{shown}"),
+            other => panic!("UpdateTable answered {other:?} to {shown}"),
+        }
     }
 }

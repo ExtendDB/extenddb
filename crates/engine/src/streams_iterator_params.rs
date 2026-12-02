@@ -60,7 +60,10 @@ pub(crate) fn check_member_types(
             continue;
         };
         let msg = match (*kind, v) {
-            (_, Value::Null) | ("String", Value::String(_)) | ("Date", Value::Number(_)) => {
+            (_, Value::Null)
+            | ("String", Value::String(_))
+            | ("Date", Value::Number(_))
+            | ("Boolean", Value::Bool(_)) => {
                 continue;
             }
             (_, Value::String(_)) => format!("STRING_VALUE cannot be converted to {kind}"),
