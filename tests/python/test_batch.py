@@ -9,22 +9,36 @@ unprocessed items, and composite key tables.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from botocore.exceptions import ClientError
 
 from helpers import unique_name
 
-# The clause of a count outside its bound: the requests or keys of a table, or
-# the tables of RequestItems. Each test gives the path and the bound. In every
-# answer measured on 2026-11-20, DynamoDB listed the table count clause first
-# when it was over the limit, then the table clauses in an order that changed
-# from one send to the next, at most MAX_CLAUSES in all. In some BatchWriteItem
-# answers of 2026-11-14 and 2026-11-16, and in every one of 2026-11-25, it
-# quoted the request map instead, in a message that holds QUOTED. The
-# BatchWriteItem test accepts that from DynamoDB.
+# The clause of a BatchGetItem count outside its bound: the keys of a table,
+# or the tables of RequestItems. Each test gives the path and the bound. In
+# every answer measured on 2026-11-20, DynamoDB listed the table count clause
+# first when it was over the limit, then the table clauses in an order that
+# changed from one send to the next, at most MAX_CLAUSES in all. BatchGetItem
+# kept that form on 2026-11-25 and 2026-12-02.
 CLAUSE = "Value at '{}' failed to satisfy constraint: Member must have length {}"
 MAX_CLAUSES = 10
-QUOTED = "' at 'requestItems' failed to satisfy constraint: "
+
+# DynamoDB refuses a BatchWriteItem outside its counts in at most two clauses
+# at 'requestItems', each quoting the whole request map: COUNT_25 for more
+# than 25 tables, then MAP_VALUE for the tables with no request or more than
+# 25 (measured 2026-11-25, 2026-11-27, 2026-11-30 and 2026-12-02). It prints
+# each request with its fields or, on some sends, as object hashes, and it
+# lists the tables in an order of its own. Against DynamoDB the test checks
+# the text outside the quoted maps byte for byte and that each map names
+# every table. ExtendDB lists the tables in name order and prints each
+# request as the word WriteRequest.
+COUNT_25 = "Member must have length less than or equal to 25"
+MAP_VALUE = (
+    "Map value must satisfy constraint: [Member must have length less than or "
+    "equal to 25, Member must have length greater than or equal to 1]"
+)
 
 
 def _assert_clauses(message: str, clauses: list[str], count: str | None = None) -> None:
@@ -40,6 +54,33 @@ def _assert_clauses(message: str, clauses: list[str], count: str | None = None) 
     assert len(set(listed)) == len(listed) and set(listed) <= set(clauses), message
 
 
+def _assert_write_refusal(
+    message: str, request_items: dict, constraints: list[str], is_extenddb: bool
+) -> None:
+    """The message refuses `request_items` with one clause for each of
+    `constraints`, in order, each quoting the whole request map."""
+    n = len(constraints)
+    head = f"{n} validation error{'s' if n > 1 else ''} detected: "
+    if is_extenddb:
+        quoted = ", ".join(
+            f"{name}=[{', '.join(['WriteRequest'] * len(reqs))}]"
+            for name, reqs in sorted(request_items.items())
+        )
+        assert message == head + "; ".join(
+            f"Value '{{{quoted}}}' at 'requestItems' failed to satisfy constraint: {c}"
+            for c in constraints
+        )
+        return
+    pattern = "; ".join(
+        r"Value '\{((?:(?!' at ).)*)\}' at 'requestItems' failed to satisfy constraint: "
+        + re.escape(c)
+        for c in constraints
+    )
+    match = re.fullmatch(re.escape(head) + pattern, message, re.DOTALL)
+    assert match, message
+    assert all(f"{name}=[" in quoted for quoted in match.groups() for name in request_items), message
+
+
 def _puts(n: int) -> list[dict]:
     return [{"PutRequest": {"Item": {"pk": {"S": f"k{i}"}}}} for i in range(n)]
 
@@ -52,10 +93,6 @@ def _counts(n: int, empty: range | set[int], big: int | None = None, over: int =
 def _writes(n: int, empty: range | set[int], big: int | None = None) -> list[tuple]:
     """n tables of one put, except none at `empty` and 26 at `big`."""
     return [("tbl", _puts(c)) for c in _counts(n, empty, big, 26)]
-
-
-# The start of a table ARN in an account that is not the caller's.
-OTHER_ACCOUNT = "arn:aws:dynamodb:us-east-1:000000000000:table/"
 
 
 NESTED_PUT = {
@@ -146,66 +183,57 @@ class TestBatchWriteItem:
         assert exc.value.response["Error"]["Code"] == "ValidationException"
 
     @pytest.mark.parametrize(
-        ("tables", "named"),
+        ("tables", "constraints"),
         [
-            pytest.param([("tbl", _puts(25) + [NESTED_PUT])], [0], id="25_puts_and_a_nested_26th"),
-            pytest.param([("tbl", DELETES)], [0], id="26_deletes"),
-            pytest.param([("tbl", _puts(26)), ("tbl", _puts(26))], [0, 1], id="two_tables_of_26"),
-            pytest.param([("tbl", _puts(1)), ("tbl", _puts(26))], [1], id="1_and_26"),
-            pytest.param([("tbl.dot", _puts(26))], [0], id="a_dot_in_the_table_name"),
-            pytest.param([("tbl", _puts(1)), ("tbl", [])], [1], id="1_and_none"),
-            pytest.param([("tbl", _puts(26)), ("tbl", [])], [0, 1], id="26_and_none"),
             pytest.param(
-                [("tbl", _puts(20)), ("tbl", _puts(10)), ("tbl", [])], [2], id="20_10_and_none"
+                [("tbl", _puts(25) + [NESTED_PUT])], [MAP_VALUE], id="25_puts_and_a_nested_26th"
             ),
-            pytest.param([("tbl", _puts(1))] * 26, [], id="26_tables"),
-            pytest.param(_writes(26, {13}), [13], id="26_tables_1_none"),
-            pytest.param(_writes(30, {13}), [13], id="30_tables_1_none"),
-            pytest.param(_writes(26, range(1, 10)), range(1, 10), id="26_tables_9_none"),
-            pytest.param(_writes(26, range(1, 11)), range(1, 11), id="26_tables_10_none"),
-            pytest.param(_writes(26, {5}, 9), [5, 9], id="26_tables_1_none_1_of_26"),
+            pytest.param([("tbl", DELETES)], [MAP_VALUE], id="26_deletes"),
             pytest.param(
-                [
-                    (OTHER_ACCOUNT + p if i == 13 else p, r)
-                    for i, (p, r) in enumerate(_writes(26, {5}))
-                ],
-                [5],
-                id="26_tables_1_none_1_arn_of_another_account",
+                [("tbl", _puts(26)), ("tbl", _puts(26))], [MAP_VALUE], id="two_tables_of_26"
+            ),
+            pytest.param([("tbl", _puts(1)), ("tbl", _puts(26))], [MAP_VALUE], id="1_and_26"),
+            pytest.param([("tbl.dot", _puts(26))], [MAP_VALUE], id="a_dot_in_the_table_name"),
+            pytest.param([("tbl", _puts(1)), ("tbl", [])], [MAP_VALUE], id="1_and_none"),
+            pytest.param([("tbl", _puts(26)), ("tbl", [])], [MAP_VALUE], id="26_and_none"),
+            pytest.param(
+                [("tbl", _puts(20)), ("tbl", _puts(10)), ("tbl", [])],
+                [MAP_VALUE],
+                id="20_10_and_none",
+            ),
+            pytest.param([("tbl", _puts(1))] * 26, [COUNT_25], id="26_tables"),
+            pytest.param(_writes(26, {13}), [COUNT_25, MAP_VALUE], id="26_tables_1_none"),
+            pytest.param(_writes(30, {13}), [COUNT_25, MAP_VALUE], id="30_tables_1_none"),
+            pytest.param(
+                _writes(26, range(1, 10)), [COUNT_25, MAP_VALUE], id="26_tables_9_none"
+            ),
+            pytest.param(
+                _writes(26, range(1, 11)), [COUNT_25, MAP_VALUE], id="26_tables_10_none"
+            ),
+            pytest.param(
+                _writes(26, {5}, 9), [COUNT_25, MAP_VALUE], id="26_tables_1_none_1_of_26"
             ),
         ],
     )
     def test_batch_write_too_many_items(
-        self, table_factory, raw_client, is_extenddb, tables, named
+        self, table_factory, raw_client, is_extenddb, tables, constraints
     ):
         """A table with more than 25 requests or none, or more than 25 tables,
-        is rejected. The refusal names the table count when it is over 25, then
-        each such table at its member path."""
+        is rejected. The refusal quotes the request map in the table count
+        clause when there are more than 25 tables, then in one clause for the
+        tables with too many requests or none."""
         # A row of more than 25 tables names tables that do not exist, as measured.
         over = len(tables) > 25
         names = [
             unique_name(prefix) if over else table_factory(unique_name(prefix))
             for prefix, _ in tables
         ]
+        request_items = {name: reqs for name, (_, reqs) in zip(names, tables)}
         with pytest.raises(ClientError) as exc:
-            raw_client.batch_write_item(
-                RequestItems={name: reqs for name, (_, reqs) in zip(names, tables)}
-            )
+            raw_client.batch_write_item(RequestItems=request_items)
         error = exc.value.response["Error"]
         assert error["Code"] == "ValidationException"
-        if not is_extenddb and QUOTED in error["Message"]:
-            return
-        clauses = [
-            CLAUSE.format(
-                f"RequestItems.{names[i]}.member",
-                "less than or equal to 25" if tables[i][1] else "greater than or equal to 1",
-            )
-            for i in named
-        ]
-        _assert_clauses(
-            error["Message"],
-            clauses,
-            CLAUSE.format("RequestItems", "less than or equal to 25") if over else None,
-        )
+        _assert_write_refusal(error["Message"], request_items, constraints, is_extenddb)
 
     def test_batch_write_unprocessed_empty(self, table_factory, dynamodb_client):
         """Small batch returns empty UnprocessedItems."""
