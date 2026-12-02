@@ -362,7 +362,10 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
                 let mut body = with(bad_lsi(), stream(true, "new_image"));
                 body["LocalSecondaryIndexes"][0]["Projection"]["ProjectionType"] =
                     json!("keys_only");
-                with(body, json!({"AttributeDefinitions": defs(&["pk", "sk", "l"])}))
+                with(
+                    body,
+                    json!({"AttributeDefinitions": defs(&["pk", "sk", "l"])}),
+                )
             }),
             both(
                 refused("new_image", VIEW, VIEW_SET),
@@ -380,12 +383,15 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     let constraint = format!("Member must satisfy enum value set: [{PROJECTION_SET}]");
     let ten: Vec<String> = (1..=10)
         .map(|i| {
-            let path = format!("globalSecondaryIndexUpdates.{i}.member.create.projection.projectionType");
+            let path =
+                format!("globalSecondaryIndexUpdates.{i}.member.create.projection.projectionType");
             clause(&format!("P{i}"), &path, &constraint)
         })
         .collect();
     rows.push((
-        update(json!({"AttributeDefinitions": defs(&names), "GlobalSecondaryIndexUpdates": creates})),
+        update(
+            json!({"AttributeDefinitions": defs(&names), "GlobalSecondaryIndexUpdates": creates}),
+        ),
         Some(format!("10 validation errors detected: {}", ten.join("; "))),
     ));
     // A member of the wrong JSON type answers first. `ReplicaUpdates` holds
