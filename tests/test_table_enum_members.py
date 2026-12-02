@@ -4,12 +4,14 @@
 """CreateTable and UpdateTable refuse a ProjectionType or StreamViewType outside its set.
 
 Measured against Amazon DynamoDB in us-east-1 on 13 and 14 Nov 2026, and
-beside another such member or a member of the wrong JSON type on 17 Nov 2026.
-Each request went out twice with the same answer.
+beside another such member or a member of the wrong JSON type on 17 and 18
+Nov and 2 Dec 2026. Each request went out twice with the same answer.
 
 - The service answers ``ValidationException`` with the enum text, the member
   path and the set in its own order.
-- A member of the wrong JSON type answers ``SerializationException`` first.
+- A member of the wrong JSON type answers ``SerializationException`` first,
+  and so does a structure written as a JSON array or an enum written as an
+  object.
   Its text there, such as "Unexpected field type", is not the text ExtendDB
   sends, so these rows check the exception only.
 - UpdateTable refuses before it looks up the table. After a refused
@@ -155,6 +157,46 @@ ROWS = [
      {"AttributeDefinitions": _defs("g"), "GlobalSecondaryIndexUpdates": BAD_CREATE,
       "ReplicaUpdates": "x"},
      SERIALIZATION),
+] + [
+    # Beside a refused value, a structure written as a JSON array and an enum
+    # written as an object also answer first (measured 18 Nov 2026, and on
+    # UpdateTable 2 Dec 2026).
+    (f"{row_id}-beside-a-refused-value", op, members, SERIALIZATION)
+    for row_id, op, members in [
+        ("ct-tags-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "Tags": [["k", "v"]]}),
+        ("ct-key-schema-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "KeySchema": [["pk", "HASH"]]}),
+        ("ct-sse-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "SSESpecification": [True]}),
+        ("ct-stream-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI,
+          "StreamSpecification": [True, "NEW_IMAGE"]}),
+        ("ct-throughput-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "ProvisionedThroughput": [5, 5]}),
+        ("ct-projection-object", "CreateTable",
+         {**TABLE, "AttributeDefinitions": _defs("pk", "g", "l"),
+          "GlobalSecondaryIndexes": BAD_GSI + [
+              {**_index("gsi2", "l", "ALL"), "Projection": {"ProjectionType": {"ALL": None}}}]}),
+        ("ct-view-tags-array", "CreateTable",
+         {**TABLE, "StreamSpecification": _stream(True, "NEW_IMAGES"), "Tags": [["k", "v"]]}),
+        ("ut-throughput-array", "UpdateTable",
+         {"AttributeDefinitions": _defs("g"), "GlobalSecondaryIndexUpdates": BAD_CREATE,
+          "ProvisionedThroughput": [5, 5]}),
+        ("ut-view-throughput-array", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "ProvisionedThroughput": [1, 1]}),
+        ("ut-defs-array", "UpdateTable",
+         {"AttributeDefinitions": [["g", "S"]], "GlobalSecondaryIndexUpdates": BAD_CREATE}),
+        ("ut-view-sse-array", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "SSESpecification": [True]}),
+        ("ut-view-billing-object", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "BillingMode": {"PROVISIONED": None}}),
+        ("ut-view-projection-object", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "AttributeDefinitions": _defs("g"),
+          "GlobalSecondaryIndexUpdates": [
+              {"Create": {**_index("gsi", "g", "ALL"),
+                          "Projection": {"ProjectionType": {"ALL": None}}}}]}),
+    ]
 ]
 
 

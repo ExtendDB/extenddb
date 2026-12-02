@@ -212,13 +212,60 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         ),
     ]);
     // A member of the wrong JSON type answers first. `ReplicaUpdates` holds
-    // objects (measured 2026-11-25).
+    // objects (measured 2026-11-25). Beside a refused value, so is a
+    // structure written as a JSON array and an enum written as an object
+    // (measured 2026-11-18, and on UpdateTable 2026-12-02).
+    let any_projection = |projection: Value| {
+        json!({
+            "IndexName": "gsi2",
+            "KeySchema": [{"AttributeName": "l", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": projection},
+        })
+    };
+    let view_x = || stream(true, "x");
     for (operation, body) in [
         create(with(bad_gsi(), json!({"AttributeDefinitions": "x"}))),
         create(with(bad_gsi(), json!({"Tags": "x"}))),
         update(with(bad_create(), json!({"AttributeDefinitions": "x"}))),
         update(with(bad_create(), json!({"ReplicaUpdates": "x"}))),
         update(json!({"ReplicaUpdates": ["x"]})),
+        create(with(bad_gsi(), json!({"Tags": [["k", "v"]]}))),
+        create(with(bad_gsi(), json!({"KeySchema": [["pk", "HASH"]]}))),
+        create(with(bad_gsi(), json!({"SSESpecification": [true]}))),
+        create(with(
+            bad_gsi(),
+            json!({"StreamSpecification": [true, "NEW_IMAGE"]}),
+        )),
+        create(with(bad_gsi(), json!({"ProvisionedThroughput": [5, 5]}))),
+        create(json!({
+            "AttributeDefinitions": defs(&["pk", "g", "l"]),
+            "GlobalSecondaryIndexes": [
+                index("gsi", "g", "EVERY_ATTRIBUTE"),
+                any_projection(json!({"ALL": null})),
+            ],
+        })),
+        create(with(
+            stream(true, "NEW_IMAGES"),
+            json!({"Tags": [["k", "v"]]}),
+        )),
+        update(with(bad_create(), json!({"ProvisionedThroughput": [5, 5]}))),
+        update(with(view_x(), json!({"ProvisionedThroughput": [1, 1]}))),
+        update(with(
+            bad_create(),
+            json!({"AttributeDefinitions": [["g", "S"]]}),
+        )),
+        update(with(view_x(), json!({"SSESpecification": [true]}))),
+        update(with(
+            view_x(),
+            json!({"BillingMode": {"PROVISIONED": null}}),
+        )),
+        update(with(
+            view_x(),
+            json!({
+                "AttributeDefinitions": defs(&["l"]),
+                "GlobalSecondaryIndexUpdates": [{"Create": any_projection(json!({"ALL": null}))}],
+            }),
+        )),
     ] {
         rows.push(((operation, body), None));
     }
