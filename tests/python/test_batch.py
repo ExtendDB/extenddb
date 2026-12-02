@@ -9,6 +9,8 @@ unprocessed items, and composite key tables.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -28,6 +30,33 @@ def _assert_clauses(message: str, clauses: list[str]) -> None:
     """The message lists these clauses, two of them in either order."""
     detected = f"{len(clauses)} validation error{'s' if len(clauses) > 1 else ''} detected: "
     assert message in {detected + "; ".join(c) for c in (clauses, clauses[::-1])}
+
+
+def _assert_write_refusal(
+    message: str, request_items: dict, constraints: list[str], is_extenddb: bool
+) -> None:
+    """The message refuses `request_items` with one clause for each of
+    `constraints`, in order, each quoting the whole request map."""
+    n = len(constraints)
+    head = f"{n} validation error{'s' if n > 1 else ''} detected: "
+    if is_extenddb:
+        quoted = ", ".join(
+            f"{name}=[{', '.join(['WriteRequest'] * len(reqs))}]"
+            for name, reqs in sorted(request_items.items())
+        )
+        assert message == head + "; ".join(
+            f"Value '{{{quoted}}}' at 'requestItems' failed to satisfy constraint: {c}"
+            for c in constraints
+        )
+        return
+    pattern = "; ".join(
+        r"Value '\{((?:(?!' at ).)*)\}' at 'requestItems' failed to satisfy constraint: "
+        + re.escape(c)
+        for c in constraints
+    )
+    match = re.fullmatch(re.escape(head) + pattern, message, re.DOTALL)
+    assert match, message
+    assert all(f"{name}=[" in quoted for quoted in match.groups() for name in request_items), message
 
 
 def _puts(n: int) -> list[dict]:
