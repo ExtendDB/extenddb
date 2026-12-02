@@ -109,9 +109,15 @@ the loopback publish.
 
 SigV4 rejects a request whose `X-Amz-Date` is more than 15 minutes from the
 server's clock, so tests that freeze or travel time (`freezegun`,
-`time_machine`) fail with `UnrecognizedClientException`. Pass
-`-e EXTENDDB_DEV_IGNORE_CLOCK_SKEW=1` (or `true`) to skip that check. The
-signature is still verified.
+`time_machine`) fail with a signature error. Pass
+`-e EXTENDDB_DEV_IGNORE_CLOCK_SKEW=1` to skip that check. The signature is
+still verified and `X-Amz-Date` must still be a valid date. Any value other
+than `1`, `true`, `0` or `false`, including an empty one, stops the server from
+starting. The startup banner says when the check is off.
+
+With the check off, anyone who captures a signed request can replay it at any
+later time, not only within 15 minutes. Use it only on a server published on
+loopback, as above.
 
 ## Storage modes
 
