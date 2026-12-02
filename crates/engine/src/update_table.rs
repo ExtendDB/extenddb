@@ -179,7 +179,10 @@ pub async fn handle_update_table(
         let named = |k: &str| spec.get(k).is_some_and(|v| !v.is_null());
         let implied = spec.get("Enabled").is_none_or(Value::is_null)
             && (named("SSEType") || named("KMSMasterKeyId"));
-        let enabled = spec.get("Enabled").and_then(Value::as_bool).or(implied.then_some(true));
+        let enabled = spec
+            .get("Enabled")
+            .and_then(Value::as_bool)
+            .or(implied.then_some(true));
         if let (Some(enabled), Some(members)) = (enabled, spec.as_object_mut()) {
             members.insert("Enabled".to_owned(), Value::Bool(enabled));
         }
