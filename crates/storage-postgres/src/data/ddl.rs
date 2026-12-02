@@ -728,7 +728,7 @@ pub(crate) async fn drop_table_relations(
 
 /// Set `conn`'s transaction-local `lock_timeout` to `timeout`, and to 1 ms when
 /// `timeout` is shorter (`0` would disable the timeout).
-pub(super) async fn set_lock_timeout(
+pub(crate) async fn set_lock_timeout(
     conn: &mut sqlx::PgConnection,
     timeout: std::time::Duration,
 ) -> Result<(), sqlx::Error> {
