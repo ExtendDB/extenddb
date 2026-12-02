@@ -1308,7 +1308,9 @@ async fn test_a_restore_is_refused_while_a_target_of_its_backup_is_creating() {
 
 /// Four restores of one backup started together admit exactly one; the
 /// other three are `BackupInUse` naming the backup and leave no target
-/// behind. A restore that passes the early in-use check creates its
+/// behind. The registration is one lightweight transaction conditioned on
+/// `active_restores = null`, so simultaneous restores of one backup admit
+/// exactly one. A restore that passes the early in-use check creates its
 /// target's tables before it registers, and that takes a schema agreement
 /// round that can outlast a copy. The admitted restore's copy is held until
 /// all four have been answered, so a slow registration meets the first
