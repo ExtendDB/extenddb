@@ -309,3 +309,42 @@ async fn non_ascii_session_token_header_with_a_long_term_key_is_rejected() {
         other => panic!("Expected UnrecognizedClientException, got: {other:?}"),
     }
 }
+
+/// Measured 2026-12-02: DynamoDB reads the parts of the header by position on
+/// the item operations and by key on the others.
+#[tokio::test]
+async fn the_item_operations_read_the_parts_by_position() {
+    let base = make_headers_with_auth("AKIAEXTENDDB00000000", None);
+    let auth = base["authorization"].to_str().unwrap().to_owned();
+    let first = auth.replacen(' ', " garbage, ", 1);
+    let last = format!("{auth}, garbage");
+    let eq = "Invalid key=value pair (missing equal-sign)";
+    let rows = [
+        (
+            "PutItem",
+            &first,
+            "Authorization header requires 'Credential' parameter",
+        ),
+        ("ListTables", &first, eq),
+        (
+            "PutItem",
+            &last,
+            "The request signature we calculated does not match",
+        ),
+        ("ListTables", &last, eq),
+    ];
+    for (operation, value, want) in rows {
+        let mut headers = base.clone();
+        let target = format!("DynamoDB_20120810.{operation}");
+        headers.insert("x-amz-target", HeaderValue::from_str(&target).unwrap());
+        headers.insert("authorization", HeaderValue::from_str(value).unwrap());
+        let err = provider(false)
+            .authenticate(&headers, b"{}")
+            .await
+            .unwrap_err();
+        assert!(
+            err.message().starts_with(want),
+            "{operation} {value}: {err:?}"
+        );
+    }
+}
