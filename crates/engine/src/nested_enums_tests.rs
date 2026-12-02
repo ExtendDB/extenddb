@@ -429,6 +429,31 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             refused(sse_type, SSE_TYPE, SSE_SET),
         ));
     }
+    // An Enabled written as a string reads as a boolean, in any ASCII case,
+    // and another string is refused. The service reads these strings so on
+    // UpdateTable (measured 2026-12-02). These CreateTable rows assume the
+    // same read; no CreateTable was sent.
+    let disabled = invalid("SSEType can not be specified if Enabled is false");
+    let aes256 = invalid("SSEType AES256 is not supported");
+    for (enabled, sse_type, expected) in [
+        ("false", "KMS", disabled.clone()),
+        ("FALSE", "KMS", disabled.clone()),
+        ("False", "KMS", disabled.clone()),
+        ("no", "KMS", disabled.clone()),
+        ("f", "KMS", disabled.clone()),
+        ("0", "KMS", disabled.clone()),
+        ("N", "KMS", disabled),
+        ("TRUE", "AES256", aes256.clone()),
+        ("true", "AES256", aes256.clone()),
+        ("t", "AES256", aes256.clone()),
+        ("1", "AES256", aes256),
+        ("", "KMS", None),
+        ("on", "KMS", None),
+        ("maybe", "KMS", None),
+    ] {
+        let spec = json!({"Enabled": enabled, "SSEType": sse_type});
+        rows.push((sse(spec), expected));
+    }
     rows
 }
 
@@ -447,5 +472,35 @@ async fn refused_enum_members() {
             (Err(other), _) => panic!("{operation} answered {other:?} to {shown}"),
             (Ok(_), _) => panic!("{operation} accepted {shown}"),
         }
+    }
+}
+
+/// The table stores an Enabled written as a string as the boolean the checks
+/// read, so DescribeTable reports the same encryption. Another string gets
+/// the service's text.
+#[tokio::test]
+async fn sse_enabled_string_is_stored_as_read() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    for (name, spec, sse_type) in [
+        ("sse-true", json!({"Enabled": "TRUE", "SSEType": "KMS"}), Some("KMS")),
+        ("sse-no", json!({"Enabled": "no"}), None),
+    ] {
+        let (operation, mut body) = sse(spec);
+        body["TableName"] = json!(name);
+        dispatch(operation, body, &ctx, "").await.expect("CreateTable");
+        let table = dispatch("DescribeTable", json!({"TableName": name}), &ctx, "")
+            .await
+            .expect("DescribeTable")
+            .body;
+        let described = table["Table"]["SSEDescription"].get("SSEType");
+        assert_eq!(described.and_then(Value::as_str), sse_type, "{table}");
+    }
+    let (operation, body) = sse(json!({"Enabled": "on", "SSEType": "KMS"}));
+    match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+        Err(DynamoDbError::SerializationException(m)) => {
+            assert_eq!(m, "Unexpected token received from parser");
+        }
+        other => panic!("CreateTable answered {other:?}"),
     }
 }

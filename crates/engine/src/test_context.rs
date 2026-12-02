@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The storage engine and the [`OperationContext`] that the engine's unit
-//! tests build: an empty in-memory SQLite database, and a context on a given
-//! engine with no item authorizer and no authorized keys.
+//! tests build: an empty in-memory SQLite database, a context on a given
+//! engine with no item authorizer and no authorized keys, and a context on
+//! a bootstrapped SQLite catalog.
 
 use std::sync::Arc;
 
 use extenddb_core::limits::LimitsConfig;
 use extenddb_storage::StorageEngine;
-use extenddb_storage_sqlite::SqliteEngine;
+use extenddb_storage::server_components::ServerComponentsOptions;
+use extenddb_storage_sqlite::{SqliteConfig, SqliteEngine};
+use tempfile::TempDir;
 
 use crate::{AuthorizedKeyInfo, BackupRuntime, OperationContext};
 
@@ -38,4 +41,32 @@ pub(crate) fn context_on(storage: Arc<dyn StorageEngine>, account_id: &str) -> O
         table_key_info_lookup: None,
         item_authorizer: None,
     }
+}
+
+/// A context on a bootstrapped SQLite catalog in `dir`, where a table is
+/// created ACTIVE.
+pub(crate) async fn catalog_context(dir: &TempDir) -> OperationContext {
+    let config = SqliteConfig {
+        path: dir.path().join("catalog.sqlite").display().to_string(),
+        pool_size: 2,
+    };
+    let mut options = ServerComponentsOptions::default();
+    options.bootstrap_if_uninitialized = true;
+    options.release = "test";
+    let components =
+        (extenddb_storage_sqlite::backend().server_components)(&config, "us-east-1", options)
+            .await
+            .unwrap_or_else(|e| panic!("server components: {e:?}"));
+    let account_id = components
+        .catalog_store
+        .default_account_id()
+        .await
+        .unwrap()
+        .expect("the bootstrapped account");
+    components
+        .catalog_store
+        .set_setting("control_plane_delay_seconds", "0")
+        .await
+        .unwrap();
+    context_on(components.engine, &account_id)
 }

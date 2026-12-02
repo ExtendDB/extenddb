@@ -54,6 +54,7 @@ pub async fn handle_create_table(
             ))
         }
     })?;
+    read_sse_enabled(input.sse_specification.as_mut())?;
     // The service reads the body and checks the table name length before it
     // answers the table class fault.
     if let Some(fault) = table_class {
@@ -125,15 +126,16 @@ pub async fn handle_create_table(
 }
 
 /// The service's refusals of an `SSESpecification` whose members do not go
-/// together. They come after the member faults. An `Enabled` that is neither
-/// a boolean nor a string is not checked.
+/// together, once [`read_sse_enabled`] has read its `Enabled`. They come
+/// after the member faults. An `Enabled` that is not a boolean is not
+/// checked.
 fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
     let Some(spec) = spec else {
         return Ok(());
     };
     let sse_type = spec.get("SSEType").and_then(Value::as_str);
     let key = spec.get("KMSMasterKeyId").is_some_and(|k| !k.is_null());
-    let reason = match sse_enabled(spec) {
+    let reason = match spec.get("Enabled").and_then(Value::as_bool) {
         Some(false) if sse_type.is_some() => "SSEType can not be specified if Enabled is false",
         Some(false) if key => "KMSMasterKeyId can not be specified if Enabled is false",
         Some(true) if sse_type == Some("AES256") => "SSEType AES256 is not supported",
@@ -147,15 +149,27 @@ fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
     )))
 }
 
-/// The `Enabled` of an `SSESpecification`. The service reads the string
-/// `"false"` as false and any other string as true (measured on UpdateTable,
-/// 2026-11-25).
-fn sse_enabled(spec: &Value) -> Option<bool> {
-    match spec.get("Enabled")? {
-        Value::Bool(enabled) => Some(*enabled),
-        Value::String(enabled) => Some(enabled != "false"),
-        _ => None,
+/// Writes an `Enabled` given as a string back as the boolean the service
+/// reads it as, so that the checks and the backends read the same value: a
+/// string of [`crate::query_key_values::boolean_text`], in any ASCII case.
+/// The service refuses any other string while it reads the body. Measured on
+/// UpdateTable on 2026-12-02, each body twice: `"FALSE"`, `"False"`, `"no"`,
+/// `"f"`, `"0"` and `"N"` read as false, `"TRUE"`, `"true"`, `"t"` and `"1"`
+/// as true, and `""`, `"on"` and `"maybe"` answer `Unexpected token received
+/// from parser`.
+fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
+    let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
+        return Ok(());
+    };
+    if let Some(text) = enabled.as_str() {
+        let read = crate::query_key_values::boolean_text(text).ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+        *enabled = Value::Bool(read);
     }
+    Ok(())
 }
 
 /// Map a storage-layer error to its `DynamoDB` wire error.
