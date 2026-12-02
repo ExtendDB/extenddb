@@ -37,6 +37,20 @@ fn occ_window_ms(attempt: u32) -> u64 {
     ttl_claim_window_ms(attempt)
 }
 
+/// Sleep a random time below the window of the retry after zero-based attempt
+/// `attempt`, and return that window in milliseconds. All three retry sites
+/// of `update_item_impl` sleep through this function.
+///
+/// A test that armed `record_update_item_sleeps` for `account_id` gets the
+/// window recorded and no sleep.
+async fn occ_backoff(account_id: &str, attempt: u32) -> u64 {
+    let window_ms = occ_window_ms(attempt);
+    if !crate::test_hooks::update_item_sleep_skipped(account_id, window_ms) {
+        sleep_below(window_ms).await;
+    }
+    window_ms
+}
+
 impl CassandraEngine {
     /// Implementation of `DataEngine::update_item`.
     #[allow(clippy::too_many_arguments)]
@@ -113,7 +127,7 @@ impl CassandraEngine {
                     if attempt == OCC_MAX_RETRIES {
                         return Err(StorageError::TransactionConflict(message));
                     }
-                    sleep_below(occ_window_ms(attempt)).await;
+                    occ_backoff(&key_info.account_id, attempt).await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -196,17 +210,23 @@ impl CassandraEngine {
             let item_json_str = item_json.to_string();
 
             let ttl_claim = if ttl_config.is_some() {
-                match self
-                    .acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
-                    .await
-                {
+                let claim_result =
+                    if crate::test_hooks::update_item_claim_lost(&key_info.account_id) {
+                        Err(StorageError::TransactionConflict(
+                            "Item is being modified by a concurrent operation".to_owned(),
+                        ))
+                    } else {
+                        self.acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
+                            .await
+                    };
+                match claim_result {
                     Ok(claim) => claim,
                     // Losing the claim is the same class of event as losing the
                     // OCC race: the image moved, so re-read and rebuild rather
                     // than failing the caller's write.
                     Err(StorageError::TransactionConflict(_)) => {
                         if attempt < OCC_MAX_RETRIES {
-                            sleep_below(occ_window_ms(attempt)).await;
+                            occ_backoff(&key_info.account_id, attempt).await;
                         }
                         continue;
                     }
@@ -218,8 +238,10 @@ impl CassandraEngine {
             let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
 
             // --- WRITE (with OCC or TTL-claim guard) ---
-            let write_result = self
-                .occ_write(
+            let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
+                Ok(false)
+            } else {
+                self.occ_write(
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
@@ -239,7 +261,8 @@ impl CassandraEngine {
                     ttl_claim,
                     mutation_timestamp,
                 )
-                .await;
+                .await
+            };
             // On success the claimed path's batch cleared the claim columns at
             // its pinned timestamp; the detached exact release covers a
             // trailing local clock. A failed write may still hold the claim,
@@ -258,7 +281,7 @@ impl CassandraEngine {
 
             // Lost the race — back off and retry.
             if attempt < OCC_MAX_RETRIES {
-                sleep_below(occ_window_ms(attempt)).await;
+                occ_backoff(&key_info.account_id, attempt).await;
             }
         }
 

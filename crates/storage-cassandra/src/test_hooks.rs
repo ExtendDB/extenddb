@@ -63,6 +63,10 @@
 //! * a pause in `set_backup_deleted` between its read of the row and its
 //!   lightweight transaction, so a test can move the row in that gap and see
 //!   the transaction's store condition send it under the root it names.
+//! * a lost version check on the write of `update_item_impl`, a lost TTL claim
+//!   before it, and a record of the windows its retries slept below with the
+//!   sleeps skipped, so a test can see which windows a call that loses every
+//!   attempt waits in, and how many.
 
 use std::time::Duration;
 
@@ -163,6 +167,9 @@ mod armed {
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) convert_refusals: HashMap<String, usize>,
         pub(super) legacy_keys_page: Option<i32>,
+        pub(super) update_item_lost_writes: HashMap<String, usize>,
+        pub(super) update_item_lost_claims: HashMap<String, usize>,
+        pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -1019,5 +1026,120 @@ pub(crate) fn progress_write_fault(account_id: &str) -> Option<ProgressWriteFaul
     {
         let _ = account_id;
         None
+    }
+}
+
+/// Make the next `count` writes of `update_item_impl` on tables of
+/// `account_id` report a lost version check without running the write, so a
+/// test can make a call lose every attempt.
+#[cfg(feature = "test-hooks")]
+pub fn lose_update_item_writes(account_id: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_lost_writes
+            .insert(account_id.to_owned(), count);
+    });
+}
+
+/// Make the next `count` TTL claims of `update_item_impl` on tables of
+/// `account_id` report a held claim without running the claim.
+#[cfg(feature = "test-hooks")]
+pub fn lose_update_item_claims(account_id: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_lost_claims
+            .insert(account_id.to_owned(), count);
+    });
+}
+
+/// Record the window of every retry sleep of `update_item_impl` on tables of
+/// `account_id`, and skip the sleeps, until [`take_update_item_sleeps`].
+#[cfg(feature = "test-hooks")]
+pub fn record_update_item_sleeps(account_id: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_sleeps
+            .insert(account_id.to_owned(), Vec::new());
+    });
+}
+
+/// The windows, in milliseconds and in order, that
+/// [`record_update_item_sleeps`] recorded for `account_id`. Disarms the
+/// record.
+#[cfg(feature = "test-hooks")]
+pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_sleeps
+            .remove(account_id)
+            .unwrap_or_default()
+    })
+}
+
+/// Disarm the lost writes and lost claims armed for `account_id`.
+#[cfg(feature = "test-hooks")]
+pub fn clear_update_item_losses(account_id: &str) {
+    armed::with_hooks(|hooks| {
+        hooks.update_item_lost_writes.remove(account_id);
+        hooks.update_item_lost_claims.remove(account_id);
+    });
+}
+
+/// Whether a test asked for the next write of `update_item_impl` on
+/// `account_id` to be lost; takes one of the armed losses.
+pub(crate) fn update_item_write_lost(account_id: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| take_loss(&mut hooks.update_item_lost_writes, account_id))
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        false
+    }
+}
+
+/// Whether a test asked for the next TTL claim of `update_item_impl` on
+/// `account_id` to be lost; takes one of the armed losses.
+pub(crate) fn update_item_claim_lost(account_id: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| take_loss(&mut hooks.update_item_lost_claims, account_id))
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        false
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: &str) -> bool {
+    match losses.get_mut(account_id) {
+        Some(left) if *left > 0 => {
+            *left -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the sleep of `window_ms` of `update_item_impl` on `account_id` is
+/// skipped because a test records the windows; records the window.
+pub(crate) fn update_item_sleep_skipped(account_id: &str, window_ms: u64) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| match hooks.update_item_sleeps.get_mut(account_id) {
+            Some(windows) => {
+                windows.push(window_ms);
+                true
+            }
+            None => false,
+        })
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = (account_id, window_ms);
+        false
     }
 }
