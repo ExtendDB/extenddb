@@ -330,7 +330,13 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Cause:** The server keeps the key that opens stored secrets and the cached signing keys in memory it locks out of swap and core dumps, sized by `[auth.cache] max_entries` (two 32-byte slots per entry, 640,000 bytes for the default, plus one buffer per runtime worker thread). The process's memlock limit is below that size: 64 KiB is the kernel default before Linux 5.16, and `mlock` of 1 MiB fails with `ENOMEM` under it. With `key_file` set the server refuses to start and names the memlock limit it needs; without `key_file` it logs a warning and starts with the keys in unlocked memory.
 
-**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. `serve` sets the key store up before it reads the catalog, so a refusal from the catalog (one of the entries above) can follow at the next start once the limit is raised.
+**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. On kernels that count `memfd_secret` pages per user, locked pages can also mean that this user's stores together exceed the limit. See the admin guide's Memory locking section. `serve` sets the key store up before it reads the catalog, so a refusal from the catalog (one of the entries above) can follow at the next start once the limit is raised.
+
+### The server dies with a bus error at startup
+
+**Cause:** ExtendDB 1.0.0 fills its `memfd_secret` key store with writes from the process. Kernels with upstream commit 97d34aa65c29 refuse a page when the user's stores together exceed the limit. Writing that page ends the process with SIGBUS before the server logs its startup line. The shell reports a bus error and exit status 135. systemd logs `status=7/BUS`. <!-- version-literal-ok: names the release that has the bus error -->
+
+**Fix:** Upgrade to a release after 1.0.0. Its store falls back to `mlock`. The server starts with locked pages when the process's own limit covers its store. Otherwise it refuses or warns, as the entry above describes. On 1.0.0, raise the memlock limit to the sum of that user's stores.
 
 ### A request fails with `InternalServerError` (HTTP 500) after a key change
 
@@ -405,7 +411,7 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 These errors occur when `auth.provider = "builtin"` is enabled.
 
-### `MissingAuthenticationToken: Request must contain a valid authentication token`
+### `MissingAuthenticationTokenException: Request is missing Authentication Token`
 
 **Cause:** The request has no `Authorization` header. This happens when an SDK is configured without credentials, or when making raw HTTP requests without SigV4 signing.
 
@@ -455,7 +461,7 @@ These errors occur when `auth.provider = "builtin"` is enabled.
 
 To allowlist attributes (allow only when *every* requested attribute is in the set), use `ForAllValues:` on an `Allow` statement. The same rule applies to `dynamodb:LeadingKeys`.
 
-`dynamodb:Attributes` holds the top-level names of the attributes the request names: the attributes of a `PutItem` item and of the items and keys in a `BatchWriteItem` request, the target of each `UpdateExpression` action, `AttributesToGet`, the first name of each projected document path (`secret` for `secret.a`), the attributes a `ConditionExpression` or `FilterExpression` reads, the legacy `Expected`, `AttributeUpdates`, `QueryFilter` and `ScanFilter` names, the attributes in a `Query` key condition, and on every item operation other than `SearchVectors` the key attributes of the table (and of the index a `Query` names). The first page of a `Scan` of an index holds the table's key attributes and not the index's (measured on DynamoDB 2026-11-09), and a later page also holds the index's key attributes, which its `ExclusiveStartKey` carries (measured 2026-11-10). The attributes a `SET` value reads are not in it. Batch requests are evaluated per table and transactions per item. The [security model manual](manuals/10-security-model.md) lists what the key holds for each operation, and how a PartiQL statement is authorized. It follows that:
+`dynamodb:Attributes` holds the top-level names of the attributes the request names: the attributes of a `PutItem` item and of the items and keys in a `BatchWriteItem` request, the target of each `UpdateExpression` action, `AttributesToGet`, the first name of each projected document path (`secret` for `secret.a`), the attributes a `ConditionExpression` or `FilterExpression` reads, the legacy `Expected`, `AttributeUpdates`, `QueryFilter` and `ScanFilter` names, the attributes in a `Query` key condition, and on every item operation other than `SearchVectors` the key attributes of the table (and of the index a `Query` names). A `SearchVectors` request holds no value, whatever it projects or its condition names, as on DynamoDB (measured 2026-11-21). The first page of a `Scan` of an index holds the table's key attributes and not the index's (measured on DynamoDB 2026-11-09), and a later page also holds the index's key attributes, which its `ExclusiveStartKey` carries (measured 2026-11-10). The attributes a `SET` value reads are not in it. Batch requests are evaluated per table and transactions per item. The [security model manual](manuals/10-security-model.md) lists what the key holds for each operation, and how a PartiQL statement is authorized. It follows that:
 
 - A `Deny` on `ForAnyValue:StringEquals` over `ssn` does not block a `DeleteItem` of an item that holds `ssn`, or a read with no projection, which returns `ssn` with the rest of the item: neither request names `ssn`. DynamoDB answers the same way (measured 2026-10-31).
 - The same `Deny` does not block an `UpdateItem` that reads `ssn` only in a `SET` value. `SET #n = ssn` copies the value of `ssn` into `name`, and a projection of `name` then returns it. DynamoDB answers the same way (measured 2026-11-01).
@@ -521,7 +527,13 @@ SELECT l.pid, l.mode, a.query_start, l.relation::regclass AS relation, a.query
 
 **Cause:** A table's data relations (`_ddb_%`) are on the data database with no `tables` row naming them. Current releases do not create this state from an interrupted DeleteTable: with a separate data database a synchronous DeleteTable marks the catalog row `DELETING`, commits it, drops the table's data tables on the data database, and removes the row only after that drop has committed. If the data commit fails (the connection is terminated, a failover, a network fault), the server redoes the drop on a fresh connection for up to 60 seconds. A process that dies, or a data database unreachable for that whole window, between the catalog commit and the last retry leaves the row `DELETING` with its transition due; the control-plane poller (the next startup pass, or a later one) drops the data tables and removes the row once the data database is reachable again, so the relations are not left without a row. When the retries are exhausted the server logs, at error, the table id, the relation names, and the exact `DROP TABLE` to run, for an operator who would rather finish the drop by hand than wait for the poller. (On one shared database the row and the drops commit together, so none of this applies.) Relations a release from before this behaviour shipped left without a row are not swept automatically; find and drop them as below.
 
-To find such relations, compare the `_ddb_%` tables on the data database with the table ids the catalog still knows. On the catalog database:
+To find such relations, stop the server and run `extenddb catalog-check` with the deployment's config file. The check lists the `_ddb_` relations that unqualified names reach on the data database, which are the relations the server's statements use. These are the relations for which `pg_table_is_visible` is true under the `search_path` of the role in the connection string. It compares them with the relations that the catalog's table, index and vector index rows name, for rows in every status. It computes those names as the server does. A relation no row names is reported under "orphaned data tables". A relation a row names that the data database lacks is reported under "missing data tables" with the table or index that owns it; a table or index in CREATING or DELETING is not reported missing, since its relations are being created or removed. A catalog without a data database connection string is refused, as on earlier releases: `extenddb init` always records one.
+
+The command refuses to run while it finds the server's PID file, but it does not see a server on another host, one started in the foreground without `--write-pid-file`, or one using another `run_dir` or port. When a server is running and the check finds a relation that no row names, it waits for the index changes in flight and reads the catalog again, so the relation of a GSI being added is not reported orphaned; a check that finds every relation named does not wait. It then lists the relations and reads the catalog a second time, and reports a relation missing only when both catalog reads expect it, so a table deleted while it runs is not reported missing. If the index changes in flight do not finish within 30 seconds, the command prints an error that says so and exits with status 1. No check prints a result then. It can be run again. Reports made while a server change is in progress can still be wrong, and a later run does not repeat them: the relations of a GSI or vector index whose catalog row a server has just removed, and whose drop has not committed yet, are reported orphaned; and the relations of a table whose row is ACTIVE before its relations commit are reported missing (a CreateTable when `control_plane_delay_seconds` is 0, or one whose relations take longer to commit than that delay).
+
+`extenddb catalog-check --fix` drops the orphaned relations. Before it drops anything it waits for the index changes in flight to finish, reads the ids again, and keeps every relation a row names by then, so a CreateTable or UpdateTable that lands between the report and the drop loses nothing. The wait is a `SHARE` lock on the catalog's `indexes` table. The command requests it in attempts of 100 ms for up to 30 seconds and releases it after the read. Each write to `indexes` waits behind it for at most 100 ms plus the one catalog read. Each relation is then dropped in a transaction of its own that waits at most one second for the relation's lock, and no server request waits on the command while it drops. The command prints what it did with each relation: `Dropped`; `Already gone` when another session, such as a server's UpdateTable that deleted a GSI, dropped it first; `Kept` with the reason; or `FAILED` with the error, which is what a relation another session holds gets (run the command again once that session ends). If the index changes in flight do not finish within 30 seconds it reports that, drops nothing, and can be run again. Relations without the `_ddb_` prefix are never touched. `--fix` treats every `_ddb_` relation that unqualified names reach on the data database as this deployment's. Run it only when no other deployment keeps data relations in a schema of that database on that `search_path`.
+
+To do the comparison by hand, compare the `_ddb_%` tables on the data database with the table ids the catalog still knows. On the catalog database:
 
 ```sql
 SELECT table_id FROM tables
@@ -529,15 +541,16 @@ UNION ALL SELECT index_id FROM indexes
 UNION ALL SELECT index_id FROM vector_indexes;
 ```
 
-On the data database, every data relation and whether the catalog still names it (replace the `VALUES` list with the ids from the first query):
+Then connect to the data database as the role in the data database connection string. This query lists the data relations that unqualified names reach and that no catalog id names. Replace the `VALUES` list with the ids from the first query:
 
 ```sql
-SELECT d.tablename
-  FROM pg_tables d
+SELECT c.relname
+  FROM pg_class c
   LEFT JOIN (VALUES ('<table_id>'), ('<index_id>'), ('<vector_index_id>')) AS live(id)
-    ON d.tablename = '_ddb_' || live.id
-    OR d.tablename = '_ddb_vec_' || live.id
- WHERE d.tablename LIKE '\_ddb\_%' AND live.id IS NULL;
+    ON c.relname = '_ddb_' || live.id
+    OR c.relname = '_ddb_vec_' || live.id
+ WHERE c.relname LIKE '\_ddb\_%' AND c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid)
+   AND live.id IS NULL;
 ```
 
 Each row is a data relation with no catalog row. After confirming the table is gone from the catalog (`DescribeTable` returns `ResourceNotFoundException`), drop the listed relations on the data database:
@@ -547,8 +560,6 @@ DROP TABLE IF EXISTS "_ddb_<table_id>", "_ddb_<index_id>", "_ddb_vec_<vector_ind
 ```
 
 The error log line names the exact relations for one leaked table and gives this `DROP TABLE` verbatim.
-
-**Do not** use `extenddb catalog-check --fix` to clean these up: it expects a different relation-naming scheme and, against the current schema, reports every live data table as orphaned and would drop tables still in use.
 
 ### CreateTable returns CREATING instead of ACTIVE
 
