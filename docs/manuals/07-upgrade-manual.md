@@ -392,6 +392,20 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: a `B` value that does not decode gets the `SerializationException` text of DynamoDB
+
+**What changed** (#1260). A request with a `B` value or a `BS` member that does not decode as base64 still gets a `SerializationException` with HTTP status 400. Its message is now the text that DynamoDB sends for the value, or no message. 1.1.0 sent `Start of structure or map found where not expected: invalid base64: ` and the error of the decoder. The new message depends on the length of the value in UTF-8 bytes:
+
+- A value of 1 byte, such as `a`, gets `Buffer is too short for base64 encoding`.
+- The value `==` gets no message.
+- Any other value whose length is not a multiple of 4, such as `abcde`, gets `Base64 encoded length is expected a multiple of 4 bytes but found: <length>`.
+- A value whose length is a multiple of 4, with each byte before the closing `=` characters in `[A-Za-z0-9+/]`, gets `Invalid last non-pad Base64 character dectected`, with the spelling of DynamoDB. `YR==` and `Y===` are examples.
+- Every other value that does not decode, such as `!!!!`, gets no message.
+
+This applies to a value in an item, a key, an expression attribute value and a PartiQL parameter, also inside an `M` or an `L`. The values that decode do not change, and neither does the stored data. Other `SerializationException` texts keep the prefix. An ImportTable line with such a value keeps its 1.1.0 answer, `Invalid DynamoDB item at line N`.
+
+**Who is affected.** A client, a test or an alarm that matches the 1.1.0 text. No catalog migration or configuration change is required. After a rollback to 1.1.0, the server sends the 1.1.0 text again.
+
 ### v1.1.0: latency `segments` are summed into time buckets
 
 **What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:
