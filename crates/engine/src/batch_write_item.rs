@@ -12,9 +12,9 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    TableKeyInfo, WriteRequest, check_binaries, decode_padded_base64, extract_key,
-    first_duplicates_as_sent, is_listed_duplicates, item_size_bytes,
+    AttributeValue, BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement,
+    ReturnItemCollectionMetrics, TableKeyInfo, WriteRequest, check_binaries, decode_padded_base64,
+    extract_key, first_duplicates_as_sent, is_listed_duplicates, item_size_bytes,
 };
 use extenddb_core::validation::number::NUMBER_SET_DUPLICATES;
 use extenddb_core::validation::{
@@ -29,6 +29,7 @@ use extenddb_storage::error::StorageError;
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
+use crate::query_key_values::shape_fault;
 use crate::request_limits;
 use crate::serialize_output;
 use crate::stream_capture;
@@ -48,14 +49,13 @@ pub async fn handle_batch_write_item(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     // The service reads a B value or a BS member of this operation only with
-    // its padding, in a PutRequest item and in a DeleteRequest key, and
-    // refuses one without it ahead of the rest of the request. Every other
-    // operation reads the padding left out or cut short (measured
-    // 2026-11-22), and so does the deserializer, so the raw RequestItems are
-    // checked with the decoder that requires the padding first. The other
-    // members of the body are the deserializer's.
-    check_binaries(&body["RequestItems"], decode_padded_base64)
-        .map_err(crate::serialization_exception)?;
+    // its padding, in a PutRequest item and in a DeleteRequest key. Every
+    // other operation reads the padding left out or cut short (measured
+    // 2026-11-22), and so does the deserializer, so the items and keys are
+    // checked with the decoder that requires the padding first.
+    if let Some(text) = padding_refusal(&body["RequestItems"]) {
+        return Err(crate::serialization_exception(text));
+    }
     // A set that holds a member twice lists its members as sent here, and a
     // number set's text has no `One or more parameter values were invalid: `
     // and no period (measured 2026-11-22). The deserializer lists them
@@ -144,6 +144,50 @@ pub async fn handle_batch_write_item(
         lookups,
     )
     .await
+}
+
+/// The attribute values of the items and keys of `RequestItems`, in the
+/// order the deserializer reads them: the `Item` of each `PutRequest` and
+/// the `Key` of each `DeleteRequest`. A member that `WriteRequest`,
+/// `PutRequest` or `DeleteRequest` does not model is skipped, as the
+/// deserializer skips it.
+fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
+    request_items
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter_map(|(member, request)| match member.as_str() {
+            "PutRequest" => request.get("Item"),
+            "DeleteRequest" => request.get("Key"),
+            _ => None,
+        })
+        .filter_map(Value::as_object)
+        .flat_map(serde_json::Map::values)
+}
+
+/// The refusal of [`decode_padded_base64`] for the first `B` value or `BS`
+/// member of the [`written_values`], unless a value ahead of it holds a
+/// fault of the wrong JSON type, which the deserializer reports first. The
+/// service reads the request in its order (measured 2026-12-02, each body
+/// twice, on a table that does not exist: an item `{"pk": {"S": 1}, "v":
+/// {"B": "YQ"}}` answers `NUMBER_VALUE cannot be converted to String`, and
+/// `{"v": {"B": "YQ"}, "pk": {"S": 1}}` answers the length text of `YQ`).
+/// Inside one value, the refusal is reported first.
+fn padding_refusal(request_items: &Value) -> Option<String> {
+    let values: Vec<&Value> = written_values(request_items).collect();
+    let (at, text) = values.iter().enumerate().find_map(|(at, value)| {
+        check_binaries(value, decode_padded_base64)
+            .err()
+            .map(|text| (at, text))
+    })?;
+    values[..at]
+        .iter()
+        .all(|value| shape_fault::<AttributeValue>((*value).clone()).is_none())
+        .then_some(text)
 }
 
 /// Check the whole batch, then write it.
