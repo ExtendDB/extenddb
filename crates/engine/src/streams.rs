@@ -167,8 +167,8 @@ pub async fn handle_get_shard_iterator(
     // Encode creation timestamp (seconds since epoch) for 15-minute expiration.
     // unwrap_or_default: returns epoch 0 if the system clock is before 1970,
     // which only makes the iterator expire on the next GetRecords.
-    let created_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let created_at = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
@@ -307,12 +307,12 @@ fn clause(member: &str, rule: &str) -> String {
     format!("Value at '{member}' failed to satisfy constraint: Member must {rule}")
 }
 
-/// The message `DynamoDB` returns for an expired shard iterator (measured live,
-/// `live-r2/iter-live.json`: an iterator 990 seconds old returns
-/// `ExpiredIteratorException` with exactly this text). Shared so the
-/// authorization layer answers a pre-upgrade iterator with the same text the
-/// engine uses when a current iterator ages out, so both match the service.
-pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = "Shard iterator has expired";
+/// The message for an expired shard iterator: an alias of
+/// [`extenddb_core::error::EXPIRED_ITERATOR_MESSAGE`], kept under this name
+/// for code that already uses it. The core constant's doc gives the
+/// measurement. The authorization layer answers a pre-upgrade iterator with
+/// this text, and the engine uses it when a current iterator ages out.
+pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = extenddb_core::error::EXPIRED_ITERATOR_MESSAGE;
 
 /// A decoded shard iterator token.
 ///
@@ -429,8 +429,8 @@ pub async fn handle_get_records(
 
     // Check iterator expiration (15 minutes).
     if let Some(created_at) = it.created_at {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         if now.saturating_sub(created_at) > SHARD_ITERATOR_EXPIRY_SECS {
@@ -480,8 +480,8 @@ pub async fn handle_get_records(
     // so the 15-minute window resets.
     let next_iterator = {
         let next_seq = last_seq.unwrap_or_else(|| it.sequence.clone());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         Some(encode_shard_iterator(

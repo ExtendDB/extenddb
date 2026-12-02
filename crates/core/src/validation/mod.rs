@@ -1301,6 +1301,11 @@ pub enum AttributeNameRequestForm {
     /// A `PutRequest` of a `BatchWriteItem` request. It carries no
     /// expression maps.
     BatchRequest,
+    /// A `SearchVectors` request: `Attribute name is too large, must be less
+    /// than 65536 bytes for key #n`, without the `1 validation error
+    /// detected: ` prefix (measured on DynamoDB 2026-11-24). Its callers pass
+    /// no `ExpressionAttributeValues`.
+    SearchRequest,
 }
 
 /// Validate that no attribute name exceeds the maximum allowed size (REQ-LIM-004).
@@ -1350,7 +1355,10 @@ pub fn validate_expression_attribute_name_sizes(
     limits: &LimitsConfig,
     form: AttributeNameRequestForm,
 ) -> Result<(), DynamoDbError> {
-    if form == AttributeNameRequestForm::SingleItem {
+    if matches!(
+        form,
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest
+    ) {
         check_expression_attribute_names(names, limits, form)?;
         check_expression_attribute_values(values, limits, form)
     } else {
@@ -1446,9 +1454,9 @@ fn attribute_name_too_large(limits: &LimitsConfig, form: AttributeNameRequestFor
     );
     match form {
         AttributeNameRequestForm::SingleItem => format!("1 validation error detected: {sentence}"),
-        AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
-            sentence
-        }
+        AttributeNameRequestForm::TransactionMember
+        | AttributeNameRequestForm::BatchRequest
+        | AttributeNameRequestForm::SearchRequest => sentence,
     }
 }
 
@@ -1463,7 +1471,9 @@ fn expression_attribute_name_too_large(
 ) -> String {
     let refusal = attribute_name_too_large(limits, form);
     match form {
-        AttributeNameRequestForm::SingleItem => format!("{refusal} for key {placeholder}"),
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest => {
+            format!("{refusal} for key {placeholder}")
+        }
         AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
             format!("{map} contains invalid value: {refusal} for key {placeholder}")
         }
@@ -3478,26 +3488,24 @@ mod tests {
             format!("globalSecondaryIndexes.{n}.member.provisionedThroughput.{unit}")
         };
         let table = |unit: &str| format!("provisionedThroughput.{unit}");
-        let cases: [((i64, i64), &[(i64, i64)], Vec<String>); 6] = [
+        type Figures<'a> = ((i64, i64), &'a [(i64, i64)]);
+        let cases: [(Figures, Vec<String>); 6] = [
             (
-                (0, 5),
-                &[(5, 0)],
+                ((0, 5), &[(5, 0)]),
                 vec![
                     clause("0", &gsi(1, "writeCapacityUnits")),
                     clause("0", &table("readCapacityUnits")),
                 ],
             ),
             (
-                (1, 1),
-                &[(0, 5), (5, 0)],
+                ((1, 1), &[(0, 5), (5, 0)]),
                 vec![
                     clause("0", &gsi(1, "readCapacityUnits")),
                     clause("0", &gsi(2, "writeCapacityUnits")),
                 ],
             ),
             (
-                (1, 1),
-                &[(0, 0), (0, 7)],
+                ((1, 1), &[(0, 0), (0, 7)]),
                 vec![
                     clause("0", &gsi(1, "writeCapacityUnits")),
                     clause("0", &gsi(1, "readCapacityUnits")),
@@ -3505,16 +3513,14 @@ mod tests {
                 ],
             ),
             (
-                (0, 1),
-                &[(1, 1), (0, 7)],
+                ((0, 1), &[(1, 1), (0, 7)]),
                 vec![
                     clause("0", &gsi(2, "readCapacityUnits")),
                     clause("0", &table("readCapacityUnits")),
                 ],
             ),
             (
-                (0, 0),
-                &[(0, 0)],
+                ((0, 0), &[(0, 0)]),
                 vec![
                     clause("0", &gsi(1, "writeCapacityUnits")),
                     clause("0", &gsi(1, "readCapacityUnits")),
@@ -3523,15 +3529,14 @@ mod tests {
                 ],
             ),
             (
-                (1, 1),
-                &[(1, 1), (1, 1), (0, -1)],
+                ((1, 1), &[(1, 1), (1, 1), (0, -1)]),
                 vec![
                     clause("-1", &gsi(3, "writeCapacityUnits")),
                     clause("0", &gsi(3, "readCapacityUnits")),
                 ],
             ),
         ];
-        for ((read, write), gsis, clauses) in cases {
+        for (((read, write), gsis), clauses) in cases {
             let mut input = provisioned_with_gsi(None);
             input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
                 read_capacity_units: read,
