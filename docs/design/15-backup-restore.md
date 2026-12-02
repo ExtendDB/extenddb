@@ -250,7 +250,7 @@ Phase 1's PRs, one line each; the PRs still to be written have a section each be
 ### PR 1: PITR surface
 
 Goal, interfaces and acceptance, as its line states; section 6 is its contract:
-- PR 1 (#335, merged): PITR surface per section 6, smaller than the draft of #335 because #384 had already removed the trait's `restore_table_to_point_in_time`; the engine answers the three operations without storage (`crates/engine/src/backup/pitr.rs`), and migration 5, `drop_continuous_backups`, drops the `continuous_backups` table on PostgreSQL, SQLite and Cassandra and the collection on MongoDB. `TableNotFoundException` for a missing table on DescribeContinuousBackups and a disable (section 6). Tests: three operations on all four backends.
+- PR 1 (#335, merged): PITR surface per section 6, smaller than the draft of #335 because #384 had already removed the trait's `restore_table_to_point_in_time`; the engine answers the three operations without storage (`crates/engine/src/backup_requests/pitr.rs`), and migration 5, `drop_continuous_backups`, drops the `continuous_backups` table on PostgreSQL, SQLite and Cassandra and the collection on MongoDB. `TableNotFoundException` for a missing table on DescribeContinuousBackups and a disable (section 6). Tests: three operations on all four backends.
 Documentation: the differences doc's PITR row, rewritten as section 6 says.
 
 ### PR 6: catalog index, `BackupCatalog`, `JobClaim`, the legacy reader
@@ -545,7 +545,7 @@ Phase 3, later (v1.x):
 
 - Backups are asynchronous where the current implementation is synchronous; clients that assumed AVAILABLE on return must poll, which is what they do against DynamoDB.
 - Long snapshot transactions on PostgreSQL delay vacuum for the backup duration; MongoDB snapshot windows bound backup duration by server configuration.
-- A new dependency on the AWS S3 SDK (its lock entries pinned to the versions that build on the workspace's 1.91.1 toolchain, which also holds `crc` at 3.3.0 for the server; the licence notices change when PR 7 links the crate into the server) and an S3 mock in CI.
+- A new dependency on the AWS S3 SDK (its lock entries pinned to the versions that build on the workspace's 1.94.0 toolchain, which also holds `crc` at 3.3.0 for the server; the licence notices change when PR 7 links the crate into the server) and an S3 mock in CI.
 - A restore from an S3 store spools the whole compressed backup to local disk before loading any of it.
 - One core at full utilization for the duration of a backup on compression; `max_concurrent_jobs` and `spawn_blocking` keep it off the request threads but do not make it free on a 2-vCPU host.
 - Two code paths for one release while legacy backups remain readable.

@@ -1186,9 +1186,7 @@ async fn test_backup_and_target_are_held_while_restoring() {
 /// into the target's name is `TableBeingRestored` naming the target and its
 /// source backup. Once the target is ACTIVE a
 /// restore of the backup is accepted and a restore into the name is
-/// `TableAlreadyExists`. The registration is one lightweight transaction
-/// conditioned on `active_restores = null`, so two simultaneous restores of
-/// one backup admit exactly one.
+/// `TableAlreadyExists`.
 #[tokio::test]
 async fn test_a_restore_is_refused_while_a_target_of_its_backup_is_creating() {
     if crate::helpers::skip_without_cassandra() {
@@ -1314,63 +1312,43 @@ async fn test_a_restore_is_refused_while_a_target_of_its_backup_is_creating() {
         Duration::from_secs(180),
     )
     .await;
+}
 
-    // Simultaneous, against a held registration: a CREATING restore target
-    // of b2 is put in the catalog by hand and registered on b2 the way
-    // register_restore does, so the registration is held for as long as the
-    // test wants it (a real copy of b2 is over before a second target's
-    // schema is created). Four restores of b2 fired at once are all turned
-    // away as BackupInUse on b2 (the message names the backup; the holding
-    // target is logged), and none creates a target.
-    // Once the registration is released, a restore of b2 is admitted.
-    let held_id = uuid::Uuid::new_v4().to_string();
-    let catalog = engine.catalog_keyspace();
-    engine
-        .session()
-        .query_with_values(
-            &format!(
-                "INSERT INTO {catalog}.tables \
-                 (account_id, table_name, table_id, table_status, restore_source_backup_arn) \
-                 VALUES (?, ?, ?, 'CREATING', ?)"
-            ),
-            cdrs_tokio::query_values!(
-                account_id.as_str(),
-                "HeldTarget",
-                held_id.as_str(),
-                b2.as_str()
-            ),
-        )
-        .await
-        .expect("held target row");
-    let registered = extenddb_storage_cassandra::cassandra_util::query_lwt(
-        engine.session(),
-        &format!(
-            "UPDATE {catalog}.backups_by_arn SET active_restores[?] = ? \
-             WHERE account_id = ? AND backup_arn = ? \
-             IF backup_status = 'AVAILABLE' AND active_restores = null"
-        ),
-        cdrs_tokio::query_values!(
-            held_id.as_str(),
-            "HeldTarget",
-            account_id.as_str(),
-            b2.as_str()
-        ),
-    )
-    .await
-    .expect("register the held restore");
-    assert!(
-        extenddb_storage_cassandra::cassandra_util::lwt_applied(&registered).unwrap(),
-        "b2 had no registration before the held one"
-    );
+/// Four restores of one backup started together admit exactly one; the
+/// other three are `BackupInUse` naming the backup and leave no target
+/// behind. The registration is one lightweight transaction conditioned on
+/// `active_restores = null`, so simultaneous restores of one backup admit
+/// exactly one. A restore that passes the early in-use check creates its
+/// target's tables before it registers, and that takes a schema agreement
+/// round that can outlast a copy. The admitted restore's copy is held until
+/// all four have been answered, so a slow registration meets the first
+/// one's `active_restores` entry instead of an empty map (#869). The test
+/// checks that the admitted target is still CREATING when the four have
+/// answered, and that the copy reached the hold, so a hook that does
+/// nothing fails it.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_simultaneous_restores_of_one_backup_admit_exactly_one() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    // The hold makes the item count irrelevant to the race.
+    const ITEMS: usize = 200;
+    let engine = setup_engine().await;
+    let (account, _source, backup_arn) = backed_up_plain_table(&engine, "SimSource", ITEMS).await;
+    let account_id = account.account_id.clone();
+
+    let copy_pause =
+        extenddb_storage_cassandra::test_hooks::pause_before_legacy_restore_copy(&backup_arn);
     let results = futures::future::join_all((0..4).map(|i| {
         let engine = engine.clone();
         let account_id = account_id.clone();
-        let b2 = b2.clone();
+        let backup_arn = backup_arn.clone();
         async move {
             restore(
                 &engine,
                 &account_id,
-                &b2,
+                &backup_arn,
                 &format!("SimTarget{i}"),
                 &RestoreTableOverrides::default(),
             )
@@ -1378,10 +1356,26 @@ async fn test_a_restore_is_refused_while_a_target_of_its_backup_is_creating() {
         }
     }))
     .await;
+    let accepted: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.is_ok().then_some(i))
+        .collect();
+    assert_eq!(accepted.len(), 1, "exactly one is accepted: {results:?}");
+    let admitted = format!("SimTarget{}", accepted[0]);
+    // Liveness: the four have answered while the admitted copy is held.
+    assert_eq!(
+        describe(&engine, &account_id, &admitted).await.table_status,
+        TableStatus::Creating,
+        "the admitted target is still CREATING when the four have answered"
+    );
     for (i, result) in results.iter().enumerate() {
+        if i == accepted[0] {
+            continue;
+        }
         assert!(
-            matches!(result, Err(StorageError::BackupInUse(m)) if m.contains(&b2)),
-            "restore {i} against the held registration: {result:?}"
+            matches!(result, Err(StorageError::BackupInUse(m)) if m.contains(&backup_arn)),
+            "restore {i} is BackupInUse naming the backup: {result:?}"
         );
         let gone = engine
             .describe_table(
@@ -1393,23 +1387,14 @@ async fn test_a_restore_is_refused_while_a_target_of_its_backup_is_creating() {
             .await;
         assert!(
             matches!(gone, Err(StorageError::TableNotFound(_))),
-            "refused restore {i} left a target: {gone:?}"
+            "the refused restore {i} left no target: {gone:?}"
         );
     }
-    engine
-        .session()
-        .query_with_values(
-            &format!("DELETE FROM {catalog}.tables WHERE account_id = ? AND table_name = ?"),
-            cdrs_tokio::query_values!(account_id.as_str(), "HeldTarget"),
-        )
+    copy_pause.release();
+    tokio::time::timeout(Duration::from_secs(60), copy_pause.reached())
         .await
-        .expect("remove the held target row");
-    // The registration is now stale (its target is gone); the next restore's
-    // backup check clears it and the restore is admitted.
-    restore(&engine, &account_id, &b2, "SimTarget0", &overrides)
-        .await
-        .expect("a restore once the held registration is released");
-    wait_active(&engine, &account_id, "SimTarget0", Duration::from_secs(180)).await;
+        .expect("the admitted restore reached the copy hold");
+    wait_active(&engine, &account_id, &admitted, Duration::from_secs(180)).await;
 }
 
 /// (e) A backup row with no definition (written before V005) restores as a

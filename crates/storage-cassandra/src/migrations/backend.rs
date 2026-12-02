@@ -20,10 +20,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cdrs_tokio::consistency::Consistency;
-use extenddb_storage::management_store::ManagementStore;
+use extenddb_storage::management_store::{ManagementStore, SettingsStore};
 use extenddb_storage::migrations::{
-    CatalogTraces, Done, HasManagementStore, LedgerColumns, LedgerRow, Migration, MigrationBackend,
-    MigrationError, MigrationId, Released, Step, StoreKind, StoreRef, record_rows,
+    CatalogTraces, Done, HasManagementStore, LedgerColumns, LedgerRow, LockedStores, Migration,
+    MigrationBackend, MigrationError, MigrationId, Released, Step, StoreKind, StoreRef,
+    record_rows,
 };
 
 use super::agreement::{AGREEMENT_TIMEOUT, wait_for_agreement_with};
@@ -62,14 +63,15 @@ fn stopped_by_hook() -> MigrationError {
 }
 
 impl CassandraStores {
-    fn new(
+    pub(super) fn new(
         session: Arc<CassandraSession>,
         keyspace_prefix: &str,
         lease: Option<LeaseHandle>,
     ) -> Self {
         Self {
             management: LeasedManagementStore::new(
-                CassandraCatalogStore::catalog_only(session.clone(), keyspace_prefix.to_owned()),
+                CassandraCatalogStore::catalog_only(session.clone(), keyspace_prefix.to_owned())
+                    .reading_key_rows_at_all(),
                 lease.clone(),
             ),
             session,
@@ -160,6 +162,19 @@ impl HasManagementStore for CassandraStores {
     }
 }
 
+/// The catalog's stores for the encryption-key commands, which open them
+/// under the lock they hold as a migration does: every call checks the
+/// lease first and is bounded by the request timeout.
+impl LockedStores for CassandraStores {
+    fn management(&self) -> &dyn ManagementStore {
+        &self.management
+    }
+
+    fn settings(&self) -> &dyn SettingsStore {
+        &self.management
+    }
+}
+
 /// The account keyspaces a run works on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Accounts {
@@ -212,7 +227,7 @@ pub(crate) fn stopped(left: Option<&std::sync::atomic::AtomicUsize>) -> bool {
         return false;
     };
     // A compare-exchange loop: `fetch_update` is deprecated on current
-    // stable and its replacement is unstable on 1.91.1.
+    // stable and its replacement is unstable on 1.94.0.
     let mut n = left.load(Ordering::SeqCst);
     loop {
         let Some(next) = n.checked_sub(1) else {
