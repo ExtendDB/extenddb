@@ -4,18 +4,21 @@
 """CreateTable and UpdateTable refuse members outside their sets.
 
 Measured against Amazon DynamoDB in us-east-1 on 13 and 14 Nov 2026, and
-beside another such member or a member of the wrong JSON type on 17 Nov 2026.
-The TableClass and SSESpecification rows were measured on 13, 14 and 18 Nov
-2026. Each request went out twice with the same answer.
+beside another such member or a member of the wrong JSON type on 17 and 18
+Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
+13, 14 and 18 Nov 2026. Each request went out twice with the same answer.
 
 - The service answers ``ValidationException`` with the enum text, the member
-  path and the set in its own order.
-- A member of the wrong JSON type answers ``SerializationException`` first.
+  path and the set in its own order, at most ten faults.
+- A member of the wrong JSON type answers ``SerializationException`` first,
+  and so does a structure written as a JSON array or an enum written as an
+  object.
   Its text there, such as "Unexpected field type", is not the text ExtendDB
   sends, so these rows check the exception only. The UpdateTable
   SSESpecification rows check the text too.
 - A TableClass outside its set gets the service's own sentence. A member of
-  the wrong JSON type and a table name of a bad length answer ahead of it.
+  the wrong JSON type and a table name of a bad length or a bad character
+  answer ahead of it, on CreateTable and on UpdateTable.
   It answers ahead of every member fault.
 - CreateTable refuses an SSEType outside its set and a KMSMasterKeyId of
   more than 2048 characters with the other member faults. After them it
@@ -163,6 +166,23 @@ ROWS = [
       "GlobalSecondaryIndexUpdates": BAD_CREATE + [{"Create": _index("gsi2", "l", "keys_only")}]},
      _both(CREATE_FAULT,
            _projection("keys_only", "globalSecondaryIndexUpdates.2.member.create"))),
+    # The stream view type comes ahead of the LSIs (measured 17 Nov 2026 in
+    # bodies with four faults, and 30 Nov 2026 with these two).
+    ("ct-lsi-stream", "CreateTable",
+     {**TABLE, "AttributeDefinitions": _defs("pk", "sk", "l"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
+      "LocalSecondaryIndexes": [{**LSI, "Projection": {"ProjectionType": "keys_only"}}],
+      "StreamSpecification": _stream(True, "new_image")},
+     _both(_view("new_image"), _projection("keys_only", "localSecondaryIndexes.1.member"))),
+    # The service lists the first ten faults, and its count says 10 (measured
+    # 2 Dec 2026 with twelve).
+    ("ut-twelve-gsi-creates", "UpdateTable",
+     {"AttributeDefinitions": _defs(*(f"g{i}" for i in range(1, 13))),
+      "GlobalSecondaryIndexUpdates": [{"Create": _index(f"gsi{i}", f"g{i}", f"P{i}")}
+                                      for i in range(1, 13)]},
+     "10 validation errors detected: " + "; ".join(
+         _projection(f"P{i}", f"globalSecondaryIndexUpdates.{i}.member.create").removeprefix(ONE)
+         for i in range(1, 11))),
 ] + [
     (f"ut-stream-{view or 'empty'}", "UpdateTable",
      {"StreamSpecification": _stream(True, view)}, _view(view))
@@ -184,10 +204,50 @@ ROWS = [
      {"AttributeDefinitions": _defs("g"), "GlobalSecondaryIndexUpdates": BAD_CREATE,
       "ReplicaUpdates": "x"},
      SERIALIZATION),
+] + [
+    # Beside a refused value, a structure written as a JSON array and an enum
+    # written as an object also answer first (measured 18 Nov 2026, and on
+    # UpdateTable 2 Dec 2026).
+    (f"{row_id}-beside-a-refused-value", op, members, SERIALIZATION)
+    for row_id, op, members in [
+        ("ct-tags-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "Tags": [["k", "v"]]}),
+        ("ct-key-schema-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "KeySchema": [["pk", "HASH"]]}),
+        ("ct-sse-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "SSESpecification": [True]}),
+        ("ct-stream-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI,
+          "StreamSpecification": [True, "NEW_IMAGE"]}),
+        ("ct-throughput-array", "CreateTable",
+         {**TABLE, "GlobalSecondaryIndexes": BAD_GSI, "ProvisionedThroughput": [5, 5]}),
+        ("ct-projection-object", "CreateTable",
+         {**TABLE, "AttributeDefinitions": _defs("pk", "g", "l"),
+          "GlobalSecondaryIndexes": BAD_GSI + [
+              {**_index("gsi2", "l", "ALL"), "Projection": {"ProjectionType": {"ALL": None}}}]}),
+        ("ct-view-tags-array", "CreateTable",
+         {**TABLE, "StreamSpecification": _stream(True, "NEW_IMAGES"), "Tags": [["k", "v"]]}),
+        ("ut-throughput-array", "UpdateTable",
+         {"AttributeDefinitions": _defs("g"), "GlobalSecondaryIndexUpdates": BAD_CREATE,
+          "ProvisionedThroughput": [5, 5]}),
+        ("ut-view-throughput-array", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "ProvisionedThroughput": [1, 1]}),
+        ("ut-defs-array", "UpdateTable",
+         {"AttributeDefinitions": [["g", "S"]], "GlobalSecondaryIndexUpdates": BAD_CREATE}),
+        ("ut-view-sse-array", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "SSESpecification": [True]}),
+        ("ut-view-billing-object", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "BillingMode": {"PROVISIONED": None}}),
+        ("ut-view-projection-object", "UpdateTable",
+         {"StreamSpecification": _stream(True, "x"), "AttributeDefinitions": _defs("g"),
+          "GlobalSecondaryIndexUpdates": [
+              {"Create": {**_index("gsi", "g", "ALL"),
+                          "Projection": {"ProjectionType": {"ALL": None}}}}]}),
+    ]
 ]
 
 # A TableClass or an SSESpecification the service refuses. PLAIN is the
-# table keyed on pk alone. The ct-table-class-name row sends its own
+# table keyed on pk alone. The rows with "name" in their id send their own
 # TableName.
 PLAIN = {**TABLE, "AttributeDefinitions": _defs("pk")}
 SSE_BOGUS = _refused("BOGUS", SSE_TYPE, SSE_SET)
@@ -250,6 +310,15 @@ ROWS += [
      {"BillingMode": "ALSO_BOGUS", "TableClass": "BOGUS"}, TABLE_CLASS),
     ("ut-table-class-defs", "UpdateTable",
      {"TableClass": "BOGUS", "AttributeDefinitions": "x"}, SERIALIZATION),
+    # UpdateTable checks the table name first too (measured 2 Dec 2026).
+    ("ut-table-class-name", "UpdateTable", {"TableName": NAME_256, "TableClass": "BOGUS"},
+     _too_long(NAME_256, "tableName", 255)),
+    ("ut-table-class-short-name", "UpdateTable", {"TableName": "ab", "TableClass": "BOGUS"},
+     ONE + _clause("ab", "tableName", "Member must have length greater than or equal to 3")),
+    ("ut-table-class-name-chars", "UpdateTable",
+     {"TableName": "tr04 bad!", "TableClass": "BOGUS"},
+     ONE + _clause("tr04 bad!", "tableName",
+                   "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")),
 ]
 
 ROWS += [

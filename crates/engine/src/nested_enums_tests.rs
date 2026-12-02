@@ -277,6 +277,29 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             update(json!({"TableClass": "BOGUS", "AttributeDefinitions": "x"})),
             None,
         ),
+        // UpdateTable checks the table name first too (measured 2026-12-02).
+        (
+            update(json!({"TableName": name_256, "TableClass": "BOGUS"})),
+            too_long(&name_256, "tableName", 255),
+        ),
+        (
+            update(json!({"TableName": "ab", "TableClass": "BOGUS"})),
+            Some(format!(
+                "{ONE}{}",
+                clause("ab", "tableName", "Member must have length greater than or equal to 3")
+            )),
+        ),
+        (
+            update(json!({"TableName": "tr04 bad!", "TableClass": "BOGUS"})),
+            Some(format!(
+                "{ONE}{}",
+                clause(
+                    "tr04 bad!",
+                    "tableName",
+                    "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+                )
+            )),
+        ),
     ];
     for view in ["NEW_AND_OLD_IMAGE", "keys_only", "", "TOTAL"] {
         rows.push((update(stream(true, view)), refused(view, VIEW, VIEW_SET)));
@@ -332,15 +355,94 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
                 projection("keys_only", "globalSecondaryIndexUpdates.2.member.create"),
             ),
         ),
+        // The stream view type comes ahead of the LSIs (measured 2026-11-17
+        // in bodies with four faults, and 2026-11-30 with these two).
+        (
+            create({
+                let mut body = with(bad_lsi(), stream(true, "new_image"));
+                body["LocalSecondaryIndexes"][0]["Projection"]["ProjectionType"] =
+                    json!("keys_only");
+                with(body, json!({"AttributeDefinitions": defs(&["pk", "sk", "l"])}))
+            }),
+            both(
+                refused("new_image", VIEW, VIEW_SET),
+                projection("keys_only", "localSecondaryIndexes.1.member"),
+            ),
+        ),
     ]);
+    // The service lists the first ten faults, and its count says 10
+    // (measured 2026-12-02 with twelve).
+    let names: Vec<String> = (1..=12).map(|i| format!("g{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let creates: Vec<Value> = (1..=12)
+        .map(|i| json!({"Create": index(&format!("gsi{i}"), names[i - 1], &format!("P{i}"))}))
+        .collect();
+    let constraint = format!("Member must satisfy enum value set: [{PROJECTION_SET}]");
+    let ten: Vec<String> = (1..=10)
+        .map(|i| {
+            let path = format!("globalSecondaryIndexUpdates.{i}.member.create.projection.projectionType");
+            clause(&format!("P{i}"), &path, &constraint)
+        })
+        .collect();
+    rows.push((
+        update(json!({"AttributeDefinitions": defs(&names), "GlobalSecondaryIndexUpdates": creates})),
+        Some(format!("10 validation errors detected: {}", ten.join("; "))),
+    ));
     // A member of the wrong JSON type answers first. `ReplicaUpdates` holds
-    // objects (measured 2026-11-25).
+    // objects (measured 2026-11-25). Beside a refused value, so is a
+    // structure written as a JSON array and an enum written as an object
+    // (measured 2026-11-18, and on UpdateTable 2026-12-02).
+    let any_projection = |projection: Value| {
+        json!({
+            "IndexName": "gsi2",
+            "KeySchema": [{"AttributeName": "l", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": projection},
+        })
+    };
+    let view_x = || stream(true, "x");
     for (operation, body) in [
         create(with(bad_gsi(), json!({"AttributeDefinitions": "x"}))),
         create(with(bad_gsi(), json!({"Tags": "x"}))),
         update(with(bad_create(), json!({"AttributeDefinitions": "x"}))),
         update(with(bad_create(), json!({"ReplicaUpdates": "x"}))),
         update(json!({"ReplicaUpdates": ["x"]})),
+        create(with(bad_gsi(), json!({"Tags": [["k", "v"]]}))),
+        create(with(bad_gsi(), json!({"KeySchema": [["pk", "HASH"]]}))),
+        create(with(bad_gsi(), json!({"SSESpecification": [true]}))),
+        create(with(
+            bad_gsi(),
+            json!({"StreamSpecification": [true, "NEW_IMAGE"]}),
+        )),
+        create(with(bad_gsi(), json!({"ProvisionedThroughput": [5, 5]}))),
+        create(json!({
+            "AttributeDefinitions": defs(&["pk", "g", "l"]),
+            "GlobalSecondaryIndexes": [
+                index("gsi", "g", "EVERY_ATTRIBUTE"),
+                any_projection(json!({"ALL": null})),
+            ],
+        })),
+        create(with(
+            stream(true, "NEW_IMAGES"),
+            json!({"Tags": [["k", "v"]]}),
+        )),
+        update(with(bad_create(), json!({"ProvisionedThroughput": [5, 5]}))),
+        update(with(view_x(), json!({"ProvisionedThroughput": [1, 1]}))),
+        update(with(
+            bad_create(),
+            json!({"AttributeDefinitions": [["g", "S"]]}),
+        )),
+        update(with(view_x(), json!({"SSESpecification": [true]}))),
+        update(with(
+            view_x(),
+            json!({"BillingMode": {"PROVISIONED": null}}),
+        )),
+        update(with(
+            view_x(),
+            json!({
+                "AttributeDefinitions": defs(&["l"]),
+                "GlobalSecondaryIndexUpdates": [{"Create": any_projection(json!({"ALL": null}))}],
+            }),
+        )),
     ] {
         rows.push(((operation, body), None));
     }
@@ -432,6 +534,31 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         let kms = json!({"SSESpecification": {"Enabled": true, "SSEType": "KMS"}});
         rows.push((update(with(companion, kms)), only.clone()));
     }
+    // An Enabled written as a string reads as a boolean, in any ASCII case,
+    // and another string is refused. The service reads these strings so on
+    // UpdateTable (measured 2026-12-02). These CreateTable rows assume the
+    // same read; no CreateTable was sent.
+    let disabled = invalid("SSEType can not be specified if Enabled is false");
+    let aes256 = invalid("SSEType AES256 is not supported");
+    for (enabled, sse_type, expected) in [
+        ("false", "KMS", disabled.clone()),
+        ("FALSE", "KMS", disabled.clone()),
+        ("False", "KMS", disabled.clone()),
+        ("no", "KMS", disabled.clone()),
+        ("f", "KMS", disabled.clone()),
+        ("0", "KMS", disabled.clone()),
+        ("N", "KMS", disabled),
+        ("TRUE", "AES256", aes256.clone()),
+        ("true", "AES256", aes256.clone()),
+        ("t", "AES256", aes256.clone()),
+        ("1", "AES256", aes256),
+        ("", "KMS", None),
+        ("on", "KMS", None),
+        ("maybe", "KMS", None),
+    ] {
+        let spec = json!({"Enabled": enabled, "SSEType": sse_type});
+        rows.push((sse(spec), expected));
+    }
     rows
 }
 
@@ -450,5 +577,35 @@ async fn refused_enum_members() {
             (Err(other), _) => panic!("{operation} answered {other:?} to {shown}"),
             (Ok(_), _) => panic!("{operation} accepted {shown}"),
         }
+    }
+}
+
+/// The table stores an Enabled written as a string as the boolean the checks
+/// read, so DescribeTable reports the same encryption. Another string gets
+/// the service's text.
+#[tokio::test]
+async fn sse_enabled_string_is_stored_as_read() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    for (name, spec, sse_type) in [
+        ("sse-true", json!({"Enabled": "TRUE", "SSEType": "KMS"}), Some("KMS")),
+        ("sse-no", json!({"Enabled": "no"}), None),
+    ] {
+        let (operation, mut body) = sse(spec);
+        body["TableName"] = json!(name);
+        dispatch(operation, body, &ctx, "").await.expect("CreateTable");
+        let table = dispatch("DescribeTable", json!({"TableName": name}), &ctx, "")
+            .await
+            .expect("DescribeTable")
+            .body;
+        let described = table["Table"]["SSEDescription"].get("SSEType");
+        assert_eq!(described.and_then(Value::as_str), sse_type, "{table}");
+    }
+    let (operation, body) = sse(json!({"Enabled": "on", "SSEType": "KMS"}));
+    match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+        Err(DynamoDbError::SerializationException(m)) => {
+            assert_eq!(m, "Unexpected token received from parser");
+        }
+        other => panic!("CreateTable answered {other:?}"),
     }
 }
