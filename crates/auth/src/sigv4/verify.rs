@@ -160,9 +160,19 @@ pub fn verify_signature(
 ///
 /// Returns the `X-Amz-Date` value, which the caller passes to `check_scope`.
 ///
-/// Returns `UnrecognizedClientException` if the timestamp is missing or out of range.
+/// `ignore_clock_skew` skips the ±15 minute comparison; the timestamp must
+/// still be a valid date. Only a dev-mode server sets it
+/// (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`).
+///
+/// # Errors
+///
+/// Returns `IncompleteSignature` if the timestamp is missing or not a valid date.
+/// Returns `UnrecognizedClientException` if the timestamp is out of range.
 /// Returns `InternalServerError` if the system clock is misconfigured.
-pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
+pub fn validate_timestamp(
+    headers: &HeaderMap,
+    ignore_clock_skew: bool,
+) -> Result<String, DynamoDbError> {
     let timestamp = extract_timestamp(headers)?;
 
     // Parse X-Amz-Date: YYYYMMDDTHHMMSSZ
@@ -178,22 +188,18 @@ pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> 
         )
     })?;
 
+    if ignore_clock_skew {
+        return Ok(timestamp);
+    }
+
     let skew = (now - request_epoch).abs();
-    if skew > MAX_CLOCK_SKEW_SECS && !ignore_clock_skew() {
+    if skew > MAX_CLOCK_SKEW_SECS {
         return Err(DynamoDbError::UnrecognizedClientException(
             "Signature expired: the signature is too old or the request date is too far in the future.".to_owned(),
         ));
     }
 
     Ok(timestamp)
-}
-
-/// Whether `EXTENDDB_DEV_IGNORE_CLOCK_SKEW` disables the skew check
-/// for test suites that freeze or travel time.
-fn ignore_clock_skew() -> bool {
-    cfg!(feature = "dev-mode")
-        && std::env::var("EXTENDDB_DEV_IGNORE_CLOCK_SKEW")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true"))
 }
 
 /// Extract the timestamp from `X-Amz-Date` header.
@@ -210,27 +216,21 @@ fn extract_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
 }
 
 /// Parse ISO 8601 basic format `YYYYMMDDTHHMMSSZ` to Unix epoch seconds.
+///
+/// Every field must be ASCII digits naming a real date and time: month 13,
+/// February 30, hour 24 and a `+` sign are all `None`.
 fn parse_iso8601_basic(s: &str) -> Option<i64> {
-    if s.len() != 16 || !s.ends_with('Z') || s.as_bytes()[8] != b'T' {
+    let b = s.as_bytes();
+    // `str::parse` also accepts a leading `+`.
+    let digits = |r: &[u8]| r.iter().all(u8::is_ascii_digit);
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' || !digits(&b[..8]) || !digits(&b[9..15]) {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[4..6].parse().ok()?;
-    let day: i64 = s[6..8].parse().ok()?;
-    let hour: i64 = s[9..11].parse().ok()?;
-    let min: i64 = s[11..13].parse().ok()?;
-    let sec: i64 = s[13..15].parse().ok()?;
-
-    // Days-since-epoch via Howard Hinnant's date algorithm (general, not range-limited).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let m = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-
-    Some(days * 86400 + hour * 3600 + min * 60 + sec)
+    let two = |at: usize| s[at..at + 2].parse::<u8>().ok();
+    let month = time::Month::try_from(two(4)?).ok()?;
+    let date = time::Date::from_calendar_date(s[0..4].parse().ok()?, month, two(6)?).ok()?;
+    let time = time::Time::from_hms(two(9)?, two(11)?, two(13)?).ok()?;
+    Some(date.with_time(time).assume_utc().unix_timestamp())
 }
 
 /// Constant-time byte comparison to prevent timing attacks, through the shared
@@ -262,10 +262,47 @@ mod tests {
     }
 
     #[test]
+    fn parse_iso8601_basic_matches_known_epochs() {
+        assert_eq!(parse_iso8601_basic("19700101T000000Z"), Some(0));
+        assert_eq!(parse_iso8601_basic("20150830T123600Z"), Some(1_440_938_160));
+        assert_eq!(parse_iso8601_basic("20240229T235959Z"), Some(1_709_251_199));
+    }
+
+    #[test]
     fn parse_iso8601_basic_invalid() {
         assert!(parse_iso8601_basic("2026-04-15T12:00:00Z").is_none());
         assert!(parse_iso8601_basic("20260415T12000Z").is_none());
         assert!(parse_iso8601_basic("").is_none());
+    }
+
+    /// With the skew check skipped, the parser is the only thing refusing these.
+    #[test]
+    fn parse_iso8601_basic_rejects_out_of_range_fields() {
+        for bad in [
+            "20211301T000000Z", // month 13
+            "20210001T000000Z", // month 0
+            "20210132T000000Z", // day 32
+            "20210100T000000Z", // day 0
+            "20210230T000000Z", // February 30
+            "20230229T000000Z", // February 29, not a leap year
+            "20210101T240000Z", // hour 24
+            "20210101T990000Z", // hour 99
+            "20210101T006000Z", // minute 60
+            "20210101T000060Z", // second 60
+            "+0210101T000000Z", // sign in the year
+            "2021+101T000000Z", // sign in the month
+            "20210101T000000z", // lowercase zone
+        ] {
+            assert!(parse_iso8601_basic(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn validate_timestamp_rejects_an_invalid_date_with_skew_ignored() {
+        assert!(matches!(
+            validate_timestamp(&make_headers("20211301T000000Z"), true),
+            Err(DynamoDbError::IncompleteSignature(_))
+        ));
     }
 
     #[test]
@@ -384,7 +421,7 @@ mod tests {
             now.second(),
         );
         let headers = make_headers(&value);
-        assert_eq!(validate_timestamp(&headers).unwrap(), value);
+        assert_eq!(validate_timestamp(&headers, false).unwrap(), value);
     }
 
     /// CB-6: Reject SignedHeaders missing "host".

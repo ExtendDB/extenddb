@@ -119,6 +119,7 @@ pub trait CredentialStore: Send + Sync {
 /// cache's region, which is this server's region.
 pub struct BuiltinAuthProvider {
     credentials: CachedCredentialStore,
+    ignore_clock_skew: bool,
 }
 
 impl BuiltinAuthProvider {
@@ -127,7 +128,21 @@ impl BuiltinAuthProvider {
     /// the service rejects a scope for a region other than the endpoint's.
     #[must_use]
     pub fn new(credentials: CachedCredentialStore) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            ignore_clock_skew: false,
+        }
+    }
+
+    /// Accept a request whose `X-Amz-Date` is any valid date, not only one
+    /// within ±15 minutes of now. The signature is still verified. Only a
+    /// dev-mode server sets this (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`), for test
+    /// suites that freeze or travel time; it lets a captured signed request
+    /// be replayed at any later time.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
+        self
     }
 }
 
@@ -181,7 +196,7 @@ impl AuthProvider for BuiltinAuthProvider {
         //
         // Validate timestamp (within 15 minutes). The X-Amz-Date value it
         // returns is what the scope date is compared against.
-        let timestamp = sigv4::verify::validate_timestamp(headers)?;
+        let timestamp = sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew)?;
 
         // The credential scope must name this server's region, the dynamodb
         // service and the date of X-Amz-Date; the service reports every

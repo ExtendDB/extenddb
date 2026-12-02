@@ -112,6 +112,9 @@ pub struct ServeParams {
     /// Only a `dev-mode` build of the app crate ever sets this, and it enforces
     /// the loopback-only bind before handing over the listener.
     pub dev_mode: bool,
+    /// Skip the ±15 minute `X-Amz-Date` check (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`).
+    /// Only a `dev-mode` build of the app crate ever sets this.
+    pub ignore_clock_skew: bool,
     /// The config file `serve` was started with, named in the command a
     /// catalog refusal prints. `None` when it started from built-in defaults.
     pub config_path: Option<String>,
@@ -133,6 +136,7 @@ impl ServeParams {
             log_target: LogTarget::Syslog,
             build,
             dev_mode: false,
+            ignore_clock_skew: false,
             config_path: None,
         }
     }
@@ -149,6 +153,13 @@ impl ServeParams {
     #[must_use]
     pub fn with_dev_mode(mut self, dev_mode: bool) -> Self {
         self.dev_mode = dev_mode;
+        self
+    }
+
+    /// Skip the ±15 minute `X-Amz-Date` check. Only a dev-mode build sets this.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
         self
     }
 
@@ -391,6 +402,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         log_target,
         build,
         dev_mode,
+        ignore_clock_skew,
         config_path,
     } = params;
     let catalog_version = extenddb_storage::migrations::binary_catalog_label();
@@ -587,6 +599,13 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
             config::redact_password(app_config.storage.connection_config()),
             crate::dev_credentials::describe(&dev_creds),
         );
+        if ignore_clock_skew {
+            tracing::warn!(
+                "{} is set: the 15-minute X-Amz-Date window is off, so a captured \
+                 signed request can be replayed at any time.",
+                crate::dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+            );
+        }
         if let Some(ignored) = crate::dev_credentials::ignored_aws_env_key(&dev_creds) {
             let alternative = if crate::dev_credentials::example_pair_active(&dev_creds) {
                 "or sign with the built-in example pair"
@@ -659,7 +678,8 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         )
     });
     let auth: Arc<dyn extenddb_auth::AuthProvider> = Arc::new(
-        extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone()),
+        extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone())
+            .with_ignore_clock_skew(ignore_clock_skew),
     );
 
     // Phase 3: Build the authorization cache.
