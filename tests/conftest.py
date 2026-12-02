@@ -13,6 +13,7 @@ REQ-TEST-002, REQ-TEST-003
 
 from __future__ import annotations
 
+import functools
 import os
 import ssl
 import sys
@@ -304,6 +305,45 @@ def call_with_handshake_retry(fn, *args, attempts: int = 4, **kwargs):
                 raise
             sys.stdout.write(f"retrying after a TLS handshake failure: {e!r}\n")
             time.sleep(0.05 * (attempt + 1))
+
+
+class HandshakeRetryClient:
+    """Wraps a boto3 client so that each operation goes through
+    `call_with_handshake_retry`.
+
+    The client must be built with `retries={"total_max_attempts": 1, ...}`.
+    On a client that retries by itself, an earlier attempt can send the request
+    before a later handshake fails, and the retry here would send it again, so
+    the constructor refuses such a client.
+
+    Only an `SSLError` raised in a TLS handshake is retried. That includes an
+    EOF that ends the handshake (`UNEXPECTED_EOF_WHILE_READING`), because no
+    request bytes were sent. Every other error, and every error after the
+    request was sent, is raised at once. Attributes that are not callable (`exceptions`,
+    `meta`) pass through unchanged. `get_paginator` and `get_waiter` are
+    wrapped like an operation, but the paginator or waiter they return calls
+    the bare client, so its requests are not retried."""
+
+    def __init__(self, client, attempts: int = 4):
+        retries = client.meta.config.retries or {}
+        if retries.get("total_max_attempts") != 1:
+            raise ValueError(
+                "HandshakeRetryClient needs a client built with "
+                f'retries={{"total_max_attempts": 1}}, got {retries!r}'
+            )
+        self._client = client
+        self._attempts = attempts
+
+    def __getattr__(self, name):
+        # Called only for names not found on the wrapper. Without this check a
+        # copy or a pickle, which reads attributes before __init__ ran, would
+        # recurse on self._client.
+        if name == "_client" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
+        attr = getattr(self._client, name)
+        if not callable(attr):
+            return attr
+        return functools.partial(call_with_handshake_retry, attr, attempts=self._attempts)
 
 
 # Shared CLI/lifecycle fixture (used by lifecycle + GSI-queue integration tests).
