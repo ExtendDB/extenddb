@@ -1,10 +1,12 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
+mod key_size;
 pub mod number;
 pub mod restorable_item;
 pub mod vector_item;
 pub mod warm_throughput;
 
+pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
@@ -75,33 +77,68 @@ pub fn validate_table_name_chars(name: &str) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
-/// Validate an index name per `DynamoDB` rules: 3–255 chars, `[a-zA-Z0-9_.-]+`.
+/// The service model's constraints on a name member, `min` to `max`
+/// characters of the table-name alphabet, with the service's texts, the
+/// length clause first. DynamoDB lists the two clauses of an index name in
+/// either order.
 ///
-/// Same character rules as table names. Defense-in-depth: prevents SQL injection
-/// via index names that are interpolated into DDL identifiers in storage-postgres.
+/// The length is counted in characters (Unicode scalar values). DynamoDB
+/// counts an index name this way: it refuses two U+1F600 as shorter than 3
+/// and accepts the length of 128 of them (measured in us-east-1 on
+/// 2026-11-14).
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` if the name is too short, too long, or contains
-/// invalid characters.
-pub fn validate_index_name(name: &str) -> Result<(), DynamoDbError> {
-    if name.len() < 3 || name.len() > 255 {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{name}' at 'indexName' failed to satisfy constraint: \
-             Member must have length greater than or equal to 3 and less than or equal to 255"
-        )));
+/// `ValidationException` with one clause per failed constraint.
+pub fn validate_name_member(
+    value: &str,
+    path: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
+    let length = value.chars().count();
+    let too_short = format!("Member must have length greater than or equal to {min}");
+    let too_long = format!("Member must have length less than or equal to {max}");
+    let mut failed = Vec::new();
+    if length < min {
+        failed.push((value, path, too_short.as_str()));
+    } else if length > max {
+        failed.push((value, path, too_long.as_str()));
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
-    {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{name}' at 'indexName' failed to satisfy constraint: \
-             Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
-        )));
+    if validate_table_name_chars(value).is_err() {
+        failed.push((
+            value,
+            path,
+            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ));
     }
-    Ok(())
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        crate::error::validation_errors(&failed),
+    ))
 }
+
+/// Validate an index name: 3 to 255 characters of `[a-zA-Z0-9_.-]`. Each
+/// failed constraint is reported at `location`, the member path of the name
+/// (`globalSecondaryIndexes.<n>.member.indexName`, 1-based), as DynamoDB
+/// reports it for the GSI, LSI and vector index members of CreateTable and
+/// UpdateTable (measured in us-east-1 on 2026-11-06, 2026-11-14 and
+/// 2026-11-18).
+///
+/// Defense-in-depth: prevents SQL injection via index names that are
+/// interpolated into DDL identifiers in storage-postgres. A name that passes
+/// is ASCII, so its length in bytes is its length in characters.
+///
+/// # Errors
+///
+/// `ValidationException` from [`validate_name_member`].
+pub fn validate_index_name(name: &str, location: &str) -> Result<(), DynamoDbError> {
+    validate_name_member(name, location, (3, 255))
+}
+
+#[cfg(test)]
+mod index_name_tests;
 
 /// Validate a `CreateTable` request.
 ///
@@ -441,7 +478,7 @@ fn validate_one_vector_index(
              Member must not be null"
         )));
     }
-    validate_index_name(&vi.index_name)?;
+    validate_index_name(&vi.index_name, &format!("{member_path}.indexName"))?;
     validate_search_schema_shape(vi.search_schema.as_deref())?;
     // The two bounds are reported by DIFFERENT layers with different messages.
     // Dimensions below 1 never reaches the semantic check on the service: the
@@ -581,7 +618,13 @@ pub fn validate_vector_index_updates(
             validate_vector_index_attribute_definitions(create, attribute_definitions)?;
         }
         if let Some(delete) = update.delete.as_ref() {
-            validate_index_name(&delete.index_name)?;
+            validate_index_name(
+                &delete.index_name,
+                &format!(
+                    "vectorIndexUpdates.{}.member.delete.indexName",
+                    position + 1
+                ),
+            )?;
         }
     }
     // One online index action per call, enforced with the online-index
@@ -823,8 +866,11 @@ fn validate_gsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbErro
     let Some(gsis) = &input.global_secondary_indexes else {
         return Ok(());
     };
-    for gsi in gsis {
-        validate_index_name(&gsi.index_name)?;
+    for (position, gsi) in gsis.iter().enumerate() {
+        validate_index_name(
+            &gsi.index_name,
+            &format!("globalSecondaryIndexes.{}.member.indexName", position + 1),
+        )?;
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: No defined key schema for index: {}",
@@ -854,8 +900,11 @@ fn validate_lsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbErro
         return Ok(());
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
-    for lsi in lsis {
-        validate_index_name(&lsi.index_name)?;
+    for (position, lsi) in lsis.iter().enumerate() {
+        validate_index_name(
+            &lsi.index_name,
+            &format!("localSecondaryIndexes.{}.member.indexName", position + 1),
+        )?;
         if lsi.key_schema.len() > MAX_KEY_SCHEMA_LEN {
             return Err(key_schema_too_long(&lsi.key_schema, MAX_KEY_SCHEMA_LEN));
         }
@@ -1240,6 +1289,11 @@ pub enum AttributeNameRequestForm {
     /// A `PutRequest` of a `BatchWriteItem` request. It carries no
     /// expression maps.
     BatchRequest,
+    /// A `SearchVectors` request: `Attribute name is too large, must be less
+    /// than 65536 bytes for key #n`, without the `1 validation error
+    /// detected: ` prefix (measured on DynamoDB 2026-11-24). Its callers pass
+    /// no `ExpressionAttributeValues`.
+    SearchRequest,
 }
 
 /// Validate that no attribute name exceeds the maximum allowed size (REQ-LIM-004).
@@ -1289,7 +1343,10 @@ pub fn validate_expression_attribute_name_sizes(
     limits: &LimitsConfig,
     form: AttributeNameRequestForm,
 ) -> Result<(), DynamoDbError> {
-    if form == AttributeNameRequestForm::SingleItem {
+    if matches!(
+        form,
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest
+    ) {
         check_expression_attribute_names(names, limits, form)?;
         check_expression_attribute_values(values, limits, form)
     } else {
@@ -1385,9 +1442,9 @@ fn attribute_name_too_large(limits: &LimitsConfig, form: AttributeNameRequestFor
     );
     match form {
         AttributeNameRequestForm::SingleItem => format!("1 validation error detected: {sentence}"),
-        AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
-            sentence
-        }
+        AttributeNameRequestForm::TransactionMember
+        | AttributeNameRequestForm::BatchRequest
+        | AttributeNameRequestForm::SearchRequest => sentence,
     }
 }
 
@@ -1402,7 +1459,9 @@ fn expression_attribute_name_too_large(
 ) -> String {
     let refusal = attribute_name_too_large(limits, form);
     match form {
-        AttributeNameRequestForm::SingleItem => format!("{refusal} for key {placeholder}"),
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest => {
+            format!("{refusal} for key {placeholder}")
+        }
         AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
             format!("{map} contains invalid value: {refusal} for key {placeholder}")
         }
@@ -2156,39 +2215,18 @@ fn check_key_size(
     value: &AttributeValue,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let size = key_value_byte_size(value);
+    let size = key_size::key_value_byte_size(value);
     let max_size = match ks.key_type {
         KeyType::Hash => limits.max_partition_key_size_bytes,
         KeyType::Range => limits.max_sort_key_size_bytes,
     };
     if size > max_size {
-        let msg = match ks.key_type {
-            KeyType::Hash => format!(
-                "One or more parameter values were invalid: \
-                 Size of hashkey has exceeded the maximum size limit of{max_size} bytes"
-            ),
-            KeyType::Range => format!(
-                "One or more parameter values were invalid: \
-                 Aggregated size of all range keys has exceeded the size limit of {max_size} bytes"
-            ),
-        };
-        return Err(DynamoDbError::ValidationException(msg));
+        return Err(match ks.key_type {
+            KeyType::Hash => key_size::hash_key_too_large(max_size),
+            KeyType::Range => key_size::range_keys_too_large(max_size),
+        });
     }
     Ok(())
-}
-
-/// Get the byte size of a key attribute value.
-///
-/// For `N` keys this uses the digit-string length. Amazon DynamoDB caps a
-/// number at 38 significant digits, so the string length is always far below
-/// the key-size limit and the proxy is exact for the rejection decision.
-fn key_value_byte_size(value: &AttributeValue) -> usize {
-    match value {
-        AttributeValue::S(s) => s.len(),
-        AttributeValue::N(n) => n.len(),
-        AttributeValue::B(b) => b.len(),
-        _ => 0,
-    }
 }
 
 /// Validate that an item does not exceed the maximum allowed size.
