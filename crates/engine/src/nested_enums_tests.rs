@@ -286,7 +286,11 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             update(json!({"TableName": "ab", "TableClass": "BOGUS"})),
             Some(format!(
                 "{ONE}{}",
-                clause("ab", "tableName", "Member must have length greater than or equal to 3")
+                clause(
+                    "ab",
+                    "tableName",
+                    "Member must have length greater than or equal to 3"
+                )
             )),
         ),
         (
@@ -505,25 +509,32 @@ async fn refused_enum_members() {
 }
 
 /// The table stores an Enabled written as a string as the boolean the checks
-/// read, so DescribeTable reports the same encryption. Another string gets
-/// the service's text.
+/// read, so CreateTable and DescribeTable report the same encryption. Another
+/// string gets the service's text.
 #[tokio::test]
 async fn sse_enabled_string_is_stored_as_read() {
     let dir = tempfile::TempDir::new().unwrap();
     let ctx = crate::test_context::catalog_context(&dir).await;
     for (name, spec, sse_type) in [
-        ("sse-true", json!({"Enabled": "TRUE", "SSEType": "KMS"}), Some("KMS")),
+        (
+            "sse-true",
+            json!({"Enabled": "TRUE", "SSEType": "KMS"}),
+            Some("KMS"),
+        ),
         ("sse-no", json!({"Enabled": "no"}), None),
     ] {
         let (operation, mut body) = sse(spec);
         body["TableName"] = json!(name);
-        dispatch(operation, body, &ctx, "").await.expect("CreateTable");
+        let created = dispatch(operation, body, &ctx, "")
+            .await
+            .expect("CreateTable");
         let table = dispatch("DescribeTable", json!({"TableName": name}), &ctx, "")
             .await
-            .expect("DescribeTable")
-            .body;
-        let described = table["Table"]["SSEDescription"].get("SSEType");
-        assert_eq!(described.and_then(Value::as_str), sse_type, "{table}");
+            .expect("DescribeTable");
+        for described in [&created.body["TableDescription"], &table.body["Table"]] {
+            let sse = described["SSEDescription"].get("SSEType");
+            assert_eq!(sse.and_then(Value::as_str), sse_type, "{described}");
+        }
     }
     let (operation, body) = sse(json!({"Enabled": "on", "SSEType": "KMS"}));
     match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
