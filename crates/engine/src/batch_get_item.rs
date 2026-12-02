@@ -39,7 +39,8 @@ pub async fn handle_batch_get_item(
     // Validate the table and key counts: RequestItems not empty, at most 100
     // tables, at most 100 keys per table and in total, at least one key per
     // table. The server runs the same checks before authorization. Then
-    // refuse a table value with no Keys list, so every table below has one.
+    // refuse a table value with no Keys list, so every table below has one
+    // and the reads of `keys` below never take their empty default.
     request_limits::check_batch_get(&input)?;
 
     // Reject mixing expression and non-expression parameters anywhere in the

@@ -19,8 +19,10 @@
 //! item with several, so a transaction reads at most 400 tables (100 items, four
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
 //! [`check_batch_counts`] and
-//! [`check_transact_count`], so they apply the checks in one order and return
-//! the same text.
+//! [`check_transact_count`], so they apply the count checks in one order and
+//! return the same count refusal. Only the `BatchGetItem` handler refuses a
+//! table value with no `Keys` ([`check_batch_get`]), so that refusal comes
+//! after authorization.
 
 use std::collections::HashMap;
 
@@ -225,8 +227,10 @@ pub(crate) fn check_batch_counts(
 
 /// Check a parsed `BatchGetItem`: [`check_batch_counts`], then each table
 /// value with no `Keys` or a null one. The service names each such table in
-/// one refusal, in table name order, not the order of the request (measured
-/// 2026-11-20 and 2026-11-21).
+/// one refusal. It gave the same names the same order on each send, and that
+/// order was neither the name order nor the order of the request (measured
+/// 2026-11-25 and 2026-12-02). This check lists them in name order, at most
+/// [`MAX_PARTS`] of them.
 ///
 /// # Errors
 ///
@@ -778,8 +782,15 @@ mod tests {
 
     #[test]
     fn batch_get_tables_without_keys() {
-        // The service's answers, measured 2026-11-20 for rows 0 to 2 and
-        // 2026-11-21 for the rest. Rows 6 and 7 compare the type only.
+        // The service's clauses, measured 2026-11-20 for rows 0 to 2,
+        // 2026-11-21 for rows 3 to 8, 2026-11-25 for rows 4 and 6, and
+        // 2026-11-25 and 2026-12-02 for rows 5 and 9 to 11. Rows 3 to 5 and 9
+        // list the tables in name order, which is this server's order. The
+        // service lists the same clauses in an order of its own, and in row 9
+        // any 10 of the 11. Rows 6 and 7 compare the type only. Rows 10 and 11
+        // pin this server's answer beside a count fault, which has the
+        // service's type only: the service adds the null clause to the count
+        // clause in row 10 and answers it alone in row 11.
         let null = |t: &str| {
             format!(
                 "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: Member must not be null"
@@ -790,7 +801,11 @@ mod tests {
             |a: &str, b: &str| format!("2 validation errors detected: {}; {}", null(a), null(b));
         let get = |items: Value| json!({ "RequestItems": items });
         let keys = || json!({"Keys": [{"pk": {"S": "a"}}]});
+        let n_keys = |n: usize| json!({"Keys": vec![json!({"pk": {"S": "a"}}); n]});
         let ser = || "SerializationException".to_owned();
+        let eleven: serde_json::Map<String, Value> =
+            names(11).into_iter().map(|t| (t, json!({}))).collect();
+        let ten: Vec<String> = names(10).iter().map(|t| null(t)).collect();
         let cases = [
             (get(json!({"t000": keys(), "t001": {}})), one(null("t001"))),
             (
@@ -825,6 +840,20 @@ mod tests {
                 one(
                     "Value at 'RequestItems.t000.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned(),
                 ),
+            ),
+            (
+                get(Value::Object(eleven)),
+                format!("10 validation errors detected: {}", ten.join("; ")),
+            ),
+            (
+                get(json!({"t000": {}, "t001": {"Keys": []}})),
+                one(
+                    "Value at 'RequestItems.t001.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned(),
+                ),
+            ),
+            (
+                get(json!({"t000": n_keys(60), "t001": n_keys(41), "t002": {}})),
+                "Too many items requested for the BatchGetItem call".to_owned(),
             ),
         ];
         let failed: Vec<String> = cases
