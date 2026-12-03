@@ -2507,9 +2507,12 @@ def caller_account(dynamodb_client) -> str:
 # on 25 Nov 2026 with RestoreTableFromBackup for the us-west-2, aws-cn and
 # 300-character rows, `arn:aws` and the caller's `a b` segment, and with
 # DeleteBackup for the us-west-2 row, the caller's `a b` segment and the
-# empty resource. Each row is sent to the three operations, which answered
-# alike on every row measured on more than one. `{own}` is the caller's
-# account; no backup exists.
+# empty resource. The two rows with whitespace were measured on the three
+# operations on 3 Dec 2026: the account is read as sent, so a leading space
+# is the shape's answer and a resource of only a newline is not empty. Each
+# row is sent to the three operations, which answered alike on every row
+# measured on more than one. `{own}` is the caller's account; no backup
+# exists.
 _DENIED = ("AccessDeniedException", "Access is denied")
 _INVALID_ARN = ("ValidationException", "Invalid Backup ARN")
 _BACKUP_ARN_ACCOUNT_ROWS = [
@@ -2533,6 +2536,8 @@ _BACKUP_ARN_ACCOUNT_ROWS = [
     ("arn:aws", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:000000000000", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:000000000000:", _INVALID_ARN),
+    ("arn:aws:dynamodb:us-east-1:000000000000:\n", _DENIED),
+    (" arn:aws:dynamodb:us-east-1:000000000000:x", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:{own}:table/restore-arnacct-music", _INVALID_ARN),
 ]
 

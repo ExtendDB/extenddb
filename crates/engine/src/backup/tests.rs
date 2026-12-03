@@ -4443,6 +4443,14 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
             "arn:aws-cn:dynamodb:cn-north-1:000000000000:x".to_owned(),
             DENIED,
         ),
+        // The account is read as sent: a leading space is the shape's
+        // answer, and a resource of only a newline is not empty (measured on
+        // 3 Dec 2026 on the three operations).
+        (
+            format!(" arn:aws:dynamodb:{REGION}:000000000000:x"),
+            INVALID,
+        ),
+        (format!("arn:aws:dynamodb:{REGION}:000000000000:\n"), DENIED),
         // A table segment outside the pattern, or of 300 characters, in
         // another account (measured on 22 Nov 2026 on the three operations);
         // the caller's own with the same segment is the shape's answer.
