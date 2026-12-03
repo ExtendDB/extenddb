@@ -3256,7 +3256,7 @@ impl RestoreEngine for Fake {
             pass(gate.as_deref()).await;
             // Take one error from the budget, if any is left: a
             // compare-exchange loop, since `fetch_update` is deprecated on
-            // current stable and its replacement is unstable on 1.91.1.
+            // current stable and its replacement is unstable on 1.94.0.
             let mut left = self.count_errors.load(std::sync::atomic::Ordering::Acquire);
             while let Some(next) = left.checked_sub(1) {
                 match self.count_errors.compare_exchange(
@@ -11995,7 +11995,7 @@ fn music_table() -> TableDescription {
         ],
         attribute_definitions: vec![attr("Artist"), attr("SongTitle"), attr("Genre")],
         table_status: TableStatus::Active,
-        creation_date_time: 1_757_400_000.0,
+        creation_date_time: Some(1_757_400_000.0),
         table_size_bytes: 123_456,
         item_count: 100_000,
         table_arn: source_arn(),

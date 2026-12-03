@@ -673,7 +673,9 @@ impl CassandraEngine {
             key_schema: input.key_schema,
             attribute_definitions: input.attribute_definitions,
             table_status: response_status,
-            creation_date_time: crate::cassandra_util::millis_to_seconds_f64(creation_timestamp),
+            creation_date_time: Some(crate::cassandra_util::millis_to_seconds_f64(
+                creation_timestamp,
+            )),
             table_size_bytes: 0,
             item_count: 0,
             table_arn,

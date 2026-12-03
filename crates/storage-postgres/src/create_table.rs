@@ -758,7 +758,7 @@ impl PostgresEngine {
             key_schema: input.key_schema,
             attribute_definitions: input.attribute_definitions,
             table_status: response_status,
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: 0,
             item_count: 0,
             table_arn,

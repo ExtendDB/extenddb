@@ -17,6 +17,7 @@ pub mod config;
 mod credential_store;
 mod data;
 mod data_engine;
+mod error_class;
 #[cfg(test)]
 mod gsi_backfill_live_tests;
 mod gsi_backfill_phase;
