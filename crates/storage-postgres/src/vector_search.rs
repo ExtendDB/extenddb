@@ -301,16 +301,22 @@ impl VectorSearchEngine for PostgresEngine {
                 .collect::<Vec<_>>()
                 .join(", ");
 
+            // The stored item carries the same escape as every other item_data
+            // column, so the filter's attribute name and value must be compared
+            // in stored form.
+            let filters = filters
+                .iter()
+                .map(|(name, value)| {
+                    let value_json = crate::catalog_json::to_catalog_json(value)?.to_string();
+                    Ok((
+                        extenddb_storage::util::escape_control(name).into_owned(),
+                        value_json,
+                    ))
+                })
+                .collect::<Result<Vec<_>, StorageError>>()?;
+
             let score = score_expression(function, 4);
             if let Some(condition) = &item_filter {
-                let filters = filters
-                    .iter()
-                    .map(|(name, value)| {
-                        serde_json::to_string(value)
-                            .map(|json| (name.clone(), json))
-                            .map_err(|e| StorageError::Internal(format!("filter value: {e}")))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
                 let statement = crate::vector_search_filtered::ScanStatement {
                     score,
                     from: format!("FROM {vec_table} WHERE part = $2{predicates}"),
@@ -356,14 +362,8 @@ impl VectorSearchEngine for PostgresEngine {
                     .bind(partition.into_bytes())
                     .bind(top_k)
                     .bind(query_norm);
-            // The stored item carries the same escape as every other item_data
-            // column, so the filter's attribute name and value must be compared
-            // in stored form.
-            for (name, value) in &filters {
-                let value_json = crate::catalog_json::to_catalog_json(value)?.to_string();
-                query = query
-                    .bind(extenddb_storage::util::escape_control(name).into_owned())
-                    .bind(value_json);
+            for (name, value_json) in filters {
+                query = query.bind(name).bind(value_json);
             }
 
             let rows = query
