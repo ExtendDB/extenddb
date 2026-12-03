@@ -3770,7 +3770,7 @@ impl TableEngine for BigtableEngine {
                 key_schema: input.key_schema,
                 attribute_definitions: input.attribute_definitions,
                 table_status: TableStatus::Active,
-                creation_date_time,
+                creation_date_time: Some(creation_date_time),
                 table_size_bytes: 0,
                 item_count: 0,
                 table_arn,
