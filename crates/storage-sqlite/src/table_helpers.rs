@@ -123,6 +123,17 @@ fn parse_json<T: serde::de::DeserializeOwned>(s: &str, ctx: &str) -> Result<T, S
     serde_json::from_str(s).map_err(|e| StorageError::Internal(format!("{ctx}: {e}")))
 }
 
+/// A stored `status_transition_at`. A value that does not parse is an error,
+/// as an unknown `table_status` is, and not a table outside an UPDATING window.
+pub(crate) fn parse_transition_at(
+    value: Option<&str>,
+) -> Result<Option<time::OffsetDateTime>, StorageError> {
+    value
+        .map(parse_timestamp)
+        .transpose()
+        .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))
+}
+
 /// A GSI's stored `provisioned_throughput`. Written as a
 /// `ProvisionedThroughputDescription`; earlier builds stored the request's
 /// `ProvisionedThroughput` (no `NumberOfDecreasesToday`) for a GSI added by
@@ -288,15 +299,9 @@ impl SqliteEngine {
                 )));
             }
         };
-        let transition_at = row
-            .status_transition_at
-            .as_deref()
-            .map(parse_timestamp)
-            .transpose()
-            .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))?;
         let table_status = reported_status(
             stored_status,
-            transition_at,
+            parse_transition_at(row.status_transition_at.as_deref())?,
             time::OffsetDateTime::now_utc(),
         );
 
@@ -491,9 +496,8 @@ mod stored_value_tests {
 
     const ACCOUNT: &str = "000000000000";
 
-    /// An engine with table `t`, PROVISIONED 5/5 and ACTIVE, whose catalog
-    /// row then holds `value` in `column`.
-    async fn table_with(column: &str, value: &str) -> SqliteEngine {
+    /// An engine with account `ACCOUNT` and no control-plane delay.
+    async fn engine() -> SqliteEngine {
         let engine = SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
             .await
             .expect("engine");
@@ -510,6 +514,13 @@ mod stored_value_tests {
             .execute(&engine.pool)
             .await
             .expect("account");
+        engine
+    }
+
+    /// An engine with table `t`, PROVISIONED 5/5 and ACTIVE, whose catalog
+    /// row then holds `value` in `column`.
+    async fn table_with(column: &str, value: &str) -> SqliteEngine {
+        let engine = engine().await;
         let input = serde_json::from_value(json!({
             "TableName": "t",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
@@ -551,5 +562,26 @@ mod stored_value_tests {
                 if m == "Parse status_transition_at: the 'year' component could not be parsed"),
             "{err:?}"
         );
+    }
+
+    /// The UPDATING window checks every backend runs
+    /// (`extenddb_storage::update_window_conformance`).
+    #[tokio::test]
+    async fn update_table_opens_one_window_for_changes_sent_together() {
+        let engine = engine().await;
+        let pool = engine.pool.clone();
+        let set_delay = move |value: &'static str| -> futures::future::BoxFuture<'static, ()> {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "UPDATE settings SET value = ? WHERE key = 'control_plane_delay_seconds'",
+                )
+                .bind(value)
+                .execute(&pool)
+                .await
+                .expect("delay");
+            })
+        };
+        extenddb_storage::update_window_conformance::run(&engine, ACCOUNT, "w", &set_delay).await;
     }
 }

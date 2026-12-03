@@ -8,8 +8,8 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    building_refuses, effective_attribute_definitions, enters_updating,
-    warm_throughput_record_for_create,
+    StoredCapacity, answer_status, building_refuses, capacity_change_in_window, changes_capacity,
+    effective_attribute_definitions, enters_updating, warm_throughput_record_for_create,
 };
 
 use crate::PostgresEngine;
@@ -118,14 +118,22 @@ impl PostgresEngine {
         // later check that needs it, matching the SQLite backend. Re-querying it
         // per check cost extra round trips and, because the row is already
         // locked, could never return a different answer.
+        // `in_window` compares `status_transition_at` with the clock that
+        // wrote it, under the lock that a concurrent change waits for.
+        #[allow(clippy::type_complexity)]
         let row: Option<(
             String,
             String,
             serde_json::Value,
             serde_json::Value,
             Option<String>,
+            Option<serde_json::Value>,
+            Option<String>,
+            Option<bool>,
         )> = sqlx::query_as(
-            "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
+            "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
+             provisioned_throughput, table_class, status_transition_at > NOW() AS in_window \
+             FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
         )
         .bind(account_id)
         .bind(&input.table_name)
@@ -133,8 +141,16 @@ impl PostgresEngine {
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let (status, table_id, ks_json, ad_json, stored_billing_mode) =
-            row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+        let (
+            status,
+            table_id,
+            ks_json,
+            ad_json,
+            stored_billing_mode,
+            stored_throughput,
+            stored_table_class,
+            in_window,
+        ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if status != "ACTIVE" {
             return Err(StorageError::TableNotActive(input.table_name.clone()));
         }
@@ -244,6 +260,19 @@ impl PostgresEngine {
             }
         }
 
+        let current_pt =
+            stored_throughput.unwrap_or(serde_json::Value::Object(serde_json::Map::default()));
+        let current_rcu = current_pt
+            .get("ReadCapacityUnits")
+            .or_else(|| current_pt.get("read_capacity_units"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let current_wcu = current_pt
+            .get("WriteCapacityUnits")
+            .or_else(|| current_pt.get("write_capacity_units"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+
         // No-op rejection: setting same billing mode to PROVISIONED with same
         // throughput values is rejected by DynamoDB. This check runs under the
         // FOR UPDATE lock to eliminate the TOCTOU race that existed when the
@@ -251,48 +280,35 @@ impl PostgresEngine {
         if matches!(input.billing_mode, Some(BillingMode::Provisioned))
             && let Some(ref pt) = input.provisioned_throughput
         {
-            let current_row: Option<(Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
-                "SELECT billing_mode, provisioned_throughput FROM tables \
-                     WHERE account_id = $1 AND table_name = $2",
-            )
-            .bind(account_id)
-            .bind(&input.table_name)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-            if let Some((current_bm, current_pt_opt)) = current_row {
-                let current_pt =
-                    current_pt_opt.unwrap_or(serde_json::Value::Object(serde_json::Map::default()));
-                let is_provisioned =
-                    current_bm.as_deref() == Some("PROVISIONED") || current_bm.is_none();
-                let current_rcu = current_pt
-                    .get("ReadCapacityUnits")
-                    .or_else(|| current_pt.get("read_capacity_units"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-                let current_wcu = current_pt
-                    .get("WriteCapacityUnits")
-                    .or_else(|| current_pt.get("write_capacity_units"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-
-                if is_provisioned
-                    && current_rcu == pt.read_capacity_units
-                    && current_wcu == pt.write_capacity_units
-                {
-                    return Err(StorageError::NoOpUpdate(format!(
-                        "The provisioned throughput for the table will not change. \
-                             The requested value equals the current value. \
-                             Current ReadCapacityUnits provisioned for the table: {}. \
-                             Requested ReadCapacityUnits: {}. \
-                             Current WriteCapacityUnits provisioned for the table: {}. \
-                             Requested WriteCapacityUnits: {}.",
-                        current_rcu, pt.read_capacity_units, current_wcu, pt.write_capacity_units
-                    )));
-                }
+            let is_provisioned = stored_billing_mode.as_deref() == Some("PROVISIONED")
+                || stored_billing_mode.is_none();
+            if is_provisioned
+                && current_rcu == pt.read_capacity_units
+                && current_wcu == pt.write_capacity_units
+            {
+                return Err(StorageError::NoOpUpdate(format!(
+                    "The provisioned throughput for the table will not change. \
+                         The requested value equals the current value. \
+                         Current ReadCapacityUnits provisioned for the table: {}. \
+                         Requested ReadCapacityUnits: {}. \
+                         Current WriteCapacityUnits provisioned for the table: {}. \
+                         Requested WriteCapacityUnits: {}.",
+                    current_rcu, pt.read_capacity_units, current_wcu, pt.write_capacity_units
+                )));
             }
         }
+
+        // Of capacity changes sent at the same moment, the first to take the
+        // row lock opens the window and the others read it here.
+        let stored = StoredCapacity {
+            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            units: (current_rcu, current_wcu),
+            table_class: stored_table_class.as_deref(),
+        };
+        if in_window == Some(true) && changes_capacity(&input, &stored) {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        let opens_window = enters_updating(&input, &stored);
 
         // Apply billing mode change.
         if let Some(bm) = &input.billing_mode {
@@ -380,7 +396,7 @@ impl PostgresEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
-        if enters_updating(&input) {
+        if opens_window {
             let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
             if delay_secs > 0.0 {
                 sqlx::query(
@@ -1064,8 +1080,11 @@ impl PostgresEngine {
         self.restart_created_gsi_warm_throughput(&table_id, &created_warm)
             .await?;
 
-        self.build_table_description(account_id, &input.table_name)
-            .await
+        let mut desc = self
+            .build_table_description(account_id, &input.table_name)
+            .await?;
+        answer_status(&mut desc, opens_window);
+        Ok(desc)
     }
 
     /// Create a vector index's data table and start its backfill.

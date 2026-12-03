@@ -250,6 +250,38 @@ async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() 
     }
 }
 
+/// Of capacity changes sent at the same moment, one applies and the others
+/// get the IOPS sentence: the backend decides in the write that opens the
+/// window, not from a status the engine read before it.
+#[tokio::test]
+async fn one_of_the_capacity_changes_sent_together_applies() {
+    let (ctx, settings) = context().await;
+    create(&ctx, "tbl", &provisioned_5()).await;
+    set_delay(&settings, "3600").await;
+    let answers = futures::future::join_all((6..14).map(|units| {
+        let members = json!({"ProvisionedThroughput":
+            {"ReadCapacityUnits": units, "WriteCapacityUnits": units}});
+        let ctx = &ctx;
+        async move { update(ctx, "tbl", &members).await }
+    }))
+    .await;
+    let iops = "Attempt to change a resource which is still in use: Table IOPS are currently \
+                being updated. Table: tbl";
+    for answer in &answers {
+        if let Err(err) = answer {
+            assert!(
+                matches!(err, DynamoDbError::ResourceInUseException(m) if m == iops),
+                "{err:?}"
+            );
+        }
+    }
+    assert_eq!(
+        answers.iter().filter(|a| a.is_ok()).count(),
+        1,
+        "{answers:?}"
+    );
+}
+
 /// With no control-plane delay the change applies at once and the response
 /// says ACTIVE, as CreateTable answers ACTIVE at once then.
 #[tokio::test]

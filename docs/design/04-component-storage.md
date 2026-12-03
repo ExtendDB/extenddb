@@ -643,10 +643,13 @@ This prevents concurrent DDL operations on the same table.
 
 `UpdateTable` keeps `table_status` `ACTIVE`. A `ProvisionedThroughput`, `BillingMode`, `TableClass` or
 `StreamSpecification` change writes now plus `control_plane_delay_seconds` to `status_transition_at`, and
-`reported_status` (`crates/storage/src/util/mod.rs`) reports `UPDATING` until that instant. In that time the engine
-refuses another `ProvisionedThroughput` or `BillingMode` change with `ResourceInUseException`, and the table serves
-every other request as an `ACTIVE` table does. The engine reads the status before the backend writes the change, so two
-such changes sent at the same moment can both apply.
+`reported_status` (`crates/storage/src/util/mod.rs`) reports `UPDATING` until that instant. A member equal to the
+stored value is no change and writes nothing there (`enters_updating`). In that time the backend refuses another
+change of the units or the billing mode (`changes_capacity`) with `capacity_change_in_window`, which the engine answers
+as `ResourceInUseException`. The backend decides this in the write that would open the window: under the row lock on
+PostgreSQL, in the write transaction on SQLite, and on Cassandra and MongoDB with a condition on the
+`status_transition_at` value that the request read. So of such changes sent at the same moment, one applies. The table
+serves every other request as an `ACTIVE` table does.
 
 ### 6.1.1 Async Control Plane Transitions (Phase 1c)
 

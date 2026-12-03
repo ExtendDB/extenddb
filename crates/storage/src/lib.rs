@@ -54,6 +54,9 @@ pub mod stream_lineage;
 #[cfg(feature = "test-hooks")]
 pub mod test_pause;
 pub mod transact;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod update_window_conformance;
 pub mod vector_catalog;
 pub mod vector_filter;
 pub mod vector_lifecycle;

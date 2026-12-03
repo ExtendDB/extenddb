@@ -18,6 +18,7 @@ use extenddb_core::types::{
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
+    StoredCapacity, answer_status, capacity_change_in_window, changes_capacity,
     effective_attribute_definitions, enters_updating, index_arn, merge_attribute_definitions,
     reported_status, sk_info, stream_arn, table_arn,
 };
@@ -947,8 +948,34 @@ impl MongoEngine {
         // write is refused there. The index inserts, the index collection
         // creation and the stream shard creation are not conditioned on the
         // table's status; only this first check guards them.
-        self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+        let table_doc = self
+            .require_active_table(&tables_coll, &table_filter, &input.table_name)
             .await?;
+        // A capacity change is refused inside a window it reads here, and its
+        // write below matches only the `status_transition_at` it read, so of
+        // changes sent at the same moment one applies.
+        let stored_units = table_doc
+            .get("provisioned_throughput")
+            .and_then(|b| {
+                bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(b.clone()).ok()
+            })
+            .map_or((0, 0), |pt| {
+                (pt.read_capacity_units, pt.write_capacity_units)
+            });
+        let stored = StoredCapacity {
+            pay_per_request: table_doc.get_str("billing_mode").ok() == Some("PAY_PER_REQUEST"),
+            units: stored_units,
+            table_class: table_doc.get_str("table_class").ok(),
+        };
+        let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
+        let capacity_change = changes_capacity(&input, &stored);
+        if capacity_change
+            && reported_status(TableStatus::Active, transition_read, bson::DateTime::now())
+                == TableStatus::Updating
+        {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        let opens_window = enters_updating(&input, &stored);
 
         // Reject ProvisionedThroughput when the effective billing mode is
         // PAY_PER_REQUEST. The effective mode is the requested billing_mode
@@ -1050,7 +1077,7 @@ impl MongoEngine {
             }
         }
 
-        if enters_updating(&input) {
+        if opens_window {
             let delay_secs = self.control_plane_delay_seconds().await;
             if delay_secs > 0.0 {
                 let at = bson::DateTime::now().timestamp_millis() + (delay_secs * 1000.0) as i64;
@@ -1061,6 +1088,12 @@ impl MongoEngine {
         if !update_doc.is_empty() {
             let mut filter = active_table_filter(&table_filter);
             filter.extend(stream_guard);
+            if capacity_change {
+                filter.insert(
+                    "status_transition_at",
+                    transition_read.map_or(bson::Bson::Null, bson::Bson::DateTime),
+                );
+            }
             let result = tables_coll
                 .update_one(filter, doc! { "$set": &update_doc })
                 .await
@@ -1071,8 +1104,13 @@ impl MongoEngine {
                 // change the re-read state would still accept (a disable that
                 // overlapped an enable) is reported as not ACTIVE, the nearest
                 // of ExtendDB's answers to the service's in-progress refusal.
-                self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+                let current = self
+                    .require_active_table(&tables_coll, &table_filter, &input.table_name)
                     .await?;
+                let current_at = current.get_datetime("status_transition_at").ok().copied();
+                if capacity_change && current_at.is_some() && current_at != transition_read {
+                    return Err(capacity_change_in_window(&input.table_name));
+                }
                 if let Some(ss) = &input.stream_specification {
                     let table_doc = tables_coll
                         .find_one(doc! {
@@ -1324,8 +1362,11 @@ impl MongoEngine {
             }
         }
 
-        self.describe_table_impl(account_id, &input.table_name)
-            .await
+        let mut desc = self
+            .describe_table_impl(account_id, &input.table_name)
+            .await?;
+        answer_status(&mut desc, opens_window);
+        Ok(desc)
     }
 
     /// The error for a CreateTable or restore whose catalog insert hit the
@@ -1357,16 +1398,16 @@ impl MongoEngine {
         StorageError::TableAlreadyExists(table_name.to_owned())
     }
 
-    /// `TableNotFound` when no catalog document matches `filter`,
-    /// `TableNotActive` when one does but its `table_status` is not
-    /// `ACTIVE`. UpdateTable's guard; also used after a conditional write
-    /// matched nothing to report which of the two happened.
+    /// The table's catalog document. `TableNotFound` when no catalog document
+    /// matches `filter`, `TableNotActive` when one does but its
+    /// `table_status` is not `ACTIVE`. UpdateTable's guard; also used after a
+    /// conditional write matched nothing to report which of the two happened.
     async fn require_active_table(
         &self,
         tables_coll: &mongodb::Collection<Document>,
         filter: &Document,
         table_name: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Document, StorageError> {
         let table_doc = tables_coll
             .find_one(filter.clone())
             .await
@@ -1375,7 +1416,7 @@ impl MongoEngine {
         if table_doc.get_str("table_status").unwrap_or("ACTIVE") != "ACTIVE" {
             return Err(StorageError::TableNotActive(table_name.to_owned()));
         }
-        Ok(())
+        Ok(table_doc)
     }
 
     pub(crate) async fn table_key_info_impl(
