@@ -392,6 +392,12 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: TransactWriteItems and ExecuteTransaction count the writes to an index in ConsumedCapacity
+
+**What changed** (fixes #866). With `ReturnConsumedCapacity` set, a write transaction adds the units it writes to each global and local secondary index to `CapacityUnits` and `WriteCapacityUnits`, and under `INDEXES` lists them in `GlobalSecondaryIndexes` and `LocalSecondaryIndexes`, as DynamoDB does (measured 2026-11-05, us-east-1). Each member's index writes are rated as the same single-item write is rated by UpdateItem, PutItem and DeleteItem. For one Update that changes the key of the index `gsi` on a table with one such index, 1.1.0 answered `CapacityUnits` 2 with `Table` 2 and no index entry; 1.2.0 answers `CapacityUnits` 4, `Table` 2 and `GlobalSecondaryIndexes.gsi` 2. Two Updates on such a table under `TOTAL` answered 4 and now answer 6. The table's own units are unchanged, and a table with no index is unaffected. PostgreSQL, SQLite, MongoDB and Cassandra behave alike.
+
+**Who is affected.** Clients and billing tools that read `ConsumedCapacity` from a write transaction on a table with a secondary index see higher totals. No catalog migration or configuration change is required.
+
 ### v1.2.0: on Cassandra, a contended UpdateItem retries over a window that grows to 256 ms
 
 **What changed** (#878). On Cassandra, an UpdateItem that loses its version check to another writer on the same item, or finds the item held by another owner, sleeps a random time and tries again, up to 20 times. In 1.1.0 the sleeps were below a window that grew from 2 ms to 16 ms, 286 ms in all if every window were used. They are now below the window that PutItem and DeleteItem use, 4 ms doubling to 256 ms, 3,836 ms in all. PartiQL `UPDATE` and a TTL table take the same retries. The number of attempts, 21, does not change, and PutItem and DeleteItem, which make 9 attempts, behave as before. Two things change:

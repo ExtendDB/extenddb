@@ -403,6 +403,9 @@ pub fn transact_read_capacity<'a>(
     }
 }
 
+/// Write units per index name.
+pub type IndexUnits = std::collections::HashMap<String, f64>;
+
 /// Build a `Vec<ConsumedCapacity>` for `TransactWriteItems`, or `None` if not requested.
 ///
 /// Transactions differ from single-item/batch writes: real DynamoDB emits the
@@ -410,7 +413,7 @@ pub fn transact_read_capacity<'a>(
 #[must_use]
 pub fn transact_write_capacity<'a>(
     rcc: ReturnConsumedCapacity,
-    table_cus: impl Iterator<Item = (&'a str, f64)>,
+    table_cus: impl Iterator<Item = (&'a str, f64, IndexUnits, IndexUnits)>,
 ) -> Option<Vec<ConsumedCapacity>> {
     match rcc {
         ReturnConsumedCapacity::None => None,
@@ -419,7 +422,9 @@ pub fn transact_write_capacity<'a>(
             let indexes = rcc == ReturnConsumedCapacity::Indexes;
             Some(
                 table_cus
-                    .map(|(t, cu)| ConsumedCapacity::transact_write(t, cu, indexes))
+                    .map(|(t, cu, gsi, lsi)| {
+                        ConsumedCapacity::transact_write(t, cu, gsi, lsi, indexes)
+                    })
                     .collect(),
             )
         }

@@ -1258,19 +1258,9 @@ def test_each_member_that_gives_an_index_key_the_wrong_type_has_the_reason(
 # --- ConsumedCapacity of an index ------------------------------------------------
 # A write transaction charges each write to an index at the units an
 # UpdateItem charges it, beside the doubled units of the table (measured
-# 2026-11-05). ExtendDB's TransactWriteItems has no old or new item of an
-# Update or Delete member to rate an index write from, so it reports the
-# table alone, for PartiQL and for the classic operation.
-
-TRANSACTION_INDEX_UNITS = pytest.mark.xfail(
-    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="TransactWriteItems reports no index units",
-    raises=AssertionError,
-    strict=True,
-)
+# 2026-11-05). The same numbers come from PartiQL and the classic operation.
 
 
-@TRANSACTION_INDEX_UNITS
 def test_a_transaction_reports_its_index_units(dynamodb_client, gtable):
     put(dynamodb_client, gtable, "ct17")
     resp = _txn(
@@ -1289,7 +1279,6 @@ def test_a_transaction_reports_its_index_units(dynamodb_client, gtable):
     ]
 
 
-@TRANSACTION_INDEX_UNITS
 def test_a_transaction_total_counts_its_index_units(dynamodb_client, gtable):
     put(dynamodb_client, gtable, "twr")
     put(dynamodb_client, gtable, "tws")
@@ -1304,6 +1293,53 @@ def test_a_transaction_total_counts_its_index_units(dynamodb_client, gtable):
             r="twr",
             s="tws",
         ),
+        ReturnConsumedCapacity="TOTAL",
+    )
+    assert resp["ConsumedCapacity"] == [
+        {"TableName": gtable, "CapacityUnits": 6.0, "WriteCapacityUnits": 6.0}
+    ]
+
+
+def test_transact_write_items_reports_its_index_units(dynamodb_client, gtable):
+    pk = put(dynamodb_client, gtable, "ct18")
+    resp = dynamodb_client.transact_write_items(
+        TransactItems=[
+            {
+                "Update": {
+                    "TableName": gtable,
+                    "Key": {"pk": {"S": pk}, "sk": {"S": "b"}},
+                    "UpdateExpression": "SET g = :g",
+                    "ExpressionAttributeValues": {":g": {"S": "x"}},
+                }
+            }
+        ],
+        ReturnConsumedCapacity="INDEXES",
+    )
+    assert resp["ConsumedCapacity"] == [
+        {
+            "TableName": gtable,
+            "CapacityUnits": 4.0,
+            "WriteCapacityUnits": 4.0,
+            "Table": {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0},
+            "GlobalSecondaryIndexes": {"gsi": {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}},
+        }
+    ]
+
+
+def test_transact_write_items_total_counts_its_index_units(dynamodb_client, gtable):
+    names = [put(dynamodb_client, gtable, "twi1"), put(dynamodb_client, gtable, "twi2")]
+    resp = dynamodb_client.transact_write_items(
+        TransactItems=[
+            {
+                "Update": {
+                    "TableName": gtable,
+                    "Key": {"pk": {"S": pk}, "sk": {"S": "b"}},
+                    "UpdateExpression": "SET a = :a",
+                    "ExpressionAttributeValues": {":a": {"N": "9"}},
+                }
+            }
+            for pk in names
+        ],
         ReturnConsumedCapacity="TOTAL",
     )
     assert resp["ConsumedCapacity"] == [
