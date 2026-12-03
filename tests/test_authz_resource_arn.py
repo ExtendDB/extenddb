@@ -36,7 +36,12 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import ENABLE_REFUSED, RESTORE_REFUSED, wait_for_active
+from conftest import (
+    ENABLE_REFUSED,
+    RESTORE_REFUSED,
+    create_backup_unsupported,
+    wait_for_active,
+)
 from management_helpers import ManagementClient
 from test_backup_restore_fidelity import _delete_backup_when_available
 
@@ -159,12 +164,12 @@ def table(auth_env, mgmt, account_id, region):
     try:
         backup_arn = admin.create_backup(TableName=name, BackupName="arnbk")["BackupDetails"]["BackupArn"]
     except ClientError as exc:
-        err = exc.response["Error"]
-        if err.get("Code") == "ValidationException" and "CreateBackup is not supported" in err.get("Message", ""):
-            backup_arn = f"{table_arn}/backup/01700000000000-aaaaaaaa"
-            has_backup = False
-        else:
+        # Only the Bigtable backend has no CreateBackup. On any other backend
+        # this refusal is a regression and fails the tests.
+        if not create_backup_unsupported(exc):
             raise
+        backup_arn = f"{table_arn}/backup/01700000000000-aaaaaaaa"
+        has_backup = False
     yield {
         "name": name,
         "table_arn": table_arn,

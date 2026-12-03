@@ -36,7 +36,7 @@ import boto3
 import pytest
 import requests
 
-from conftest import wait_for_active, wait_for_deleted
+from conftest import create_backup_unsupported, wait_for_active, wait_for_deleted
 from raw_signed_request import signed_post
 
 # The flush worker persists a data point once it is older than the worker's
@@ -203,11 +203,11 @@ def flushed(endpoint_url: str, dynamodb_client, dynamodb_client_no_validation):
                 TableName=arn, BackupName=f"metrics-names-{suffix}"
             )["BackupDetails"]["BackupArn"]
         except dynamodb_client.exceptions.ClientError as exc:
-            err = exc.response["Error"]
-            if err.get("Code") == "ValidationException" and "CreateBackup is not supported" in err.get("Message", ""):
-                create_backup_supported = False
-            else:
+            # Only the Bigtable backend has no CreateBackup. On any other
+            # backend this refusal is a regression and fails the test.
+            if not create_backup_unsupported(exc):
                 raise
+            create_backup_supported = False
         resp = _raw_post(
             endpoint_url,
             "BatchWriteItem",

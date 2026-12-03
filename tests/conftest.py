@@ -114,6 +114,23 @@ def configured_backend() -> str | None:
     return explicit or config_value("storage", "backend")
 
 
+def create_backup_unsupported(exc: Exception) -> bool:
+    """True when `exc` is the refusal of CreateBackup by a backend that has no
+    CreateBackup, which today is the Bigtable backend only.
+
+    A test may fall back or skip on this answer. On every other backend the
+    same answer is a regression, so this returns False there and the caller
+    re-raises the error.
+    """
+    if configured_backend() != "bigtable":
+        return False
+    err = getattr(exc, "response", {}).get("Error", {})
+    return (
+        err.get("Code") == "ValidationException"
+        and "CreateBackup is not supported" in err.get("Message", "")
+    )
+
+
 def _poll_interval() -> float:
     """Return polling interval: 200ms for real DynamoDB, 20ms for ExtendDB."""
     return 0.2 if _is_real_dynamodb() else 0.02
