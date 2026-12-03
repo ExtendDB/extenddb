@@ -87,6 +87,23 @@ ROWS = [
     # padding.
     (put({"B": "//=="}), LAST),
     (put({"B": "++=="}), LAST),
+    # Measured 2026-11-20 from 17:14 to 17:15 UTC: values of up to six
+    # characters that end in "=", and a BS with a member that gets no message.
+    (put({"B": "AA=="}), NOT_FOUND),
+    (put({"B": "AAA="}), NOT_FOUND),
+    (put({"B": "="}), SHORT),
+    (put({"B": "Y="}), length(2)),
+    (put({"B": "!="}), length(2)),
+    (put({"B": "==="}), length(3)),
+    (put({"B": "A=="}), length(3)),
+    (put({"B": "YR="}), length(3)),
+    (put({"B": "====="}), length(5)),
+    (put({"B": "======"}), length(6)),
+    (put({"B": "===="}), LAST),
+    (put({"B": "A==="}), LAST),
+    (put({"B": "AB=="}), LAST),
+    (put({"B": "AAB="}), LAST),
+    (put({"BS": ["YQ==", "!!!!"]}), NO_MESSAGE),
     (put({"B": "!!!!"}), NO_MESSAGE),
     (put({"B": "=="}), NO_MESSAGE),
     (put({"B": "!!=="}), NO_MESSAGE),
