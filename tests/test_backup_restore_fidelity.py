@@ -2336,6 +2336,11 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             ({G: [emoji], L: ["g i"]}, [("g i", l1, [pattern]), (emoji, g1, both)]),
             ({G: ["ab"], L: ["a!"]}, [("a!", l1, both), ("ab", g1, [short])]),
             ({G: ["a!"], L: ["a!"]}, [("a!", l1, both), ("a!", g1, both)]),
+            # 100 bad names in each list: the first 10 clauses, and the count
+            # says 10 (measured on 3 Dec 2026, also with 5000 in each list).
+            ({G: ["g i"] * 100, L: ["g i"] * 100},
+             [("g i", f"localSecondaryIndexOverride.{n}.member.indexName", [pattern])
+              for n in range(1, 11)]),
         ):
             body = {"TargetTableName": f"{source}-r", "BackupArn": missing}
             for field, names in lists.items():

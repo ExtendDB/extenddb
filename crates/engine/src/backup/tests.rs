@@ -5017,7 +5017,8 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
 /// Bad `IndexName` values in both override lists, or two in one list, get
 /// one answer: the LSI list first, each list in entry order (DynamoDB's
 /// answers in us-east-1 on 20 Nov 2026). DynamoDB gives the two clauses of
-/// one name in either order, so they are compared as a set.
+/// one name in either order, so they are compared as a set. The answer lists
+/// at most 10 failed constraints.
 #[tokio::test]
 async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
     use std::collections::BTreeSet;
@@ -5079,6 +5080,32 @@ async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
         let plural = if count == 1 { "" } else { "s" };
         assert_eq!(head, format!("{count} validation error{plural} detected"));
     }
+    // DynamoDB lists the first 10 failed constraints, and its count says 10:
+    // 100 and 5000 bad names in each list got the first 10 names of the LSI
+    // list (measured in us-east-1 on 3 Dec 2026).
+    let named = |mut entry: Value| {
+        entry["IndexName"] = json!("g i");
+        entry
+    };
+    let overrides = json!({
+        "GlobalSecondaryIndexOverride": vec![named(gsi_entry(None)); 11],
+        "LocalSecondaryIndexOverride": vec![named(lsi_entry()); 11],
+    });
+    let fake = Arc::new(Fake::default());
+    let message = validation_message(restore(&fake, restore_body(overrides)).await.unwrap_err());
+    let first_ten: Vec<String> = (1..=10)
+        .map(|n| {
+            format!(
+                "Value 'g i' at 'localSecondaryIndexOverride.{n}.member.indexName' failed to \
+                 satisfy constraint: {}",
+                pat[0]
+            )
+        })
+        .collect();
+    assert_eq!(
+        message,
+        format!("10 validation errors detected: {}", first_ten.join("; "))
+    );
 }
 
 /// A restore's `TargetTableName` is checked against the deployment's table

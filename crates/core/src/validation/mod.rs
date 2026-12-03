@@ -98,8 +98,16 @@ pub fn validate_name_member(
     validate_name_members(&[(value, path)], bounds)
 }
 
+/// The most failed constraints one answer lists. DynamoDB lists the first 10,
+/// and its count then says 10: 100 and 5000 bad index names in each override
+/// list of a RestoreTableFromBackup got the same 10 clauses (measured in
+/// us-east-1 on 2026-12-03). The engine's PartiQL request checks keep the
+/// same limit as `MAX_PARTS`.
+const MAX_LISTED_CLAUSES: usize = 10;
+
 /// [`validate_name_member`] on several `(value, path)` members, answered in
-/// one message that lists each member's clauses in the order of `members`.
+/// one message that lists each member's clauses in the order of `members`,
+/// the first 10 of them (`MAX_LISTED_CLAUSES`).
 ///
 /// # Errors
 ///
@@ -130,6 +138,7 @@ pub fn validate_name_members<P: AsRef<str>>(
     if failed.is_empty() {
         return Ok(());
     }
+    failed.truncate(MAX_LISTED_CLAUSES);
     Err(DynamoDbError::ValidationException(
         crate::error::validation_errors(&failed),
     ))
