@@ -23,6 +23,9 @@ Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
 - CreateTable refuses an SSEType outside its set and a KMSMasterKeyId of
   more than 2048 characters with the other member faults. After them it
   refuses an SSESpecification whose members do not go together.
+  It reads an Enabled written as a string as the service's UpdateTable
+  reads one, and records that boolean. No CreateTable with such a string
+  was sent to the service, so those rows do not run against it.
 - On a table created without an SSESpecification or with KMS, UpdateTable
   refuses the SSESpecification rows below with the sentences CreateTable
   uses. A specification without Enabled that names SSEType or
@@ -49,7 +52,7 @@ import os
 import boto3
 import pytest
 
-from conftest import wait_for_active, wait_for_deleted
+from conftest import _is_real_dynamodb, wait_for_active, wait_for_deleted
 from raw_signed_request import signed_post
 
 REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
@@ -543,3 +546,27 @@ def test_refused_update_leaves_existing_table_without_stream(
     arn = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]["LatestStreamArn"]
     streams = _streams(endpoint_url, unique_table_name)
     assert [s["StreamArn"] for s in streams] == [arn], streams
+
+
+# ExtendDB's answers, not the service's: DynamoDB's UpdateTable reads these
+# strings as true and false (measured 2 and 3 Dec 2026), and no CreateTable
+# with them was sent to it.
+@pytest.mark.skipif(_is_real_dynamodb(), reason="extenddb_only: CreateTable not measured")
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [pytest.param({"Enabled": "TRUE", "SSEType": "KMS"}, ("ENABLED", "KMS"), id="true-kms"),
+     pytest.param({"Enabled": "no"}, None, id="no")],
+)
+def test_sse_enabled_string_creates_the_table(dynamodb_client, unique_table_name, post, spec,
+                                              expected):
+    resp = post("CreateTable", {"TableName": unique_table_name, **PLAIN,
+                                "SSESpecification": spec})
+    assert resp.status_code == 200, resp.text
+    try:
+        wait_for_active(dynamodb_client, unique_table_name)
+        table = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+    finally:
+        dynamodb_client.delete_table(TableName=unique_table_name)
+        wait_for_deleted(dynamodb_client, unique_table_name)
+    for sse in (resp.json()["TableDescription"].get("SSEDescription"), table.get("SSEDescription")):
+        assert (sse and (sse.get("Status"), sse.get("SSEType"))) == expected, sse
