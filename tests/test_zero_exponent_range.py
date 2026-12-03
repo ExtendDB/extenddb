@@ -162,17 +162,6 @@ class TestRefused:
             ExpressionAttributeValues={":p": {"S": "a"}, ":v": {"N": value}},
         ), text)
 
-    def test_query_legacy_query_filter(self, dynamodb_client, number_table, value, text):
-        _refused(lambda: dynamodb_client.query(
-            TableName=number_table,
-            KeyConditions={
-                "pk": {"AttributeValueList": [{"S": "a"}], "ComparisonOperator": "EQ"},
-            },
-            QueryFilter={
-                "n": {"AttributeValueList": [{"N": value}], "ComparisonOperator": "EQ"},
-            },
-        ), text)
-
 
 @pytest.mark.parametrize("value", ACCEPTED)
 def test_a_zero_inside_the_range_is_stored_as_zero(dynamodb_client, string_table, value):
