@@ -323,9 +323,11 @@ class TestTheDateLineOfTheStringToSign:
     # as `20261122T010050Z` answered 200, `20261122T006051Z` as sent a
     # mismatch); the measurement ran in the last quarter of the hour, when the
     # next hour is inside the window, so here the value shows the hour before
-    # with minute 60 and an offset of minus the current minute (an offset's
-    # minutes shift the instant, measured with `+00:99`), and the instant is
-    # the current time at any hour.
+    # with minute 60 and an offset of minus the current minute, and the
+    # instant is the current time at any hour. The sign of an offset applies
+    # to its hours only (measured 2026-12-03: `-03:30` is 2 h 30 min behind
+    # UTC), so minus M minutes is written `-01` and 60 - M, the `{60-M}` of
+    # the template.
     @pytest.mark.parametrize(
         "header,template,shift,line,verifies",
         [
@@ -342,8 +344,8 @@ class TestTheDateLineOfTheStringToSign:
             ("date", "%Y-%m-%dT%H:%M:%SZ", 0, "sent", False),
             ("x-amz-date", "%Y%m%dT%H%M60Z", -60, "basic", True),
             ("x-amz-date", "%Y%m%dT%H%M60Z", -60, "sent", False),
-            ("x-amz-date", "%Y%m%dT%H60%S-00%M", -3600, "basic", True),
-            ("x-amz-date", "%Y%m%dT%H60%S-00%M", -3600, "sent", False),
+            ("x-amz-date", "%Y%m%dT%H60%S-01{60-M}", -3600, "basic", True),
+            ("x-amz-date", "%Y%m%dT%H60%S-01{60-M}", -3600, "sent", False),
         ],
     )
     def test_the_date_line_is_the_utc_basic_form(self, header, template, shift, line, verifies):
@@ -353,7 +355,7 @@ class TestTheDateLineOfTheStringToSign:
         or the basic form of the local time shown."""
         now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
         shown = now + datetime.timedelta(seconds=shift)
-        sent = shown.strftime(template)
+        sent = shown.strftime(template).replace("{60-M}", f"{60 - shown.minute:02d}")
         date_line = {
             "sent": sent,
             "basic": now.strftime("%Y%m%dT%H%M%SZ"),
