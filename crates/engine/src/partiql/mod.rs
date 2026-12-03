@@ -57,7 +57,7 @@ mod returning;
 mod select;
 mod snapshot;
 #[cfg(test)]
-pub(crate) mod test_context;
+mod test_context;
 mod transaction;
 mod write;
 

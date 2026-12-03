@@ -12,8 +12,8 @@ use extenddb_core::limits::LimitsConfig;
 use extenddb_storage_sqlite::SqliteEngine;
 use serde_json::{Value, json};
 
+use crate::OperationContext;
 use crate::create_table::handle_create_table;
-use crate::partiql::test_context::context;
 use crate::update_table::handle_update_table;
 
 const GUIDE: &str = "Refer to the Amazon DynamoDB Developer Guide for current limits and how \
@@ -155,22 +155,29 @@ fn rows() -> Vec<Row> {
     ]
 }
 
+/// A context on an empty in-memory catalog of the account 000000000000, with
+/// `limits`.
+async fn context(limits: LimitsConfig) -> OperationContext {
+    let account = "000000000000";
+    let storage = SqliteEngine::new_in_memory("us-east-1", account, 409_600)
+        .await
+        .expect("an in-memory catalog opens");
+    let mut ctx = crate::test_context::context_on(Arc::new(storage), account);
+    ctx.limits = Arc::new(limits);
+    ctx
+}
+
 #[tokio::test]
 async fn create_table_and_update_table_apply_the_account_limits() {
-    let mut ctx = context(None).await;
-    ctx.storage = Arc::new(
-        SqliteEngine::new_in_memory(&ctx.region, &ctx.account_id, 409_600)
-            .await
-            .expect("an in-memory catalog opens"),
-    );
-    ctx.limits = Arc::new(LimitsConfig {
+    let ctx = context(LimitsConfig {
         max_tables_per_account: 3,
         per_table_max_rcu: 100,
         per_table_max_wcu: 100,
         per_account_max_rcu: 150,
         per_account_max_wcu: 150,
         ..LimitsConfig::default()
-    });
+    })
+    .await;
     for (row, op, want) in rows() {
         let answer = match op {
             Op::Create(request) => handle_create_table(request, &ctx).await,
