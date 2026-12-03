@@ -9,14 +9,13 @@ use cdrs_tokio::query::QueryValues;
 use cdrs_tokio::types::IntoRustByName;
 use cdrs_tokio::types::value::Value;
 use extenddb_core::types::{
-    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, TableStatus,
-    UpdateTableInput,
+    AttributeDefinition, BillingMode, KeySchemaElement, TableDescription, UpdateTableInput,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, answer_status, capacity_change_in_window, changes_capacity,
-    effective_attribute_definitions, enters_updating, reported_status,
-    warm_throughput_record_for_create, warm_throughput_record_json,
+    effective_attribute_definitions, enters_updating, warm_throughput_record_for_create,
+    warm_throughput_record_json,
 };
 
 use crate::CassandraEngine;
@@ -124,7 +123,9 @@ impl CassandraEngine {
             table_class: stored_table_class.as_deref(),
         };
         let capacity_change = changes_capacity(&input, &stored);
-        if capacity_change && in_window(transition_at) {
+        if capacity_change
+            && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
+        {
             return Err(capacity_change_in_window(&input.table_name));
         }
         let opens_window = enters_updating(&input, &stored);
@@ -827,6 +828,7 @@ impl CassandraEngine {
     /// `true` when the write applied. Public for the direct tests, which run
     /// it against a row that does not exist.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn write_tables_row(
         &self,
         account_id: &str,
@@ -893,16 +895,6 @@ impl CassandraEngine {
         }
         Ok(())
     }
-}
-
-/// Whether a stored `status_transition_at` lies ahead of this host's clock,
-/// the clock the description compares it with.
-fn in_window(transition_at: Option<i64>) -> bool {
-    reported_status(
-        TableStatus::Active,
-        transition_at,
-        chrono::Utc::now().timestamp_millis(),
-    ) == TableStatus::Updating
 }
 
 /// The condition of `update_table`'s write of the `tables` row and the values

@@ -15,13 +15,13 @@
 
 use extenddb_core::types::{
     AttributeDefinition, BillingMode, KeySchemaElement, ProvisionedThroughputDescription,
-    TableDescription, TableStatus, UpdateTableInput, VectorIndexSpecification,
+    TableDescription, UpdateTableInput, VectorIndexSpecification,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, answer_status, building_refuses, capacity_change_in_window, changes_capacity,
-    effective_attribute_definitions, enters_updating, reported_status,
-    warm_throughput_record_for_create, warm_throughput_record_json,
+    effective_attribute_definitions, enters_updating, warm_throughput_record_for_create,
+    warm_throughput_record_json,
 };
 
 use crate::sqlite_util::format_timestamp;
@@ -284,11 +284,8 @@ impl SqliteEngine {
             units: (cur_rcu, cur_wcu),
             table_class: stored_table_class.as_deref(),
         };
-        let in_window = reported_status(
-            TableStatus::Active,
-            crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?,
-            time::OffsetDateTime::now_utc(),
-        ) == TableStatus::Updating;
+        let in_window = crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?
+            .is_some_and(|at| at > time::OffsetDateTime::now_utc());
         if in_window && changes_capacity(&input, &stored) {
             return Err(capacity_change_in_window(&input.table_name));
         }
