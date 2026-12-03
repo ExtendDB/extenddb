@@ -366,11 +366,14 @@ impl SqliteEngine {
             row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
 
         match status.as_str() {
-            // DynamoDB serves reads and writes on a DELETING table until the
-            // table is gone (measured 2026-10-25); a write made in that window
-            // goes away with the table. The data tables stay until the control
-            // plane drops them, so the data plane reads a DELETING row as found;
-            // a statement that reaches a dropped data table is answered as not
+            // DynamoDB serves reads and writes on a DELETING table for the
+            // first seconds of the window, then answers
+            // ResourceNotFoundException while DescribeTable still reads
+            // DELETING (measured 2026-11-27); a write made in the window goes
+            // away with the table (measured 2026-10-25). ExtendDB serves the
+            // whole window: the data tables stay until the control plane
+            // drops them, so the data plane reads a DELETING row as found; a
+            // statement that reaches a dropped data table is answered as not
             // found by the `DataEngine` implementation.
             "ACTIVE" | "DELETING" => {}
             // A table still being created is not usable for data-plane

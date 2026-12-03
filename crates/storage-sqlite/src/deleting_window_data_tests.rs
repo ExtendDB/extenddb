@@ -5,8 +5,11 @@
 //! for two `DeleteTable` calls racing on one table.
 //!
 //! Amazon DynamoDB serves `PutItem`, `GetItem`, `Query` and `Scan` on a
-//! `DELETING` table until the table is gone, and answers them
-//! `ResourceNotFoundException` once it is (measured 2026-10-25). Two
+//! `DELETING` table for the first seconds of the window, and answers them
+//! `ResourceNotFoundException` after that while `DescribeTable` still reads
+//! `DELETING` (measured 2026-10-25 and 2026-11-27). ExtendDB serves them for
+//! the whole window and answers `ResourceNotFoundException` once the data
+//! table is gone. Two
 //! `DeleteTable` calls on one `ACTIVE` table get one `200` and one
 //! `ResourceInUseException` with the `Table is being deleted` sentence.
 //!

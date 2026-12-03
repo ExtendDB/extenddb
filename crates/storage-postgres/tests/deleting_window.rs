@@ -22,11 +22,13 @@
 //! `EXTENDDB_TEST_PG_REQUIRED` is set, as in CI, which makes it a failure.
 //!
 //! The data-plane tests (`deleting_window/data_plane.rs`) pin the other half of
-//! the window: DynamoDB serves `PutItem`, `GetItem`, `Query` and `Scan` on a
-//! `DELETING` table until the table is gone, then answers
-//! `ResourceNotFoundException` (measured 2026-10-25). Two `DeleteTable` calls
-//! on one `ACTIVE` table get one `200` and one `ResourceInUseException` with
-//! the `Table is being deleted` sentence.
+//! the window. DynamoDB serves `PutItem`, `GetItem`, `Query` and `Scan` on a
+//! `DELETING` table for the first seconds of the window, then answers
+//! `ResourceNotFoundException` while `DescribeTable` still reads `DELETING`
+//! (measured 2026-10-25 and 2026-11-27). ExtendDB serves them for the whole
+//! window and answers `ResourceNotFoundException` once the data table is
+//! gone. Two `DeleteTable` calls on one `ACTIVE` table get one `200` and one
+//! `ResourceInUseException` with the `Table is being deleted` sentence.
 
 #[path = "deleting_window/data_plane.rs"]
 mod data_plane;

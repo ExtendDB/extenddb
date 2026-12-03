@@ -9,7 +9,11 @@ few seconds after ``DeleteTable`` returns. In that window a second
 ``Attempt to change a resource which is still in use: Table is being deleted:
 <name>`` (measured 2026-10-24), and ``PutItem``, ``GetItem``, ``Query`` and
 ``Scan`` are served; once the table is gone, ``GetItem`` of an item written in
-the window is ``ResourceNotFoundException`` (measured 2026-10-25).
+the window is ``ResourceNotFoundException`` (measured 2026-10-25). The service
+serves the data plane for the first seconds of the window only, and then
+answers ``ResourceNotFoundException`` while ``DescribeTable`` still reads
+``DELETING`` (measured 2026-11-27), so these tests send their requests at once
+after ``DeleteTable``. ExtendDB serves them for the whole window.
 
 Against the service these tests run on its natural window. Against ExtendDB on
 PostgreSQL the window is held open the way a slow reader would hold it: an
