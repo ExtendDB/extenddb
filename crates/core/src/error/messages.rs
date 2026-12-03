@@ -52,8 +52,6 @@ pub enum ErrorMessageKey {
     TableNameTooLong,
     TableNameNull,
     TableNameEmpty,
-    /// An empty name in `GetItem` and `PutItem` (measured 2026-11-18).
-    ItemTableNameEmpty,
     TableNameInvalidChars,
     TableNotFound,
     TableAlreadyExists,
@@ -82,9 +80,6 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
         }
         ErrorMessageKey::TableNameEmpty => {
             "1 validation error detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned()
-        }
-        ErrorMessageKey::ItemTableNameEmpty => {
-            "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned()
         }
         ErrorMessageKey::TableNameInvalidChars => {
             format!(

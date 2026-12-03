@@ -1,12 +1,15 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Table names shorter than 3 or longer than 255 characters (issue #1056).
+//! Table names shorter than 3 or longer than 255 characters (issue #1056),
+//! and over the 1024 characters of the `TableName` member.
 //!
-//! Each row is the service's answer, measured on 2026-11-13, 2026-11-14 and
-//! 2026-11-18, except that a `RequestItems` row renders the key alone where
-//! the service quotes its rendering of the whole map. The context's catalog
-//! is an empty in-memory database, so a request that reached a table lookup
+//! Each row is the service's answer, measured on 2026-11-13, 2026-11-14,
+//! 2026-11-18 and 2026-12-03, except that a `RequestItems` row renders the
+//! key alone where the service quotes its rendering of the whole map, and the
+//! `BatchGetItem` row of two keys over 1024 characters lists them sorted,
+//! where the service listed them in either order. The context's catalog is
+//! an empty in-memory database, so a request that reached a table lookup
 //! would get none of these answers.
 
 use std::sync::Arc;
@@ -23,10 +26,14 @@ use crate::partiql::test_context::{block_on, context};
 
 const LEN3: &str = "Member must have length greater than or equal to 3";
 const LEN255: &str = "Member must have length less than or equal to 255";
+const LEN1024: &str = "Member must have length less than or equal to 1024";
 const MAP_KEYS: &str = "Map keys must satisfy constraint: \
     [Member must have length less than or equal to 255, \
     Member must have length greater than or equal to 3, \
     Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]";
+const MAP_KEYS_MEMBER: &str = "Map keys must satisfy constraint: \
+    [Member must have length less than or equal to 1024, \
+    Member must have length greater than or equal to 1]";
 
 fn at(value: &str, location: &str, clause: &str) -> String {
     format!("Value '{value}' at '{location}' failed to satisfy constraint: {clause}")
@@ -43,14 +50,96 @@ fn key(pk: &str) -> Value {
     json!({ "pk": { "S": pk }, "sk": { "S": "b" } })
 }
 
+/// The member's clauses, `Value at '<location>'` with no value quoted.
+fn member(locations: &[&str], clause: &str) -> Option<String> {
+    let clauses: Vec<String> = locations
+        .iter()
+        .map(|l| format!("Value at '{l}' failed to satisfy constraint: {clause}"))
+        .collect();
+    Some(extenddb_core::error::validation_errors_detected(&clauses))
+}
+
 /// `None` stands for `SerializationException`: the service answers a member
 /// of the wrong type ahead of the name, with a message ExtendDB does not
 /// match.
 fn rows() -> Vec<(&'static str, Value, Option<String>)> {
     let n256 = "n".repeat(256);
     let k256 = "k".repeat(256);
+    let (a1024, a1025, b1025) = ("a".repeat(1024), "a".repeat(1025), "b".repeat(1025));
     let put = |t: &str, pk: &str| json!({ "Put": { "TableName": t, "Item": key(pk) } });
-    vec![
+    let del = |t: &str, pk: &str| json!({ "Delete": { "TableName": t, "Key": key(pk) } });
+    let a_key = json!({ "pk": { "S": "a" } });
+    let keys = || json!({ "Keys": [{ "pk": { "S": "a" } }] });
+    let write = || json!([{ "PutRequest": { "Item": { "pk": { "S": "a" } } } }]);
+    let bgi_a = format!("RequestItems.{a1025}");
+    let bgi_b = format!("RequestItems.{b1025}");
+    let mut rows = vec![
+        (
+            "GetItem",
+            json!({ "TableName": a1025, "Key": a_key }),
+            member(&["TableName"], LEN1024),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": a1024, "Key": a_key }),
+            one(&a1024, "tableName", LEN255),
+        ),
+        (
+            "GetItem",
+            json!({ "TableName": "", "Key": a_key }),
+            member(
+                &["TableName"],
+                "Member must have length greater than or equal to 1",
+            ),
+        ),
+        (
+            "PutItem",
+            json!({ "TableName": a1025, "Item": a_key }),
+            member(&["TableName"], LEN1024),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { b1025.as_str(): keys(), a1025.as_str(): keys() } }),
+            member(&[&bgi_a, &bgi_b], LEN1024),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "ab": keys(), a1025.as_str(): keys() } }),
+            member(&[&bgi_a], LEN1024),
+        ),
+        (
+            "BatchGetItem",
+            json!({ "RequestItems": { "zz": keys(), "ab": keys() } }),
+            one("ab", "requestItems", MAP_KEYS),
+        ),
+        (
+            "BatchWriteItem",
+            json!({ "RequestItems": { "ab": write(), a1025.as_str(): write() } }),
+            one(&a1025, "requestItems", MAP_KEYS_MEMBER),
+        ),
+        (
+            "TransactWriteItems",
+            json!({ "TransactItems": [put("ab", "a"), del(&a1025, "b")] }),
+            member(&["TransactItems.1.member.Delete.TableName"], LEN1024),
+        ),
+        (
+            "TransactWriteItems",
+            json!({ "TransactItems": [put(&a1025, "a"), del(&b1025, "b")] }),
+            member(
+                &[
+                    "TransactItems.0.member.Put.TableName",
+                    "TransactItems.1.member.Delete.TableName",
+                ],
+                LEN1024,
+            ),
+        ),
+        (
+            "TransactWriteItems",
+            json!({ "TransactItems": [put(&a1024, "a")] }),
+            one(&a1024, "transactItems.1.member.put.tableName", LEN255),
+        ),
+    ];
+    rows.extend(vec![
         (
             "GetItem",
             json!({ "TableName": "ab", "Key": { "pk": { "S": "a" } } }),
@@ -94,7 +183,8 @@ fn rows() -> Vec<(&'static str, Value, Option<String>)> {
             json!({ "TransactItems": [{ "Put": { "TableName": "ab", "Item": "x" } }] }),
             None,
         ),
-    ]
+    ]);
+    rows
 }
 
 #[test]
@@ -115,8 +205,9 @@ fn a_name_of_a_bad_length_is_refused_before_the_lookup() {
     });
 }
 
-/// A deployment whose `[limits]` bounds are 1 and 300 characters creates the
-/// tables `ab` and one of 256 characters, and each operation accepts them.
+/// A deployment whose `[limits]` bounds are 1 and 1100 characters creates the
+/// tables `ab` and ones of 256 and 1025 characters, and each operation accepts
+/// them.
 #[test]
 fn the_deployment_bounds_decide_which_lengths_are_refused() {
     block_on(async {
@@ -141,15 +232,15 @@ fn the_deployment_bounds_decide_which_lengths_are_refused() {
             storage: components.engine,
             limits: Arc::new(LimitsConfig {
                 min_table_name_length: 1,
-                max_table_name_length: 300,
+                max_table_name_length: 1100,
                 ..LimitsConfig::default()
             }),
             account_id: Arc::from(account_id),
             ..context(None).await
         };
-        let n256 = "n".repeat(256);
+        let (n256, n1025) = ("n".repeat(256), "n".repeat(1025));
         let item = json!({ "pk": { "S": "a" } });
-        for name in ["ab", n256.as_str()] {
+        for name in ["ab", n256.as_str(), n1025.as_str()] {
             for (op, body) in [
                 (
                     "CreateTable",

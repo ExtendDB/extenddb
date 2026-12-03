@@ -178,13 +178,13 @@ class TestNulInNestedTableNames:
     """
 
     @staticmethod
-    def _request_items_error(exc: ClientError, key: str) -> None:
+    def _request_items_error(exc: ClientError, key: str, constraint: str = MAP_KEYS) -> None:
         resp = exc.response
         assert resp["ResponseMetadata"]["HTTPStatusCode"] == 400
         assert resp["Error"]["Code"] == "ValidationException"
         msg = resp["Error"]["Message"]
         assert msg.startswith("1 validation error detected: Value '"), msg
-        assert msg.endswith(f"' at 'requestItems' failed to satisfy constraint: {MAP_KEYS}"), msg
+        assert msg.endswith(f"' at 'requestItems' failed to satisfy constraint: {constraint}"), msg
         value = msg[len("1 validation error detected: Value '") : msg.rindex("' at 'requestItems'")]
         assert key.replace(NUL, "") in value.replace(NUL, "").replace("\\u0000", ""), msg
 
@@ -286,6 +286,12 @@ EMPTY = (
     "1 validation error detected: Value at 'TableName' failed to satisfy constraint: "
     "Member must have length greater than or equal to 1"
 )
+A1024 = "a" * 1024
+A1025 = "a" * 1025
+MAP_KEYS_MEMBER = (
+    "Map keys must satisfy constraint: [Member must have length less than or equal to 1024, "
+    "Member must have length greater than or equal to 1]"
+)
 
 
 def _at(value: str, location: str, clause: str) -> str:
@@ -304,11 +310,26 @@ def _put(table: str, pk: str) -> dict:
     return {"Put": {"TableName": table, "Item": _key(pk)}}
 
 
+def _over(location: str) -> str:
+    """A name over the 1024 characters of the TableName member."""
+    return (
+        f"1 validation error detected: Value at '{location}' failed to satisfy constraint: "
+        "Member must have length less than or equal to 1024"
+    )
+
+
+def _pk(pk: str) -> dict:
+    return {"pk": {"S": pk}}
+
+
 # Issue #1056: a table name shorter than 3 or longer than 255 characters, and
 # an empty one, measured on 2026-11-13, 2026-11-14 and 2026-11-18 (us-east-1).
+# The rows from GetItem-over-1024 on were measured on 2026-12-03: a name over
+# 1024 characters, and the faults that a name of a bad length comes ahead of.
 # Each row is (call, expected): a message, or ("requestItems", key) for the
 # map-key sentence, whose quoted value is compared as in
-# TestNulInNestedTableNames. `t` is a table keyed on pk and sk.
+# TestNulInNestedTableNames, with the constraint list as a third item when it
+# is not MAP_KEYS. `t` is a table keyed on pk and sk.
 LENGTH_ROWS = [
     pytest.param(
         lambda c, t: c.get_item(TableName="ab", Key={"pk": {"S": "a"}}),
@@ -408,6 +429,65 @@ LENGTH_ROWS = [
         ("requestItems", "ab"),
         id="BatchWriteItem-short",
     ),
+    pytest.param(
+        lambda c, t: c.get_item(TableName=A1025, Key=_pk("a")),
+        _over("TableName"),
+        id="GetItem-over-1024",
+    ),
+    pytest.param(
+        lambda c, t: c.get_item(TableName=A1024, Key=_pk("a")),
+        _one(A1024, "tableName", LEN255),
+        id="GetItem-1024",
+    ),
+    pytest.param(
+        lambda c, t: c.put_item(TableName=A1025, Item=_pk("a")),
+        _over("TableName"),
+        id="PutItem-over-1024",
+    ),
+    pytest.param(
+        lambda c, t: c.batch_get_item(
+            RequestItems={"ab": {"Keys": [_pk("a")]}, A1025: {"Keys": [_pk("a")]}}
+        ),
+        _over(f"RequestItems.{A1025}"),
+        id="BatchGetItem-over-1024-beside-short",
+    ),
+    pytest.param(
+        lambda c, t: c.batch_write_item(
+            RequestItems={
+                "ab": [{"PutRequest": {"Item": _pk("a")}}],
+                A1025: [{"PutRequest": {"Item": _pk("a")}}],
+            }
+        ),
+        ("requestItems", A1025, MAP_KEYS_MEMBER),
+        id="BatchWriteItem-over-1024-beside-short",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[
+                {"Put": {"TableName": "ab", "Item": _pk("a")}},
+                {"Delete": {"TableName": A1025, "Key": _pk("b")}},
+            ]
+        ),
+        _over("TransactItems.1.member.Delete.TableName"),
+        id="TransactWriteItems-over-1024-beside-short",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[
+                {"Put": {"TableName": "bad name", "Item": _pk("a")}},
+                {"Delete": {"TableName": A1025, "Key": _pk("b")}},
+            ]
+        ),
+        _over("TransactItems.1.member.Delete.TableName"),
+        id="TransactWriteItems-over-1024-beside-pattern",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[{"Put": {"TableName": A1024, "Item": _pk("a")}}]
+        ),
+        _one(A1024, "transactItems.1.member.put.tableName", LEN255),
+        id="TransactWriteItems-1024",
+    ),
 ]
 
 
@@ -443,6 +523,6 @@ class TestTableNameLengths:
         with pytest.raises(ClientError) as exc:
             call(raw_client, keyed_table)
         if isinstance(expected, tuple):
-            TestNulInNestedTableNames._request_items_error(exc.value, expected[1])
+            TestNulInNestedTableNames._request_items_error(exc.value, *expected[1:])
         else:
             assert_validation(exc.value, expected)

@@ -166,6 +166,7 @@ pub async fn handle_batch_get_item(
     }
 
     extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchGetItem",
         input.request_items.keys(),
         &ctx.limits,
     )?;

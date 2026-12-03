@@ -94,6 +94,7 @@ pub async fn handle_batch_write_item(
     extenddb_core::validation::number::operations::batch_write_item(&input)?;
 
     extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchWriteItem",
         input.request_items.keys(),
         &ctx.limits,
     )?;

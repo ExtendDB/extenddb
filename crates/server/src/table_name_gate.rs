@@ -96,7 +96,11 @@ pub(crate) fn check_table_name_chars(
         "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input),
         "TransactGetItems" => check_transact_items(input, &["Get"], false),
         "TransactWriteItems" => {
-            check_transact_items(input, &["Put", "Delete", "Update", "ConditionCheck"], true)
+            let subs = ["Put", "Delete", "Update", "ConditionCheck"];
+            check_transact_items(input, &subs, true).or_else(|e| {
+                transact_member_bound(input, &subs)?;
+                Err(e)
+            })
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", arn_gate::check_tag_resource_arn)
@@ -333,6 +337,28 @@ fn check_transact_items(
         return Err(bare_names_error(&names));
     }
     Ok(())
+}
+
+/// The names over 1024 characters in the `TransactItems` members `subs`. The
+/// service answers them alone, ahead of a name outside the pattern and an ARN
+/// that the ARN rules refuse (measured 2026-12-03), so they replace the
+/// answer of [`check_transact_items`] when it refuses the request. As there,
+/// the bounds are the service's.
+fn transact_member_bound(input: &Value, subs: &[&str]) -> Result<(), DynamoDbError> {
+    let items = input.get("TransactItems").and_then(Value::as_array);
+    extenddb_core::validation::table_name_length::check_transact_member_bound(
+        items
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .flat_map(|(i, item)| {
+                subs.iter().filter_map(move |sub| {
+                    let name = item.get(sub)?.get("TableName")?.as_str()?;
+                    Some((i, *sub, name))
+                })
+            }),
+        NAME_BOUNDS.1,
+    )
 }
 
 #[cfg(test)]
@@ -780,6 +806,12 @@ mod tests {
         let put = |t: &str| json!({ "Put": { "TableName": t, "Item": {} } });
         let del = |t: &str| json!({ "Delete": { "TableName": t, "Key": {} } });
         let n256 = "n".repeat(256);
+        // Measured 2026-12-03: a name over 1024 characters is answered alone.
+        let a1025 = "a".repeat(1025);
+        let over =
+            "1 validation error detected: Value at 'TransactItems.1.member.Delete.TableName' \
+            failed to satisfy constraint: Member must have length less than or equal to 1024"
+                .to_owned();
         let rows = [
             (
                 "DescribeTable",
@@ -802,6 +834,22 @@ mod tests {
             (
                 "TransactWriteItems",
                 json!({ "TransactItems": [put("ab"), del(&n256)] }),
+                None,
+            ),
+            (
+                "TransactWriteItems",
+                json!({ "TransactItems": [put("bad name"), del(&a1025)] }),
+                Some(over.clone()),
+            ),
+            (
+                "TransactWriteItems",
+                json!({ "TransactItems": [put("arn:aws:s3:us-east-1:123456789012:table/abc"),
+                    del(&a1025)] }),
+                Some(over),
+            ),
+            (
+                "TransactWriteItems",
+                json!({ "TransactItems": [put("ab"), del(&a1025)] }),
                 None,
             ),
             ("GetItem", json!({ "TableName": "ab" }), None),
