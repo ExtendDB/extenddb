@@ -67,9 +67,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -99,10 +99,12 @@ async fn scratch_with_slots(slots: Option<usize>) -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(4)
@@ -111,7 +113,7 @@ async fn scratch_with_slots(slots: Option<usize>) -> Scratch {
         .expect("connect to the scratch database");
     // One scratch database stands in for both the catalog and the data database.
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -263,10 +265,12 @@ async fn wait_active(db: &PgPool, table: &str) -> String {
 }
 
 async fn index_row_count(db: &PgPool, index_id: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM \"_ddb_{index_id}\""))
-        .fetch_one(db)
-        .await
-        .expect("count the index rows")
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"_ddb_{index_id}\""
+    )))
+    .fetch_one(db)
+    .await
+    .expect("count the index rows")
 }
 
 /// Wait until the backfill has written at least `n` rows, which with a hold
@@ -325,16 +329,17 @@ async fn wait_queue_empty(db: &PgPool) {
 /// projects ALL).
 async fn assert_index_matches_base(db: &PgPool, table_id: &str, index_id: &str) {
     wait_queue_empty(db).await;
-    let expected: BTreeSet<(String, String, String, String)> = sqlx::query_as(&format!(
-        "SELECT pk, sk_n::text, item_data->'g'->>'S', item_data::text FROM \"_ddb_{table_id}\""
-    ))
-    .fetch_all(db)
-    .await
-    .expect("read the base table")
-    .into_iter()
-    .collect();
-    let indexed: BTreeSet<(String, String, String, String)> = sqlx::query_as(&format!(
-        "SELECT base_pk, base_sk_n::text, pk, item_data::text FROM \"_ddb_{index_id}\""
+    let expected: BTreeSet<(String, String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT pk, sk_n::text, item_data->'g'->>'S', item_data::text FROM \"_ddb_{table_id}\""
+        )))
+        .fetch_all(db)
+        .await
+        .expect("read the base table")
+        .into_iter()
+        .collect();
+    let indexed: BTreeSet<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        format!("SELECT base_pk, base_sk_n::text, pk, item_data::text FROM \"_ddb_{index_id}\""),
     ))
     .fetch_all(db)
     .await

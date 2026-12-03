@@ -66,9 +66,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -99,10 +99,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(4)
@@ -111,7 +113,7 @@ async fn scratch() -> Scratch {
         .expect("connect to the scratch database");
     // One scratch database stands in for both the catalog and the data database.
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -285,10 +287,12 @@ async fn relation_exists(db: &PgPool, id: &str) -> bool {
 }
 
 async fn index_row_count(db: &PgPool, index_id: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM \"_ddb_{index_id}\""))
-        .fetch_one(db)
-        .await
-        .expect("count the index rows")
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"_ddb_{index_id}\""
+    )))
+    .fetch_one(db)
+    .await
+    .expect("count the index rows")
 }
 
 /// Wait until the backfill has written at least `n` rows, which with a hold
@@ -336,17 +340,18 @@ async fn wait_queue_empty(db: &PgPool) {
 /// once, with the projected item equal to the base item (the GSI projects ALL).
 async fn assert_index_matches_base(db: &PgPool, table_id: &str, index_id: &str) {
     wait_queue_empty(db).await;
-    let expected: BTreeSet<(String, String, String, String)> = sqlx::query_as(&format!(
-        "SELECT pk, sk_n::text, item_data->'g'->>'S', item_data::text FROM \"_ddb_{table_id}\" \
+    let expected: BTreeSet<(String, String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT pk, sk_n::text, item_data->'g'->>'S', item_data::text FROM \"_ddb_{table_id}\" \
          WHERE item_data ? 'g' AND item_data ? 'r'"
-    ))
-    .fetch_all(db)
-    .await
-    .expect("read the base table")
-    .into_iter()
-    .collect();
-    let indexed: BTreeSet<(String, String, String, String)> = sqlx::query_as(&format!(
-        "SELECT base_pk, base_sk_n::text, pk, item_data::text FROM \"_ddb_{index_id}\""
+        )))
+        .fetch_all(db)
+        .await
+        .expect("read the base table")
+        .into_iter()
+        .collect();
+    let indexed: BTreeSet<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        format!("SELECT base_pk, base_sk_n::text, pk, item_data::text FROM \"_ddb_{index_id}\""),
     ))
     .fetch_all(db)
     .await
@@ -435,15 +440,15 @@ async fn a_build_that_fails_every_time_removes_the_index() {
     // One stored item that no longer decodes, so the backfill fails on it every
     // time.
     let base = format!("\"_ddb_{table_id}\"");
-    let original: String = sqlx::query_scalar(&format!(
+    let original: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT item_data::text FROM {base} WHERE pk = 'p0' AND sk_n = 0"
-    ))
+    )))
     .fetch_one(&s.db)
     .await
     .expect("read the item to break");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {base} SET item_data = $1::jsonb WHERE pk = 'p0' AND sk_n = 0"
-    ))
+    )))
     .bind(r#"{"pk":{"S":"p0"},"sk":{"N":"0"},"g":{"BOGUS":1}}"#)
     .execute(&s.db)
     .await
@@ -474,9 +479,9 @@ async fn a_build_that_fails_every_time_removes_the_index() {
     assert!(!exists, "the removed index's data table was left behind");
     assert_eq!(gidx_status(&describe(&s, TABLE).await), None);
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {base} SET item_data = $1::jsonb WHERE pk = 'p0' AND sk_n = 0"
-    ))
+    )))
     .bind(&original)
     .execute(&s.db)
     .await
@@ -520,9 +525,9 @@ async fn a_build_that_fails_for_a_passing_reason_stays_creating() {
     // An outside transaction holds the base table's ROW EXCLUSIVE lock, so every
     // write barrier attempt times out with SQLSTATE 55P03, which is transient.
     let mut blocker = s.db.begin().await.expect("begin the blocker");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE \"_ddb_{table_id}\" IN ROW EXCLUSIVE MODE"
-    ))
+    )))
     .execute(&mut *blocker)
     .await
     .expect("take the blocking lock");

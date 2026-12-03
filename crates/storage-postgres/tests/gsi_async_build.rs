@@ -68,9 +68,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -101,10 +101,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(2)
@@ -113,7 +115,7 @@ async fn scratch() -> Scratch {
         .expect("connect to the scratch database");
     // One scratch database stands in for both the catalog and the data database.
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -308,10 +310,12 @@ async fn data_table_id(db: &PgPool) -> String {
 }
 
 async fn index_row_count(db: &PgPool, index_id: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM \"_ddb_{index_id}\""))
-        .fetch_one(db)
-        .await
-        .expect("count the index rows")
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"_ddb_{index_id}\""
+    )))
+    .fetch_one(db)
+    .await
+    .expect("count the index rows")
 }
 
 /// Wait until the backfill has written at least `n` rows, which with a hold
@@ -332,9 +336,9 @@ async fn wait_index_rows_at_least(db: &PgPool, index_id: &str, n: i64) -> i64 {
 /// columns and the projected item, so a row with the right key but a stale
 /// projection shows up as a difference.
 async fn index_rows(db: &PgPool, index_id: &str) -> BTreeSet<(String, String, String, String)> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT base_pk, base_sk_n::text, pk, item_data::text FROM \"_ddb_{index_id}\""
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the index table");
@@ -344,10 +348,10 @@ async fn index_rows(db: &PgPool, index_id: &str) -> BTreeSet<(String, String, St
 /// `(pk, sk, g, item_data)` for every base item carrying `g`; the GSI projects
 /// ALL, so the index row's item is the base item.
 async fn expected_rows(db: &PgPool, table_id: &str) -> BTreeSet<(String, String, String, String)> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT pk, sk_n::text, item_data->'g'->>'S', item_data::text FROM \"_ddb_{table_id}\" \
          WHERE item_data ? 'g'"
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the base table");
