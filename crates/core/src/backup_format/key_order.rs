@@ -63,8 +63,10 @@
 //!   by an optionally signed decimal exponent that fits a signed 32-bit
 //!   integer (`-2147483648` to `2147483647`); no whitespace, no other
 //!   characters. An exponent outside that range is refused whatever the
-//!   value would be: `0E2147483648` and `0E-2147483649` are refused, while
-//!   `0E2147483647` and `0.0E-2147483648` are `0`. The value must have at most 38 significant digits after
+//!   value would be: `0E2147483648` and `0E-2147483649` are refused, and so
+//!   is a zero whose exponent less its fraction digits is outside the
+//!   magnitude range below (`0E2147483647`, `0.0E-2147483648`), while `0E125`
+//!   and `0E-130` are `0`. The value must have at most 38 significant digits after
 //!   leading and trailing zeros are dropped and a magnitude within
 //!   10^-130 to just under 10^126 (`1E-130` and `9.9E125` are accepted,
 //!   `1E-131` and `1E126` refused). Output: plain decimal without an

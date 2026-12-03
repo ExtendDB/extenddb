@@ -183,9 +183,9 @@ fn evaluate_arithmetic(
 /// and at most 38 digits, which keeps a sum to a few hundred digits.
 ///
 /// The decimal is parsed from the normalized text, not from `n`. The number
-/// check accepts a zero whose exponent fits in 32 bits without a range check
-/// and normalizes it to `0`; parsed as written, `1 + 0E-999999999` would
-/// scale `1` by 10^999999999.
+/// check normalizes a zero inside the range to `0`; parsed as written,
+/// `1 + 0E-130` would scale `1` by 10^130. A zero outside the range is
+/// refused like any other number outside it.
 ///
 /// # Errors
 ///

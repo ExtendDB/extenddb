@@ -5,7 +5,9 @@
 
 DynamoDB range checks a zero on its exponent less its fraction digits, as it
 does any other number: `0E126` is a `Number overflow` and `0E-131` a `Number
-underflow`. The checks match the message by its first words, because the
+underflow`. The legacy `QueryFilter`, `ScanFilter` and the Scan
+`ExpressionAttributeValues` check no number on main (#562, #618) and are not
+covered here. The checks match the message by its first words, because the
 prefix each operation puts ahead of it is covered by
 test_number_validation_all_ops.py.
 """
@@ -154,7 +156,7 @@ class TestRefused:
             },
         ), text)
 
-    def test_query_filter_value(self, dynamodb_client, number_table, value, text):
+    def test_query_filter_expression_value(self, dynamodb_client, number_table, value, text):
         _refused(lambda: dynamodb_client.query(
             TableName=number_table,
             KeyConditionExpression="pk = :p",
@@ -181,6 +183,19 @@ class TestRefused:
         _refused(lambda: dynamodb_client.execute_statement(
             Statement=f"SELECT * FROM \"{string_table}\" WHERE pk = 'a' AND n = {value}",
         ), text)
+
+
+def test_number_set_holding_a_refused_zero_and_zero(dynamodb_client, string_table):
+    # The request reader no longer folds `0E126` into `0`, so the pair is not
+    # reported as a duplicate. The set is refused either way.
+    with pytest.raises(ClientError) as ei:
+        dynamodb_client.put_item(
+            TableName=string_table,
+            Item={"pk": {"S": "a"}, "n": {"NS": ["0E126", "0"]}},
+        )
+    err = ei.value.response["Error"]
+    print("PROBE NS", err["Code"], err["Message"])
+    assert err["Code"] == "ValidationException"
 
 
 @pytest.mark.parametrize("value", ACCEPTED)
