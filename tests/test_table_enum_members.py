@@ -14,7 +14,8 @@ Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
   and so does a structure written as a JSON array or an enum written as an
   object.
   Its text there, such as "Unexpected field type", is not the text ExtendDB
-  sends, so these rows check the exception only.
+  sends, so these rows check the exception only. The UpdateTable
+  SSESpecification rows check the text too.
 - A TableClass outside its set gets the service's own sentence. A member of
   the wrong JSON type and a table name of a bad length or a bad character
   answer ahead of it, on CreateTable and on UpdateTable.
@@ -25,6 +26,17 @@ Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
   It reads an Enabled written as a string as the service's UpdateTable
   reads one, and records that boolean. No CreateTable with such a string
   was sent to the service, so those rows do not run against it.
+- On a table created without an SSESpecification or with KMS, UpdateTable
+  refuses the SSESpecification rows below with the sentences CreateTable
+  uses. A specification without Enabled that names SSEType or
+  KMSMasterKeyId is read as one with Enabled true, and a null Enabled counts
+  as absent. An Enabled written as a string is read as a boolean: "true",
+  "t", "yes", "y" and "1" in any ASCII case as true, and "false", "f",
+  "no", "n" and "0" as false. Another string, and an Enabled of another
+  JSON type, get SerializationException.
+  Enabled false on a table created without an SSESpecification gets a
+  sentence of its own, after the table lookup. The table keeps its
+  SSEDescription.
 - UpdateTable refuses before it looks up the table. After a refused
   CreateTable no table exists. After a refused UpdateTable the table has no
   stream, and the same UpdateTable with ``NEW_IMAGE`` enables one.
@@ -45,6 +57,7 @@ from raw_signed_request import signed_post
 
 REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
 SERIALIZATION = "SerializationException"
+NOT_FOUND = "ResourceNotFoundException"
 PROJECTION_SET = "[ALL, INCLUDE, KEYS_ONLY]"
 VIEW_SET = "[OLD_IMAGE, KEYS_ONLY, NEW_AND_OLD_IMAGES, NEW_IMAGE]"
 SSE_SET = "[AES256, KMS]"
@@ -314,6 +327,118 @@ ROWS += [
                    "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")),
 ]
 
+ROWS += [
+    # An Enabled of "yes" reads as true, so the table lookup answers
+    # (measured 2026-11-25).
+    ("ut-sse-enabled-yes-kms", "UpdateTable",
+     {"SSESpecification": {"Enabled": "yes", "SSEType": "KMS"}}, NOT_FOUND),
+    # The SSE faults come ahead of the stream view type and the index faults,
+    # also when the body sends the index first (measured 2026-11-25).
+    ("ut-sse-bogus-stream-bogus", "UpdateTable",
+     {"StreamSpecification": _stream(True, "BOGUS"),
+      "SSESpecification": {"Enabled": True, "SSEType": "BOGUS"}},
+     _both(SSE_BOGUS, _view("BOGUS"))),
+    ("ut-gsi-bogus-sse-bogus", "UpdateTable",
+     {"GlobalSecondaryIndexUpdates": [{"Create": _index("gsi1", "g", "BOGUS")}],
+      "AttributeDefinitions": _defs("g"),
+      "SSESpecification": {"Enabled": True, "SSEType": "BOGUS"}},
+     _both(SSE_BOGUS, _projection("BOGUS", "globalSecondaryIndexUpdates.1.member.create"))),
+]
+
+# Measured on 2 Dec 2026 on a table that does not exist, each body twice. An
+# Enabled written as a string reads as a boolean in any ASCII case, and
+# another string is refused. A null member counts as absent, so a null
+# Enabled beside an SSEType reads as Enabled true. An Enabled of another JSON
+# type is refused. The service sends no message for a list.
+AES256 = _invalid("SSEType AES256 is not supported")
+TYPE_DISABLED = _invalid("SSEType can not be specified if Enabled is false")
+UNEXPECTED_TOKEN = (SERIALIZATION, "Unexpected token received from parser")
+NUMBER_TO_BOOLEAN = (SERIALIZATION, "NUMBER_VALUE cannot be converted to Boolean")
+ROWS += [
+    (f"ut-sse-enabled-{enabled or 'empty'}-{sse_type.lower()}", "UpdateTable",
+     {"SSESpecification": {"Enabled": enabled, "SSEType": sse_type}}, expected)
+    for enabled, sse_type, expected in [
+        ("TRUE", "AES256", AES256), ("t", "AES256", AES256), ("1", "AES256", AES256),
+        ("FALSE", "KMS", TYPE_DISABLED), ("False", "KMS", TYPE_DISABLED),
+        ("no", "KMS", TYPE_DISABLED), ("f", "KMS", TYPE_DISABLED),
+        ("0", "KMS", TYPE_DISABLED), ("N", "KMS", TYPE_DISABLED),
+        ("", "KMS", UNEXPECTED_TOKEN), ("on", "KMS", UNEXPECTED_TOKEN),
+        ("maybe", "KMS", UNEXPECTED_TOKEN),
+    ]
+] + [
+    (f"ut-sse-{row_id}", "UpdateTable", {"SSESpecification": spec}, expected)
+    for row_id, spec, expected in [
+        ("enabled-null-kms", {"Enabled": None, "SSEType": "KMS"}, NOT_FOUND),
+        ("enabled-null-aes256", {"Enabled": None, "SSEType": "AES256"}, AES256),
+        ("enabled-number-kms", {"Enabled": 1, "SSEType": "KMS"}, NUMBER_TO_BOOLEAN),
+        ("enabled-number", {"Enabled": 1}, NUMBER_TO_BOOLEAN),
+        ("enabled-number-aes256", {"Enabled": 1, "SSEType": "AES256"}, NUMBER_TO_BOOLEAN),
+        ("enabled-zero-kms", {"Enabled": 0, "SSEType": "KMS"}, NUMBER_TO_BOOLEAN),
+        ("enabled-list-kms", {"Enabled": [True], "SSEType": "KMS"}, SERIALIZATION),
+        ("enabled-object-kms", {"Enabled": {}, "SSEType": "KMS"},
+         (SERIALIZATION, "Start of structure or map found where not expected")),
+        ("disabled-type-null", {"Enabled": False, "SSEType": None}, NOT_FOUND),
+        ("enabled-key-null", {"Enabled": True, "KMSMasterKeyId": None}, NOT_FOUND),
+        ("disabled-key-null", {"Enabled": False, "KMSMasterKeyId": None}, NOT_FOUND),
+        ("type-null", {"SSEType": None}, NOT_FOUND),
+        ("key-null", {"KMSMasterKeyId": None}, NOT_FOUND),
+        ("unknown-member", {"Foo": "x"}, NOT_FOUND),
+    ]
+]
+
+# UpdateTable of an existing table keyed on pk alone, created without an
+# SSESpecification or with KMS: (id, the table's SSESpecification, the
+# request's, the answer's message). <account> is the table's account.
+KMS = {"Enabled": True, "SSEType": "KMS"}
+KEY_ARN = "arn:aws:kms:eu-west-1:<account>:key/11111111-2222-3333-4444-555555555555"
+SSE_UPDATE_ROWS = [
+    ("aes256", None, {"Enabled": True, "SSEType": "AES256"},
+     _invalid("SSEType AES256 is not supported")),
+    ("bogus", None, {"Enabled": True, "SSEType": "BOGUS"}, SSE_BOGUS),
+    ("type-disabled", None, {"Enabled": False, "SSEType": "KMS"},
+     _invalid("SSEType can not be specified if Enabled is false")),
+    ("key-alias", None, {"Enabled": True, "KMSMasterKeyId": "alias/no-such-key"}, KMS_REQUIRED),
+    ("key-id", None, {"Enabled": True, "KMSMasterKeyId": "11111111-2222-3333-4444-555555555555"},
+     KMS_REQUIRED),
+    ("key-arn", None, {"Enabled": True, "KMSMasterKeyId": KEY_ARN}, KMS_REQUIRED),
+    ("bogus-key-2049", None, {"Enabled": True, "SSEType": "BOGUS", "KMSMasterKeyId": KEY_2049},
+     _both(KEY_FAULT, SSE_BOGUS)),
+    ("kms-aes256", KMS, {"Enabled": True, "SSEType": "AES256"},
+     _invalid("SSEType AES256 is not supported")),
+    ("kms-bogus", KMS, {"Enabled": True, "SSEType": "BOGUS"}, SSE_BOGUS),
+    ("kms-aes256-without-enabled", KMS, {"SSEType": "AES256"},
+     _invalid("SSEType AES256 is not supported")),
+    ("kms-key-without-enabled", KMS, {"KMSMasterKeyId": "alias/no-such-key"}, KMS_REQUIRED),
+    ("default-disabled", None, {"Enabled": False},
+     _invalid("Table is already encrypted by default")),
+    ("default-empty", None, {}, _invalid("Table is already encrypted by default")),
+    # Measured on a table that does not exist on 2026-11-25. Each answer
+    # comes before the table lookup.
+    ("enabled-true-string", None, {"Enabled": "true", "SSEType": "AES256"},
+     _invalid("SSEType AES256 is not supported")),
+    ("enabled-yes-string", None, {"Enabled": "yes", "SSEType": "AES256"},
+     _invalid("SSEType AES256 is not supported")),
+    ("kms-enabled-false-string", KMS, {"Enabled": "false", "SSEType": "KMS"},
+     _invalid("SSEType can not be specified if Enabled is false")),
+    ("kms-specification-string", KMS, "x", (SERIALIZATION, "Unexpected field type")),
+    ("sse-type-number", None, {"Enabled": True, "SSEType": 5},
+     (SERIALIZATION, "NUMBER_VALUE cannot be converted to String")),
+]
+
+# KMS beside a stream change and a billing change, on a table created without
+# an SSESpecification. A stream change beside ProvisionedThroughput answers its
+# own sentence ahead of the SSESpecification one (measured 2026-11-18).
+SSE_COMPANION_ROWS = [
+    ("stream-billing", {"StreamSpecification": _stream(True, "NEW_IMAGE"),
+                        "BillingMode": "PAY_PER_REQUEST"},
+     _invalid("Server-Side Encryption modification must be the only operation in the request")),
+    ("stream-throughput", {"StreamSpecification": _stream(True, "NEW_IMAGE"),
+                           "BillingMode": "PROVISIONED",
+                           "ProvisionedThroughput": {"ReadCapacityUnits": 5,
+                                                     "WriteCapacityUnits": 5}},
+     _invalid("You cannot modify stream status while updating table IOPS")),
+]
+
 
 @pytest.fixture(scope="module")
 def post(endpoint_url):
@@ -328,15 +453,20 @@ def post(endpoint_url):
     return _post
 
 
-def _assert_answer(resp, expected: str) -> None:
+def _assert_answer(resp, expected) -> None:
+    """``expected`` is the text of a ValidationException, SERIALIZATION or
+    NOT_FOUND for that exception with any text, or a pair of an exception and
+    its text."""
     assert resp.status_code == 400, resp.text
     payload = resp.json()
     kind = payload.get("__type", "").rsplit("#", 1)[-1]
-    if expected == SERIALIZATION:
-        assert kind == SERIALIZATION, payload
+    if expected in (SERIALIZATION, NOT_FOUND):
+        assert kind == expected, payload
         return
-    assert kind == "ValidationException", payload
-    assert payload.get("message", payload.get("Message")) == expected
+    if not isinstance(expected, tuple):
+        expected = ("ValidationException", expected)
+    assert kind == expected[0], payload
+    assert payload.get("message", payload.get("Message")) == expected[1]
 
 
 def _streams(endpoint_url, name: str) -> list:
@@ -360,6 +490,42 @@ def test_refused_request(dynamodb_client, unique_table_name, post, operation, me
     _assert_answer(resp, expected)
     with pytest.raises(dynamodb_client.exceptions.ResourceNotFoundException):
         dynamodb_client.describe_table(TableName=unique_table_name)
+
+
+@pytest.mark.parametrize(
+    ("created", "spec", "expected"),
+    [pytest.param(created, spec, expected, id=row_id)
+     for row_id, created, spec, expected in SSE_UPDATE_ROWS],
+)
+def test_refused_sse_update_keeps_the_table(create_and_cleanup_table, dynamodb_client,
+                                            unique_table_name, post, created, spec, expected):
+    table = create_and_cleanup_table(**({"SSESpecification": created} if created else {}))
+    account = table["TableDescription"]["TableArn"].split(":")[4]
+    if isinstance(spec, dict):
+        spec = {k: v.replace("<account>", account) if isinstance(v, str) else v
+                for k, v in spec.items()}
+    before = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+    resp = post("UpdateTable", {"TableName": unique_table_name, "SSESpecification": spec})
+    _assert_answer(resp, expected)
+    after = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+    assert after.get("SSEDescription") == before.get("SSEDescription"), after
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [pytest.param(members, expected, id=row_id)
+     for row_id, members, expected in SSE_COMPANION_ROWS],
+)
+def test_refused_sse_beside_a_stream_change(create_and_cleanup_table, dynamodb_client,
+                                            unique_table_name, post, members, expected):
+    create_and_cleanup_table()
+    before = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+    resp = post("UpdateTable", {"TableName": unique_table_name, "SSESpecification": KMS,
+                                **members})
+    _assert_answer(resp, expected)
+    after = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+    for key in ("SSEDescription", "StreamSpecification", "BillingModeSummary"):
+        assert after.get(key) == before.get(key), after
 
 
 def test_refused_update_leaves_existing_table_without_stream(

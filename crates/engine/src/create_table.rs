@@ -129,7 +129,7 @@ pub async fn handle_create_table(
 /// together, once [`read_sse_enabled`] has read its `Enabled`. They come
 /// after the member faults. An `Enabled` that is not a boolean is not
 /// checked.
-fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
+pub(crate) fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
     let Some(spec) = spec else {
         return Ok(());
     };
@@ -157,7 +157,7 @@ fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
 /// `"f"`, `"0"` and `"N"` read as false, `"TRUE"`, `"true"`, `"t"` and `"1"`
 /// as true, and `""`, `"on"` and `"maybe"` answer `Unexpected token received
 /// from parser`.
-fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
+pub(crate) fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
     let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
         return Ok(());
     };
