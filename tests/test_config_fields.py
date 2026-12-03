@@ -8,7 +8,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from conftest import wait_for_active
+from conftest import _is_real_dynamodb, wait_for_active
 
 SSE_KMS = {"Enabled": True, "SSEType": "KMS"}
 
@@ -79,16 +79,24 @@ class TestSSESpecification:
             pytest.param(SSE_KMS, SSE_KMS, True, id="kms-again"),
             pytest.param(SSE_KMS, {"Enabled": False}, False, id="disabled"),
             pytest.param(SSE_KMS, {}, False, id="kms-empty"),
+            # ExtendDB's answer, not a service measurement: it reads the null
+            # as absent, as for {}. DynamoDB's answer needs a table with KMS,
+            # and none was created to measure it.
+            pytest.param(SSE_KMS, {"Enabled": None}, False, id="kms-enabled-null",
+                         marks=pytest.mark.skipif(_is_real_dynamodb(),
+                                                  reason="extenddb_only: not measured")),
         ],
     )
     def test_update_table_records_sse(
-        self, create_and_cleanup_table, dynamodb_client, created, spec, enabled
+        self, create_and_cleanup_table, dynamodb_client, dynamodb_client_no_validation,
+        created, spec, enabled
     ):
         """Measured on 18 Nov 2026: DynamoDB accepts each request and reports
         UPDATING, then the new settings within a minute."""
         extra = {"SSESpecification": created} if created else {}
         table_name = create_and_cleanup_table(**extra)["TableDescription"]["TableName"]
-        dynamodb_client.update_table(TableName=table_name, SSESpecification=spec)
+        # The SDK refuses a null Enabled before it sends the request.
+        dynamodb_client_no_validation.update_table(TableName=table_name, SSESpecification=spec)
         sse = _settled_sse(dynamodb_client, table_name)
         if enabled:
             assert sse["Status"] == "ENABLED", sse
