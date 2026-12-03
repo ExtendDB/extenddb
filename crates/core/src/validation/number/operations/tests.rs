@@ -833,8 +833,7 @@ fn import_row_accepts_what_the_service_imports() {
     ] {
         assert_eq!(import_row(&import_item(&row)), Ok(()), "{row}");
     }
-    // The service refuses `0E126` as `Number overflow`; the row's value is
-    // `0` until the 64-bit reader range checks every zero (#618).
+    // `0E126` is read as a `Number overflow` as any number of that magnitude.
     let zero = json!({"pk": {"S": "a"}, "n": {"N": "0E126"}});
-    assert_eq!(import_row(&import_item(&zero)), Ok(()));
+    assert!(import_row(&import_item(&zero)).is_err());
 }

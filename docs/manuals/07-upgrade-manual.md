@@ -392,6 +392,12 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: a zero with an exponent outside the number range is refused
+
+**What changed** (#1526). A zero is range checked on its exponent less its fraction digits, as any other number is. `0E126` and `0.0E200` are refused as `Number overflow`, and `0E-131` and `0.0E-130` as `Number underflow`, on the item, key and expression value paths that check numbers. 1.1.0 stored such a zero as `0`. `0E125`, `0.0E126` and `0E-130` are still stored as `0`.
+
+**Who is affected.** Clients that send a zero with an exponent outside the range. Items already stored are not changed. `Scan` expression values are not checked yet.
+
 ### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
 
 **What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.
