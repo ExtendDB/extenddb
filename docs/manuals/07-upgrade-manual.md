@@ -401,6 +401,12 @@ deployment, even when no catalog migration is required.
 
 **Who is affected.** Clients that send many UpdateItem calls to one item on Cassandra. A client with a request timeout near 2 s can time out on a contended call that 1.1.0 answered sooner. No catalog migration or configuration change is required.
 
+### v1.2.0: a zero with an exponent outside the number range is refused
+
+**What changed** (#1526). A zero is range checked on its exponent less its fraction digits, as any other number is. `0E126` and `0.0E200` are refused as `Number overflow`, and `0E-131` and `0.0E-130` as `Number underflow`, on the item, key and expression value paths that check numbers, in PartiQL parameters and literals, and in ImportTable rows. 1.1.0 stored such a zero as `0`, and imported a row holding one with `0`. A row holding one is now skipped and the import ends `FAILED` with `ItemValidationError`. A zero written with many fraction digits and no exponent, such as a Java `BigDecimal` zero with scale 200 sent as `0.` followed by 200 zeros, is refused as `Number underflow` as well, since its magnitude is below the range. `0E125`, `0.0E126` and `0E-130` are still stored as `0`.
+
+**Who is affected.** Clients that send a zero with an exponent outside the range, or a zero with more than 130 fraction digits. Items already stored are not changed, and none is expected to hold such a zero with an exponent that fits in 32 bits. Before #620 (v0.1.15), BatchWriteItem and TransactWriteItems could store a zero with a larger exponent as written; such a zero was out of range before this change and still is. `Scan` expression values and `ScanFilter`, and the legacy `QueryFilter`, do not check numbers yet.
+
 ### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
 
 **What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.

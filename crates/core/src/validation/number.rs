@@ -179,23 +179,16 @@ pub fn normalize_number(s: &str) -> Result<String, NumberFault> {
 
     if significant.is_empty() {
         // DynamoDB range checks a zero on its exponent less its fraction
-        // digits (`0E126` is an overflow, `0.0E-130` an underflow). Only a zero
-        // whose exponent does not fit in an i32 is checked here. A refused
-        // zero keeps its raw spelling in `AttributeValue`, as every refused
-        // number does, and Query and Scan (#544, #562) do not validate
-        // numbers yet: refusing `0E126` here would make them look it up as a
-        // key of its own instead of `0` (#618).
-        if i32::try_from(explicit_exp).is_err() {
-            // The exponent of the normalized form `0.d * 10^n` is the point
-            // offset plus one, and DynamoDB computes it in 64 bits, where
-            // i64::MAX + 1 wraps to a negative exponent: `0E9223372036854775807`
-            // is an underflow, while `0E9223372036854775806` and
-            // `0.0E9223372036854775807` are overflows.
-            if normalized_exponent_exceeds_i64(point_offset) {
-                return Err(NumberFault::Underflow);
-            }
-            check_magnitude(point_offset)?;
+        // digits (`0E126` is an overflow, `0.0E-130` an underflow). The
+        // exponent of the normalized form `0.d * 10^n` is the point offset
+        // plus one, and DynamoDB computes it in 64 bits, where i64::MAX + 1
+        // wraps to a negative exponent: `0E9223372036854775807` is an
+        // underflow, while `0E9223372036854775806` and
+        // `0.0E9223372036854775807` are overflows.
+        if normalized_exponent_exceeds_i64(point_offset) {
+            return Err(NumberFault::Underflow);
         }
+        check_magnitude(point_offset)?;
         return Ok("0".to_owned());
     }
 
@@ -493,8 +486,15 @@ mod tests {
             let err = validate_and_normalize_number(input).unwrap_err();
             assert_eq!(err.to_string(), expected, "{input}");
         }
-        for zero in [".00E-2147483647", "0.0E-2147483648", "00.000E2147483647"] {
-            assert_eq!(validate_and_normalize_number(zero).unwrap(), "0", "{zero}");
+        // A zero is classified the same way: its magnitude is its exponent
+        // less its fraction digits.
+        for (zero, expected) in [
+            (".00E-2147483647", underflow),
+            ("0.0E-2147483648", underflow),
+            ("00.000E2147483647", overflow),
+        ] {
+            let err = validate_and_normalize_number(zero).unwrap_err();
+            assert_eq!(err.to_string(), expected, "{zero}");
         }
     }
 
@@ -654,10 +654,9 @@ mod tests {
         ] {
             assert_eq!(validate_and_normalize_number(n).unwrap(), "0", "{n:?}");
         }
-        // A zero whose exponent does not fit in an i32. DynamoDB also refuses a
-        // zero such as `0E126` whose exponent fits; see the comment in
-        // `validate_and_normalize_number` for why those are not checked.
-        for n in ["0E2147483648", "0E9223372036854775806"] {
+        // A zero whose exponent does not fit in an i32, and one whose exponent
+        // fits but is outside the range (`0E126`).
+        for n in ["0E2147483648", "0E9223372036854775806", "0E126", "0E999"] {
             assert_refused(n, OVERFLOW);
         }
         for n in [
@@ -673,28 +672,32 @@ mod tests {
         }
     }
 
-    // DynamoDB refuses each of these zeros: `0E126` and the next four are a
-    // `Number overflow`, `0.0E-130` and the rest a `Number underflow`. They
-    // stay accepted as 0 until Query and Scan (#544, #562) validate numbers,
-    // which #618 still tracks: a zero refused by this function keeps its raw
-    // spelling, and those operations would then look up `0E126` as a key of
-    // its own. Move these rows to the refused lists above when they do.
+    // A zero is range checked on its exponent less its fraction digits, as a
+    // number with other digits is: `0E126` and the next four are a `Number
+    // overflow`, `0.0E-130` and the rest a `Number underflow` (#1526).
     #[test]
-    fn zero_with_i32_exponent_stays_accepted_until_query_and_scan_validate() {
+    fn zero_with_exponent_inside_i32_is_range_checked() {
         for n in [
             "0E126",
             "00E126",
             "-0E126",
+            "0E999",
+            "0.0E200",
             "0E2147483647",
             "00.000E2147483647",
+        ] {
+            assert_refused(n, OVERFLOW);
+        }
+        for n in [
             "0.0E-130",
             "0E-131",
             "-0E-131",
+            "0E-999",
             "0.00E-131",
             "0E-2147483648",
             "0.0E-2147483648",
         ] {
-            assert_eq!(validate_and_normalize_number(n).unwrap(), "0", "{n:?}");
+            assert_refused(n, UNDERFLOW);
         }
     }
 

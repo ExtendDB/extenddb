@@ -328,11 +328,8 @@ pub enum ImportRowFault {
 /// the number `1E126` as the type mismatch; the caller checks numbers before
 /// keys, so only the second row's log line differs.
 ///
-/// Two values are read differently from the service:
+/// One value is read differently from the service:
 ///
-/// - A zero whose exponent fits in 32 bits reaches this check as `0` (see
-///   [`validate_number_i32_scale`]), so a row holding `0E126`, which the
-///   service refuses as `Number overflow`, is imported with `0`.
 /// - The service reads a Unicode decimal digit as the digit (a row holding
 ///   `\u{ff15}` was imported with `5`). This check does not, as no other
 ///   number check does, so such a row ends the import of the file.
@@ -456,11 +453,9 @@ fn number_text(empty: EmptyText, n: &str) -> Result<(), String> {
 ///    after the magnitude: 39 ones answer the 38-digit message, and 39 ones
 ///    with the exponent 200 answer `Number overflow`.
 ///
-/// The service applies these rules to a zero too (`0E126` is an overflow), but
-/// a zero whose exponent fits in 32 bits does not reach this check: the
-/// request's `AttributeValue` holds `0` for it, since
-/// [`validate_and_normalize_number`] range checks only a zero whose exponent
-/// does not fit (#618).
+/// The service applies these rules to a zero too (`0E126` is an overflow), and
+/// [`validate_and_normalize_number`] range checks a zero as well, so a zero
+/// out of range keeps its raw spelling and reaches this check.
 ///
 /// Java's `new BigDecimal(s)` reads a number this way. It also reads any
 /// Unicode decimal digit as a digit, and so does the service (`\u{ff15}` is
