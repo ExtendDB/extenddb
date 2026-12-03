@@ -39,6 +39,7 @@ use futures::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 
@@ -234,6 +235,9 @@ struct Fake {
     /// When set, `claim_restore` takes this long before it registers (a
     /// registration held behind the catalog's lock or pool).
     claim_restore_delay: Mutex<Option<Duration>>,
+    /// When set, `claim_restore` waits for one permit before it registers,
+    /// so a test can hold a registration in flight for as long as it needs.
+    claim_restore_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// What `finish_restore` answers when its conditions hold: ACTIVE, or
     /// DONE with the backfill pending (MongoDB).
     finish_pending: std::sync::atomic::AtomicBool,
@@ -2121,10 +2125,12 @@ impl BackupCatalog for Fake {
             return Box::pin(async move { Err(e) });
         }
         let delay = *self.claim_restore_delay.lock().unwrap();
+        let gate = self.claim_restore_gate.lock().unwrap().clone();
         Box::pin(async move {
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }
+            pass(gate.as_deref()).await;
             self.register_restore(account_id, input, registration)
         })
     }
@@ -3078,12 +3084,7 @@ impl RestoreEngine for Fake {
             self.bulk_loads_started
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let gate = self.bulk_load_gate.lock().unwrap().clone();
-            if let Some(gate) = gate {
-                gate.acquire()
-                    .await
-                    .expect("the gate is never closed")
-                    .forget();
-            }
+            pass(gate.as_deref()).await;
             let mut call = BulkLoadCall {
                 table_id: target.table_id.clone(),
                 file,
@@ -3094,12 +3095,7 @@ impl RestoreEngine for Fake {
             let mut failed = None;
             let item_gate = self.bulk_load_item_gate.lock().unwrap().clone();
             loop {
-                if let Some(gate) = &item_gate {
-                    gate.acquire()
-                        .await
-                        .expect("the gate is never closed")
-                        .forget();
-                }
+                pass(item_gate.as_deref()).await;
                 let Some(next) = items.next().await else {
                     break;
                 };
@@ -3257,15 +3253,10 @@ impl RestoreEngine for Fake {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let gate = self.count_gate.lock().unwrap().clone();
         Box::pin(async move {
-            if let Some(gate) = gate {
-                gate.acquire()
-                    .await
-                    .expect("the gate is never closed")
-                    .forget();
-            }
+            pass(gate.as_deref()).await;
             // Take one error from the budget, if any is left: a
             // compare-exchange loop, since `fetch_update` is deprecated on
-            // current stable and its replacement is unstable on 1.91.1.
+            // current stable and its replacement is unstable on 1.94.0.
             let mut left = self.count_errors.load(std::sync::atomic::Ordering::Acquire);
             while let Some(next) = left.checked_sub(1) {
                 match self.count_errors.compare_exchange(
@@ -3520,12 +3511,7 @@ impl SnapshotEngine for Fake {
                 (items.into_iter(), gate),
                 |(mut items, gate)| async move {
                     let next = items.next()?;
-                    if let Some(gate) = &gate {
-                        gate.acquire()
-                            .await
-                            .expect("the gate is never closed")
-                            .forget();
-                    }
+                    pass(gate.as_deref()).await;
                     Some((next, (items, gate)))
                 },
             )),
@@ -4380,6 +4366,8 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
     let base = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music");
     let upper = format!("{base}/backup/01791976431438-73D8D5BC");
     let not_found = format!("BackupNotFoundException: Backup not found: {upper}");
+    let mixed = format!("{base}/backup/01791976431438-73D8d5bc");
+    let mixed_not_found = format!("BackupNotFoundException: Backup not found: {mixed}");
     let cases: Vec<(String, &str)> = vec![
         ("x".to_owned(), INVALID),
         ("not-an-arn".to_owned(), INVALID),
@@ -4412,6 +4400,12 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("{base}/backup/"), INVALID),
         (format!("{base}/backup/1"), INVALID),
         (format!("{base}/backup/*"), INVALID),
+        // The id is counted in characters: two U+00E9 (4 bytes) and one
+        // U+20AC (3 bytes) are short, three U+00E9 are not an id (measured
+        // on DynamoDB in us-east-1 on 3 Dec 2026).
+        (format!("{base}/backup/\u{e9}\u{e9}"), INVALID),
+        (format!("{base}/backup/\u{20ac}"), INVALID),
+        (format!("{base}/backup/\u{e9}\u{e9}\u{e9}"), NOT_VALID),
         (format!("{base}/backup/bad"), NOT_VALID),
         (format!("{base}/backup/01791976431438-*"), NOT_VALID),
         (format!("{base}/backup/01791976431438-73d8d5b"), NOT_VALID),
@@ -4439,6 +4433,14 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
             "arn:aws-cn:dynamodb:cn-north-1:000000000000:x".to_owned(),
             DENIED,
         ),
+        // The account is read as sent: a leading space is the shape's
+        // answer, and a resource of only a newline is not empty (measured on
+        // 3 Dec 2026 on the three operations).
+        (
+            format!(" arn:aws:dynamodb:{REGION}:000000000000:x"),
+            INVALID,
+        ),
+        (format!("arn:aws:dynamodb:{REGION}:000000000000:\n"), DENIED),
         // A table segment outside the pattern, or of 300 characters, in
         // another account (measured on 22 Nov 2026 on the three operations);
         // the caller's own with the same segment is the shape's answer.
@@ -4460,8 +4462,10 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("arn:aws:dynamodb:{REGION}:000000000000"), INVALID),
         (format!("arn:aws:dynamodb:{REGION}:000000000000:"), INVALID),
         (format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:"), INVALID),
-        // The service's id shape in upper-case hex, which no build issues.
+        // The service's id shape in upper-case hex, which no build issues,
+        // and in mixed case (measured on DynamoDB in us-east-1 on 3 Dec 2026).
         (upper.clone(), not_found.as_str()),
+        (mixed.clone(), mixed_not_found.as_str()),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
     let answer = |e: DynamoDbError| format!("{}: {}", e.error_type(), e.message());
@@ -4666,7 +4670,8 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
 /// they do not find; one stored under other bounds is found (ExtendDB's
 /// choice). Measured on DynamoDB in us-east-1 on 21 and 22 Nov 2026, each
 /// request twice (DescribeBackup for the four region fields outside the
-/// shape, DeleteBackup for the first three of them).
+/// shape, DeleteBackup for the first three of them), and the rows of 3 Dec
+/// 2026.
 #[tokio::test]
 async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer() {
     const XREGION: &str = "ValidationException: Invalid Request: sseSpecificationOverride \
@@ -4677,6 +4682,9 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
                           and at most 255 characters long";
     // `{arn}` is the ARN as sent.
     const NOT_FOUND: &str = "BackupNotFoundException: Backup not found: {arn}";
+    const INDEX_A: &str = "ValidationException: 1 validation error detected: Value 'a' at \
+                           'globalSecondaryIndexOverride.1.member.indexName' failed to satisfy \
+                           constraint: Member must have length greater than or equal to 3";
     const ID: &str = "01791976431438-73d8d5bc";
     const UPPER: &str = "01791976431438-73D8D5BC";
     let arn_of = |partition: &str, region: &str, table: &str, id: &str| {
@@ -4689,6 +4697,15 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
     let null = json!({ "SSESpecificationOverride": null });
     let on = json!({ "SSESpecificationOverride": { "Enabled": true } });
     let empty = json!({ "SSESpecificationOverride": {} });
+    let prov = json!({ "BillingModeOverride": "PROVISIONED" });
+    let on_prov = json!({ "SSESpecificationOverride": { "Enabled": true },
+        "BillingModeOverride": "PROVISIONED" });
+    let index_a = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "a",
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" } }] });
+    let target_ab = json!({ "TargetTableName": "ab" });
+    let pay = json!({ "BillingModeOverride": "PAY" });
+    let (t255, t256) = ("t".repeat(255), "t".repeat(256));
     let long = "t".repeat(300);
     // (BackupArn, the request's other members, the restore's answer)
     let rows = [
@@ -4716,6 +4733,36 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
         (arn_of("aws", "us-west-2", &long, ID), &none, INVALID),
         (arn_of("aws", REGION, "ab", ID), &none, INVALID),
         (arn_of("aws", REGION, &long, ID), &none, INVALID),
+        // 3 Dec 2026: the cross-region text after an override's `IndexName`
+        // and before the PROVISIONED rule, for every ARN shape, and the
+        // PROVISIONED rule after the read.
+        (arn_of("aws", "us-west-2", "Music", ID), &prov, XREGION),
+        (arn_of("aws", "us-west-2", "Music", "bad"), &prov, XREGION),
+        (arn_of("aws", "us-west-2", "Music", ID), &on_prov, NOT_FOUND),
+        (arn_of("aws", REGION, "Music", ID), &prov, NOT_FOUND),
+        (arn_of("aws", "us-west-2", "Music", ID), &index_a, INDEX_A),
+        (
+            arn_of("aws", "us-west-2", "Music", "bad"),
+            &index_a,
+            INDEX_A,
+        ),
+        (arn_of("aws", "us/east-1", "Music", ID), &index_a, INDEX_A),
+        (arn_of("aws", REGION, "Music", "bad"), &index_a, INDEX_A),
+        // 3 Dec 2026: the bounds, a trailing newline, and a segment of 2
+        // characters before a bad TargetTableName or override value.
+        (arn_of("aws", "us-west-2", &t255, ID), &none, XREGION),
+        (arn_of("aws", "us-west-2", &t256, ID), &none, INVALID),
+        (arn_of("aws", REGION, &t255, ID), &none, NOT_FOUND),
+        (arn_of("aws", REGION, &t256, ID), &none, INVALID),
+        (arn_of("aws", REGION, "a", ID), &none, INVALID),
+        (
+            arn_of("aws", "us-west-2", "Music", ID) + "\n",
+            &none,
+            XREGION,
+        ),
+        (arn_of("aws", REGION, "ab", ID) + "\n", &none, INVALID),
+        (arn_of("aws", REGION, "ab", ID), &target_ab, INVALID),
+        (arn_of("aws", REGION, "ab", ID), &pay, INVALID),
     ];
     for (candidate, extra, restored) in rows {
         let mut body = extra.clone();
@@ -4746,14 +4793,72 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
     assert_eq!(described.unwrap().backup_details.backup_status, "AVAILABLE");
     let deleted = delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &spellings).await;
     assert_eq!(deleted.unwrap().backup_details.backup_status, "DELETED");
-    for table in ["ab", long.as_str()] {
-        let spellings = own(&arn_of("aws", REGION, table, ID));
-        let described = describe_backup(&*fake, ACCOUNT, REGION, &spellings).await;
-        assert_eq!(answer(described.unwrap_err()), INVALID, "{table}");
-        let deleted = delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &spellings).await;
-        assert_eq!(answer(deleted.unwrap_err()), INVALID, "{table}");
+    // A segment of 1, 256 or 300 characters too, before a bad id or region
+    // field, and one of 255 characters is not found (3 Dec 2026).
+    let (t255, t256) = ("t".repeat(255), "t".repeat(256));
+    let length_rows = [
+        (arn_of("aws", REGION, "ab", ID), INVALID),
+        (arn_of("aws", REGION, &long, ID), INVALID),
+        (arn_of("aws", REGION, "a", ID), INVALID),
+        (arn_of("aws", REGION, &t256, ID), INVALID),
+        (arn_of("aws", REGION, "ab", "bad"), INVALID),
+        (arn_of("aws", "us/east-1", "ab", ID), INVALID),
+        (arn_of("aws", "US-EAST-1", "ab", ID), INVALID),
+        (arn_of("aws", REGION, &t255, ID), NOT_FOUND),
+    ];
+    for (candidate, expected) in length_rows {
+        let expected = expected.replace("{arn}", &candidate);
+        let field = backup_arn_field(
+            &json!({ "BackupArn": candidate }),
+            ACCOUNT,
+            REGION,
+            &limits(),
+        );
+        let (described, deleted) = match field {
+            Err(e) => {
+                let refused = answer(e);
+                (refused.clone(), refused)
+            }
+            Ok(spellings) => {
+                let described = describe_backup(&*fake, ACCOUNT, REGION, &spellings).await;
+                let deleted = delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &spellings).await;
+                (answer(described.unwrap_err()), answer(deleted.unwrap_err()))
+            }
+        };
+        assert_eq!(described, expected, "describe {candidate}");
+        assert_eq!(deleted, expected, "delete {candidate}");
     }
     assert!(fake.restores().is_empty());
+}
+
+/// A backup stored under a table name outside the deployment's current
+/// bounds, one taken before `min_table_name_length` went up, still
+/// restores. With no backup of that name, the segment is `Invalid Backup
+/// ARN` before a target name of a bad length (measured on DynamoDB in
+/// us-east-1 on 3 Dec 2026).
+#[tokio::test]
+async fn a_backup_of_a_name_outside_the_current_bounds_restores() {
+    let stored = arn(ACCOUNT).replace("table/Music/", "table/ab/");
+    let mut src = source(None);
+    src.backup_arn.clone_from(&stored);
+    src.source_table_name = "ab".to_owned();
+    let fake = Fake::with_source(src);
+    fake.descriptions.lock().unwrap().insert(
+        stored.clone(),
+        backup_description("AVAILABLE", "PROVISIONED"),
+    );
+    restore(&fake, restore_body(json!({ "BackupArn": stored })))
+        .await
+        .unwrap();
+    assert_eq!(fake.restores().len(), 1);
+    let missing = stored.replace("73d8d5bc", "73d8d5bd");
+    let body = restore_body(json!({ "BackupArn": missing, "TargetTableName": "ab" }));
+    let err = restore(&fake, body).await.unwrap_err();
+    assert_eq!(
+        format!("{}: {}", err.error_type(), err.message()),
+        "ValidationException: Invalid Backup ARN"
+    );
+    assert_eq!(fake.restores().len(), 1);
 }
 
 /// An ARN in another partition names nothing here. One naming the caller's
@@ -4761,9 +4866,11 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
 /// valid` on every member that carries a backup ARN, after a restore's
 /// `TargetTableName`. One of another account is `AccessDeniedException`
 /// first, as one with an empty account is. Measured on DynamoDB in us-east-1
-/// on 21 Nov 2026 for `aws-cn` on RestoreTableFromBackup and DescribeBackup;
-/// the other partitions here are derived from it. The `ListBackups` cursor
-/// is refused with its own text before its account is compared.
+/// on 21 Nov 2026 for `aws-cn` on RestoreTableFromBackup and DescribeBackup,
+/// and on 25 Nov 2026 for the caller's account in `aws-cn` with the service's
+/// id shape in upper-case hex; the other rows here are derived from these.
+/// The `ListBackups` cursor is refused with its own text before its account
+/// is compared.
 #[tokio::test]
 async fn an_arn_in_another_partition_is_a_validation_exception() {
     let ours = arn(ACCOUNT);
@@ -4773,11 +4880,15 @@ async fn an_arn_in_another_partition_is_a_validation_exception() {
         .unwrap()
         .insert(ours.clone(), backup_description("AVAILABLE", "PROVISIONED"));
     *fake.summaries.lock().unwrap() = vec![summary(1, 1)];
-    for partition in ["aws-cn", "aws-us-gov", "aws-iso", "AWS", "x"] {
+    let id = "01791976431438-73d8d5bc";
+    let rows = ["aws-cn", "aws-us-gov", "aws-iso", "AWS", "x"]
+        .map(|partition| (partition, id))
+        .into_iter()
+        .chain([("aws-cn", "01791976431438-73D8D5BC")]);
+    for (partition, id) in rows {
         for account in [ACCOUNT, "999999999999"] {
-            let candidate = format!(
-                "arn:{partition}:dynamodb:{REGION}:{account}:table/Music/backup/01791976431438-73d8d5bc"
-            );
+            let candidate =
+                format!("arn:{partition}:dynamodb:{REGION}:{account}:table/Music/backup/{id}");
             let expected = if account == ACCOUNT {
                 "ValidationException: Invalid Request: BackupArn is not valid"
             } else {
@@ -4977,11 +5088,14 @@ fn throughput_override_under_pay_per_request_is_refused() {
 /// missing or short `TargetTableName`, then one message with the model's
 /// clauses (each throughput member missing or below 1, a fraction read as
 /// its integer part, the billing mode's enum, the SSE type's enum, the
-/// name's pattern, each member an index override entry is missing), then
-/// the `BackupArn`'s id, then the PROVISIONED rule. An empty
-/// `VectorIndexOverride` is no override. Measured on DynamoDB in us-east-1
-/// on 21 Nov 2026; the `{0, 0}` row on 13 and 14 Nov 2026 (#1048). Only the
-/// type of a `SerializationException` is checked (#1012).
+/// name's pattern, each member an index override entry is missing, the LSI
+/// list first), then the `BackupArn`'s id, then the PROVISIONED rule. An
+/// empty `VectorIndexOverride` is no override. Measured on DynamoDB in
+/// us-east-1 on 21 Nov 2026; the `{0, 0}` row on 13 and 14 Nov 2026
+/// (#1048); the rows of both index override lists and of a null throughput
+/// member on 25 Nov 2026; a `KeySchema` object and a `Projection` list
+/// inside a GSI override entry on 3 Dec 2026. Only the type of a
+/// `SerializationException` is checked (#1012).
 #[tokio::test]
 async fn a_restore_checks_its_members_in_the_services_order() {
     let at = |value: &str, path: &str, c: &str| {
@@ -5081,7 +5195,40 @@ async fn a_restore_checks_its_members_in_the_services_order() {
     let lsi_empty = json!({ "LocalSecondaryIndexOverride": [{}] });
     let sse_bad = json!({ "SSESpecificationOverride": { "SSEType": "BAD" } });
     let no_vector = json!({ "VectorIndexOverride": [] });
+    let both_lists = json!({ "GlobalSecondaryIndexOverride": [{}],
+        "LocalSecondaryIndexOverride": [{}] });
+    let both_nulls = [&lsi_nulls[1..], &gsi_nulls[1..]].concat();
+    let r_null_w1 = json!({ "ProvisionedThroughputOverride":
+        { "ReadCapacityUnits": null, "WriteCapacityUnits": 1 } });
+    let four = json!({ "GlobalSecondaryIndexOverride": [{}, {}, {}, {}] });
+    let units_four = json!({ "ProvisionedThroughputOverride": {},
+        "GlobalSecondaryIndexOverride": [{}, {}, {}, {}] });
+    // The three clauses of each of the four entries, in order.
+    let four_nulls: Vec<String> = (1..=4)
+        .flat_map(|n| {
+            ["indexName", "keySchema", "projection"]
+                .map(|m| null(&format!("globalSecondaryIndexOverride.{n}.member.{m}")))
+        })
+        .collect();
+    let index_null = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": null,
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" } }] });
+    let sse_of = |t: &str| json!({ "SSESpecificationOverride": { "SSEType": t } });
+    let sse_clause = |t: &str| at(t, "sSESpecificationOverride.sSEType", sse_types);
+    let below_min = json!({ "ProvisionedThroughputOverride":
+        { "ReadCapacityUnits": -1e30, "WriteCapacityUnits": 1 } });
+    let rcu_min = at(
+        "-9223372036854775808",
+        &format!("{pto}.readCapacityUnits"),
+        units,
+    );
     let named_pat = many(&[&pat, &gsi_nulls[2], &gsi_nulls[3]]);
+    let key_schema_object = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "gsi",
+        "KeySchema": { "AttributeName": "pk", "KeyType": "HASH" },
+        "Projection": { "ProjectionType": "ALL" } }] });
+    let projection_list = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "gsi",
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "Projection": ["ALL"] }] });
     // (BackupArn, TargetTableName, overrides, answer); a null member stands
     // for an absent one.
     let mut rows: Vec<(Value, Value, Value, String)> = vec![
@@ -5132,6 +5279,9 @@ async fn a_restore_checks_its_members_in_the_services_order() {
         (json!(bad_id), ok.clone(), read_string, ser.clone()),
         (json!("x"), short.clone(), enabled, ser.clone()),
         (json!(own), ok.clone(), pto_list, ser.clone()),
+        // A list or an object of the other compound kind inside an entry.
+        (json!("x"), short.clone(), key_schema_object, ser.clone()),
+        (json!(own), spaced.clone(), projection_list, ser.clone()),
     ];
     // A missing member, an SSE type outside its enum and a fraction among
     // the clauses, and an empty vector override (#1348).
@@ -5175,7 +5325,33 @@ async fn a_restore_checks_its_members_in_the_services_order() {
         row("x", &spaced, &sse_bad, invalid.clone()),
         row(&own, &spaced, &no_vector, one(&pat)),
         row(&bad_id, &ok, &no_vector, not_valid.clone()),
+        // The entries of the LSI list before those of the GSI list, and a
+        // null throughput member as a missing one (25 Nov 2026).
+        row(&own, &ok, &both_lists, many(&both_nulls)),
+        row(&own, &ok, &r_null_w1, one(&r_null)),
+        // The first 10 clauses alone, the name's and a throughput's among
+        // them; a null IndexName; two SSE types outside the enum; a figure
+        // below the 64-bit range (3 Dec 2026).
+        row(&own, &ok, &four, many(&four_nulls[..10])),
+        row(
+            &own,
+            &spaced,
+            &four,
+            many(&[&[pat.clone()], &four_nulls[..9]].concat()),
+        ),
+        row(
+            &own,
+            &ok,
+            &units_four,
+            many(&[&[w_null.clone(), r_null.clone()], &four_nulls[..8]].concat()),
+        ),
+        row(&own, &ok, &index_null, one(&gsi_nulls[1])),
+        row(&own, &ok, &sse_of(""), one(&sse_clause(""))),
+        row(&own, &ok, &sse_of("kms"), one(&sse_clause("kms"))),
+        row(&own, &ok, &below_min, one(&rcu_min)),
     ]);
+    // The paths stop at the 10 a message lists.
+    assert_eq!(overrides::IndexOverrides::missing_members(&four).len(), 10);
     for (backup_arn, target, overrides, expected) in rows {
         let mut body = overrides.clone();
         body["BackupArn"] = backup_arn;
@@ -5314,7 +5490,35 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
             };
             assert_eq!(got, answer, "{field} {name} {target} {account}");
             assert_eq!(fake.source_reads(), 0, "{field} {name}");
+            assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
         }
+    }
+}
+
+/// A restore's `TargetTableName` is checked against the deployment's table
+/// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
+/// 20, a name of 4 or 21 characters gets the restore's length text with
+/// those bounds, and no backup is read.
+#[tokio::test]
+async fn a_restore_target_name_is_checked_against_the_deployments_bounds() {
+    let limits = LimitsConfig {
+        min_table_name_length: 5,
+        max_table_name_length: 20,
+        ..LimitsConfig::default()
+    };
+    for target in ["abcd".to_owned(), "x".repeat(21)] {
+        let fake = Arc::new(Fake::default());
+        let body = restore_body(json!({ "TargetTableName": target }));
+        let err = restore_table_from_backup(&fake, &runtime(), ACCOUNT, REGION, &limits, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            validation_message(err),
+            "TableName must be at least 5 characters long and at most 20 characters long",
+            "{target}"
+        );
+        assert_eq!(fake.source_reads(), 0, "{target}");
+        assert!(fake.row_reads.lock().unwrap().is_empty(), "{target}");
     }
 }
 
@@ -6283,8 +6487,11 @@ async fn provisioned_override_on_an_on_demand_gsi_has_the_services_text() {
     );
 }
 
+/// The PROVISIONED rule comes after the backup is read, as DynamoDB checks
+/// it: a backup that does not exist is `BackupNotFoundException` (measured
+/// on DynamoDB in us-east-1 on 3 Dec 2026).
 #[tokio::test]
-async fn override_shape_is_refused_before_any_storage_read() {
+async fn override_shape_is_refused_after_the_backup_is_read() {
     let fake = Arc::new(Fake::default());
     let err = restore(
         &fake,
@@ -6292,10 +6499,12 @@ async fn override_shape_is_refused_before_any_storage_read() {
     )
     .await
     .unwrap_err();
-    assert!(validation_message(err).contains("ProvisionedThroughputOverride must"));
-    assert_eq!(fake.source_reads(), 0);
-    // The manifest path refuses the shape the same way, before any store or
-    // row read.
+    assert!(
+        matches!(err, DynamoDbError::BackupNotFoundException(_)),
+        "{err:?}"
+    );
+    // A backup that exists gets the rule's text, on the legacy path and on
+    // the manifest path, before any restore is registered.
     let err = restored_input(
         source(Some(definition("PROVISIONED"))),
         json!({ "BillingModeOverride": "PROVISIONED" }),
@@ -7316,7 +7525,7 @@ async fn describe_backup_survives_a_definition_that_does_not_read() {
         let fake = fake_with_backup("AVAILABLE", source(Some(definition("PROVISIONED"))));
         *fake.source_error.lock().unwrap() = Some(err);
         // The backup operations' mapping reports both as a 500
-        // (`storage_err_to_dynamo` in backup.rs), which SDKs retry.
+        // (`storage_err_to_dynamo` in backup_requests.rs), which SDKs retry.
         match describe_backup(&*fake, ACCOUNT, REGION, &own(&arn_text)).await {
             Err(DynamoDbError::InternalServerError(_)) => {}
             other => panic!("{what} must reach the client as an error: {other:?}"),
@@ -12555,6 +12764,16 @@ fn closed_gate() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(0))
 }
 
+/// Wait for one permit of `gate`, when there is one, and keep it.
+async fn pass(gate: Option<&tokio::sync::Semaphore>) {
+    if let Some(gate) = gate {
+        gate.acquire()
+            .await
+            .expect("the gate is never closed")
+            .forget();
+    }
+}
+
 /// The settings the job tests run with: small files, a short heartbeat.
 fn job_settings() -> JobSettings {
     JobSettings {
@@ -15049,7 +15268,7 @@ fn songs_from(from: usize, n: usize) -> Vec<Item> {
 }
 
 /// A healthy runtime on `mem` with a spool at `spool` (an S3 store's shape),
-/// the job settings and a collector.
+/// the job settings at a 1 s heartbeat, and a collector.
 fn spooled_runtime(mem: &Arc<MemStore>, spool: &std::path::Path) -> BackupRuntime {
     runtime()
         .with_store(
@@ -15069,7 +15288,16 @@ fn spooled_runtime(mem: &Arc<MemStore>, spool: &std::path::Path) -> BackupRuntim
             )
             .with_manifest_names("bucket".to_owned(), "prefix/".to_owned()),
         )
-        .with_job_settings(job_settings())
+        // A 1 s heartbeat, not the 50 ms of `job_settings`: the claim window is
+        // two periods, and a spooled job's first claim check comes after its
+        // first beat (a resume's is the takeover's return inside the reconciler
+        // cycle), the spool entry's open, its fsynced document writes and the
+        // test's own steps, which a loaded host can stretch past 100 ms and end
+        // the job as a lost claim before its first download.
+        .with_job_settings(JobSettings {
+            heartbeat_interval: Duration::from_secs(1),
+            ..job_settings()
+        })
         .with_metrics(Arc::new(extenddb_core::metrics::MetricsCollector::new()))
 }
 
@@ -16509,8 +16737,9 @@ async fn an_s3_restore_spools_every_file_and_removes_its_entry_at_the_end() {
 /// A resumed job skips the files and items the record and the progress rows
 /// account for: the first open file is loaded from its `start_at` with
 /// `reapplying`, the rest from 0 without it, and the count covers the whole
-/// manifest.
-#[tokio::test]
+/// manifest. The clock is paused so a loaded host cannot age the job's
+/// last beat past its two-period claim window before the DONE write.
+#[tokio::test(start_paused = true)]
 async fn a_resume_loads_from_the_recorded_progress() {
     let mem = Arc::new(MemStore::default());
     mem.insert(STORE_IDENTITY_KEY, &identity_file("store-1", "catalog-1"));
@@ -20393,9 +20622,14 @@ async fn the_reconciler_fails_a_dead_restore_whose_target_has_no_tables() {
 /// target or being refused; a restore of another backup into the same name
 /// while that registration is in flight is `TableInUseException` (the 60 s
 /// registration bound equals botocore's default read timeout, so a client
-/// retries while the first registration still holds the lock).
+/// retries while the first registration still holds the lock). The
+/// registration is held by a gate the test opens only once both requests
+/// have met it: the in-flight entry ends with the retry's answer, so a
+/// request sent after the retry answered would meet the committed target
+/// at the name check (`check_restore_target_name`) instead (#951).
 #[tokio::test]
 async fn a_retry_waits_on_its_registration_and_another_backup_is_refused() {
+    let (lines, _guard) = LogLines::capture();
     let mem = Arc::new(MemStore::default());
     mem.insert(STORE_IDENTITY_KEY, &identity_file("store-1", "catalog-1"));
     let fake = Arc::new(Fake::default());
@@ -20412,8 +20646,9 @@ async fn a_retry_waits_on_its_registration_and_another_backup_is_refused() {
     seed_manifest_backup(&fake, &mem, &arn_b, music_source_table(), &[songs(2)], true);
     let runtime = Arc::new(job_runtime(&mem));
     // Hold the first registration mid-flight so the target is not yet
-    // created when the retry's name check runs.
-    *fake.claim_restore_delay.lock().unwrap() = Some(Duration::from_millis(400));
+    // created while the other two requests run.
+    let gate = closed_gate();
+    *fake.claim_restore_gate.lock().unwrap() = Some(Arc::clone(&gate));
 
     let first = {
         let fake = Arc::clone(&fake);
@@ -20430,18 +20665,8 @@ async fn a_retry_waits_on_its_registration_and_another_backup_is_refused() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // The retry of the same request waits and is answered CREATING.
-    let retry = restore_on(&fake, &runtime, &restore_body(json!({})))
-        .await
-        .unwrap();
-    assert_eq!(retry["TableDescription"]["TableStatus"], "CREATING");
-    assert_eq!(
-        retry["TableDescription"]["RestoreSummary"]["SourceBackupArn"],
-        arn(ACCOUNT)
-    );
-
     // A different backup into the same name is refused while the first is in
-    // flight.
+    // flight, without a registration of its own.
     let other = restore_on(
         &fake,
         &runtime,
@@ -20452,6 +20677,33 @@ async fn a_retry_waits_on_its_registration_and_another_backup_is_refused() {
     assert!(
         matches!(other, DynamoDbError::TableInUseException(_)),
         "{other:?}"
+    );
+    assert_eq!(fake.restore_claims.lock().unwrap().len(), 1);
+
+    // The retry of the same request waits and is answered CREATING once the
+    // registration returns.
+    let retry = {
+        let fake = Arc::clone(&fake);
+        let runtime = Arc::clone(&runtime);
+        tokio::spawn(async move { restore_on(&fake, &runtime, &restore_body(json!({}))).await })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while lines
+        .containing("a registration of this request is in flight")
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the retry never met the registration in flight"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    gate.add_permits(1);
+    let retry = retry.await.unwrap().unwrap();
+    assert_eq!(retry["TableDescription"]["TableStatus"], "CREATING");
+    assert_eq!(
+        retry["TableDescription"]["RestoreSummary"]["SourceBackupArn"],
+        arn(ACCOUNT)
     );
 
     let first = first.await.unwrap().unwrap();

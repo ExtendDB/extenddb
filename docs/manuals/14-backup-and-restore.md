@@ -1154,7 +1154,7 @@ A restore reproduces what Amazon DynamoDB's does, on every backend, with one gap
 Reapply what is not carried by hand after the restore. The overrides of `RestoreTableFromBackup`
 (`BillingModeOverride`, `GlobalSecondaryIndexOverride`, `LocalSecondaryIndexOverride`,
 `SSESpecificationOverride`, `OnDemandThroughputOverride`, `ProvisionedThroughputOverride`) apply as on the
-service; `VectorIndexOverride` is refused.
+service. A `VectorIndexOverride` with entries is refused, and a null or an empty one is no override.
 
 Across backends: a store-backed backup restores into any backend, with these refusals, each before any table
 is created or with the target removed:
