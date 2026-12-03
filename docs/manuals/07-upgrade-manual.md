@@ -410,9 +410,9 @@ deployment, even when no catalog migration is required.
 
 **Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
 
-### v1.1.0: an expression name that starts with `_` is refused
+### v1.2.0: an expression name that starts with `_` is refused
 
-**What changed.** An attribute name that starts with `_`, written in an expression without an `ExpressionAttributeNames` placeholder, now gets `ValidationException` with the service's syntax error. For example, `attribute_exists(_x)` in a Scan filter gets "Invalid FilterExpression: Syntax error; token: \"_\", near: \"(_x\"". This holds in condition, filter, key condition, projection and update expressions. 1.0.0 served such a name. A `_` after the first character of a name stays part of the name, and a `#name` placeholder can still stand for a name that starts with `_`. On Query, a key condition that the tokenizer refuses now gets that answer when the table does not exist. A key condition over the expression size limit gets the size error there. 1.0.0 answered `ResourceNotFoundException` to both.
+**What changed** (#1131, fixes #1018). An attribute name that starts with `_`, written in an expression without an `ExpressionAttributeNames` placeholder, now gets `ValidationException` with the service's syntax error. For example, `attribute_exists(_x)` in a Scan filter gets "Invalid FilterExpression: Syntax error; token: \"_\", near: \"(_x\"". This holds in condition, filter, key condition, projection and update expressions. 1.1.0 served such a name. A `_` after the first character of a name stays part of the name, and a `#name` placeholder can still stand for a name that starts with `_`. On Query, a key condition, a filter or a projection that the tokenizer refuses now gets that answer when the table does not exist. A key condition over the expression size limit gets the size error there. 1.1.0 answered `ResourceNotFoundException` to each.
 
 **Who is affected.** A client that writes such a name in an expression gets the error after the upgrade. Write the name through `ExpressionAttributeNames`. No catalog migration or configuration change is required.
 
