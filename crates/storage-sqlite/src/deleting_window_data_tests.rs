@@ -195,6 +195,22 @@ async fn a_request_after_the_data_drop_is_table_not_found() {
         matches!(&err, StorageError::TableNotFound(name) if name == "t"),
         "expected TableNotFound(\"t\"), got {err:?}"
     );
+    let (condition, query_maps) = query_pk("pre");
+    let query = engine
+        .query(&key_info, &condition, &query_maps, true, None, None, None)
+        .await
+        .map(|_| ());
+    let scan = engine
+        .scan(&key_info, None, None, None, None, None)
+        .await
+        .map(|_| ());
+    for (what, result) in [("Query", query), ("Scan", scan)] {
+        let err = result.expect_err(what);
+        assert!(
+            matches!(&err, StorageError::TableNotFound(name) if name == "t"),
+            "{what}: expected TableNotFound(\"t\"), got {err:?}"
+        );
+    }
     // The transaction paths run outside the single-request statements, so
     // they are funnelled at their own entry points.
     let pre = item("pre");
