@@ -117,14 +117,17 @@ fn quoted_map(tables: &[(&str, Option<usize>)]) -> String {
 /// 25, in the service's text (measured 2026-10-21 and 2026-12-02).
 const MAP_VALUE: &str = "Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]";
 
-/// The refusal of a `BatchWriteItem` whose `tables` fail `constraint`, in the
-/// one clause at `requestItems` that the service gives, which quotes the whole
-/// request map (measured 2026-11-25 and 2026-12-02).
-fn quoted_refusal(tables: &[(&str, Option<usize>)], constraint: &str) -> DynamoDbError {
-    validation_refusal(vec![format!(
-        "Value '{}' at 'requestItems' failed to satisfy constraint: {constraint}",
-        quoted_map(tables)
-    )])
+/// The refusal of a `BatchWriteItem` whose `tables` fail `constraints`, one
+/// clause at `requestItems` for each, which quotes the whole request map
+/// (measured 2026-11-25 and 2026-12-02).
+fn quoted_refusal(tables: &[(&str, Option<usize>)], constraints: &[&str]) -> DynamoDbError {
+    let map = quoted_map(tables);
+    validation_refusal(
+        constraints
+            .iter()
+            .map(|c| format!("Value '{map}' at 'requestItems' failed to satisfy constraint: {c}"))
+            .collect(),
+    )
 }
 
 /// Check the table and item counts of a `BatchGetItem` or `BatchWriteItem`.
@@ -133,8 +136,9 @@ fn quoted_refusal(tables: &[(&str, Option<usize>)], constraint: &str) -> DynamoD
 /// (`BatchGetItem`) or write-request count (`BatchWriteItem`), or `None` when
 /// the entry is not the expected shape; the handler's deserialization rejects
 /// such an entry, so it counts towards the number of tables only. The checks
-/// run in this order: an empty `RequestItems`, too many tables, tables with
-/// too many items or none, too many items in total.
+/// run in this order: an empty `RequestItems`, then too many tables and the
+/// tables with too many items or none, in one refusal, then too many items in
+/// total.
 ///
 /// # Errors
 ///
@@ -158,26 +162,22 @@ pub(crate) fn check_batch_counts(
         }));
     }
 
+    // The service names the table count first when it is over the limit,
+    // then the tables with too many items or none, before it counts the
+    // total.
     let too_many = format!("Member must have length less than or equal to {limit}");
-    if tables.len() > limit {
-        return Err(if get {
-            validation_refusal(vec![format!(
-                "Value at 'RequestItems' failed to satisfy constraint: {too_many}"
-            )])
-        } else {
-            quoted_refusal(tables, &too_many)
-        });
-    }
-
-    // The service names each `BatchGetItem` table with too many keys or none,
-    // before it counts the total, and counts only the tables it names. It
-    // listed them in a different order from one send to the next (measured
-    // 2026-11-20). It refuses such `BatchWriteItem` tables in one clause.
     let outside = |count: Option<usize>| count.filter(|&n| n == 0 || n > limit);
+    let over = tables.len() > limit;
     if get {
-        let failed: Vec<String> = tables
-            .iter()
-            .filter_map(|&(t, count)| {
+        // It names each such `BatchGetItem` table, at most `MAX_PARTS`
+        // clauses in all, and counts only the clauses it lists. It listed
+        // the tables in a different order from one send to the next
+        // (measured 2026-11-20). The cap also bounds the clauses this
+        // formats for a request of many tables.
+        let failed: Vec<String> = over
+            .then(|| format!("Value at 'RequestItems' failed to satisfy constraint: {too_many}"))
+            .into_iter()
+            .chain(tables.iter().filter_map(|&(t, count)| {
                 let bound = if outside(count)? == 0 {
                     AT_LEAST_ONE
                 } else {
@@ -186,13 +186,22 @@ pub(crate) fn check_batch_counts(
                 Some(format!(
                     "Value at 'RequestItems.{t}.member.Keys' failed to satisfy constraint: {bound}"
                 ))
-            })
+            }))
+            .take(MAX_PARTS)
             .collect();
         if !failed.is_empty() {
             return Err(validation_refusal(failed));
         }
-    } else if tables.iter().any(|&(_, count)| outside(count).is_some()) {
-        return Err(quoted_refusal(tables, MAP_VALUE));
+    } else {
+        // It gives a `BatchWriteItem` one clause for all such tables.
+        let faulty = tables.iter().any(|&(_, count)| outside(count).is_some());
+        let failed: Vec<&str> = [(over, too_many.as_str()), (faulty, MAP_VALUE)]
+            .into_iter()
+            .filter_map(|(fails, constraint)| fails.then_some(constraint))
+            .collect();
+        if !failed.is_empty() {
+            return Err(quoted_refusal(tables, &failed));
+        }
     }
 
     let total: usize = tables.iter().filter_map(|(_, n)| *n).sum();
@@ -329,12 +338,6 @@ mod tests {
             message(check_request_item_counts("BatchGetItem", &bgi(&tables))),
             "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length less than or equal to 100"
         );
-        // 101 tables with no keys: still the table count.
-        let tables: Vec<(&str, usize)> = many.iter().map(|t| (t.as_str(), 0)).collect();
-        assert!(
-            message(check_request_item_counts("BatchGetItem", &bgi(&tables)))
-                .ends_with("Member must have length less than or equal to 100")
-        );
         assert_eq!(
             message(check_request_item_counts(
                 "BatchGetItem",
@@ -364,28 +367,19 @@ mod tests {
     fn batch_count_refusals_name_each_path() {
         // The service's answers to these requests: BatchGetItem measured
         // 2026-11-20, and 2026-10-21 for the last two; BatchWriteItem, which
-        // quotes the request map in one clause, 2026-11-25 and 2026-12-02.
+        // quotes the request map in each clause, 2026-11-25 and 2026-12-02.
         const LE25: &str = "Member must have length less than or equal to 25";
         const LE100: &str = "less than or equal to 100";
         const GE1: &str = "greater than or equal to 1";
-        let g = |t: &str, bound: &str| {
+        let at = |path: &str, bound: &str| {
             format!(
-                "Value at 'RequestItems.{t}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
+                "Value at '{path}' failed to satisfy constraint: Member must have length {bound}"
             )
         };
+        let g = |t: &str, bound: &str| at(&format!("RequestItems.{t}.member.Keys"), bound);
         let one = |c: String| format!("1 validation error detected: {c}");
         let two = |a: String, b: String| format!("2 validation errors detected: {a}; {b}");
-        let quoted = |tables: &[(&str, usize)], constraint: &str| {
-            let map: Vec<String> = tables
-                .iter()
-                .map(|(t, n)| format!("{t}=[{}]", vec!["WriteRequest"; *n].join(", ")))
-                .collect();
-            one(format!(
-                "Value '{{{}}}' at 'requestItems' failed to satisfy constraint: {constraint}",
-                map.join(", ")
-            ))
-        };
-        let many = names(26);
+        let many = names(101);
         let first = |n: usize, count: usize| -> Vec<(&str, usize)> {
             many[..n].iter().map(|t| (t.as_str(), count)).collect()
         };
@@ -393,20 +387,71 @@ mod tests {
             let clauses: Vec<String> = many[..10].iter().map(|t| clause(t)).collect();
             format!("10 validation errors detected: {}", clauses.join("; "))
         };
-        let bw = |tables: &[(&str, usize)], constraint: &str| {
-            ("BatchWriteItem", bwi(tables), quoted(tables, constraint))
+        // `n` tables of one item, except none in `empty` and `big.1` at `big.0`.
+        let mix = |n: usize, empty: std::ops::Range<usize>, big: Option<(usize, usize)>| {
+            let mut tables = first(n, 1);
+            tables[empty].iter_mut().for_each(|t| t.1 = 0);
+            if let Some((i, count)) = big {
+                tables[i].1 = count;
+            }
+            tables
         };
+        let gap = |n: usize, empty: std::ops::Range<usize>| mix(n, empty, None);
+        // The table count clause, then `tables`.
+        let over = |tables: &[String]| {
+            let clauses = [&[at("RequestItems", LE100)][..], tables].concat();
+            format!(
+                "{} validation errors detected: {}",
+                clauses.len(),
+                clauses.join("; ")
+            )
+        };
+        // The table count clause, then `clause` of each table from t001 to t009.
+        // Past 9 failed tables, the service named another 9 on each send, so
+        // the rows with 10 failed tables expect the first 9 in name order.
+        let nine = |bound: &str| {
+            let tables: Vec<String> = many[1..10].iter().map(|t| g(t, bound)).collect();
+            over(&tables)
+        };
+        // A `BatchWriteItem` of `tables`, refused in one clause for each of
+        // `constraints`, each quoting the request map.
+        let bw = |tables: &[(&str, usize)], constraints: &[&str]| {
+            let map: Vec<String> = tables
+                .iter()
+                .map(|(t, n)| format!("{t}=[{}]", vec!["WriteRequest"; *n].join(", ")))
+                .collect();
+            let clauses: Vec<String> = constraints
+                .iter()
+                .map(|c| {
+                    let map = map.join(", ");
+                    format!("Value '{{{map}}}' at 'requestItems' failed to satisfy constraint: {c}")
+                })
+                .collect();
+            let errors = if clauses.len() > 1 { "errors" } else { "error" };
+            let refusal = format!(
+                "{} validation {errors} detected: {}",
+                clauses.len(),
+                clauses.join("; ")
+            );
+            ("BatchWriteItem", bwi(tables), refusal)
+        };
+        let both = [LE25, MAP_VALUE];
         let bg = "BatchGetItem";
         let cases = [
-            bw(&[("t.2", 26)], MAP_VALUE),
-            bw(&[("a", 26), ("b", 26)], MAP_VALUE),
-            bw(&[("a", 1), ("b", 26)], MAP_VALUE),
-            bw(&first(11, 26), MAP_VALUE),
-            bw(&first(26, 1), LE25),
-            bw(&[("a", 1), ("b", 0)], MAP_VALUE),
-            bw(&[("a", 26), ("b", 0)], MAP_VALUE),
-            bw(&[("a", 20), ("b", 10), ("c", 0)], MAP_VALUE),
-            bw(&first(11, 0), MAP_VALUE),
+            bw(&[("t.2", 26)], &[MAP_VALUE]),
+            bw(&[("a", 26), ("b", 26)], &[MAP_VALUE]),
+            bw(&[("a", 1), ("b", 26)], &[MAP_VALUE]),
+            bw(&first(11, 26), &[MAP_VALUE]),
+            bw(&first(26, 1), &[LE25]),
+            bw(&[("a", 1), ("b", 0)], &[MAP_VALUE]),
+            bw(&[("a", 26), ("b", 0)], &[MAP_VALUE]),
+            bw(&[("a", 20), ("b", 10), ("c", 0)], &[MAP_VALUE]),
+            bw(&first(11, 0), &[MAP_VALUE]),
+            bw(&gap(26, 13..14), &both),
+            bw(&gap(30, 13..14), &both),
+            bw(&gap(26, 1..10), &both),
+            bw(&gap(26, 1..11), &both),
+            bw(&mix(26, 5..6, Some((9, 26))), &both),
             (
                 bg,
                 bgi(&[("a", 101), ("b", 101)]),
@@ -419,6 +464,14 @@ mod tests {
                 two(g("a", LE100), g("b", GE1)),
             ),
             (bg, bgi(&[("a", 60), ("b", 41), ("c", 0)]), one(g("c", GE1))),
+            (bg, bgi(&gap(101, 50..51)), over(&[g("t050", GE1)])),
+            (bg, bgi(&gap(101, 1..10)), nine(GE1)),
+            (bg, bgi(&gap(101, 1..11)), nine(GE1)),
+            (
+                bg,
+                bgi(&mix(101, 5..6, Some((9, 101)))),
+                over(&[g("t005", GE1), g("t009", LE100)]),
+            ),
             (bg, bgi(&[("a", 101)]), one(g("a", LE100))),
             (bg, bgi(&[("a", 1), ("b", 0)]), one(g("b", GE1))),
         ];
@@ -433,13 +486,9 @@ mod tests {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
         // The quoted map lists the tables in name order, whatever order they
         // come in.
-        assert_eq!(
-            message(check_batch_counts(
-                "BatchWriteItem",
-                &[("b", Some(26)), ("a", Some(1))]
-            )),
-            quoted(&[("a", 1), ("b", 26)], MAP_VALUE)
-        );
+        let (_, _, expected) = bw(&[("a", 1), ("b", 26)], &[MAP_VALUE]);
+        let got = check_batch_counts("BatchWriteItem", &[("b", Some(26)), ("a", Some(1))]);
+        assert_eq!(message(got), expected);
     }
 
     #[test]
