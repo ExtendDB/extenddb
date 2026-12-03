@@ -2229,7 +2229,10 @@ async fn date_members_carry_at_most_milliseconds() {
         .await
         .expect("create the on-demand table");
     // The shortest decimal form, the one the JSON response carries.
-    let text = created.creation_date_time.to_string();
+    let text = created
+        .creation_date_time
+        .expect("CreateTable sends CreationDateTime")
+        .to_string();
     let decimals = text
         .split_once('.')
         .map_or(0, |(_, fraction)| fraction.len());
@@ -2280,9 +2283,21 @@ async fn date_members_carry_at_most_milliseconds() {
         .and_then(|summary| summary.last_update_to_pay_per_request_date_time)
         .expect("an on-demand table's LastUpdateToPayPerRequestDateTime");
     // Truncated, not rounded: a stored .194914 reads as .194.
-    assert_eq!(described.creation_date_time.to_string(), "1794835907.194");
+    assert_eq!(
+        described
+            .creation_date_time
+            .expect("DescribeTable sends CreationDateTime")
+            .to_string(),
+        "1794835907.194"
+    );
     assert_eq!(pay_per_request.to_string(), "1794835907.194");
-    assert_eq!(deleted.creation_date_time.to_string(), "1794835907.194");
+    assert_eq!(
+        deleted
+            .creation_date_time
+            .expect("the PostgreSQL DeleteTable result has CreationDateTime")
+            .to_string(),
+        "1794835907.194"
+    );
     assert_eq!(source_created.to_string(), "1794835907.194");
     s.cleanup().await;
 }
