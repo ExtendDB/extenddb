@@ -165,8 +165,9 @@ class TestRefused:
     def test_query_legacy_query_filter(self, dynamodb_client, number_table, value, text):
         _refused(lambda: dynamodb_client.query(
             TableName=number_table,
-            KeyConditionExpression="pk = :p",
-            ExpressionAttributeValues={":p": {"S": "a"}},
+            KeyConditions={
+                "pk": {"AttributeValueList": [{"S": "a"}], "ComparisonOperator": "EQ"},
+            },
             QueryFilter={
                 "n": {"AttributeValueList": [{"N": value}], "ComparisonOperator": "EQ"},
             },
