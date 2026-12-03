@@ -162,6 +162,26 @@ class TestRefused:
             ExpressionAttributeValues={":p": {"S": "a"}, ":v": {"N": value}},
         ), text)
 
+    def test_partiql_select_parameter(self, dynamodb_client, string_table, value, text):
+        _refused(lambda: dynamodb_client.execute_statement(
+            Statement=f'SELECT * FROM "{string_table}" WHERE pk = ? AND n = ?',
+            Parameters=[{"S": "a"}, {"N": value}],
+        ), text)
+
+    def test_partiql_insert_parameter(self, dynamodb_client, string_table, value, text):
+        _refused(lambda: dynamodb_client.execute_statement(
+            Statement=f"INSERT INTO \"{string_table}\" VALUE {{'pk': ?, 'n': ?}}",
+            Parameters=[{"S": "a"}, {"N": value}],
+        ), text)
+
+    def test_partiql_literal(self, dynamodb_client, string_table, value, text):
+        # A minus sign before a zero literal is a different refusal.
+        if value.startswith("-"):
+            pytest.skip("negative zero literal has its own refusal")
+        _refused(lambda: dynamodb_client.execute_statement(
+            Statement=f"SELECT * FROM \"{string_table}\" WHERE pk = 'a' AND n = {value}",
+        ), text)
+
 
 @pytest.mark.parametrize("value", ACCEPTED)
 def test_a_zero_inside_the_range_is_stored_as_zero(dynamodb_client, string_table, value):
