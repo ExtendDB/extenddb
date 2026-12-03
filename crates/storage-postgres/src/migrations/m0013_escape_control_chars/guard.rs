@@ -48,10 +48,12 @@ async fn has_row(pool: &PgPool, table: &str) -> Result<bool, MigrationError> {
     if !exists {
         return Ok(false);
     }
-    sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM {table})"))
-        .fetch_one(pool)
-        .await
-        .map_err(|e| db_error(&format!("read {table}"), &e))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {table})"
+    )))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| db_error(&format!("read {table}"), &e))
 }
 
 /// Whether the catalog body has rows to rewrite: `backup_items` holds one.

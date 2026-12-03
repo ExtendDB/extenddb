@@ -240,7 +240,7 @@ async fn escape_jsonb_rows(
         "SELECT ctid::text FROM {quoted_table} \
          WHERE position((chr(92) || 'u0001') IN \"{col}\"::text) > 0 FOR UPDATE"
     );
-    let ctids: Vec<String> = sqlx::query_scalar(&select_ctids)
+    let ctids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(select_ctids))
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| db_error(&format!("find the rows to re-encode in {quoted_table}"), &e))?;
@@ -250,14 +250,15 @@ async fn escape_jsonb_rows(
     let update_row = format!("UPDATE {quoted_table} SET \"{col}\" = $1 WHERE ctid = $2::tid");
     let mut changed: u64 = 0;
     for batch in ctids.chunks(BATCH) {
-        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(&fetch_batch)
-            .bind(batch.to_vec())
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|e| db_error(&format!("read rows of {quoted_table}"), &e))?;
+        let rows: Vec<(String, serde_json::Value)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(fetch_batch.as_str()))
+                .bind(batch.to_vec())
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| db_error(&format!("read rows of {quoted_table}"), &e))?;
         for (ctid, value) in rows {
             if let Some(escaped) = reencoded_json(&value) {
-                sqlx::query(&update_row)
+                sqlx::query(sqlx::AssertSqlSafe(update_row.as_str()))
                     .bind(escaped)
                     .bind(&ctid)
                     .execute(&mut *conn)

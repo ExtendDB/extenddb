@@ -1,4 +1,4 @@
-# ADR-0031: How the PostgreSQL and MongoDB backends store U+0000
+# ADR-0032: How the PostgreSQL and MongoDB backends store U+0000
 
 - Status: Accepted
 - Date: 2026-11-24

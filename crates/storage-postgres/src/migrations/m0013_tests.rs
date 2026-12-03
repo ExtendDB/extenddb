@@ -38,9 +38,9 @@ impl Scratch {
     pub(crate) async fn cleanup(self) {
         let Scratch { db, admin, db_name } = self;
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -70,10 +70,12 @@ pub(crate) async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let db = PgPoolOptions::new()
         .max_connections(2)
         .connect_with(
@@ -87,7 +89,7 @@ pub(crate) async fn scratch() -> Scratch {
     for id in MigrationId::ALL {
         for body in super::migration(id).bodies() {
             if let Body::File { name, text } = &body.body {
-                sqlx::raw_sql(text)
+                sqlx::raw_sql(*text)
                     .execute(&db)
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -252,9 +254,9 @@ pub(crate) async fn seed(db: &PgPool) {
         ("_ddb_t2", "pk", "d\u{1}"),
         ("_ddb_vec_v1", "base_pk", "a\u{1}b"),
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO \"{table}\" ({key_column}, item_data) VALUES ($1, $2)"
-        ))
+        )))
         .bind(pk)
         .bind(json!({"pk": {"S": pk}, "k\u{1}": {"S": "v\u{1}"}}))
         .execute(db)
@@ -483,11 +485,12 @@ async fn reencodes_legacy_rows() {
             json!({"pk": {"S": "d\u{1}"}, "k\u{1}": {"S": "v\u{1}"}}),
         ),
     ] {
-        let rows: Vec<(String, serde_json::Value)> =
-            sqlx::query_as(&format!("SELECT {key_column}, item_data FROM \"{table}\""))
-                .fetch_all(&s.db)
-                .await
-                .expect("read a vector index or deleting table");
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {key_column}, item_data FROM \"{table}\""
+        )))
+        .fetch_all(&s.db)
+        .await
+        .expect("read a vector index or deleting table");
         assert_eq!(rows, vec![(pk.to_owned(), item)], "{table}");
     }
 

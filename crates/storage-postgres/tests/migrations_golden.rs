@@ -433,14 +433,15 @@ const LEGACY_NOTE: &str = "item_data || jsonb_build_object('note' || chr(1), \
 /// Each row of `table` as `<table> pk=.. sk=.. <note attributes>`, with the
 /// strings in Rust's escaped form, so a control character is visible.
 async fn rows_of(pool: &PgPool, table: &str, label: &str, key: [&str; 2]) -> Vec<String> {
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT {}, {}, (SELECT string_agg(key || '=' || (value->>'S'), ',' ORDER BY key) \
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {}, {}, (SELECT string_agg(key || '=' || (value->>'S'), ',' ORDER BY key) \
          FROM jsonb_each(item_data) WHERE key LIKE 'note%') FROM \"{table}\"",
-        key[0], key[1]
-    ))
-    .fetch_all(pool)
-    .await
-    .unwrap();
+            key[0], key[1]
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap();
     rows.into_iter()
         .map(|(pk, sk, note)| format!("{label} pk={pk:?} sk={sk:?} {note:?}"))
         .collect()
@@ -467,17 +468,17 @@ async fn migration_13_escapes_the_strings_an_earlier_release_stored() {
             .iter()
             .map(|c| format!("{c} = {c} || chr(1)"))
             .collect();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE \"{table}\" SET {}, item_data = {LEGACY_NOTE}",
             keys.join(", ")
-        ))
+        )))
         .execute(&data)
         .await
         .unwrap();
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE backup_items SET pk = pk || chr(1), sk = sk || chr(1), item_data = {LEGACY_NOTE}"
-    ))
+    )))
     .execute(&catalog)
     .await
     .unwrap();
@@ -571,9 +572,9 @@ async fn migration_13_applies_over_a_long_key_holding_u0001() {
     let data = s.data().await;
     let (table, _) = seed_tbl_tables(&catalog).await.remove(0);
     let item = serde_json::json!({"pk": {"S": key}, "sk": {"S": "long"}});
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO \"{table}\" (pk, sk_s, item_data) VALUES ($1, 'long', $2)"
-    ))
+    )))
     .bind(&key)
     .bind(&item)
     .execute(&data)
@@ -588,9 +589,9 @@ async fn migration_13_applies_over_a_long_key_holding_u0001() {
     let data = s.data().await;
     assert_eq!(ledger_rows_of_13(&catalog).await, 1, "catalog ledger");
     assert_eq!(ledger_rows_of_13(&data).await, 1, "data ledger");
-    let (pk, stored): (String, serde_json::Value) = sqlx::query_as(&format!(
+    let (pk, stored): (String, serde_json::Value) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT pk, item_data FROM \"{table}\" WHERE sk_s = 'long'"
-    ))
+    )))
     .fetch_one(&data)
     .await
     .unwrap();

@@ -39,11 +39,13 @@ async fn bulk_load_stores_control_characters_through_the_escape() {
         .await
         .expect("load the file");
     assert_eq!(applied, 1);
-    let stored: serde_json::Value =
-        sqlx::query_scalar(&format!("SELECT item_data FROM \"_ddb_{}\"", key.table_id))
-            .fetch_one(&s.db)
-            .await
-            .expect("read the base row");
+    let stored: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT item_data FROM \"_ddb_{}\"",
+        key.table_id
+    )))
+    .fetch_one(&s.db)
+    .await
+    .expect("read the base row");
     assert_eq!(stored, escape_json_strings(written.clone()));
     assert_eq!(unescape_json_strings(stored), written);
     s.cleanup().await;

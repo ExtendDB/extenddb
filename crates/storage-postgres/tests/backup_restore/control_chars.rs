@@ -10,9 +10,9 @@ use super::*;
 /// equal; a difference in any column (an escaped key text, an `item_data`
 /// document) shows up.
 async fn stored_rows(s: &Scratch, physical_id: &str) -> Vec<String> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT to_jsonb(t)::text FROM \"_ddb_{physical_id}\" t ORDER BY 1"
-    ))
+    )))
     .fetch_all(&s.db)
     .await
     .expect("read stored rows")
@@ -93,9 +93,9 @@ async fn restore_keeps_control_characters_in_keys_indexes_and_items() {
         "pk": {"S": "nul"}, "sk": {"N": "5"}, "g": {"S": "g\u{0}"}
     }))
     .expect("item");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO \"_ddb_{src}\" (pk, sk_n, item_data) VALUES ('nul', 5, $1)"
-    ))
+    )))
     .bind(extenddb_storage::util::escape_json_strings(
         serde_json::to_value(&nul_in_gsi_key).expect("item json"),
     ))

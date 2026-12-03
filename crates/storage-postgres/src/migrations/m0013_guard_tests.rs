@@ -129,9 +129,9 @@ async fn another_roles_session_counts_from_a_non_superuser_pool() {
         "eddb_guard_{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE \"{role}\" LOGIN PASSWORD 'guard-test' NOSUPERUSER"
-    ))
+    )))
     .execute(&s.admin)
     .await
     .expect("create a plain login role");
@@ -172,7 +172,7 @@ async fn another_roles_session_counts_from_a_non_superuser_pool() {
     holder.close().await;
     assert_eq!(after_close(&migrator, "data").await, Vec::<String>::new());
     migrator.close().await;
-    sqlx::query(&format!("DROP ROLE \"{role}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE \"{role}\"")))
         .execute(&s.admin)
         .await
         .expect("remove the test role");
