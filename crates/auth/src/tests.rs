@@ -310,8 +310,10 @@ async fn non_ascii_session_token_header_with_a_long_term_key_is_rejected() {
     }
 }
 
-/// Measured 2026-12-02: DynamoDB reads the parts of the header by position on
-/// the item operations and by key on the others.
+/// Measured 2026-12-02 and 2026-12-03: with a body that is a valid request,
+/// DynamoDB reads the parts of the header by position on the item operations
+/// and by key on the others. Each row sends such a body. ExtendDB does not
+/// check the body (see docs/differences-from-dynamodb.md).
 #[tokio::test]
 async fn the_item_operations_read_the_parts_by_position() {
     let base = make_headers_with_auth("AKIAEXTENDDB00000000", None);
@@ -319,27 +321,31 @@ async fn the_item_operations_read_the_parts_by_position() {
     let first = auth.replacen(' ', " garbage, ", 1);
     let last = format!("{auth}, garbage");
     let eq = "Invalid key=value pair (missing equal-sign)";
+    let put: &[u8] = br#"{"TableName":"t","Item":{"pk":{"S":"x"}}}"#;
+    let list: &[u8] = b"{}";
     let rows = [
         (
             "PutItem",
+            put,
             &first,
             "Authorization header requires 'Credential' parameter",
         ),
-        ("ListTables", &first, eq),
+        ("ListTables", list, &first, eq),
         (
             "PutItem",
+            put,
             &last,
             "The request signature we calculated does not match",
         ),
-        ("ListTables", &last, eq),
+        ("ListTables", list, &last, eq),
     ];
-    for (operation, value, want) in rows {
+    for (operation, body, value, want) in rows {
         let mut headers = base.clone();
         let target = format!("DynamoDB_20120810.{operation}");
         headers.insert("x-amz-target", HeaderValue::from_str(&target).unwrap());
         headers.insert("authorization", HeaderValue::from_str(value).unwrap());
         let err = provider(false)
-            .authenticate(&headers, b"{}")
+            .authenticate(&headers, body)
             .await
             .unwrap_err();
         assert!(

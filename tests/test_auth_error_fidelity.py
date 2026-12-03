@@ -503,10 +503,12 @@ class TestRequestChecks:
         # Measured against the service on 2026-11-20 (DescribeTable), and on
         # 2026-12-02 and 2026-12-03 (PutItem). On DescribeTable a part with no
         # '=' gets this text wherever it sits, before any missing parameter is
-        # named. On PutItem the parts are read by position, and the third part
-        # is the rest of the value: the text answers only when a parameter is
-        # missing and the last of the three parts has no '=', and a part after
-        # the signature is part of the signature.
+        # named. On PutItem with a valid body, as here, the parts are read by
+        # position, and the third part is the rest of the value: the text
+        # answers only when a parameter is missing and the last of the three
+        # parts has no '=', and a part after the signature is part of the
+        # signature. With a body that is not a valid request, DynamoDB reads
+        # the parts by key (measured 2026-12-03), which ExtendDB does not do.
         header = f"AWS4-HMAC-SHA256 {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
         u = urlparse(self.url)
         headers = [

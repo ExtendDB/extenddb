@@ -36,7 +36,8 @@ pub struct ParsedAuthorization {
 ///
 /// With `by_position`, the first part is read as `Credential`, the second as
 /// `SignedHeaders` and the rest of the value, commas included, as `Signature`,
-/// as DynamoDB reads the header of an item operation.
+/// as DynamoDB reads the header of an item operation whose body is a valid
+/// request.
 ///
 /// Returns `IncompleteSignature` if the header is malformed.
 /// S-2: Rejects headers exceeding 8 KB to prevent heap abuse.
