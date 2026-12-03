@@ -53,9 +53,10 @@ ROWS = [
      {"FilterExpression": "a = :n", "ExpressionAttributeValues": {":n": {"N": "1e9999999999"}}}, OVERFLOW),
     # A float Limit puts the request on the service's older validation path,
     # where an empty or duplicate set is refused with that path's wrapped
-    # text. Measured 2026-11-24 from a principal allowed only DescribeTable
-    # (the duplicate NS, in the review of #850) and at 05:41 UTC on a table
-    # that does not exist (both texts).
+    # text. Measured 2026-11-24 at 05:41 UTC, each body twice, from a
+    # principal allowed every action, on a table that does not exist. The
+    # service's answer for a principal allowed only DescribeTable was not
+    # measured for these two bodies.
     ("duplicate NS on the older path",
      {"Limit": 1.5, "FilterExpression": "a = :a", "ExpressionAttributeValues": {":a": {"NS": ["1", "1"]}}},
      INVALID_VALUE + "Input collection contains duplicates for key :a"),
