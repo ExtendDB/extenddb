@@ -117,7 +117,8 @@ pub fn parse_authorization(
             return Err(invalid_pair("missing equal-sign"));
         }
     } else {
-        // Measured 2026-11-21: DynamoDB splits the pairs at commas and at spaces.
+        // Measured 2026-11-21: DynamoDB splits the pairs at commas, spaces and
+        // tabs.
         for part in rest.split([',', ' ', '\t']).filter(|part| !part.is_empty()) {
             match part.split_once('=') {
                 Some(("Credential", val)) => credential = Some(val),
@@ -132,6 +133,11 @@ pub fn parse_authorization(
             }
         }
     }
+
+    // Measured 2026-12-02: DynamoDB names an empty `Credential` or `Signature`
+    // as missing, and goes on with an empty `SignedHeaders`.
+    let credential = credential.filter(|val| !val.is_empty());
+    let signature = signature.filter(|val| !val.is_empty());
 
     // Measured 2026-11-21: DynamoDB names every missing parameter and a
     // missing date header in one message, then the hash of the value.
@@ -256,7 +262,8 @@ mod tests {
         )
     }
 
-    /// The hashes are DynamoDB's answers of 2026-11-20.
+    /// The hashes are DynamoDB's answers of 2026-11-20, and of 2026-12-03 for
+    /// the space inside the credential.
     #[test]
     fn part_without_equal_sign() {
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261120/us-east-1/dynamodb/aws4_request";
@@ -288,6 +295,13 @@ mod tests {
                 "Credential".to_owned(),
                 eq("KfSoC26UaBDGXxo5AUFS45c1cmAbyLKDOxOTKcZYWt4="),
             ),
+            (
+                format!(
+                    "Credential=AKIAIOSFODNN7EXAMPLE/20261203/us-east-1 /dynamodb/aws4_request, \
+                     {sh}, {sig}"
+                ),
+                eq("RdFRS5L11VyiQMfE3NCK3P3KSqciZYbqGpq42bWMU0M="),
+            ),
         ];
         for (pairs, want) in rows {
             let header = format!("AWS4-HMAC-SHA256 {pairs}");
@@ -300,14 +314,16 @@ mod tests {
 
     /// DynamoDB's answers of 2026-11-21, one row per check of the parse, in
     /// DynamoDB's order. The empty value stands for a request with no
-    /// Authorization header (measured 2026-12-02), and `Basic abc` was
-    /// measured on 2026-12-03. Each header is written one character per byte,
-    /// as DynamoDB reads it. `true` marks a request with an `X-Amz-Date`
-    /// header.
+    /// Authorization header, and the rows with empty parameters (scope date
+    /// 20261202) were measured on 2026-12-02. `Basic abc` was measured on
+    /// 2026-12-03. Each header is written one character per byte, as DynamoDB
+    /// reads it. `true` marks a request with an `X-Amz-Date` header. `None`
+    /// marks a value the parse accepts.
     #[test]
     fn malformed_authorization_header() {
         let alg = "AWS4-HMAC-SHA256";
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261121/us-east-1/dynamodb/aws4_request";
+        let cred2 = "Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/dynamodb/aws4_request";
         let sh = "SignedHeaders=host;x-amz-target";
         let sig = format!("Signature={}", "0".repeat(64));
         let c = "Authorization header requires 'Credential' parameter.";
@@ -382,6 +398,17 @@ mod tests {
                 true,
                 token("Missing Authentication Token"),
             ),
+            (
+                format!("{alg} Credential=, {sh}, {sig}"),
+                true,
+                hashed(&[c], "XaHs7MwiVkNo988iy+AVjkmUhMPsyMvTOFqVAWPjvl4="),
+            ),
+            (
+                format!("{alg} {cred2}, {sh}, Signature="),
+                true,
+                hashed(&[s], "PHb3kT6fm9ehBzQUytVfXlGGJ+/4uY4vEoQ9dPRuLvg="),
+            ),
+            (format!("{alg} {cred2}, SignedHeaders=, {sig}"), true, None),
             (
                 format!("{alg} Credential=x, {sh}, {sig}"),
                 true,
@@ -519,6 +546,11 @@ mod tests {
                 format!("{cred}, {sh},"),
                 true,
                 hashed(&[s], "opQnYvucyFfZtVssydFy/t1inUJ/vvAnccMZsrcOc9Y="),
+            ),
+            (
+                format!("Credential=, {sh}, {sig}"),
+                true,
+                hashed(&[c], "XaHs7MwiVkNo988iy+AVjkmUhMPsyMvTOFqVAWPjvl4="),
             ),
             (
                 "=x".to_owned(),

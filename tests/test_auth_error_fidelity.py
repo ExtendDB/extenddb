@@ -564,6 +564,12 @@ class TestRequestChecks:
             pytest.param("X-Amz-Date", f"{_ALG} {_CRED}, {_SIG}", _missing("SignedHeaders"),
                          id="no-signed-headers-with-date"),
             pytest.param("Date", f"{_ALG} {_CRED}, {_SH}", _missing("Signature"), id="no-signature-with-http-date"),
+            pytest.param("X-Amz-Date", f"{_ALG} Credential=, {_SH}, {_SIG}", _missing("Credential"),
+                         id="empty-credential-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG} {_CRED}, {_SH}, Signature=", _missing("Signature"),
+                         id="empty-signature-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG} {_CRED.replace('us-east-1', 'us-east-1 ')}, {_SH}, {_SIG}", _EQ,
+                         id="space-in-credential-with-date"),
             pytest.param(
                 "X-Amz-Date",
                 f"{_ALG} Credential=x, {_SH}, {_SIG}",
@@ -589,9 +595,11 @@ class TestRequestChecks:
         ],
     )
     def test_malformed_authorization_header(self, date, header, want):
-        # Measured against the service on 2026-11-20 and 2026-11-21. AWS4- in
-        # another case is refused first. A part with no '=' or no key is named
-        # before any missing parameter. Every missing parameter and a missing
+        # Measured against the service on 2026-11-20 and 2026-11-21, and on
+        # 2026-12-02 and 2026-12-03 for the empty parameters and the space in
+        # the credential. AWS4- in another case is refused first. A part with
+        # no '=' or no key is named before any missing parameter. Every missing
+        # parameter, an empty Credential or Signature included, and a missing
         # date header are named in one message. Another algorithm comes last.
         status, payload = self._describe(header, date)
         assert status == 400, (status, payload)
@@ -641,6 +649,7 @@ class TestRequestChecks:
                          id="empty-second"),
             pytest.param("X-Amz-Date", f"=x, {_CRED}, {_SH}, {_SIG}", _KEY, id="no-key-first"),
             pytest.param("X-Amz-Date", f"{_CRED}, {_SH}, =x", _KEY, id="no-key-third"),
+            pytest.param("X-Amz-Date", f"Credential=, {_SH}, {_SIG}", _missing("Credential"), id="empty-credential"),
             pytest.param("X-Amz-Date", f"{_CRED.replace('us-east-1', 'us-east-1 ')}, {_SH}, {_SIG}",
                          _missing("Signature", "SignedHeaders"), id="space-in-credential"),
             pytest.param("X-Amz-Date", f"{_CRED_TODAY}, {_SH}, {_SIG}, garbage", None, id="after-signature"),
