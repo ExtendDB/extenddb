@@ -1,8 +1,9 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The account limits `CreateTable` and `UpdateTable` enforce before the
-//! backend is called: the table quota and the provisioned-capacity maxima.
+//! The account limits `CreateTable`, `ImportTable` and `UpdateTable` enforce
+//! before the backend is called: the table quota and the provisioned-capacity
+//! maxima.
 //! The checks and their sentences are in
 //! [`extenddb_core::validation::provisioned_limits`]; this module reads what
 //! the account holds.
@@ -20,7 +21,8 @@ use crate::create_table::storage_err_to_dynamo;
 /// The page size the account's tables are listed in.
 const LIST_PAGE: i32 = 100;
 
-/// Refuse a `CreateTable` the account's limits do not admit.
+/// Refuse a `CreateTable`, or the table of an `ImportTable`, that the
+/// account's limits do not admit.
 ///
 /// The service reports a taken name ahead of any limit (measured), so a name
 /// the account already holds gets the backend's `ResourceInUseException`

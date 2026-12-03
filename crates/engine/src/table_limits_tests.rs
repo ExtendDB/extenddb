@@ -212,6 +212,67 @@ async fn context(limits: LimitsConfig) -> OperationContext {
     ctx
 }
 
+/// `ImportTable` creates its table under the limits `CreateTable` applies,
+/// before it reads the file: a quota of 1 table and a per-table maximum of
+/// 100 read units. The rows run in order.
+#[tokio::test]
+async fn import_table_applies_the_account_limits() {
+    let dir = tempfile::TempDir::new().expect("a directory");
+    let root = dir.path().canonicalize().expect("a canonical path");
+    std::fs::create_dir_all(root.join("000000000000")).expect("the account's directory");
+    let file = root.join("000000000000").join("items.json");
+    std::fs::write(&file, "").expect("an empty file");
+    let mut ctx = context(LimitsConfig {
+        max_tables_per_account: 1,
+        per_table_max_rcu: 100,
+        ..LimitsConfig::default()
+    })
+    .await;
+    ctx.import_paths = Arc::from(vec![Arc::new(root)]);
+    let rows = [
+        (
+            "imp-a",
+            101,
+            Some((
+                "LimitExceededException",
+                per_table("ReadCapacityUnits", 101),
+            )),
+        ),
+        ("imp-a", 100, None),
+        (
+            "imp-b",
+            1,
+            Some((
+                "LimitExceededException",
+                "There is a soft account quota of 1 tables.".to_owned(),
+            )),
+        ),
+        (
+            "imp-a",
+            1,
+            Some((
+                "ResourceInUseException",
+                "Table already exists: imp-a".to_owned(),
+            )),
+        ),
+    ];
+    for (name, read, want) in rows {
+        let mut request = provisioned(name, read, 1);
+        request["BillingMode"] = json!("PROVISIONED");
+        let body = json!({
+            "FileSource": { "Path": file.display().to_string() },
+            "InputFormat": "DYNAMODB_JSON",
+            "TableCreationParameters": request,
+        });
+        let answer = crate::import_export::handle_import_table(body, &ctx).await;
+        let got = answer
+            .err()
+            .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
+        let want = want.map(|(error_type, message)| (error_type.to_owned(), message));
+        assert_eq!(got, want, "{name} at {read} read units");
+    }
+}
+
 #[tokio::test]
 async fn create_table_and_update_table_apply_the_account_limits() {
     let ctx = context(LimitsConfig {
