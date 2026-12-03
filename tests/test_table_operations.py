@@ -389,10 +389,7 @@ class TestDeleteTable:
 def _deleting_catalog_backend() -> str:
     """The backend under test, or a skip unless it is one whose catalog the
     DELETING tests can write (PostgreSQL or SQLite)."""
-    backend = configured_backend() or (
-        "postgres" if config_value("storage.postgres", "connection_string") else None
-    )
-    print(f"backend under test: {backend}")
+    backend = _catalog_backend()
     if backend not in ("postgres", "sqlite"):
         pytest.skip(f"backend {backend!r}: the test writes DELETING into a PostgreSQL or SQLite catalog")
     return backend
