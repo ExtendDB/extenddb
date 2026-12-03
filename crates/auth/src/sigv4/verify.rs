@@ -216,8 +216,12 @@ pub(crate) fn request_date(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Parse ISO 8601 basic format `YYYYMMDDTHHMMSSZ` to Unix epoch seconds.
+///
+/// `request_date` reads each byte as a Latin-1 character, and a character
+/// above 0x7F takes two bytes in a `str`, so a value that is not ASCII is
+/// refused before the fields are cut out by byte offset.
 fn parse_iso8601_basic(s: &str) -> Option<i64> {
-    if s.len() != 16 || !s.ends_with('Z') || s.as_bytes()[8] != b'T' {
+    if s.len() != 16 || !s.is_ascii() || !s.ends_with('Z') || s.as_bytes()[8] != b'T' {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -317,16 +321,21 @@ mod tests {
 
     /// Measured 2026-12-02: a date value with a byte above 0x7F is read, with
     /// `X-Amz-Date` ahead of `Date`, and refused with the value echoed.
+    /// Measured 2026-12-03: also when the byte sits inside the time and the
+    /// value read is 16 bytes long (a fuzz input that made the parse panic).
     #[test]
     fn a_date_with_a_byte_above_0x7f_is_refused_with_its_value() {
         let value: &[u8] = b"20261202T210318Z\x80";
         let valid: &[u8] = b"20261202T210318Z";
-        let rows: [&[(&str, &[u8])]; 3] = [
-            &[("x-amz-date", value)],
-            &[("date", value)],
-            &[("x-amz-date", value), ("date", valid)],
+        let read = "20261202T210318Z\u{80}";
+        let inside: &[u8] = b"20150930T136\xce0Z";
+        let rows: [(&[(&str, &[u8])], &str); 4] = [
+            (&[("x-amz-date", value)], read),
+            (&[("date", value)], read),
+            (&[("x-amz-date", value), ("date", valid)], read),
+            (&[("x-amz-date", inside)], "20150930T136\u{ce}0Z"),
         ];
-        for pairs in rows {
+        for (pairs, echoed) in rows {
             let mut headers = HeaderMap::new();
             for (name, bytes) in pairs {
                 headers.insert(*name, http::HeaderValue::from_bytes(bytes).unwrap());
@@ -338,8 +347,10 @@ mod tests {
             );
             assert_eq!(
                 err.message(),
-                "Date must be in ISO-8601 'basic format'. Got '20261202T210318Z\u{80}'. \
-                 See http://en.wikipedia.org/wiki/ISO_8601",
+                format!(
+                    "Date must be in ISO-8601 'basic format'. Got '{echoed}'. \
+                     See http://en.wikipedia.org/wiki/ISO_8601"
+                ),
                 "{pairs:?}"
             );
         }
