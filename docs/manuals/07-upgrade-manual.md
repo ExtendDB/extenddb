@@ -392,6 +392,21 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: UpdateTable changes the encryption settings of a table, and refuses the `SSESpecification` values that DynamoDB refuses
+
+**What changed** (#1126). 1.1.0 did not act on an `SSESpecification` in UpdateTable. A request that carried it alone got `At least one of BillingMode, ProvisionedThroughput, DeletionProtectionEnabled, StreamSpecification, GlobalSecondaryIndexUpdates, or WarmThroughput must be specified`. Beside `WarmThroughput` it got the "only operation" sentence below, and beside another change 1.1.0 applied only that change.
+
+UpdateTable now records an accepted specification on SQLite, PostgreSQL, MongoDB and Cassandra, and DescribeTable reports the new `SSEDescription`. UpdateTable refuses the other specifications with HTTP 400 `ValidationException` and DynamoDB's text (measured 2026-11-13 to 2026-12-02):
+
+- A `KMSMasterKeyId` of more than 2048 characters and an `SSEType` outside `[AES256, KMS]` are member faults, ahead of the index and stream view type faults.
+- The four `One or more parameter values were invalid` sentences of CreateTable (#1114) refuse `SSEType` `AES256`, an `SSEType` or a `KMSMasterKeyId` with `Enabled` false, and a `KMSMasterKeyId` without `SSEType` `KMS`.
+- A specification beside another change, such as `BillingMode`, `StreamSpecification` or `TableClass`, gets `One or more parameter values were invalid: Server-Side Encryption modification must be the only operation in the request`.
+- `{"Enabled": false}` and `{}` on a table with the default encryption get `One or more parameter values were invalid: Table is already encrypted by default`.
+
+A specification that is not a JSON object gets `SerializationException`, and so does an `SSEType` or a `KMSMasterKeyId` that is not a string. An `Enabled` gets it when it is a number, a list, an object or a string that DynamoDB does not read as a boolean. UpdateTable reads the other strings as CreateTable does (#1114), and a null member counts as absent. ExtendDB makes no KMS request, so it records a `KMSMasterKeyId` with `SSEType` `KMS`, as its CreateTable does.
+
+**Who is affected.** A client that sends UpdateTable with an `SSESpecification`: the request now changes the encryption settings of the table, or gets one of the refusals above. No catalog migration or configuration change is required. After a rollback to 1.1.0, UpdateTable no longer acts on the specification. A table keeps the settings that 1.2.0 recorded, and DescribeTable reports them.
+
 ### v1.2.0: CreateTable refuses the `SSESpecification` values that DynamoDB refuses, and CreateTable and UpdateTable refuse a `TableClass` outside its set
 
 **What changed** (#1114). Each refusal below is an HTTP 400 `ValidationException` with DynamoDB's text (measured 2026-11-13 to 2026-11-18). 1.1.0 created the table for each of the `SSESpecification` requests.
