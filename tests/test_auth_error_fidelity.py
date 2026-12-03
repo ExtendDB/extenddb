@@ -281,6 +281,9 @@ _CASE = "Algorithm must start with 'AWS4-'; got '{header}'"
 _UNSUPPORTED = "Unsupported AWS 'algorithm': '{}'. "
 _HTTP_DATE = "Sat, 21 Nov 2026 01:36:16 GMT"
 _DATE = f"Date must be in ISO-8601 'basic format'. Got '{_HTTP_DATE}'. See http://en.wikipedia.org/wiki/ISO_8601"
+# A date with a byte above 0x7F, which goes out as one byte.
+_BYTE_DATE = "20261202T210318Z\x80"
+_BYTE_DATE_TEXT = _DATE.replace(_HTTP_DATE, _BYTE_DATE)
 
 
 def _missing(*names: str, date: bool = False) -> str:
@@ -612,6 +615,12 @@ class TestRequestChecks:
                          id="empty-date-header"),
             pytest.param([("X-Amz-Date", ""), ("Date", _HTTP_DATE)], f"{_ALG} {_CRED}, {_SH}, {_SIG}",
                          _missing(date=True), id="empty-x-amz-date-and-http-date"),
+            pytest.param([("X-Amz-Date", _BYTE_DATE)], f"{_ALG} {_CRED}, {_SH}, {_SIG}", _BYTE_DATE_TEXT,
+                         id="byte-above-0x7f-in-x-amz-date"),
+            pytest.param([("Date", _BYTE_DATE)], f"{_ALG} {_CRED}, {_SH}, {_SIG}", _BYTE_DATE_TEXT,
+                         id="byte-above-0x7f-in-date"),
+            pytest.param([("X-Amz-Date", _BYTE_DATE), ("Date", "20261121T013616Z")],
+                         f"{_ALG} {_CRED}, {_SH}, {_SIG}", _BYTE_DATE_TEXT, id="byte-above-0x7f-before-date"),
         ],
     )
     def test_malformed_authorization_header(self, date, header, want):
@@ -623,7 +632,8 @@ class TestRequestChecks:
         # date header are named in one message. A date the service cannot read
         # comes next, before the Bearer answer, another algorithm and the
         # credential. The service reads Date only when the request has no
-        # X-Amz-Date, and an empty value is no date.
+        # X-Amz-Date, and an empty value is no date. It reads each byte of a
+        # date as a Latin-1 character (measured on 2026-12-02).
         status, payload = self._describe(header, date)
         assert status == 400, (status, payload)
         assert payload["__type"].endswith("#IncompleteSignatureException"), payload
@@ -660,6 +670,19 @@ class TestRequestChecks:
         header = f"{_ALG} {_CRED}, {_SH}, {_SIG}"
         now = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         assert self._describe(header, [("Date", now)]) == self._describe(header, "X-Amz-Date")
+
+    @pytest.mark.parametrize("minutes", [-16, 16], ids=["16-minutes-before", "16-minutes-after"])
+    def test_date_header_outside_the_window_is_refused(self, minutes):
+        # Measured against the service on 2026-12-03: a request dated only by
+        # Date, 16 minutes before or after now, gets the expiry answer before
+        # the key lookup, as a request dated by X-Amz-Date does. The service's
+        # type and text differ from extenddb's (#805), so the test checks the
+        # start of the text.
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() + minutes * 60))
+        header = f"{_ALG} Credential=AKIAIOSFODNN7EXAMPLE/{stamp[:8]}/us-east-1/dynamodb/aws4_request, {_SH}, {_SIG}"
+        status, payload = self._describe(header, [("Date", stamp)])
+        assert status == 400, (status, payload)
+        assert payload["message"].startswith(("Signature expired", "Signature not yet current")), payload
 
     @pytest.mark.parametrize(
         "date,pairs,want",

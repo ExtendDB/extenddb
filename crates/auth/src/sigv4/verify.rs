@@ -161,12 +161,14 @@ pub fn verify_signature(
 /// Returns the request date (see `request_date`), which the caller passes to
 /// `check_scope`.
 ///
-/// Returns `UnrecognizedClientException` if the timestamp is missing or out of range.
+/// Returns `IncompleteSignature` if the request has no date or a date that
+/// is not in the basic format, and `UnrecognizedClientException` if the date
+/// is more than 15 minutes from now.
 /// Returns `InternalServerError` if the system clock is misconfigured.
 pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
     let timestamp = extract_timestamp(headers)?;
 
-    // Parse X-Amz-Date: YYYYMMDDTHHMMSSZ
+    // Parse the request date: YYYYMMDDTHHMMSSZ
     let now = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .ok()
@@ -190,10 +192,10 @@ pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> 
     Ok(timestamp)
 }
 
-/// Extract the timestamp from `X-Amz-Date` header.
-/// Without that header, the `Date` value counts (see `request_date`).
+/// The request date (see `request_date`), or a refusal when the request has
+/// none.
 fn extract_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
-    request_date(headers).map(str::to_owned).ok_or_else(|| {
+    request_date(headers).ok_or_else(|| {
         DynamoDbError::IncompleteSignature(
             "Authorization header requires existence of 'X-Amz-Date' header".to_owned(),
         )
@@ -203,11 +205,13 @@ fn extract_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
 /// The request's date: the `X-Amz-Date` value when the request has that
 /// header, else the `Date` value. Measured 2026-11-21: the service reads
 /// `Date` only when `X-Amz-Date` is absent, and an empty value is no date.
-pub(crate) fn request_date(headers: &HeaderMap) -> Option<&str> {
+/// Measured 2026-12-02: it reads each byte as a Latin-1 character, so a
+/// value with a byte above 0x7F is a date that the format check refuses.
+pub(crate) fn request_date(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-amz-date")
         .or_else(|| headers.get("date"))
-        .and_then(|v| v.to_str().ok())
+        .map(|v| super::parse::latin1(v.as_bytes()))
         .filter(|v| !v.is_empty())
 }
 
@@ -307,7 +311,77 @@ mod tests {
             for (name, value) in &pairs {
                 headers.insert(*name, value.parse().unwrap());
             }
-            assert_eq!(request_date(&headers), want, "{pairs:?}");
+            assert_eq!(request_date(&headers).as_deref(), want, "{pairs:?}");
+        }
+    }
+
+    /// Measured 2026-12-02: a date value with a byte above 0x7F is read, with
+    /// `X-Amz-Date` ahead of `Date`, and refused with the value echoed.
+    #[test]
+    fn a_date_with_a_byte_above_0x7f_is_refused_with_its_value() {
+        let value: &[u8] = b"20261202T210318Z\x80";
+        let valid: &[u8] = b"20261202T210318Z";
+        let rows: [&[(&str, &[u8])]; 3] = [
+            &[("x-amz-date", value)],
+            &[("date", value)],
+            &[("x-amz-date", value), ("date", valid)],
+        ];
+        for pairs in rows {
+            let mut headers = HeaderMap::new();
+            for (name, bytes) in pairs {
+                headers.insert(*name, http::HeaderValue::from_bytes(bytes).unwrap());
+            }
+            let err = validate_timestamp(&headers).unwrap_err();
+            assert!(
+                matches!(err, DynamoDbError::IncompleteSignature(_)),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.message(),
+                "Date must be in ISO-8601 'basic format'. Got '20261202T210318Z\u{80}'. \
+                 See http://en.wikipedia.org/wiki/ISO_8601",
+                "{pairs:?}"
+            );
+        }
+    }
+
+    /// A request dated only by `Date` has the window of one dated by
+    /// `X-Amz-Date`: measured 2026-12-03, the service refuses 16 minutes
+    /// either side and goes on at 14. The service's type and text for the
+    /// refusal differ from these (#805).
+    #[test]
+    fn a_date_header_has_the_window_of_x_amz_date() {
+        let basic = |minutes: i64| {
+            let at = time::OffsetDateTime::now_utc() + time::Duration::minutes(minutes);
+            format!(
+                "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+                at.year(),
+                at.month() as u8,
+                at.day(),
+                at.hour(),
+                at.minute(),
+                at.second(),
+            )
+        };
+        for (minutes, refused) in [(-16, true), (16, true), (-14, false), (14, false)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("date", basic(minutes).parse().unwrap());
+            let got = validate_timestamp(&headers);
+            if refused {
+                let err = got.unwrap_err();
+                assert!(
+                    matches!(err, DynamoDbError::UnrecognizedClientException(_)),
+                    "{minutes}: {err:?}"
+                );
+                assert_eq!(
+                    err.message(),
+                    "Signature expired: the signature is too old or the request date is too far \
+                     in the future.",
+                    "{minutes}"
+                );
+            } else {
+                assert!(got.is_ok(), "{minutes}: {got:?}");
+            }
         }
     }
 
@@ -407,7 +481,7 @@ mod tests {
         }
     }
 
-    /// `validate_timestamp` hands the `X-Amz-Date` value back so the caller
+    /// `validate_timestamp` hands the request date back so the caller
     /// compares the scope date against the same string.
     #[test]
     fn validate_timestamp_returns_the_header_value() {

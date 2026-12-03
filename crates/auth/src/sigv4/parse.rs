@@ -73,7 +73,7 @@ pub fn parse_authorization_with_date_check<T>(
 
     // Measured 2026-11-21: DynamoDB reads each byte as a Latin-1 character,
     // and hashes the value without the spaces and tabs at its ends.
-    let header: String = header.iter().copied().map(char::from).collect();
+    let header = latin1(header);
     let header = header.trim_matches([' ', '\t']);
     let hash = || BASE64.encode(Sha256::digest(header));
 
@@ -219,6 +219,12 @@ pub fn parse_authorization_with_date_check<T>(
 
 fn incomplete(msg: &str) -> DynamoDbError {
     DynamoDbError::IncompleteSignature(msg.to_owned())
+}
+
+/// A header value with each byte read as a Latin-1 character, as DynamoDB
+/// reads the `Authorization` and date headers.
+pub(crate) fn latin1(value: &[u8]) -> String {
+    value.iter().copied().map(char::from).collect()
 }
 
 /// Split the first part off `value` as DynamoDB splits the header of an item
