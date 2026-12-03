@@ -2342,8 +2342,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
         # A BackupArn of another JSON type is answered before the target name, a
-        # missing target and the overrides (measured 21 Nov 2026). A null one is an
-        # absent member, whose text is #1272, so only its type is checked.
+        # missing target and the overrides (measured 21 Nov 2026).
         restored = f"{source}-r"
         for arn in (5, True, {}, [], ["a"], 5.5):
             cases.append(("RestoreTableFromBackup",
@@ -2358,13 +2357,10 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             {"BackupArn": 5, "TargetTableName": restored, "GlobalSecondaryIndexOverride": [{}]},
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
-        invalid = "ValidationException"
-        cases.append(("RestoreTableFromBackup",
-                      {"BackupArn": None, "TargetTableName": restored}, invalid))
         # With a TargetTableName outside the pattern, an override member of another JSON
         # kind and a BackupArn of another account are answered first, and any other
-        # override fault after the name (measured 20 Nov 2026). The SerializationException
-        # texts differ (#1012).
+        # override fault after the name (measured 20 Nov 2026, and on 25 Nov 2026 for
+        # OnDemandThroughputOverride). The SerializationException texts differ (#1012).
         denied = "Access is denied"
         for members, name, expected in (
             ({"BackupArn": foreign}, "a*", denied),
@@ -2376,6 +2372,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             ({"LocalSecondaryIndexOverride": {}}, "a*", serialization),
             ({"SSESpecificationOverride": 5}, "a*", serialization),
             ({"ProvisionedThroughputOverride": "x"}, "a*", serialization),
+            ({"OnDemandThroughputOverride": 5}, "a*", serialization),
             ({"BillingModeOverride": 5}, "a*", serialization),
             ({"BillingModeOverride": "PAY"}, "a*", length),
             ({"BillingModeOverride": "PROVISIONED"}, "a*", length),
@@ -2389,12 +2386,75 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup",
                           {"BackupArn": missing, **members, "TargetTableName": name}, expected))
+        # An absent or null BackupArn on the three operations, an upper-case
+        # backup id, an S3 ARN, and the order of two malformed BackupArns
+        # against a short target name (measured on 3 Dec 2026).
+        invalid_arn = "Invalid Backup ARN"
+        for operation in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"):
+            extra = {"TargetTableName": restored} if operation.startswith("Restore") else {}
+            for body in ({}, {"BackupArn": None}):
+                cases.append((operation, {**body, **extra}, invalid_arn))
+        upper = missing[:-len("abcdef12")] + "ABCDEF12"
+        cases += [
+            ("RestoreTableFromBackup", {"BackupArn": upper, "TargetTableName": restored},
+             ("BackupNotFoundException", f"Backup not found: {upper}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": "arn:aws:s3:::restore-names-bucket", "TargetTableName": restored},
+             denied),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "ab"}, invalid_arn),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing.rsplit("/", 1)[0] + "/bad", "TargetTableName": "ab"}, length),
+        ]
+        # The restore's order: a list or an object of the other compound kind
+        # inside an override entry, then the shape of the BackupArn, then one
+        # message with the override values and the name (WriteCapacityUnits
+        # first), then the backup id, then the PROVISIONED rule (measured on
+        # 3 Dec 2026).
+        units = "Member must have value greater than or equal to 1"
+        pto = "provisionedThroughputOverride"
+        rcu = constraint.format(v="0", path=f"{pto}.readCapacityUnits", c=units)
+        wcu = constraint.format(v="0", path=f"{pto}.writeCapacityUnits", c=units)
+        mode = constraint.format(
+            v="PAY", path="billingModeOverride",
+            c="Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]")
+        spaced = constraint.format(v="a b", path="targetTableName", c=pattern)
+        values = {"BillingModeOverride": "PAY",
+                  "ProvisionedThroughputOverride": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 1}}
+        bad_id = missing.rsplit("/", 1)[0] + "/bad"
+        entry = {"IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+                 "Projection": {"ProjectionType": "ALL"}}
+        refused = ("ValidationException", "Invalid Request: BackupArn is not valid")
+        cases += [
+            ("RestoreTableFromBackup",
+             {"BackupArn": "x", "TargetTableName": "ab", "GlobalSecondaryIndexOverride":
+              [dict(entry, KeySchema={"AttributeName": "k", "KeyType": "HASH"})]}, serialization),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing, "TargetTableName": "a b",
+              "GlobalSecondaryIndexOverride": [dict(entry, Projection=["ALL"])]}, serialization),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "a b", **values},
+             ("ValidationException", invalid_arn)),
+            ("RestoreTableFromBackup", {"BackupArn": missing, "TargetTableName": "a b", **values},
+             ("ValidationException", f"3 validation errors detected: {rcu}; {mode}; {spaced}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing, "TargetTableName": restored,
+              "ProvisionedThroughputOverride": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}},
+             ("ValidationException", f"2 validation errors detected: {wcu}; {rcu}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": bad_id, "TargetTableName": restored, "BillingModeOverride": "PAY"},
+             ("ValidationException", f"1 validation error detected: {mode}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": bad_id, "TargetTableName": restored, "BillingModeOverride": "PROVISIONED"},
+             refused),
+        ]
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
-            if expected in (serialization, invalid):
+            if expected == serialization:
                 assert code == expected, (operation, body, resp.text)
+                continue
+            if isinstance(expected, tuple):
+                assert (code, message) == expected, (operation, body, resp.text)
                 continue
             if expected == denied:
                 assert (code, message) == ("AccessDeniedException", denied), (body, resp.text)
@@ -2432,20 +2492,27 @@ def caller_account(dynamodb_client) -> str:
         _cleanup(dynamodb_client, None, name)
 
 
-# A BackupArn of six fields with a non-empty resource whose account field is
-# not the caller's, an empty one included, whatever the partition, the
-# service and the table segment: AccessDeniedException "Access is denied"
-# before any other check of it. Fewer fields, an empty resource or the
-# caller's own account: the shape answer, ValidationException "Invalid Backup
-# ARN". Measured on DynamoDB in us-east-1 on 22 Nov 2026 with DescribeBackup
-# for every row; with DeleteBackup for the first three, the empty account,
-# the IAM role and the `a b` segment of another account, and `x` and the
-# caller's own table ARN (21 Nov 2026); with RestoreTableFromBackup for the
-# empty account, the five fields, the empty resource and the `a b` segment of
-# another account, and the S3 ARN, another account's backup ARN, `x` and the
-# caller's own table ARN (21 Nov 2026). Each row is sent to the three
-# operations, which answered alike on every row measured on more than one.
-# `{own}` is the caller's account; no backup exists.
+# A BackupArn of six fields with a non-empty resource whose account field
+# names an account that does not exist, an empty one included, whatever the
+# partition, the service and the table segment: AccessDeniedException "Access
+# is denied" before any other check of it. Fewer fields, an empty resource or
+# the caller's own account: the shape answer, ValidationException "Invalid
+# Backup ARN". Measured on DynamoDB in us-east-1 on 22 Nov 2026 with
+# DescribeBackup for every row; with DeleteBackup for the first three, the
+# empty account, the IAM role and the `a b` segment of another account, and
+# `x` and the caller's own table ARN (21 Nov 2026); with
+# RestoreTableFromBackup for the empty account, the five fields, the empty
+# resource and the `a b` segment of another account, and the S3 ARN, another
+# account's backup ARN, `x` and the caller's own table ARN (21 Nov 2026); and
+# on 25 Nov 2026 with RestoreTableFromBackup for the us-west-2, aws-cn and
+# 300-character rows, `arn:aws` and the caller's `a b` segment, and with
+# DeleteBackup for the us-west-2 row, the caller's `a b` segment and the
+# empty resource. The two rows with whitespace were measured on the three
+# operations on 3 Dec 2026: the account is read as sent, so a leading space
+# is the shape's answer and a resource of only a newline is not empty. Each
+# row is sent to the three operations, which answered alike on every row
+# measured on more than one. `{own}` is the caller's account; no backup
+# exists.
 _DENIED = ("AccessDeniedException", "Access is denied")
 _INVALID_ARN = ("ValidationException", "Invalid Backup ARN")
 _BACKUP_ARN_ACCOUNT_ROWS = [
@@ -2469,6 +2536,8 @@ _BACKUP_ARN_ACCOUNT_ROWS = [
     ("arn:aws", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:000000000000", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:000000000000:", _INVALID_ARN),
+    ("arn:aws:dynamodb:us-east-1:000000000000:\n", _DENIED),
+    (" arn:aws:dynamodb:us-east-1:000000000000:x", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:{own}:table/restore-arnacct-music", _INVALID_ARN),
 ]
 
@@ -2499,9 +2568,11 @@ def test_backup_arn_account_is_checked_before_its_shape(dynamodb_client, caller_
 # BackupArn is not valid". A table segment outside the length bounds is
 # "Invalid Backup ARN" first, in another region and in the endpoint's, and
 # before a TargetTableName the restore refuses. DescribeBackup and
-# DeleteBackup give it too.
-# Measured on DynamoDB in us-east-1 on 21 and 22 Nov 2026, each request
-# twice; None is not measured. The rows assume an endpoint in us-east-1.
+# DeleteBackup give it too. The cross-region text comes after an
+# override's IndexName and before the PROVISIONED rule, which comes after
+# the backup read. Measured on DynamoDB in us-east-1 on 21 and 22 Nov and
+# 3 Dec 2026, each request twice; None is not measured. The rows assume an
+# endpoint in us-east-1.
 # Columns: region field, table segment, the restore's other members (a
 # TargetTableName when not a valid one), and the answers of
 # RestoreTableFromBackup ({arn} the ARN as sent), DescribeBackup and
@@ -2513,6 +2584,13 @@ _NOT_FOUND = ("BackupNotFoundException", "Backup not found: {arn}")
 _LENGTH = ("ValidationException",
            "TableName must be at least 3 characters long and at most 255 characters long")
 _ENABLED = {"SSESpecificationOverride": {"Enabled": True}}
+_PROVISIONED = {"BillingModeOverride": "PROVISIONED"}
+_INDEX_A = {"GlobalSecondaryIndexOverride": [{
+    "IndexName": "a", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    "Projection": {"ProjectionType": "ALL"}}]}
+_INDEX_A_TEXT = ("ValidationException", "1 validation error detected: Value 'a' at "
+                 "'globalSecondaryIndexOverride.1.member.indexName' failed to satisfy "
+                 "constraint: Member must have length greater than or equal to 3")
 _MUSIC = "restore-xregion-music"
 _BACKUP_ARN_REGION_ROWS = [
     ("us-west-2", _MUSIC, {}, _XREGION, None, None),
@@ -2536,6 +2614,19 @@ _BACKUP_ARN_REGION_ROWS = [
     ("us-east-1", "ab", {"TargetTableName": "a*"}, _INVALID_ARN, None, None),
     ("us-east-1", "t" * 300, {"TargetTableName": "a*"}, _INVALID_ARN, None, None),
     ("us-east-1", "a b", {"TargetTableName": "a*"}, _INVALID_ARN, None, None),
+    # 3 Dec 2026: the order of the cross-region text, and the bounds.
+    ("us-west-2", _MUSIC, _PROVISIONED, _XREGION, None, None),
+    ("us-west-2", _MUSIC, {**_ENABLED, **_PROVISIONED}, _NOT_FOUND, None, None),
+    ("us-east-1", _MUSIC, _PROVISIONED, _NOT_FOUND, None, None),
+    ("us-west-2", _MUSIC, _INDEX_A, _INDEX_A_TEXT, None, None),
+    ("us/east-1", _MUSIC, _INDEX_A, _INDEX_A_TEXT, None, None),
+    ("us-west-2", "t" * 255, {}, _XREGION, None, None),
+    ("us-west-2", "t" * 256, {}, _INVALID_ARN, None, None),
+    ("us-east-1", "t" * 255, {}, _NOT_FOUND, None, None),
+    ("us-east-1", "t" * 256, {}, _INVALID_ARN, None, None),
+    ("us-east-1", "a", {}, _INVALID_ARN, None, None),
+    ("us-east-1", "ab", {"TargetTableName": "ab"}, _INVALID_ARN, None, None),
+    ("us-east-1", "ab", {"BillingModeOverride": "PAY"}, _INVALID_ARN, None, None),
 ]
 
 
@@ -2564,12 +2655,16 @@ def test_a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
 # entry, an SSEType outside its enum and a fraction (read as its integer
 # part) are clauses of the restore's one validation message: after the
 # TargetTableName's length text, before the backup id. A missing member is
-# `Value null`; the index override clauses come after the name's clause. An
-# empty VectorIndexOverride is no override. Measured on DynamoDB in us-east-1
-# on 21 Nov 2026, each request twice, with the caller's account; no backup
-# exists. Columns: the overrides, the TargetTableName (None for a valid one),
-# the backup id (None for one of the right shape), and the clauses in order
-# or the whole answer.
+# `Value null`, and so is a null one; the index override clauses come after
+# the name's clause, the LSI list first. An empty VectorIndexOverride is no
+# override. Measured on DynamoDB in us-east-1 on 21 Nov 2026, each request
+# twice, with the caller's account; no backup exists. The row of both index
+# override lists and the row of a null ReadCapacityUnits were measured the
+# same way on 25 Nov 2026, and the rows below the 3 Dec 2026 mark on that
+# day: the service lists the first 10 clauses alone. Columns: the
+# overrides, the TargetTableName (None
+# for a valid one), the backup id (None for one of the right shape), and the
+# clauses in order or the whole answer.
 _NULL = "Value null at '{}' failed to satisfy constraint: Member must not be null"
 _W_NULL = _NULL.format("provisionedThroughputOverride.writeCapacityUnits")
 _R_NULL = _NULL.format("provisionedThroughputOverride.readCapacityUnits")
@@ -2587,6 +2682,16 @@ _LSI = [_NULL.format(f"localSecondaryIndexOverride.1.member.{m}")
         for m in ("indexName", "keySchema", "projection")]
 _NO_WRITE = {"ProvisionedThroughputOverride": {"ReadCapacityUnits": 1}}
 _HALF = {"ProvisionedThroughputOverride": {"ReadCapacityUnits": 0.5, "WriteCapacityUnits": 1}}
+_FOUR = {"GlobalSecondaryIndexOverride": [{}, {}, {}, {}]}
+_GSI4 = [_NULL.format(f"globalSecondaryIndexOverride.{n}.member.{m}")
+         for n in range(1, 5) for m in ("indexName", "keySchema", "projection")]
+_SSE_OF = ("Value '{}' at 'sSESpecificationOverride.sSEType' failed to satisfy constraint: "
+           "Member must satisfy enum value set: [AES256, KMS]")
+_INDEX_NULL = {"GlobalSecondaryIndexOverride": [{
+    "IndexName": None, "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    "Projection": {"ProjectionType": "ALL"}}]}
+_R_MIN = ("Value '-9223372036854775808' at 'provisionedThroughputOverride.readCapacityUnits' "
+          "failed to satisfy constraint: Member must have value greater than or equal to 1")
 _OVERRIDE_MEMBER_ROWS = [
     (_NO_WRITE, None, None, [_W_NULL]),
     (_NO_WRITE, "ab", None, _LENGTH),
@@ -2618,6 +2723,19 @@ _OVERRIDE_MEMBER_ROWS = [
     ({"VectorIndexOverride": []}, None, None, _NOT_FOUND),
     ({"VectorIndexOverride": []}, "a b", None, [_PAT]),
     ({"VectorIndexOverride": []}, None, "bad", _NOT_VALID),
+    ({"GlobalSecondaryIndexOverride": [{}], "LocalSecondaryIndexOverride": [{}]}, None, None,
+     [*_LSI, *_GSI]),
+    ({"ProvisionedThroughputOverride": {"ReadCapacityUnits": None, "WriteCapacityUnits": 1}},
+     None, None, [_R_NULL]),
+    # 3 Dec 2026.
+    (_FOUR, None, None, _GSI4[:10]),
+    (_FOUR, "a b", None, [_PAT, *_GSI4[:9]]),
+    ({"ProvisionedThroughputOverride": {}, **_FOUR}, None, None, [_W_NULL, _R_NULL, *_GSI4[:8]]),
+    (_INDEX_NULL, None, None, [_GSI[0]]),
+    ({"SSESpecificationOverride": {"SSEType": ""}}, None, None, [_SSE_OF.format("")]),
+    ({"SSESpecificationOverride": {"SSEType": "kms"}}, None, None, [_SSE_OF.format("kms")]),
+    ({"ProvisionedThroughputOverride": {"ReadCapacityUnits": -1e30, "WriteCapacityUnits": 1}},
+     None, None, [_R_MIN]),
 ]
 
 

@@ -269,6 +269,26 @@ impl SqliteEngine {
             }
         }
 
+        // The stream change is decided before any other column is written, so a
+        // refused one writes nothing else. A disable of an already disabled
+        // stream is refused, and the transaction then holds only the close of
+        // the shards the first disable left open, which is committed.
+        if let Some(spec) = &input.stream_specification
+            && let Some(refusal) = Self::apply_stream_specification(
+                &mut tx,
+                account_id,
+                &input.table_name,
+                &table_id,
+                spec,
+            )
+            .await?
+        {
+            tx.commit()
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            return Err(refusal);
+        }
+
         if let Some(bm) = &input.billing_mode {
             let s = match bm {
                 BillingMode::Provisioned => "PROVISIONED",
@@ -313,24 +333,6 @@ impl SqliteEngine {
                 &j,
             )
             .await?;
-        }
-        if let Some(spec) = &input.stream_specification
-            && let Some(refusal) = Self::apply_stream_specification(
-                &mut tx,
-                account_id,
-                &input.table_name,
-                &table_id,
-                spec,
-            )
-            .await?
-        {
-            // A disable of an already disabled stream: the request is refused,
-            // and the transaction holds only the close of the shards the first
-            // disable left open (a stream change travels alone in the request).
-            tx.commit()
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            return Err(refusal);
         }
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
@@ -682,6 +684,22 @@ impl SqliteEngine {
             }
         }
 
+        // The WebAssembly build cannot run a vector index backfill: it is a
+        // detached tokio task timed by tokio's clock, and that build runs no
+        // tokio runtime. So a request that creates a vector index is refused
+        // here, after every check above has answered and before the commit:
+        // dropping `tx` rolls back every catalog change of the request.
+        #[cfg(target_arch = "wasm32")]
+        if !vec_created.is_empty() {
+            return Err(StorageError::Unsupported(
+                extenddb_core::error::webassembly_unsupported_message(
+                    "UpdateTable",
+                    "it cannot build a vector index; create the table with its vector indexes \
+                     instead",
+                ),
+            ));
+        }
+
         tx.commit()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -842,6 +860,11 @@ impl SqliteEngine {
     /// That means a half-populated data table is now reachable in principle, so the
     /// guarantee rests on the engine refusing to route a search to an index that is
     /// not `ACTIVE` rather than, as before, on the backfill being one transaction.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "its only caller is update_table_impl, which on wasm32 refuses a request that \
+                  creates a vector index before the catalog commit and so never calls it there"
+    )]
     async fn build_vector_index(
         &self,
         table_id: &str,
@@ -994,7 +1017,11 @@ impl SqliteEngine {
         });
         Ok(())
     }
+}
 
+// Recovery of interrupted index builds, run only by the server's startup and GSI worker.
+#[cfg(not(target_arch = "wasm32"))]
+impl SqliteEngine {
     /// Rebuild any GSI left in `CREATING` by a crash between the catalog commit
     /// and the completion of its data-table backfill. Runs once at startup: for
     /// each such index it drops any partial data table, recreates and backfills
@@ -1265,7 +1292,7 @@ async fn update_col(
 ) -> Result<(), StorageError> {
     // `column` is a compile-time constant from this module, never user input.
     let sql = format!("UPDATE tables SET {column} = ? WHERE account_id = ? AND table_name = ?");
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(value)
         .bind(account_id)
         .bind(table_name)
@@ -1575,16 +1602,18 @@ mod reconciler_tests {
                 .fetch_one(&engine.pool)
                 .await
                 .expect("index id");
-        let missing: i64 = sqlx::query_scalar(&format!(
+        let missing: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM \"_ddb_{index_id}\" WHERE sk_n IS NULL"
-        ))
+        )))
         .fetch_one(&engine.pool)
         .await
         .expect("count rows without a sort key");
-        let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM \"_ddb_{index_id}\""))
-            .fetch_one(&engine.pool)
-            .await
-            .expect("count rows");
+        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"_ddb_{index_id}\""
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count rows");
         assert_eq!((rows, missing), (1, 0), "one index row, with its sort key");
     }
 
@@ -1754,9 +1783,9 @@ mod reconciler_tests {
                 if vec == "[1,0]" { 1 } else { 0 },
                 if vec == "[1,0]" { 0 } else { 1 }
             );
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {base_table} (pk, item_data) VALUES (?, ?)"
-            ))
+            )))
             .bind(pk)
             .bind(&item)
             .execute(&engine.pool)
@@ -1801,10 +1830,12 @@ mod reconciler_tests {
 
         // The rebuilt table must actually hold the rows.
         let vec_table = crate::data::vector_table_name(&table_id, "vidx-1");
-        let (rows,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {vec_table}"))
-            .fetch_one(&engine.pool)
-            .await
-            .expect("count");
+        let (rows,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {vec_table}"
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count");
         assert_eq!(rows, 2, "the rebuild must backfill both seeded items");
 
         // Idempotent, and the second run must not duplicate the rows it already
@@ -1817,10 +1848,12 @@ mod reconciler_tests {
             0,
             "reconciler must be idempotent"
         );
-        let (rows_after,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {vec_table}"))
-            .fetch_one(&engine.pool)
-            .await
-            .expect("count again");
+        let (rows_after,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {vec_table}"
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count again");
         assert_eq!(rows_after, 2, "a second pass must not duplicate rows");
     }
 
@@ -1861,9 +1894,9 @@ mod reconciler_tests {
 
         let base_table = crate::data::data_table_name(&table_id);
         for pk in ["a", "b"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {base_table} (pk, item_data) VALUES (?, ?)"
-            ))
+            )))
             .bind(pk)
             .bind(format!(
                 r#"{{"pk":{{"S":"{pk}"}},"emb":{{"L":[{{"N":"1"}},{{"N":"0"}}]}}}}"#
@@ -1924,10 +1957,12 @@ mod reconciler_tests {
         tx.commit().await.expect("commit");
 
         let vec_table = crate::data::vector_table_name(&table_id, "vidx-2");
-        let (before,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {vec_table}"))
-            .fetch_one(&engine.pool)
-            .await
-            .expect("count before");
+        let (before,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {vec_table}"
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count before");
         assert_eq!(before, 1, "the setup must leave a genuinely partial table");
 
         engine
@@ -1935,10 +1970,12 @@ mod reconciler_tests {
             .await
             .expect("reconcile");
 
-        let (after,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {vec_table}"))
-            .fetch_one(&engine.pool)
-            .await
-            .expect("count after");
+        let (after,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {vec_table}"
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count after");
         assert_eq!(
             after, 2,
             "the rebuild must drop the partial table, not append to it: 3 rows would mean \
@@ -1986,9 +2023,9 @@ mod reconciler_tests {
                 .expect("table_id");
 
         let base_table = crate::data::data_table_name(&table_id);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {base_table} (pk, item_data) VALUES ('a', ?)"
-        ))
+        )))
         .bind(r#"{"pk":{"S":"a"},"emb":{"L":[{"N":"1"},{"N":"0"}]}}"#)
         .execute(&engine.pool)
         .await
@@ -2032,10 +2069,12 @@ mod reconciler_tests {
         // Recovered means populated, not merely flipped: the seeded row must be
         // in the rebuilt index, or the "recovery" published an empty index.
         let vec_table = crate::data::vector_table_name(&table_id, "vidx-dead");
-        let (rows,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {vec_table}"))
-            .fetch_one(&engine.pool)
-            .await
-            .expect("count");
+        let (rows,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {vec_table}"
+        )))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count");
         assert_eq!(rows, 1, "recovery must backfill the seeded row");
     }
 
@@ -2258,9 +2297,9 @@ mod reconciler_tests {
                 .await
                 .expect("table_id");
         let base_table = crate::data::data_table_name(&table_id);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {base_table} (pk, item_data) VALUES ('a', ?)"
-        ))
+        )))
         .bind(r#"{"pk":{"S":"a"},"emb":{"L":[{"N":"1"},{"N":"0"}]}}"#)
         .execute(&engine.pool)
         .await

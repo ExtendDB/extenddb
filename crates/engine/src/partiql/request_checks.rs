@@ -30,6 +30,10 @@ use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, MEMBER_NOT_NULL as NOT_NULL};
 use extenddb_core::partiql::statement_length_refusal;
+use extenddb_core::validation::MAX_CLAUSES;
+
+use crate::int32_member;
+use crate::request_limits::{AT_LEAST_ONE, MAX_CLIENT_REQUEST_TOKEN, length_constraint};
 
 use echo::{Echo, echo_list, write_batch_member, write_transaction_member};
 
@@ -41,18 +45,8 @@ const MAX_BATCH_STATEMENTS: usize = 25;
 /// The most statements an `ExecuteTransaction` holds.
 const MAX_TRANSACTION_STATEMENTS: usize = 100;
 
-/// The longest `ClientRequestToken`, in code points.
-const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
-
 /// The longest `NextToken`, in code points.
 const MAX_NEXT_TOKEN: usize = 32768;
-
-/// The most failed constraints one refusal lists; its count then says 10 too
-/// (measured 2026-11-02).
-const MAX_PARTS: usize = 10;
-
-/// The constraint an empty statement or list fails.
-const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
 
 /// The values of `ReturnValuesOnConditionCheckFailure`, as the service lists
 /// them.
@@ -103,10 +97,11 @@ pub(super) fn is_blank_statement(statement: &str) -> bool {
 ///
 /// Returns the service's refusal naming every failed constraint.
 pub(super) fn check_execute_statement(body: &Value) -> Result<(), DynamoDbError> {
+    let limit = int32_member::read(body.get("Limit"))?;
     let mut found = Found::default();
     found.on_failure(body, "returnValuesOnConditionCheckFailure");
     found.length(body.get("NextToken"), "nextToken", MAX_NEXT_TOKEN);
-    if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
+    if let Some(limit) = limit
         && limit < 1
     {
         found.add(
@@ -185,15 +180,8 @@ impl Found {
         let Some(Value::String(token)) = value else {
             return;
         };
-        let length = token.chars().count();
-        if length == 0 {
-            self.add(token, path, AT_LEAST_ONE);
-        } else if length > max {
-            self.add(
-                token,
-                path,
-                &format!("Member must have length less than or equal to {max}"),
-            );
+        if let Some(constraint) = length_constraint(token, max) {
+            self.add(token, path, &constraint);
         }
     }
 
@@ -297,9 +285,9 @@ impl Found {
         }
     }
 
-    /// The refusal, listing the first [`MAX_PARTS`] failed constraints.
+    /// The refusal, listing the first [`MAX_CLAUSES`] failed constraints.
     fn into_result(mut self) -> Result<(), DynamoDbError> {
-        self.0.truncate(MAX_PARTS);
+        self.0.truncate(MAX_CLAUSES);
         let message = match self.0.as_slice() {
             [] => return Ok(()),
             [part] => format!("1 validation error detected: {part}"),
@@ -325,5 +313,7 @@ fn constraint_of(refusal: &str) -> String {
         )
 }
 
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod tests;

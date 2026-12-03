@@ -181,7 +181,9 @@ pub enum BackupArnError {
     Region,
     /// The backup id is neither the current shape nor one an earlier build
     /// issued (see [`is_backup_id`]), a control character in it included. The
-    /// service's text: `Invalid Request: BackupArn is not valid`.
+    /// service's text: `Invalid Request: BackupArn is not valid`. The engine
+    /// answers the service's id shape in upper-case hex as not found when the
+    /// partition is the one it serves.
     Id,
 }
 
@@ -250,7 +252,9 @@ pub fn check_store_prefix_table_name(table_name: &str) -> Result<(), FormatError
 /// of that parser, not because the service accepts it. Every layer that
 /// reads a backup ARN from a request, the engine through
 /// [`check_backup_arn`] and authorization before it derives the resource,
-/// trims with this one function so they act on the same string.
+/// trims with this one function so they act on the same string. The account
+/// check that comes first (`check_backup_arn_account` in the engine) reads
+/// the member as sent instead, as the service does.
 #[must_use]
 pub fn trim_backup_arn(arn: &str) -> &str {
     arn.trim_matches(|c: char| c.is_ascii_whitespace())
