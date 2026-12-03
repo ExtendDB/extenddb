@@ -60,9 +60,13 @@
 //!   null: `SerializationException`, before the checks of the value of
 //!   `BackupArn` and of the overrides (measured 2026-11-20). A member of
 //!   another JSON type written before it is answered first by the service,
-//!   which this check does not follow. The text is the one the restore's
-//!   other members of another JSON type get. The service's texts and its
-//!   member order are #1012.
+//!   which this check does not follow. The text is `Start of structure or map
+//!   found where not expected: TargetTableName`. The engine writes the same
+//!   form for a `GlobalSecondaryIndexOverride`, `LocalSecondaryIndexOverride`,
+//!   `OnDemandThroughputOverride` or `SSESpecificationOverride` of another
+//!   JSON type. A `BillingModeOverride` or `ProvisionedThroughputOverride` of
+//!   another JSON type that its parse refuses gets the same prefix with the
+//!   parse error's text. The service's texts and its member order are #1012.
 //!
 //! The service reads `SourceTableName`, `TargetTableName` (both restores),
 //! `TableCreationParameters.TableName` (`ImportTable`),
