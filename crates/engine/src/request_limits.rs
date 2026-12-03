@@ -19,12 +19,15 @@
 //! item with several, so a transaction reads at most 400 tables (100 items, four
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
 //! [`check_batch_counts`] and
-//! [`check_transact_count`], so they apply the checks in one order and return
-//! the same text.
+//! [`check_transact_count`], so they apply the count checks in one order and
+//! return the same count refusal. Only the `BatchGetItem` handler refuses a
+//! table value with no `Keys` ([`check_batch_get`]), so that refusal comes
+//! after authorization.
 
 use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::types::BatchGetItemInput;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -63,6 +66,9 @@ pub(crate) const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
 
 /// The constraint an empty string or list fails.
 pub(crate) const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
+
+/// The constraint a member the request does not carry fails.
+pub(crate) const NOT_NULL: &str = "Member must not be null";
 
 /// The constraint a value of 1 to `max` code points fails, if any. The
 /// `TransactWriteItems` token check and the PartiQL request checks share it.
@@ -140,11 +146,11 @@ fn quoted_refusal(tables: &[(&str, Option<usize>)], constraints: &[&str]) -> Dyn
 ///
 /// `tables` lists each entry of `RequestItems` with its key count
 /// (`BatchGetItem`) or write-request count (`BatchWriteItem`), or `None` when
-/// the entry is not the expected shape; the handler's deserialization rejects
-/// such an entry, so it counts towards the number of tables only. The checks
-/// run in this order: an empty `RequestItems`, then too many tables and the
-/// tables with too many items or none, in one refusal, then too many items in
-/// total.
+/// the entry is not the expected shape or has no `Keys` list; the handler
+/// rejects such an entry, so it counts towards the number of tables only.
+/// The checks run in this order: an empty `RequestItems`, then too many
+/// tables and the tables with too many items or none, in one refusal, then
+/// too many items in total.
 ///
 /// # Errors
 ///
@@ -217,6 +223,43 @@ pub(crate) fn check_batch_counts(
         )));
     }
     Ok(())
+}
+
+/// Check a parsed `BatchGetItem`: [`check_batch_counts`], then each table
+/// value with no `Keys` or a null one. The service names each such table in
+/// one refusal. It gave the same names the same order on each send, and that
+/// order was neither the name order nor the order of the request (measured
+/// 2026-11-25 and 2026-12-02). This check lists them in name order, at most
+/// [`MAX_PARTS`] of them.
+///
+/// # Errors
+///
+/// `ValidationException` for the first check that fails.
+pub(crate) fn check_batch_get(input: &BatchGetItemInput) -> Result<(), DynamoDbError> {
+    let tables: Vec<(&str, Option<usize>)> = input
+        .request_items
+        .iter()
+        .map(|(table, ka)| (table.as_str(), ka.keys.as_ref().map(Vec::len)))
+        .collect();
+    check_batch_counts("BatchGetItem", &tables)?;
+    let mut missing: Vec<&str> = tables
+        .iter()
+        .filter_map(|&(table, keys)| keys.is_none().then_some(table))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_unstable();
+    Err(validation_refusal(
+        missing
+            .iter()
+            .map(|t| {
+                format!(
+                    "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: {NOT_NULL}"
+                )
+            })
+            .collect(),
+    ))
 }
 
 /// Refuse a batch or transaction request whose counts fall outside the
@@ -735,5 +778,100 @@ mod tests {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
         assert!(check_request_item_counts("TransactWriteItems", &json!({})).is_ok());
         assert!(check_request_item_counts("Query", &transact("TransactGetItems", 101)).is_ok());
+    }
+
+    #[test]
+    fn batch_get_tables_without_keys() {
+        // The service's clauses, measured 2026-11-20 for rows 0 to 2,
+        // 2026-11-21 for rows 3 to 8, 2026-11-25 for rows 4 and 6, and
+        // 2026-11-25 and 2026-12-02 for rows 5 and 9 to 11. Rows 3 to 5 and 9
+        // list the tables in name order, which is this server's order. The
+        // service lists the same clauses in an order of its own, and in row 9
+        // any 10 of the 11. Rows 6 and 7 compare the type only. Rows 10 and 11
+        // pin this server's answer beside a count fault, which has the
+        // service's type only: the service adds the null clause to the count
+        // clause in row 10 and answers it alone in row 11.
+        let null = |t: &str| {
+            format!(
+                "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: Member must not be null"
+            )
+        };
+        let one = |c: String| format!("1 validation error detected: {c}");
+        let two =
+            |a: &str, b: &str| format!("2 validation errors detected: {}; {}", null(a), null(b));
+        let get = |items: Value| json!({ "RequestItems": items });
+        let keys = || json!({"Keys": [{"pk": {"S": "a"}}]});
+        let n_keys = |n: usize| json!({"Keys": vec![json!({"pk": {"S": "a"}}); n]});
+        let ser = || "SerializationException".to_owned();
+        let eleven: serde_json::Map<String, Value> =
+            names(11).into_iter().map(|t| (t, json!({}))).collect();
+        let ten: Vec<String> = names(10).iter().map(|t| null(t)).collect();
+        let cases = [
+            (get(json!({"t000": keys(), "t001": {}})), one(null("t001"))),
+            (
+                get(json!({"t000": keys(), "t001": {"Keys": null}})),
+                one(null("t001")),
+            ),
+            (get(json!({"t000": {}})), one(null("t000"))),
+            (get(json!({"t000": {}, "t001": {}})), two("t000", "t001")),
+            (
+                get(json!({"t000": {}, "t001": keys(), "t002": {"Keys": null}})),
+                two("t000", "t002"),
+            ),
+            (
+                get(json!({"zz": {}, "a": {}, "mmm": {}})),
+                format!(
+                    "3 validation errors detected: {}; {}; {}",
+                    null("a"),
+                    null("mmm"),
+                    null("zz")
+                ),
+            ),
+            (
+                get(json!({"t000": {"Keys": null, "ConsistentRead": "x"}})),
+                ser(),
+            ),
+            (
+                get(json!({"t000": {"Keys": null, "ProjectionExpression": 5}})),
+                ser(),
+            ),
+            (
+                get(json!({"t000": {"Keys": []}})),
+                one(
+                    "Value at 'RequestItems.t000.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned(),
+                ),
+            ),
+            (
+                get(Value::Object(eleven)),
+                format!("10 validation errors detected: {}", ten.join("; ")),
+            ),
+            (
+                get(json!({"t000": {}, "t001": {"Keys": []}})),
+                one(
+                    "Value at 'RequestItems.t001.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned(),
+                ),
+            ),
+            (
+                get(json!({"t000": n_keys(60), "t001": n_keys(41), "t002": {}})),
+                "Too many items requested for the BatchGetItem call".to_owned(),
+            ),
+        ];
+        let failed: Vec<String> = cases
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, (body, expected))| {
+                let checked = serde_json::from_value::<BatchGetItemInput>(body)
+                    .map_err(crate::deserialize_error)
+                    .and_then(|input| check_batch_get(&input));
+                let got = match checked {
+                    Ok(()) => "Ok".to_owned(),
+                    Err(DynamoDbError::SerializationException(_)) => ser(),
+                    Err(DynamoDbError::ValidationException(m)) => m,
+                    Err(other) => format!("{other:?}"),
+                };
+                (got != expected).then(|| format!("row {row}: {got}"))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
