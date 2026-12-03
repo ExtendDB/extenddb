@@ -260,12 +260,7 @@ pub async fn role_detail(
     for pname in &detail.policies {
         let ep = html::escape(pname);
         let delete_btn = if is_admin(&session.identity) {
-            format!(
-                r#"<form class="inline" method="post" action="/console/accounts/{eid}/roles/{ern}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form>"#
-            )
+            super::policy_delete_form("role", &eid, &ern, pname)
         } else {
             String::new()
         };

@@ -12,8 +12,12 @@ EXTENDDB_ADMIN_PASSWORD (devtools/run-tests sets them).
 
 from __future__ import annotations
 
+import base64
+import http.client
 import json
 import os
+import ssl
+import urllib.parse
 import uuid
 
 import pytest
@@ -70,19 +74,42 @@ def test_management_api_refuses_dot_segment_names(env, kind: str, name: str) -> 
     assert resp.status_code == 400, resp.text
 
 
+def _raw_put(path: str, body: dict) -> int:
+    """PUT with the path as written: `requests` removes dot segments."""
+    url = urllib.parse.urlsplit(os.environ["EXTENDDB_TEST_ENDPOINT"])
+    auth = base64.b64encode(
+        f"{os.environ['EXTENDDB_ADMIN_USER']}:{os.environ['EXTENDDB_ADMIN_PASSWORD']}".encode()
+    ).decode()
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    conn = http.client.HTTPSConnection(url.hostname, url.port, context=ctx, timeout=30)
+    try:
+        conn.request("PUT", path, json.dumps(body), {
+            "Authorization": f"Basic {auth}", "Content-Type": "application/json"})
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize("name", [".", ".."])
-def test_inline_policy_named_a_dot_segment_is_refused(env, name: str) -> None:
-    # A browser resolves the delete form `.../users/u/policies/../delete` to
-    # `.../users/u/delete`, the delete of the user.
+@pytest.mark.parametrize("kind", ["user", "group", "role"])
+def test_inline_policy_named_a_dot_segment_is_refused(env, kind: str, name: str) -> None:
+    # A browser resolves the delete form `.../{kind}s/p/policies/../delete` to
+    # `.../{kind}s/p/delete`, the delete of the principal.
     mgmt, console, account_id = env
-    user = f"holder-{uuid.uuid4().hex[:8]}"
-    assert mgmt.create_user(account_id, user).status_code == 201
+    holder = f"holder-{uuid.uuid4().hex[:8]}"
+    assert _create(mgmt, account_id, kind, holder).status_code == 201
     doc = {"Version": "2012-10-17", "Statement": [
         {"Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": "*"}]}
-    # The management API takes the name from its path, which requests
-    # normalizes, so only the console form (the name in the body) is sent here.
+    assert _raw_put(
+        f"/management/accounts/{account_id}/{kind}s/{holder}/policy/{name}", doc
+    ) == 400
     form = console.post(
-        f"/accounts/{account_id}/users/{user}/policies/new",
+        f"/accounts/{account_id}/{kind}s/{holder}/policies/new",
         {"policy_name": name, "policy_document": json.dumps(doc)},
     )
     assert "and not . or .." in form.text, form.text[:400]
+    page = console.get(f"/accounts/{account_id}/{kind}s/{holder}")
+    assert page.status_code == 200
+    assert f"/policies/{name}/delete" not in page.text

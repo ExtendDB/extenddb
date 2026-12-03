@@ -239,12 +239,7 @@ pub async fn group_detail(
     for pname in &detail.policies {
         let ep = html::escape(pname);
         let delete_btn = if is_admin(&session.identity) {
-            format!(
-                r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form>"#
-            )
+            super::policy_delete_form("group", &eid, &egn, pname)
         } else {
             String::new()
         };

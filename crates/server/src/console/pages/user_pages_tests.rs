@@ -148,6 +148,28 @@ async fn admin_page_shows_the_whole_user() {
 }
 
 #[tokio::test]
+async fn a_policy_named_a_dot_segment_has_no_delete_form() {
+    // `policies/../delete` resolves in a browser to the delete of the user.
+    let mut user = detail();
+    user.policies = vec!["..".to_owned(), ".".to_owned(), "new".to_owned()];
+    let body = body_text(render_user_page(
+        &session(admin()),
+        ACCOUNT,
+        USER,
+        Some(&user),
+    ))
+    .await;
+
+    assert!(!body.contains("policies/../delete"), "{body}");
+    assert!(!body.contains("policies/./delete"), "{body}");
+    assert!(
+        body.contains("extenddb manage delete-user-policy"),
+        "{body}"
+    );
+    assert!(body.contains("policies/new/delete"), "{body}");
+}
+
+#[tokio::test]
 async fn a_missing_user_gets_the_not_found_page() {
     let response = render_user_page(&session(admin()), ACCOUNT, "nobody", None);
 

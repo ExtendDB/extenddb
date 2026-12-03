@@ -323,13 +323,8 @@ fn render_user_page(
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");
     for pname in &detail.policies {
         let ep = html::escape(pname);
-        let _ = write!(
-            content,
-            r#"<tr><td>{ep}</td><td><form class="inline" method="post" action="/console/accounts/{eid}/users/{eun}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form></td></tr>"#
-        );
+        let delete_form = super::policy_delete_form("user", &eid, &eun, pname);
+        let _ = write!(content, "<tr><td>{ep}</td><td>{delete_form}</td></tr>");
     }
     content.push_str("</tbody></table>");
 

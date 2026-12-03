@@ -51,6 +51,24 @@ use crate::console::html;
 use crate::console::session::SessionCheck;
 use crate::management::CallerIdentity;
 
+/// The Delete cell of an inline policy row on the page of a user, group or
+/// role. `kind` is `user`, `group` or `role`; `eid` and `en` are the escaped
+/// account ID and principal name. A policy named `.` or `..` (made before the
+/// API refused them) gets a note instead of a form: a browser resolves the
+/// form's `policies/../delete` to the principal's own delete.
+fn policy_delete_form(kind: &str, eid: &str, en: &str, policy: &str) -> String {
+    let ep = html::escape(policy);
+    if !crate::management::is_valid_path_name(policy) {
+        return format!("Use <code>extenddb manage delete-{kind}-policy</code>");
+    }
+    format!(
+        r#"<form class="inline" method="post" action="/console/accounts/{eid}/{kind}s/{en}/policies/{ep}/delete"
+                      onsubmit="return confirm('Delete policy {ep}?')">
+<button class="btn btn-danger btn-sm" type="submit">Delete</button>
+</form>"#
+    )
+}
+
 /// Session data returned by `require_session`: identity + CSRF token.
 pub struct SessionData {
     pub identity: CallerIdentity,
