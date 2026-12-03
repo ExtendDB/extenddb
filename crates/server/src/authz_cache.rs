@@ -1300,18 +1300,42 @@ pub(crate) mod tests {
         let principal = || ("a".to_owned(), "p".to_owned());
         let inner = Arc::new(CountingAuthzStore::default());
         let stored = || vec![policy.clone()];
-        inner.user_policies.lock().unwrap().insert(principal(), stored());
+        inner
+            .user_policies
+            .lock()
+            .unwrap()
+            .insert(principal(), stored());
         let group = vec![("g".to_owned(), policy.clone())];
-        inner.user_group_policies.lock().unwrap().insert(principal(), group);
-        inner.user_boundary.lock().unwrap().insert(principal(), Some(policy.clone()));
-        inner.role_policies.lock().unwrap().insert(principal(), stored());
-        inner.role_boundary.lock().unwrap().insert(principal(), Some(policy.clone()));
+        inner
+            .user_group_policies
+            .lock()
+            .unwrap()
+            .insert(principal(), group);
+        inner
+            .user_boundary
+            .lock()
+            .unwrap()
+            .insert(principal(), Some(policy.clone()));
+        inner
+            .role_policies
+            .lock()
+            .unwrap()
+            .insert(principal(), stored());
+        inner
+            .role_boundary
+            .lock()
+            .unwrap()
+            .insert(principal(), Some(policy.clone()));
         let session = SessionData {
             session_policy: Some(policy.clone()),
             session_tags: Vec::new(),
             created_at: None,
         };
-        inner.session_data.lock().unwrap().insert("ASIAKEY1".to_owned(), Some(session));
+        inner
+            .session_data
+            .lock()
+            .unwrap()
+            .insert("ASIAKEY1".to_owned(), Some(session));
         let owners = [
             "an inline policy of user p in account a",
             "an inline policy of group g in account a (user p is a member)",
