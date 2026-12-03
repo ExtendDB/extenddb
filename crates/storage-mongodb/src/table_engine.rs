@@ -658,7 +658,7 @@ impl MongoEngine {
             } else {
                 TableStatus::Active
             },
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: 0,
             item_count: 0,
             table_arn: table_arn_val,
@@ -711,15 +711,27 @@ impl MongoEngine {
             )));
         }
 
-        // Mark as DELETING
+        // Mark as DELETING. Matched by table_id too: if another DeleteTable
+        // removed the table read above and a CreateTable reused the name, this
+        // call must not mark (and so strand) the new table. The table it read
+        // is already gone, so it answers as the concurrent deletes do.
         let tables_coll = self.catalog_db.collection::<Document>("tables");
-        tables_coll
+        let marked = tables_coll
             .update_one(
-                doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
+                doc! {
+                    "_id": { "account_id": account_id, "table_name": &input.table_name },
+                    "table_id": &desc.table_id,
+                },
                 doc! { "$set": { "table_status": "DELETING" } },
             )
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if marked.matched_count == 0 {
+            return Ok(TableDescription {
+                table_status: TableStatus::Deleting,
+                ..desc
+            });
+        }
 
         // Drop the data collection
         let coll_name = data_collection_name(&desc.table_id);
@@ -735,15 +747,6 @@ impl MongoEngine {
         self.drop_index_collections_for_table(&desc.table_id)
             .await?;
 
-        // Tags are keyed by the table ARN rather than table_id. Remove them
-        // before deleting the table metadata so a table recreated with the
-        // same name cannot inherit the previous table's tags.
-        self.catalog_db
-            .collection::<Document>("tags")
-            .delete_many(doc! { "resource_arn": &desc.table_arn })
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
         self.gsi_cache_invalidate(&desc.table_id);
 
         // Delete stream_shards, stream_records, and their sequence counters
@@ -752,18 +755,97 @@ impl MongoEngine {
         // table's stream history. RFC-0003 §8.2 (table-name reuse).
         self.cleanup_stream_state_for_table(&desc.table_id).await?;
 
-        // Delete the table metadata
-        tables_coll
-            .delete_one(
-                doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
-            )
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // Tags are keyed by the table ARN rather than table_id, so a table
+        // recreated with the same name would inherit any left behind. They
+        // go in one transaction with the table metadata, so authorization's
+        // `aws:ResourceTag` reads still see them while the table reads
+        // DELETING (#604). ListTagsOfResource is unaffected: its existence
+        // check refuses a table that is not ACTIVE. Nothing on MongoDB
+        // finishes a DeleteTable that stops before this step: the document,
+        // the tags and any collection not yet dropped stay until a client
+        // sends DeleteTable again, and until then a CreateTable into the
+        // name hits the document's `_id` and answers ResourceInUseException.
+        self.delete_tags_and_table_doc(
+            account_id,
+            &input.table_name,
+            &desc.table_id,
+            &desc.table_arn,
+        )
+        .await?;
 
         Ok(TableDescription {
             table_status: TableStatus::Deleting,
             ..desc
         })
+    }
+
+    /// DeleteTable's last step: the table's tags and its catalog document,
+    /// removed in one session transaction. A transaction that lost a write
+    /// conflict is re-run. The document is matched by this table's id and
+    /// DELETING status, not by name alone: a re-run that lands after another
+    /// DeleteTable finished and a CreateTable reused the name must not delete
+    /// the new table or its tags, which share the ARN. When no document
+    /// matches, another DeleteTable already removed it and its tags.
+    async fn delete_tags_and_table_doc(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+        table_arn: &str,
+    ) -> Result<(), StorageError> {
+        use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
+        let internal = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
+        let tags = self.catalog_db.collection::<Document>("tags");
+        let tables = self.catalog_db.collection::<Document>("tables");
+        let mut session = self.client.start_session().await.map_err(internal)?;
+        let tx_options = self.write_transaction_options();
+        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+            session
+                .start_transaction()
+                .with_options(tx_options.clone())
+                .await
+                .map_err(internal)?;
+            let body: Result<bool, TxErr> = async {
+                let removed = tables
+                    .delete_one(doc! {
+                        "_id": { "account_id": account_id, "table_name": table_name },
+                        "table_id": table_id,
+                        "table_status": "DELETING",
+                    })
+                    .session(&mut session)
+                    .await?;
+                if removed.deleted_count == 0 {
+                    return Ok(false);
+                }
+                tags.delete_many(doc! { "resource_arn": table_arn })
+                    .session(&mut session)
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            match body {
+                Ok(false) => {
+                    let _ = session.abort_transaction().await;
+                    return Ok(());
+                }
+                Ok(true) => match self.commit_write_transaction(&mut session, None).await? {
+                    CommitOutcome::Committed => return Ok(()),
+                    CommitOutcome::RerunBody(_) => backoff_sleep(attempt).await,
+                },
+                Err(TxErr::Transient(_)) => {
+                    let _ = session.abort_transaction().await;
+                    backoff_sleep(attempt).await;
+                }
+                Err(TxErr::Fatal(e)) => {
+                    let _ = session.abort_transaction().await;
+                    return Err(e);
+                }
+            }
+        }
+        Err(StorageError::Internal(format!(
+            "DeleteTable of {table_name} did not commit after {TRANSIENT_RETRY_ATTEMPTS} \
+             conflicting attempts"
+        )))
     }
 
     pub(crate) async fn describe_table_impl(
@@ -1299,7 +1381,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "_id": { "account_id": account_id, "table_name": table_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, true).await
@@ -1320,7 +1402,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "table_id": table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_id.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, false).await
@@ -1388,12 +1470,12 @@ impl MongoEngine {
         let mut idx_cursor = indexes_coll
             .find(doc! { "_id.table_id": &table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?;
         let mut infos = Vec::new();
         while let Some(idx_doc) = idx_cursor
             .try_next()
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
         {
             infos.push(index_info_from_doc(&idx_doc)?);
         }
@@ -1451,7 +1533,7 @@ impl MongoEngine {
         let index_doc = indexes_coll
             .find_one(doc! { "_id": { "table_id": table_id, "index_name": index_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         let index_id = index_doc
@@ -1800,7 +1882,7 @@ impl MongoEngine {
             key_schema,
             attribute_definitions,
             table_status,
-            creation_date_time: creation_dt,
+            creation_date_time: Some(creation_dt),
             table_size_bytes,
             item_count,
             table_arn: table_arn_val,
@@ -2004,7 +2086,7 @@ fn active_table_filter(filter: &Document) -> Document {
 
 #[cfg(test)]
 mod tests {
-    use super::active_table_filter;
+    use super::{StorageError, active_table_filter};
     use mongodb::bson::doc;
 
     #[test]
@@ -2014,5 +2096,29 @@ mod tests {
         assert_eq!(active.get_str("table_status"), Ok("ACTIVE"));
         assert_eq!(active.get_document("_id"), filter.get_document("_id"));
         assert_eq!(active.len(), 2);
+    }
+
+    /// The `indexes` read of `table_key_info_from_doc`. Through the lookups
+    /// the closed-port engine fails at the `tables` read before it, so this
+    /// test hands the function a catalog document as `create_table` writes
+    /// one, and the index list is then the first read that reaches the driver.
+    #[tokio::test]
+    async fn an_unreachable_deployment_makes_the_index_list_read_transient() {
+        let engine = crate::error_class::engine_on_a_closed_port().await;
+        let table_doc = doc! {
+            "_id": { "account_id": "444455556666", "table_name": "t" },
+            "table_id": "t-id",
+            "table_status": "ACTIVE",
+            "key_schema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "attribute_definitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+        };
+        let err = engine
+            .table_key_info_from_doc(&table_doc, true)
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(err, StorageError::Transient(_)),
+            "the index list read must report an unreachable deployment as Transient, got {err:?}"
+        );
     }
 }
