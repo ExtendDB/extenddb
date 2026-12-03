@@ -407,6 +407,14 @@ deployment, even when no catalog migration is required.
 
 **Who is affected.** MongoDB deployments whose policies allow or deny on `aws:ResourceTag` for tables being deleted. No catalog migration or configuration change is required. PostgreSQL and SQLite already removed the tags and the catalog row together.
 
+### v1.2.0: a `B` value without its full `=` padding decodes in an item, a key and an expression attribute value
+
+**What changed** (#1313). ExtendDB now reads a `B` value or a `BS` member with its `=` padding left out or cut short, as DynamoDB does (measured 2026-11-21). It reads such a value in an item, a key and an expression attribute value. 1.1.0 refused it with `SerializationException`. The stored bytes are those of the padded value: `{"B": "YQ"}` and `{"B": "YQ="}` store `YQ==`, and `{"B": "YWI"}` stores `YWI=`. A value with bits past the last byte in its last character still gets `SerializationException`, such as `YR` with `Base64 encoded length is expected a multiple of 4 bytes but found: 2`.
+
+A PartiQL parameter, BatchWriteItem and ImportTable still read a `B` value only with its padding, as DynamoDB does (measured 2026-11-21 and 2026-11-22). BatchWriteItem checks the padding only in the attribute values of each `PutRequest` `Item` and each `DeleteRequest` `Key` (measured 2026-12-02). There, a `B` without its padding now gets the length text beside a second type descriptor, and after an unknown type descriptor or a null. DynamoDB gives the same answers (measured 2026-12-03). 1.1.0 refused such a request with the text of the other fault. A fault of the wrong JSON type ahead of the `B`, also inside its value, keeps the answer of 1.1.0.
+
+**Who is affected.** A client or a test that expects the refusal of such a value. The request now succeeds and stores the bytes of the padded value. No catalog migration or configuration change is required, and the stored data does not change. After a rollback to 1.1.0, the server refuses such a value again. Items that 1.2.0 wrote hold the same bytes as items written with the padded value.
+
 ### v1.2.0: `DeleteTable` refuses a table that is already DELETING, and a DELETING table is described without seven members
 
 **What changed** (#1411, fixes #602). Two answers change, as DynamoDB gives them (measured 2026-11-23 and 2026-11-30):
