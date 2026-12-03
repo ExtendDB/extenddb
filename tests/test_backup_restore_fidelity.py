@@ -2342,8 +2342,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
         # A BackupArn of another JSON type is answered before the target name, a
-        # missing target and the overrides (measured 21 Nov 2026). A null one is an
-        # absent member, whose text is #1272, so only its type is checked.
+        # missing target and the overrides (measured 21 Nov 2026).
         restored = f"{source}-r"
         for arn in (5, True, {}, [], ["a"], 5.5):
             cases.append(("RestoreTableFromBackup",
@@ -2358,9 +2357,6 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             {"BackupArn": 5, "TargetTableName": restored, "GlobalSecondaryIndexOverride": [{}]},
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
-        invalid = "ValidationException"
-        cases.append(("RestoreTableFromBackup",
-                      {"BackupArn": None, "TargetTableName": restored}, invalid))
         # With a TargetTableName outside the pattern, an override member of another JSON
         # kind and a BackupArn of another account are answered first, and any other
         # override fault after the name (measured 20 Nov 2026, and on 25 Nov 2026 for
@@ -2390,12 +2386,34 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup",
                           {"BackupArn": missing, **members, "TargetTableName": name}, expected))
+        # An absent or null BackupArn on the three operations, an upper-case
+        # backup id, an S3 ARN, and the order of two malformed BackupArns
+        # against a short target name (measured on 3 Dec 2026).
+        invalid_arn = "Invalid Backup ARN"
+        for operation in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"):
+            extra = {"TargetTableName": restored} if operation.startswith("Restore") else {}
+            for body in ({}, {"BackupArn": None}):
+                cases.append((operation, {**body, **extra}, invalid_arn))
+        upper = missing[:-len("abcdef12")] + "ABCDEF12"
+        cases += [
+            ("RestoreTableFromBackup", {"BackupArn": upper, "TargetTableName": restored},
+             ("BackupNotFoundException", f"Backup not found: {upper}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": "arn:aws:s3:::restore-names-bucket", "TargetTableName": restored},
+             denied),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "ab"}, invalid_arn),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing.rsplit("/", 1)[0] + "/bad", "TargetTableName": "ab"}, length),
+        ]
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
-            if expected in (serialization, invalid):
+            if expected == serialization:
                 assert code == expected, (operation, body, resp.text)
+                continue
+            if isinstance(expected, tuple):
+                assert (code, message) == expected, (operation, body, resp.text)
                 continue
             if expected == denied:
                 assert (code, message) == ("AccessDeniedException", denied), (body, resp.text)

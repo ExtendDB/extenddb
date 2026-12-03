@@ -219,6 +219,24 @@ jobs:
           EXTENDDB_TEST_BACKUP_STORE: none
         run: devtools/run-cassandra-tests -- --pytest --comprehensive --terraform --parallel
 
+      # run-cassandra-tests starts the server daemonized, and a daemonized
+      # server logs to syslog, not the job log. The whole log goes to an
+      # artifact instead of the job log, so a 500 from any point in the
+      # shard keeps its line. Only the server's own lines are saved: init
+      # prints to the job log and not to syslog. A cancelled job (a timeout,
+      # or a cancel of the run) saves it too. tee writes the file because
+      # shellcheck flags a redirect after sudo (SC2024).
+      - name: Save the server log on failure
+        if: failure() || cancelled()
+        run: sudo journalctl -t extenddb --no-pager -o short-iso-precise | tee "$RUNNER_TEMP/server.log" > /dev/null || true
+      # One artifact per attempt, so a re-run keeps the first attempt's log.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: failure() || cancelled()
+        with:
+          name: server-log-cassandra-pytest-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/server.log
+          retention-days: 7
+
       # cassandra-integration checks these lists.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()

@@ -1,10 +1,12 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
+mod key_size;
 pub mod number;
 pub mod restorable_item;
 pub mod vector_item;
 pub mod warm_throughput;
 
+pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
@@ -1298,6 +1300,11 @@ pub enum AttributeNameRequestForm {
     /// A `PutRequest` of a `BatchWriteItem` request. It carries no
     /// expression maps.
     BatchRequest,
+    /// A `SearchVectors` request: `Attribute name is too large, must be less
+    /// than 65536 bytes for key #n`, without the `1 validation error
+    /// detected: ` prefix (measured on DynamoDB 2026-11-24). Its callers pass
+    /// no `ExpressionAttributeValues`.
+    SearchRequest,
 }
 
 /// Validate that no attribute name exceeds the maximum allowed size (REQ-LIM-004).
@@ -1347,7 +1354,10 @@ pub fn validate_expression_attribute_name_sizes(
     limits: &LimitsConfig,
     form: AttributeNameRequestForm,
 ) -> Result<(), DynamoDbError> {
-    if form == AttributeNameRequestForm::SingleItem {
+    if matches!(
+        form,
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest
+    ) {
         check_expression_attribute_names(names, limits, form)?;
         check_expression_attribute_values(values, limits, form)
     } else {
@@ -1443,9 +1453,9 @@ fn attribute_name_too_large(limits: &LimitsConfig, form: AttributeNameRequestFor
     );
     match form {
         AttributeNameRequestForm::SingleItem => format!("1 validation error detected: {sentence}"),
-        AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
-            sentence
-        }
+        AttributeNameRequestForm::TransactionMember
+        | AttributeNameRequestForm::BatchRequest
+        | AttributeNameRequestForm::SearchRequest => sentence,
     }
 }
 
@@ -1460,7 +1470,9 @@ fn expression_attribute_name_too_large(
 ) -> String {
     let refusal = attribute_name_too_large(limits, form);
     match form {
-        AttributeNameRequestForm::SingleItem => format!("{refusal} for key {placeholder}"),
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest => {
+            format!("{refusal} for key {placeholder}")
+        }
         AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
             format!("{map} contains invalid value: {refusal} for key {placeholder}")
         }
@@ -2214,39 +2226,18 @@ fn check_key_size(
     value: &AttributeValue,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let size = key_value_byte_size(value);
+    let size = key_size::key_value_byte_size(value);
     let max_size = match ks.key_type {
         KeyType::Hash => limits.max_partition_key_size_bytes,
         KeyType::Range => limits.max_sort_key_size_bytes,
     };
     if size > max_size {
-        let msg = match ks.key_type {
-            KeyType::Hash => format!(
-                "One or more parameter values were invalid: \
-                 Size of hashkey has exceeded the maximum size limit of{max_size} bytes"
-            ),
-            KeyType::Range => format!(
-                "One or more parameter values were invalid: \
-                 Aggregated size of all range keys has exceeded the size limit of {max_size} bytes"
-            ),
-        };
-        return Err(DynamoDbError::ValidationException(msg));
+        return Err(match ks.key_type {
+            KeyType::Hash => key_size::hash_key_too_large(max_size),
+            KeyType::Range => key_size::range_keys_too_large(max_size),
+        });
     }
     Ok(())
-}
-
-/// Get the byte size of a key attribute value.
-///
-/// For `N` keys this uses the digit-string length. Amazon DynamoDB caps a
-/// number at 38 significant digits, so the string length is always far below
-/// the key-size limit and the proxy is exact for the rejection decision.
-fn key_value_byte_size(value: &AttributeValue) -> usize {
-    match value {
-        AttributeValue::S(s) => s.len(),
-        AttributeValue::N(n) => n.len(),
-        AttributeValue::B(b) => b.len(),
-        _ => 0,
-    }
 }
 
 /// Validate that an item does not exceed the maximum allowed size.
