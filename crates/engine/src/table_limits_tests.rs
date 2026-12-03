@@ -238,4 +238,14 @@ async fn create_table_and_update_table_apply_the_account_limits() {
         let want = want.map(|(error_type, message)| (400, error_type.to_owned(), message));
         assert_eq!(got, want, "{row}");
     }
+    // The limits read refuses a taken name itself, ahead of the maxima, so a
+    // DeleteTable of the name before the backend's create cannot let the
+    // create through unchecked.
+    let taken: extenddb_core::types::CreateTableInput =
+        serde_json::from_value(provisioned("lim-a", 1_000, 1)).expect("a request");
+    let answer = super::enforce_create_table(&ctx, &taken).await.err();
+    assert_eq!(
+        answer.as_ref().map(|e| (e.error_type(), e.message())),
+        Some(("ResourceInUseException", "Table already exists: lim-a"))
+    );
 }

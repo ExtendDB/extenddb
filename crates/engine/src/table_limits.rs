@@ -23,23 +23,28 @@ const LIST_PAGE: i32 = 100;
 /// Refuse a `CreateTable` the account's limits do not admit.
 ///
 /// The service reports a taken name ahead of any limit (measured), so a name
-/// the account already holds is left for the backend to refuse. After that,
-/// the capacity a provisioned table asks for, then the table quota.
-/// Concurrent requests can each pass the quota with one slot left, so the
-/// account can end over it by one table fewer than the number of those
-/// requests.
+/// the account already holds gets the backend's `ResourceInUseException`
+/// here. A `DeleteTable` of that name between this read and the create then
+/// cannot let the create through unchecked. After that, the capacity a
+/// provisioned table asks for, then the table quota. Nothing holds the
+/// account between this read and the create, so concurrent requests can each
+/// pass a check: the account can end over a capacity maximum, or over the
+/// quota by one table fewer than the number of those requests.
 ///
 /// # Errors
 ///
-/// `LimitExceededException` when a limit refuses the table, or the storage
-/// error that stopped the account's tables from being read.
+/// `ResourceInUseException` for a taken name, `LimitExceededException` when
+/// a limit refuses the table, or the storage error that stopped the
+/// account's tables from being read.
 pub(crate) async fn enforce_create_table(
     ctx: &OperationContext,
     input: &CreateTableInput,
 ) -> Result<(), DynamoDbError> {
     let names = table_names(ctx).await?;
     if names.contains(&input.table_name) {
-        return Ok(());
+        return Err(storage_err_to_dynamo(StorageError::TableAlreadyExists(
+            input.table_name.clone(),
+        )));
     }
     if limits::create_table_capacity(input).is_some() {
         let reserved = reserved_capacity(ctx, &names).await?;
