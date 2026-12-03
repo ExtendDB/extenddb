@@ -5011,6 +5011,7 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
             };
             assert_eq!(got, answer, "{field} {name} {target} {account}");
             assert_eq!(fake.source_reads(), 0, "{field} {name}");
+            assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
         }
     }
 }
