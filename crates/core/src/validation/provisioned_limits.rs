@@ -254,22 +254,12 @@ pub fn check_create_table_capacity(
             Some((throughput, Some(gsi.index_name.as_str())))
         });
     for (throughput, index) in table.into_iter().chain(indexes) {
-        check_table_max(CapacityUnits::of(throughput), index, limits, region)?;
-    }
-    Ok(())
-}
-
-/// Refuse units above the per-table maximum, for the table or for `index`.
-fn check_table_max(
-    requested: CapacityUnits,
-    index: Option<&str>,
-    limits: &LimitsConfig,
-    region: &str,
-) -> Result<(), DynamoDbError> {
-    for unit in Unit::BOTH {
-        let max = unit.table_max(limits);
-        if unit.of(requested) > max {
-            return Err(per_table_refusal(unit, index, requested, max, region));
+        let requested = CapacityUnits::of(throughput);
+        for unit in Unit::BOTH {
+            let max = unit.table_max(limits);
+            if unit.of(requested) > max {
+                return Err(per_table_refusal(unit, index, requested, max, region));
+            }
         }
     }
     Ok(())
