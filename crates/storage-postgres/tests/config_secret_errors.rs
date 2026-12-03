@@ -9,7 +9,7 @@
 //! tests use sentinel secrets and fail if a sentinel appears in an error.
 //! None needs a running PostgreSQL.
 
-use extenddb_storage_postgres::PostgresBootstrapper, PostgresStorageConfig, backend;
+use extenddb_storage_postgres::{PostgresBootstrapper, PostgresStorageConfig, backend};
 
 /// A secret that sits in a quoted string.
 const SECRET: &str = "sentinel-secret-1441";

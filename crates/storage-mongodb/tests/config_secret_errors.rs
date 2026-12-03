@@ -9,7 +9,7 @@
 //! tests use sentinel secrets and fail if a sentinel appears in an error.
 //! None needs a running MongoDB.
 
-use extenddb_storage_mongodb::MongoBootstrapper, MongoStorageConfig, backend;
+use extenddb_storage_mongodb::{MongoBootstrapper, MongoStorageConfig, backend};
 
 /// A secret that sits in a quoted string.
 const SECRET: &str = "sentinel-secret-1441";
