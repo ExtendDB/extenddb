@@ -1478,12 +1478,11 @@ mod tests {
         )
         .expect("write config");
         let args = vec!["--extenddb-pass".to_owned(), CLI_PASS.to_owned()];
-        let err = match CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args)
-            .await
-        {
-            Ok(_) => panic!("a conflicting --extenddb-pass must be refused"),
-            Err(e) => format!("{e} / {e:?}"),
-        };
+        let err =
+            match CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args).await {
+                Ok(_) => panic!("a conflicting --extenddb-pass must be refused"),
+                Err(e) => format!("{e} / {e:?}"),
+            };
         assert!(err.contains("--extenddb-pass"), "{err}");
         assert!(
             !err.contains(FILE_PASS) && !err.contains(CLI_PASS),
