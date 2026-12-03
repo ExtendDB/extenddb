@@ -496,6 +496,90 @@ mod tests {
         assert!(matches!(err, StorageError::Validation(msg) if msg.contains("4096 bytes")));
     }
 
+    /// The limit the documentation states: the 4,096-byte check applies to
+    /// the whole index row key, which is `37` header bytes, each RANGE value
+    /// plus `3` bytes, `35` bytes plus the first 64 bytes of the base
+    /// partition key, and the base sort key plus `1` byte.
+    #[test]
+    fn test_index_row_key_length_is_the_documented_sum_and_the_limit_applies_to_all_of_it() {
+        fn item_with(pk: usize, sk: usize, ranges: [usize; 3]) -> Item {
+            let mut item = BTreeMap::new();
+            item.insert("pk".into(), AttributeValue::B(vec![0x22; pk]));
+            item.insert("sk".into(), AttributeValue::B(vec![0x11; sk]));
+            item.insert("h1".into(), AttributeValue::S("h".into()));
+            for (name, len) in ["r1", "r2", "r3"].into_iter().zip(ranges) {
+                item.insert(name.into(), AttributeValue::B(vec![0x33; len]));
+            }
+            item
+        }
+        fn documented_len(pk: usize, sk: usize, ranges: [usize; 3]) -> usize {
+            37 + ranges.iter().map(|len| len + 3).sum::<usize>() + 35 + pk.min(64) + 1 + sk
+        }
+
+        let base_ks = vec![ks("pk", KeyType::Hash), ks("sk", KeyType::Range)];
+        let gsi_ks = vec![
+            ks("h1", KeyType::Hash),
+            ks("r1", KeyType::Range),
+            ks("r2", KeyType::Range),
+            ks("r3", KeyType::Range),
+        ];
+
+        // A key that fits has exactly the documented length.
+        for (pk, sk, ranges) in [
+            (2, 1024, [900, 900, 900]),
+            (64, 1024, [1000, 1000, 926]),
+            (2048, 0, [1024, 1024, 1024]),
+            (1, 10, [1, 2, 3]),
+        ] {
+            let key = shadow_row_key_for_item(&item_with(pk, sk, ranges), &gsi_ks, &base_ks)
+                .expect("the key fits")
+                .expect("the item has every index key");
+            assert_eq!(
+                key.len(),
+                documented_len(pk, sk, ranges),
+                "pk={pk} sk={sk} ranges={ranges:?}"
+            );
+        }
+
+        // Three 1,000-byte RANGE values with a 1,024-byte sort key are refused
+        // although the RANGE values total 3,000 bytes: with a 2-byte partition
+        // key the whole key is 4,108 bytes.
+        assert_eq!(documented_len(2, 1024, [1000, 1000, 1000]), 4108);
+        let err =
+            shadow_row_key_for_item(&item_with(2, 1024, [1000, 1000, 1000]), &gsi_ks, &base_ks)
+                .unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Validation(msg) if msg.contains("(4108 bytes)") && msg.contains("4096 bytes")),
+            "{err:?}"
+        );
+
+        // With a partition key of 64 bytes or more and a 1,024-byte sort key,
+        // the three RANGE values may total 2,926 bytes and no more.
+        assert_eq!(documented_len(64, 1024, [1000, 1000, 926]), 4096);
+        assert_eq!(documented_len(2048, 1024, [1000, 1000, 926]), 4096);
+        assert!(
+            shadow_row_key_for_item(&item_with(2048, 1024, [1000, 1000, 926]), &gsi_ks, &base_ks)
+                .is_ok()
+        );
+        let err =
+            shadow_row_key_for_item(&item_with(64, 1024, [1000, 1000, 927]), &gsi_ks, &base_ks)
+                .unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Validation(msg) if msg.contains("(4097 bytes)")),
+            "{err:?}"
+        );
+
+        // A `0x00` byte in a RANGE value or in the first 64 bytes of the
+        // partition key takes two bytes.
+        let mut zeros = item_with(2, 10, [5, 5, 5]);
+        zeros.insert("r2".into(), AttributeValue::B(vec![0x00; 5]));
+        zeros.insert("pk".into(), AttributeValue::B(vec![0x00; 2]));
+        let key = shadow_row_key_for_item(&zeros, &gsi_ks, &base_ks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.len(), documented_len(2, 10, [5, 5, 5]) + 5 + 2);
+    }
+
     #[test]
     fn test_multi_hash_and_multi_range_shadow_keys_order_and_delimit() {
         let base_ks = vec![ks("pk", KeyType::Hash)];
