@@ -970,10 +970,7 @@ impl MongoEngine {
         };
         let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
         let capacity_change = changes_capacity(&input, &stored);
-        if capacity_change
-            && reported_status(TableStatus::Active, transition_read, bson::DateTime::now())
-                == TableStatus::Updating
-        {
+        if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
             return Err(capacity_change_in_window(&input.table_name));
         }
         let opens_window = enters_updating(&input, &stored);
