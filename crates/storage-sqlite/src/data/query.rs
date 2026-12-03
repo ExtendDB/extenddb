@@ -12,6 +12,7 @@
 //! rejects `begins_with` on `N`.
 
 use extenddb_core::expression::{self, CompareOp, Expr, ExpressionMaps, SortKeyCondition};
+use extenddb_core::prefix::binary_prefix_upper_bound;
 use extenddb_core::types::{
     AttributeValue, Item, KeySchemaElement, ScalarAttributeType, extract_key,
 };
@@ -121,37 +122,6 @@ pub(super) fn build_sk_sql_and_binds(
     }
 }
 
-/// Exclusive upper bound for a binary prefix range, or `None` when the range is
-/// unbounded above.
-///
-/// The bound is the smallest byte string greater than every string having
-/// `prefix` as a prefix. Found by incrementing the last byte below `0xFF` and
-/// discarding everything after it: `[1, 2]` yields `[1, 3]`, so `[1, 2, 9]` is
-/// still included but `[1, 3]` is not.
-///
-/// `None` when every byte is `0xFF`, which includes the empty prefix. No finite
-/// bound exists in that case, because a longer all-`0xFF` string always sorts
-/// after any candidate: with `[0xFF]` the strings `[0xFF, 0xFF]`,
-/// `[0xFF, 0xFF, 0xFF]` and so on continue without end. The previous code
-/// returned `vec![0xFF; prefix.len() + 1]` here, which is a value inside the
-/// matching set rather than above it, so rows were silently dropped: for an
-/// empty prefix it produced `[0xFF]`, which excluded every key sorting at or
-/// after it, and `begins_with([])` then returned part of the partition while
-/// reporting success. Returning `None` and omitting the predicate is the only
-/// correct answer that does not depend on a maximum key length, which is
-/// operator-configurable via `max_sort_key_size_bytes`.
-fn binary_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut out = prefix.to_vec();
-    while let Some(last) = out.last_mut() {
-        if *last < 0xFF {
-            *last += 1;
-            return Some(out);
-        }
-        out.pop();
-    }
-    None
-}
-
 /// Build a `LastEvaluatedKey` from an item's key attributes.
 pub(super) fn build_key(item: &Item, key_schema: &[KeySchemaElement]) -> Item {
     extract_key(item, key_schema)
@@ -175,62 +145,4 @@ pub(super) async fn execute_dynamic_query(
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
     Ok(rows.into_iter().map(|(v,)| v).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::binary_prefix_upper_bound;
-
-    /// Every byte string having `prefix` as a prefix must sort below the bound,
-    /// and the bound itself must not. Asserted against explicit witnesses rather
-    /// than trusting the arithmetic, since the defect this replaces was an
-    /// off-by-domain error that looked arithmetically reasonable.
-    #[test]
-    fn the_bound_excludes_itself_and_includes_every_extension() {
-        let upper = binary_prefix_upper_bound(&[1, 2]).expect("finite bound exists");
-        assert_eq!(upper, vec![1, 3]);
-        for witness in [
-            vec![1, 2],
-            vec![1, 2, 0],
-            vec![1, 2, 0xFF],
-            vec![1, 2, 9, 9],
-        ] {
-            assert!(witness < upper, "{witness:?} must be inside the range");
-        }
-        assert!(vec![1, 3] >= upper, "the bound must be exclusive");
-    }
-
-    /// A trailing `0xFF` carries: the last byte below `0xFF` is incremented and
-    /// everything after it is discarded.
-    #[test]
-    fn a_trailing_all_ones_byte_carries_into_the_previous_byte() {
-        assert_eq!(binary_prefix_upper_bound(&[1, 0xFF]), Some(vec![2]));
-        assert_eq!(binary_prefix_upper_bound(&[1, 0xFF, 0xFF]), Some(vec![2]));
-        let upper = binary_prefix_upper_bound(&[1, 0xFF]).expect("finite bound exists");
-        assert!(vec![1, 0xFF, 0xFF] < upper, "extension must be included");
-    }
-
-    /// The empty prefix matches everything, so no upper bound can exist. This is
-    /// the case that silently dropped rows: the old code returned `[0xFF]`, which
-    /// excluded every key sorting at or after it, so `begins_with([])` returned
-    /// part of the partition and reported success.
-    #[test]
-    fn an_empty_prefix_has_no_upper_bound() {
-        assert_eq!(binary_prefix_upper_bound(&[]), None);
-    }
-
-    /// Same defect one length up, and not only for the empty prefix: an all-`0xFF`
-    /// prefix of any length has no finite bound, because a longer all-`0xFF`
-    /// string always sorts after any candidate. The old code returned
-    /// `[0xFF, 0xFF]` for `[0xFF]`, which wrongly excluded `[0xFF, 0xFF, 0xFF]`.
-    #[test]
-    fn an_all_ones_prefix_has_no_upper_bound_at_any_length() {
-        for prefix in [vec![0xFF], vec![0xFF, 0xFF], vec![0xFF; 8]] {
-            assert_eq!(
-                binary_prefix_upper_bound(&prefix),
-                None,
-                "no finite bound exists above {prefix:?}"
-            );
-        }
-    }
 }

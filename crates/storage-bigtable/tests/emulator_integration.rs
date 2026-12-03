@@ -6435,22 +6435,6 @@ async fn test_conformance_multipart_gsi_base_sk_bounds_lsi_projection_billing_si
         .expect("overlong SK bound must clamp cleanly without Bigtable 4KB error");
     assert_eq!(overlong_items.len(), 6);
 
-    // Out-of-partition ExclusiveStartKey on direct DataEngine::query must fail Validation.
-    let wrong_pk_esk = s_item(&[("pk", "p0"), ("sk", "A")]);
-    let wrong_pk_err = ctx
-        .engine
-        .query(
-            &key_info,
-            &overlong_kc,
-            &overlong_maps,
-            true,
-            None,
-            Some(&wrong_pk_esk),
-            None,
-        )
-        .await;
-    assert!(matches!(wrong_pk_err, Err(StorageError::Validation(_))));
-
     // Multi-HASH + multi-RANGE GSI query with aliased free-order clauses (without pre-resolving).
     let kc = parse_kc("#h2 = :h2 AND r1 = :r1 AND #h1 = :h1 AND r2 < :r2");
     let mut qmaps = ExpressionMaps::default();

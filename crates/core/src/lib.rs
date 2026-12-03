@@ -19,6 +19,7 @@ pub mod limits;
 pub mod metrics;
 #[cfg(feature = "partiql")]
 pub mod partiql;
+pub mod prefix;
 pub mod serde_helpers;
 pub mod settings_keys;
 pub mod throttle;

@@ -667,7 +667,7 @@ impl Bootstrapper for BigtableBootstrapper {
         };
         let catalog_pool_line = match self.config.catalog_pool_size {
             Some(v) => format!("catalog_pool_size = {v}"),
-            None => "# catalog_pool_size = 8          # Max concurrent catalog/auth gRPC channels"
+            None => "# catalog_pool_size = 20         # Max concurrent catalog/auth gRPC channels (default: the value of pool_size)"
                 .to_owned(),
         };
 

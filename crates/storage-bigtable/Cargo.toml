@@ -30,23 +30,16 @@ tracing = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
 futures = { workspace = true }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 
 # BigTable client + admin stubs
 googleapis_tonic_google_bigtable_v2 = { workspace = true }
 googleapis_tonic_google_bigtable_admin_v2 = { workspace = true }
 tonic = { workspace = true }
-prost = { workspace = true }
-prost-types = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
 gcp_auth = { workspace = true }
 rustls = { workspace = true }
 
-# Crypto
 rand = { workspace = true }
-bcrypt = { workspace = true }
 base64 = { workspace = true }
 
 [features]
@@ -57,4 +50,5 @@ test-hooks = ["extenddb-storage/test-hooks"]
 
 [dev-dependencies]
 extenddb-storage = { path = "../storage", features = ["test-util"] }
+prost = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

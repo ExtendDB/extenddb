@@ -10,6 +10,7 @@ use bigdecimal::BigDecimal;
 
 use super::SortCondition;
 use crate::partiql::ast::{CompareOp, Operand};
+use crate::prefix::binary_prefix_upper_bound;
 use crate::types::AttributeValue;
 use crate::validation::number::validate_and_normalize_number;
 
@@ -40,8 +41,8 @@ pub(super) fn interval(
         SortCondition::BeginsWith(prefix) => {
             let low = bound(prefix)?;
             let high = match &low {
-                Bound::S(bytes) => next_prefix(bytes).map(Bound::S),
-                Bound::B(bytes) => next_prefix(bytes).map(Bound::B),
+                Bound::S(bytes) => binary_prefix_upper_bound(bytes).map(Bound::S),
+                Bound::B(bytes) => binary_prefix_upper_bound(bytes).map(Bound::B),
                 // A number has no prefix.
                 Bound::N(_) => return None,
             };
@@ -82,20 +83,6 @@ impl Bound {
     pub(super) fn same(&self, other: &Self) -> bool {
         self.compare(other) == Some(Ordering::Equal)
     }
-}
-
-/// The least byte string greater than every string with this prefix: the
-/// prefix with its last byte raised by one (carrying), or `None` when there
-/// is none.
-fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut next = prefix.to_vec();
-    while let Some(last) = next.pop() {
-        if last < u8::MAX {
-            next.push(last + 1);
-            return Some(next);
-        }
-    }
-    None
 }
 
 /// A sort-key range; a missing bound is unbounded.

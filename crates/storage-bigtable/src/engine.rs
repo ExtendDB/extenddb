@@ -273,6 +273,50 @@ fn insert_table_description_into_row(
     Ok(())
 }
 
+/// The mapping from a catalog `TableDescription` to the `TableKeyInfo` that
+/// requests, the index reconciler and the TTL backfill all use.
+pub(crate) fn table_key_info_from_description(
+    account_id: &str,
+    table_name: &str,
+    description: &TableDescription,
+) -> TableKeyInfo {
+    let index_info = |name: &str,
+                      index_type: IndexType,
+                      key_schema: &[KeySchemaElement],
+                      projection: &Projection| IndexInfo {
+        index_name: name.to_owned(),
+        index_id: name.to_owned(),
+        index_type,
+        key_schema: key_schema.to_vec(),
+        projection: projection.clone(),
+    };
+    TableKeyInfo {
+        table_name: table_name.to_owned(),
+        account_id: account_id.to_owned(),
+        table_id: description.table_id.clone(),
+        base_key_schema: description.key_schema.clone(),
+        key_schema: description.key_schema.clone(),
+        attribute_definitions: description.attribute_definitions.clone(),
+        has_lsi: description.local_secondary_indexes.is_some(),
+        global_secondary_indexes: description
+            .global_secondary_indexes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|g| index_info(&g.index_name, IndexType::Gsi, &g.key_schema, &g.projection))
+            .collect(),
+        local_secondary_indexes: description
+            .local_secondary_indexes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|l| index_info(&l.index_name, IndexType::Lsi, &l.key_schema, &l.projection))
+            .collect(),
+        stream_specification: description.stream_specification.clone(),
+        vector_indexes: Vec::new(),
+    }
+}
+
 enum SingleWritePostImage {
     NoOp,
     Apply(Option<Item>),
@@ -3224,8 +3268,7 @@ impl BigtableEngine {
                 return Ok(());
             }
 
-            let base_key_info =
-                crate::gsi_worker::build_reconciler_base_key_info(account_id, table_name, &desc);
+            let base_key_info = table_key_info_from_description(account_id, table_name, &desc);
             let base_qs = QueryScan::with_engine(self, data_table);
             let mut start_key = None;
             loop {
@@ -4736,11 +4779,8 @@ impl TableEngine for BigtableEngine {
             }
 
             if !created_gsis.is_empty() {
-                let base_key_info = crate::gsi_worker::build_reconciler_base_key_info(
-                    &account_id,
-                    &input.table_name,
-                    &staged_desc,
-                );
+                let base_key_info =
+                    table_key_info_from_description(&account_id, &input.table_name, &staged_desc);
                 for created_gsi in &created_gsis {
                     let _building_guard =
                         self.register_building_gsi(&staged_desc.table_id, &created_gsi.index_name);
@@ -4952,46 +4992,11 @@ impl TableEngine for BigtableEngine {
             let (_, description, _) = self
                 .table_full_meta_for_raw(&account_id, &table_name)
                 .await?;
-            let key_schema = description.key_schema;
-            let global_secondary_indexes = description
-                .global_secondary_indexes
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|g| IndexInfo {
-                    index_name: g.index_name.clone(),
-                    index_id: g.index_name,
-                    index_type: IndexType::Gsi,
-                    key_schema: g.key_schema,
-                    projection: g.projection,
-                })
-                .collect();
-            let local_secondary_indexes = description
-                .local_secondary_indexes
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|l| IndexInfo {
-                    index_name: l.index_name.clone(),
-                    index_id: l.index_name,
-                    index_type: IndexType::Lsi,
-                    key_schema: l.key_schema,
-                    projection: l.projection,
-                })
-                .collect();
-            Ok(TableKeyInfo {
-                table_name,
-                account_id,
-                table_id: description.table_id,
-                base_key_schema: key_schema.clone(),
-                key_schema,
-                attribute_definitions: description.attribute_definitions,
-                has_lsi: description.local_secondary_indexes.is_some(),
-                global_secondary_indexes,
-                local_secondary_indexes,
-                stream_specification: description.stream_specification,
-                vector_indexes: Vec::new(),
-            })
+            Ok(table_key_info_from_description(
+                &account_id,
+                &table_name,
+                &description,
+            ))
         })
     }
 

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use extenddb_core::types::{GsiDescription, IndexInfo, IndexType, Item, TableKeyInfo};
+use extenddb_core::types::{GsiDescription, Item, TableKeyInfo};
 use extenddb_storage::CancellationToken;
 use extenddb_storage::error::StorageError;
 
@@ -106,7 +106,8 @@ async fn sweep_once_with_token(
             continue;
         }
 
-        let base_key_info = build_reconciler_base_key_info(acct_id, table_name, &desc);
+        let base_key_info =
+            crate::engine::table_key_info_from_description(acct_id, table_name, &desc);
 
         for gsi in gsis {
             if shutdown.is_cancelled() {
@@ -236,50 +237,6 @@ async fn ensure_gsi_shadow_table(
         .create_table(&shadow_table, &families)
         .await
         .map_err(AdminError::into_storage_error)
-}
-
-pub(crate) fn build_reconciler_base_key_info(
-    acct_id: &str,
-    table_name: &str,
-    desc: &extenddb_core::types::TableDescription,
-) -> TableKeyInfo {
-    TableKeyInfo {
-        table_name: table_name.to_string(),
-        account_id: acct_id.to_string(),
-        table_id: desc.table_id.clone(),
-        key_schema: desc.key_schema.clone(),
-        base_key_schema: desc.key_schema.clone(),
-        attribute_definitions: desc.attribute_definitions.clone(),
-        has_lsi: desc.local_secondary_indexes.is_some(),
-        global_secondary_indexes: desc
-            .global_secondary_indexes
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|g| IndexInfo {
-                index_name: g.index_name.clone(),
-                index_id: g.index_name,
-                index_type: IndexType::Gsi,
-                key_schema: g.key_schema,
-                projection: g.projection,
-            })
-            .collect(),
-        local_secondary_indexes: desc
-            .local_secondary_indexes
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|l| IndexInfo {
-                index_name: l.index_name.clone(),
-                index_id: l.index_name,
-                index_type: IndexType::Lsi,
-                key_schema: l.key_schema,
-                projection: l.projection,
-            })
-            .collect(),
-        stream_specification: None,
-        vector_indexes: Vec::new(),
-    }
 }
 
 async fn promote_creating_gsi_to_active(

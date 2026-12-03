@@ -16,6 +16,7 @@
 //!   lex-preserving decimal encoding produced by `encoding::number`.
 
 use super::number;
+use extenddb_core::prefix::binary_prefix_upper_bound;
 use extenddb_core::types::{AttributeValue, KeySchemaElement, KeyType};
 use extenddb_storage::error::StorageError;
 
@@ -25,19 +26,6 @@ const TAG_B: u8 = 0x42;
 
 /// Maximum allowed row key size in Cloud Bigtable (4KB = 4096 bytes).
 pub const MAX_ROW_KEY_SIZE: usize = 4096;
-
-/// Exclusive upper bound for a raw byte prefix, or `None` when `prefix` is
-/// empty or every byte is `0xFF`.
-///
-/// Any byte sequence `k` starting with `prefix` satisfies `prefix <= k < upper`,
-/// and any byte sequence not starting with `prefix` lies outside `[prefix, upper)`.
-#[must_use]
-pub fn binary_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
-    let pos = prefix.iter().rposition(|&b| b < 0xFF)?;
-    let mut upper = prefix[..=pos].to_vec();
-    upper[pos] += 1;
-    Some(upper)
-}
 
 /// Smallest valid (`<= MAX_ROW_KEY_SIZE`-byte) Bigtable row key strictly greater
 /// than `key` in lexicographic byte order, or `None` if none exists.

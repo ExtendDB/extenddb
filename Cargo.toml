@@ -226,7 +226,6 @@ googleapis_tonic_google_bigtable_v2 = { package = "googleapis-tonic-google-bigta
 googleapis_tonic_google_bigtable_admin_v2 = { package = "googleapis-tonic-google-bigtable-admin-v2", version = "0.44" }
 tonic = { version = "0.14", features = ["tls-native-roots"] }
 prost = "0.14"
-prost-types = "0.14"
 gcp_auth = "0.12"
 
 # Size-optimised profile for the `extenddb-dev` container image only.

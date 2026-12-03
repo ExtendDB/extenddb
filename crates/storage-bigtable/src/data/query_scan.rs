@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use extenddb_core::expression::{
     CompareOp, Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
 };
+use extenddb_core::prefix::binary_prefix_upper_bound;
 use extenddb_core::types::{
     AttributeValue, Item, KeySchemaElement, KeyType, ScalarAttributeType, TableKeyInfo,
 };
@@ -166,7 +167,9 @@ fn extract_lek(item: &Item, key_info: &TableKeyInfo, is_index: bool) -> Item {
     key_attrs
 }
 
-type QueryRangeBounds = (Vec<u8>, Vec<u8>, Vec<u8>, bool);
+/// `(start, end, end_open)`: a closed start key and an end key that is open
+/// when `end_open` is true.
+type QueryRangeBounds = (Vec<u8>, Vec<u8>, bool);
 
 fn check_defined_scalar_type_msg(
     key_info: &TableKeyInfo,
@@ -292,7 +295,7 @@ fn resolve_path_attr(path: &[PathElement], maps: &ExpressionMaps) -> Result<Stri
     }
 }
 
-/// Build `(pk_prefix, start, end, end_open)` over a base table partition
+/// Build `(start, end, end_open)` over a base table partition
 /// (`pk_value` + optional terminal `sk_condition`).
 ///
 /// Base-table sort keys are terminal (`[pk_prefix][sk_tag][sk_bytes]`), so exact
@@ -374,7 +377,7 @@ pub(crate) fn build_base_range_for_query(
             let mut bw_start = pk_prefix.clone();
             bw_start.push(tag);
             bw_start.extend_from_slice(bytes);
-            let bw_upper = if let Some(u) = row_key::binary_prefix_upper_bound(bytes) {
+            let bw_upper = if let Some(u) = binary_prefix_upper_bound(bytes) {
                 let mut end = pk_prefix.clone();
                 end.push(tag);
                 end.extend_from_slice(&u);
@@ -387,7 +390,7 @@ pub(crate) fn build_base_range_for_query(
             (bw_start, bw_upper, true)
         }
     };
-    Ok((pk_prefix, start, end, end_open))
+    Ok((start, end, end_open))
 }
 
 fn resolve_index_hash_equalities<'b>(
@@ -432,7 +435,7 @@ fn resolve_index_hash_equalities<'b>(
 
 type EncodedHashAttr = (String, (u8, Vec<u8>));
 
-/// Build `(pk_prefix, start, end, end_open)` over an index shadow table (`GSI`
+/// Build `(start, end, end_open)` over an index shadow table (`GSI`
 /// or `LSI`) supporting `1..=4` HASH and `0..=4` RANGE key attributes.
 // Justification: composite HASH/RANGE validation, contiguous prefix slot assembly, and terminal SK operator bounds run in one pass.
 #[allow(clippy::too_many_lines)]
@@ -480,12 +483,9 @@ pub(crate) fn build_gsi_range_for_query(
     let pk_prefix = crate::gsi::encode_gsi_pk_prefix(&hash_vals)?;
 
     if kc_work.sk_condition.is_none() && kc_work.extra_sk_conditions.is_empty() {
-        let upper = row_key::binary_prefix_upper_bound(&pk_prefix)
+        let upper = binary_prefix_upper_bound(&pk_prefix)
             .ok_or_else(|| StorageError::Internal("all-0xFF index PK prefix".into()))?;
-        return Ok((
-            (pk_prefix.clone(), pk_prefix, upper, true),
-            expected_hash_encoded,
-        ));
+        return Ok(((pk_prefix, upper, true), expected_hash_encoded));
     }
 
     if range_attrs.is_empty() {
@@ -536,7 +536,7 @@ pub(crate) fn build_gsi_range_for_query(
     }
 
     let m = active.len();
-    let mut prefix = pk_prefix.clone();
+    let mut prefix = pk_prefix;
     for clause in active.iter().take(m.saturating_sub(1)) {
         let eq_expr = match clause {
             RangeClause::Eq(e) => *e,
@@ -564,7 +564,7 @@ pub(crate) fn build_gsi_range_for_query(
         let mut exact = base_prefix.to_vec();
         exact.push(tag);
         exact.extend_from_slice(&crate::gsi::escape_bytes_terminated(&bytes));
-        let exact_upper = row_key::binary_prefix_upper_bound(&exact)
+        let exact_upper = binary_prefix_upper_bound(&exact)
             .ok_or_else(|| StorageError::Internal("all-0xFF escaped index SK".into()))?;
         Ok((tag, exact, exact_upper))
     };
@@ -573,7 +573,7 @@ pub(crate) fn build_gsi_range_for_query(
         RangeClause::Eq(expr) => {
             let val = resolve_expr_value_with_maps(expr, maps)?;
             let (_, exact, exact_upper) = encode_exact_terminated(&prefix, val)?;
-            (pk_prefix, exact, exact_upper, true)
+            (exact, exact_upper, true)
         }
         RangeClause::Cond(SortKeyCondition::Compare { op, value, .. }) => {
             let val = resolve_expr_value_with_maps(value, maps)?;
@@ -583,11 +583,11 @@ pub(crate) fn build_gsi_range_for_query(
             let mut type_upper = prefix;
             type_upper.push(tag + 1);
             match op {
-                CompareOp::Eq => (pk_prefix, exact, exact_upper, true),
-                CompareOp::Gt => (pk_prefix, exact_upper, type_upper, true),
-                CompareOp::Ge => (pk_prefix, exact, type_upper, true),
-                CompareOp::Lt => (pk_prefix, type_start, exact, true),
-                CompareOp::Le => (pk_prefix, type_start, exact_upper, true),
+                CompareOp::Eq => (exact, exact_upper, true),
+                CompareOp::Gt => (exact_upper, type_upper, true),
+                CompareOp::Ge => (exact, type_upper, true),
+                CompareOp::Lt => (type_start, exact, true),
+                CompareOp::Le => (type_start, exact_upper, true),
                 CompareOp::Ne => {
                     return Err(StorageError::Validation(
                         "Ne not valid in KeyConditionExpression for SK".into(),
@@ -601,9 +601,9 @@ pub(crate) fn build_gsi_range_for_query(
             let (_, lo_exact, _) = encode_exact_terminated(&prefix, low_val)?;
             let (_, hi_exact, hi_exact_upper) = encode_exact_terminated(&prefix, high_val)?;
             if lo_exact > hi_exact {
-                (pk_prefix, lo_exact, hi_exact, true)
+                (lo_exact, hi_exact, true)
             } else {
-                (pk_prefix, lo_exact, hi_exact_upper, true)
+                (lo_exact, hi_exact_upper, true)
             }
         }
         RangeClause::Cond(SortKeyCondition::BeginsWith {
@@ -622,7 +622,7 @@ pub(crate) fn build_gsi_range_for_query(
             let mut bw_start = prefix.clone();
             bw_start.push(tag);
             bw_start.extend_from_slice(&crate::gsi::escape_bytes(bytes));
-            let bw_upper = if let Some(u) = row_key::binary_prefix_upper_bound(bytes) {
+            let bw_upper = if let Some(u) = binary_prefix_upper_bound(bytes) {
                 let mut end = prefix;
                 end.push(tag);
                 end.extend_from_slice(&crate::gsi::escape_bytes(&u));
@@ -632,7 +632,7 @@ pub(crate) fn build_gsi_range_for_query(
                 end.push(tag + 1);
                 end
             };
-            (pk_prefix, bw_start, bw_upper, true)
+            (bw_start, bw_upper, true)
         }
     };
     Ok((bounds, expected_hash_encoded))
@@ -780,7 +780,7 @@ impl<'a> QueryScan<'a> {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
     ) -> Result<(Vec<Item>, Option<Item>), StorageError> {
-        let ((query_pk_prefix, mut start, mut end, mut end_open), expected_hashes) = if is_index {
+        let ((mut start, mut end, mut end_open), expected_hashes) = if is_index {
             build_gsi_range_for_query(&key_info.key_schema, kc, maps)?
         } else {
             let _pk_name = resolve_path_attr(&kc.pk_path, maps)?;
@@ -792,15 +792,10 @@ impl<'a> QueryScan<'a> {
         };
 
         if let Some(esk) = exclusive_start_key {
+            // The engine refuses a start key outside the queried partition
+            // before storage runs (`validate_query_start_key_bounds`), so the
+            // resume key only narrows the range here.
             let resume = encode_exclusive_start_key(esk, key_info, is_index, false)?;
-            if pk_prefix_slice(&resume)? != query_pk_prefix.as_slice() {
-                let msg = if kc.sk_condition.is_some() || !kc.extra_sk_conditions.is_empty() {
-                    "The query can return at most one row and cannot be restarted"
-                } else {
-                    "The provided starting key is outside query boundaries based on provided conditions"
-                };
-                return Err(StorageError::Validation(msg.into()));
-            }
             if forward {
                 let Some(s) = row_key::next_valid_row_key_after(&resume) else {
                     return Ok((Vec::new(), None));
@@ -1151,7 +1146,7 @@ mod tests {
             .insert("p".into(), AttributeValue::S("a".into()));
         maps.values
             .insert("s".into(), AttributeValue::N("5".into()));
-        let ((_, start, end, open), expected_hashes) =
+        let ((start, end, open), expected_hashes) =
             build_gsi_range_for_query(&same_schema, &kc, &maps).unwrap();
         assert!(open);
         assert!(shadow_rk.as_slice() >= start.as_slice());
@@ -1208,9 +1203,12 @@ mod tests {
                     .insert((*k).into(), AttributeValue::B(v.to_vec()));
             }
             let pk_val = maps.values.get("p").unwrap();
-            let (pk_pfx, s, e, open) =
+            let (s, e, open) =
                 build_base_range_for_query(pk_val, kc.sk_condition.as_ref(), &maps).unwrap();
-            assert_eq!(pk_pfx, row_key::pk_range_start(pk_val).unwrap());
+            assert!(
+                s.starts_with(&row_key::pk_range_start(pk_val).unwrap()),
+                "every base range starts inside the queried partition"
+            );
             let (s, e, open) = row_key::clamp_range_to_max_row_key(s, e, open).unwrap();
             candidates
                 .iter()
@@ -1347,7 +1345,7 @@ mod tests {
             .insert("r0".into(), AttributeValue::B(b"b".to_vec()));
         maps.values
             .insert("r1".into(), AttributeValue::B(b"\x00\xff".to_vec()));
-        let ((_, s, e, open), _) = build_gsi_range_for_query(&gsi_ks, &kc, &maps).unwrap();
+        let ((s, e, open), _) = build_gsi_range_for_query(&gsi_ks, &kc, &maps).unwrap();
         assert!(open);
         let matched: Vec<&str> = candidates
             .iter()
@@ -1362,7 +1360,7 @@ mod tests {
         .unwrap();
         maps.values
             .insert("pfx".into(), AttributeValue::B(b"\x00\xff".to_vec()));
-        let ((_, s, e, open), _) = build_gsi_range_for_query(&gsi_ks, &kc_bw, &maps).unwrap();
+        let ((s, e, open), _) = build_gsi_range_for_query(&gsi_ks, &kc_bw, &maps).unwrap();
         assert!(open);
         let matched_bw: Vec<&str> = candidates
             .iter()
@@ -1373,8 +1371,7 @@ mod tests {
 
         maps.values
             .insert("pfx".into(), AttributeValue::B(vec![0xFF; 24]));
-        let ((_, s_ff, e_ff, open_ff), _) =
-            build_gsi_range_for_query(&gsi_ks, &kc_bw, &maps).unwrap();
+        let ((s_ff, e_ff, open_ff), _) = build_gsi_range_for_query(&gsi_ks, &kc_bw, &maps).unwrap();
         assert!(open_ff);
         let matched_ff: Vec<&str> = candidates
             .iter()
@@ -1583,7 +1580,7 @@ mod tests {
             let kc =
                 parse_key_condition(&tokenize("pk = :p AND begins_with(sk, :s)").unwrap()).unwrap();
             let pk_val = maps.values.get("p").unwrap();
-            let (_, start, end, end_open) =
+            let (start, end, end_open) =
                 build_base_range_for_query(pk_val, kc.sk_condition.as_ref(), &maps).unwrap();
             let got_base: Vec<&str> = base_rows
                 .iter()
@@ -1613,7 +1610,7 @@ mod tests {
                 .insert("s".into(), AttributeValue::S(prefix.into()));
             let gkc = parse_key_condition(&tokenize("gpk = :p AND begins_with(gsk, :s)").unwrap())
                 .unwrap();
-            let ((_, gstart, gend, gend_open), _) =
+            let ((gstart, gend, gend_open), _) =
                 build_gsi_range_for_query(&gsi_ks, &gkc, &gmaps).unwrap();
             let got_gsi: Vec<&str> = gsi_rows
                 .iter()
@@ -1718,7 +1715,7 @@ mod tests {
             let kc =
                 parse_key_condition(&tokenize("pk = :p AND begins_with(sk, :s)").unwrap()).unwrap();
             let pk_val = maps.values.get("p").unwrap();
-            let (_, start, end, end_open) =
+            let (start, end, end_open) =
                 build_base_range_for_query(pk_val, kc.sk_condition.as_ref(), &maps).unwrap();
             let got_base: Vec<&[u8]> = base_rows
                 .iter()
@@ -1743,7 +1740,7 @@ mod tests {
                 .insert("s".into(), AttributeValue::B(prefix.to_vec()));
             let gkc = parse_key_condition(&tokenize("gpk = :p AND begins_with(gsk, :s)").unwrap())
                 .unwrap();
-            let ((_, gstart, gend, gend_open), _) =
+            let ((gstart, gend, gend_open), _) =
                 build_gsi_range_for_query(&gsi_ks, &gkc, &gmaps).unwrap();
             let got_gsi: Vec<&[u8]> = gsi_rows
                 .iter()

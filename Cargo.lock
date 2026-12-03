@@ -1952,10 +1952,8 @@ dependencies = [
 name = "extenddb-storage-bigtable"
 version = "1.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.22.1",
- "bcrypt",
  "bigdecimal",
  "crc32fast",
  "extenddb-auth",
@@ -1965,11 +1963,8 @@ dependencies = [
  "gcp_auth",
  "googleapis-tonic-google-bigtable-admin-v2",
  "googleapis-tonic-google-bigtable-v2",
- "hyper",
- "hyper-util",
  "moka",
  "prost",
- "prost-types",
  "rand 0.9.4",
  "rustls",
  "serde",

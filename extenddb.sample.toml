@@ -120,7 +120,7 @@
 # credentials_path = ""         # Optional service-account JSON path (uses ADC if unset).
 # emulator_host = ""            # Optional host:port for local Bigtable emulator (e.g. "localhost:8086").
 # pool_size = 20                # Max concurrent data-plane gRPC channels (default: 20).
-# catalog_pool_size = 8         # Max concurrent catalog/auth gRPC channels (default: 8).
+# catalog_pool_size = 20        # Max concurrent catalog/auth gRPC channels (default: the value of pool_size).
 # sweeper_cadence_secs = 30     # 2PC stale-intent and tombstone sweeper cadence in seconds (default: 30).
 # intent_timeout_secs = 60      # Stale write-intent recovery threshold in seconds (default: 60).
 # ttl_scan_cadence_secs = 60    # Background TTL index sweep cadence in seconds (default: 60).
