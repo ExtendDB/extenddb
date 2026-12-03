@@ -20,6 +20,11 @@
 # and a run started that way signs under this file's name. The job therefore
 # refuses to run outside ExtendDB/extenddb before it does anything else.
 #
+# It builds and pushes its own image rather than taking the caller's digest:
+# the caller's job signs its image too, and a second signature on the same
+# digest would let the caller's identity verify it, so the check that the
+# caller's identity does not verify would have nothing to refuse.
+#
 # Like the caller, it uses only GHCR through the run's GITHUB_TOKEN.
 
 name: keyless signing selftest (called)

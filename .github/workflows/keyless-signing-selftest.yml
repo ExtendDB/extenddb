@@ -16,7 +16,7 @@
 #
 # The selftest-called job runs the same signing action in a workflow that
 # this one calls (keyless-signing-selftest-called.yml), the way
-# release-publish.yml will call the release workflows, and checks the
+# release-publish.yml (#1469) will call the release workflows, and checks the
 # identity a called workflow's certificate carries.
 
 name: keyless signing selftest
