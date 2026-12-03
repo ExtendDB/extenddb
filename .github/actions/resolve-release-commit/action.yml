@@ -1,0 +1,82 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Composite action: the commit that a publishing workflow builds, and the
+# version its tag names. The gates of release-image, release-dev-image and
+# npm-publish call it, and release-rehearsal's target job calls it for a
+# dispatched commit, so the rule lives in one place.
+#
+#   * Without a commit: the tag vX.Y.Z must exist on origin, and its commit
+#     must be on main, so a tag pushed on an unmerged branch cannot publish
+#     unreviewed code.
+#   * With a commit: a rehearsal of a commit that is not tagged yet, such as
+#     the release PR's head (release-rehearsal.yml). It is accepted only with
+#     dry_run, which publishes nothing, and only for a commit on main or the
+#     release PR's head: GitHub serves the head of every PR by SHA, a fork's
+#     included, and a run from main can write main's Actions cache, which
+#     every branch restores.
+#
+# The caller checks out the repository with full history first. The inputs
+# are untrusted; they reach the shell only through the environment.
+
+name: resolve-release-commit
+description: Resolve the commit to build from a release tag, or check a rehearsal commit
+inputs:
+  tag:
+    description: 'The release tag, vX.Y.Z'
+    required: true
+  commit:
+    description: 'With dry-run only: the commit to rehearse (full SHA)'
+    default: ''
+  dry-run:
+    description: "'true' for a dry run"
+    default: 'false'
+outputs:
+  sha:
+    description: 'The full SHA of the commit to build'
+    value: ${{ steps.resolve.outputs.sha }}
+  version:
+    description: 'The version the tag names, X.Y.Z'
+    value: ${{ steps.resolve.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the commit
+      id: resolve
+      shell: bash
+      env:
+        RAW_TAG: ${{ inputs.tag }}
+        RAW_COMMIT: ${{ inputs.commit }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+        # Strict shape first: anything else must not reach git as a ref.
+        [[ "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+          || { echo "::error::input '$RAW_TAG' is not a strict semantic version tag (vMAJOR.MINOR.PATCH)"; exit 1; }
+        if [[ -n "$RAW_COMMIT" ]]; then
+          [[ "$DRY_RUN" == "true" ]] \
+            || { echo "::error::the commit input is accepted only with dry_run"; exit 1; }
+          [[ "$RAW_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::commit '${RAW_COMMIT}' is not a full commit SHA"; exit 1; }
+          git fetch --no-tags origin main
+          RELEASE_PR_HEAD=$(git ls-remote origin refs/heads/release-please--branches--main--components--extenddb | cut -f1)
+          git fetch --no-tags origin "$RAW_COMMIT" \
+            || { echo "::error::commit ${RAW_COMMIT} is not on origin"; exit 1; }
+          git merge-base --is-ancestor "$RAW_COMMIT" origin/main \
+            || [[ "$RAW_COMMIT" == "$RELEASE_PR_HEAD" ]] \
+            || { echo "::error::commit ${RAW_COMMIT} is neither on main nor the head of the release PR"; exit 1; }
+          SHA="$RAW_COMMIT"
+        else
+          # The tag must already exist; no publishing workflow creates tags.
+          git fetch --no-tags origin "refs/tags/${RAW_TAG}:refs/tags/${RAW_TAG}" \
+            || { echo "::error::tag ${RAW_TAG} does not exist on origin"; exit 1; }
+          SHA=$(git rev-list -n 1 "refs/tags/${RAW_TAG}")
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::could not resolve ${RAW_TAG} to a full commit SHA"; exit 1; }
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$SHA" origin/main \
+            || { echo "::error::${RAW_TAG} (${SHA}) is not contained in origin/main"; exit 1; }
+        fi
+        echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+        echo "version=${RAW_TAG#v}" >> "$GITHUB_OUTPUT"
