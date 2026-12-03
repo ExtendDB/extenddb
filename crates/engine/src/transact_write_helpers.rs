@@ -9,8 +9,8 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction};
 use extenddb_core::types::{
-    ReturnItemCollectionMetrics, ReturnValuesOnConditionCheckFailure, TableKeyInfo,
-    attribute_value_size, extract_key, item_size_bytes,
+    ReturnConsumedCapacity, ReturnItemCollectionMetrics, ReturnValuesOnConditionCheckFailure,
+    TableKeyInfo, attribute_value_size, extract_key, item_size_bytes,
 };
 use extenddb_storage::TransactWriteOp;
 use hmac::{Hmac, Mac};
@@ -18,6 +18,7 @@ use serde_json::Value;
 use sha2::Sha256;
 
 use crate::capacity_helpers;
+use crate::request_limits::{MAX_CLIENT_REQUEST_TOKEN, length_constraint};
 
 /// Pre-processed write operation with parsed expressions and resolved table info.
 pub(crate) enum PreparedOp {
@@ -236,38 +237,74 @@ impl PreparedOp {
     }
 }
 
-/// Validate `ClientRequestToken` format.
-///
-/// Real `DynamoDB` requires 1–36 characters, alphanumeric plus hyphens.
+/// Check a `ClientRequestToken`: 1 to 36 characters of any kind, counted as
+/// the PartiQL request checks count them. Measured on 2026-11-23: 36 `é`
+/// (72 bytes) pass and 37 do not, and `_`, a space, a tab, U+0001 and
+/// U+0000 pass.
 pub(crate) fn validate_client_request_token(token: &str) -> Result<(), DynamoDbError> {
-    if token.is_empty() || token.len() > 36 {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value at 'clientRequestToken' failed to satisfy \
-             constraint: Member must have length less than or equal to 36"
-                .to_owned(),
-        ));
+    match length_constraint(token, MAX_CLIENT_REQUEST_TOKEN) {
+        None => Ok(()),
+        Some(constraint) => Err(DynamoDbError::ValidationException(format!(
+            "1 validation error detected: Value at 'ClientRequestToken' failed to satisfy \
+             constraint: {constraint}"
+        ))),
     }
-    if !token
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value at 'clientRequestToken' failed to satisfy \
-             constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9-]+"
-                .to_owned(),
-        ));
-    }
-    Ok(())
 }
 
-/// Compute a collision-resistant fingerprint of the transaction operations.
+/// The form a `ClientRequestToken` is stored in: each `\` doubled and each
+/// U+0000 written `\0`, since PostgreSQL's `text` holds no U+0000. Two
+/// tokens never share a stored form. A token of `[a-zA-Z0-9-]`, the only
+/// kind an earlier build accepted, is stored as sent, so the tokens such a
+/// build stored still match.
+pub(crate) fn stored_token(token: &str) -> String {
+    token.replace('\\', "\\\\").replace('\0', "\\0")
+}
+
+/// The message of the `IdempotentParameterMismatchException` that a request
+/// answers when its token was used by a different request inside the
+/// idempotency window. `TransactWriteItems` and `ExecuteTransaction` both
+/// answer with it.
+pub(crate) const IDEMPOTENT_MISMATCH_MESSAGE: &str = "Specified idempotent token was used with \
+     different request parameters within the idempotency window";
+
+/// Compute a collision-resistant fingerprint of the transaction request.
 ///
 /// Uses HMAC-SHA256 keyed by the client request token over the JSON-serialized
-/// `TransactItems` array. The keyed hash prevents an attacker from crafting a
+/// `TransactItems` array, followed by the request's `ReturnConsumedCapacity`
+/// and `ReturnItemCollectionMetrics` values. The service compares those two
+/// fields on a token replay and treats an absent field as `NONE`, so each
+/// field contributes to the hash only when it is not `NONE`. An
+/// `ExecuteTransaction` write calls `handle_transact_write_items` with its
+/// `ReturnConsumedCapacity`, so this fingerprint decides its replays too.
+///
+/// Versions before this change hashed the items alone. A retry replays only
+/// when its fingerprint equals the stored one. A token stored before an
+/// upgrade or a downgrade therefore answers as follows while the backend
+/// keeps it:
+/// - A token stored for a request with neither field, or with both set to
+///   `NONE`, has the same fingerprint in both versions. An identical retry
+///   replays in both directions.
+/// - A token that an earlier version stored for a request with `TOTAL`,
+///   `INDEXES` or `SIZE` answers `IdempotentParameterMismatchException` to an
+///   identical retry on this version. A retry without the field replays.
+/// - A token that this version stored for a request with `TOTAL`, `INDEXES`
+///   or `SIZE` answers `IdempotentParameterMismatchException` to every retry
+///   on an earlier version. This includes an identical retry and a retry
+///   without the field.
+///
+/// PostgreSQL, SQLite and MongoDB keep a token for 10 minutes. Cassandra
+/// keeps it with no expiry.
+///
+/// The keyed hash prevents an attacker from crafting a
 /// different request body that produces the same fingerprint for a given token.
 /// The result is truncated to 16 hex chars (64 bits) for storage efficiency
 /// while remaining collision-resistant for the idempotency use case.
-pub(crate) fn compute_fingerprint(body: &Value, token: &str) -> String {
+pub(crate) fn compute_fingerprint(
+    body: &Value,
+    token: &str,
+    return_consumed_capacity: ReturnConsumedCapacity,
+    return_item_collection_metrics: ReturnItemCollectionMetrics,
+) -> String {
     let items = body.get("TransactItems").unwrap_or(&Value::Null);
     // serde_json::to_string on a Value is infallible — all Value variants
     // are representable as JSON. Using unwrap_or_default as a defensive fallback.
@@ -278,6 +315,17 @@ pub(crate) fn compute_fingerprint(body: &Value, token: &str) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts any key length");
     mac.update(json.as_bytes());
+    // The items JSON is a complete JSON value, so a suffix that is not JSON
+    // cannot coincide with the serialization of another items array.
+    match return_consumed_capacity {
+        ReturnConsumedCapacity::None => {}
+        ReturnConsumedCapacity::Total => mac.update(b"\nReturnConsumedCapacity=TOTAL"),
+        ReturnConsumedCapacity::Indexes => mac.update(b"\nReturnConsumedCapacity=INDEXES"),
+    }
+    match return_item_collection_metrics {
+        ReturnItemCollectionMetrics::None => {}
+        ReturnItemCollectionMetrics::Size => mac.update(b"\nReturnItemCollectionMetrics=SIZE"),
+    }
     let result = mac.finalize().into_bytes();
     hex::encode(&result[..8])
 }
@@ -326,28 +374,59 @@ mod tests {
         assert!(validate_client_request_token(&"a".repeat(36)).is_ok());
     }
 
+    /// The rows measured on DynamoDB on 2026-11-23 (T0 to T12, a `\` and a
+    /// `\` before `0`): each token, the constraint its refusal names (`None`
+    /// when it passes) and its stored form when that differs.
     #[test]
-    fn validate_token_empty() {
-        assert!(validate_client_request_token("").is_err());
+    fn client_request_tokens() {
+        let short = Some("Member must have length greater than or equal to 1");
+        let long = Some("Member must have length less than or equal to 36");
+        let rows = [
+            ("T0", "a".repeat(36), None, None),
+            ("T1", "a".repeat(37), long, None),
+            ("T2", "abc_def".to_owned(), None, None),
+            ("T3", "abc def".to_owned(), None, None),
+            ("T4", String::new(), short, None),
+            ("T5", "_".repeat(37), long, None),
+            ("T6", "a".repeat(36) + "_", long, None),
+            ("T7", "\u{e9}".repeat(36), None, None),
+            ("T8", "\u{e9}".repeat(37), long, None),
+            ("T9", "abc\u{1}def".to_owned(), None, None),
+            ("T10", "abc\tdef".to_owned(), None, None),
+            ("T11", "abc\0def".to_owned(), None, Some("abc\\0def")),
+            ("T12", "\0".to_owned(), None, Some("\\0")),
+            ("backslash", "\\".to_owned(), None, Some("\\\\")),
+            ("backslash 0", "\\0".to_owned(), None, Some("\\\\0")),
+        ];
+        for (id, token, constraint, stored) in rows {
+            let answer = match validate_client_request_token(&token) {
+                Ok(()) => None,
+                Err(DynamoDbError::ValidationException(m)) => Some(m),
+                Err(e) => panic!("{id}: {e:?}"),
+            };
+            let want = constraint.map(|c| {
+                format!(
+                    "1 validation error detected: Value at 'ClientRequestToken' failed to \
+                     satisfy constraint: {c}"
+                )
+            });
+            assert_eq!(answer, want, "{id}");
+            assert_eq!(stored_token(&token), stored.unwrap_or(&token), "{id}");
+        }
     }
 
-    #[test]
-    fn validate_token_too_long() {
-        assert!(validate_client_request_token(&"a".repeat(37)).is_err());
-    }
+    const NO_RCC: ReturnConsumedCapacity = ReturnConsumedCapacity::None;
+    const NO_RICM: ReturnItemCollectionMetrics = ReturnItemCollectionMetrics::None;
 
-    #[test]
-    fn validate_token_bad_chars() {
-        assert!(validate_client_request_token("abc_123").is_err());
-        assert!(validate_client_request_token("abc 123").is_err());
-        assert!(validate_client_request_token("abc!").is_err());
+    fn fp(body: &Value, token: &str) -> String {
+        compute_fingerprint(body, token, NO_RCC, NO_RICM)
     }
 
     #[test]
     fn fingerprint_deterministic() {
         let body: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t"}}]});
-        let a = compute_fingerprint(&body, "tok-1");
-        let b = compute_fingerprint(&body, "tok-1");
+        let a = fp(&body, "tok-1");
+        let b = fp(&body, "tok-1");
         assert_eq!(a, b);
     }
 
@@ -355,18 +434,119 @@ mod tests {
     fn fingerprint_differs_for_different_ops() {
         let a: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t1"}}]});
         let b: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t2"}}]});
-        assert_ne!(
-            compute_fingerprint(&a, "tok-1"),
-            compute_fingerprint(&b, "tok-1")
-        );
+        assert_ne!(fp(&a, "tok-1"), fp(&b, "tok-1"));
+    }
+
+    /// A Return field is added to the hashed items, so a retry that sets the
+    /// field and changes the items is a mismatch, not a replay.
+    #[test]
+    fn fingerprint_differs_for_different_ops_with_total() {
+        let a: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t1"}}]});
+        let b: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t2"}}]});
+        let total =
+            |body| compute_fingerprint(body, "tok-1", ReturnConsumedCapacity::Total, NO_RICM);
+        assert_ne!(total(&a), total(&b));
+    }
+
+    #[test]
+    fn fingerprint_differs_for_different_ops_with_size() {
+        let a: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t1"}}]});
+        let b: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t2"}}]});
+        let size =
+            |body| compute_fingerprint(body, "tok-1", NO_RCC, ReturnItemCollectionMetrics::Size);
+        assert_ne!(size(&a), size(&b));
     }
 
     #[test]
     fn fingerprint_differs_for_different_tokens() {
         let body: Value = serde_json::json!({"TransactItems": [{"Put": {"TableName": "t"}}]});
-        assert_ne!(
-            compute_fingerprint(&body, "tok-1"),
-            compute_fingerprint(&body, "tok-2")
+        assert_ne!(fp(&body, "tok-1"), fp(&body, "tok-2"));
+    }
+
+    /// The value stored for this body and token by 744ea291, whose fingerprint
+    /// hashed `TransactItems` alone. A request with neither Return field, or
+    /// with both set to NONE, must keep producing it so tokens stored before
+    /// the upgrade still replay.
+    const PINNED_ITEMS_ONLY: &str = "ef18f4e7c37d6b12";
+
+    /// The values this version stores for this body and token when a Return
+    /// field is set. A later version must keep producing them so these tokens
+    /// replay after an upgrade, which fixes the suffix bytes and their order.
+    const PINNED_TOTAL: &str = "8fa51ffc1314a046";
+    const PINNED_INDEXES: &str = "ee2c3412f0fdbdf1";
+    const PINNED_SIZE: &str = "70eb830c93e9079f";
+    const PINNED_TOTAL_SIZE: &str = "e9957d3c7431e1d4";
+
+    /// Keys are written in sorted order at every level so the serialized
+    /// JSON is the same whether serde_json sorts map keys or preserves
+    /// insertion order (the MongoDB build enables `preserve_order` through
+    /// bson).
+    fn pinned_body() -> Value {
+        serde_json::json!({"TransactItems": [{"Put": {"Item": {"pk": {"S": "a"}}, "TableName": "t"}}]})
+    }
+
+    #[test]
+    fn fingerprint_items_only_keeps_stored_value() {
+        assert_eq!(fp(&pinned_body(), "tok-1"), PINNED_ITEMS_ONLY);
+    }
+
+    #[test]
+    fn fingerprint_with_return_fields_keeps_stored_values() {
+        let body = pinned_body();
+        let f = |rcc, ricm| compute_fingerprint(&body, "tok-1", rcc, ricm);
+        let total = ReturnConsumedCapacity::Total;
+        let indexes = ReturnConsumedCapacity::Indexes;
+        let size = ReturnItemCollectionMetrics::Size;
+        assert_eq!(f(total, NO_RICM), PINNED_TOTAL, "TOTAL");
+        assert_eq!(f(indexes, NO_RICM), PINNED_INDEXES, "INDEXES");
+        assert_eq!(f(NO_RCC, size), PINNED_SIZE, "SIZE");
+        assert_eq!(f(total, size), PINNED_TOTAL_SIZE, "TOTAL with SIZE");
+    }
+
+    #[test]
+    fn fingerprint_none_equals_absent() {
+        let mut body = pinned_body();
+        body["ReturnConsumedCapacity"] = Value::String("NONE".to_owned());
+        body["ReturnItemCollectionMetrics"] = Value::String("NONE".to_owned());
+        assert_eq!(
+            compute_fingerprint(
+                &body,
+                "tok-1",
+                ReturnConsumedCapacity::None,
+                ReturnItemCollectionMetrics::None
+            ),
+            PINNED_ITEMS_ONLY
         );
+    }
+
+    #[test]
+    fn fingerprint_differs_for_return_consumed_capacity() {
+        let body = pinned_body();
+        let total = compute_fingerprint(&body, "tok-1", ReturnConsumedCapacity::Total, NO_RICM);
+        let indexes = compute_fingerprint(&body, "tok-1", ReturnConsumedCapacity::Indexes, NO_RICM);
+        assert_ne!(total, PINNED_ITEMS_ONLY);
+        assert_ne!(indexes, PINNED_ITEMS_ONLY);
+        assert_ne!(total, indexes);
+        assert_eq!(
+            total,
+            compute_fingerprint(&body, "tok-1", ReturnConsumedCapacity::Total, NO_RICM)
+        );
+    }
+
+    #[test]
+    fn fingerprint_differs_for_return_item_collection_metrics() {
+        let body = pinned_body();
+        let size = compute_fingerprint(&body, "tok-1", NO_RCC, ReturnItemCollectionMetrics::Size);
+        let both = compute_fingerprint(
+            &body,
+            "tok-1",
+            ReturnConsumedCapacity::Total,
+            ReturnItemCollectionMetrics::Size,
+        );
+        let total = compute_fingerprint(&body, "tok-1", ReturnConsumedCapacity::Total, NO_RICM);
+        assert_ne!(size, PINNED_ITEMS_ONLY);
+        assert_ne!(size, total);
+        assert_ne!(both, total);
+        assert_ne!(both, size);
     }
 }
