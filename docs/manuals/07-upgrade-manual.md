@@ -392,6 +392,12 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: config file errors no longer quote the offending line, and `destroy` hides the MongoDB password
+
+**What changed** (#1441). A TOML syntax error in the config file now reads `TOML syntax error at line N, column M: <kind> (the line is not shown)`, where 1.1.0 printed the line, which can hold a password or a connection string. A password or connection string of the wrong type is refused without its value. `--extenddb-pass` that differs from the config file's password on Cassandra says `values redacted` and names neither. `extenddb destroy` prints the MongoDB connection string without its password.
+
+**Who is affected.** Scripts that match the old text of these messages. No configuration or catalog change is required.
+
 ### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
 
 **What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.
