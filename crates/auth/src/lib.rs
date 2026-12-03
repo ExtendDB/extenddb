@@ -16,8 +16,8 @@ pub mod sigv4;
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
 pub use credential_cache::{CachedCredential, CachedCredentialStore, ResolvedCredential};
 
-use axum::http::HeaderMap;
 use extenddb_core::error::DynamoDbError;
+use http::HeaderMap;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Auth provider trait: pluggable authentication.
@@ -46,6 +46,11 @@ pub enum AuthIdentity {
         account_id: String,
         role_name: String,
         session_name: String,
+        /// The access key ID the request was signed with. A role can hold
+        /// several sessions with one session name, and this key is what
+        /// identifies the session: authorization reads the session's policy,
+        /// tags and issue time by it.
+        access_key_id: String,
     },
 }
 
@@ -139,9 +144,28 @@ impl AuthProvider for BuiltinAuthProvider {
             .get("authorization")
             .map_or(&b""[..], |value| value.as_bytes());
 
-        // Parse Authorization header
+        // Parse Authorization header. Measured 2026-12-02: DynamoDB reads the
+        // parts by position on these operations, and by key on the others.
+        let by_position = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+            .is_some_and(|operation| {
+                matches!(
+                    operation,
+                    "PutItem"
+                        | "GetItem"
+                        | "DeleteItem"
+                        | "UpdateItem"
+                        | "Query"
+                        | "Scan"
+                        | "BatchGetItem"
+                        | "TransactGetItems"
+                        | "TransactWriteItems"
+                )
+            });
         let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");
-        let parsed = sigv4::parse::parse_authorization(auth_header, has_date)?;
+        let parsed = sigv4::parse::parse_authorization(auth_header, has_date, by_position)?;
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key
@@ -235,6 +259,7 @@ impl AuthProvider for BuiltinAuthProvider {
                 account_id: credential.account_id.clone(),
                 role_name: credential.principal_name.clone(),
                 session_name: credential.session_name.clone().unwrap_or_default(),
+                access_key_id: parsed.access_key_id.clone(),
             })
         } else {
             Ok(AuthIdentity::User {
@@ -245,6 +270,8 @@ impl AuthProvider for BuiltinAuthProvider {
     }
 }
 
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

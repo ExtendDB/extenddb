@@ -15,7 +15,8 @@ use crate::request_limits;
 use crate::serialize_output;
 use crate::stream_capture;
 use crate::transact_write_helpers::{
-    PreparedOp, compute_fingerprint, validate_client_request_token, validate_no_key_updates,
+    IDEMPOTENT_MISMATCH_MESSAGE, PreparedOp, compute_fingerprint, validate_client_request_token,
+    validate_no_key_updates,
 };
 use crate::{DispatchMetrics, DispatchResult};
 use extenddb_core::error::DynamoDbError;
@@ -48,11 +49,20 @@ pub async fn handle_transact_write_items(
         serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
 
     // Compute fingerprint keyed by the client request token for collision
-    // resistance. Must happen after parsing so the token is available.
+    // resistance. Must happen after parsing so the token is available. The
+    // two Return fields are part of the fingerprint: the service refuses a
+    // replay that changes either of them.
     let fingerprint = input
         .client_request_token
         .as_deref()
-        .map(|t| compute_fingerprint(&body, t))
+        .map(|t| {
+            compute_fingerprint(
+                &body,
+                t,
+                input.return_consumed_capacity,
+                input.return_item_collection_metrics,
+            )
+        })
         .unwrap_or_default();
 
     // At least one and at most 100 items. The server runs the same check
@@ -77,11 +87,14 @@ pub async fn handle_transact_write_items(
         }
     }
 
-    // The client request token's length and pattern are checked ahead of the
-    // actions (measured 2026-10-27: a 37-character token is reported ahead of
-    // a missing table, a condition syntax error and a malformed key number;
-    // measured 2026-11-11: ahead of an attribute name over the size limit and
-    // a number the service cannot read).
+    // The client request token's length is checked after the item count,
+    // the one-operation check above and the enum members read during
+    // deserialization, and ahead of each item's own checks (measured
+    // 2026-10-27: a 37-character token is reported ahead of a missing table,
+    // a condition syntax error and a malformed key number; measured
+    // 2026-11-11: ahead of an attribute name over the size limit and a
+    // number the service cannot read). DynamoDB checks it ahead of all three,
+    // and lists it with a count fault in one message (measured 2026-11-24).
     if let Some(ref token) = input.client_request_token {
         validate_client_request_token(token)?;
     }
@@ -179,15 +192,15 @@ pub async fn handle_transact_write_items(
     // The token is passed to the storage layer and checked atomically within
     // the write transaction, guaranteeing that token storage and data writes
     // commit together.
-    let idempotency =
-        input
-            .client_request_token
-            .as_deref()
-            .map(|t| extenddb_storage::IdempotencyKey {
-                account_id: ctx.account_id.as_ref(),
-                token: t,
-                fingerprint: fingerprint.as_str(),
-            });
+    let token = input
+        .client_request_token
+        .as_deref()
+        .map(super::transact_write_helpers::stored_token);
+    let idempotency = token.as_deref().map(|t| extenddb_storage::IdempotencyKey {
+        account_id: ctx.account_id.as_ref(),
+        token: t,
+        fingerprint: fingerprint.as_str(),
+    });
 
     match ctx.storage.transact_write_items(&ops, idempotency).await {
         Ok(()) => {}
@@ -228,9 +241,7 @@ pub async fn handle_transact_write_items(
         }
         Err(extenddb_storage::error::StorageError::IdempotentMismatch) => {
             return Err(DynamoDbError::IdempotentParameterMismatchException(
-                "The request uses the same client token as a previous, \
-                 but different, request."
-                    .to_owned(),
+                IDEMPOTENT_MISMATCH_MESSAGE.to_owned(),
             ));
         }
         Err(e) => return Err(storage_err_to_dynamo(e)),
