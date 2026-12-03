@@ -202,8 +202,8 @@ pub async fn handle_transact_write_items(
         fingerprint: fingerprint.as_str(),
     });
 
-    match ctx.storage.transact_write_items(&ops, idempotency).await {
-        Ok(()) => {}
+    let images = match ctx.storage.transact_write_items(&ops, idempotency).await {
+        Ok(images) => images,
         Err(extenddb_storage::error::StorageError::IdempotentReplay) => {
             // A same-token replay re-reads the stored result rather than
             // writing, and its capacity says so: a transactional READ
@@ -245,7 +245,7 @@ pub async fn handle_transact_write_items(
             ));
         }
         Err(e) => return Err(storage_err_to_dynamo(e)),
-    }
+    };
 
     // The PostgreSQL, SQLite and MongoDB backends write stream records inside
     // the storage transaction that writes the items. The Cassandra backend
@@ -263,14 +263,23 @@ pub async fn handle_transact_write_items(
         })
         .sum();
 
-    // NOTE: per-index (INDEXES) consumed-capacity breakdown for transactions is
-    // deferred to the storage-layer capacity-reporting follow-up: the engine has
-    // no resulting/old item for Update/Delete sub-ops, but DynamoDB reports a
-    // per-index breakdown for those ops on GSI tables. Base-table aggregate
-    // only for now.
+    // Each member's index writes are rated as a single-item write rates them,
+    // from the member's old and new image, and added to the table's units.
+    debug_assert_eq!(images.len(), prepared.len(), "one image pair per member");
+    let mut per_table_indexes =
+        if input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None {
+            HashMap::new()
+        } else {
+            capacity_helpers::transact_index_units(prepared.iter().zip(&images).map(
+                |(op, (old, new))| (op.table_name(), op.key_info(), old.as_ref(), new.as_ref()),
+            ))
+        };
     let consumed_capacity = capacity_helpers::transact_write_capacity(
         input.return_consumed_capacity,
-        per_table_wcu.iter().map(|(t, cu)| (t.as_str(), *cu)),
+        per_table_wcu.iter().map(|(t, cu)| {
+            let (g, l) = per_table_indexes.remove(t.as_str()).unwrap_or_default();
+            (t.as_str(), *cu, g, l)
+        }),
     );
 
     // Collect ItemCollectionMetrics per table for write operations.

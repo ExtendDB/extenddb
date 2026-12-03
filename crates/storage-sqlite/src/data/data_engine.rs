@@ -11,7 +11,9 @@
 use extenddb_core::expression::{Expr, ExpressionMaps, KeyCondition, UpdateAction};
 use extenddb_core::types::{Item, ReturnValuesOnConditionCheckFailure, TableKeyInfo};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine, IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteOp};
+use extenddb_storage::{
+    DataEngine, IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteImages, TransactWriteOp,
+};
 use futures::future::BoxFuture;
 
 use crate::store::SqliteEngine;
@@ -217,7 +219,7 @@ impl DataEngine for SqliteEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>> {
         let owned: Vec<OwnedWriteOp> = ops.iter().map(OwnedWriteOp::from_op).collect();
         let idempotency = idempotency.map(|k| {
             (

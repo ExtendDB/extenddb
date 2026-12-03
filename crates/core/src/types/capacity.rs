@@ -394,25 +394,35 @@ impl ConsumedCapacity {
     ///
     /// Unlike single-item and batch writes, real DynamoDB includes the granular
     /// `WriteCapacityUnits` sub-field for transactions — both at the top level
-    /// and inside the nested `Table` breakdown at INDEXES granularity.
+    /// and inside the nested `Table` breakdown and each index entry at INDEXES
+    /// granularity. `cu` is the table's units; the total adds the index units
+    /// (`gsi`, `lsi`), as a write to an index is charged beside the table's
+    /// (measured 2026-11-05).
     #[must_use]
-    pub fn transact_write(table_name: &str, cu: f64, indexes: bool) -> Self {
+    pub fn transact_write(
+        table_name: &str,
+        cu: f64,
+        gsi: HashMap<String, f64>,
+        lsi: HashMap<String, f64>,
+        indexes: bool,
+    ) -> Self {
+        let total = cu + gsi.values().sum::<f64>() + lsi.values().sum::<f64>();
+        let per_index = |units: HashMap<String, f64>| {
+            (indexes && !units.is_empty()).then(|| {
+                units
+                    .into_iter()
+                    .map(|(name, u)| (name, Capacity::transact_units(u)))
+                    .collect()
+            })
+        };
         Self {
             table_name: table_name.to_owned(),
-            capacity_units: cu,
+            capacity_units: total,
             read_capacity_units: None,
-            write_capacity_units: Some(cu),
-            table: if indexes {
-                Some(Capacity {
-                    capacity_units: cu,
-                    read_capacity_units: None,
-                    write_capacity_units: Some(cu),
-                })
-            } else {
-                None
-            },
-            global_secondary_indexes: None,
-            local_secondary_indexes: None,
+            write_capacity_units: Some(total),
+            table: indexes.then(|| Capacity::transact_units(cu)),
+            global_secondary_indexes: per_index(gsi),
+            local_secondary_indexes: per_index(lsi),
             vector_indexes: None,
         }
     }
@@ -452,6 +462,16 @@ impl ConsumedCapacity {
 }
 
 impl Capacity {
+    /// Capacity for a transaction write, which reports `WriteCapacityUnits` too.
+    #[must_use]
+    fn transact_units(cu: f64) -> Self {
+        Self {
+            capacity_units: cu,
+            read_capacity_units: None,
+            write_capacity_units: Some(cu),
+        }
+    }
+
     /// Capacity for a single-item write, which reports only `CapacityUnits`.
     #[must_use]
     fn units(cu: f64) -> Self {
@@ -518,6 +538,29 @@ mod tests {
                 .get("WriteCapacityUnits")
                 .is_none()
         );
+    }
+
+    /// A transaction's total counts its index units, and under `INDEXES` each
+    /// index entry carries `WriteCapacityUnits` beside `CapacityUnits`
+    /// (measured 2026-11-05: table 2, index 2, total 4).
+    #[test]
+    fn a_transaction_write_counts_and_reports_its_index_units() {
+        let gsi = HashMap::from([("gsi".to_owned(), 2.0)]);
+        let indexed = ConsumedCapacity::transact_write("t", 2.0, gsi.clone(), HashMap::new(), true);
+        let value = serde_json::to_value(indexed).expect("serializes");
+        assert_eq!(value["CapacityUnits"], 4.0);
+        assert_eq!(value["WriteCapacityUnits"], 4.0);
+        assert_eq!(value["Table"]["WriteCapacityUnits"], 2.0);
+        assert_eq!(value["GlobalSecondaryIndexes"]["gsi"]["CapacityUnits"], 2.0);
+        assert_eq!(
+            value["GlobalSecondaryIndexes"]["gsi"]["WriteCapacityUnits"],
+            2.0
+        );
+
+        let total = ConsumedCapacity::transact_write("t", 2.0, gsi, HashMap::new(), false);
+        let value = serde_json::to_value(total).expect("serializes");
+        assert_eq!(value["CapacityUnits"], 4.0);
+        assert!(value.get("Table").is_none() && value.get("GlobalSecondaryIndexes").is_none());
     }
 
     /// A search charge serialises both measured members and nothing else.

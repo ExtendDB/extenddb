@@ -346,7 +346,7 @@ impl DataEngine for MongoEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         let ops_owned: Vec<_> = ops.iter().map(clone_transact_write_op).collect();
         let idempotency_owned = idempotency.map(|k| {
             (
@@ -2345,7 +2345,7 @@ impl MongoEngine {
         &self,
         ops: &[OwnedTransactWriteOp],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         use extenddb_core::types::CancellationReason;
 
         // Start a MongoDB multi-document transaction
@@ -2361,7 +2361,8 @@ impl MongoEngine {
         // + op fan-out + commit. `Retry` means MongoDB aborted the txn
         // as a transient conflict; the caller should re-run from the top.
         enum AttemptOutcome {
-            Committed,
+            /// Carries the `(old, new)` image of each member.
+            Committed(extenddb_storage::TransactWriteImages),
             CanceledReasons(Vec<CancellationReason>),
             /// Carries the error text of the conflict that ended the attempt.
             Retry(String),
@@ -2505,6 +2506,7 @@ impl MongoEngine {
                 }
 
                 let mut reasons: Vec<CancellationReason> = Vec::with_capacity(ops.len());
+                let mut images = Vec::with_capacity(ops.len());
                 let mut any_failed = false;
 
                 for (op, cache_generation) in ops.iter().zip(cache_generations.iter().copied()) {
@@ -2512,7 +2514,10 @@ impl MongoEngine {
                         .execute_transact_write_op_in_session(op, cache_generation, &mut session)
                         .await
                     {
-                        Ok(()) => reasons.push(CancellationReason::none()),
+                        Ok(pair) => {
+                            images.push(pair);
+                            reasons.push(CancellationReason::none());
+                        }
                         Err(TransactOpError::Cancel(r)) => {
                             any_failed = true;
                             reasons.push(r);
@@ -2527,14 +2532,14 @@ impl MongoEngine {
                 if any_failed {
                     return Ok(AttemptOutcome::CanceledReasons(reasons));
                 }
-                Ok(AttemptOutcome::Committed)
+                Ok(AttemptOutcome::Committed(images))
             }
             .await;
 
             match outcome {
-                Ok(AttemptOutcome::Committed) => {
+                Ok(AttemptOutcome::Committed(images)) => {
                     match self.commit_write_transaction(&mut session, None).await? {
-                        CommitOutcome::Committed => return Ok(()),
+                        CommitOutcome::Committed => return Ok(images),
                         CommitOutcome::RerunBody(cause) => {
                             last_cause = crate::write_conflict::retrying(
                                 "TransactWriteItems",
@@ -2598,7 +2603,7 @@ impl MongoEngine {
         op: &OwnedTransactWriteOp,
         cache_generation: u64,
         session: &mut mongodb::ClientSession,
-    ) -> Result<(), TransactOpError> {
+    ) -> Result<(Option<Item>, Option<Item>), TransactOpError> {
         use extenddb_core::types::CancellationReason;
         use extenddb_core::validation;
 
@@ -2738,7 +2743,7 @@ impl MongoEngine {
                     .map_err(TransactOpError::from)?;
                 }
 
-                Ok(())
+                Ok((existing_item, Some(item.clone())))
             }
             OwnedTransactWriteOp::Delete {
                 key_info,
@@ -2829,7 +2834,7 @@ impl MongoEngine {
                     }
                 }
 
-                Ok(())
+                Ok((existing_item, None))
             }
             OwnedTransactWriteOp::Update {
                 key_info,
@@ -2962,7 +2967,7 @@ impl MongoEngine {
                 // document, and the condition was evaluated above, so a
                 // failing condition still cancels the transaction.
                 if is_creating && expression::removes_only(actions) {
-                    return Ok(());
+                    return Ok((None, None));
                 }
 
                 let new_doc =
@@ -3009,7 +3014,7 @@ impl MongoEngine {
                     .map_err(TransactOpError::from)?;
                 }
 
-                Ok(())
+                Ok((existing_item, Some(item)))
             }
             OwnedTransactWriteOp::ConditionCheck {
                 key_info,
@@ -3059,7 +3064,7 @@ impl MongoEngine {
                     ));
                 }
 
-                Ok(())
+                Ok((None, None))
             }
         }
     }
