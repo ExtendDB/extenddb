@@ -1891,7 +1891,7 @@ impl LegacyBackupReader for CassandraEngine {
                 .and_then(|ms| i64::try_from(ms).ok())
                 .ok_or_else(|| StorageError::Internal(format!("Backup id {id} has no time")))?;
             #[allow(clippy::cast_possible_truncation)]
-            let table_created_at = (table.creation_date_time * 1_000.0) as i64;
+            let table_created_at = (table.creation_date_time.unwrap_or(0.0) * 1_000.0) as i64;
             let billing_mode = definition.billing_mode.as_str();
             let key_schema = serde_json::to_string(&table.key_schema)
                 .map_err(|e| StorageError::Internal(format!("Serialize key schema: {e}")))?;
