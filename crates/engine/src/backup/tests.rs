@@ -5014,6 +5014,33 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
     }
 }
 
+/// A restore's `TargetTableName` is checked against the deployment's table
+/// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
+/// 20, a name of 4 or 21 characters gets the restore's length text with
+/// those bounds, and no backup is read.
+#[tokio::test]
+async fn a_restore_target_name_is_checked_against_the_deployments_bounds() {
+    let limits = LimitsConfig {
+        min_table_name_length: 5,
+        max_table_name_length: 20,
+        ..LimitsConfig::default()
+    };
+    for target in ["abcd".to_owned(), "x".repeat(21)] {
+        let fake = Arc::new(Fake::default());
+        let body = restore_body(json!({ "TargetTableName": target }));
+        let err = restore_table_from_backup(&fake, &runtime(), ACCOUNT, REGION, &limits, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            validation_message(err),
+            "TableName must be at least 5 characters long and at most 20 characters long",
+            "{target}"
+        );
+        assert_eq!(fake.source_reads(), 0, "{target}");
+        assert!(fake.row_reads.lock().unwrap().is_empty(), "{target}");
+    }
+}
+
 /// The backup's GSI and LSI as a client would send them back: the shape
 /// `definition` records, in the wire's own form.
 fn gsi_entry(pt: Option<(i64, i64)>) -> Value {
