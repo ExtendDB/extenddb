@@ -877,6 +877,33 @@ impl<'a> ItemOps<'a> {
         expected_version: Option<u64>,
         row_existed: bool,
     ) -> Result<CasOutcome, StorageError> {
+        self.put_cas_at(
+            key_info,
+            item,
+            expected_version,
+            row_existed,
+            next_occ_version(expected_version),
+        )
+        .await
+    }
+
+    /// [`Self::put_cas`] at a version the caller chose before the call, so a
+    /// side-effect recovery record naming `next_version` can be written
+    /// before the row changes. `next_version` must come from
+    /// `next_occ_version(expected_version)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if encoding fails, `item` exceeds `rpc_limit`,
+    /// or the `CheckAndMutateRow` RPC fails.
+    pub async fn put_cas_at(
+        &self,
+        key_info: &TableKeyInfo,
+        item: &Item,
+        expected_version: Option<u64>,
+        row_existed: bool,
+        next_version: u64,
+    ) -> Result<CasOutcome, StorageError> {
         let rpc_limit = max_mutations_per_rpc().max(4);
         if item.len().saturating_add(3) > rpc_limit {
             return Err(StorageError::Internal(format!(
@@ -886,7 +913,6 @@ impl<'a> ItemOps<'a> {
         }
 
         let row_key = row_key::encode_key(item, &key_info.key_schema)?;
-        let next_version = next_occ_version(expected_version);
         let ts_micros = version_to_timestamp_micros(next_version);
         let predicate = select_occ_predicate(expected_version, row_existed);
 
@@ -973,8 +999,31 @@ impl<'a> ItemOps<'a> {
         expected_version: Option<u64>,
         row_existed: bool,
     ) -> Result<CasOutcome, StorageError> {
+        self.delete_cas_at(
+            key_info,
+            key,
+            expected_version,
+            row_existed,
+            next_occ_version(expected_version),
+        )
+        .await
+    }
+
+    /// [`Self::delete_cas`] at a version the caller chose before the call (see
+    /// [`Self::put_cas_at`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if key encoding or the `CheckAndMutateRow` RPC fails.
+    pub async fn delete_cas_at(
+        &self,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        expected_version: Option<u64>,
+        row_existed: bool,
+        next_version: u64,
+    ) -> Result<CasOutcome, StorageError> {
         let row_key = row_key::encode_key(key, &key_info.key_schema)?;
-        let next_version = next_occ_version(expected_version);
         let ts_micros = version_to_timestamp_micros(next_version);
 
         let mut mutations = vec![Mutation {

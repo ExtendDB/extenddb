@@ -344,11 +344,20 @@ async fn sweep_txn_log(
                                     if fresh.state == "COMMITTED"
                                         && fresh.started_at == Some(start) =>
                                 {
-                                    if let Err(e) = engine.roll_forward(&txn_id, &fresh).await {
-                                        tracing::error!(
-                                            "2PC Sweeper: rollforward after CAS race failed for {txn_id}: {e}"
-                                        );
-                                        record_blocked_txn_tables(&mut blocked_tables, &fresh);
+                                    match engine
+                                        .roll_forward_with(&txn_id, &fresh, cutoff_override_micros)
+                                        .await
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            record_blocked_txn_tables(&mut blocked_tables, &fresh);
+                                        }
+                                        Err(e) => {
+                                            tracing::error!(
+                                                "2PC Sweeper: rollforward after CAS race failed for {txn_id}: {e}"
+                                            );
+                                            record_blocked_txn_tables(&mut blocked_tables, &fresh);
+                                        }
                                     }
                                 }
                                 Ok(Some(fresh))
@@ -383,11 +392,23 @@ async fn sweep_txn_log(
                         }
                     }
                     "COMMITTED" => {
-                        if let Err(e) = engine.roll_forward(&txn_id, &txn_state).await {
-                            tracing::error!(
-                                "2PC Sweeper: rollforward failed for txn {txn_id}: {e}"
-                            );
-                            record_blocked_txn_tables(&mut blocked_tables, &txn_state);
+                        match engine
+                            .roll_forward_with(&txn_id, &txn_state, cutoff_override_micros)
+                            .await
+                        {
+                            Ok(true) => {}
+                            // A side-effect record whose base CAS can still be
+                            // in flight (or whose row holds an in-progress chunk)
+                            // stays, and its table's tombstones are not reclaimed.
+                            Ok(false) => {
+                                record_blocked_txn_tables(&mut blocked_tables, &txn_state);
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "2PC Sweeper: rollforward failed for txn {txn_id}: {e}"
+                                );
+                                record_blocked_txn_tables(&mut blocked_tables, &txn_state);
+                            }
                         }
                     }
                     other => {

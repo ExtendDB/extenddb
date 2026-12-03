@@ -42,6 +42,12 @@ const BIGTABLE_FEATURES_REVERSE_SCANS: &str = "CAE=";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RPC_ATTEMPTS: usize = 6;
 
+/// Longest time a `CheckAndMutateRow` of [`DataHandle::check_and_mutate_row`]
+/// can take before its caller has an answer: every attempt runs to
+/// `RPC_TIMEOUT`, plus the backoff between attempts.
+pub(crate) const CHECK_AND_MUTATE_MAX_DURATION: Duration =
+    Duration::from_secs(RPC_TIMEOUT.as_secs() * MAX_RPC_ATTEMPTS as u64 + 10);
+
 /// Fixed HTTP/2 connection-level receive window of every data-plane channel.
 ///
 /// hyper's adaptive window starts each connection at 64 KiB and grows it from

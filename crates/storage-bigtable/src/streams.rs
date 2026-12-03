@@ -102,6 +102,11 @@ pub struct ShardMeta {
     pub next_seq_num: u64,
     #[serde(default)]
     pub last_sequence_number: Option<String>,
+    /// Token of the `UpdateTable` call that created this row before it
+    /// published the stream label. The call's cleanup deletes only rows that
+    /// carry its token. Absent on rows written by `CreateTable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
 }
 
 impl ShardMeta {
@@ -118,6 +123,31 @@ impl ShardMeta {
             ending_sequence_number: None,
             next_seq_num: 1,
             last_sequence_number: None,
+            creator: None,
+        }
+    }
+
+    /// The highest sequence number a reader may be given from this shard, or
+    /// `None` when no record of it is readable yet.
+    ///
+    /// A closed shard is readable up to its `ending_sequence_number`. An open
+    /// shard is readable only up to its cursor (`last_sequence_number`, or the
+    /// slot before `next_seq_num`): a writer first claims the next slot with
+    /// its record and then advances the cursor, and a close that seals the
+    /// shard below a claimed slot makes the writer delete that record. A
+    /// record above the cursor is therefore not part of the stream yet, and a
+    /// reader that saw it could hold a record above the `EndingSequenceNumber`
+    /// that `DescribeStream` reports later.
+    #[must_use]
+    pub fn readable_upper_sequence(&self) -> Option<String> {
+        if let Some(end_seq) = &self.ending_sequence_number {
+            return Some(end_seq.clone());
+        }
+        let below_cursor = (self.next_seq_num > 1)
+            .then(|| slot_sequence_number(&self.shard_id, self.next_seq_num - 1));
+        match (self.last_sequence_number.clone(), below_cursor) {
+            (Some(last), Some(slot)) => Some(last.max(slot)),
+            (last, slot) => last.or(slot),
         }
     }
 
@@ -821,9 +851,10 @@ pub async fn latest_sequence_for_shard(
 /// when the shard is absent or holds no qualifying record.
 ///
 /// Pages `stream_record:<shard_id>:*` in ascending sequence-number order,
-/// bounded by `ShardMeta.ending_sequence_number` when the shard is closed, so
-/// the first matching record is the minimum qualifying sequence number even
-/// under non-monotonic clocks.
+/// bounded by [`ShardMeta::readable_upper_sequence`] (the ending sequence
+/// number of a closed shard, the cursor of an open one), so the first matching
+/// record is the minimum qualifying sequence number even under non-monotonic
+/// clocks.
 ///
 /// # Errors
 ///
@@ -856,11 +887,13 @@ pub async fn first_sequence_number_at_or_after_paged(
     let meta: ShardMeta = serde_json::from_value(val)
         .map_err(|e| StorageError::Internal(format!("decode shard meta {shard_id}: {e}")))?;
 
-    let prefix = keys::stream_record_shard_prefix(shard_id);
-    let end_open = match meta.ending_sequence_number.as_deref() {
-        Some(end_seq) => format!("{prefix}{end_seq}\x00"),
-        None => format!("stream_record:{shard_id};"),
+    // Read only what is part of the stream: up to the ending sequence number
+    // of a closed shard, and up to the cursor of an open one.
+    let Some(upper_seq) = meta.readable_upper_sequence() else {
+        return Ok(None);
     };
+    let prefix = keys::stream_record_shard_prefix(shard_id);
+    let end_open = format!("{prefix}{upper_seq}\x00");
     let page_limit = page_size.max(1);
     let mut start_key = prefix;
     let mut inclusive = true;
@@ -879,11 +912,7 @@ pub async fn first_sequence_number_at_or_after_paged(
             let Some((record, rec_ms)) = decode_stored_record(value) else {
                 continue;
             };
-            if meta
-                .ending_sequence_number
-                .as_deref()
-                .is_some_and(|end_seq| record.dynamodb.sequence_number.as_str() > end_seq)
-            {
+            if record.dynamodb.sequence_number.as_str() > upper_seq.as_str() {
                 return Ok(None);
             }
             if rec_ms >= at_ms {

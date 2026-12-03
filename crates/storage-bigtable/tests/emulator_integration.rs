@@ -6435,6 +6435,47 @@ async fn test_conformance_multipart_gsi_base_sk_bounds_lsi_projection_billing_si
         .expect("overlong SK bound must clamp cleanly without Bigtable 4KB error");
     assert_eq!(overlong_items.len(), 6);
 
+    // The engine refuses a start key from another partition before storage runs
+    // (`validate_query_start_key_bounds`), so storage has no check of its own.
+    // It reads the start key only to narrow the range: a key before the
+    // partition leaves the range as it is, a key after it leaves nothing, and
+    // no row of another partition is returned either way.
+    let earlier_partition_esk = s_item(&[("pk", "p0"), ("sk", "A")]);
+    let (after_earlier, _) = ctx
+        .engine
+        .query(
+            &key_info,
+            &overlong_kc,
+            &overlong_maps,
+            true,
+            None,
+            Some(&earlier_partition_esk),
+            None,
+        )
+        .await
+        .expect("a start key before the partition narrows nothing");
+    assert_eq!(after_earlier.len(), 6);
+    assert!(
+        after_earlier
+            .iter()
+            .all(|it| it.get("pk") == Some(&AttributeValue::S("p1".into())))
+    );
+    let later_partition_esk = s_item(&[("pk", "p2"), ("sk", "A")]);
+    let (after_later, _) = ctx
+        .engine
+        .query(
+            &key_info,
+            &overlong_kc,
+            &overlong_maps,
+            true,
+            None,
+            Some(&later_partition_esk),
+            None,
+        )
+        .await
+        .expect("a start key after the partition leaves an empty range");
+    assert!(after_later.is_empty());
+
     // Multi-HASH + multi-RANGE GSI query with aliased free-order clauses (without pre-resolving).
     let kc = parse_kc("#h2 = :h2 AND r1 = :r1 AND #h1 = :h1 AND r2 < :r2");
     let mut qmaps = ExpressionMaps::default();
@@ -8492,6 +8533,19 @@ struct FaultInjectionProxy {
     /// forwards to the emulator and then answers with an HTTP/2
     /// `GOAWAY(ENHANCE_YOUR_CALM)` instead of the emulator's response.
     goaway_after_apply_budget: Arc<std::sync::atomic::AtomicUsize>,
+    /// Like `goaway_after_apply_budget`, for the coordinator commit CAS (a
+    /// request to `__extenddb_txn_log__` that writes `COMMITTED` and carries
+    /// [`GOAWAY_AFTER_APPLY_MARKER`] in the logged item).
+    goaway_after_txn_commit_budget: Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of requests sent to `__extenddb_txn_log__`.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    txn_log_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// One-shot delay of a catalog request for a `table_meta:` row, applied
+    /// after `table_meta_pass_before_delay` such requests have passed.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    table_meta_delay_ms: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    table_meta_pass_before_delay: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Attribute value that arms `goaway_after_apply_budget` for the write carrying it.
@@ -8527,6 +8581,10 @@ impl FaultInjectionProxy {
         let stream_record_delay_ms = Arc::new(AtomicUsize::new(0));
         let ending_seq_delay_ms = Arc::new(AtomicUsize::new(0));
         let goaway_after_apply_budget = Arc::new(AtomicUsize::new(0));
+        let goaway_after_txn_commit_budget = Arc::new(AtomicUsize::new(0));
+        let txn_log_requests = Arc::new(AtomicUsize::new(0));
+        let table_meta_delay_ms = Arc::new(AtomicUsize::new(0));
+        let table_meta_pass_before_delay = Arc::new(AtomicUsize::new(0));
 
         let sd = shadow_delay_ms.clone();
         let sdrop = shadow_drop_budget.clone();
@@ -8536,6 +8594,10 @@ impl FaultInjectionProxy {
         let srdel = stream_record_delay_ms.clone();
         let esdel = ending_seq_delay_ms.clone();
         let goaway_budget = goaway_after_apply_budget.clone();
+        let goaway_commit_budget = goaway_after_txn_commit_budget.clone();
+        let txn_log_count = txn_log_requests.clone();
+        let tm_delay = table_meta_delay_ms.clone();
+        let tm_pass = table_meta_pass_before_delay.clone();
 
         tokio::spawn(async move {
             while let Ok((client_sock, _)) = listener.accept().await {
@@ -8548,6 +8610,10 @@ impl FaultInjectionProxy {
                 let srdel = srdel.clone();
                 let esdel = esdel.clone();
                 let goaway_budget = goaway_budget.clone();
+                let goaway_commit_budget = goaway_commit_budget.clone();
+                let txn_log_count = txn_log_count.clone();
+                let tm_delay = tm_delay.clone();
+                let tm_pass = tm_pass.clone();
                 // Per-connection switches for the GOAWAY-after-apply fault.
                 let discard_responses = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let send_goaway = Arc::new(tokio::sync::Notify::new());
@@ -8614,13 +8680,38 @@ impl FaultInjectionProxy {
                                 }
                             }
 
-                            let goaway_after_apply = contains(GOAWAY_AFTER_APPLY_MARKER)
-                                && !contains(b"__extenddb_")
-                                && goaway_budget
+                            if contains(b"__extenddb_txn_log__") {
+                                txn_log_count.fetch_add(1, Ordering::SeqCst);
+                            }
+                            if contains(b"__extenddb_catalog__") && contains(b"table_meta:") {
+                                let passed_first = tm_pass
                                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                                         left.checked_sub(1)
                                     })
                                     .is_ok();
+                                if !passed_first {
+                                    let d = tm_delay.swap(0, Ordering::SeqCst);
+                                    if d > 0 {
+                                        tokio::time::sleep(Duration::from_millis(d as u64)).await;
+                                    }
+                                }
+                            }
+                            let take_one = |budget: &AtomicUsize| {
+                                budget
+                                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                                        left.checked_sub(1)
+                                    })
+                                    .is_ok()
+                            };
+                            let goaway_after_apply = if contains(GOAWAY_AFTER_APPLY_MARKER) {
+                                if contains(b"__extenddb_txn_log__") {
+                                    contains(b"COMMITTED") && take_one(&goaway_commit_budget)
+                                } else {
+                                    !contains(b"__extenddb_") && take_one(&goaway_budget)
+                                }
+                            } else {
+                                false
+                            };
                             if goaway_after_apply {
                                 // Hide the emulator's answer from the client from now on.
                                 discard_c2s.store(true, Ordering::SeqCst);
@@ -8683,6 +8774,10 @@ impl FaultInjectionProxy {
             stream_record_delay_ms,
             ending_seq_delay_ms,
             goaway_after_apply_budget,
+            goaway_after_txn_commit_budget,
+            txn_log_requests,
+            table_meta_delay_ms,
+            table_meta_pass_before_delay,
         }
     }
 }
@@ -11413,6 +11508,29 @@ async fn test_stream_at_timestamp_millisecond_precision_fencing_and_paging() {
     )
     .await
     .unwrap();
+    // The planted row sits above the shard's cursor, so it is not part of the
+    // stream yet. The tail probe of `latest_sequence_number` moves the cursor
+    // over it, as a writer would after claiming the slot.
+    assert_eq!(
+        extenddb_storage_bigtable::streams::first_sequence_number_at_or_after_paged(
+            &cat,
+            &shard_id,
+            base_ms + 701,
+            2,
+        )
+        .await
+        .unwrap(),
+        None,
+        "a record above the cursor of an open shard is not returned"
+    );
+    assert_eq!(
+        ctx.engine
+            .latest_sequence_number(&shard_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(seq8.as_str())
+    );
 
     // Paged seek (`page_size = 2`) exercises cursor advancement across multiple pages.
     assert_eq!(
@@ -12322,5 +12440,1709 @@ async fn test_session_data_by_access_key_bootstrap_env_special_tokens_and_stream
             .as_ref()
             .and_then(|s| s.stream_view_type),
         Some(StreamViewType::KeysOnly)
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Side-effect recovery staged before the base CAS, LSI read-after-write,
+// metadata read age, stream enable ownership, build lease, and open-shard reads
+// -----------------------------------------------------------------------------
+
+/// Row keys of `__extenddb_txn_log__` under `txn:<prefix>`.
+async fn txn_log_row_keys(client: &BigtableClient, prefix: &str) -> Vec<String> {
+    use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::RowRange;
+    use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_range::{EndKey, StartKey};
+
+    let start = format!("txn:{prefix}").into_bytes();
+    let mut end = start.clone();
+    end.push(0xFF);
+    client
+        .data()
+        .read_rows(ReadRowsRequest {
+            table_name: client.full_table_name("__extenddb_txn_log__"),
+            rows: Some(RowSet {
+                row_keys: vec![],
+                row_ranges: vec![RowRange {
+                    start_key: Some(StartKey::StartKeyClosed(start)),
+                    end_key: Some(EndKey::EndKeyOpen(end)),
+                }],
+            }),
+            ..ReadRowsRequest::default()
+        })
+        .await
+        .expect("read __extenddb_txn_log__")
+        .into_iter()
+        .map(|(key, _)| String::from_utf8_lossy(&key).into_owned())
+        .collect()
+}
+
+/// Number of items a `gsi_idx` query returns for `gsi_pk = value`.
+async fn gsi_idx_matches(
+    engine: &BigtableEngine,
+    ki: &extenddb_core::types::TableKeyInfo,
+    value: &str,
+) -> usize {
+    let kc = parse_kc("gsi_pk = :v");
+    let mut maps = ExpressionMaps::default();
+    maps.values
+        .insert("v".into(), AttributeValue::S(value.to_owned()));
+    let (rows, _) = engine
+        .query(ki, &kc, &maps, true, None, None, Some("gsi_idx"))
+        .await
+        .expect("query gsi_idx");
+    rows.len()
+}
+
+/// A single-item write stages its recovery entry before the base-row CAS. A
+/// stop after the CAS leaves an entry that the sweeper applies; a stop before
+/// the CAS leaves an entry that the sweeper keeps while the write may be in
+/// flight and then drops WITHOUT applying its cleanups; and an entry whose
+/// write was overwritten applies only its cleanups.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_staged_side_effect_entry_covers_a_stop_at_any_point_of_a_single_item_write() {
+    use extenddb_storage_bigtable::sweeper;
+
+    // intent_timeout_secs = 2, so the in-flight grace of a staged entry is 2 s.
+    let Some((client, engine, _engine_proxy, _proxy, acct)) = setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_staged_sfx");
+    engine
+        .create_table(&acct, single_hash_table_with_all_gsi(&tbl))
+        .await
+        .unwrap();
+    let ki = engine.table_key_info(&acct, &tbl).await.unwrap();
+    let maps = ExpressionMaps::default();
+    let put = |gsi_pk: &'static str| {
+        let engine = engine.clone();
+        let ki = ki.clone();
+        async move {
+            engine
+                .put_item(
+                    &ki,
+                    s_item(&[("pk", "u1"), ("gsi_pk", gsi_pk)]),
+                    false,
+                    None,
+                    &ExpressionMaps::default(),
+                    None,
+                )
+                .await
+        }
+    };
+
+    // 0. An ordinary indexed write deletes its entry once its side effects are applied.
+    engine
+        .put_item(
+            &ki,
+            s_item(&[("pk", "u0"), ("gsi_pk", "g0")]),
+            false,
+            None,
+            &maps,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g0").await, 1);
+    assert!(
+        txn_log_row_keys(&client, "pre-").await.is_empty(),
+        "a finished write leaves no staged entry"
+    );
+
+    // 1. Stop right after the CAS applied: the base row is written, the index is not.
+    engine.debug_stop_next_single_write_after_cas();
+    put("g1")
+        .await
+        .expect("the write committed before the stop");
+    assert!(
+        engine
+            .get_item(&ki, &s_item(&[("pk", "u1")]))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g1").await, 0);
+    assert_eq!(
+        txn_log_row_keys(&client, "pre-").await.len(),
+        1,
+        "the entry written before the CAS is still there"
+    );
+    // The base row holds the staged write, so the sweeper applies the entry at once.
+    sweeper::sweep_once(&engine).await.unwrap();
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g1").await, 1);
+    assert!(txn_log_row_keys(&client, "pre-").await.is_empty());
+
+    // 2. Stop after staging, before the CAS: the write never reaches the row.
+    engine.debug_stop_next_single_write_after_staging();
+    let stopped = put("g2").await;
+    assert!(matches!(stopped, Err(StorageError::Transient(_))));
+    assert_eq!(txn_log_row_keys(&client, "pre-").await.len(), 1);
+    sweeper::sweep_once(&engine).await.unwrap();
+    assert_eq!(
+        txn_log_row_keys(&client, "pre-").await.len(),
+        1,
+        "an unconfirmed entry is left alone while its writer may be in flight"
+    );
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g1").await, 1);
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g2").await, 0);
+    let far_future = extenddb_storage_bigtable::data::item_ops::now_millis_micros() + 600_000_000;
+    sweeper::sweep_with_cutoff_override(&engine, Some(far_future))
+        .await
+        .unwrap();
+    assert!(
+        txn_log_row_keys(&client, "pre-").await.is_empty(),
+        "after the grace the entry of a write that never happened is dropped"
+    );
+    assert_eq!(
+        gsi_idx_matches(&engine, &ki, "g1").await,
+        1,
+        "its cleanups must not run: the image it would have replaced is still live"
+    );
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g2").await, 0);
+
+    // 3. Stop after the CAS (g1 -> g3), then a later write overwrites the row (g3 -> g4).
+    // Once the base row moved past g3's version, the staged entry settles immediately as Superseded.
+    engine.debug_stop_next_single_write_after_cas();
+    put("g3").await.unwrap();
+    put("g4").await.unwrap();
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g4").await, 1);
+    assert_eq!(
+        gsi_idx_matches(&engine, &ki, "g1").await,
+        1,
+        "only the stopped write knows that the g1 entry has to go"
+    );
+    sweeper::sweep_once(&engine).await.unwrap();
+    assert!(txn_log_row_keys(&client, "pre-").await.is_empty());
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g1").await, 0);
+    assert_eq!(
+        gsi_idx_matches(&engine, &ki, "g3").await,
+        0,
+        "the overwritten image is not put into the index"
+    );
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g4").await, 1);
+
+    // 4. Stop after staging on a brand-new row (`snap.version == None`):
+    // stays Unsettled during grace, then drops cleanly with zero index writes.
+    engine.debug_stop_next_single_write_after_staging();
+    let stopped_new = engine
+        .put_item(
+            &ki,
+            s_item(&[("pk", "u_absent"), ("gsi_pk", "g_absent")]),
+            false,
+            None,
+            &maps,
+            None,
+        )
+        .await;
+    assert!(matches!(stopped_new, Err(StorageError::Transient(_))));
+    assert_eq!(txn_log_row_keys(&client, "pre-").await.len(), 1);
+    sweeper::sweep_once(&engine).await.unwrap();
+    assert_eq!(
+        txn_log_row_keys(&client, "pre-").await.len(),
+        1,
+        "a staged entry for a brand-new row stays Unsettled while CAS may be in flight"
+    );
+    sweeper::sweep_with_cutoff_override(&engine, Some(far_future))
+        .await
+        .unwrap();
+    assert!(txn_log_row_keys(&client, "pre-").await.is_empty());
+    assert_eq!(gsi_idx_matches(&engine, &ki, "g_absent").await, 0);
+}
+
+/// The recovery entry of a write's index side effects is in `__extenddb_txn_log__`
+/// before the base CAS. When the CAS is applied and its answer is lost to a
+/// transport close, the client gets an error and the entry stays; `sweeper`
+/// observes the write on the base row and finishes the index update.
+#[tokio::test]
+async fn test_side_effect_record_survives_a_lost_cas_answer_and_sweeper_finishes_the_index() {
+    use extenddb_storage_bigtable::sweeper;
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_record_first");
+    engine_clean
+        .create_table(&acct, single_hash_table_with_all_gsi(&tbl))
+        .await
+        .unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let maps = ExpressionMaps::default();
+    let key = s_item(&[("pk", "u1")]);
+    let marker = String::from_utf8(GOAWAY_AFTER_APPLY_MARKER.to_vec()).unwrap();
+
+    engine_clean
+        .put_item(
+            &ki,
+            s_item(&[("pk", "u1"), ("gsi_pk", "before"), ("probe", &marker)]),
+            false,
+            None,
+            &maps,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        txn_log_row_keys(&clean_client, "pre-").await.is_empty(),
+        "a write whose side effects are applied deletes its staged entry"
+    );
+    assert!(engine_proxy.get_item(&ki, &key).await.unwrap().is_some());
+
+    proxy.goaway_after_apply_budget.store(1, Ordering::SeqCst);
+    let lost = engine_proxy
+        .put_item(
+            &ki,
+            s_item(&[("pk", "u1"), ("gsi_pk", "after"), ("probe", &marker)]),
+            false,
+            None,
+            &maps,
+            None,
+        )
+        .await;
+    assert_eq!(proxy.goaway_after_apply_budget.load(Ordering::SeqCst), 0);
+    assert!(lost.is_err(), "the CAS answer was lost: {lost:?}");
+
+    let base = engine_clean.get_item(&ki, &key).await.unwrap().unwrap();
+    assert_eq!(
+        base.get("gsi_pk"),
+        Some(&AttributeValue::S("after".into())),
+        "the emulator applied the base write"
+    );
+    assert_eq!(
+        txn_log_row_keys(&clean_client, "pre-").await.len(),
+        1,
+        "the staged entry written before the CAS is still in the log"
+    );
+
+    sweeper::sweep_once(&engine_clean).await.unwrap();
+    assert!(txn_log_row_keys(&clean_client, "pre-").await.is_empty());
+    assert_eq!(gsi_idx_matches(&engine_clean, &ki, "before").await, 0);
+    assert_eq!(gsi_idx_matches(&engine_clean, &ki, "after").await, 1);
+}
+
+/// A write using an aged cached table description whose commit crosses
+/// `SCHEMA_STALENESS_BUDGET` (`1.25 s`, counted from catalog-read start)
+/// repairs a `CREATING` index before the build's `1.35 s` visibility fence ends.
+#[tokio::test]
+async fn test_write_on_an_aged_cached_description_repairs_a_creating_index() {
+    use extenddb_core::types::{CreateGsiAction, GlobalSecondaryIndexUpdate, UpdateTableInput};
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_builder, engine_writer, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_aged_meta");
+    engine_builder
+        .create_table(&acct, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = engine_writer.table_key_info(&acct, &tbl).await.unwrap();
+    let data_table = engine_writer.data_table_for(&ki).await.unwrap();
+
+    // Let the cached description age to ~850 ms (still inside the 1 s cache),
+    // then delay the base write by 450 ms so the commit happens past 1.25 s
+    // from the read's start.
+    tokio::time::sleep(Duration::from_millis(850)).await;
+
+    let builder = engine_builder.clone();
+    let acct_for_build = acct.clone();
+    let tbl_for_build = tbl.clone();
+    let build = tokio::spawn(async move {
+        builder
+            .update_table(
+                &acct_for_build,
+                UpdateTableInput {
+                    table_name: tbl_for_build,
+                    billing_mode: None,
+                    table_throughput_mode: None,
+                    provisioned_throughput: None,
+                    deletion_protection_enabled: None,
+                    attribute_definitions: Some(vec![AttributeDefinition {
+                        attribute_name: "gsi_pk".into(),
+                        attribute_type: ScalarAttributeType::S,
+                    }]),
+                    global_secondary_index_updates: Some(vec![GlobalSecondaryIndexUpdate {
+                        create: Some(CreateGsiAction {
+                            index_name: "late_idx".into(),
+                            key_schema: vec![KeySchemaElement {
+                                attribute_name: "gsi_pk".into(),
+                                key_type: KeyType::Hash,
+                            }],
+                            projection: Projection {
+                                projection_type: ProjectionType::All,
+                                non_key_attributes: None,
+                            },
+                            provisioned_throughput: None,
+                            warm_throughput: None,
+                        }),
+                        update: None,
+                        delete: None,
+                    }]),
+                    stream_specification: None,
+                    table_class: None,
+                    on_demand_throughput: None,
+                    vector_index_updates: None,
+                    warm_throughput: None,
+                    sse_specification: None,
+                },
+            )
+            .await
+    });
+
+    // Wait until the catalog shows the index `CREATING`. Its build then waits
+    // out the 1.35 s fence before it scans the table.
+    let mut creating = false;
+    for _ in 0..40 {
+        let desc = engine_builder
+            .describe_table(
+                &acct,
+                DescribeTableInput {
+                    table_name: tbl.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        creating = desc
+            .global_secondary_indexes
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.index_name == "late_idx" && g.index_status == "CREATING");
+        if creating {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(creating, "the index is CREATING within 400 ms");
+    proxy.updated_val_delay_ms.store(450, Ordering::SeqCst);
+    engine_writer
+        .put_item(
+            &ki,
+            s_item(&[
+                ("pk", "written_on_old_meta"),
+                ("gsi_pk", "v"),
+                ("delay_tag", "updated"),
+            ]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Read the shadow table well before the build's scan can start.
+    let shadow = extenddb_storage_bigtable::gsi::shadow_table_id(&data_table, "late_idx");
+    let shadow_rows = clean_client
+        .data()
+        .read_rows(ReadRowsRequest {
+            table_name: clean_client.full_table_name(&shadow),
+            ..ReadRowsRequest::default()
+        })
+        .await
+        .expect("read shadow table");
+    assert_eq!(
+        shadow_rows.len(),
+        1,
+        "the write repaired the index it did not see, before the build scanned the table"
+    );
+
+    let built = build.await.unwrap().expect("UpdateTable");
+    let status = built
+        .global_secondary_indexes
+        .unwrap_or_default()
+        .into_iter()
+        .find(|g| g.index_name == "late_idx")
+        .map(|g| g.index_status);
+    assert_eq!(status.as_deref(), Some("ACTIVE"));
+}
+
+/// When the TTL index write of an UpdateItem fails after the base row is
+/// committed, the update still answers success and is applied exactly once,
+/// and the sweeper finishes the TTL index change.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_ttl_index_write_fault_after_commit_answers_success_and_adds_once() {
+    use extenddb_storage_bigtable::sweeper;
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_ttl_fault");
+    ctx.engine
+        .create_table(
+            &ctx.account_id,
+            CreateTableInput {
+                table_name: tbl.clone(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "pk".into(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".into(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                deletion_protection_enabled: Some(false),
+                ..CreateTableInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    ctx.engine
+        .update_ttl(&ctx.account_id, &tbl, "expires_at", true)
+        .await
+        .unwrap();
+    ctx.engine
+        .create_ttl_index(&ctx.account_id, &tbl, "expires_at")
+        .await
+        .unwrap();
+    // Run the ENABLING backfill so the worker expires items of this table.
+    sweep_once(&ctx.engine).await.unwrap();
+    assert_eq!(
+        ctx.engine
+            .describe_ttl(&ctx.account_id, &tbl)
+            .await
+            .unwrap()
+            .time_to_live_status,
+        TimeToLiveStatus::Enabled
+    );
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let key = s_item(&[("pk", "counter")]);
+    let mut seed = key.clone();
+    seed.insert("n".into(), AttributeValue::N("0".into()));
+    seed.insert(
+        "expires_at".into(),
+        AttributeValue::N((now_secs + 3_600).to_string()),
+    );
+    ctx.engine
+        .put_item(&ki, seed, false, None, &ExpressionMaps::default(), None)
+        .await
+        .unwrap();
+
+    // The update moves the expiry into the past and adds 1; its TTL index write fails once.
+    let actions = parse_upd("SET expires_at = :past ADD n :one");
+    let mut maps = ExpressionMaps::default();
+    maps.values
+        .insert("one".into(), AttributeValue::N("1".into()));
+    maps.values.insert(
+        "past".into(),
+        AttributeValue::N((now_secs - 100).to_string()),
+    );
+    ctx.engine.debug_fail_next_ttl_index_write();
+    let (_, new_img) = ctx
+        .engine
+        .update_item(&ki, &key, &actions, false, true, None, &maps, None)
+        .await
+        .expect("a failed TTL index write after the commit must not fail the update");
+    assert_eq!(
+        new_img.as_ref().and_then(|i| i.get("n")),
+        Some(&AttributeValue::N("1".into()))
+    );
+    assert_eq!(
+        ctx.engine
+            .get_item(&ki, &key)
+            .await
+            .unwrap()
+            .expect("item")
+            .get("n"),
+        Some(&AttributeValue::N("1".into())),
+        "the update was applied exactly once"
+    );
+
+    // The TTL index does not know the new expiry yet, so a TTL pass keeps the item.
+    sweep_once(&ctx.engine).await.unwrap();
+    assert!(ctx.engine.get_item(&ki, &key).await.unwrap().is_some());
+
+    // The sweeper applies the recovery entry; the next TTL pass then expires the item.
+    sweeper::sweep_once(&ctx.engine).await.unwrap();
+    assert!(txn_log_row_keys(&ctx.client, "pre-").await.is_empty());
+    sweep_once(&ctx.engine).await.unwrap();
+    assert!(
+        ctx.engine.get_item(&ki, &key).await.unwrap().is_none(),
+        "the recovered TTL index entry lets the worker expire the item"
+    );
+}
+
+/// A stream record whose shard was closed after the record was prepared is
+/// dropped. It is not written into the shard of a newer stream, whose view
+/// type the record was not built for.
+#[tokio::test]
+async fn test_record_for_a_closed_shard_is_dropped_and_not_rehomed_into_a_newer_stream() {
+    use extenddb_storage_bigtable::transact::{TxnState, TxnStreamRecord};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_closed_shard_drop");
+    ctx.engine
+        .create_table(
+            &ctx.account_id,
+            CreateTableInput {
+                table_name: tbl.clone(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "pk".into(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".into(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                stream_specification: Some(StreamSpecification {
+                    stream_enabled: true,
+                    stream_view_type: Some(StreamViewType::KeysOnly),
+                }),
+                deletion_protection_enabled: Some(false),
+                ..CreateTableInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let describe = |arn: String| {
+        let engine = ctx.engine.clone();
+        let account_id = ctx.account_id.clone();
+        async move {
+            engine
+                .describe_stream(
+                    &account_id,
+                    &DescribeStreamInput {
+                        stream_arn: arn,
+                        limit: None,
+                        exclusive_start_shard_id: None,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let old_arn = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .latest_stream_arn
+        .unwrap();
+    let old_shards = describe(old_arn.clone()).await;
+
+    for spec in [
+        serde_json::json!({ "StreamEnabled": false }),
+        serde_json::json!({ "StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES" }),
+    ] {
+        let input: extenddb_core::types::UpdateTableInput = serde_json::from_value(
+            serde_json::json!({ "TableName": tbl, "StreamSpecification": spec }),
+        )
+        .unwrap();
+        ctx.engine
+            .update_table(&ctx.account_id, input)
+            .await
+            .unwrap();
+    }
+    let new_arn = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .latest_stream_arn
+        .unwrap();
+    assert_ne!(old_arn, new_arn);
+
+    // A KEYS_ONLY record that was prepared for a shard of the old stream.
+    let late_item = s_item(&[("pk", "late")]);
+    let keys_only_cap = StreamCapture {
+        view_type: StreamViewType::KeysOnly,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    let record = extenddb_storage_bigtable::streams::build_record(
+        Some(&StreamSpecification {
+            stream_enabled: true,
+            stream_view_type: Some(StreamViewType::KeysOnly),
+        }),
+        Some(&keys_only_cap),
+        &ki.key_schema,
+        None,
+        Some(&late_item),
+        extenddb_storage_bigtable::streams::UNASSIGNED_SEQUENCE_NUMBER,
+        "us-east-1",
+    )
+    .unwrap();
+    let now_micros = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros(),
+    )
+    .unwrap();
+    let old_before = read_all_stream_records(
+        &ctx.engine,
+        &ctx.account_id,
+        &old_arn,
+        &describe(old_arn.clone()).await,
+    )
+    .await
+    .len();
+    for closed in &old_shards.shards {
+        let state = TxnState {
+            state: "COMMITTED".to_owned(),
+            state_ts_micros: now_micros,
+            started_at: Some(now_micros),
+            open_nonce: None,
+            participants: Some(Vec::new()),
+            mutations: None,
+            stream_records: Some(vec![TxnStreamRecord {
+                stream_arn: old_arn.clone(),
+                shard_id: closed.shard_id.clone(),
+                record: record.clone(),
+                participant: None,
+                dedup_key: Some(format!("late-closed:{}", closed.shard_id)),
+                created_at_ms: None,
+            }]),
+            ttl_mutations: None,
+            token_meta: None,
+            base_guard: None,
+        };
+        ctx.engine
+            .roll_forward(&format!("late-closed-{}", Uuid::new_v4().simple()), &state)
+            .await
+            .expect("a record for a closed shard is dropped without an error");
+    }
+
+    let new_records = read_all_stream_records(
+        &ctx.engine,
+        &ctx.account_id,
+        &new_arn,
+        &describe(new_arn.clone()).await,
+    )
+    .await;
+    assert!(
+        new_records.is_empty(),
+        "a NEW_AND_OLD_IMAGES stream must not receive the KEYS_ONLY record: {new_records:?}"
+    );
+    let old_after = read_all_stream_records(
+        &ctx.engine,
+        &ctx.account_id,
+        &old_arn,
+        &describe(old_arn.clone()).await,
+    )
+    .await
+    .len();
+    assert_eq!(old_before, old_after, "the closed stream gains no record");
+}
+
+fn hash_only_table(name: &str) -> CreateTableInput {
+    CreateTableInput {
+        table_name: name.to_owned(),
+        key_schema: vec![KeySchemaElement {
+            attribute_name: "pk".into(),
+            key_type: KeyType::Hash,
+        }],
+        attribute_definitions: vec![AttributeDefinition {
+            attribute_name: "pk".into(),
+            attribute_type: ScalarAttributeType::S,
+        }],
+        billing_mode: Some(BillingMode::PayPerRequest),
+        deletion_protection_enabled: Some(false),
+        ..CreateTableInput::default()
+    }
+}
+
+fn enable_stream_input(table: &str, view: &str) -> extenddb_core::types::UpdateTableInput {
+    serde_json::from_value(serde_json::json!({
+        "TableName": table,
+        "StreamSpecification": { "StreamEnabled": true, "StreamViewType": view }
+    }))
+    .unwrap()
+}
+
+/// The cleanup of pre-created shard rows reads the table again: rows of the
+/// label the table published stay, rows of a label it did not publish go.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_precreated_shard_rows_are_deleted_only_when_their_label_is_not_published() {
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+    use extenddb_storage_bigtable::streams::{ShardMeta, put_shard_if_absent};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_precreated_rows");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let desc = ctx
+        .engine
+        .update_table(&ctx.account_id, enable_stream_input(&tbl, "NEW_IMAGE"))
+        .await
+        .unwrap();
+    let published_label = desc.latest_stream_label.clone().unwrap();
+    let arn = desc.latest_stream_arn.clone().unwrap();
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    let shard_ids = |label: &str| -> Vec<String> {
+        (0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM)
+            .map(|idx| {
+                extenddb_storage::stream_lineage::shard_id(
+                    &desc.table_id,
+                    label,
+                    StreamViewType::NewImage,
+                    idx,
+                )
+                .unwrap()
+            })
+            .collect()
+    };
+
+    // A call that lost the race for this label must not delete the rows of the live stream.
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            &published_label,
+            StreamViewType::NewImage,
+            None,
+        )
+        .await
+        .unwrap();
+    for sid in shard_ids(&published_label) {
+        assert!(
+            cat.get(&keys::stream_shard(&sid)).await.unwrap().is_some(),
+            "shard row {sid} of the published label must stay"
+        );
+    }
+    // The stream still takes records: a captured write succeeds and is readable.
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let cap = StreamCapture {
+        view_type: StreamViewType::NewImage,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    ctx.engine
+        .put_item(
+            &ki,
+            s_item(&[("pk", "after_cleanup")]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            Some(&cap),
+        )
+        .await
+        .expect("a write to the published stream keeps working");
+    let sdesc = ctx
+        .engine
+        .describe_stream(
+            &ctx.account_id,
+            &DescribeStreamInput {
+                stream_arn: arn.clone(),
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sdesc.shards.len(), 4);
+    assert_eq!(
+        read_all_stream_records(&ctx.engine, &ctx.account_id, &arn, &sdesc)
+            .await
+            .len(),
+        1
+    );
+
+    // Rows of a label that the table never published are deleted only when
+    // they carry the caller's creator token; a row owned by another creator
+    // stays untouched.
+    let unpublished_label = "2099-01-01T00:00:00.000";
+    for sid in shard_ids(unpublished_label) {
+        let mut meta = ShardMeta::new_open(desc.table_id.clone(), sid, None);
+        meta.creator = Some("owner-a".to_owned());
+        assert!(put_shard_if_absent(&cat, &meta).await.unwrap());
+    }
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            unpublished_label,
+            StreamViewType::NewImage,
+            Some("owner-b"),
+        )
+        .await
+        .unwrap();
+    for sid in shard_ids(unpublished_label) {
+        assert!(
+            cat.get(&keys::stream_shard(&sid)).await.unwrap().is_some(),
+            "shard row {sid} owned by another creator must stay"
+        );
+    }
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            unpublished_label,
+            StreamViewType::NewImage,
+            Some("owner-a"),
+        )
+        .await
+        .unwrap();
+    for sid in shard_ids(unpublished_label) {
+        assert!(
+            cat.get(&keys::stream_shard(&sid)).await.unwrap().is_none(),
+            "shard row {sid} of the unpublished label must be deleted"
+        );
+    }
+}
+
+/// Concurrent enables of one table: exactly one publishes its stream, the
+/// published stream has its four shard rows, takes records, and no shard row
+/// of a label that was not published is left behind.
+#[tokio::test]
+async fn test_concurrent_stream_enables_leave_one_stream_with_all_of_its_shard_rows() {
+    use extenddb_storage_bigtable::catalog::Catalog;
+    use extenddb_storage_bigtable::streams::load_table_shards;
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    for round in 0..4 {
+        let tbl = unique_name("tbl_enable_race");
+        ctx.engine
+            .create_table(&ctx.account_id, hash_only_table(&tbl))
+            .await
+            .unwrap();
+        let mut calls = Vec::new();
+        for _ in 0..8 {
+            let engine = ctx.engine.clone();
+            let account_id = ctx.account_id.clone();
+            let input = enable_stream_input(&tbl, "NEW_IMAGE");
+            calls.push(tokio::spawn(async move {
+                engine.update_table(&account_id, input).await
+            }));
+        }
+        let mut enabled = 0;
+        for call in calls {
+            match call.await.unwrap() {
+                Ok(_) => enabled += 1,
+                Err(StorageError::Validation(_) | StorageError::Transient(_)) => {}
+                Err(other) => panic!("round {round}: unexpected enable error: {other:?}"),
+            }
+        }
+        assert_eq!(
+            enabled, 1,
+            "round {round}: exactly one enable publishes its stream"
+        );
+
+        let desc = ctx
+            .engine
+            .describe_table(
+                &ctx.account_id,
+                DescribeTableInput {
+                    table_name: tbl.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let label = desc.latest_stream_label.clone().unwrap();
+        let arn = desc.latest_stream_arn.clone().unwrap();
+        let cat = Catalog::new(ctx.engine.catalog_client_ref());
+        let shards = load_table_shards(&cat, &desc.table_id).await.unwrap();
+        let expected: BTreeSet<String> = (0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM)
+            .map(|idx| {
+                extenddb_storage::stream_lineage::shard_id(
+                    &desc.table_id,
+                    &label,
+                    StreamViewType::NewImage,
+                    idx,
+                )
+                .unwrap()
+            })
+            .collect();
+        let found: BTreeSet<String> = shards.iter().map(|s| s.shard_id.clone()).collect();
+        assert_eq!(
+            found, expected,
+            "round {round}: the table has exactly the four shard rows of the published label"
+        );
+
+        // Every shard of the published stream takes a record.
+        let ki = ctx
+            .engine
+            .table_key_info(&ctx.account_id, &tbl)
+            .await
+            .unwrap();
+        let cap = StreamCapture {
+            view_type: StreamViewType::NewImage,
+            user_identity: None,
+            region: Arc::from("us-east-1"),
+        };
+        for i in 0..24 {
+            ctx.engine
+                .put_item(
+                    &ki,
+                    s_item(&[("pk", &format!("k{i}"))]),
+                    false,
+                    None,
+                    &ExpressionMaps::default(),
+                    Some(&cap),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: captured write {i} failed: {e:?}"));
+        }
+        let sdesc = ctx
+            .engine
+            .describe_stream(
+                &ctx.account_id,
+                &DescribeStreamInput {
+                    stream_arn: arn.clone(),
+                    limit: None,
+                    exclusive_start_shard_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all_stream_records(&ctx.engine, &ctx.account_id, &arn, &sdesc)
+                .await
+                .len(),
+            24
+        );
+    }
+}
+
+/// An enable whose prepared label cannot be published ends its CAS unchanged
+/// and starts again: here a disable commits between the enable's first read
+/// (which saw an enabled stream and prepared nothing) and its CAS.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_stream_enable_starts_again_when_its_label_was_not_prepared() {
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+    use std::sync::atomic::Ordering;
+
+    let Some((_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_enable_retry");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::KeysOnly),
+    });
+    engine_clean.create_table(&acct, create).await.unwrap();
+
+    // Let the enable's first `table_meta` read pass and hold its second one
+    // (the read inside the CAS) while a disable commits.
+    proxy
+        .table_meta_pass_before_delay
+        .store(1, Ordering::SeqCst);
+    proxy.table_meta_delay_ms.store(900, Ordering::SeqCst);
+    let ep = engine_proxy.clone();
+    let acct_e = acct.clone();
+    let input = enable_stream_input(&tbl, "NEW_IMAGE");
+    let enable = tokio::spawn(async move { ep.update_table(&acct_e, input).await });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let disable: extenddb_core::types::UpdateTableInput = serde_json::from_value(
+        serde_json::json!({ "TableName": tbl, "StreamSpecification": { "StreamEnabled": false } }),
+    )
+    .unwrap();
+    engine_clean.update_table(&acct, disable).await.unwrap();
+
+    let desc = enable
+        .await
+        .unwrap()
+        .expect("the enable succeeds after starting again");
+    assert_eq!(
+        engine_proxy.debug_stream_enable_retries(),
+        1,
+        "the first CAS ended unchanged because no shard rows existed for a label"
+    );
+    assert_eq!(
+        desc.stream_specification.as_ref().unwrap().stream_view_type,
+        Some(StreamViewType::NewImage)
+    );
+    let label = desc.latest_stream_label.clone().unwrap();
+    let cat = Catalog::new(engine_clean.catalog_client_ref());
+    for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
+        let sid = extenddb_storage::stream_lineage::shard_id(
+            &desc.table_id,
+            &label,
+            StreamViewType::NewImage,
+            idx,
+        )
+        .unwrap();
+        assert!(
+            cat.get(&keys::stream_shard(&sid)).await.unwrap().is_some(),
+            "shard row {sid} of the published label exists"
+        );
+    }
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let cap = StreamCapture {
+        view_type: StreamViewType::NewImage,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    engine_clean
+        .put_item(
+            &ki,
+            s_item(&[("pk", "after_retry")]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            Some(&cap),
+        )
+        .await
+        .expect("a captured write to the new stream succeeds");
+}
+
+/// When another holder has the index build lease, UpdateTable answers with the
+/// CREATING description and leaves the build to that holder.
+#[tokio::test]
+async fn test_update_table_answers_creating_when_the_build_lease_is_held_elsewhere() {
+    use extenddb_core::types::{CreateGsiAction, GlobalSecondaryIndexUpdate, UpdateTableInput};
+    use extenddb_storage_bigtable::catalog::Catalog;
+    use extenddb_storage_bigtable::gsi_worker;
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_build_lease");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    for i in 0..3 {
+        ctx.engine
+            .put_item(
+                &ki,
+                s_item(&[("pk", &format!("p{i}")), ("gsi_pk", "grp")]),
+                false,
+                None,
+                &ExpressionMaps::default(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Another holder takes the build lease of the index before UpdateTable asks for it.
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    let lock_name = gsi_worker::gsi_build_lock_name(&ki.table_id, "gsi_idx");
+    assert!(
+        cat.try_lock(&lock_name, "other-holder", Duration::from_secs(120))
+            .await
+            .unwrap()
+    );
+
+    let started = std::time::Instant::now();
+    let desc = ctx
+        .engine
+        .update_table(
+            &ctx.account_id,
+            UpdateTableInput {
+                table_name: tbl.clone(),
+                billing_mode: None,
+                table_throughput_mode: None,
+                provisioned_throughput: None,
+                deletion_protection_enabled: None,
+                global_secondary_index_updates: Some(vec![GlobalSecondaryIndexUpdate {
+                    create: Some(CreateGsiAction {
+                        index_name: "gsi_idx".to_string(),
+                        key_schema: vec![KeySchemaElement {
+                            attribute_name: "gsi_pk".to_string(),
+                            key_type: KeyType::Hash,
+                        }],
+                        projection: Projection {
+                            projection_type: ProjectionType::All,
+                            non_key_attributes: None,
+                        },
+                        provisioned_throughput: None,
+                        warm_throughput: None,
+                    }),
+                    update: None,
+                    delete: None,
+                }]),
+                attribute_definitions: Some(vec![AttributeDefinition {
+                    attribute_name: "gsi_pk".to_string(),
+                    attribute_type: ScalarAttributeType::S,
+                }]),
+                stream_specification: None,
+                table_class: None,
+                on_demand_throughput: None,
+                vector_index_updates: None,
+                warm_throughput: None,
+                sse_specification: None,
+            },
+        )
+        .await
+        .expect("the index is committed as CREATING, so the call answers its description");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the call must not wait out the lease: {:?}",
+        started.elapsed()
+    );
+    let status = |d: &extenddb_core::types::TableDescription| {
+        d.global_secondary_indexes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|g| g.index_name == "gsi_idx")
+            .map(|g| g.index_status.clone())
+    };
+    assert_eq!(status(&desc).as_deref(), Some("CREATING"));
+
+    // The lease holder (here: the worker, once the lease is free) builds the index.
+    cat.release_lock(&lock_name, "other-holder").await.unwrap();
+    gsi_worker::sweep_once(&ctx.engine).await.unwrap();
+    let built = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&built).as_deref(), Some("ACTIVE"));
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    assert_eq!(gsi_idx_matches(&ctx.engine, &ki, "grp").await, 3);
+}
+
+/// GetRecords and the AT_TIMESTAMP scan return a record of an open shard only
+/// once the shard's cursor covers it: a record in a slot that its writer has
+/// claimed but not committed is not part of the stream yet.
+#[tokio::test]
+async fn test_open_shard_reads_stop_at_the_cursor_of_the_shard_row() {
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+    use extenddb_storage_bigtable::streams::{
+        ShardMeta, first_sequence_number_at_or_after, latest_sequence_for_shard,
+        slot_sequence_number,
+    };
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_open_shard_cursor");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::NewImage),
+    });
+    ctx.engine
+        .create_table(&ctx.account_id, create)
+        .await
+        .unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let cap = StreamCapture {
+        view_type: StreamViewType::NewImage,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    // Two writes to one partition key land in one shard.
+    for v in ["a", "b"] {
+        ctx.engine
+            .put_item(
+                &ki,
+                s_item(&[("pk", "same"), ("val", v)]),
+                false,
+                None,
+                &ExpressionMaps::default(),
+                Some(&cap),
+            )
+            .await
+            .unwrap();
+    }
+    let arn = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .latest_stream_arn
+        .unwrap();
+    let sdesc = ctx
+        .engine
+        .describe_stream(
+            &ctx.account_id,
+            &DescribeStreamInput {
+                stream_arn: arn.clone(),
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut shard_id = None;
+    for s in &sdesc.shards {
+        let (recs, _) = ctx
+            .engine
+            .get_stream_records(&ctx.account_id, &arn, &s.shard_id, None, 100)
+            .await
+            .unwrap();
+        if !recs.is_empty() {
+            assert_eq!(recs.len(), 2);
+            shard_id = Some(s.shard_id.clone());
+        }
+    }
+    let shard_id = shard_id.expect("the shard that holds both records");
+
+    // A writer claims the next slot with its record and has not advanced the cursor yet.
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    let meta: ShardMeta = serde_json::from_value(
+        cat.get(&keys::stream_shard(&shard_id))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta.next_seq_num, 3);
+    assert_eq!(
+        meta.readable_upper_sequence().as_deref(),
+        Some(slot_sequence_number(&shard_id, 2).as_str())
+    );
+    let claimed_seq = slot_sequence_number(&shard_id, 3);
+    let mut claimed = extenddb_storage_bigtable::streams::build_record(
+        Some(&StreamSpecification {
+            stream_enabled: true,
+            stream_view_type: Some(StreamViewType::NewImage),
+        }),
+        Some(&cap),
+        &ki.key_schema,
+        None,
+        Some(&s_item(&[("pk", "same"), ("val", "claimed")])),
+        &claimed_seq,
+        "us-east-1",
+    )
+    .unwrap();
+    claimed.dynamodb.sequence_number.clone_from(&claimed_seq);
+    assert!(
+        cat.put_if_absent(
+            &keys::stream_record(&shard_id, &claimed_seq),
+            &serde_json::to_value(&claimed).unwrap()
+        )
+        .await
+        .unwrap()
+    );
+
+    let (visible, next_after) = ctx
+        .engine
+        .get_stream_records(&ctx.account_id, &arn, &shard_id, None, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible.len(),
+        2,
+        "the claimed slot is above the cursor and must not be returned"
+    );
+    assert_eq!(
+        next_after.as_deref(),
+        Some(slot_sequence_number(&shard_id, 2).as_str())
+    );
+    let (after_cursor, _) = ctx
+        .engine
+        .get_stream_records(
+            &ctx.account_id,
+            &arn,
+            &shard_id,
+            Some(&slot_sequence_number(&shard_id, 2)),
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(after_cursor.is_empty());
+    // The AT_TIMESTAMP scan stops at the cursor too: only the claimed record
+    // is at or after a time later than the two committed ones.
+    let later_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 3_600_000;
+    assert_eq!(
+        first_sequence_number_at_or_after(&cat, &shard_id, later_ms)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Once the cursor covers the slot (here through the tail probe that a
+    // LATEST iterator runs), the record is part of the stream.
+    assert_eq!(
+        latest_sequence_for_shard(&cat, &shard_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(claimed_seq.as_str())
+    );
+    let (visible, _) = ctx
+        .engine
+        .get_stream_records(&ctx.account_id, &arn, &shard_id, None, 100)
+        .await
+        .unwrap();
+    assert_eq!(visible.len(), 3);
+    assert_eq!(visible[2].dynamodb.sequence_number, claimed_seq);
+}
+
+/// An LSI read rolls the transaction log forward only for a table with
+/// deferred index work (or on the table's first LSI read after a start); an
+/// LSI read of a table without deferred work sends nothing to the log.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_lsi_reads_roll_the_log_forward_only_for_a_table_with_deferred_work() {
+    use extenddb_core::types::LsiInput;
+    use std::sync::atomic::Ordering;
+
+    let Some((client, engine_clean, engine, proxy, acct)) = setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_lsi_deferred");
+    engine_clean
+        .create_table(
+            &acct,
+            CreateTableInput {
+                table_name: tbl.clone(),
+                key_schema: vec![
+                    KeySchemaElement {
+                        attribute_name: "pk".into(),
+                        key_type: KeyType::Hash,
+                    },
+                    KeySchemaElement {
+                        attribute_name: "sk".into(),
+                        key_type: KeyType::Range,
+                    },
+                ],
+                attribute_definitions: vec![
+                    AttributeDefinition {
+                        attribute_name: "pk".into(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "sk".into(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "grp".into(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                ],
+                local_secondary_indexes: Some(vec![LsiInput {
+                    index_name: "by_grp".into(),
+                    key_schema: vec![
+                        KeySchemaElement {
+                            attribute_name: "pk".into(),
+                            key_type: KeyType::Hash,
+                        },
+                        KeySchemaElement {
+                            attribute_name: "grp".into(),
+                            key_type: KeyType::Range,
+                        },
+                    ],
+                    projection: Projection {
+                        projection_type: ProjectionType::All,
+                        non_key_attributes: None,
+                    },
+                }]),
+                billing_mode: Some(BillingMode::PayPerRequest),
+                deletion_protection_enabled: Some(false),
+                ..CreateTableInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine_clean
+        .update_ttl(&acct, &tbl, "expires_at", true)
+        .await
+        .unwrap();
+    engine_clean
+        .create_ttl_index(&acct, &tbl, "expires_at")
+        .await
+        .unwrap();
+    let ki = engine.table_key_info(&acct, &tbl).await.unwrap();
+    let data_table = engine.data_table_for(&ki).await.unwrap();
+    let far_future = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3_600)
+        .to_string();
+    let item = |grp: &str, expires: &str| {
+        let mut it = s_item(&[("pk", "p1"), ("sk", "s1"), ("grp", grp)]);
+        it.insert("expires_at".into(), AttributeValue::N(expires.to_owned()));
+        it
+    };
+    engine
+        .put_item(
+            &ki,
+            item("g_old", &far_future),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let lsi_groups = || {
+        let engine = engine.clone();
+        let ki = ki.clone();
+        async move {
+            let kc = parse_kc("pk = :p");
+            let mut maps = ExpressionMaps::default();
+            maps.values
+                .insert("p".into(), AttributeValue::S("p1".into()));
+            let (rows, _) = engine
+                .query(&ki, &kc, &maps, true, None, None, Some("by_grp"))
+                .await
+                .expect("LSI query");
+            rows.iter()
+                .filter_map(|r| match r.get("grp") {
+                    Some(AttributeValue::S(g)) => Some(g.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // The first LSI read after a start settles what an earlier process may have left.
+    assert!(engine.debug_lsi_roll_forward_needed(&data_table));
+    assert_eq!(lsi_groups().await, vec!["g_old".to_owned()]);
+    assert!(!engine.debug_lsi_roll_forward_needed(&data_table));
+
+    // Without deferred work, LSI Query and Scan send nothing to the transaction log.
+    proxy.txn_log_requests.store(0, Ordering::SeqCst);
+    assert_eq!(lsi_groups().await, vec!["g_old".to_owned()]);
+    let (scanned, _) = engine
+        .scan(&ki, None, None, None, None, Some("by_grp"))
+        .await
+        .unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(
+        proxy.txn_log_requests.load(Ordering::SeqCst),
+        0,
+        "an LSI read of a table without deferred work must not read the transaction log"
+    );
+
+    // A write whose side effects were not all applied inline marks the table.
+    engine.debug_fail_next_ttl_index_write();
+    engine
+        .put_item(
+            &ki,
+            item("g_new", &far_future),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .expect("the write commits; its TTL index change is deferred");
+    assert!(engine.debug_lsi_roll_forward_needed(&data_table));
+    assert_eq!(
+        lsi_groups().await,
+        vec!["g_new".to_owned()],
+        "the LSI read sees the acknowledged write"
+    );
+    assert!(
+        proxy.txn_log_requests.load(Ordering::SeqCst) > 0,
+        "the deferred table's entries were rolled forward by the read"
+    );
+    assert!(!engine.debug_lsi_roll_forward_needed(&data_table));
+    assert!(txn_log_row_keys(&client, "pre-").await.is_empty());
+}
+
+/// A cached table description is served for 1 s counted from the START of the
+/// catalog read that produced it, not from the moment the read returned.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_table_description_age_counts_from_the_start_of_its_catalog_read() {
+    use std::sync::atomic::Ordering;
+
+    let Some((_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_meta_age");
+    engine_clean
+        .create_table(&acct, hash_only_table(&tbl))
+        .await
+        .unwrap();
+
+    // The catalog read that fills the cache takes 400 ms.
+    proxy.table_meta_delay_ms.store(400, Ordering::SeqCst);
+    let age_after_slow_read = engine_proxy
+        .debug_table_meta_read_age(&acct, &tbl)
+        .await
+        .unwrap();
+    assert!(
+        age_after_slow_read >= Duration::from_millis(380),
+        "the age includes the duration of the catalog read: {age_after_slow_read:?}"
+    );
+    let cached_age = engine_proxy
+        .debug_table_meta_read_age(&acct, &tbl)
+        .await
+        .unwrap();
+    assert!(
+        cached_age >= age_after_slow_read,
+        "the same entry is served: {cached_age:?}"
+    );
+
+    // 0.7 s later the read started 1.1 s ago (it returned only 0.7 s ago): the
+    // entry is no longer served and a fresh read answers.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let age_after_expiry = engine_proxy
+        .debug_table_meta_read_age(&acct, &tbl)
+        .await
+        .unwrap();
+    assert!(
+        age_after_expiry < Duration::from_millis(300),
+        "a description whose read started more than 1 s ago must be read again: {age_after_expiry:?}"
+    );
+}
+
+/// The commit CAS of a fenced write is applied but every answer is lost. The
+/// write is committed, so it is rolled forward and answers success; it is not
+/// rolled back while readers could roll it forward.
+#[tokio::test]
+async fn test_commit_whose_answer_is_lost_is_rolled_forward_and_answers_success() {
+    use std::sync::atomic::Ordering;
+
+    let Some((_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_lost_commit");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::NewImage),
+    });
+    engine_clean.create_table(&acct, create).await.unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let key = s_item(&[("pk", "fenced")]);
+    let _ = engine_proxy.get_item(&ki, &key).await.unwrap();
+    let cap = StreamCapture {
+        view_type: StreamViewType::NewImage,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    let marker = String::from_utf8(GOAWAY_AFTER_APPLY_MARKER.to_vec()).unwrap();
+
+    // Every attempt of the commit CAS reaches the emulator and loses its answer.
+    proxy
+        .goaway_after_txn_commit_budget
+        .store(6, Ordering::SeqCst);
+    let res = engine_proxy
+        .put_item(
+            &ki,
+            s_item(&[("pk", "fenced"), ("tag", marker.as_str())]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            Some(&cap),
+        )
+        .await;
+    assert_eq!(
+        proxy.goaway_after_txn_commit_budget.load(Ordering::SeqCst),
+        0,
+        "all six attempts of the commit CAS lost their answer"
+    );
+    assert!(
+        res.is_ok(),
+        "the commit was applied, so the write must answer success: {res:?}"
+    );
+    assert!(engine_clean.get_item(&ki, &key).await.unwrap().is_some());
+
+    let arn = engine_clean
+        .describe_table(
+            &acct,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .latest_stream_arn
+        .unwrap();
+    let sdesc = engine_clean
+        .describe_stream(
+            &acct,
+            &DescribeStreamInput {
+                stream_arn: arn.clone(),
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_all_stream_records(&engine_clean, &acct, &arn, &sdesc)
+            .await
+            .len(),
+        1,
+        "the committed write produced exactly one stream record"
     );
 }

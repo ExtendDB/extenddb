@@ -219,7 +219,7 @@ async fn recover_creating_gsi(
     promote_creating_gsi_to_active(engine, acct_id, table_name, gsi).await
 }
 
-async fn ensure_gsi_shadow_table(
+pub(crate) async fn ensure_gsi_shadow_table(
     engine: &BigtableEngine,
     data_table: &str,
     index_name: &str,
@@ -289,7 +289,7 @@ pub(crate) async fn reconcile_table_gsi(
     if token.is_cancelled() {
         return Err(StorageError::Transient("GSI build lease cancelled".into()));
     }
-    engine
+    let _ = engine
         .roll_forward_committed_txns_for_table(data_table)
         .await?;
     reconcile_gsi_shadow_to_base(engine, base_key_info, data_table, gsi, token).await?;

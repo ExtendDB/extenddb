@@ -45,7 +45,7 @@ use uuid::Uuid;
 
 use crate::catalog::{Catalog, CatalogJsonAction, keys};
 use crate::data::admin::{AdminClient, AdminError};
-use crate::data::client::{BigtableClient, map_bigtable_err};
+use crate::data::client::{BigtableClient, CHECK_AND_MUTATE_MAX_DURATION, map_bigtable_err};
 use crate::data::encoding::ttl_key::{
     TOMBSTONE_GC_QUALIFIER, TTL_INDEX_TABLE, encode_tombstone_gc_key, encode_tombstone_gc_value,
     encode_ttl_key, encode_ttl_value,
@@ -68,18 +68,43 @@ const TTL_BACKFILL_SCAN_BATCH: i64 = 200;
 const TTL_BACKFILL_LEASE: Duration = Duration::from_mins(1);
 const GSI_BUILD_LEASE: Duration = Duration::from_mins(1);
 
-/// Metadata cache TTL kept tight (`1 s`) so online GSI builds and TTL `ENABLING`
-/// backfills only need a `1.35 s` visibility fence across nodes.
+/// Longest time a cached table description is served, counted from the moment
+/// its `table_meta` catalog read STARTED (not from the cache insert, which
+/// happens only after the read returns). Kept tight (`1 s`) so online GSI
+/// builds and TTL `ENABLING` backfills only need a `1.35 s` visibility fence.
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(1);
 
-/// Writers whose elapsed duration since reading `table_meta` exceeds
-/// `FAST_WRITE_BUDGET` re-check uncached `table_meta` after committing and
-/// self-repair any newly `CREATING`/`ACTIVE` GSI or `ENABLING`/`ENABLED` TTL.
+/// Time a write may take on top of the age of the description it used.
 const FAST_WRITE_BUDGET: Duration = Duration::from_millis(250);
 
-/// Fence duration (`METADATA_CACHE_TTL + FAST_WRITE_BUDGET + 100 ms`) waited
-/// after publishing `CREATING` (GSI) or `ENABLING` (TTL) before scanning base rows.
+/// A write is "fast" while less than this has elapsed since the `table_meta`
+/// read that produced its description started. A write that commits later
+/// re-checks uncached `table_meta` after committing and self-repairs any newly
+/// `CREATING`/`ACTIVE` GSI or `ENABLING`/`ENABLED` TTL.
+///
+/// A description without a new index was read before the index was published,
+/// so a fast write commits less than `SCHEMA_STALENESS_BUDGET` after the
+/// publishing commit, whatever the catalog read itself took.
+const SCHEMA_STALENESS_BUDGET: Duration = Duration::from_millis(1_250);
+
+/// Fence duration (`SCHEMA_STALENESS_BUDGET + 100 ms`) waited after publishing
+/// `CREATING` (GSI) or `ENABLING` (TTL) before scanning base rows.
 const SCHEMA_VISIBILITY_FENCE: Duration = Duration::from_millis(1_350);
+
+// The budget is the cache age limit plus the write budget, and the fence must
+// outlast every fast write that used a pre-publish description.
+const _: () = assert!(
+    SCHEMA_STALENESS_BUDGET.as_millis()
+        == METADATA_CACHE_TTL.as_millis() + FAST_WRITE_BUDGET.as_millis()
+);
+const _: () = assert!(SCHEMA_VISIBILITY_FENCE.as_millis() > SCHEMA_STALENESS_BUDGET.as_millis());
+
+/// How long the sweeper keeps a recovery entry staged before a base-row CAS
+/// while the row does not carry that write. The CAS has an answer within
+/// `CHECK_AND_MUTATE_MAX_DURATION`; after the grace the write can no longer
+/// apply and the entry is settled or dropped.
+const PREWRITTEN_RECORD_GRACE: Duration =
+    Duration::from_secs(CHECK_AND_MUTATE_MAX_DURATION.as_secs() + 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IntentBlockState {
@@ -105,9 +130,32 @@ enum PendingStreamOp {
         label: String,
         view: StreamViewType,
         label_to_close_prior: Option<String>,
-        used_precreated_shards: bool,
     },
+    /// The label whose shard rows this call created can no longer be
+    /// published (the table's stream state changed since the call read it).
+    /// The CAS ends without a change and the call starts again, so that it
+    /// creates the shard rows of a new label before publishing that label.
+    RetryEnable,
 }
+
+/// The shard rows that one `UpdateTable` call created for a stream label
+/// before publishing the label. The call owns all of them: it inserted every
+/// row itself and stamped its `creator` token on each one.
+struct PrecreatedStream {
+    table_id: String,
+    label: String,
+    view: StreamViewType,
+    shard_ids: Vec<String>,
+    creator: Option<String>,
+}
+
+/// How often `UpdateTable` starts again when the stream label it prepared
+/// cannot be published before it answers a retryable error.
+const STREAM_ENABLE_ATTEMPTS: usize = 8;
+
+/// How many labels `UpdateTable` tries when another call holds shard rows of
+/// the label it computed (two enables in the same millisecond).
+const STREAM_LABEL_ATTEMPTS: usize = 16;
 
 struct BuildingGsiGuard<'a> {
     set: &'a std::sync::Mutex<HashSet<(String, String)>>,
@@ -130,9 +178,11 @@ struct ShadowTargetPlan {
     new_entry: Option<(Vec<u8>, Item)>,
 }
 
-/// In-memory retry entry retained when `write_committed_side_effects_guarded`
-/// fails during a multi-second Bigtable outage so `post-*` recovery records are
-/// never dropped before reaching `__extenddb_txn_log__`.
+/// In-memory retry entry for a `post-*` recovery record that the slow-write
+/// schema repair could not write to `__extenddb_txn_log__` at once. A flusher
+/// writes it as soon as the log is reachable again; the entry is lost if the
+/// process stops before that. An ordinary single-item write does not use this
+/// queue: its record is written before its base-row CAS.
 #[derive(Clone)]
 struct PendingSideEffectRecovery {
     recovery_id: String,
@@ -140,6 +190,67 @@ struct PendingSideEffectRecovery {
     base_guard: crate::transact::SideEffectBaseGuard,
     side_muts: Vec<crate::transact::ParticipantMutation>,
     side_ttls: Vec<crate::transact::TxnTtlMutation>,
+}
+
+/// Cached `table_meta` snapshot: `(data_table, description, ttl_attribute)`.
+type TableMeta = (String, TableDescription, Option<String>);
+
+/// A cached [`TableMeta`] together with the instant its catalog read started,
+/// which is the time every staleness budget is counted from.
+#[derive(Clone)]
+struct CachedTableMeta {
+    meta: TableMeta,
+    read_started_at: Instant,
+}
+
+/// Process-local record of which base tables may hold committed work that is
+/// not rolled forward yet, so an LSI read rolls the transaction log forward
+/// only for a table that needs it.
+#[derive(Default)]
+struct LsiRollForwardState {
+    /// Tables with deferred index work, each with the generation of its latest
+    /// mark. A read clears a mark only if the generation it saw before its
+    /// roll-forward is still the current one.
+    deferred: HashMap<String, u64>,
+    /// Tables whose committed log entries were rolled forward at least once
+    /// since this process started. The first LSI read of a table settles what
+    /// an earlier process left behind.
+    verified: HashSet<String>,
+    next_generation: u64,
+}
+
+/// Whether an LSI read has to roll the transaction log forward first.
+enum LsiRollForward {
+    NotNeeded,
+    /// `seen_mark` is the generation of the table's deferred mark at the time
+    /// of the check, if the table is marked.
+    Needed {
+        seen_mark: Option<u64>,
+    },
+}
+
+/// A side-effect recovery entry written before the base-row CAS it belongs to.
+struct StagedSideEffects {
+    recovery_id: String,
+    guard: crate::transact::SideEffectBaseGuard,
+}
+
+/// What the base row says about a side-effect recovery entry's guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseGuardVerdict {
+    /// The base row holds the write the entry belongs to: apply everything.
+    Current,
+    /// The base row moved past the entry's version or was deleted and its
+    /// tombstone reclaimed: apply only version-fenced cleanups (shadow deletes
+    /// and removal of a changed old TTL entry).
+    Superseded,
+    /// The staged write never reached the base row (another write took its
+    /// version, or its in-flight grace expired while the row stayed below it):
+    /// do nothing and drop the entry.
+    NeverApplied,
+    /// The base CAS can still be in flight or a chunked write is in progress
+    /// on the base row: leave the entry in place for a later pass.
+    Unsettled,
 }
 
 type SingleWriteLockKey = (String, Vec<u8>);
@@ -473,16 +584,26 @@ fn derive_txn_id(account_id: &str, token: &str) -> String {
     format!("{hash:x}")
 }
 
+/// Abort a `PENDING` transaction and, only when its coordinator row is known
+/// to be `ABORTED`, clear the placed intents and drop the row.
+///
+/// When the row turns out to be `COMMITTED` (the commit CAS was applied and
+/// its answer lost) or its state cannot be read, nothing is cleared: the
+/// caller rolls a committed transaction forward, and the sweeper settles an
+/// unknown one.
 async fn rollback_pending_txn(
     coord: &crate::transact::TxnCoordinator<'_>,
     txn_id: &str,
     started_at_micros: i64,
     placed_indices: &[usize],
     participants: &[crate::transact::ParticipantRow],
-) {
-    let _ = coord
-        .try_abort_pending(txn_id, started_at_micros, started_at_micros)
+) -> crate::transact::AbortOutcome {
+    let outcome = coord
+        .abort_pending_or_observe(txn_id, started_at_micros)
         .await;
+    if !matches!(outcome, crate::transact::AbortOutcome::Aborted) {
+        return outcome;
+    }
     let mut all_cleared = true;
     for &idx in placed_indices.iter().rev() {
         if let Some(p) = participants.get(idx)
@@ -494,6 +615,7 @@ async fn rollback_pending_txn(
     if all_cleared {
         let _ = coord.drop_matching_start(txn_id, started_at_micros).await;
     }
+    outcome
 }
 
 pub struct BigtableEngine {
@@ -501,13 +623,27 @@ pub struct BigtableEngine {
     client: Arc<BigtableClient>,
     intent_timeout_secs: u64,
     max_item_size_bytes: usize,
-    metadata_cache: Cache<(String, String), (String, TableDescription, Option<String>)>,
+    metadata_cache: Cache<(String, String), CachedTableMeta>,
     table_id_cache: Cache<String, (String, String)>,
     single_write_locks: std::sync::Mutex<SingleWriteLockMap>,
     building_gsis: std::sync::Mutex<HashSet<(String, String)>>,
     pending_side_effect_recoveries: Arc<std::sync::Mutex<Vec<PendingSideEffectRecovery>>>,
     pending_recovery_task_running: Arc<AtomicBool>,
-    deferred_index_tables: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Which tables an LSI read has to roll forward before it reads (see
+    /// [`LsiRollForwardState`]).
+    lsi_roll_forward: std::sync::Mutex<LsiRollForwardState>,
+    /// Makes the next TTL index write fail once (`debug_fail_next_ttl_index_write`).
+    #[cfg(feature = "test-hooks")]
+    fail_next_ttl_index_write: AtomicBool,
+    /// Where the next single-item write with a staged side-effect entry stops,
+    /// as a process that died there would: `1` after staging the entry, `2`
+    /// after the base-row CAS applied.
+    #[cfg(feature = "test-hooks")]
+    stop_single_write_at: std::sync::atomic::AtomicU8,
+    /// Number of times an `UpdateTable` stream enable started again because
+    /// the label it prepared could not be published.
+    #[cfg(feature = "test-hooks")]
+    stream_enable_retries: std::sync::atomic::AtomicUsize,
     node_id: String,
     region: String,
 }
@@ -567,7 +703,13 @@ impl BigtableEngine {
             building_gsis: std::sync::Mutex::new(HashSet::new()),
             pending_side_effect_recoveries: Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_recovery_task_running: Arc::new(AtomicBool::new(false)),
-            deferred_index_tables: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            lsi_roll_forward: std::sync::Mutex::new(LsiRollForwardState::default()),
+            #[cfg(feature = "test-hooks")]
+            fail_next_ttl_index_write: AtomicBool::new(false),
+            #[cfg(feature = "test-hooks")]
+            stop_single_write_at: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(feature = "test-hooks")]
+            stream_enable_retries: std::sync::atomic::AtomicUsize::new(0),
             node_id,
             region,
         }
@@ -691,6 +833,93 @@ impl BigtableEngine {
 
     pub(crate) fn cat(&self) -> Catalog<'_> {
         Catalog::new(&self.catalog_client)
+    }
+
+    /// Delete the shard rows that this call pre-created for a stream label it
+    /// did not publish.
+    ///
+    /// The table is read again first, and nothing is deleted when its
+    /// `latest_stream_label` is that label: a CAS that failed without a
+    /// definite answer may have published it, and the rows then belong to a
+    /// live stream. When `pre.creator` is set, each row is removed by a
+    /// compare-and-delete on `creator` so a row created by another call stays.
+    /// When the table cannot be read the rows are kept.
+    async fn discard_precreated_stream_shards(&self, meta_key: &str, pre: &PrecreatedStream) {
+        let published = match self.cat().get(meta_key).await {
+            Ok(Some(row)) => match deserialize_table_description_row(&row) {
+                Ok(desc) => {
+                    desc.table_id == pre.table_id
+                        && desc.latest_stream_label.as_deref() == Some(pre.label.as_str())
+                }
+                Err(_) => return,
+            },
+            Ok(None) => false,
+            Err(_) => return,
+        };
+        if published {
+            return;
+        }
+        for sid in &pre.shard_ids {
+            if let Some(creator) = pre.creator.as_deref() {
+                let res = self
+                    .cat()
+                    .mutate_json_cas(&keys::stream_shard(sid), std::convert::identity, |cur| {
+                        let created_here = cur
+                            .as_ref()
+                            .and_then(|v| v.get("creator"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(creator);
+                        Ok((
+                            if created_here {
+                                CatalogJsonAction::Delete
+                            } else {
+                                CatalogJsonAction::NoOp
+                            },
+                            (),
+                        ))
+                    })
+                    .await;
+                if let Err(e) = res {
+                    tracing::warn!(
+                        shard_id = %sid,
+                        error = %e,
+                        "could not remove an unused pre-created stream shard row"
+                    );
+                }
+            } else {
+                let _ = self.cat().delete(&keys::stream_shard(sid)).await;
+            }
+        }
+    }
+
+    /// Delete pre-created GSI shadow tables for indexes that `table_meta` does
+    /// not hold. Reads `table_meta` first so a concurrent call that published
+    /// the same index name, or a CAS whose answer was lost after applying,
+    /// keeps its shadow table.
+    async fn remove_unpublished_shadows(&self, meta_key: &str, shadows: &[(String, String)]) {
+        if shadows.is_empty() {
+            return;
+        }
+        let held: HashSet<String> = match self.cat().get(meta_key).await {
+            Ok(Some(row)) => deserialize_table_description_row(&row)
+                .ok()
+                .and_then(|d| d.global_secondary_indexes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| g.index_name)
+                .collect(),
+            Ok(None) => HashSet::new(),
+            // The table could not be read, so an index may hold the shadow table.
+            Err(_) => return,
+        };
+        let Ok(mut admin) = AdminClient::connect(&self.client).await else {
+            return;
+        };
+        for (index_name, shadow) in shadows {
+            if !held.contains(index_name) {
+                let _ = admin.delete_table(shadow).await;
+            }
+        }
     }
 
     fn table_stream_row(
@@ -909,7 +1138,7 @@ impl BigtableEngine {
         &self,
         account_id: &str,
         table_name: &str,
-    ) -> Result<(String, TableDescription, Option<String>), StorageError> {
+    ) -> Result<TableMeta, StorageError> {
         let row = self
             .cat()
             .get(&keys::table_meta(account_id, table_name))
@@ -941,27 +1170,54 @@ impl BigtableEngine {
         Ok((data_table, desc, ttl_attr))
     }
 
+    /// Read `table_meta` through the cache, returning the snapshot and the
+    /// instant its catalog read started.
+    ///
+    /// An entry is served only while less than [`METADATA_CACHE_TTL`] has
+    /// elapsed since that instant, so the age of a served description never
+    /// includes the duration of the catalog read that filled the cache.
+    async fn table_full_meta_with_read_start(
+        &self,
+        account_id: &str,
+        table_name: &str,
+    ) -> Result<(TableMeta, Instant), StorageError> {
+        let cache_key = (account_id.to_string(), table_name.to_string());
+        if let Some(cached) = self.metadata_cache.get(&cache_key).await
+            && cached.read_started_at.elapsed() < METADATA_CACHE_TTL
+        {
+            return Ok((cached.meta, cached.read_started_at));
+        }
+
+        let read_started_at = Instant::now();
+        let meta = self
+            .table_full_meta_uncached(account_id, table_name)
+            .await?;
+        self.metadata_cache
+            .insert(
+                cache_key,
+                CachedTableMeta {
+                    meta: meta.clone(),
+                    read_started_at,
+                },
+            )
+            .await;
+        Ok((meta, read_started_at))
+    }
+
     async fn table_full_meta_for_raw(
         &self,
         account_id: &str,
         table_name: &str,
-    ) -> Result<(String, TableDescription, Option<String>), StorageError> {
-        let cache_key = (account_id.to_string(), table_name.to_string());
-        if let Some(cached) = self.metadata_cache.get(&cache_key).await {
-            return Ok(cached);
-        }
-
-        let result = self
-            .table_full_meta_uncached(account_id, table_name)
-            .await?;
-        self.metadata_cache.insert(cache_key, result.clone()).await;
-        Ok(result)
+    ) -> Result<TableMeta, StorageError> {
+        self.table_full_meta_with_read_start(account_id, table_name)
+            .await
+            .map(|(meta, _)| meta)
     }
 
     async fn table_full_meta_for(
         &self,
         key_info: &TableKeyInfo,
-    ) -> Result<(String, TableDescription, Option<String>), StorageError> {
+    ) -> Result<TableMeta, StorageError> {
         self.table_full_meta_for_raw(&key_info.account_id, &key_info.table_name)
             .await
     }
@@ -1052,24 +1308,169 @@ impl BigtableEngine {
         .await
     }
 
+    /// Record that `data_table` has committed index work that was not applied
+    /// inline, so the next LSI read rolls the table's log entries forward.
     fn mark_deferred_index_table(&self, data_table: &str) {
-        let mut set = self
-            .deferred_index_tables
+        let mut state = self
+            .lsi_roll_forward
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        set.insert(data_table.to_owned());
+        state.next_generation = state.next_generation.wrapping_add(1);
+        let generation = state.next_generation;
+        state.deferred.insert(data_table.to_owned(), generation);
     }
 
-    async fn ensure_lsi_read_after_write(&self, data_table: &str) {
-        let still_pending = self.flush_pending_side_effect_recoveries().await;
-        let rf_res = self.roll_forward_committed_txns_for_table(data_table).await;
-        if !still_pending.contains(data_table) && rf_res.is_ok() {
-            let mut set = self
-                .deferred_index_tables
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            set.remove(data_table);
+    /// Whether an LSI read of `data_table` has to roll the transaction log
+    /// forward first: the table has deferred index work, a queued recovery
+    /// entry, or was not checked yet since this process started.
+    fn lsi_roll_forward_needed(&self, data_table: &str) -> LsiRollForward {
+        let has_queued_recovery = self
+            .pending_side_effect_recoveries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|entry| crate::sweeper::base_table_family_key(&entry.data_table) == data_table);
+        let state = self
+            .lsi_roll_forward
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seen_mark = state.deferred.get(data_table).copied();
+        if seen_mark.is_some() || has_queued_recovery || !state.verified.contains(data_table) {
+            LsiRollForward::Needed { seen_mark }
+        } else {
+            LsiRollForward::NotNeeded
         }
+    }
+
+    /// Give an LSI read the writes this process acknowledged for `data_table`.
+    ///
+    /// A write answers success once its base row is committed, and its index
+    /// rows normally exist by then. Only when applying them was deferred does
+    /// the transaction log still hold work for the table, and only then (or on
+    /// the table's first LSI read after a start) is the log read here. An LSI
+    /// read of a table with no deferred work reads nothing from the log, so
+    /// its cost does not depend on the transactions in progress on other
+    /// tables.
+    async fn ensure_lsi_read_after_write(&self, data_table: &str) {
+        let LsiRollForward::Needed { seen_mark } = self.lsi_roll_forward_needed(data_table) else {
+            return;
+        };
+        let still_pending = self.flush_pending_side_effect_recoveries().await;
+        let settled = self.roll_forward_committed_txns_for_table(data_table).await;
+        if still_pending.contains(data_table) || !matches!(settled, Ok(true)) {
+            return;
+        }
+        let mut state = self
+            .lsi_roll_forward
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.deferred.get(data_table).copied() == seen_mark {
+            state.deferred.remove(data_table);
+        }
+        state.verified.insert(data_table.to_owned());
+    }
+
+    /// `true` when an LSI read of `data_table` would roll the transaction log
+    /// forward before reading.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn debug_lsi_roll_forward_needed(&self, data_table: &str) -> bool {
+        matches!(
+            self.lsi_roll_forward_needed(data_table),
+            LsiRollForward::Needed { .. }
+        )
+    }
+
+    /// Make the next TTL index write of this engine fail once with a
+    /// transient error, after the base row is committed.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn debug_fail_next_ttl_index_write(&self) {
+        self.fail_next_ttl_index_write.store(true, Ordering::SeqCst);
+    }
+
+    /// Make the next single-item write that stages a side-effect entry stop
+    /// right after staging it, before the base-row CAS, with a transient error.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn debug_stop_next_single_write_after_staging(&self) {
+        self.stop_single_write_at.store(1, Ordering::SeqCst);
+    }
+
+    /// Make the next single-item write that stages a side-effect entry stop
+    /// right after its base-row CAS applied: it answers success without
+    /// applying its side effects or deleting the entry.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn debug_stop_next_single_write_after_cas(&self) {
+        self.stop_single_write_at.store(2, Ordering::SeqCst);
+    }
+
+    /// Number of times an `UpdateTable` stream enable started again because
+    /// the label it prepared could not be published.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn debug_stream_enable_retries(&self) -> usize {
+        self.stream_enable_retries.load(Ordering::SeqCst)
+    }
+
+    /// Age of the `table_meta` snapshot that a request for this table is
+    /// served now, counted from the start of the catalog read that produced it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the table does not exist or the catalog read fails.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn debug_table_meta_read_age(
+        &self,
+        account_id: &str,
+        table_name: &str,
+    ) -> Result<Duration, StorageError> {
+        let (_, read_started_at) = self
+            .table_full_meta_with_read_start(account_id, table_name)
+            .await?;
+        Ok(read_started_at.elapsed())
+    }
+
+    /// Run the cleanup of the shard rows that an `UpdateTable` call
+    /// pre-created for `label` and did not publish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the table does not exist or a shard id cannot be built.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn debug_discard_precreated_stream_shards(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        label: &str,
+        view: StreamViewType,
+        creator: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let (_, desc, _) = self
+            .table_full_meta_uncached(account_id, table_name)
+            .await?;
+        let mut shard_ids = Vec::new();
+        for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
+            shard_ids.push(extenddb_storage::stream_lineage::shard_id(
+                &desc.table_id,
+                label,
+                view,
+                idx,
+            )?);
+        }
+        let pre = PrecreatedStream {
+            table_id: desc.table_id,
+            label: label.to_owned(),
+            view,
+            shard_ids,
+            creator: creator.map(str::to_owned),
+        };
+        self.discard_precreated_stream_shards(&keys::table_meta(account_id, table_name), &pre)
+            .await;
+        Ok(())
     }
 
     /// Flush any queued in-memory `post-*` side-effect recovery records into
@@ -1085,8 +1486,8 @@ impl BigtableEngine {
     }
 
     /// Time budget for inline post-commit side effects (`< intent_timeout_secs`
-    /// grace window so a stalled inline shadow/TTL write persists a `post-*`
-    /// recovery record in `__extenddb_txn_log__` before tombstone GC can run).
+    /// grace window so a stalled inline shadow/TTL write yields cleanly and
+    /// leaves its recovery entry to `sweeper` before tombstone GC can run).
     #[inline]
     fn inline_side_effect_budget(&self) -> Duration {
         let grace_ms = self.intent_timeout_secs.max(2).saturating_mul(1_000);
@@ -1151,7 +1552,8 @@ impl BigtableEngine {
             return Ok(());
         }
         let fence_micros = now_millis_micros();
-        self.roll_forward_committed_txns_for_table(data_table)
+        let _ = self
+            .roll_forward_committed_txns_for_table(data_table)
             .await?;
 
         let drain_deadline =
@@ -1166,7 +1568,8 @@ impl BigtableEngine {
             if !sleep_or_shutdown(token, Duration::from_millis(50)).await {
                 break;
             }
-            self.roll_forward_committed_txns_for_table(data_table)
+            let _ = self
+                .roll_forward_committed_txns_for_table(data_table)
                 .await?;
         }
         Ok(())
@@ -1269,10 +1672,15 @@ impl BigtableEngine {
 
     /// Roll forward any already-`COMMITTED` coordinator entries in `__extenddb_txn_log__`
     /// touching `data_table` (or its secondary-index shadow tables).
+    ///
+    /// Returns `Ok(true)` when every such entry was settled, and `Ok(false)`
+    /// when a staged side-effect entry was left in place because its writer
+    /// may still be in flight.
     pub(crate) async fn roll_forward_committed_txns_for_table(
         &self,
         data_table: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
+        let mut all_settled = true;
         let _ = self.flush_pending_side_effect_recoveries().await;
         let mut data = self.client.data();
         let txn_log_table = self.client.full_table_name(crate::transact::TXN_LOG_TABLE);
@@ -1341,8 +1749,10 @@ impl BigtableEngine {
                     let touches_ttl = st.ttl_mutations.as_ref().is_some_and(|ts| {
                         ts.iter().any(|t| t.participant.data_table == data_table)
                     });
-                    if touches_part || touches_mut || touches_guard || touches_ttl {
-                        self.roll_forward(tid, &st).await?;
+                    if (touches_part || touches_mut || touches_guard || touches_ttl)
+                        && !self.roll_forward_settling(tid, &st).await?
+                    {
+                        all_settled = false;
                     }
                 }
             }
@@ -1356,7 +1766,7 @@ impl BigtableEngine {
                 break;
             }
         }
-        Ok(())
+        Ok(all_settled)
     }
 
     async fn resolve_blocking_intents(
@@ -1646,6 +2056,12 @@ impl BigtableEngine {
         if old_exp.is_none() && new_exp.is_none() {
             return Ok(());
         }
+        #[cfg(feature = "test-hooks")]
+        if self.fail_next_ttl_index_write.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::Transient(
+                "injected TTL index write fault".to_owned(),
+            ));
+        }
         let key_source = new_item
             .or(existing)
             .ok_or_else(|| StorageError::Internal("maintain_ttl_index missing item key".into()))?;
@@ -1664,14 +2080,11 @@ impl BigtableEngine {
         .await
     }
 
-    /// Persist a `COMMITTED` side-effect recovery record into `__extenddb_txn_log__`
-    /// if post-`put_cas`/`delete_cas` shadow or TTL mutations hit an unrecovered
-    /// transient failure, retaining an in-memory retry entry if Bigtable itself is
-    /// unreachable across the immediate write attempt.
-    // Justification: post-commit recovery needs the table identity, base row key, shadow plans, TTL metadata, and old/new images.
+    /// The shadow-index and TTL-index mutations that a base-row write at
+    /// `new_version` implies, in the form a side-effect recovery entry stores.
+    // Justification: the side effects depend on the table identity, base row key, shadow plans, TTL attribute, and old/new images.
     #[allow(clippy::too_many_arguments)]
-    async fn persist_side_effect_recovery_on_failure(
-        &self,
+    fn side_effect_mutations(
         key_info: &TableKeyInfo,
         data_table: &str,
         base_row_key: &[u8],
@@ -1680,6 +2093,9 @@ impl BigtableEngine {
         existing: Option<&Item>,
         new_item: Option<&Item>,
         new_version: u64,
+    ) -> (
+        Vec<crate::transact::ParticipantMutation>,
+        Vec<crate::transact::TxnTtlMutation>,
     ) {
         let mut side_muts = Vec::new();
         Self::shadow_plans_to_participant_mutations(shadow_plans, new_version, &mut side_muts);
@@ -1702,6 +2118,222 @@ impl BigtableEngine {
                 });
             }
         }
+        (side_muts, side_ttls)
+    }
+
+    /// Write the recovery entry for a single-item write's index and TTL side
+    /// effects BEFORE its base-row CAS, and return it, or `None` when the
+    /// write has no side effect.
+    ///
+    /// A process that stops at any point after the CAS then leaves the entry
+    /// for the sweeper, which applies it once the base row holds the staged
+    /// write (`new_version` and, for a put, the digest of `new_item`). When
+    /// the CAS is never applied, the base row never shows the staged write and
+    /// the sweeper drops the entry after the in-flight grace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the entry cannot be written. Nothing has
+    /// been applied at that point, so the write fails as a whole.
+    // Justification: staging needs the table identity, base row key, shadow plans, TTL attribute, old/new images, and the version the CAS will write.
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_side_effect_recovery(
+        &self,
+        key_info: &TableKeyInfo,
+        data_table: &str,
+        base_row_key: &[u8],
+        shadow_plans: &[ShadowTargetPlan],
+        ttl_attr: Option<&str>,
+        existing: Option<&Item>,
+        new_item: Option<&Item>,
+        new_version: u64,
+    ) -> Result<Option<StagedSideEffects>, StorageError> {
+        let (side_muts, side_ttls) = Self::side_effect_mutations(
+            key_info,
+            data_table,
+            base_row_key,
+            shadow_plans,
+            ttl_attr,
+            existing,
+            new_item,
+            new_version,
+        );
+        if side_muts.is_empty() && side_ttls.is_empty() {
+            return Ok(None);
+        }
+        let guard = crate::transact::SideEffectBaseGuard {
+            participant: crate::transact::ParticipantRow {
+                data_table: data_table.to_owned(),
+                row_key: base_row_key.to_vec(),
+            },
+            base_version: new_version,
+            staged: true,
+            base_item_digest: new_item
+                .map(crate::transact::item_image_digest)
+                .transpose()?,
+        };
+        let recovery_id = format!("pre-{}", Uuid::new_v4().simple());
+        let coord = crate::transact::TxnCoordinator::new(
+            &self.client,
+            Duration::from_secs(self.intent_timeout_secs.max(1)),
+        );
+        coord
+            .write_committed_side_effects_guarded(
+                &recovery_id,
+                Some(&guard),
+                &side_muts,
+                &side_ttls,
+            )
+            .await?;
+        Ok(Some(StagedSideEffects { recovery_id, guard }))
+    }
+
+    /// Delete a staged recovery entry: its side effects were applied, or its
+    /// base-row CAS was refused. Best effort: an entry that survives is
+    /// settled by the sweeper from the state of the base row.
+    async fn discard_staged_side_effects(&self, staged: &StagedSideEffects) {
+        let coord = crate::transact::TxnCoordinator::new(
+            &self.client,
+            Duration::from_secs(self.intent_timeout_secs.max(1)),
+        );
+        if let Err(e) = coord.drop(&staged.recovery_id).await {
+            tracing::debug!(
+                recovery_id = %staged.recovery_id,
+                error = %e,
+                "staged side-effect recovery entry not deleted; the sweeper settles it"
+            );
+        }
+    }
+
+    /// Mark a staged recovery entry as belonging to an applied base-row CAS,
+    /// so the sweeper and LSI reads process it without waiting for the
+    /// in-flight grace. Best effort: an unconfirmed entry is still applied
+    /// once the base row shows the staged write.
+    async fn confirm_staged_side_effects(&self, staged: &StagedSideEffects) {
+        let coord = crate::transact::TxnCoordinator::new(
+            &self.client,
+            Duration::from_secs(self.intent_timeout_secs.max(1)),
+        );
+        let confirmed = crate::transact::SideEffectBaseGuard {
+            staged: false,
+            ..staged.guard.clone()
+        };
+        if let Err(e) = coord
+            .confirm_staged_side_effects(&staged.recovery_id, &confirmed)
+            .await
+        {
+            tracing::debug!(
+                recovery_id = %staged.recovery_id,
+                error = %e,
+                "staged side-effect recovery entry not confirmed; applied once the base row shows the write"
+            );
+        }
+    }
+
+    /// Write a `post-*` recovery record for a slow write's schema-drift repair
+    /// before applying the repair mutations, returning its id (`None` when
+    /// nothing is recorded or the log write failed).
+    // Justification: as `side_effect_mutations`.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_repair_record(
+        &self,
+        key_info: &TableKeyInfo,
+        data_table: &str,
+        base_row_key: &[u8],
+        shadow_plans: &[ShadowTargetPlan],
+        ttl_attr: Option<&str>,
+        existing: Option<&Item>,
+        new_item: Option<&Item>,
+        new_version: u64,
+    ) -> Option<String> {
+        let (side_muts, side_ttls) = Self::side_effect_mutations(
+            key_info,
+            data_table,
+            base_row_key,
+            shadow_plans,
+            ttl_attr,
+            existing,
+            new_item,
+            new_version,
+        );
+        if side_muts.is_empty() && side_ttls.is_empty() {
+            return None;
+        }
+        let guard = crate::transact::SideEffectBaseGuard {
+            participant: crate::transact::ParticipantRow {
+                data_table: data_table.to_owned(),
+                row_key: base_row_key.to_vec(),
+            },
+            base_version: new_version,
+            staged: false,
+            base_item_digest: None,
+        };
+        let coord = crate::transact::TxnCoordinator::new(
+            &self.client,
+            Duration::from_secs(self.intent_timeout_secs.max(1)),
+        );
+        let recovery_id = format!("post-{}", Uuid::new_v4().simple());
+        match coord
+            .write_committed_side_effects_guarded(
+                &recovery_id,
+                Some(&guard),
+                &side_muts,
+                &side_ttls,
+            )
+            .await
+        {
+            Ok(()) => Some(recovery_id),
+            Err(e) => {
+                tracing::warn!(
+                    table = %key_info.table_name,
+                    error = %e,
+                    "could not record a schema-drift repair before applying it"
+                );
+                None
+            }
+        }
+    }
+
+    async fn drop_side_effect_record(&self, recovery_id: Option<&str>) {
+        if let Some(id) = recovery_id {
+            let coord = crate::transact::TxnCoordinator::new(
+                &self.client,
+                Duration::from_secs(self.intent_timeout_secs.max(1)),
+            );
+            let _ = coord.drop(id).await;
+        }
+    }
+
+    /// Persist a `COMMITTED` side-effect recovery record into `__extenddb_txn_log__`
+    /// for shadow or TTL mutations that were only discovered after the base
+    /// commit (the slow-write schema-drift repair) and hit an unrecovered
+    /// transient failure, retaining an in-memory retry entry if Bigtable itself
+    /// is unreachable across the immediate write attempt. The side effects of
+    /// an ordinary single-item write are staged before its CAS instead (see
+    /// [`Self::stage_side_effect_recovery`]).
+    // Justification: post-commit recovery needs the table identity, base row key, shadow plans, TTL metadata, and old/new images.
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_side_effect_recovery_on_failure(
+        &self,
+        key_info: &TableKeyInfo,
+        data_table: &str,
+        base_row_key: &[u8],
+        shadow_plans: &[ShadowTargetPlan],
+        ttl_attr: Option<&str>,
+        existing: Option<&Item>,
+        new_item: Option<&Item>,
+        new_version: u64,
+    ) {
+        let (side_muts, side_ttls) = Self::side_effect_mutations(
+            key_info,
+            data_table,
+            base_row_key,
+            shadow_plans,
+            ttl_attr,
+            existing,
+            new_item,
+            new_version,
+        );
         if side_muts.is_empty() && side_ttls.is_empty() {
             return;
         }
@@ -1718,6 +2350,8 @@ impl BigtableEngine {
                 row_key: base_row_key.to_vec(),
             },
             base_version: new_version,
+            staged: false,
+            base_item_digest: None,
         };
         let recovery_id = format!("post-{}", Uuid::new_v4().simple());
         if let Err(e) = coord
@@ -1757,9 +2391,10 @@ impl BigtableEngine {
         }
     }
 
-    /// Post-commit slow-write check: when a write took `>= FAST_WRITE_BUDGET`
-    /// since reading `table_meta`, refresh uncached `table_meta` and repair any
-    /// GSI (`CREATING`/`ACTIVE`) or TTL (`ENABLING`/`ENABLED`) added concurrently.
+    /// Post-commit slow-write check: when a write committed
+    /// `>= SCHEMA_STALENESS_BUDGET` after the `table_meta` read behind its
+    /// description started, refresh uncached `table_meta` and repair any GSI
+    /// (`CREATING`/`ACTIVE`) or TTL (`ENABLING`/`ENABLED`) added concurrently.
     // Justification: slow-write schema drift repair inspects initial vs fresh table schemas, repairs shadow/TTL targets, and re-verifies base row state.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn repair_slow_write_schema_drift(
@@ -1772,25 +2407,34 @@ impl BigtableEngine {
         old_item: Option<&Item>,
         committed_item: Option<&Item>,
         committed_version: u64,
+        committed_at: Instant,
     ) {
         let account_id = key_info.account_id.as_str();
         let table_name = key_info.table_name.as_str();
-        self.invalidate_table_cache(account_id, table_name).await;
-        let Ok((_, fresh_desc, fresh_ttl_attr)) =
-            self.table_full_meta_uncached(account_id, table_name).await
-        else {
-            return;
+        // A description whose catalog read started after this write committed
+        // shows every schema change that committed before the write. A
+        // concurrent slow write may have cached one already.
+        let cache_key = (account_id.to_owned(), table_name.to_owned());
+        let fresh = match self.metadata_cache.get(&cache_key).await {
+            Some(cached) if cached.read_started_at >= committed_at => cached,
+            _ => {
+                let read_started_at = Instant::now();
+                let Ok(meta) = self.table_full_meta_uncached(account_id, table_name).await else {
+                    return;
+                };
+                let entry = CachedTableMeta {
+                    meta,
+                    read_started_at,
+                };
+                self.metadata_cache.insert(cache_key, entry.clone()).await;
+                entry
+            }
         };
-        self.metadata_cache
-            .insert(
-                (account_id.to_owned(), table_name.to_owned()),
-                (
-                    data_table.to_owned(),
-                    fresh_desc.clone(),
-                    fresh_ttl_attr.clone(),
-                ),
-            )
-            .await;
+        let (fresh_data_table, fresh_desc, fresh_ttl_attr) = fresh.meta;
+        if fresh_data_table != data_table {
+            // The table was dropped and recreated under a new `table_id`.
+            return;
+        }
 
         let initial_gsi_names: HashSet<&str> = initial_desc
             .global_secondary_indexes
@@ -1890,6 +2534,26 @@ impl BigtableEngine {
             return;
         }
 
+        // Write the `post-*` repair record before applying the repair mutations
+        // and delete it once they succeed, so a stop mid-repair leaves it for
+        // the sweeper. If the log write itself fails, fall back to
+        // `persist_side_effect_recovery_on_failure` on any repair error.
+        let repair_record = if had_repair_err {
+            None
+        } else {
+            self.write_repair_record(
+                key_info,
+                data_table,
+                base_row_key,
+                &repair_plans,
+                repair_ttl_attr,
+                old_item,
+                target_item,
+                target_ver,
+            )
+            .await
+        };
+
         if !had_repair_err {
             if !repair_plans.is_empty() {
                 match tokio::time::timeout(
@@ -1950,17 +2614,23 @@ impl BigtableEngine {
         }
 
         if had_repair_err {
-            self.persist_side_effect_recovery_on_failure(
-                key_info,
-                data_table,
-                base_row_key,
-                &repair_plans,
-                repair_ttl_attr,
-                old_item,
-                target_item,
-                target_ver,
-            )
-            .await;
+            if repair_record.is_some() {
+                if !repair_plans.is_empty() {
+                    self.mark_deferred_index_table(data_table);
+                }
+            } else {
+                self.persist_side_effect_recovery_on_failure(
+                    key_info,
+                    data_table,
+                    base_row_key,
+                    &repair_plans,
+                    repair_ttl_attr,
+                    old_item,
+                    target_item,
+                    target_ver,
+                )
+                .await;
+            }
             return;
         }
 
@@ -2024,20 +2694,28 @@ impl BigtableEngine {
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(_)) | Err(_) => {
-                    self.persist_side_effect_recovery_on_failure(
-                        key_info,
-                        data_table,
-                        base_row_key,
-                        &repair_plans,
-                        repair_ttl_attr,
-                        old_item,
-                        target_item,
-                        target_ver,
-                    )
-                    .await;
+                    if repair_record.is_some() {
+                        if !repair_plans.is_empty() {
+                            self.mark_deferred_index_table(data_table);
+                        }
+                    } else {
+                        self.persist_side_effect_recovery_on_failure(
+                            key_info,
+                            data_table,
+                            base_row_key,
+                            &repair_plans,
+                            repair_ttl_attr,
+                            old_item,
+                            target_item,
+                            target_ver,
+                        )
+                        .await;
+                    }
+                    return;
                 }
             }
         }
+        self.drop_side_effect_record(repair_record.as_deref()).await;
     }
 
     async fn check_idempotency_record(
@@ -2280,13 +2958,19 @@ impl BigtableEngine {
                 }
             }
 
+            // Clear the intent and drop the coordinator row only when the
+            // row is known to be `ABORTED`; a `COMMITTED` or unreadable row
+            // is never rolled back from here.
             let abort_cleanly = |txn_id: String, participant: crate::transact::ParticipantRow| async move {
-                let _ = coord
-                    .try_abort_pending(&txn_id, started_at_micros, started_at_micros)
+                let outcome = coord
+                    .abort_pending_or_observe(&txn_id, started_at_micros)
                     .await;
-                if coord.clear_intent(&txn_id, &participant).await.is_ok() {
+                if matches!(outcome, crate::transact::AbortOutcome::Aborted)
+                    && coord.clear_intent(&txn_id, &participant).await.is_ok()
+                {
                     let _ = coord.drop_matching_start(&txn_id, started_at_micros).await;
                 }
+                outcome
             };
 
             let ops = ItemOps::new(&self.client, data_table, self.intent_timeout_secs);
@@ -2431,8 +3115,15 @@ impl BigtableEngine {
                     ));
                 }
                 Err(e) => {
-                    abort_cleanly(txn_id, participant).await;
-                    return Err(e);
+                    // The commit CAS failed without a definite answer. If it
+                    // was applied, the write is committed: finish it instead
+                    // of answering an error for a write that readers roll
+                    // forward.
+                    match abort_cleanly(txn_id.clone(), participant.clone()).await {
+                        crate::transact::AbortOutcome::Committed(st) => st.state_ts_micros,
+                        crate::transact::AbortOutcome::Aborted
+                        | crate::transact::AbortOutcome::Unknown => return Err(e),
+                    }
                 }
             };
 
@@ -2477,6 +3168,7 @@ impl BigtableEngine {
                 key_info, data_table, desc, ttl_attr, op, condition, maps, stream,
             )
             .await?;
+        let committed_at = Instant::now();
         let committed_ver = committed_state
             .as_ref()
             .and_then(|st| st.mutations.as_ref())
@@ -2493,7 +3185,7 @@ impl BigtableEngine {
                 "post-commit roll_forward deferred to sweeper"
             );
         }
-        if meta_read_at.elapsed() >= FAST_WRITE_BUDGET
+        if meta_read_at.elapsed() >= SCHEMA_STALENESS_BUDGET
             && let Some(ver) = committed_ver
         {
             self.repair_slow_write_schema_drift(
@@ -2505,6 +3197,7 @@ impl BigtableEngine {
                 existing.as_ref(),
                 new_item.as_ref(),
                 ver,
+                committed_at,
             )
             .await;
         }
@@ -2531,8 +3224,9 @@ impl BigtableEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
     ) -> Result<(Option<Item>, Option<Item>), StorageError> {
-        let meta_read_at = Instant::now();
-        let (data_table, desc, ttl_attr) = self.table_full_meta_for(key_info).await?;
+        let ((data_table, desc, ttl_attr), meta_read_at) = self
+            .table_full_meta_with_read_start(&key_info.account_id, &key_info.table_name)
+            .await?;
 
         match &op {
             SingleWriteOp::Put { item } => Self::validate_put_index_keys(&desc, item)?,
@@ -2629,19 +3323,83 @@ impl BigtableEngine {
                 post_stage.as_ref(),
             )?;
 
+            // Write the recovery entry for the index and TTL side effects
+            // BEFORE the base-row CAS (`#7`), naming the version the CAS will
+            // write. If the entry cannot be written, nothing was applied and
+            // the write fails here.
+            let next_version = next_occ_version(read_version);
+            let staged = self
+                .stage_side_effect_recovery(
+                    key_info,
+                    &data_table,
+                    &row_key,
+                    &shadow_plans,
+                    ttl_attr.as_deref(),
+                    existing.as_ref(),
+                    post_stage.as_ref(),
+                    next_version,
+                )
+                .await?;
+
+            #[cfg(feature = "test-hooks")]
+            if staged.is_some()
+                && self
+                    .stop_single_write_at
+                    .compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return Err(StorageError::Transient(
+                    "injected stop after staging the side-effect entry".to_owned(),
+                ));
+            }
+
             let cas_res = match &post_stage {
                 Some(new_item) => {
-                    ops.put_cas(key_info, new_item, read_version, existing.is_some())
-                        .await?
+                    ops.put_cas_at(
+                        key_info,
+                        new_item,
+                        read_version,
+                        existing.is_some(),
+                        next_version,
+                    )
+                    .await
                 }
                 None => {
-                    ops.delete_cas(key_info, op.lookup_key(), read_version, existing.is_some())
-                        .await?
+                    ops.delete_cas_at(
+                        key_info,
+                        op.lookup_key(),
+                        read_version,
+                        existing.is_some(),
+                        next_version,
+                    )
+                    .await
+                }
+            };
+            // On an error the CAS may still have been applied, so the staged
+            // entry stays: the sweeper applies it if the base row shows the
+            // write, and drops it after `PREWRITTEN_RECORD_GRACE` if it does not.
+            let cas_res = match cas_res {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    if staged.is_some() && !shadow_plans.is_empty() {
+                        self.mark_deferred_index_table(&data_table);
+                    }
+                    return Err(e);
                 }
             };
 
             match cas_res {
                 CasOutcome::Applied(new_version) => {
+                    let committed_at = Instant::now();
+                    #[cfg(feature = "test-hooks")]
+                    if staged.is_some()
+                        && self
+                            .stop_single_write_at
+                            .compare_exchange(2, 0, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        return Ok((existing, post_stage));
+                    }
                     // Commit point has passed: bound inline side-effect latency strictly
                     // below the tombstone grace horizon and never return `Err` to the client (`#9`).
                     let inline_budget = self.inline_side_effect_budget();
@@ -2682,24 +3440,25 @@ impl BigtableEngine {
                         );
                         true
                     };
-                    if needs_recovery {
-                        self.persist_side_effect_recovery_on_failure(
-                            key_info,
-                            &data_table,
-                            &row_key,
-                            &shadow_plans,
-                            ttl_attr.as_deref(),
-                            existing.as_ref(),
-                            post_stage.as_ref(),
-                            new_version,
-                        )
-                        .await;
+                    match (&staged, needs_recovery) {
+                        // Every side effect is applied: the entry is done.
+                        (Some(entry), false) => self.discard_staged_side_effects(entry).await,
+                        // The entry written before the CAS already holds the
+                        // unfinished side effects. Record that the CAS
+                        // applied, and have the next LSI read roll it forward.
+                        (Some(entry), true) => {
+                            if !shadow_plans.is_empty() {
+                                self.mark_deferred_index_table(&data_table);
+                            }
+                            self.confirm_staged_side_effects(entry).await;
+                        }
+                        (None, _) => {}
                     }
                     if post_stage.is_none() && (existing.is_some() || read_version.is_some()) {
                         self.enqueue_tombstone_gc_best_effort(&data_table, &row_key, new_version)
                             .await;
                     }
-                    if meta_read_at.elapsed() >= FAST_WRITE_BUDGET {
+                    if meta_read_at.elapsed() >= SCHEMA_STALENESS_BUDGET {
                         self.repair_slow_write_schema_drift(
                             key_info,
                             &data_table,
@@ -2709,12 +3468,18 @@ impl BigtableEngine {
                             existing.as_ref(),
                             post_stage.as_ref(),
                             new_version,
+                            committed_at,
                         )
                         .await;
                     }
                     return Ok((existing, post_stage));
                 }
                 CasOutcome::IntentPresent => {
+                    // The CAS was refused, so the staged entry describes a
+                    // write that did not happen.
+                    if let Some(entry) = &staged {
+                        self.discard_staged_side_effects(entry).await;
+                    }
                     self.wait_or_fail_occ_intent(
                         &data_table,
                         &row_key,
@@ -2725,6 +3490,9 @@ impl BigtableEngine {
                     .await?;
                 }
                 CasOutcome::OccMismatch => {
+                    if let Some(entry) = &staged {
+                        self.discard_staged_side_effects(entry).await;
+                    }
                     let backoff_ms = (1u64 << attempt.min(4)) + rand::random_range(0..4);
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 }
@@ -2800,13 +3568,133 @@ impl BigtableEngine {
     ///
     /// Returns [`StorageError`] if any participant, shadow, TTL, stream, or
     /// coordinator mutation fails transiently or permanently.
-    // Justification: 2PC roll_forward applies base participants, version-guarded shadow rows, TTL entries, ordered stream records, idempotency tokens, and intent cleanup in strict order.
-    #[allow(clippy::too_many_lines)]
     pub async fn roll_forward(
         &self,
         txn_id: &str,
         state: &crate::transact::TxnState,
     ) -> Result<(), StorageError> {
+        self.roll_forward_settling(txn_id, state).await.map(|_| ())
+    }
+
+    /// Compare the base row with a side-effect recovery entry's guard.
+    ///
+    /// An unconfirmed `pre-*` entry (`guard.staged == true`) can describe a
+    /// base-row CAS that is still in flight or never ran:
+    /// - `in_progress_chunk` always returns [`BaseGuardVerdict::Unsettled`].
+    /// - Once the base row moved past `guard.base_version`, the staged CAS can
+    ///   no longer apply; returns [`BaseGuardVerdict::Superseded`] immediately.
+    /// - When the row is at `guard.base_version`, the image digest decides
+    ///   immediately between [`BaseGuardVerdict::Current`] and
+    ///   [`BaseGuardVerdict::NeverApplied`] (another writer took that version).
+    /// - When the row is below `guard.base_version`, the entry stays
+    ///   [`BaseGuardVerdict::Unsettled`] until `unapplied_cutoff_micros` (or
+    ///   [`PREWRITTEN_RECORD_GRACE`]) passes, then becomes
+    ///   [`BaseGuardVerdict::NeverApplied`].
+    /// - When `snap.version` is `None`, the row either never existed yet
+    ///   (brand-new `PutItem` still in flight or never applied, which carries
+    ///   no removals) or was deleted and its tombstone reclaimed: stays
+    ///   [`BaseGuardVerdict::Unsettled`] within the grace window, then becomes
+    ///   [`BaseGuardVerdict::Superseded`] so any orphaned old shadow/TTL entry
+    ///   is cleaned up while a brand-new unapplied `PutItem` issues zero writes.
+    async fn base_guard_verdict(
+        &self,
+        guard: &crate::transact::SideEffectBaseGuard,
+        record_started_at: Option<i64>,
+        unapplied_cutoff_micros: Option<i64>,
+    ) -> Result<BaseGuardVerdict, StorageError> {
+        let base_ops = ItemOps::new(
+            &self.client,
+            &guard.participant.data_table,
+            self.intent_timeout_secs,
+        );
+        let snap = match base_ops
+            .get_row_snapshot_by_raw_key(&guard.participant.row_key)
+            .await
+        {
+            Ok(snap) => snap,
+            Err(StorageError::TableNotFound(_)) => return Ok(BaseGuardVerdict::Superseded),
+            Err(e) => return Err(e),
+        };
+        if snap.in_progress_chunk {
+            return Ok(BaseGuardVerdict::Unsettled);
+        }
+        if !guard.staged {
+            // Written or confirmed after the commit: the version alone identifies the write.
+            let current = snap.item.is_some() && snap.version == Some(guard.base_version);
+            return Ok(if current {
+                BaseGuardVerdict::Current
+            } else {
+                BaseGuardVerdict::Superseded
+            });
+        }
+        let grace_expired = || {
+            let grace_micros =
+                i64::try_from(PREWRITTEN_RECORD_GRACE.as_micros()).unwrap_or(i64::MAX);
+            let cutoff = unapplied_cutoff_micros
+                .unwrap_or_else(|| now_millis_micros().saturating_sub(grace_micros));
+            record_started_at.is_some_and(|s| s <= cutoff)
+        };
+        match snap.version {
+            Some(v) if v > guard.base_version => Ok(BaseGuardVerdict::Superseded),
+            Some(v) if v == guard.base_version => {
+                let holds_staged_image = match (&guard.base_item_digest, &snap.item) {
+                    (Some(digest), Some(item)) => {
+                        crate::transact::item_image_digest(item)? == *digest
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                Ok(if holds_staged_image {
+                    BaseGuardVerdict::Current
+                } else {
+                    BaseGuardVerdict::NeverApplied
+                })
+            }
+            Some(_) => Ok(if grace_expired() {
+                BaseGuardVerdict::NeverApplied
+            } else {
+                BaseGuardVerdict::Unsettled
+            }),
+            None => Ok(if grace_expired() {
+                BaseGuardVerdict::Superseded
+            } else {
+                BaseGuardVerdict::Unsettled
+            }),
+        }
+    }
+
+    /// [`Self::roll_forward`] for the sweeper, reporting whether the entry is
+    /// settled (`Ok(false)` leaves an unsettled entry in place so the sweeper
+    /// holds back tombstone reclamation for its table).
+    pub(crate) async fn roll_forward_with(
+        &self,
+        txn_id: &str,
+        state: &crate::transact::TxnState,
+        unapplied_cutoff_micros: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        self.roll_forward_settling_with(txn_id, state, unapplied_cutoff_micros)
+            .await
+    }
+
+    /// [`Self::roll_forward`], returning `Ok(false)` when a staged side-effect
+    /// entry was left in place because the write it belongs to may still be in
+    /// flight, and `Ok(true)` when the entry was settled.
+    async fn roll_forward_settling(
+        &self,
+        txn_id: &str,
+        state: &crate::transact::TxnState,
+    ) -> Result<bool, StorageError> {
+        self.roll_forward_settling_with(txn_id, state, None).await
+    }
+
+    // Justification: 2PC roll_forward applies base participants, version-guarded shadow rows, TTL entries, ordered stream records, idempotency tokens, and intent cleanup in strict order.
+    #[allow(clippy::too_many_lines)]
+    async fn roll_forward_settling_with(
+        &self,
+        txn_id: &str,
+        state: &crate::transact::TxnState,
+        unapplied_cutoff_micros: Option<i64>,
+    ) -> Result<bool, StorageError> {
         let client = &self.client;
         let coord = crate::transact::TxnCoordinator::new(
             client,
@@ -2814,28 +3702,31 @@ impl BigtableEngine {
         );
 
         let is_side_effect_only = state.participants.as_ref().is_some_and(Vec::is_empty);
-        let post_base_still_current =
-            if is_side_effect_only && let Some(ref guard) = state.base_guard {
-                let base_ops = ItemOps::new(
-                    client,
-                    &guard.participant.data_table,
-                    self.intent_timeout_secs,
-                );
-                match base_ops
-                    .get_row_snapshot_by_raw_key(&guard.participant.row_key)
-                    .await
-                {
-                    Ok(snap) => {
-                        snap.item.is_some()
-                            && snap.version == Some(guard.base_version)
-                            && !snap.in_progress_chunk
-                    }
-                    Err(StorageError::TableNotFound(_)) => false,
-                    Err(e) => return Err(e),
+        let guard_verdict = if is_side_effect_only && let Some(ref guard) = state.base_guard {
+            let verdict = self
+                .base_guard_verdict(guard, state.started_at, unapplied_cutoff_micros)
+                .await?;
+            match verdict {
+                BaseGuardVerdict::Unsettled => {
+                    // The base CAS can still be in flight or a chunked write is
+                    // in progress on the base row: leave the entry in place.
+                    return Ok(false);
                 }
-            } else {
-                true
-            };
+                BaseGuardVerdict::NeverApplied => {
+                    // The staged write never reached the row: nothing to apply,
+                    // not even the cleanups, which would remove the index rows
+                    // of the image that is still live.
+                    let after_ts = state.state_ts_micros.max(state.started_at.unwrap_or(0));
+                    coord.cleaned(txn_id, after_ts).await?;
+                    coord.drop(txn_id).await?;
+                    return Ok(true);
+                }
+                BaseGuardVerdict::Current | BaseGuardVerdict::Superseded => verdict,
+            }
+        } else {
+            BaseGuardVerdict::Current
+        };
+        let post_base_still_current = guard_verdict == BaseGuardVerdict::Current;
         let mut materialized_participants: HashSet<crate::transact::ParticipantRow> =
             HashSet::new();
 
@@ -2963,19 +3854,23 @@ impl BigtableEngine {
                     || state.mutations.is_none()
                     || materialized_participants.contains(&tm.participant)
                 {
-                    let effective_new_exp = if is_side_effect_only && !post_base_still_current {
-                        None
-                    } else {
-                        tm.new_expiry
-                    };
-                    if tm.old_expiry.is_some() || effective_new_exp.is_some() {
+                    let (effective_old_exp, effective_new_exp) =
+                        if is_side_effect_only && !post_base_still_current {
+                            (
+                                tm.old_expiry.filter(|_| tm.old_expiry != tm.new_expiry),
+                                None,
+                            )
+                        } else {
+                            (tm.old_expiry, tm.new_expiry)
+                        };
+                    if effective_old_exp.is_some() || effective_new_exp.is_some() {
                         apply_ttl_mutation_versioned(
                             client,
                             &tm.account_id,
                             &tm.table_name,
                             tm.table_id.as_deref(),
                             &tm.participant.row_key,
-                            tm.old_expiry,
+                            effective_old_exp,
                             effective_new_exp,
                             tm.new_version,
                         )
@@ -2996,7 +3891,13 @@ impl BigtableEngine {
                     None => state.mutations.is_none() || !materialized_participants.is_empty(),
                 };
                 if should_emit {
-                    let written = crate::streams::write_record_ordered_at(
+                    // `write_record_ordered_at` answers `None` when the shard
+                    // was closed after this record was prepared. A disable
+                    // rolls forward the coordinators committed before it, so
+                    // such a record belongs to no stream and is dropped: it is
+                    // never re-homed into a newer stream, whose view type the
+                    // record's images were not built for.
+                    let _closed_shard_drops_record = crate::streams::write_record_ordered_at(
                         &cat,
                         &r.shard_id,
                         &r.record,
@@ -3004,32 +3905,6 @@ impl BigtableEngine {
                         r.dedup_key.as_deref(),
                     )
                     .await?;
-                    // If `r.shard_id` was closed after prepare (`written == None`) and the
-                    // table was re-enabled with a newer open stream, route to the open shard;
-                    // if streams are now disabled, drop cleanly (`#12`).
-                    if written.is_none()
-                        && let Some(parsed_arn) = extenddb_core::arn::parse(&r.stream_arn)
-                        && let Ok((tbl_name, _)) =
-                            extenddb_storage::util::parse_stream_arn(&r.stream_arn)
-                        && let Ok((_, fresh_desc, _)) = self
-                            .table_full_meta_uncached(&parsed_arn.account, &tbl_name)
-                            .await
-                        && let Ok(Some((_, new_sid))) = Self::active_stream_target_from_desc(
-                            &fresh_desc,
-                            Some(r.record.dynamodb.stream_view_type),
-                            &r.record.dynamodb.keys,
-                        )
-                        && new_sid != r.shard_id
-                    {
-                        let _ = crate::streams::write_record_ordered_at(
-                            &cat,
-                            &new_sid,
-                            &r.record,
-                            r.created_at_ms,
-                            r.dedup_key.as_deref(),
-                        )
-                        .await?;
-                    }
                 }
             }
         }
@@ -3064,7 +3939,7 @@ impl BigtableEngine {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     fn transaction_conflict_canceled(
@@ -3963,6 +4838,14 @@ impl TableEngine for BigtableEngine {
                 .await?;
 
             self.table_id_cache.invalidate(&description.table_id).await;
+            {
+                let mut state = self
+                    .lsi_roll_forward
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.deferred.remove(data_table);
+                state.verified.remove(data_table);
+            }
             let mut returned = description;
             returned.table_status = TableStatus::Deleting;
             self.metadata_cache
@@ -4045,8 +4928,17 @@ impl TableEngine for BigtableEngine {
             input.resolve_table_throughput_mode();
             let meta_key = keys::table_meta(&account_id, &input.table_name);
 
-            let mut precreated_shadows: Vec<String> = Vec::new();
-            let mut precreated_stream: Option<(String, String, StreamViewType, Vec<String>)> = None;
+            // Shadow tables that this call created for the indexes it adds, as
+            // `(index_name, shadow_table)`.
+            let mut precreated_shadows: Vec<(String, String)> = Vec::new();
+            // Token stamped on the stream shard rows created by this call so
+            // cleanup only deletes rows created here.
+            let shard_creator = Uuid::new_v4().simple().to_string();
+            // A label that collided with another call's shard rows; the next
+            // attempt picks a later one.
+            let mut stream_label_floor: Option<String> = None;
+            let mut stream_label_collisions = 0usize;
+            let mut stream_enable_restarts = 0usize;
 
             let needs_pre_read = input
                 .global_secondary_index_updates
@@ -4057,141 +4949,229 @@ impl TableEngine for BigtableEngine {
                     .as_ref()
                     .is_some_and(|s| s.stream_enabled);
 
-            if needs_pre_read {
-                let initial_row = self
-                    .cat()
-                    .get(&meta_key)
-                    .await?
-                    .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-                let initial_dt = initial_row
-                    .get("data_table")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| StorageError::Internal("missing data_table in catalog".into()))?
-                    .to_owned();
-                let initial_desc = deserialize_table_description_row(&initial_row)?;
-                if initial_desc.table_status != TableStatus::Active {
-                    return Err(StorageError::TableNotActive(input.table_name.clone()));
+            let (data_table, staged_desc, created_gsis, deleted_gsi_names, stream_op) = loop {
+                enum PreReadOutcome {
+                    Ready(Option<PrecreatedStream>),
+                    RetryLabel(String),
                 }
 
-                let stream_precheck_ok = input.stream_specification.as_ref().is_none_or(|spec| {
-                    extenddb_storage::stream_lineage::stream_change(
-                        &input.table_name,
-                        initial_desc.stream_specification.as_ref(),
-                        spec,
-                    )
-                    .is_ok()
-                });
-
-                if stream_precheck_ok
-                    && let Some(updates) = &input.global_secondary_index_updates
-                    && updates.iter().any(|u| u.create.is_some())
-                {
-                    let building: Vec<String> = initial_desc
-                        .global_secondary_indexes
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .filter(|g| g.index_status == "CREATING")
-                        .map(|g| g.index_name.clone())
-                        .collect();
-                    if building_refuses(&building, updates) {
-                        return Err(StorageError::LimitExceeded(ONLINE_INDEX_LIMIT.to_owned()));
+                let pre_read = async {
+                    if !needs_pre_read {
+                        return Ok::<_, StorageError>(PreReadOutcome::Ready(None));
                     }
-                    let mut admin = AdminClient::connect(&self.client)
-                        .await
-                        .map_err(AdminError::into_storage_error)?;
-                    let families = vec![
-                        ("d", Some(crate::data::admin::gc_max_versions(1))),
-                        ("m", Some(crate::data::admin::gc_max_versions(1))),
-                        ("t", None),
-                    ];
-                    for u in updates {
-                        if let Some(create) = &u.create {
-                            let name_taken = initial_desc
-                                .global_secondary_indexes
-                                .as_deref()
-                                .unwrap_or_default()
-                                .iter()
-                                .any(|g| {
-                                    g.index_name == create.index_name
-                                        && !updates.iter().any(|du| {
-                                            du.delete
-                                                .as_ref()
-                                                .is_some_and(|d| d.index_name == create.index_name)
-                                        })
-                                })
-                                || initial_desc
-                                    .local_secondary_indexes
+                    let initial_row = self
+                        .cat()
+                        .get(&meta_key)
+                        .await?
+                        .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+                    let initial_dt = initial_row
+                        .get("data_table")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            StorageError::Internal("missing data_table in catalog".into())
+                        })?
+                        .to_owned();
+                    let initial_desc = deserialize_table_description_row(&initial_row)?;
+                    if initial_desc.table_status != TableStatus::Active {
+                        return Err(StorageError::TableNotActive(input.table_name.clone()));
+                    }
+
+                    let stream_precheck_ok =
+                        input.stream_specification.as_ref().is_none_or(|spec| {
+                            extenddb_storage::stream_lineage::stream_change(
+                                &input.table_name,
+                                initial_desc.stream_specification.as_ref(),
+                                spec,
+                            )
+                            .is_ok()
+                        });
+
+                    if stream_precheck_ok
+                        && let Some(updates) = &input.global_secondary_index_updates
+                        && updates.iter().any(|u| u.create.is_some())
+                    {
+                        let building: Vec<String> = initial_desc
+                            .global_secondary_indexes
+                            .as_deref()
+                            .unwrap_or_default()
+                            .iter()
+                            .filter(|g| g.index_status == "CREATING")
+                            .map(|g| g.index_name.clone())
+                            .collect();
+                        if building_refuses(&building, updates) {
+                            return Err(StorageError::LimitExceeded(ONLINE_INDEX_LIMIT.to_owned()));
+                        }
+                        let mut admin = AdminClient::connect(&self.client)
+                            .await
+                            .map_err(AdminError::into_storage_error)?;
+                        let families = vec![
+                            ("d", Some(crate::data::admin::gc_max_versions(1))),
+                            ("m", Some(crate::data::admin::gc_max_versions(1))),
+                            ("t", None),
+                        ];
+                        for u in updates {
+                            if let Some(create) = &u.create {
+                                let name_taken = initial_desc
+                                    .global_secondary_indexes
                                     .as_deref()
                                     .unwrap_or_default()
                                     .iter()
-                                    .any(|l| l.index_name == create.index_name);
-                            if name_taken {
-                                for s in &precreated_shadows {
-                                    let _ = admin.delete_table(s).await;
+                                    .any(|g| {
+                                        g.index_name == create.index_name
+                                            && !updates.iter().any(|du| {
+                                                du.delete.as_ref().is_some_and(|d| {
+                                                    d.index_name == create.index_name
+                                                })
+                                            })
+                                    })
+                                    || initial_desc
+                                        .local_secondary_indexes
+                                        .as_deref()
+                                        .unwrap_or_default()
+                                        .iter()
+                                        .any(|l| l.index_name == create.index_name);
+                                if name_taken {
+                                    return Err(StorageError::IndexAlreadyExists(
+                                        create.index_name.clone(),
+                                    ));
                                 }
-                                return Err(StorageError::IndexAlreadyExists(
-                                    create.index_name.clone(),
-                                ));
+                                let shadow =
+                                    crate::gsi::shadow_table_id(&initial_dt, &create.index_name);
+                                if !precreated_shadows.iter().any(|(_, s)| *s == shadow) {
+                                    admin
+                                        .create_table(&shadow, &families)
+                                        .await
+                                        .map_err(AdminError::into_storage_error)?;
+                                    precreated_shadows.push((create.index_name.clone(), shadow));
+                                }
                             }
-                            let shadow =
-                                crate::gsi::shadow_table_id(&initial_dt, &create.index_name);
-                            admin
-                                .create_table(&shadow, &families)
-                                .await
-                                .map_err(AdminError::into_storage_error)?;
-                            precreated_shadows.push(shadow);
                         }
                     }
-                }
 
-                // Pre-create the 4 `ShardMeta` rows BEFORE publishing `latest_stream_label`
-                // in `table_meta` so a writer can never observe an enabled stream whose
-                // shard rows do not exist yet (`#11`).
-                if let Some(spec) = &input.stream_specification
-                    && spec.stream_enabled
-                    && let Ok(extenddb_storage::stream_lineage::StreamChange::Enable(view)) =
-                        extenddb_storage::stream_lineage::stream_change(
-                            &input.table_name,
-                            initial_desc.stream_specification.as_ref(),
-                            spec,
-                        )
-                {
-                    let pre_label = extenddb_storage::stream_lineage::next_stream_label(
-                        initial_desc.latest_stream_label.as_deref(),
-                    );
-                    let mut pre_sids = Vec::with_capacity(
-                        extenddb_storage::stream_lineage::SHARDS_PER_STREAM as usize,
-                    );
-                    for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
-                        let sid = extenddb_storage::stream_lineage::shard_id(
-                            &initial_desc.table_id,
-                            &pre_label,
-                            view,
-                            idx,
-                        )?;
-                        let shard_meta = crate::streams::ShardMeta::new_open(
-                            initial_desc.table_id.clone(),
-                            sid.clone(),
-                            None,
+                    // Create the 4 `ShardMeta` rows BEFORE publishing `latest_stream_label`
+                    // in `table_meta`, so a writer can never observe an enabled stream
+                    // whose shard rows do not exist yet (`#11`). A label is published
+                    // only by the call that inserted all of its rows: two enables in the
+                    // same millisecond compute the same label and shard ids, and the one
+                    // that finds a row already there takes a later label instead.
+                    if let Some(spec) = &input.stream_specification
+                        && spec.stream_enabled
+                        && let Ok(extenddb_storage::stream_lineage::StreamChange::Enable(view)) =
+                            extenddb_storage::stream_lineage::stream_change(
+                                &input.table_name,
+                                initial_desc.stream_specification.as_ref(),
+                                spec,
+                            )
+                    {
+                        let label_floor = [
+                            initial_desc.latest_stream_label.as_deref(),
+                            stream_label_floor.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .max();
+                        let pre_label =
+                            extenddb_storage::stream_lineage::next_stream_label(label_floor);
+                        let mut pre_sids = Vec::with_capacity(
+                            extenddb_storage::stream_lineage::SHARDS_PER_STREAM as usize,
                         );
-                        crate::streams::put_shard_if_absent(&self.cat(), &shard_meta).await?;
-                        pre_sids.push(sid);
+                        for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
+                            pre_sids.push(extenddb_storage::stream_lineage::shard_id(
+                                &initial_desc.table_id,
+                                &pre_label,
+                                view,
+                                idx,
+                            )?);
+                        }
+                        let mut owned_sids: Vec<String> = Vec::with_capacity(pre_sids.len());
+                        let mut insert_failure: Option<StorageError> = None;
+                        let mut label_taken = false;
+                        for sid in &pre_sids {
+                            let mut shard_meta = crate::streams::ShardMeta::new_open(
+                                initial_desc.table_id.clone(),
+                                sid.clone(),
+                                None,
+                            );
+                            shard_meta.creator = Some(shard_creator.clone());
+                            match crate::streams::put_shard_if_absent(&self.cat(), &shard_meta)
+                                .await
+                            {
+                                Ok(true) => owned_sids.push(sid.clone()),
+                                Ok(false) => {
+                                    label_taken = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    // The RPC may have written the row before failing;
+                                    // compare-and-delete on `shard_creator` removes it
+                                    // only if this call created it.
+                                    owned_sids.push(sid.clone());
+                                    insert_failure = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if label_taken || insert_failure.is_some() {
+                            // Not every row is this call's own: delete the ones it
+                            // inserted (unless the label got published meanwhile)
+                            // and never publish this label from here.
+                            let partial = PrecreatedStream {
+                                table_id: initial_desc.table_id.clone(),
+                                label: pre_label.clone(),
+                                view,
+                                shard_ids: owned_sids,
+                                creator: Some(shard_creator.clone()),
+                            };
+                            self.discard_precreated_stream_shards(&meta_key, &partial)
+                                .await;
+                            if let Some(e) = insert_failure {
+                                return Err(e);
+                            }
+                            return Ok(PreReadOutcome::RetryLabel(pre_label));
+                        }
+                        return Ok(PreReadOutcome::Ready(Some(PrecreatedStream {
+                            table_id: initial_desc.table_id.clone(),
+                            label: pre_label,
+                            view,
+                            shard_ids: owned_sids,
+                            creator: Some(shard_creator.clone()),
+                        })));
                     }
-                    precreated_stream =
-                        Some((initial_desc.table_id.clone(), pre_label, view, pre_sids));
+                    Ok(PreReadOutcome::Ready(None))
                 }
-            }
+                .await;
 
-            let delay_secs = self.control_plane_delay_secs().await;
-            let region = self.region.clone();
-            let acct_for_cas = account_id.clone();
-            let input_for_cas = input.clone();
-            let pre_stream_for_cas = precreated_stream
-                .as_ref()
-                .map(|(tid, lbl, vw, _)| (tid.clone(), lbl.clone(), *vw));
+                let precreated_stream = match pre_read {
+                    Ok(PreReadOutcome::Ready(p)) => p,
+                    Ok(PreReadOutcome::RetryLabel(collided_label)) => {
+                        stream_label_collisions += 1;
+                        if stream_label_collisions >= STREAM_LABEL_ATTEMPTS {
+                            self.remove_unpublished_shadows(&meta_key, &precreated_shadows)
+                                .await;
+                            return Err(StorageError::Transient(
+                                "concurrent UpdateTable calls are enabling a stream on this table; retry"
+                                    .to_owned(),
+                            ));
+                        }
+                        stream_label_floor = Some(collided_label);
+                        continue;
+                    }
+                    Err(e) => {
+                        self.remove_unpublished_shadows(&meta_key, &precreated_shadows)
+                            .await;
+                        return Err(e);
+                    }
+                };
 
-            let cas_result = self
+                let delay_secs = self.control_plane_delay_secs().await;
+                let region = self.region.clone();
+                let acct_for_cas = account_id.clone();
+                let input_for_cas = input.clone();
+                let pre_stream_for_cas = precreated_stream
+                    .as_ref()
+                    .map(|pre| (pre.table_id.clone(), pre.label.clone(), pre.view));
+
+                let cas_result = self
                 .cat()
                 .mutate_json_cas(&meta_key, std::convert::identity, move |existing| {
                     let mut row = existing.ok_or_else(|| {
@@ -4262,7 +5242,7 @@ impl TableEngine for BigtableEngine {
                                     extenddb_storage::stream_lineage::StreamChange::Enable(
                                         view,
                                     ) => {
-                                        let (label, used_precreated) = match &pre_stream_for_cas {
+                                        let precreated_label = match &pre_stream_for_cas {
                                             Some((pre_tid, pre_lbl, pre_view))
                                                 if *pre_tid == description.table_id
                                                     && *pre_view == view
@@ -4273,14 +5253,27 @@ impl TableEngine for BigtableEngine {
                                                             cur < pre_lbl.as_str()
                                                         }) =>
                                             {
-                                                (pre_lbl.clone(), true)
+                                                Some(pre_lbl.clone())
                                             }
-                                            _ => (
-                                                extenddb_storage::stream_lineage::next_stream_label(
-                                                    description.latest_stream_label.as_deref(),
+                                            _ => None,
+                                        };
+                                        let Some(label) = precreated_label else {
+                                            // The label whose shard rows exist cannot be
+                                            // published: the table's stream state changed
+                                            // since this call read it (for example a disable
+                                            // committed in between). Publishing a fresh label
+                                            // here would expose it before its shard rows
+                                            // exist, so end the CAS unchanged and start again.
+                                            return Ok((
+                                                CatalogJsonAction::NoOp,
+                                                (
+                                                    data_table,
+                                                    description,
+                                                    Vec::new(),
+                                                    Vec::new(),
+                                                    PendingStreamOp::RetryEnable,
                                                 ),
-                                                false,
-                                            ),
+                                            ));
                                         };
                                         let arn = crate::streams::build_stream_arn(
                                             &region,
@@ -4296,7 +5289,6 @@ impl TableEngine for BigtableEngine {
                                             label,
                                             view,
                                             label_to_close_prior,
-                                            used_precreated_shards: used_precreated,
                                         };
                                     }
                                     extenddb_storage::stream_lineage::StreamChange::Disable => {
@@ -4604,47 +5596,53 @@ impl TableEngine for BigtableEngine {
                 })
                 .await;
 
-            let (data_table, staged_desc, created_gsis, deleted_gsi_names, stream_op) =
-                match cas_result {
+                let outcome = match cas_result {
                     Ok(v) => v,
                     Err(e) => {
-                        if !precreated_shadows.is_empty()
-                            && let Ok(mut admin) = AdminClient::connect(&self.client).await
-                        {
-                            for s in &precreated_shadows {
-                                let _ = admin.delete_table(s).await;
-                            }
-                        }
-                        if let Some((_, _, _, pre_sids)) = precreated_stream {
-                            for sid in pre_sids {
-                                let _ = self.cat().delete(&keys::stream_shard(&sid)).await;
-                            }
+                        self.remove_unpublished_shadows(&meta_key, &precreated_shadows)
+                            .await;
+                        // The CAS may have been applied even though it answered an
+                        // error, so the rows are deleted only after the table is
+                        // read again and its label is found not to be theirs.
+                        if let Some(pre) = &precreated_stream {
+                            self.discard_precreated_stream_shards(&meta_key, pre).await;
                         }
                         return Err(e);
                     }
                 };
 
+                if matches!(outcome.4, PendingStreamOp::RetryEnable) {
+                    #[cfg(feature = "test-hooks")]
+                    self.stream_enable_retries.fetch_add(1, Ordering::SeqCst);
+                    if let Some(pre) = &precreated_stream {
+                        self.discard_precreated_stream_shards(&meta_key, pre).await;
+                    }
+                    stream_enable_restarts += 1;
+                    if stream_enable_restarts >= STREAM_ENABLE_ATTEMPTS {
+                        self.remove_unpublished_shadows(&meta_key, &precreated_shadows)
+                            .await;
+                        return Err(StorageError::Transient(
+                        "the table's stream changed while UpdateTable was enabling a stream; retry"
+                            .to_owned(),
+                    ));
+                    }
+                    continue;
+                }
+                // A CAS that did not publish the prepared label leaves its rows unused.
+                if !matches!(outcome.4, PendingStreamOp::Enable { .. })
+                    && let Some(pre) = &precreated_stream
+                {
+                    self.discard_precreated_stream_shards(&meta_key, pre).await;
+                }
+                break outcome;
+            };
+
             if matches!(
                 stream_op,
                 PendingStreamOp::RefuseAfterClosingDisabled { .. }
-            ) && !precreated_shadows.is_empty()
-                && let Ok(mut admin) = AdminClient::connect(&self.client).await
-            {
-                for s in &precreated_shadows {
-                    let _ = admin.delete_table(s).await;
-                }
-            }
-            let used_precreated_shards = matches!(
-                stream_op,
-                PendingStreamOp::Enable {
-                    used_precreated_shards: true,
-                    ..
-                }
-            );
-            if !used_precreated_shards && let Some((_, _, _, pre_sids)) = precreated_stream {
-                for sid in pre_sids {
-                    let _ = self.cat().delete(&keys::stream_shard(&sid)).await;
-                }
+            ) {
+                self.remove_unpublished_shadows(&meta_key, &precreated_shadows)
+                    .await;
             }
 
             self.metadata_cache
@@ -4652,7 +5650,7 @@ impl TableEngine for BigtableEngine {
                 .await;
 
             match stream_op {
-                PendingStreamOp::None => {}
+                PendingStreamOp::None | PendingStreamOp::RetryEnable => {}
                 PendingStreamOp::RefuseAfterClosingDisabled {
                     table_id,
                     label_to_close,
@@ -4717,7 +5715,6 @@ impl TableEngine for BigtableEngine {
                     label,
                     view,
                     label_to_close_prior,
-                    used_precreated_shards,
                 } => {
                     let _ = self
                         .roll_forward_committed_txns_for_table(&data_table)
@@ -4746,22 +5743,15 @@ impl TableEngine for BigtableEngine {
                     }
                     crate::streams::close_shards_by_id(&self.cat(), &older).await?;
 
+                    // The shard rows of `label` were inserted by this call
+                    // before the CAS published the label.
                     let mut inserted_sids = Vec::with_capacity(
                         extenddb_storage::stream_lineage::SHARDS_PER_STREAM as usize,
                     );
                     for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
-                        let sid = extenddb_storage::stream_lineage::shard_id(
+                        inserted_sids.push(extenddb_storage::stream_lineage::shard_id(
                             &table_id, &label, view, idx,
-                        )?;
-                        if !used_precreated_shards {
-                            let shard_meta = crate::streams::ShardMeta::new_open(
-                                table_id.clone(),
-                                sid.clone(),
-                                None,
-                            );
-                            crate::streams::put_shard_if_absent(&self.cat(), &shard_meta).await?;
-                        }
-                        inserted_sids.push(sid);
+                        )?);
                     }
 
                     let fresh_row = self.cat().get(&meta_key).await?;
@@ -4793,35 +5783,15 @@ impl TableEngine for BigtableEngine {
                         .await?;
 
                     if !acquired {
-                        // A peer `gsi_worker` grabbed `build_lock` first; wait up to
-                        // `GSI_BUILD_LEASE` for it to promote `created_gsi` to `ACTIVE`.
-                        let peer_deadline = Instant::now() + GSI_BUILD_LEASE;
-                        let mut peer_promoted = false;
-                        while Instant::now() < peer_deadline {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            if let Some(cur_row) = self.cat().get(&meta_key).await?
-                                && let Ok(cur_desc) = deserialize_table_description_row(&cur_row)
-                            {
-                                let status = cur_desc
-                                    .global_secondary_indexes
-                                    .as_deref()
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .find(|g| g.index_name == created_gsi.index_name)
-                                    .map(|g| g.index_status.as_str());
-                                if status == Some("ACTIVE") || status.is_none() {
-                                    peer_promoted = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if peer_promoted {
-                            continue;
-                        }
-                        return Err(StorageError::Transient(format!(
-                            "peer GSI build lock still held for index {}",
-                            created_gsi.index_name
-                        )));
+                        // Another holder (a recovery pass of the index build
+                        // worker) took the build lease first. The index is
+                        // committed as `CREATING`, so the change went through:
+                        // leave the build to the lease holder, which retries
+                        // on its cadence if a pass fails, and answer with the
+                        // `CREATING` description below. Answering an error
+                        // here would make the SDK retry a change that this
+                        // backend then refuses because the index name is taken.
+                        continue;
                     }
 
                     let fence_token = CancellationToken::new();
@@ -4834,6 +5804,15 @@ impl TableEngine for BigtableEngine {
                     );
 
                     let backfill_res = async {
+                        // Ensure the shadow table exists in case a concurrent
+                        // call that lost the race removed it; any write that
+                        // missed it in between is covered by the backfill scan.
+                        crate::gsi_worker::ensure_gsi_shadow_table(
+                            self,
+                            &data_table,
+                            &created_gsi.index_name,
+                        )
+                        .await?;
                         self.await_schema_visibility_fence(&data_table, &fence_token)
                             .await?;
                         if fence_token.is_cancelled() {
@@ -5739,10 +6718,18 @@ impl DataEngine for BigtableEngine {
                 self.check_idempotency_record(acct, tok, fp).await?;
             }
 
-            let meta_read_at = Instant::now();
+            // The staleness budget of the whole transaction counts from the
+            // oldest `table_meta` read behind any of its descriptions.
+            let mut meta_read_at = Instant::now();
             let mut pre_resolved = Vec::with_capacity(owned.len());
             for op in owned {
-                let (data_table, desc, ttl_attr) = self.table_full_meta_for(&op.key_info).await?;
+                let ((data_table, desc, ttl_attr), read_started_at) = self
+                    .table_full_meta_with_read_start(
+                        &op.key_info.account_id,
+                        &op.key_info.table_name,
+                    )
+                    .await?;
+                meta_read_at = meta_read_at.min(read_started_at);
                 pre_resolved.push((op, data_table, desc, ttl_attr));
             }
 
@@ -6354,17 +7341,26 @@ impl DataEngine for BigtableEngine {
                     ));
                 }
                 Err(e) => {
-                    rollback_pending_txn(
+                    // The commit CAS failed without a definite answer. If it
+                    // was applied, the transaction is committed and is rolled
+                    // forward below; rolling it back would leave the writes
+                    // applied while the client retries them.
+                    match rollback_pending_txn(
                         &coord,
                         &txn_id,
                         started_at_micros,
                         &intents_placed,
                         &participants,
                     )
-                    .await;
-                    return Err(e);
+                    .await
+                    {
+                        crate::transact::AbortOutcome::Committed(st) => st.state_ts_micros,
+                        crate::transact::AbortOutcome::Aborted
+                        | crate::transact::AbortOutcome::Unknown => return Err(e),
+                    }
                 }
             };
+            let committed_at = Instant::now();
 
             let committed_state = crate::transact::TxnState {
                 state: "COMMITTED".to_owned(),
@@ -6392,7 +7388,7 @@ impl DataEngine for BigtableEngine {
                 );
             }
 
-            if meta_read_at.elapsed() >= FAST_WRITE_BUDGET {
+            if meta_read_at.elapsed() >= SCHEMA_STALENESS_BUDGET {
                 for (idx, (op, data_table, desc, ttl_attr, participant)) in
                     resolved.iter().enumerate()
                 {
@@ -6408,6 +7404,7 @@ impl DataEngine for BigtableEngine {
                             items_read[idx].as_ref(),
                             staged_item.as_ref(),
                             cver,
+                            committed_at,
                         )
                         .await;
                     }
@@ -6825,19 +7822,21 @@ impl StreamEngine for BigtableEngine {
             }
 
             // Bounded server-side range read starting strictly after `after_sequence` (`#23`),
-            // clamped at `shard_meta.ending_sequence_number` when the shard is closed.
-            if let (Some(after_seq), Some(end_seq)) = (
-                after.as_deref(),
-                shard_meta.ending_sequence_number.as_deref(),
-            ) && after_seq >= end_seq
+            // up to the bound that the `ShardMeta` row read above gives: the ending
+            // sequence number of a closed shard, and the cursor of an open one. A
+            // record above the cursor is a slot that its writer claimed but has not
+            // committed to the shard yet; a close can still seal the shard below it.
+            let Some(upper_seq) = shard_meta.readable_upper_sequence() else {
+                return Ok((Vec::new(), None));
+            };
+            if after
+                .as_deref()
+                .is_some_and(|after_seq| after_seq >= upper_seq.as_str())
             {
                 return Ok((Vec::new(), None));
             }
             let prefix = keys::stream_record_shard_prefix(&shard_id);
-            let end_open = match shard_meta.ending_sequence_number.as_deref() {
-                Some(end_seq) => format!("{prefix}{end_seq}\x00"),
-                None => format!("stream_record:{shard_id};"),
-            };
+            let end_open = format!("{prefix}{upper_seq}\x00");
             let (start_key, start_inclusive) = match &after {
                 Some(seq) => (format!("{prefix}{seq}"), false),
                 None => (prefix, true),
@@ -6851,11 +7850,7 @@ impl StreamEngine for BigtableEngine {
             let mut records: Vec<StreamRecord> = Vec::with_capacity(rows.len());
             for (_key, value) in rows {
                 if let Some((record, _)) = crate::streams::decode_stored_record(value) {
-                    if shard_meta
-                        .ending_sequence_number
-                        .as_deref()
-                        .is_some_and(|end_seq| record.dynamodb.sequence_number.as_str() > end_seq)
-                    {
+                    if record.dynamodb.sequence_number.as_str() > upper_seq.as_str() {
                         continue;
                     }
                     records.push(record);

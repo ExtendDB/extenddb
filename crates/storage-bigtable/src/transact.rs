@@ -124,14 +124,60 @@ pub struct TxnTokenMeta {
     pub fingerprint: String,
 }
 
-/// Base-row version fence recorded on `post-<uuid>` side-effect recovery
-/// entries (`t:base_guard`) so `roll_forward` skips stale shadow `Put` and TTL
+/// Base-row version fence recorded on side-effect recovery entries
+/// (`t:base_guard`) so `roll_forward` skips stale shadow `Put` and TTL
 /// additions when the base row has already moved past `base_version` (while
 /// still executing `Delete` cleanups for multi-hop index updates).
+///
+/// A single-item write stages its `pre-<uuid>` entry BEFORE the base-row CAS
+/// (`staged == true`), so a process that stops at any point after the CAS
+/// leaves the entry for the sweeper. Until the writer confirms the CAS or the
+/// entry outlives the in-flight grace, the sweeper applies a staged entry only
+/// when the base row holds exactly the staged write: `base_version` and, for a
+/// put, `base_item_digest`. A `post-<uuid>` entry written after the commit
+/// (`staged == false`) needs no such proof.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SideEffectBaseGuard {
     pub participant: ParticipantRow,
     pub base_version: u64,
+    /// `true` while the writer has not confirmed that its base-row CAS applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staged: bool,
+    /// SHA-256 (lowercase hex) of the item image that the staged write puts on
+    /// the base row; `None` when the staged write deletes the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_item_digest: Option<String>,
+}
+
+/// SHA-256 (lowercase hex) of an item image, for [`SideEffectBaseGuard::base_item_digest`].
+///
+/// `Item` and every nested map and set are ordered collections, and the cell
+/// encoding round-trips an item exactly, so the digest of a written image
+/// equals the digest of the image read back from the row.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Internal`] if the item cannot be serialized.
+pub fn item_image_digest(item: &Item) -> Result<String, StorageError> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(item)
+        .map_err(|e| StorageError::Internal(format!("serialize item image: {e}")))?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+/// What a coordinator row says after an attempt to abort a `PENDING`
+/// incarnation (see [`TxnCoordinator::abort_pending_or_observe`]).
+#[derive(Debug, Clone)]
+pub enum AbortOutcome {
+    /// The incarnation is `ABORTED`: its intents may be cleared and its
+    /// coordinator row dropped.
+    Aborted,
+    /// The incarnation is `COMMITTED` (or already `CLEANED`): its commit CAS
+    /// was applied, so it must be rolled forward and never rolled back.
+    Committed(Box<TxnState>),
+    /// The state could not be established. Intents and the coordinator row
+    /// are left for the sweeper.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -722,6 +768,42 @@ impl<'a> TxnCoordinator<'a> {
         Ok(())
     }
 
+    /// Record on a staged side-effect entry that the writer's base-row CAS
+    /// applied (`guard.staged == false`), so the entry is processed at once
+    /// instead of after the in-flight grace. Never recreates an entry that a
+    /// concurrent roll-forward already applied and dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if serialization or the `CheckAndMutateRow` RPC fails.
+    pub async fn confirm_staged_side_effects(
+        &self,
+        txn_id: &str,
+        guard: &SideEffectBaseGuard,
+    ) -> Result<(), StorageError> {
+        let serialized_guard = serde_json::to_vec(guard)
+            .map_err(|e| StorageError::Internal(format!("serialize base_guard: {e}")))?;
+        let mut data = self.client.data();
+        let req = CheckAndMutateRowRequest {
+            table_name: self.client.full_table_name(TXN_LOG_TABLE),
+            app_profile_id: self.client.app_profile_id.clone().unwrap_or_default(),
+            row_key: Self::coordinator_row_key(txn_id).into_bytes(),
+            predicate_filter: Some(build_latest_txn_qualifier_match(b"state", STATE_COMMITTED)),
+            true_mutations: vec![Self::set_cell_at(
+                TXN_FAMILY,
+                b"base_guard",
+                serialized_guard,
+                monotonic_timestamp_micros(),
+            )],
+            false_mutations: vec![],
+            ..CheckAndMutateRowRequest::default()
+        };
+        data.check_and_mutate_row_idempotent(req)
+            .await
+            .map_err(|e| map_bigtable_err("txn confirm_staged_side_effects", e))?;
+        Ok(())
+    }
+
     /// CAS-guarded `commit` convenience wrapper returning `TransactionConflict`
     /// if the `PENDING` incarnation was already aborted or dropped.
     #[cfg(feature = "test-hooks")]
@@ -783,6 +865,43 @@ impl<'a> TxnCoordinator<'a> {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    /// Abort the `PENDING` incarnation `(txn_id, started_at_micros)` and report
+    /// what the coordinator row then says.
+    ///
+    /// A commit CAS whose answer was lost leaves the row `COMMITTED`. A caller
+    /// that treated the failed commit as a rollback would clear the intents of
+    /// a transaction that readers roll forward, so the write would stay
+    /// applied while the client is told to retry. This reports that case as
+    /// [`AbortOutcome::Committed`], and reports [`AbortOutcome::Aborted`] only
+    /// when the row is known to be `ABORTED`.
+    pub async fn abort_pending_or_observe(
+        &self,
+        txn_id: &str,
+        started_at_micros: i64,
+    ) -> AbortOutcome {
+        match self
+            .try_abort_pending(txn_id, started_at_micros, started_at_micros)
+            .await
+        {
+            Ok(true) => AbortOutcome::Aborted,
+            Ok(false) => match self.get_state(txn_id).await {
+                Ok(Some(st))
+                    if st.started_at == Some(started_at_micros)
+                        && (st.state == "COMMITTED" || st.state == "CLEANED") =>
+                {
+                    AbortOutcome::Committed(Box::new(st))
+                }
+                Ok(Some(st))
+                    if st.started_at == Some(started_at_micros) && st.state == "ABORTED" =>
+                {
+                    AbortOutcome::Aborted
+                }
+                _ => AbortOutcome::Unknown,
+            },
+            Err(_) => AbortOutcome::Unknown,
         }
     }
 
