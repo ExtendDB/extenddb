@@ -18,12 +18,14 @@
 //! (`Limit` 1..=100, `ExclusiveStartBackupArn`) and `ListBackupsOutput`
 //! (`LastEvaluatedBackupArn`).
 
+use extenddb_core::backup_format::{MAX_BACKUP_ARN_LEN, is_backup_id, is_region, split_backup_arn};
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::BackupSummary;
-use extenddb_core::validation::validate_name_member;
+use extenddb_core::validation::{length_clause, validate_name_member};
 use extenddb_storage::backup_catalog::TimeBounds;
 use extenddb_storage::error::StorageError;
+use extenddb_storage::util::BackupArnError;
 use extenddb_storage::{BackupCatalog, LegacyBackupReader};
 use futures::TryStreamExt;
 use serde_json::{Value, json};
@@ -33,43 +35,6 @@ use crate::{OperationContext, serialize_output};
 /// `ListBackups` page size when the request gives no `Limit`, and the largest
 /// it accepts (`BackupsInputLimit`: min 1, max 100).
 const LIST_BACKUPS_MAX_LIMIT: i64 = 100;
-
-/// The ARN this deployment issued for the backup `parts` names: its own
-/// region, whatever region the caller wrote.
-pub(crate) fn canonical_backup_arn(
-    parts: &extenddb_storage::util::BackupArnParts<'_>,
-    region: &str,
-) -> String {
-    extenddb_storage::util::backup_arn(region, parts.account_id, parts.table_name, parts.backup_id)
-}
-
-/// The shape check of `backup::backup_arn_member` and of the `ListBackups`
-/// cursor, with the service's texts (see
-/// [`extenddb_storage::util::BackupArnError`] for which inputs get which). A
-/// partition other than [`ARN_PARTITION`] is refused here too, with `Invalid
-/// Request: BackupArn is not valid` for one naming the caller's account,
-/// which a restore answers after its `TargetTableName` (measured on DynamoDB
-/// in us-east-1 on 21 Nov 2026 for `aws-cn`).
-///
-/// [`ARN_PARTITION`]: extenddb_storage::util::ARN_PARTITION
-pub(crate) fn check_backup_arn(
-    backup_arn: &str,
-) -> Result<extenddb_storage::util::BackupArnParts<'_>, DynamoDbError> {
-    extenddb_storage::util::check_backup_arn(backup_arn)
-        .map_err(backup_arn_refusal)
-        .and_then(check_partition)
-}
-
-pub(crate) fn check_partition(
-    parts: extenddb_storage::util::BackupArnParts<'_>,
-) -> Result<extenddb_storage::util::BackupArnParts<'_>, DynamoDbError> {
-    if parts.partition != extenddb_storage::util::ARN_PARTITION {
-        return Err(DynamoDbError::ValidationException(
-            BACKUP_ARN_NOT_VALID.to_owned(),
-        ));
-    }
-    Ok(parts)
-}
 
 /// The service's text for each [`extenddb_storage::util::BackupArnError`].
 pub(crate) fn backup_arn_refusal(e: extenddb_storage::util::BackupArnError) -> DynamoDbError {
@@ -242,7 +207,13 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
                         .to_owned(),
                 )
             })?;
-            Some(list_backups_cursor(arn, account_id, region, table_name)?)
+            Some(list_backups_cursor(
+                arn,
+                account_id,
+                region,
+                table_name,
+                table_name_bounds(limits),
+            )?)
         }
     };
     let filter = ListBackupsFilter::parse(body)?;
@@ -301,7 +272,7 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
         summaries,
         usize::try_from(limit).unwrap_or(100),
         start.as_deref(),
-    )?;
+    );
 
     let mut out = json!({ "BackupSummaries": page });
     if let Some(last) = last {
@@ -310,43 +281,93 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
     Ok(out)
 }
 
-/// The `ExclusiveStartBackupArn` of `ListBackups`, checked as the service
-/// checks it (measured on DynamoDB): the shape as any backup
-/// ARN, then the account, region, and (when `TableName` is given) the table
-/// name must be the listing's, each a `ValidationException`. Unlike
-/// `BackupArn`, another account's cursor is a `ValidationException`, not
-/// `AccessDeniedException`, and another region's is refused rather than
-/// resolved. The service's text for the account case was captured in full;
-/// the region and table-name texts were captured as fragments ("does not
-/// match the region", "does not match the table name predicate") and are
-/// completed on the account text's pattern. Returns the cursor as this
-/// deployment issued it (whitespace trimmed).
+/// The `ExclusiveStartBackupArn` of `ListBackups`, checked in the service's
+/// order (measured on DynamoDB in us-east-1 on 6, 21 and 22 Nov 2026), each
+/// refusal a `ValidationException`:
+///
+/// 1. The length as sent, [`BACKUP_ARN_BOUNDS`], with the model's clause.
+/// 2. The structure of the trimmed cursor ([`split_backup_arn`]) and a
+///    table segment in the deployment's name bounds, else `Invalid Backup
+///    ARN`.
+/// 3. The partition `aws`, the service `dynamodb`, a region of
+///    `[a-zA-Z0-9-]`, an account that is not empty and a backup id
+///    ([`is_backup_id`], or the service's shape in upper-case hex), else
+///    [`CURSOR_NOT_A_BACKUP_ARN`]. An id of an earlier build's shape gets
+///    that text too, unless the cursor is a listed backup's ARN.
+/// 4. The region, 5. the account (of any characters) and 6. with
+///    `TableName`, the table, each the listing's, else "does not match the
+///    region", "the account" or "the table name predicate".
+///
+/// Unlike `BackupArn`, another account's cursor is a `ValidationException`,
+/// not `AccessDeniedException`, and another region's is refused rather than
+/// resolved. Returns the cursor as this deployment issues it (whitespace
+/// trimmed, the id in lower case), or a [`ListBackupsCursor::Stored`] one.
 fn list_backups_cursor(
     arn: &str,
     account_id: &str,
     region: &str,
     table_name: Option<&str>,
+    (min, max): (usize, usize),
 ) -> Result<ListBackupsCursor, DynamoDbError> {
-    let parts = check_backup_arn(arn)?;
-    if parts.account_id != account_id {
-        return Err(cursor_mismatch("account"));
+    if let Some(clause) = length_clause(arn, BACKUP_ARN_BOUNDS) {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::validation_errors(&[(
+                arn,
+                "exclusiveStartBackupArn",
+                clause.as_str(),
+            )]),
+        ));
     }
-    let other_table = table_name.is_some_and(|t| t != parts.table_name);
-    if parts.region != region {
-        // Region before table name; a listed backup's ARN names the filter's
-        // table, so another table's cursor cannot be one.
-        if other_table {
-            return Err(cursor_mismatch("region"));
-        }
-        return Ok(ListBackupsCursor::OtherRegion(parts.arn.to_owned()));
+    let trimmed = extenddb_core::backup_format::trim_backup_arn(arn);
+    let (f, table, id) = split_backup_arn(trimmed).map_err(backup_arn_refusal)?;
+    if !(min..=max).contains(&table.len()) {
+        let refusal = backup_arn_refusal(BackupArnError::Invalid);
+        return Ok(ListBackupsCursor::Stored(trimmed.to_owned(), refusal));
+    }
+    let lower_id = id.to_ascii_lowercase();
+    let not_a_backup = || DynamoDbError::ValidationException(CURSOR_NOT_A_BACKUP_ARN.to_owned());
+    if f.partition != extenddb_storage::util::ARN_PARTITION
+        || f.service != "dynamodb"
+        || f.account.is_empty()
+        || !is_region(&f.region.to_ascii_lowercase())
+        || !(is_backup_id(id)
+            || extenddb_storage::util::backup_id_epoch_millis(&lower_id).is_some())
+    {
+        return Err(not_a_backup());
+    }
+    // An id of a shape an earlier build issued is not the service's, which
+    // answers it here (measured on 3 Dec 2026 with 13 digits, with and
+    // without the hex suffix); only a listed backup's ARN can have it.
+    if extenddb_storage::util::backup_id_epoch_millis(&lower_id).is_none() {
+        return Ok(ListBackupsCursor::Stored(
+            trimmed.to_owned(),
+            not_a_backup(),
+        ));
+    }
+    let other_table = table_name.is_some_and(|t| t != table);
+    if f.region != region {
+        let refusal = cursor_mismatch("region");
+        return Ok(ListBackupsCursor::Stored(trimmed.to_owned(), refusal));
+    }
+    if f.account != account_id {
+        return Err(cursor_mismatch("account"));
     }
     if other_table {
         return Err(cursor_mismatch("table name predicate"));
     }
-    Ok(ListBackupsCursor::Canonical(canonical_backup_arn(
-        &parts, region,
-    )))
+    Ok(ListBackupsCursor::Canonical(
+        extenddb_storage::util::backup_arn(region, account_id, table, &lower_id),
+    ))
 }
+
+/// The service model's `BackupArn` length bounds, which the service applies
+/// to `ExclusiveStartBackupArn` (measured on DynamoDB).
+const BACKUP_ARN_BOUNDS: (usize, usize) = (37, MAX_BACKUP_ARN_LEN);
+
+/// The service's text for an `ExclusiveStartBackupArn` of the structure of
+/// a backup ARN that is not one (measured on DynamoDB).
+const CURSOR_NOT_A_BACKUP_ARN: &str =
+    "Invalid Request: The supplied ExclusiveStartBackupArn is not a valid backup arn";
 
 fn cursor_mismatch(what: &str) -> DynamoDbError {
     DynamoDbError::ValidationException(format!(
@@ -354,22 +375,25 @@ fn cursor_mismatch(what: &str) -> DynamoDbError {
     ))
 }
 
-/// A checked `ExclusiveStartBackupArn`. One in another region is refused
-/// unless it is the stored ARN of a listed backup: a backup created under an
-/// earlier `server.region` keeps that region in its ARN, and `ListBackups`
-/// hands that ARN out as `LastEvaluatedBackupArn`, so the next page must
-/// accept it.
+/// A checked `ExclusiveStartBackupArn`. One in another region, with a
+/// table segment outside the deployment's name bounds, or with an id of a
+/// shape an earlier build issued, is refused unless it is the stored ARN of
+/// a listed backup: a backup created under an earlier `server.region`,
+/// other `[limits]` or an earlier build keeps them in its ARN, and
+/// `ListBackups` hands that ARN out as `LastEvaluatedBackupArn`, so the next
+/// page must accept it.
 enum ListBackupsCursor {
     Canonical(String),
-    OtherRegion(String),
+    /// The cursor, and its refusal when it is no listed backup's ARN.
+    Stored(String, DynamoDbError),
 }
 
 impl ListBackupsCursor {
     fn resolve(self, listed: &[BackupSummary]) -> Result<String, DynamoDbError> {
         match self {
             Self::Canonical(arn) => Ok(arn),
-            Self::OtherRegion(arn) if listed.iter().any(|s| s.backup_arn == arn) => Ok(arn),
-            Self::OtherRegion(_) => Err(cursor_mismatch("region")),
+            Self::Stored(arn, _) if listed.iter().any(|s| s.backup_arn == arn) => Ok(arn),
+            Self::Stored(_, refusal) => Err(refusal),
         }
     }
 }
@@ -469,15 +493,14 @@ impl ListBackupsFilter {
 ///
 /// A cursor whose backup has since been deleted is placed by the creation
 /// time embedded in its id (`util::backup_id_epoch_millis`); the backends
-/// take `BackupCreationDateTime` from the id, so the position is exact. A
-/// cursor that is not in the list and whose id carries no time (an ARN from a
-/// build before the shared id) cannot be placed, and is refused rather than
-/// answered with an empty page a client would read as the end of the list.
+/// take `BackupCreationDateTime` from the id, so the position is exact.
+/// [`list_backups_cursor`] passes on a cursor that is not listed only when
+/// its id carries a time.
 fn page_backups(
     mut all: Vec<BackupSummary>,
     limit: usize,
     start: Option<&str>,
-) -> Result<(Vec<BackupSummary>, Option<String>), DynamoDbError> {
+) -> (Vec<BackupSummary>, Option<String>) {
     fn key(s: &BackupSummary) -> (f64, &str) {
         (s.backup_creation_date_time, s.backup_arn.as_str())
     }
@@ -490,18 +513,9 @@ fn page_backups(
         None => 0,
         Some(cursor) => match all.iter().position(|s| s.backup_arn == cursor) {
             Some(i) => i + 1,
-            None => match extenddb_storage::util::backup_creation_date_time(cursor) {
-                Some(at) => all
-                    .iter()
-                    .position(|s| cmp(key(s), (at, cursor)).is_gt())
-                    .unwrap_or(all.len()),
-                None => {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "ExclusiveStartBackupArn {cursor} does not name a backup in this \
-                         listing, and its id carries no creation time to resume from"
-                    )));
-                }
-            },
+            None => extenddb_storage::util::backup_creation_date_time(cursor)
+                .and_then(|at| all.iter().position(|s| cmp(key(s), (at, cursor)).is_gt()))
+                .unwrap_or(all.len()),
         },
     };
     let rest = all.split_off(first.min(all.len()));
@@ -510,7 +524,7 @@ fn page_backups(
     let last = more
         .then(|| page.last().map(|s| s.backup_arn.clone()))
         .flatten();
-    Ok((page, last))
+    (page, last)
 }
 
 /// Convert storage errors to `DynamoDB` errors.

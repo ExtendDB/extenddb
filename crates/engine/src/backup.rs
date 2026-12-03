@@ -53,8 +53,8 @@ pub use runtime::{
 pub use store_identity::{STORE_IDENTITY_KEY, StoreIdentityFile, StoreProblem};
 
 use crate::backup_requests::{
-    backup_arn_refusal, canonical_backup_arn, check_partition, create_backup_table_name, pitr,
-    required_str, storage_err_to_dynamo, table_name_bounds,
+    BACKUP_ARN_NOT_VALID, backup_arn_refusal, create_backup_table_name, pitr, required_str,
+    storage_err_to_dynamo, table_name_bounds,
 };
 use crate::{OperationContext, serialize_output};
 
@@ -112,7 +112,9 @@ fn backup_arn_field(
 /// [`BackupArnError::Invalid`] refuses is `Invalid Backup ARN`. The inner
 /// result is answered after the name: `BackupNotFoundException` for the
 /// service's id shape in upper-case hex in this server's partition, which no
-/// build issues, or the rest of [`crate::backup_requests::check_backup_arn`].
+/// build issues, or the rest of [`check_backup_arn`].
+///
+/// [`check_backup_arn`]: extenddb_storage::util::check_backup_arn
 fn backup_arn_member<'a>(
     body: &'a Value,
     account_id: &str,
@@ -245,6 +247,33 @@ pub fn check_backup_arn_account(body: &Value, account_id: &str) -> Result<(), Dy
         ));
     }
     Ok(())
+}
+
+/// The ARN this deployment issued for the backup `parts` names: its own
+/// region, whatever region the caller wrote.
+fn canonical_backup_arn(
+    parts: &extenddb_storage::util::BackupArnParts<'_>,
+    region: &str,
+) -> String {
+    extenddb_storage::util::backup_arn(region, parts.account_id, parts.table_name, parts.backup_id)
+}
+
+/// The partition check of [`backup_arn_member`], after the shape: a
+/// partition other than [`ARN_PARTITION`] is refused with `Invalid Request:
+/// BackupArn is not valid` for an ARN naming the caller's account, which a
+/// restore answers after its `TargetTableName` (measured on DynamoDB in
+/// us-east-1 on 21 Nov 2026 for `aws-cn`).
+///
+/// [`ARN_PARTITION`]: extenddb_storage::util::ARN_PARTITION
+fn check_partition(
+    parts: extenddb_storage::util::BackupArnParts<'_>,
+) -> Result<extenddb_storage::util::BackupArnParts<'_>, DynamoDbError> {
+    if parts.partition != extenddb_storage::util::ARN_PARTITION {
+        return Err(DynamoDbError::ValidationException(
+            BACKUP_ARN_NOT_VALID.to_owned(),
+        ));
+    }
+    Ok(parts)
 }
 
 /// The spellings of one `BackupArn` the engine looks a backup up under:
