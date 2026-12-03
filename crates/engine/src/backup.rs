@@ -1352,7 +1352,7 @@ where
     // refused here too (the service re-validates on restore): a backup row
     // is data, and data can be wrong. Only CreateTable's rules apply, so a
     // table CreateTable or UpdateTable accepted restores.
-    extenddb_core::validation::validate_create_table(&input, limits)?;
+    extenddb_core::validation::validate_recorded_table(&input, limits)?;
     let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
     // 9. The maintenance claim, then the permit last: every refusal above

@@ -1,0 +1,102 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""A key schema that names one attribute in two elements (#1509).
+
+DynamoDB answers ``ValidationException`` ``The KeySchema contains multiple
+key attributes with the same name``, with no ``One or more parameter values
+were invalid:`` prefix, on CreateTable (table and GSI key schemas) and on an
+UpdateTable GSI ``Create``. Rows measured twice each in us-east-1 on
+2026-11-25.
+"""
+
+from __future__ import annotations
+
+import pytest
+from botocore.exceptions import ClientError
+
+SENTENCE = "The KeySchema contains multiple key attributes with the same name"
+
+
+def hash_(name):
+    return {"AttributeName": name, "KeyType": "HASH"}
+
+
+def range_(name):
+    return {"AttributeName": name, "KeyType": "RANGE"}
+
+
+def defs(*names):
+    return [{"AttributeName": n, "AttributeType": "S"} for n in names]
+
+
+def gsi(keys):
+    return {
+        "IndexName": "gsi1509",
+        "KeySchema": keys,
+        "Projection": {"ProjectionType": "KEYS_ONLY"},
+    }
+
+
+def refused(call):
+    with pytest.raises(ClientError) as ei:
+        call()
+    err = ei.value.response["Error"]
+    assert err["Code"] == "ValidationException"
+    return err["Message"]
+
+
+CREATE_TABLE = [
+    ("table", [hash_("pk"), hash_("pk")], None, ["pk"]),
+    ("gsi_same", [hash_("pk")], [hash_("g"), hash_("g")], ["pk", "g"]),
+    (
+        "gsi_hash_twice_then_range",
+        [hash_("pk")],
+        [hash_("a"), hash_("b"), hash_("b"), range_("c")],
+        ["pk", "a", "b", "c"],
+    ),
+    (
+        "gsi_hash_and_range_on_one_of_three",
+        [hash_("pk")],
+        [hash_("a"), hash_("b"), range_("a")],
+        ["pk", "a", "b"],
+    ),
+]
+
+
+@pytest.mark.parametrize("label,table_keys,gsi_keys,names", CREATE_TABLE, ids=[r[0] for r in CREATE_TABLE])
+def test_create_table_refuses_a_key_schema_naming_an_attribute_twice(
+    dynamodb_client, unique_table_name, label, table_keys, gsi_keys, names
+):
+    kwargs = {
+        "TableName": unique_table_name,
+        "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": defs(*names),
+        "KeySchema": table_keys,
+    }
+    if gsi_keys is not None:
+        kwargs["GlobalSecondaryIndexes"] = [gsi(gsi_keys)]
+    assert refused(lambda: dynamodb_client.create_table(**kwargs)) == SENTENCE
+
+
+UPDATE_TABLE = [
+    ("g_twice_other_definitions", [hash_("g"), hash_("g")], ["x", "y"]),
+    ("g_twice_same_definitions", [hash_("g"), hash_("g")], ["x", "x"]),
+    ("hash_range_on_one_of_three", [hash_("a"), hash_("b"), range_("a")], ["a", "b"]),
+    ("three_definitions", [hash_("g"), hash_("h"), range_("g")], ["x", "y", "z"]),
+]
+
+
+@pytest.mark.parametrize("label,keys,names", UPDATE_TABLE, ids=[r[0] for r in UPDATE_TABLE])
+def test_update_table_gsi_create_refuses_a_key_schema_naming_an_attribute_twice(
+    dynamodb_client, create_and_cleanup_table, label, keys, names
+):
+    name = create_and_cleanup_table()["TableDescription"]["TableName"]
+    message = refused(
+        lambda: dynamodb_client.update_table(
+            TableName=name,
+            AttributeDefinitions=defs(*names),
+            GlobalSecondaryIndexUpdates=[{"Create": gsi(keys)}],
+        )
+    )
+    assert message == SENTENCE

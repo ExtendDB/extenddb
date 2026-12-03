@@ -1,11 +1,13 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
+mod key_attribute_names;
 mod key_size;
 pub mod number;
 pub mod restorable_item;
 pub mod vector_item;
 pub mod warm_throughput;
 
+pub use key_attribute_names::{DUPLICATE_KEY_ATTRIBUTE, validate_distinct_key_attributes};
 pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
@@ -149,14 +151,45 @@ pub fn validate_create_table(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
+    validate_create_table_with(input, limits, true)
+}
+
+/// Validate the `CreateTable` input a restore builds from a recorded table.
+/// It applies the rules of [`validate_create_table`] except the one that
+/// refuses a key schema naming an attribute twice: an earlier UpdateTable
+/// accepted such a global secondary index, and its backup must restore.
+///
+/// # Errors
+///
+/// As [`validate_create_table`].
+pub fn validate_recorded_table(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    validate_create_table_with(input, limits, false)
+}
+
+fn validate_create_table_with(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
+    // The service answers the billing faults, then a repeated key attribute,
+    // then the key schema shapes.
+    validate_provisioned_throughput(input)?;
+    validate_gsi_provisioned_throughput(input)?;
+    validate_gsi_throughput_minimum(input)?;
+    if refuse_repeated_key_attribute {
+        validate_distinct_key_attributes(&input.key_schema)?;
+        for gsi in input.global_secondary_indexes.iter().flatten() {
+            validate_distinct_key_attributes(&gsi.key_schema)?;
+        }
+    }
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
     validate_gsi_key_schemas(input)?;
     validate_lsi_key_schemas(input)?;
     validate_attribute_definitions(input)?;
-    validate_provisioned_throughput(input)?;
-    validate_gsi_provisioned_throughput(input)?;
-    validate_gsi_throughput_minimum(input)?;
     validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
