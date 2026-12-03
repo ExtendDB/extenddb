@@ -8,8 +8,8 @@
 //!
 //! The checks are pure: the engine reads the account's tables and passes in
 //! what it found. Every refusal is `LimitExceededException`. The capacity
-//! sentences are the ones Amazon `DynamoDB` returns, measured on 2026-10-31;
-//! the table-quota sentence was not measured.
+//! sentences are the ones Amazon `DynamoDB` returns, measured on 2026-10-31,
+//! 2026-11-16 and 2026-11-27; the table-quota sentence was not measured.
 
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
@@ -204,25 +204,31 @@ pub fn update_table_capacity(
     )
 }
 
-/// Refuse a `CreateTable` that would provision more than the account or one
-/// table may hold.
+/// Refuse a `CreateTable` that would provision more than the account, the
+/// table or one of its global secondary indexes may hold.
 ///
-/// `requested` is what the request provisions ([`create_table_capacity`]) and
-/// `reserved` what the account's tables hold already. The account maximum is
-/// checked first, read units before write units, as measured. The per-table
-/// maximum bounds the table and its global secondary indexes together; its
-/// sentence on this path was not measured, so it is the sentence `UpdateTable`
-/// returns.
+/// `reserved` is what the account's tables hold already. The account maximum
+/// is checked first, against what the request provisions
+/// ([`create_table_capacity`]), read units before write units. Then the
+/// table's own throughput is checked against the per-table maximum, and then
+/// each index's throughput against the same maximum, with the per-index
+/// sentence. The service does not hold the table and its indexes together to
+/// the per-table maximum: a table at 20001 read units with an index at 20000
+/// is created under a per-table maximum of 40000 (measured 2026-11-27).
 ///
 /// # Errors
 ///
-/// `LimitExceededException` naming the first unit over a maximum.
+/// `LimitExceededException` naming the first unit over a maximum, and the
+/// index that holds it.
 pub fn check_create_table_capacity(
-    requested: CapacityUnits,
+    input: &CreateTableInput,
     reserved: CapacityUnits,
     limits: &LimitsConfig,
     region: &str,
 ) -> Result<(), DynamoDbError> {
+    let Some(requested) = create_table_capacity(input) else {
+        return Ok(());
+    };
     for unit in Unit::BOTH {
         let limit = unit.account_max(limits);
         let (reserved, requested) = (unit.of(reserved), unit.of(requested));
@@ -232,10 +238,32 @@ pub fn check_create_table_capacity(
             ));
         }
     }
+    let table = input.provisioned_throughput.as_ref().map(|t| (t, None));
+    let indexes = input
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .filter_map(|gsi| {
+            let throughput = gsi.provisioned_throughput.as_ref()?;
+            Some((throughput, Some(gsi.index_name.as_str())))
+        });
+    for (throughput, index) in table.into_iter().chain(indexes) {
+        check_table_max(CapacityUnits::of(throughput), index, limits, region)?;
+    }
+    Ok(())
+}
+
+/// Refuse units above the per-table maximum, for the table or for `index`.
+fn check_table_max(
+    requested: CapacityUnits,
+    index: Option<&str>,
+    limits: &LimitsConfig,
+    region: &str,
+) -> Result<(), DynamoDbError> {
     for unit in Unit::BOTH {
         let max = unit.table_max(limits);
         if unit.of(requested) > max {
-            return Err(per_table_refusal(unit, unit.of(requested), max, region));
+            return Err(per_table_refusal(unit, index, requested, max, region));
         }
     }
     Ok(())
@@ -274,7 +302,7 @@ pub fn check_update_table_capacity(
         for unit in Unit::BOTH {
             let max = unit.table_max(limits);
             if unit.of(requested) > max && unit.of(requested) > unit.of(held) {
-                return Err(per_table_refusal(unit, unit.of(requested), max, region));
+                return Err(per_table_refusal(unit, None, requested, max, region));
             }
         }
     }
@@ -315,11 +343,24 @@ pub fn check_table_count(existing: usize, limits: &LimitsConfig) -> Result<(), D
     Ok(())
 }
 
-fn per_table_refusal(unit: Unit, requested: i64, max: i64, region: &str) -> DynamoDbError {
+/// The per-table sentence, or with `index` the per-index one, which names the
+/// same per-table maximum (measured 2026-11-16 and 2026-11-27).
+fn per_table_refusal(
+    unit: Unit,
+    index: Option<&str>,
+    requested: CapacityUnits,
+    max: i64,
+    region: &str,
+) -> DynamoDbError {
+    let requested = unit.of(requested);
     let unit = unit.name();
+    let (subject, scope) = match index {
+        Some(name) => (format!("{unit} for index {name}"), "index"),
+        None => (unit.to_owned(), "table"),
+    };
     DynamoDbError::LimitExceededException(format!(
-        "The requested {unit}, {requested}, is above the per table maximum for the account in \
-         {region}. Per table maximum: {max}. {LIMITS_GUIDE}"
+        "The requested {subject}, {requested}, is above the per {scope} maximum for the account \
+         in {region}. Per table maximum: {max}. {LIMITS_GUIDE}"
     ))
 }
 

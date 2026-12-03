@@ -43,6 +43,21 @@ fn create(name: &str, read: i64, write: i64) -> Op {
     Op::Create(provisioned(name, read, write))
 }
 
+/// A table at `read` and 1 write units with an index `gix` at `index_read`
+/// and 1 write units.
+fn create_with_index(name: &str, read: i64, index_read: i64) -> Op {
+    let mut request = provisioned(name, read, 1);
+    let definitions = request["AttributeDefinitions"].as_array_mut().expect("a list");
+    definitions.push(json!({ "AttributeName": "g", "AttributeType": "S" }));
+    request["GlobalSecondaryIndexes"] = json!([{
+        "IndexName": "gix",
+        "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" },
+        "ProvisionedThroughput": throughput(index_read, 1),
+    }]);
+    Op::Create(request)
+}
+
 fn on_demand(name: &str) -> Op {
     Op::Create(json!({
         "TableName": name,
@@ -60,6 +75,13 @@ fn per_table(unit: &str, requested: i64) -> String {
     format!(
         "The requested {unit}, {requested}, is above the per table maximum for the account in \
          us-east-1. Per table maximum: 100. {GUIDE}"
+    )
+}
+
+fn per_index(requested: i64) -> String {
+    format!(
+        "The requested ReadCapacityUnits for index gix, {requested}, is above the per index \
+         maximum for the account in us-east-1. Per table maximum: 100. {GUIDE}"
     )
 }
 
@@ -115,13 +137,22 @@ fn rows() -> Vec<Row> {
             create("lim-a", 1, 101),
             limit(per_table("WriteCapacityUnits", 101)),
         ),
-        ("100 RCU", create("lim-a", 100, 1), None),
         (
-            "51 RCU with 100 reserved",
-            create("lim-b", 51, 1),
-            limit(account(100, None, 51)),
+            "a GSI at 101 RCU",
+            create_with_index("lim-a", 1, 101),
+            limit(per_index(101)),
         ),
-        ("50 RCU", create("lim-b", 50, 1), None),
+        (
+            "51 RCU with a GSI at 50 RCU",
+            create_with_index("lim-a", 51, 50),
+            None,
+        ),
+        (
+            "50 RCU with 101 reserved",
+            create("lim-b", 50, 1),
+            limit(account(101, None, 50)),
+        ),
+        ("49 RCU", create("lim-b", 49, 1), None),
         (
             "UpdateTable to 101 RCU",
             update("lim-b", 101, 1),
@@ -130,13 +161,13 @@ fn rows() -> Vec<Row> {
         (
             "UpdateTable to 60 RCU",
             update("lim-b", 60, 1),
-            limit(account(150, Some(50), 60)),
+            limit(account(150, Some(49), 60)),
         ),
-        ("UpdateTable down to 40 RCU", update("lim-b", 40, 1), None),
+        ("UpdateTable down to 39 RCU", update("lim-b", 39, 1), None),
         (
             "UpdateTable with a GSI create of 11 RCU",
             gsi_create,
-            limit(account(140, Some(40), 51)),
+            limit(account(140, Some(39), 50)),
         ),
         ("a third table, on-demand", on_demand("lim-c"), None),
         (

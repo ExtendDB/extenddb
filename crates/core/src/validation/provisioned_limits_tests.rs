@@ -122,7 +122,7 @@ fn update_table_over_the_per_table_maximum_is_the_measured_sentence() {
 fn create_table_over_the_maximum_is_the_measured_account_sentence() {
     let check = |read, write| {
         check_create_table_capacity(
-            units(read, write),
+            &provisioned_table((read, write), &[]),
             MEASURED_RESERVED,
             &measured_limits(),
             REGION,
@@ -187,53 +187,90 @@ fn a_gsi_create_over_the_maximum_is_the_measured_account_sentence() {
     );
 }
 
+/// A provisioned `CreateTable` of a table at `table` read and write units,
+/// with one global secondary index per `(name, read, write)` of `indexes`.
+fn provisioned_table(table: (i64, i64), indexes: &[(&str, i64, i64)]) -> CreateTableInput {
+    let throughput = |read: i64, write: i64| {
+        json!({ "ReadCapacityUnits": read, "WriteCapacityUnits": write })
+    };
+    let mut body = json!({
+        "TableName": "t",
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "AttributeDefinitions": [
+            { "AttributeName": "pk", "AttributeType": "S" },
+            { "AttributeName": "g", "AttributeType": "S" },
+        ],
+        "ProvisionedThroughput": throughput(table.0, table.1),
+    });
+    if !indexes.is_empty() {
+        let indexes: Vec<_> = indexes
+            .iter()
+            .map(|&(name, read, write)| {
+                json!({
+                    "IndexName": name,
+                    "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+                    "Projection": { "ProjectionType": "ALL" },
+                    "ProvisionedThroughput": throughput(read, write),
+                })
+            })
+            .collect();
+        body["GlobalSecondaryIndexes"] = json!(indexes);
+    }
+    create(&body)
+}
+
+/// `CreateTable` at the default maxima, 40000 per table and 80000 per
+/// account: the table's units, its indexes, what the account holds, and the
+/// refusal, or `None` when the table is created. The two rows with one index
+/// `gix`, at 20000 and at 40001 read units, were measured on 2026-11-27 at
+/// these maxima: the service does not hold the table and its index together
+/// to the per-table maximum. The order of a table and an index that are both
+/// over it (the last row) was not measured.
 #[test]
-fn create_table_at_each_maximum_is_accepted_and_one_above_is_refused() {
-    let limits = LimitsConfig::default();
-    // At the per-table maximum, with the account at its maximum too.
-    check_create_table_capacity(
-        units(40_000, 40_000),
-        units(40_000, 40_000),
-        &limits,
-        REGION,
-    )
-    .expect("at both maxima");
-    // One unit over the per-table maximum, the account well under its own.
-    assert_eq!(
-        refusal(check_create_table_capacity(
-            units(40_001, 1),
-            CapacityUnits::default(),
-            &limits,
-            REGION
-        )),
-        "The requested ReadCapacityUnits, 40001, is above the per table maximum for the \
-         account in us-east-1. Per table maximum: 40000. Refer to the Amazon DynamoDB \
-         Developer Guide for current limits and how to request higher limits."
-    );
-    assert_eq!(
-        refusal(check_create_table_capacity(
-            units(1, 40_001),
-            CapacityUnits::default(),
-            &limits,
-            REGION
-        )),
-        "The requested WriteCapacityUnits, 40001, is above the per table maximum for the \
-         account in us-east-1. Per table maximum: 40000. Refer to the Amazon DynamoDB \
-         Developer Guide for current limits and how to request higher limits."
-    );
-    // One unit over the account maximum, the table under its own.
-    assert_eq!(
-        refusal(check_create_table_capacity(
-            units(40_000, 1),
-            units(40_001, 0),
-            &limits,
-            REGION
-        )),
-        "This request would have caused the ReadCapacityUnits limit to be exceeded for the \
-         account in us-east-1. Current ReadCapacityUnits reserved by the account: 40001. \
-         Limit: 80000. Requested: 40000. Refer to the Amazon DynamoDB Developer Guide for \
-         current limits and how to request higher limits."
-    );
+fn create_table_holds_the_table_and_each_index_to_the_default_maxima() {
+    const GUIDE: &str = "Refer to the Amazon DynamoDB Developer Guide for current limits and \
+                         how to request higher limits.";
+    let per_table = |unit: &str, n: i64| {
+        Some(format!(
+            "The requested {unit}, {n}, is above the per table maximum for the account in \
+             us-east-1. Per table maximum: 40000. {GUIDE}"
+        ))
+    };
+    let per_index = |unit: &str, index: &str, n: i64| {
+        Some(format!(
+            "The requested {unit} for index {index}, {n}, is above the per index maximum for \
+             the account in us-east-1. Per table maximum: 40000. {GUIDE}"
+        ))
+    };
+    let account = |reserved: i64, requested: i64| {
+        Some(format!(
+            "This request would have caused the ReadCapacityUnits limit to be exceeded for the \
+             account in us-east-1. Current ReadCapacityUnits reserved by the account: \
+             {reserved}. Limit: 80000. Requested: {requested}. {GUIDE}"
+        ))
+    };
+    let none = CapacityUnits::default();
+    let read = "ReadCapacityUnits";
+    let write = "WriteCapacityUnits";
+    #[rustfmt::skip]
+    let rows = vec![
+        ((40_000, 40_000), vec![], units(40_000, 40_000), None),
+        ((40_001, 1), vec![], none, per_table(read, 40_001)),
+        ((1, 40_001), vec![], none, per_table(write, 40_001)),
+        ((40_000, 1), vec![], units(40_001, 0), account(40_001, 40_000)),
+        ((20_001, 1), vec![("gix", 20_000, 1)], none, None),
+        ((1, 1), vec![("gix", 40_001, 1)], none, per_index(read, "gix", 40_001)),
+        ((1, 1), vec![("a", 1, 1), ("b", 1, 40_001)], none, per_index(write, "b", 40_001)),
+        ((40_000, 1), vec![("gix", 40_000, 1)], units(1, 0), account(1, 80_000)),
+        ((1, 40_001), vec![("gix", 40_001, 1)], none, per_table(write, 40_001)),
+    ];
+    for (table, indexes, reserved, want) in rows {
+        let input = provisioned_table(table, &indexes);
+        let got = check_create_table_capacity(&input, reserved, &LimitsConfig::default(), REGION)
+            .err()
+            .map(|e| refusal(Err(e)));
+        assert_eq!(got, want, "table {table:?}, indexes {indexes:?}");
+    }
 }
 
 #[test]

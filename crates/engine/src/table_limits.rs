@@ -41,9 +41,9 @@ pub(crate) async fn enforce_create_table(
     if names.contains(&input.table_name) {
         return Ok(());
     }
-    if let Some(requested) = limits::create_table_capacity(input) {
+    if limits::create_table_capacity(input).is_some() {
         let reserved = reserved_capacity(ctx, &names).await?;
-        limits::check_create_table_capacity(requested, reserved, &ctx.limits, &ctx.region)?;
+        limits::check_create_table_capacity(input, reserved, &ctx.limits, &ctx.region)?;
     }
     limits::check_table_count(names.len(), &ctx.limits)
 }
