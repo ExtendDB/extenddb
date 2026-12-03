@@ -212,6 +212,60 @@ async fn context(limits: LimitsConfig) -> OperationContext {
     ctx
 }
 
+/// The limits read every page of the account's tables, 100 names to a page.
+/// With 101 tables of 1 read unit each, the 101st counts toward the reserved
+/// units and toward the quota. The rows run in order.
+#[tokio::test]
+async fn the_limits_read_every_page_of_the_account_tables() {
+    let ctx = context(LimitsConfig {
+        max_tables_per_account: 102,
+        per_account_max_rcu: 102,
+        ..LimitsConfig::default()
+    })
+    .await;
+    for n in 0..101 {
+        let input = serde_json::from_value(provisioned(&format!("page-{n:03}"), 1, 1));
+        ctx.storage
+            .create_table(&ctx.account_id, input.expect("a request"))
+            .await
+            .expect("a table");
+    }
+    let rows = [
+        (
+            create("page-x", 2, 1),
+            Some(format!(
+                "This request would have caused the ReadCapacityUnits limit to be exceeded for \
+                 the account in us-east-1. Current ReadCapacityUnits reserved by the account: \
+                 101. Limit: 102. Requested: 2. {GUIDE}"
+            )),
+        ),
+        (create("page-x", 1, 1), None),
+        (
+            on_demand("page-y"),
+            Some("There is a soft account quota of 102 tables.".to_owned()),
+        ),
+    ];
+    for (op, want) in rows {
+        let want = want.map(|message| (400, "LimitExceededException".to_owned(), message));
+        assert_eq!(send(&ctx, op).await, want);
+    }
+}
+
+/// The status, error type and message `op` gets, or `None` when it succeeds.
+async fn send(ctx: &OperationContext, op: Op) -> Option<(u16, String, String)> {
+    let answer = match op {
+        Op::Create(request) => handle_create_table(request, ctx).await,
+        Op::Update(request) => handle_update_table(request, ctx).await,
+    };
+    answer.err().map(|e| {
+        (
+            e.status_code(),
+            e.error_type().to_owned(),
+            e.message().to_owned(),
+        )
+    })
+}
+
 /// `ImportTable` creates its table under the limits `CreateTable` applies,
 /// before it reads the file: a quota of 1 table and a per-table maximum of
 /// 100 read units. The rows run in order.
@@ -285,19 +339,8 @@ async fn create_table_and_update_table_apply_the_account_limits() {
     })
     .await;
     for (row, op, want) in rows() {
-        let answer = match op {
-            Op::Create(request) => handle_create_table(request, &ctx).await,
-            Op::Update(request) => handle_update_table(request, &ctx).await,
-        };
-        let got = answer.err().map(|e| {
-            (
-                e.status_code(),
-                e.error_type().to_owned(),
-                e.message().to_owned(),
-            )
-        });
         let want = want.map(|(error_type, message)| (400, error_type.to_owned(), message));
-        assert_eq!(got, want, "{row}");
+        assert_eq!(send(&ctx, op).await, want, "{row}");
     }
     // The limits read refuses a taken name itself, ahead of the maxima, so a
     // DeleteTable of the name before the backend's create cannot let the
