@@ -626,15 +626,33 @@ class TestRequestChecks:
                          id="split-by-spaces-with-date"),
             pytest.param("X-Amz-Date", f"{_ALG},{_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
                          id="comma-after-algorithm-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG}, {_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
+                         id="comma-and-space-after-algorithm-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG},,{_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
+                         id="two-commas-after-algorithm-with-date"),
         ],
     )
     def test_authorization_answered_as_another(self, date, header, reference):
-        # Measured against the service on 2026-11-21: a value that starts with
-        # neither AWS4- nor "Bearer ", ignoring ASCII case, gets the answer to a
-        # request with no Authorization header. Pairs split by spaces get the
-        # answer to the same pairs split by commas. A comma after the algorithm
-        # ends it as a space does.
+        # Measured against the service on 2026-11-21, and on 2026-12-02 for a
+        # comma and a space, and two commas, after the algorithm: a value that
+        # starts with neither AWS4- nor "Bearer ", ignoring ASCII case, gets
+        # the answer to a request with no Authorization header. Pairs split by
+        # spaces get the answer to the same pairs split by commas. A comma
+        # after the algorithm ends it as a space does.
         assert self._describe(header, date) == self._describe(reference, date)
+
+    @pytest.mark.parametrize("separator", [", ", ",,"], ids=["comma-and-space", "two-commas"])
+    def test_item_operation_separators_after_algorithm(self, separator):
+        # Measured against the service on 2026-12-03 with PutItem: a comma and
+        # a space, or two commas, after the algorithm end it, and the parts
+        # that follow are read by position.
+        header = f"{_ALG}{separator}{_CRED_TODAY}, {_SH}, {_SIG}".format(
+            today=time.strftime("%Y%m%d", time.gmtime())
+        )
+        status, payload = self._describe(header, "X-Amz-Date", "PutItem")
+        assert status == 400, (status, payload)
+        assert payload["__type"].endswith("#UnrecognizedClientException"), payload
+        assert payload["message"] == "The security token included in the request is invalid.", payload
 
     @pytest.mark.parametrize(
         "date,pairs,want",

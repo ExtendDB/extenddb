@@ -102,8 +102,9 @@ pub fn parse_authorization(
         // refuses a part with no key wherever it sits, and a part with no '='
         // only when a parameter is missing and the part is the last of the
         // three. The third part is the rest of the value, so a part after the
-        // signature is part of the signature.
-        let (first, after) = next_part(rest);
+        // signature is part of the signature. The commas, spaces and tabs
+        // right after the algorithm end it.
+        let (first, after) = next_part(rest.trim_start_matches([' ', '\t', ',']));
         let (second, after) = next_part(after);
         let slots = [first, second, after.trim_start_matches([' ', '\t'])];
         if slots.iter().any(|slot| slot.starts_with('=')) {
@@ -433,6 +434,8 @@ mod tests {
                 false,
                 hashed(&[d], "k9ZniCm661ym+L0+NfddBO1S3uB45sGroJr9Eyehky4="),
             ),
+            (format!("{alg}, {cred2}, {sh}, {sig}"), true, None),
+            (format!("{alg},,{cred2}, {sh}, {sig}"), true, None),
             (
                 format!("{alg} {cred} {sh} {sig}"),
                 false,
@@ -587,6 +590,15 @@ mod tests {
                 .err()
                 .map(|e| e.message().to_owned());
             assert_eq!(got, want, "{header} {has_date}");
+        }
+        // Measured 2026-12-03: a comma and a space, or two commas, after the
+        // algorithm end it, and DynamoDB went on to the key lookup.
+        for alg in ["AWS4-HMAC-SHA256, ", "AWS4-HMAC-SHA256,,"] {
+            let header = format!("{alg}{cred3}, {sh}, {sig}");
+            assert!(
+                parse_authorization(header.as_bytes(), true, true).is_ok(),
+                "{header}"
+            );
         }
     }
 
