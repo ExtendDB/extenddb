@@ -20,11 +20,11 @@ pub use backup::{
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
     check_configured_store, check_configured_store_read_only, check_restore_backup_arn,
-    check_restore_override_kinds, maintenance, migrate_legacy, read_identity_bounded, reconciler,
-    store_identity, store_maintenance, sync,
+    check_restore_name_and_overrides, check_restore_override_kinds, maintenance, migrate_legacy,
+    read_identity_bounded, reconciler, store_identity, store_maintenance, sync,
 };
 mod backup_requests;
-pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
+pub use backup_requests::refuse_point_in_time_recovery;
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -320,9 +320,8 @@ pub(crate) fn validate_enum_fields(
         {
             errors.push(match field.clause {
                 EnumClause::Named(api_name) => format!(
-                    "Value '{s}' at '{api_name}' failed to satisfy constraint: \
-                         Member must satisfy enum value set: [{}]",
-                    field.valid.join(", ")
+                    "Value '{s}' at '{api_name}' failed to satisfy constraint: {}",
+                    enum_constraint(field.valid)
                 ),
                 EnumClause::Bare(clause) => clause.to_owned(),
             });
@@ -334,6 +333,12 @@ pub(crate) fn validate_enum_fields(
     Err(DynamoDbError::ValidationException(
         extenddb_core::error::validation_errors_detected(&errors),
     ))
+}
+
+/// The constraint a value outside the enum `valid` fails, as the service
+/// words it.
+pub(crate) fn enum_constraint(valid: &[&str]) -> String {
+    format!("Member must satisfy enum value set: [{}]", valid.join(", "))
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept

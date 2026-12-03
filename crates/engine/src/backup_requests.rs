@@ -553,7 +553,6 @@ pub(crate) fn storage_err_to_dynamo(e: StorageError) -> DynamoDbError {
 // `pitr::table_name_member` and `pitr::check_restore_table_name`.
 pub(crate) mod pitr;
 
-pub use pitr::check_restore_table_name;
 pub use pitr::refuse_before_authorization as refuse_point_in_time_recovery;
 pub(crate) use pitr::{
     handle_describe_continuous_backups, handle_restore_table_to_point_in_time,
