@@ -185,14 +185,16 @@ fn an_error_of_the_item_operation_names_the_batch_table() {
 
 /// A write that lost to contention, answered 503 on the single-item API or
 /// held by a transaction, is the service's entry for an item that concurrent
-/// transactions hold, with no `TableName` (measured 2026-11-25).
+/// transactions hold, with the statement's `TableName` (184 of 184 entries in
+/// us-east-1, measured by 2026-11-26).
 #[test]
 fn a_write_that_lost_to_contention_answers_transaction_conflict() {
     let conflict = json!({
         "Error": {
             "Code": "TransactionConflict",
             "Message": "Transaction is ongoing for the item"
-        }
+        },
+        "TableName": "t"
     });
     for error in [
         DynamoDbError::ServiceUnavailable("Service is temporarily unavailable".to_owned()),
