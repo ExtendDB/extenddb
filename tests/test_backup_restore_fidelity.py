@@ -2319,8 +2319,8 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         # (name, path, constraints) per name, in order. The service gives the
         # two clauses of one name in either order, so they are compared as a set.
         G, L = key_schemas
-        g1, g2, l1, l2 = (f"{k}SecondaryIndexOverride.{n}.member.indexName"
-                          for k, n in (("global", 1), ("global", 2), ("local", 1), ("local", 2)))
+        at = "{}SecondaryIndexOverride.{}.member.indexName".format
+        g1, g2, l1, l2 = at("global", 1), at("global", 2), at("local", 1), at("local", 2)
         both = (short, pattern)
         for lists, faults in (
             ({G: ["ab"], L: ["g i"]}, [("g i", l1, [pattern]), ("ab", g1, [short])]),
@@ -2336,11 +2336,21 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             ({G: [emoji], L: ["g i"]}, [("g i", l1, [pattern]), (emoji, g1, both)]),
             ({G: ["ab"], L: ["a!"]}, [("a!", l1, both), ("ab", g1, [short])]),
             ({G: ["a!"], L: ["a!"]}, [("a!", l1, both), ("a!", g1, both)]),
-            # 100 bad names in each list: the first 10 clauses, and the count
-            # says 10 (measured on 3 Dec 2026, also with 5000 in each list).
+            # Once 10 constraints have failed, the service checks no more
+            # names, and it lists both clauses of the name that brings the
+            # count to 10 (measured on 3 Dec 2026, the first row also with
+            # 5000 in each list).
             ({G: ["g i"] * 100, L: ["g i"] * 100},
-             [("g i", f"localSecondaryIndexOverride.{n}.member.indexName", [pattern])
-              for n in range(1, 11)]),
+             [("g i", at("local", n), [pattern]) for n in range(1, 11)]),
+            ({L: ["g i"] * 3, G: ["g i"] * 100},
+             [("g i", at("local", n), [pattern]) for n in range(1, 4)]
+             + [("g i", at("global", n), [pattern]) for n in range(1, 8)]),
+            ({G: ["a!"] * 6}, [("a!", at("global", n), both) for n in range(1, 6)]),
+            ({G: ["g i"] * 9 + ["a!"]},
+             [("g i", at("global", n), [pattern]) for n in range(1, 10)]
+             + [("a!", at("global", 10), both)]),
+            ({L: ["g i"] * 9, G: ["a!"] * 2},
+             [("g i", at("local", n), [pattern]) for n in range(1, 10)] + [("a!", g1, both)]),
         ):
             body = {"TargetTableName": f"{source}-r", "BackupArn": missing}
             for field, names in lists.items():

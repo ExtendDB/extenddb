@@ -5017,27 +5017,54 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
 /// Bad `IndexName` values in both override lists, or two in one list, get
 /// one answer: the LSI list first, each list in entry order (DynamoDB's
 /// answers in us-east-1 on 20 Nov 2026). DynamoDB gives the two clauses of
-/// one name in either order, so they are compared as a set. The answer lists
-/// at most 10 failed constraints.
+/// one name in either order, so they are compared as a set. Once 10
+/// constraints have failed, DynamoDB checks no more names, and it lists both
+/// clauses of the name that brings the count to 10 (measured in us-east-1 on
+/// 3 Dec 2026).
 #[tokio::test]
 async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
     use std::collections::BTreeSet;
-    let short: &[&str] = &["Member must have length greater than or equal to 3"];
-    let pat: &[&str] = &["Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"];
-    let both = &[short[0], pat[0]];
-    let (g1, g2) = (
-        "globalSecondaryIndexOverride.1",
-        "globalSecondaryIndexOverride.2",
-    );
-    let l1 = "localSecondaryIndexOverride.1";
     // (entry, name, the constraints it fails)
     type Fault<'a> = (&'a str, &'a str, &'a [&'a str]);
+    fn each<'a>(entries: &'a [String], name: &'a str, failed: &'a [&'a str]) -> Vec<Fault<'a>> {
+        entries.iter().map(|e| (e.as_str(), name, failed)).collect()
+    }
+    let short: &[&str] = &["Member must have length greater than or equal to 3"];
+    let pat: &[&str] = &["Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"];
+    let both: &[&str] = &[short[0], pat[0]];
+    let entries = |kind: &str| -> Vec<String> {
+        (1..=10)
+            .map(|n| format!("{kind}SecondaryIndexOverride.{n}"))
+            .collect()
+    };
+    let (g, l) = (entries("global"), entries("local"));
+    let (g1, g2, l1) = (g[0].as_str(), g[1].as_str(), l[0].as_str());
+    let mut nine_then_both = vec!["g i"; 9];
+    nine_then_both.push("a!");
     // (GSI names, LSI names, DynamoDB's faults in order)
-    let rows: [(&[&str], &[&str], &[Fault]); 4] = [
+    let rows: [(&[&str], &[&str], &[Fault]); 9] = [
         (&["ab"], &["g i"], &[(l1, "g i", pat), (g1, "ab", short)]),
         (&["g i"], &["ab"], &[(l1, "ab", short), (g1, "g i", pat)]),
         (&["ab", "g i"], &[], &[(g1, "ab", short), (g2, "g i", pat)]),
         (&["a!"], &["a!"], &[(l1, "a!", both), (g1, "a!", both)]),
+        // Measured on 3 Dec 2026 with 100 and with 5000 in each list.
+        (&["g i"; 11], &["g i"; 11], &each(&l, "g i", pat)),
+        (
+            &["g i"; 100],
+            &["g i"; 3],
+            &[each(&l[..3], "g i", pat), each(&g[..7], "g i", pat)].concat(),
+        ),
+        (&["a!"; 6], &[], &each(&g[..5], "a!", both)),
+        (
+            &nine_then_both,
+            &[],
+            &[each(&g[..9], "g i", pat), each(&g[9..], "a!", both)].concat(),
+        ),
+        (
+            &["a!"; 2],
+            &["g i"; 9],
+            &[each(&l[..9], "g i", pat), each(&g[..1], "a!", both)].concat(),
+        ),
     ];
     for (gsis, lsis, faults) in rows {
         let entries = |template: Value, names: &[&str]| -> Value {
@@ -5080,32 +5107,6 @@ async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
         let plural = if count == 1 { "" } else { "s" };
         assert_eq!(head, format!("{count} validation error{plural} detected"));
     }
-    // DynamoDB lists the first 10 failed constraints, and its count says 10:
-    // 100 and 5000 bad names in each list got the first 10 names of the LSI
-    // list (measured in us-east-1 on 3 Dec 2026).
-    let named = |mut entry: Value| {
-        entry["IndexName"] = json!("g i");
-        entry
-    };
-    let overrides = json!({
-        "GlobalSecondaryIndexOverride": vec![named(gsi_entry(None)); 11],
-        "LocalSecondaryIndexOverride": vec![named(lsi_entry()); 11],
-    });
-    let fake = Arc::new(Fake::default());
-    let message = validation_message(restore(&fake, restore_body(overrides)).await.unwrap_err());
-    let first_ten: Vec<String> = (1..=10)
-        .map(|n| {
-            format!(
-                "Value 'g i' at 'localSecondaryIndexOverride.{n}.member.indexName' failed to \
-                 satisfy constraint: {}",
-                pat[0]
-            )
-        })
-        .collect();
-    assert_eq!(
-        message,
-        format!("10 validation errors detected: {}", first_ten.join("; "))
-    );
 }
 
 /// A restore's `TargetTableName` is checked against the deployment's table
