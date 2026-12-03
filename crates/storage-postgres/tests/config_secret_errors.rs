@@ -107,3 +107,17 @@ fn debug_of_the_config_hides_the_connection_string() {
     assert!(shown.contains("<redacted>"), "{shown}");
     assert!(shown.contains("pool_size"), "{shown}");
 }
+
+/// `PgConnectOptions` prints its password with `{:?}`; the migration target
+/// that holds it must not.
+#[test]
+fn debug_of_the_migration_target_hides_the_password() {
+    use sqlx::postgres::PgConnectOptions;
+
+    let options = PgConnectOptions::new().host("h").password(SECRET);
+    let mut target = extenddb_storage_postgres::migrations::PostgresTarget::new(options, "data");
+    target.data_connection_row = Some(format!("postgresql://u:{SECRET}@h:5432/d"));
+    let shown = format!("{target:?} {target:#?}");
+    assert_clean(&shown);
+    assert!(shown.contains("data_database"), "{shown}");
+}
