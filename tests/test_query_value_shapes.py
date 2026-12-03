@@ -23,11 +23,14 @@ from __future__ import annotations
 import pytest
 
 from test_query_key_value_types import (  # noqa: F401  (ss_table is a fixture)
+    EMPTY_AV,
     LEGACY_PK,
     LIMIT_MSG,
     NB,
     NUMERIC,
     RCC_MSG,
+    SELECT_MSG,
+    SEVERAL_AV,
     SX,
     ss_table,
 )
@@ -144,10 +147,7 @@ class TestShapeFaultsAreReportedFirst:
 
 
 INVALID_VALUE = "ExpressionAttributeValues contains invalid value: "
-EMPTY_AV = "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
 NULL_AV = "The supplied Item contains a null AttributeValue"
-SEVERAL_AV = ("Supplied AttributeValue has more than one datatypes set, must contain exactly "
-              "one of the supported datatypes")
 X1 = {"X": "1"}
 # An S with an unknown descriptor beside it, which the service reads as an S.
 S_PLUS_X = {"S": "a", "X": "1"}
@@ -156,9 +156,6 @@ SS_DUP = INVALID + "Input collection [a, a] contains duplicates."
 NS_DUP = "Input collection contains duplicates"
 LIMIT_0_AT = ("Value '0' at 'limit' failed to satisfy constraint: "
               "Member must have value greater than or equal to 1")
-SELECT_MSG = ("1 validation error detected: Value 'bad' at 'select' failed to satisfy constraint: "
-              "Member must satisfy enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, "
-              "ALL_PROJECTED_ATTRIBUTES]")
 ATTRIBUTES_TO_GET_MIX = (
     "Can not use both expression and non-expression parameters in the same request: "
     "Non-expression parameters: {AttributesToGet} Expression parameters: {KeyConditionExpression}")

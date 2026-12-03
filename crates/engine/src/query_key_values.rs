@@ -38,8 +38,10 @@ use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+mod condition_values;
 mod unreadable;
 
+use condition_values::validate_condition_value_numbers;
 use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
 
 /// The service's text for a key condition value of the wrong type.
@@ -75,7 +77,8 @@ const SELECT: &[&str] = &[
 /// `Limit`, the `ReturnConsumedCapacity` enum, the expression and
 /// non-expression parameter mix, the `ExpressionAttributeNames` map (see
 /// `validate_names`), every number in `ExpressionAttributeValues`, the
-/// numbers of the `QueryFilter` and then the `KeyConditions` values (see
+/// numbers of the `QueryFilter` and then the `KeyConditions` values, unless
+/// the request fails a check that the service makes ahead of them (see
 /// `validate_condition_value_numbers`), then the `Select` enum (measured
 /// 2026-10-24 and 2026-11-11: a `Limit` of 0 is
 /// reported ahead of an invalid enum value of either field and of a parameter
@@ -570,25 +573,6 @@ fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
 ) -> Result<(), DynamoDbError> {
     refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))
-}
-
-/// Refuse the first `AttributeValueList` value of the `QueryFilter`, then of
-/// the `KeyConditions` conditions, that has a number fault, with the texts of
-/// [`validate_expression_attribute_value_numbers`] (rows K1 to K16, measured
-/// 2026-11-22). The handler's key type and value count checks come after it.
-/// The conditions are visited in attribute name order and each list in the
-/// order of its values. No measured request has two faults in one field. A
-/// value the service cannot read as one type is left to the deserializer.
-fn validate_condition_value_numbers(body: &Value) -> Result<(), DynamoDbError> {
-    refuse_first_fault(
-        ["QueryFilter", "KeyConditions"]
-            .into_iter()
-            .filter_map(|field| body.get(field)?.as_object())
-            .flat_map(sorted_entries)
-            .filter_map(|(_, condition)| condition.get("AttributeValueList")?.as_array())
-            .flatten()
-            .filter(|value| !unreadable(value)),
-    )
 }
 
 /// Refuse the first fault [`first_fault`] finds in `values`, with its

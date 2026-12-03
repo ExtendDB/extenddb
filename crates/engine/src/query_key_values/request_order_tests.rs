@@ -6,7 +6,7 @@
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
-use super::tests::{LIMIT_ZERO, NUMERIC_BOB, RCC_BAD, message, one_error};
+use super::tests::{LIMIT_ZERO, NUMERIC_BOB, RCC_BAD, SELECT_BAD, message, one_error};
 use super::{LIMIT_BELOW_ONE, validate_query_request_body};
 
 #[test]
@@ -399,6 +399,22 @@ fn legacy_condition_values_get_the_number_check() {
     let between = cond("BETWEEN", json!([{"N": "1"}, {"N": "x"}]));
     let gt = cond("GT", json!([{"N": "1e200"}]));
     let two = cond("EQ", json!([{"N": "abc"}, {"N": "1"}]));
+    let (sx, sy) = (
+        cond("EQ", json!([{"S": "x"}])),
+        cond("EQ", json!([{"S": "y"}])),
+    );
+    let several = cond("EQ", json!([{"S": "x", "N": "1"}]));
+    let (foo, foo_bob) = (
+        cond("FOO", json!([{"S": "x"}])),
+        cond("FOO", json!([{"N": "bob"}])),
+    );
+    let (empty, between_one) = (
+        cond("EQ", json!([{}])),
+        cond("BETWEEN", json!([{"N": "1"}])),
+    );
+    let (values, names) = (json!({":v": {"S": "x"}}), json!({"#a": "a"}));
+    let kx = json!({"pk": sx});
+    let select = one_error(&SELECT_BAD.replace("'bad'", "'BAD'"));
     let rows = [
         json!(["K1", {"KeyConditions": k1}, num("abc")]),
         json!(["K2", {"KeyConditions": {"pk": eq("")}}, num("")]),
@@ -417,6 +433,38 @@ fn legacy_condition_values_get_the_number_check() {
             "ExpressionAttributeValues": {":v": {"N": "bob"}}}, NUMERIC_BOB]),
         json!(["K7", {"KeyConditions": k1, "QueryFilter": bob}, NUMERIC_BOB]),
         json!(["K16", {"KeyConditions": {"pk": eq("1")}, "QueryFilter": bob}, NUMERIC_BOB]),
+        // Rows P1 to P25, measured 2026-12-03 on a table that does not exist,
+        // each request twice. A null row passes these checks. On a table that
+        // exists, the handler then gives the service's text to P1 to P6, P11,
+        // P12, P16 and P17, and its own text to P7, P8, P9 and P21.
+        json!(["P1", {"KeyConditions": k1, "QueryFilter": {"a": sx},
+            "ConditionalOperator": "OR"}, null]),
+        json!(["P2", {"KeyConditions": k1, "ConditionalOperator": "OR"}, null]),
+        json!(["P3", {"KeyConditions": k1, "ExpressionAttributeValues": values}, null]),
+        json!(["P4", {"KeyConditions": k1, "ExpressionAttributeNames": names}, null]),
+        json!(["P5", {"KeyConditions": k1, "QueryFilter": {"a": several}}, null]),
+        json!(["P6", {"KeyConditions": k1, "QueryFilter": {"a": empty}}, null]),
+        json!(["P7", {"KeyConditions": k1, "QueryFilter": {"a": foo}}, null]),
+        json!(["P8", {"KeyConditions": k1, "QueryFilter": {"a": between_one}}, null]),
+        json!(["P9", {"KeyConditions": k1, "QueryFilter": {"a": sx, "b": sy},
+            "ConditionalOperator": "XOR"}, null]),
+        json!(["P23", {"KeyConditions": k1, "QueryFilter": {"a": sx, "b": sy},
+            "ConditionalOperator": "AND"}, num("abc")]),
+        json!(["P25", {"KeyConditions": k1, "QueryFilter": {"a": sx}}, num("abc")]),
+        json!(["P13", {"KeyConditions": k1, "QueryFilter": {"a": several}, "Select": "BAD"},
+            select]),
+        json!(["P11", {"KeyConditions": kx, "QueryFilter": bob,
+            "ExpressionAttributeValues": values}, null]),
+        json!(["P12", {"KeyConditions": kx, "QueryFilter": bob, "ConditionalOperator": "OR"},
+            null]),
+        json!(["P16", {"KeyConditions": kx, "QueryFilter": bob,
+            "ExpressionAttributeNames": names}, null]),
+        json!(["P15", {"KeyConditions": kx, "QueryFilter": {"a": foo_bob}}, NUMERIC_BOB]),
+        json!(["P17", {"KeyConditions": kx, "QueryFilter": {"a": several, "b": eq("bob")}}, null]),
+        json!(["P18", {"KeyConditions": kx, "QueryFilter": {"a": eq("bob"), "b": several}},
+            NUMERIC_BOB]),
+        json!(["P21", {"KeyConditions": kx, "QueryFilter": {"a": eq("bob"), "b": sy},
+            "ConditionalOperator": "XOR"}, null]),
     ];
     for row in rows {
         let mut body = json!({"TableName": "n"});

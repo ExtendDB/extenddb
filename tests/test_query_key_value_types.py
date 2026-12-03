@@ -13,7 +13,8 @@ answer below was measured against the service on 2026-10-24 (15:10, 21:00,
 rows after b20), 2026-11-11 (rows b48 to b50, f8, f9, g9 and g10, and the
 digit runs) and 2026-11-22 (rows k1 to k16, the values of legacy KeyConditions
 and QueryFilter) on tables with S/S, S/N, N/N and B/B keys, a GSI, an LSI and
-a GSI with two HASH attributes. A Unicode decimal digit below U+10000 in an N
+a GSI with two HASH attributes, and on 2026-12-03 (rows p1 to p25) on a table
+that does not exist. A Unicode decimal digit below U+10000 in an N
 value counts as the digit it stands for.
 The rows also pin where the two checks fall against the other Query checks:
 the numeric check after Limit, the ReturnConsumedCapacity enum and the
@@ -39,6 +40,8 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from test_conditional_operator import TWO_OR_MORE_MSG, WITHOUT_FILTER_MSG
+from test_expression_param_usage import NAMES_MSG, VALUES_PREFIX
 
 NUMERIC = "The parameter cannot be converted to a numeric value: "
 TYPE_MISMATCH = (
@@ -250,6 +253,12 @@ RCC_MSG = (
     "1 validation error detected: Value 'bad' at 'returnConsumedCapacity' failed to satisfy "
     "constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]"
 )
+SELECT_MSG = ("1 validation error detected: Value 'bad' at 'select' failed to satisfy constraint: "
+              "Member must satisfy enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, "
+              "ALL_PROJECTED_ATTRIBUTES]")
+EMPTY_AV = "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
+SEVERAL_AV = ("Supplied AttributeValue has more than one datatypes set, must contain exactly "
+              "one of the supported datatypes")
 V = "ValidationException"
 RNF = "ResourceNotFoundException"
 LEGACY_PK_N5 = {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [N5]}}
@@ -571,6 +580,42 @@ ROWS = [
     ("k7 legacy N abc with QueryFilter N bob", "nn", {**KC_ABC, **QF_BOB}, V, NUMERIC + "bob"),
     ("k16 legacy pk EQ N 1 with QueryFilter N bob", "nn",
      {"KeyConditions": {"pk": eq(N1)}, **QF_BOB}, V, NUMERIC + "bob"),
+    # The service makes these checks ahead of the numbers of the legacy values,
+    # and reports a QueryFilter value of two types or of none after Select
+    # (measured on Amazon DynamoDB in us-east-1 on 3 Dec 2026, each twice, on
+    # a table that does not exist: the checks come ahead of the table lookup).
+    ("p1 legacy N abc with ConditionalOperator and one QueryFilter condition", "nn",
+     {**KC_ABC, "QueryFilter": {"a": eq(SX)}, "ConditionalOperator": "OR"}, V, TWO_OR_MORE_MSG),
+    ("p2 legacy N abc with ConditionalOperator and no QueryFilter", "nn",
+     {**KC_ABC, "ConditionalOperator": "OR"}, V, WITHOUT_FILTER_MSG),
+    ("p3 legacy N abc with ExpressionAttributeValues and no expression", "nn",
+     {**KC_ABC, "ExpressionAttributeValues": {":v": SX}}, V, VALUES_PREFIX),
+    ("p4 legacy N abc with ExpressionAttributeNames and no expression", "nn",
+     {**KC_ABC, "ExpressionAttributeNames": {"#a": "a"}}, V, NAMES_MSG),
+    ("p5 legacy N abc with a QueryFilter value of two types", "nn",
+     {**KC_ABC, "QueryFilter": {"a": eq({"S": "x", "N": "1"})}}, V, SEVERAL_AV),
+    ("p6 legacy N abc with an empty QueryFilter value", "nn",
+     {**KC_ABC, "QueryFilter": {"a": eq({})}}, V, EMPTY_AV),
+    ("p13 legacy N abc with a QueryFilter value of two types and invalid Select", "nn",
+     {**KC_ABC, "QueryFilter": {"a": eq({"S": "x", "N": "1"})}, "Select": "BAD"},
+     V, SELECT_MSG.replace("'bad'", "'BAD'")),
+    ("p23 legacy N abc with two QueryFilter conditions and AND", "nn",
+     {**KC_ABC, "QueryFilter": {"a": eq(SX), "b": eq({"S": "y"})}, "ConditionalOperator": "AND"},
+     V, NUMERIC + "abc"),
+    ("p25 legacy N abc with one QueryFilter condition", "nn",
+     {**KC_ABC, "QueryFilter": {"a": eq(SX)}}, V, NUMERIC + "abc"),
+    ("p11 QueryFilter N bob with ExpressionAttributeValues and no expression", "nn",
+     {"KeyConditions": LEGACY_PK, **QF_BOB, "ExpressionAttributeValues": {":v": SX}},
+     V, VALUES_PREFIX),
+    ("p12 QueryFilter N bob with ConditionalOperator", "nn",
+     {"KeyConditions": LEGACY_PK, **QF_BOB, "ConditionalOperator": "OR"}, V, TWO_OR_MORE_MSG),
+    ("p16 QueryFilter N bob with ExpressionAttributeNames and no expression", "nn",
+     {"KeyConditions": LEGACY_PK, **QF_BOB, "ExpressionAttributeNames": {"#a": "a"}},
+     V, NAMES_MSG),
+    ("p15 QueryFilter operator FOO with N bob", "nn",
+     {"KeyConditions": LEGACY_PK,
+      "QueryFilter": {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [NB]}}},
+     V, NUMERIC + "bob"),
 ]
 
 
