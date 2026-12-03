@@ -23,7 +23,10 @@ fn bootstrap_config_debug_has_no_password() {
     };
     let shown = format!("{config:?} {config:#?}");
     assert!(!shown.contains(SECRET), "{shown}");
-    assert!(shown.contains("admin_user") && shown.contains("catalog"), "{shown}");
+    assert!(
+        shown.contains("admin_user") && shown.contains("catalog"),
+        "{shown}"
+    );
 }
 
 #[test]

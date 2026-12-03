@@ -429,7 +429,10 @@ impl std::fmt::Debug for PostgresTarget {
             .field("data_database_given", &self.data_database_given)
             .field(
                 "data_connection_row",
-                &self.data_connection_row.as_ref().map(|_| "<connection string>"),
+                &self
+                    .data_connection_row
+                    .as_ref()
+                    .map(|_| "<connection string>"),
             )
             .field("connect_timeout", &self.connect_timeout)
             .field("data_key", &self.data_key)
