@@ -447,6 +447,8 @@ async fn a_zero_budget_still_bounds_the_wait_for_the_index_lock() {
         return skip(test);
     }
     let d = Deployment::new().await;
+    // The orphan makes the check read after the index writers, which is the
+    // read that takes the index lock; without it the floor is never reached.
     d.plant_orphan().await;
     let writer = hold(&d.catalog_url(), "LOCK TABLE indexes IN ROW EXCLUSIVE MODE").await;
 
