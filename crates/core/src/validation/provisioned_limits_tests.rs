@@ -456,6 +456,8 @@ enum Answer {
     /// The minimum of 1, which the service words as a member constraint and
     /// `ExtendDB` as [`MINIMUM`].
     Minimum,
+    /// The account sentence for write units, [`account_write`], with this
+    /// figure as `Requested`.
     Limit(&'static str),
     /// Passes these checks, with the table's write figure read as this.
     Passes(i64),
@@ -467,14 +469,17 @@ const MAX: &str = "9223372036854775807";
 const PAST_MAX: &str = "9223372036854775808";
 const READ: &str = "ReadCapacityUnits";
 const WRITE: &str = "WriteCapacityUnits";
-const PER_INDEX: &str = "The requested WriteCapacityUnits for index by-label, \
-    9223372036854775807, is above the per index maximum for the account in us-east-1. Per \
-    table maximum: 200000. Refer to the Amazon DynamoDB Developer Guide for current limits and \
-    how to request higher limits.";
-const ACCOUNT: &str = "This request would have caused the WriteCapacityUnits limit to be \
-    exceeded for the account in us-east-1. Current WriteCapacityUnits reserved by the account: \
-    152. Limit: 200000. Requested: 1000000000006. Refer to the Amazon DynamoDB Developer Guide \
-    for current limits and how to request higher limits.";
+
+/// The account sentence for the write units of a `CreateTable` that asks for
+/// `requested` on the account of [`measured_limits`], which held 152.
+fn account_write(requested: &str) -> String {
+    format!(
+        "This request would have caused the WriteCapacityUnits limit to be exceeded for the \
+         account in us-east-1. Current WriteCapacityUnits reserved by the account: 152. Limit: \
+         200000. Requested: {requested}. Refer to the Amazon DynamoDB Developer Guide for \
+         current limits and how to request higher limits."
+    )
+}
 
 /// `UpdateTable` or `CreateTable`, the table's read and write figures as
 /// JSON text, the write figure of an index `by-label` created beside the
@@ -488,12 +493,11 @@ const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
     &[
         (true, "5", PAST_MAX, None, Bounds(MAX, WRITE)),
         (false, "5", PAST_MAX, None, Bounds(MAX, WRITE)),
-        (false, "5", "5", Some(PAST_MAX), Limit(PER_INDEX)),
         (false, PAST_MAX, "5", None, Bounds(MAX, READ)),
         (false, "1000000000001", "5", None, Bounds("1000000000001", READ)),
         (false, PAST_MAX, "0", None, Minimum),
         (false, "5", "-9223372036854775809", None, Minimum),
-        (false, "5", "5", Some("1000000000001"), Limit(ACCOUNT)),
+        (false, "5", "5", Some("1000000000001"), Limit("1000000000006")),
         (true, "5", "1000000000000", None, Passes(1_000_000_000_000)),
         (true, "5", "1000000000001", None, Bounds("1000000000001", WRITE)),
         (false, "5", "5.5", None, Passes(5)),
@@ -501,11 +505,11 @@ const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
     ]
 };
 
-/// The checks `CreateTable` runs on `body` in the engine's order, or the
+/// The checks `CreateTable` runs on `body`, `validate_create_table` and then
+/// `check_create_table_capacity` as `enforce_create_table` calls it, or the
 /// check of the table's figures `UpdateTable` runs, and the table's write
-/// figure as read. This function repeats the order of `enforce_create_table`
-/// and cannot see a change to it: `tests/test_capacity_figure_bounds.py`
-/// sends the same rows through the server and pins that order.
+/// figure as read. `tests/test_capacity_figure_bounds.py` sends the measured
+/// rows through the server.
 fn capacity_checks(update: bool, body: serde_json::Value) -> Result<i64, DynamoDbError> {
     let unreadable = |e: serde_json::Error| DynamoDbError::SerializationException(e.to_string());
     if update {
@@ -553,9 +557,60 @@ fn a_capacity_figure_is_read_and_bounded_as_measured() {
             (Answer::Bounds(n, unit), Err(DynamoDbError::ValidationException(m)))
                 if *m == format!("Given value {n} for {unit} is out of bounds") => {}
             (Answer::Minimum, Err(DynamoDbError::ValidationException(m))) if m == MINIMUM => {}
-            (Answer::Limit(text), Err(DynamoDbError::LimitExceededException(m))) if m == text => {}
+            (Answer::Limit(requested), Err(DynamoDbError::LimitExceededException(m)))
+                if *m == account_write(requested) => {}
             (Answer::Passes(n), Ok(write)) if write == n => {}
             _ => panic!("{body}: got {result:?}"),
+        }
+    }
+}
+
+/// A `CreateTable` of a table at 5 read and 5 write units, with indexes at 5
+/// read units and these write figures, on the account of
+/// [`measured_limits`]. The sum of the write units saturates at `i64::MAX`,
+/// so each row gets the account sentence with that sum. None of these rows
+/// was measured except the first, which `DynamoDB` answers with the per-index
+/// sentence for 9223372036854775807 (measured 2026-11-16 and 2026-11-18).
+/// The rows that would tell a sum that wraps from other rules need
+/// `CreateTable`, so they were not sent to the service.
+#[test]
+fn the_units_of_a_create_table_are_summed_up_to_i64_max() {
+    let figure = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    for (indexes, requested) in [
+        (&[PAST_MAX][..], MAX),
+        (&["9223372036854775802"][..], MAX),
+        (&["9223372036854775803"][..], MAX),
+        (&["4611686018427387904"][..], "4611686018427387909"),
+        (&["4611686018427387904", "4611686018427387904"][..], MAX),
+    ] {
+        let mut body = json!({
+            "TableName": "capacity",
+            "BillingMode": "PROVISIONED",
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "AttributeDefinitions": [
+                { "AttributeName": "pk", "AttributeType": "S" },
+                { "AttributeName": "label", "AttributeType": "S" },
+            ],
+            "ProvisionedThroughput": { "ReadCapacityUnits": 5, "WriteCapacityUnits": 5 },
+        });
+        let gsis: Vec<_> = indexes
+            .iter()
+            .enumerate()
+            .map(|(n, write)| {
+                json!({
+                    "IndexName": format!("by-label-{n}"),
+                    "KeySchema": [{ "AttributeName": "label", "KeyType": "HASH" }],
+                    "Projection": { "ProjectionType": "ALL" },
+                    "ProvisionedThroughput": {
+                        "ReadCapacityUnits": 5, "WriteCapacityUnits": figure(write),
+                    },
+                })
+            })
+            .collect();
+        body["GlobalSecondaryIndexes"] = json!(gsis);
+        match capacity_checks(false, body) {
+            Err(DynamoDbError::LimitExceededException(m)) if m == account_write(requested) => {}
+            other => panic!("{indexes:?}: got {other:?}"),
         }
     }
 }

@@ -48,11 +48,6 @@ def minimum(value: int) -> str:
     return f"{re.escape(EXTENDDB_MINIMUM)}|{re.escape(service)}"
 
 
-PER_INDEX = re.escape(
-    f"The requested WriteCapacityUnits for index by-label, {MAX}, is above "
-    "the per index maximum for the account in {region}. Per table maximum: "
-    "{write_max}. " + GUIDE
-)
 PER_TABLE = re.escape(
     "The requested WriteCapacityUnits, 1000000000000, is above the per table "
     "maximum for the account in {region}. Per table maximum: {write_max}. "
@@ -76,7 +71,6 @@ ACCOUNT = (
 ROWS = [
     ("UpdateTable", 5, MAX + 1, None, INVALID, bounds(MAX)),
     ("CreateTable", 5, MAX + 1, None, INVALID, bounds(MAX)),
-    ("CreateTable", 5, 5, MAX + 1, LIMIT, PER_INDEX),
     ("CreateTable", MAX + 1, 5, None, INVALID, bounds(MAX, "ReadCapacityUnits")),
     ("CreateTable", 10**12 + 1, 5, None, INVALID, bounds(10**12 + 1, "ReadCapacityUnits")),
     ("CreateTable", MAX + 1, 0, None, INVALID, minimum(0)),

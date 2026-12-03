@@ -59,13 +59,6 @@ impl CapacityUnits {
             write: throughput.write_capacity_units,
         }
     }
-
-    fn wrapping_add(self, other: Self) -> Self {
-        Self {
-            read: self.read.wrapping_add(other.read),
-            write: self.write.wrapping_add(other.write),
-        }
-    }
 }
 
 /// The two units a refusal can name, in the order the service checks them.
@@ -113,9 +106,6 @@ impl Unit {
 
 /// What a `CreateTable` request provisions: the table's units plus those of
 /// every global secondary index. `None` for an on-demand table.
-///
-/// The sum wraps past `i64::MAX`. Measured 2026-11-18: the service answers
-/// the per-index sentence for an index that takes the sum past it.
 #[must_use]
 pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> {
     if input.billing_mode.unwrap_or(BillingMode::Provisioned) == BillingMode::PayPerRequest {
@@ -129,7 +119,7 @@ pub fn create_table_capacity(input: &CreateTableInput) -> Option<CapacityUnits> 
             .flatten()
             .filter_map(|gsi| gsi.provisioned_throughput.as_ref())
             .map(CapacityUnits::of)
-            .fold(table, CapacityUnits::wrapping_add),
+            .fold(table, CapacityUnits::saturating_add),
     )
 }
 
