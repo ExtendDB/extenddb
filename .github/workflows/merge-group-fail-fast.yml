@@ -15,6 +15,8 @@
 # its own `if: failure()` steps. The group's other jobs are cancelled in
 # whatever step they are in: one that would have failed later shows as
 # cancelled, and one still in its `if: failure()` steps may not finish them.
+# A job that reaches its `timeout-minutes` also ends as cancelled, so the
+# watch counts a cancelled job as failed.
 #
 # Neither job checks out or runs repository code. Neither is a required check:
 # when they fail or never start, the queue behaves as it did without them.
@@ -106,7 +108,7 @@ jobs:
                 | ($req | map(.suite)) as $suites
                 | [($checks[]
                     | select(.status == "completed"
-                             and (.conclusion | IN("failure", "timed_out"))
+                             and (.conclusion | IN("failure", "timed_out", "cancelled"))
                              and (.suite | IN($suites[])))
                     | .name),
                    ($req[]
