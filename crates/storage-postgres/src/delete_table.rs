@@ -18,6 +18,7 @@
 
 use std::time::{Duration, Instant};
 
+use extenddb_core::error::{ErrorMessageKey, error_message};
 use extenddb_core::types::{DeleteTableInput, TableDescription, TableStatus};
 use extenddb_storage::error::StorageError;
 
@@ -41,8 +42,9 @@ impl PostgresEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         // Lock and fetch the row atomically with SELECT ... FOR UPDATE. A
-        // DELETING row is fetched too: DeleteTable of a table that is already
-        // being deleted returns its description, as the service does.
+        // DELETING row is fetched too, so DeleteTable of a table that is
+        // already being deleted is refused as the service refuses it, not
+        // answered as a table that does not exist.
         let row: Option<TableRow> = sqlx::query_as(
             r"SELECT table_name, key_schema, attribute_definitions, billing_mode,
                       provisioned_throughput, stream_specification, table_status,
@@ -64,6 +66,20 @@ impl PostgresEngine {
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
 
+        if row.table_status == "DELETING" {
+            // Already being removed (a deferred drop the control plane
+            // retries, or a delay of a second or more): nothing to change.
+            // The rollback releases the row lock. The service's refusal and
+            // message (measured 2026-11-30).
+            tx.rollback()
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            return Err(StorageError::IndexesInUse(error_message(
+                ErrorMessageKey::TableBeingDeleted,
+                &[&row.table_name],
+            )));
+        }
+
         // Fetch indexes for the response description.
         let index_rows: Vec<IndexRow> = sqlx::query_as(
             r"SELECT index_name, index_id, index_type, key_schema, projection,
@@ -74,20 +90,6 @@ impl PostgresEngine {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-        if row.table_status == "DELETING" {
-            // Already being removed (a deferred drop the control plane
-            // retries, or a delay of a second or more): nothing to change.
-            // The rollback releases the row lock.
-            tx.rollback()
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let desc = self.build_table_description_from_row(account_id, row, index_rows)?;
-            return Ok(TableDescription {
-                table_status: TableStatus::Deleting,
-                ..desc
-            });
-        }
 
         // REQ: DeletionProtectionEnabled check — real DynamoDB returns ValidationException
         if row.deletion_protection_enabled {
