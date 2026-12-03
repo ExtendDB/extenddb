@@ -4812,12 +4812,40 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
     assert_eq!(described.unwrap().backup_details.backup_status, "AVAILABLE");
     let deleted = delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &spellings).await;
     assert_eq!(deleted.unwrap().backup_details.backup_status, "DELETED");
-    for table in ["ab", long.as_str()] {
-        let spellings = own(&arn_of("aws", REGION, table, ID));
-        let described = describe_backup(&*fake, ACCOUNT, REGION, &spellings).await;
-        assert_eq!(answer(described.unwrap_err()), INVALID, "{table}");
-        let deleted = delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &spellings).await;
-        assert_eq!(answer(deleted.unwrap_err()), INVALID, "{table}");
+    // A segment of 1, 256 or 300 characters too, before a bad id or region
+    // field, and one of 255 characters is not found (3 Dec 2026).
+    let (t255, t256) = ("t".repeat(255), "t".repeat(256));
+    let length_rows = [
+        (arn_of("aws", REGION, "ab", ID), INVALID),
+        (arn_of("aws", REGION, &long, ID), INVALID),
+        (arn_of("aws", REGION, "a", ID), INVALID),
+        (arn_of("aws", REGION, &t256, ID), INVALID),
+        (arn_of("aws", REGION, "ab", "bad"), INVALID),
+        (arn_of("aws", "us/east-1", "ab", ID), INVALID),
+        (arn_of("aws", "US-EAST-1", "ab", ID), INVALID),
+        (arn_of("aws", REGION, &t255, ID), NOT_FOUND),
+    ];
+    for (candidate, expected) in length_rows {
+        let expected = expected.replace("{arn}", &candidate);
+        let field = backup_arn_field(
+            &json!({ "BackupArn": candidate }),
+            ACCOUNT,
+            REGION,
+            &limits(),
+        );
+        let (described, deleted) = match field {
+            Err(e) => {
+                let refused = answer(e);
+                (refused.clone(), refused)
+            }
+            Ok(spellings) => {
+                let described = describe_backup(&*fake, ACCOUNT, REGION, &spellings).await;
+                let deleted = delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &spellings).await;
+                (answer(described.unwrap_err()), answer(deleted.unwrap_err()))
+            }
+        };
+        assert_eq!(described, expected, "describe {candidate}");
+        assert_eq!(deleted, expected, "delete {candidate}");
     }
     assert!(fake.restores().is_empty());
 }

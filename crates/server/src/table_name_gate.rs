@@ -946,6 +946,7 @@ mod tests {
             (segment("ab"), "a*", invalid),
             (segment(&long), "a*", invalid),
             (segment("a b"), "a*", invalid),
+            (segment(&"t".repeat(256)), "a*", invalid),
             (segment("ab"), "t367name", "passed"),
             (segment(&long), "t367name", "passed"),
             (json!({ "BackupArn": "x" }), "ab", "passed"),
