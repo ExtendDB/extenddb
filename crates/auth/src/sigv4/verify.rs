@@ -7,8 +7,8 @@
 //! against the signature in the `Authorization` header using constant-time
 //! comparison to prevent timing attacks.
 
-use axum::http::HeaderMap;
 use extenddb_core::error::DynamoDbError;
+use http::HeaderMap;
 
 use super::canonical;
 use super::parse::ParsedAuthorization;
@@ -161,15 +161,15 @@ pub fn verify_signature(
 /// Returns the request date in the UTC basic form (see `basic_form`), which
 /// the caller passes to `check_scope`.
 ///
-/// Returns `IncompleteSignature` if the timestamp is missing or in a form
-/// the service does not read (see `request_instant`),
-/// `UnrecognizedClientException` if it is out of range, and
-/// `InternalServerError` if the system clock is misconfigured.
+/// Returns `IncompleteSignature` if the request has no date or a date in a
+/// form the service does not read (see `request_instant`),
+/// `UnrecognizedClientException` if the date is more than 15 minutes from
+/// now, and `InternalServerError` if the system clock is misconfigured.
 pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
     let request = request_instant(headers)?;
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .ok_or_else(|| DynamoDbError::InternalServerError("server clock error".to_owned()))?;
@@ -200,10 +200,10 @@ fn request_instant(headers: &HeaderMap) -> Result<time::OffsetDateTime, DynamoDb
     })
 }
 
-/// Extract the timestamp from `X-Amz-Date` header.
-/// Without that header, the `Date` value counts (see `request_date`).
+/// The request date (see `request_date`), or a refusal when the request has
+/// none.
 fn extract_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
-    request_date(headers).map(str::to_owned).ok_or_else(|| {
+    request_date(headers).ok_or_else(|| {
         DynamoDbError::IncompleteSignature(
             "Authorization header requires existence of 'X-Amz-Date' header".to_owned(),
         )
@@ -213,11 +213,13 @@ fn extract_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
 /// The request's date: the `X-Amz-Date` value when the request has that
 /// header, else the `Date` value. Measured 2026-11-21: the service reads
 /// `Date` only when `X-Amz-Date` is absent, and an empty value is no date.
-pub(crate) fn request_date(headers: &HeaderMap) -> Option<&str> {
+/// Measured 2026-12-02: it reads each byte as a Latin-1 character, so a
+/// value with a byte above 0x7F is a date that the format check refuses.
+pub(crate) fn request_date(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-amz-date")
         .or_else(|| headers.get("date"))
-        .and_then(|v| v.to_str().ok())
+        .map(|v| super::parse::latin1(v.as_bytes()))
         .filter(|v| !v.is_empty())
 }
 
@@ -236,7 +238,14 @@ pub(crate) fn request_date(headers: &HeaderMap) -> Option<&str> {
 /// `T24:00:00` is the next midnight. A part over its limit, a lower-case
 /// `t` or `z`, a space for `T`, a `,` before the fraction, a time without
 /// seconds and a `T` followed by a zone alone are refused.
+///
+/// `request_date` reads each byte as a Latin-1 character, and a character
+/// above 0x7F takes two bytes in a `str`, so a value that is not ASCII is
+/// refused before the parts are cut out by byte count.
 fn parse_request_date(s: &str) -> Option<time::OffsetDateTime> {
+    if !s.is_ascii() {
+        return None;
+    }
     let (year, month, day, rest) = three(s, 4, '-')?;
     if month > 12 || day > 31 {
         return None;
@@ -321,15 +330,15 @@ pub(crate) fn basic_form(instant: time::OffsetDateTime) -> String {
     )
 }
 
-/// Constant-time byte comparison to prevent timing attacks, through AWS-LC's
-/// `CRYPTO_memcmp` (`aws_lc_rs::constant_time::verify_slices_are_equal`).
+/// Constant-time byte comparison to prevent timing attacks, through the shared
+/// crypto module (AWS-LC's `CRYPTO_memcmp` on the server, `subtle` on wasm).
 ///
 /// The comparison of the contents is constant time; the length check is not.
 /// Inputs of different lengths return `false` at once, which reveals whether
 /// the lengths match. Callers compare against values of a fixed length that
 /// is not secret: hex-encoded signatures (always 64 bytes) and session tokens.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
+    extenddb_core::crypto::constant_time_eq(a, b)
 }
 
 #[cfg(test)]

@@ -268,6 +268,8 @@ _ALG = "AWS4-HMAC-SHA256"
 _CRED = "Credential=AKIAIOSFODNN7EXAMPLE/20261120/us-east-1/dynamodb/aws4_request"
 _SH = "SignedHeaders=host;x-amz-target"
 _SIG = "Signature=" + "0" * 64
+# The same key with a scope date of the send day, filled in by the test.
+_CRED_TODAY = "Credential=AKIAIOSFODNN7EXAMPLE/{today}/us-east-1/dynamodb/aws4_request"
 
 # The service's texts for a malformed Authorization header. {hash} is the
 # Base64 of the SHA-256 of the value without the spaces and tabs at its ends,
@@ -283,6 +285,9 @@ _UNSUPPORTED = "Unsupported AWS 'algorithm': '{}'. "
 _HTTP_DATE = "Sat, 21 Nov 2026 01:36:16 GMT"
 _BAD_DATE = "Date must be in ISO-8601 'basic format'. Got '{}'. See http://en.wikipedia.org/wiki/ISO_8601"
 _DATE = _BAD_DATE.format(_HTTP_DATE)
+# A date with a byte above 0x7F, which goes out as one byte.
+_BYTE_DATE = "20261202T210318Z\x80"
+_BYTE_DATE_TEXT = _BAD_DATE.format(_BYTE_DATE)
 _UNKNOWN_KEY = "The security token included in the request is invalid."
 
 # The forms of the request date, measured against the service on 2026-11-21
@@ -574,8 +579,10 @@ class TestRequestChecks:
         if self.endpoint_url is not None:
             assert text == "400 Bad Request", text[:200]
 
-    def _describe(self, authorization: str | None, date: str | list | None) -> tuple[int, dict]:
-        """Send a DescribeTable of a table that does not exist.
+    def _describe(
+        self, authorization: str | None, date: str | list | None, operation: str = "DescribeTable"
+    ) -> tuple[int, dict]:
+        """Send a DescribeTable, or a PutItem, of a table that does not exist.
 
         ``authorization`` goes out one byte per character, and None sends no
         Authorization header. ``date`` names a date header to send with the
@@ -585,7 +592,7 @@ class TestRequestChecks:
         u = urlparse(self.url)
         headers = [
             ("Host", u.netloc),
-            ("X-Amz-Target", "DynamoDB_20120810.DescribeTable"),
+            ("X-Amz-Target", f"DynamoDB_20120810.{operation}"),
             ("Content-Type", "application/x-amz-json-1.0"),
         ]
         if date == "X-Amz-Date":
@@ -596,9 +603,10 @@ class TestRequestChecks:
             headers.extend(date)
         if authorization is not None:
             headers.append(("Authorization", authorization))
-        status, text, _ = self._raw_request(
-            "POST", "/", headers, body=b'{"TableName": "no-such-table"}'
-        )
+        body = {"TableName": "no-such-table"}
+        if operation == "PutItem":
+            body["Item"] = {"pk": {"S": "x"}}
+        status, text, _ = self._raw_request("POST", "/", headers, body=json.dumps(body).encode())
         return status, json.loads(text)
 
     @pytest.mark.parametrize(
@@ -640,6 +648,12 @@ class TestRequestChecks:
             pytest.param("X-Amz-Date", f"{_ALG} {_CRED}, {_SIG}", _missing("SignedHeaders"),
                          id="no-signed-headers-with-date"),
             pytest.param("Date", f"{_ALG} {_CRED}, {_SH}", _missing("Signature"), id="no-signature-with-http-date"),
+            pytest.param("X-Amz-Date", f"{_ALG} Credential=, {_SH}, {_SIG}", _missing("Credential"),
+                         id="empty-credential-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG} {_CRED}, {_SH}, Signature=", _missing("Signature"),
+                         id="empty-signature-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG} {_CRED.replace('us-east-1', 'us-east-1 ')}, {_SH}, {_SIG}", _EQ,
+                         id="space-in-credential-with-date"),
             pytest.param(
                 "X-Amz-Date",
                 f"{_ALG} Credential=x, {_SH}, {_SIG}",
@@ -677,16 +691,25 @@ class TestRequestChecks:
                          id="empty-date-header"),
             pytest.param([("X-Amz-Date", ""), ("Date", _HTTP_DATE)], f"{_ALG} {_CRED}, {_SH}, {_SIG}",
                          _missing(date=True), id="empty-x-amz-date-and-http-date"),
+            pytest.param([("X-Amz-Date", _BYTE_DATE)], f"{_ALG} {_CRED}, {_SH}, {_SIG}", _BYTE_DATE_TEXT,
+                         id="byte-above-0x7f-in-x-amz-date"),
+            pytest.param([("Date", _BYTE_DATE)], f"{_ALG} {_CRED}, {_SH}, {_SIG}", _BYTE_DATE_TEXT,
+                         id="byte-above-0x7f-in-date"),
+            pytest.param([("X-Amz-Date", _BYTE_DATE), ("Date", "20261121T013616Z")],
+                         f"{_ALG} {_CRED}, {_SH}, {_SIG}", _BYTE_DATE_TEXT, id="byte-above-0x7f-before-date"),
         ],
     )
     def test_malformed_authorization_header(self, date, header, want):
-        # Measured against the service on 2026-11-20 and 2026-11-21. AWS4- in
-        # another case is refused first. A part with no '=' or no key is named
-        # before any missing parameter. Every missing parameter and a missing
-        # date header are named in one message. A date the service cannot
-        # read comes next, before the Bearer answer, another algorithm and
-        # the credential. The service reads Date only when the request has no
-        # X-Amz-Date, and an empty value is no date.
+        # Measured against the service on 2026-11-20 and 2026-11-21, and on
+        # 2026-12-02 and 2026-12-03 for the empty parameters and the space in
+        # the credential. AWS4- in another case is refused first. A part with
+        # no '=' or no key is named before any missing parameter. Every missing
+        # parameter, an empty Credential or Signature included, and a missing
+        # date header are named in one message. A date the service cannot read
+        # comes next, before the Bearer answer, another algorithm and the
+        # credential. The service reads Date only when the request has no
+        # X-Amz-Date, and an empty value is no date. It reads each byte of a
+        # date as a Latin-1 character (measured on 2026-12-02).
         status, payload = self._describe(header, date)
         assert status == 400, (status, payload)
         assert payload["__type"].endswith("#IncompleteSignatureException"), payload
@@ -754,6 +777,65 @@ class TestRequestChecks:
             # current" for one in the future.
             expired = ("Signature expired", "Signature not yet current")
             assert payload["message"].startswith(expired), (value, payload)
+
+    @pytest.mark.parametrize("minutes", [-16, 16], ids=["16-minutes-before", "16-minutes-after"])
+    def test_date_header_outside_the_window_is_refused(self, minutes):
+        # Measured against the service on 2026-12-03: a request dated only by
+        # Date, 16 minutes before or after now, gets the expiry answer before
+        # the key lookup, as a request dated by X-Amz-Date does. The service's
+        # type and text differ from extenddb's (#805), so the test checks the
+        # start of the text.
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() + minutes * 60))
+        header = f"{_ALG} Credential=AKIAIOSFODNN7EXAMPLE/{stamp[:8]}/us-east-1/dynamodb/aws4_request, {_SH}, {_SIG}"
+        status, payload = self._describe(header, [("Date", stamp)])
+        assert status == 400, (status, payload)
+        assert payload["message"].startswith(("Signature expired", "Signature not yet current")), payload
+
+    @pytest.mark.parametrize(
+        "date,pairs,want",
+        [
+            pytest.param("X-Amz-Date", "garbage", _EQ, id="alone"),
+            pytest.param("X-Amz-Date", f"{_CRED}, garbage", _EQ, id="second"),
+            pytest.param("X-Amz-Date", f"{_CRED}, {_SH}, garbage", _EQ, id="third"),
+            pytest.param("X-Amz-Date", f"garbage, {_CRED}, other", _EQ, id="first-and-third"),
+            pytest.param("X-Amz-Date", f"garbage, {_CRED}, {_SH}, {_SIG}",
+                         _missing("Credential", "Signature", "SignedHeaders"), id="first"),
+            pytest.param(None, f"garbage, {_CRED}, {_SH}, {_SIG}",
+                         _missing("Credential", "Signature", "SignedHeaders", date=True), id="first-no-date"),
+            pytest.param("X-Amz-Date", f"{_CRED}, garbage, {_SH}, {_SIG}", _missing("Signature", "SignedHeaders"),
+                         id="second-of-four"),
+            pytest.param("X-Amz-Date", f"{_CRED}, garbage, {_SH}, other", _missing("Signature", "SignedHeaders"),
+                         id="last-of-four"),
+            pytest.param("X-Amz-Date", f"{_CRED},, {_SH}, {_SIG}", _missing("Signature", "SignedHeaders"),
+                         id="empty-second"),
+            pytest.param("X-Amz-Date", f"=x, {_CRED}, {_SH}, {_SIG}", _KEY, id="no-key-first"),
+            pytest.param("X-Amz-Date", f"{_CRED}, {_SH}, =x", _KEY, id="no-key-third"),
+            pytest.param("X-Amz-Date", f"Credential=, {_SH}, {_SIG}", _missing("Credential"), id="empty-credential"),
+            pytest.param("X-Amz-Date", f"{_CRED.replace('us-east-1', 'us-east-1 ')}, {_SH}, {_SIG}",
+                         _missing("Signature", "SignedHeaders"), id="space-in-credential"),
+            pytest.param("X-Amz-Date", f"{_CRED_TODAY}, {_SH}, {_SIG}, garbage", None, id="after-signature"),
+        ],
+    )
+    def test_item_operation_authorization_header(self, date, pairs, want):
+        # Measured against the service on 2026-12-02 and 2026-12-03 with
+        # PutItem and a valid body, as here. Then PutItem reads the parts by
+        # position, as GetItem, DeleteItem, UpdateItem, Query, Scan,
+        # BatchGetItem, TransactGetItems and TransactWriteItems do. The third
+        # part is the rest of the value. A part with no '=' is named only when
+        # a parameter is missing and the part is the last of the three, and a
+        # part after the signature is part of the signature. With a body that
+        # is not a valid request, DynamoDB reads the parts by key (measured
+        # 2026-12-03), which ExtendDB does not do.
+        header = f"{_ALG} {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
+        status, payload = self._describe(header, date, "PutItem")
+        assert status == 400, (status, payload)
+        if want is None:
+            assert payload["__type"].endswith("#UnrecognizedClientException"), payload
+            assert payload["message"] == "The security token included in the request is invalid.", payload
+            return
+        assert payload["__type"].endswith("#IncompleteSignatureException"), payload
+        digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
+        assert payload["message"] == want.format(hash=digest), payload
 
     def test_session_token_with_a_long_term_key_is_rejected(self):
         _, _, env_token = _env_credentials()

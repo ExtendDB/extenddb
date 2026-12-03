@@ -16,8 +16,8 @@ pub mod sigv4;
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
 pub use credential_cache::{CachedCredential, CachedCredentialStore, ResolvedCredential};
 
-use axum::http::HeaderMap;
 use extenddb_core::error::DynamoDbError;
+use http::HeaderMap;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Auth provider trait: pluggable authentication.
@@ -46,6 +46,11 @@ pub enum AuthIdentity {
         account_id: String,
         role_name: String,
         session_name: String,
+        /// The access key ID the request was signed with. A role can hold
+        /// several sessions with one session name, and this key is what
+        /// identifies the session: authorization reads the session's policy,
+        /// tags and issue time by it.
+        access_key_id: String,
     },
 }
 
@@ -139,7 +144,30 @@ impl AuthProvider for BuiltinAuthProvider {
             .get("authorization")
             .map_or(&b""[..], |value| value.as_bytes());
 
-        // Parse Authorization header
+        // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
+        // DynamoDB reads the parts by position on these operations when the
+        // body is a valid request for the operation, and by key otherwise and
+        // on the other operations. The body is not checked here, so these
+        // operations read the parts by position whatever the body holds (see
+        // docs/differences-from-dynamodb.md).
+        let by_position = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+            .is_some_and(|operation| {
+                matches!(
+                    operation,
+                    "PutItem"
+                        | "GetItem"
+                        | "DeleteItem"
+                        | "UpdateItem"
+                        | "Query"
+                        | "Scan"
+                        | "BatchGetItem"
+                        | "TransactGetItems"
+                        | "TransactWriteItems"
+                )
+            });
         let has_date = sigv4::verify::request_date(headers).is_some();
 
         // The service checks the request timestamp, then the credential
@@ -155,10 +183,12 @@ impl AuthProvider for BuiltinAuthProvider {
         // missing parameters and before the algorithm and the credential,
         // as the service does (measured 2026-11-21). The request date it
         // returns is what the scope date is compared against.
-        let (parsed, timestamp) =
-            sigv4::parse::parse_authorization_with_date_check(auth_header, has_date, || {
-                sigv4::verify::validate_timestamp(headers)
-            })?;
+        let (parsed, timestamp) = sigv4::parse::parse_authorization_with_date_check(
+            auth_header,
+            has_date,
+            by_position,
+            || sigv4::verify::validate_timestamp(headers),
+        )?;
 
         // The credential scope must name this server's region, the dynamodb
         // service and the request date; the service reports every
@@ -239,6 +269,7 @@ impl AuthProvider for BuiltinAuthProvider {
                 account_id: credential.account_id.clone(),
                 role_name: credential.principal_name.clone(),
                 session_name: credential.session_name.clone().unwrap_or_default(),
+                access_key_id: parsed.access_key_id.clone(),
             })
         } else {
             Ok(AuthIdentity::User {
@@ -249,6 +280,8 @@ impl AuthProvider for BuiltinAuthProvider {
     }
 }
 
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

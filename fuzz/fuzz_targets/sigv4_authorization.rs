@@ -13,8 +13,11 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     // The header arrives as the bytes of an HTTP header value, in a request
-    // with or without a date header.
+    // with or without a date header, for an operation that reads the parts
+    // by key or by position.
     for has_date in [false, true] {
-        let _ = extenddb_auth::sigv4::parse::parse_authorization(data, has_date);
+        for by_position in [false, true] {
+            let _ = extenddb_auth::sigv4::parse::parse_authorization(data, has_date, by_position);
+        }
     }
 });
