@@ -392,28 +392,11 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
-### v1.2.0: CreateTable refuses the `SSESpecification` values that DynamoDB refuses, and CreateTable and UpdateTable refuse a `TableClass` outside its set
+### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
 
-**What changed** (#1114). Each refusal below is an HTTP 400 `ValidationException` with DynamoDB's text (measured 2026-11-13 to 2026-11-18). 1.1.0 created the table for each of the `SSESpecification` requests.
+**What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.
 
-- An `SSEType` outside `[AES256, KMS]` and a `KMSMasterKeyId` of more than 2048 characters are member faults. They go into one `N validation errors detected` message with the other member faults.
-- `{"Enabled": true, "SSEType": "AES256"}` gets `One or more parameter values were invalid: SSEType AES256 is not supported`.
-- An `SSEType` with `Enabled` false gets `One or more parameter values were invalid: SSEType can not be specified if Enabled is false`. A `KMSMasterKeyId` with `Enabled` false gets the same sentence with `KMSMasterKeyId` in place of `SSEType`.
-- A `KMSMasterKeyId` with `Enabled` true and no `SSEType` `KMS` gets `One or more parameter values were invalid: SSEType KMS is required if KMSMasterKeyId is specified`.
-- On CreateTable and UpdateTable, a `TableClass` outside `[STANDARD, STANDARD_INFREQUENT_ACCESS]` gets `Invalid table-class parameter provided. Please try again with a valid table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS].` 1.1.0 created or updated the table with that value, or answered another fault.
-
-CreateTable also reads an `Enabled` written as a string, as DynamoDB reads one on UpdateTable (measured 2026-12-02). In any ASCII case, `"true"`, `"t"`, `"yes"`, `"y"` and `"1"` are true, and `"false"`, `"f"`, `"no"`, `"n"` and `"0"` are false. So `{"Enabled": "true", "SSEType": "KMS"}` creates a table with encryption, where 1.1.0 created one without. Another string, such as `"on"`, gets `SerializationException` with `Unexpected token received from parser`.
-
-**Who is affected.** A client that sends one of these requests, or that sends `Enabled` as a string. A table that 1.1.0 created with a `TableClass` outside the set keeps it after the upgrade. No catalog migration or configuration change is required. After a rollback to 1.1.0, these requests get the 1.1.0 answers again.
-
-### v1.2.0: a `ProjectionType` or `StreamViewType` outside its set gets `ValidationException`, and UpdateTable reads `ReplicaUpdates`
-
-**What changed** (#1110). Two answers change, as DynamoDB gives them (measured 2026-11-13 to 2026-12-02):
-
-- On CreateTable and UpdateTable, a `ProjectionType` or a `StreamViewType` outside its set gets HTTP 400 `ValidationException` with DynamoDB's text. 1.1.0 answered `SerializationException`. The message names each refused member at its path, for example `1 validation error detected: Value 'EVERY_ATTRIBUTE' at 'globalSecondaryIndexes.1.member.projection.projectionType' failed to satisfy constraint: Member must satisfy enum value set: [ALL, INCLUDE, KEYS_ONLY]`. It lists at most ten faults. UpdateTable gives this refusal before it checks that the table exists, so an existing table does not change. With a member of the wrong JSON type in the body, such as a structure that is not a JSON object, the request still gets `SerializationException`.
-- UpdateTable reads `ReplicaUpdates`. A value that is neither null nor a list of JSON objects, such as `"x"` or `["x"]`, gets `SerializationException`. 1.1.0 did not read the member and accepted any value. ExtendDB does not act on a list of objects, as in 1.1.0.
-
-**Who is affected.** A client, a test or an alarm that expects `SerializationException` for such an enum value, or that sends `ReplicaUpdates` in another form. No catalog migration or configuration change is required. After a rollback to 1.1.0, these requests get the 1.1.0 answers again.
+**Who is affected.** MongoDB deployments whose policies allow or deny on `aws:ResourceTag` for tables being deleted. No catalog migration or configuration change is required. PostgreSQL and SQLite already removed the tags and the catalog row together.
 
 ### v1.2.0: `DeleteTable` refuses a table that is already DELETING, and a DELETING table is described without seven members
 
@@ -432,6 +415,29 @@ CreateTable also reads an `Enabled` written as a string, as DynamoDB reads one o
 - When the 5 s run out, the disable still answers 200 and logs `TTL index drop failed`. The index stays until the TTL worker's next pass (every 60 s) drops it, or an enable on another attribute replaces it. Until then, writes still evaluate the index's cast of the old attribute.
 
 **Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
+
+### v1.2.0: a `ProjectionType` or `StreamViewType` outside its set gets `ValidationException`, and UpdateTable reads `ReplicaUpdates`
+
+**What changed** (#1110). Two answers change, as DynamoDB gives them (measured 2026-11-13 to 2026-12-02):
+
+- On CreateTable and UpdateTable, a `ProjectionType` or a `StreamViewType` outside its set gets HTTP 400 `ValidationException` with DynamoDB's text. 1.1.0 answered `SerializationException`. The message names each refused member at its path, for example `1 validation error detected: Value 'EVERY_ATTRIBUTE' at 'globalSecondaryIndexes.1.member.projection.projectionType' failed to satisfy constraint: Member must satisfy enum value set: [ALL, INCLUDE, KEYS_ONLY]`. It lists at most ten faults. UpdateTable gives this refusal before it checks that the table exists, so an existing table does not change. With a member of the wrong JSON type in the body, such as a structure that is not a JSON object, the request still gets `SerializationException`.
+- UpdateTable reads `ReplicaUpdates`. A value that is neither null nor a list of JSON objects, such as `"x"` or `["x"]`, gets `SerializationException`. 1.1.0 did not read the member and accepted any value. ExtendDB does not act on a list of objects, as in 1.1.0.
+
+**Who is affected.** A client, a test or an alarm that expects `SerializationException` for such an enum value, or that sends `ReplicaUpdates` in another form. No catalog migration or configuration change is required. After a rollback to 1.1.0, these requests get the 1.1.0 answers again.
+
+### v1.2.0: CreateTable refuses the `SSESpecification` values that DynamoDB refuses, and CreateTable and UpdateTable refuse a `TableClass` outside its set
+
+**What changed** (#1114). Each refusal below is an HTTP 400 `ValidationException` with DynamoDB's text (measured 2026-11-13 to 2026-11-18). 1.1.0 created the table for each of the `SSESpecification` requests.
+
+- An `SSEType` outside `[AES256, KMS]` and a `KMSMasterKeyId` of more than 2048 characters are member faults. They go into one `N validation errors detected` message with the other member faults.
+- `{"Enabled": true, "SSEType": "AES256"}` gets `One or more parameter values were invalid: SSEType AES256 is not supported`.
+- An `SSEType` with `Enabled` false gets `One or more parameter values were invalid: SSEType can not be specified if Enabled is false`. A `KMSMasterKeyId` with `Enabled` false gets the same sentence with `KMSMasterKeyId` in place of `SSEType`.
+- A `KMSMasterKeyId` with `Enabled` true and no `SSEType` `KMS` gets `One or more parameter values were invalid: SSEType KMS is required if KMSMasterKeyId is specified`.
+- On CreateTable and UpdateTable, a `TableClass` outside `[STANDARD, STANDARD_INFREQUENT_ACCESS]` gets `Invalid table-class parameter provided. Please try again with a valid table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS].` 1.1.0 created or updated the table with that value, or answered another fault.
+
+CreateTable also reads an `Enabled` written as a string, as DynamoDB reads one on UpdateTable (measured 2026-12-02). In any ASCII case, `"true"`, `"t"`, `"yes"`, `"y"` and `"1"` are true, and `"false"`, `"f"`, `"no"`, `"n"` and `"0"` are false. So `{"Enabled": "true", "SSEType": "KMS"}` creates a table with encryption, where 1.1.0 created one without. Another string, such as `"on"`, gets `SerializationException` with `Unexpected token received from parser`.
+
+**Who is affected.** A client that sends one of these requests, or that sends `Enabled` as a string. A table that 1.1.0 created with a `TableClass` outside the set keeps it after the upgrade. No catalog migration or configuration change is required. After a rollback to 1.1.0, these requests get the 1.1.0 answers again.
 
 ### v1.1.0: latency `segments` are summed into time buckets
 
