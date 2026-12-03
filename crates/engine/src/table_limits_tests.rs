@@ -47,7 +47,9 @@ fn create(name: &str, read: i64, write: i64) -> Op {
 /// and 1 write units.
 fn create_with_index(name: &str, read: i64, index_read: i64) -> Op {
     let mut request = provisioned(name, read, 1);
-    let definitions = request["AttributeDefinitions"].as_array_mut().expect("a list");
+    let definitions = request["AttributeDefinitions"]
+        .as_array_mut()
+        .expect("a list");
     definitions.push(json!({ "AttributeName": "g", "AttributeType": "S" }));
     request["GlobalSecondaryIndexes"] = json!([{
         "IndexName": "gix",

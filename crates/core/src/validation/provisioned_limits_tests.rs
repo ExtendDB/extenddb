@@ -190,9 +190,8 @@ fn a_gsi_create_over_the_maximum_is_the_measured_account_sentence() {
 /// A provisioned `CreateTable` of a table at `table` read and write units,
 /// with one global secondary index per `(name, read, write)` of `indexes`.
 fn provisioned_table(table: (i64, i64), indexes: &[(&str, i64, i64)]) -> CreateTableInput {
-    let throughput = |read: i64, write: i64| {
-        json!({ "ReadCapacityUnits": read, "WriteCapacityUnits": write })
-    };
+    let throughput =
+        |read: i64, write: i64| json!({ "ReadCapacityUnits": read, "WriteCapacityUnits": write });
     let mut body = json!({
         "TableName": "t",
         "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
