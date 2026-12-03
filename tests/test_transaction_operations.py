@@ -379,7 +379,11 @@ def test_transact_write_condition_on_nonexistent_item(dynamodb_client, hash_tabl
 
 
 def test_transact_get_empty_projection_omits_item(dynamodb_client, hash_table):
-    """TransactGetItems with projection resolving to no attributes omits Item."""
+    """TransactGetItems with a projection that selects nothing answers an empty Item.
+
+    An existing item whose projection resolves to no attribute answers
+    {"Item": {}}, which tells it apart from a missing item's {} (#867).
+    """
     dynamodb_client.put_item(
         TableName=hash_table,
         Item={"pk": {"S": "proj-empty"}, "real_attr": {"S": "value"}},
@@ -395,8 +399,8 @@ def test_transact_get_empty_projection_omits_item(dynamodb_client, hash_table):
             }
         ]
     )
-    # Item exists but projection yields nothing — no Item key in response
-    assert "Item" not in resp["Responses"][0]
+    # Item exists but projection yields nothing: an empty Item, as DynamoDB answers
+    assert resp["Responses"][0] == {"Item": {}}
 
 
 def test_transact_get_valid_projection_includes_item(dynamodb_client, hash_table):
