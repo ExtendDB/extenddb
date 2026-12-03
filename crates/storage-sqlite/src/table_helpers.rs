@@ -324,7 +324,7 @@ impl SqliteEngine {
             key_schema,
             attribute_definitions: attr_defs,
             table_status,
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: row.table_size_bytes,
             item_count: row.item_count,
             table_arn: row.table_arn,
