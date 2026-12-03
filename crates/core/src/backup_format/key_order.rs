@@ -21,16 +21,15 @@
 //!   number it parses to its normalized form (`5.0` to `5`, `1.5E3` to
 //!   `1500`), which covers request items and data file lines alike, so a
 //!   stored valid number holds the normalized string. It keeps an invalid
-//!   number as written, and whether that reaches a backend depends on the
-//!   operation. `PutItem` refuses it: its validation runs the item number
-//!   check (`validate_item_numbers`) before a backend stores the item.
-//!   `BatchWriteItem` and `TransactWriteItems` do not, and store an invalid
-//!   `N` key value as written (`1E126`, `abc` and `1E-131` are stored and
-//!   returned by `Scan` as written; #618). `UpdateItem` on an absent item,
-//!   which creates the item from its `Key`, and `ImportTable` do not run
-//!   that check on the key either; `UpdateItem` cannot change the key of an
-//!   existing item, and a restore validates every item. So a table can hold
-//!   an `N` key that [`KeyOrder::validate_key_item`] refuses.
+//!   number as written, and every write path refuses it before a backend
+//!   stores it: the items and keys of `PutItem`, `UpdateItem`,
+//!   `BatchWriteItem` and `TransactWriteItems`, `ImportTable` rows, and a
+//!   restore, which validates every item (#620). Releases before v0.1.15
+//!   did not check `BatchWriteItem` and `TransactWriteItems`, which stored an
+//!   invalid `N` key value as written (`1E126`, `abc` and `1E-131` were
+//!   stored and returned by `Scan` as written; #618). So a table written by
+//!   one of those releases can hold an `N` key that
+//!   [`KeyOrder::validate_key_item`] refuses.
 //!
 //!   A key-ordered writer that meets such a stored key refuses the backup
 //!   with an error naming the key. The format cannot carry the key as a
@@ -66,8 +65,9 @@
 //!   value would be: `0E2147483648` and `0E-2147483649` are refused, and so
 //!   is a zero whose exponent less its fraction digits is outside the
 //!   magnitude range below (`0E2147483647`, `0.0E-2147483648`), while `0E125`
-//!   and `0E-130` are `0`. The value must have at most 38 significant digits after
-//!   leading and trailing zeros are dropped and a magnitude within
+//!   and `0E-130` are `0`. The value must have at most 38 significant
+//!   digits after leading and trailing zeros are dropped and a magnitude
+//!   within
 //!   10^-130 to just under 10^126 (`1E-130` and `9.9E125` are accepted,
 //!   `1E-131` and `1E126` refused). Output: plain decimal without an
 //!   exponent, a `-` only for a negative value, no leading zeros except the
