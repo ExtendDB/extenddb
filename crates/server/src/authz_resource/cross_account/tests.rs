@@ -377,6 +377,28 @@ fn shape_checks_come_first_only_for_a_known_account() {
         message(&known).1,
         resource_policy_denial(p, "DescribeStream", STREAM)
     );
+    // A backup ARN with a table segment outside the pattern: "Access is
+    // denied" in an account the catalog does not hold (measured 2026-11-22
+    // on the three operations), and the owner-only answer in one it holds,
+    // as a well-formed one gets (measured 2026-11-25 with an account that
+    // exists, on DescribeBackup and RestoreTableFromBackup).
+    let segment = BACKUP.replace("table/t/", "table/a b/");
+    let owner = ("ValidationException", OWNER_ONLY.to_owned());
+    for op in ["DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"] {
+        for arn in [BACKUP, segment.as_str()] {
+            let input = json!({ "BackupArn": arn });
+            assert_eq!(
+                message(&answer(op, &input, op, arn, true, p, R)),
+                owner,
+                "{op} {arn}"
+            );
+            assert_eq!(
+                message(&answer(op, &input, op, arn, false, p, R)),
+                access,
+                "{op} {arn}"
+            );
+        }
+    }
 }
 
 /// A stream ARN in another account with another partition, service or region,
