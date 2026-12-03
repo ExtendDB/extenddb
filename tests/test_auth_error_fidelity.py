@@ -641,19 +641,6 @@ class TestRequestChecks:
         # after the algorithm ends it as a space does.
         assert self._describe(header, date) == self._describe(reference, date)
 
-    @pytest.mark.parametrize("separator", [", ", ",,"], ids=["comma-and-space", "two-commas"])
-    def test_item_operation_separators_after_algorithm(self, separator):
-        # Measured against the service on 2026-12-03 with PutItem: a comma and
-        # a space, or two commas, after the algorithm end it, and the parts
-        # that follow are read by position.
-        header = f"{_ALG}{separator}{_CRED_TODAY}, {_SH}, {_SIG}".format(
-            today=time.strftime("%Y%m%d", time.gmtime())
-        )
-        status, payload = self._describe(header, "X-Amz-Date", "PutItem")
-        assert status == 400, (status, payload)
-        assert payload["__type"].endswith("#UnrecognizedClientException"), payload
-        assert payload["message"] == "The security token included in the request is invalid.", payload
-
     @pytest.mark.parametrize(
         "date,pairs,want",
         [
@@ -697,6 +684,19 @@ class TestRequestChecks:
         assert payload["__type"].endswith("#IncompleteSignatureException"), payload
         digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
         assert payload["message"] == want.format(hash=digest), payload
+
+    @pytest.mark.parametrize("separator", [", ", ",,"], ids=["comma-and-space", "two-commas"])
+    def test_item_operation_separators_after_algorithm(self, separator):
+        # Measured against the service on 2026-12-03 with PutItem: a comma and
+        # a space, or two commas, after the algorithm end it, and the parts
+        # that follow are read by position.
+        header = f"{_ALG}{separator}{_CRED_TODAY}, {_SH}, {_SIG}".format(
+            today=time.strftime("%Y%m%d", time.gmtime())
+        )
+        status, payload = self._describe(header, "X-Amz-Date", "PutItem")
+        assert status == 400, (status, payload)
+        assert payload["__type"].endswith("#UnrecognizedClientException"), payload
+        assert payload["message"] == "The security token included in the request is invalid.", payload
 
     def test_session_token_with_a_long_term_key_is_rejected(self):
         _, _, env_token = _env_credentials()
