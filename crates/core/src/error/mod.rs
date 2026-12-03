@@ -503,6 +503,7 @@ pub fn webassembly_unsupported_message(subject: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::AttributeValue;
 
     /// SP-ERR-002: verify every variant returns the correct HTTP status code.
     #[test]
@@ -652,51 +653,50 @@ mod tests {
         );
     }
 
-    /// The body `error_document` writes for `error`, parsed.
-    fn document(error: &DynamoDbError) -> serde_json::Value {
-        serde_json::from_slice(&error_document(error)).expect("an error document is JSON")
-    }
-
+    /// The bytes of each body: `__type`, then `CancellationReasons` or `Item`,
+    /// then the message, which is omitted when empty (REQ-ERR-003), and a
+    /// cancellation reason as `Code`, `Item`, `Message`. DynamoDB wrote these
+    /// orders in us-east-1 on 2026-11-20 (raw bodies, each request twice). An
+    /// `Item` here holds one attribute, because DynamoDB changed the order of
+    /// the attributes inside an `Item` between two sends of one request.
     #[test]
-    fn error_document_carries_type_and_message() {
-        let doc = document(&DynamoDbError::ValidationException("bad input".to_owned()));
-        assert_eq!(
-            doc["__type"],
-            serde_json::json!("com.amazon.coral.validate#ValidationException")
-        );
-        assert_eq!(doc["message"], serde_json::json!("bad input"));
-    }
-
-    #[test]
-    fn error_document_omits_empty_message() {
-        // REQ-ERR-003: real DynamoDB omits `message` when it is empty.
-        let doc = document(&DynamoDbError::UnknownOperationException(String::new()));
-        assert_eq!(
-            doc["__type"],
-            serde_json::json!("com.amazon.coral.service#UnknownOperationException")
-        );
-        assert!(doc.get("message").is_none(), "{doc}");
-    }
-
-    #[test]
-    fn error_document_includes_cancellation_reasons() {
-        let doc = document(&DynamoDbError::TransactionCanceledException {
-            message: "Transaction cancelled".to_owned(),
-            cancellation_reasons: vec![CancellationReason {
-                code: "ConditionalCheckFailed".to_owned(),
-                message: Some("The conditional request failed".to_owned()),
-                item: None,
-            }],
-        });
-        assert_eq!(doc["Message"], serde_json::json!("Transaction cancelled"));
-        let reasons = doc["CancellationReasons"]
-            .as_array()
-            .expect("CancellationReasons is an array");
-        assert_eq!(reasons.len(), 1);
-        assert_eq!(
-            reasons[0]["Code"],
-            serde_json::json!("ConditionalCheckFailed")
-        );
+    fn error_document_writes_the_members_in_the_service_order() {
+        let item = Item::from([("pk".to_owned(), AttributeValue::S("e1222".to_owned()))]);
+        let failed = "The conditional request failed";
+        let rows = [
+            (
+                DynamoDbError::ValidationException("bad input".to_owned()),
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"bad input"}"#,
+            ),
+            (
+                DynamoDbError::UnknownOperationException(String::new()),
+                r#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#,
+            ),
+            (
+                DynamoDbError::TransactionCanceledException {
+                    message:
+                        "Transaction cancelled, please refer cancellation reasons for specific \
+                         reasons [ConditionalCheckFailed]"
+                            .to_owned(),
+                    cancellation_reasons: vec![CancellationReason {
+                        code: "ConditionalCheckFailed".to_owned(),
+                        item: Some(item.clone()),
+                        message: Some(failed.to_owned()),
+                    }],
+                },
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"e1222"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
+            ),
+            (
+                DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item)),
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
+            ),
+        ];
+        let got: Vec<String> = rows
+            .iter()
+            .map(|(error, _)| String::from_utf8(error_document(error)).expect("UTF-8 body"))
+            .collect();
+        let want: Vec<&str> = rows.iter().map(|(_, body)| *body).collect();
+        assert_eq!(got, want);
     }
 
     #[test]
