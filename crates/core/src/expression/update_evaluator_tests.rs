@@ -772,6 +772,24 @@ mod number_arithmetic {
         }
     }
 
+    /// A result that is zero is `0`, whatever scale the arithmetic gave it:
+    /// `1.5E-130 - 1.5E-130` has 131 fraction digits, which as a written
+    /// number would be below the range.
+    #[test]
+    fn a_zero_result_is_zero_whatever_its_scale() {
+        let small = "1.5E-130";
+        for (expression, stored, value) in [
+            ("SET n = n - :v", small, small),
+            ("SET n = :v - n", small, small),
+            ("ADD n :v", small, "-1.5E-130"),
+            ("SET n = n + :v", "-1.5E-130", small),
+        ] {
+            let (result, n) = update_n(expression, stored, value);
+            result.unwrap_or_else(|e| panic!("`{expression}`, n = {stored}: {e:?}"));
+            assert_eq!(n, Some(AttributeValue::N("0".to_owned())), "`{expression}`");
+        }
+    }
+
     /// The result is stored as the service spells it (measured 2026-11-03,
     /// us-east-1): no trailing zeros after the point, no exponent, and `0`
     /// for a zero.
