@@ -223,21 +223,30 @@ pub(crate) fn request_date(headers: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Parse the request date as the service reads it (measured 2026-11-21 in
-/// us-east-1), to the instant in UTC. The date is `YYYYMMDD` or
-/// `YYYY-MM-DD`; the time, after an upper-case `T`, is `HHMMSS` or
-/// `HH:MM:SS`, each form chosen on its own (`2026-11-21T220639Z` and
-/// `20261121T22:06:40Z` are read), then an optional fraction (a `.` and any
-/// digits, none included) and an optional zone (`Z`, or an offset of two
-/// digits of hours and optional two digits of minutes: `+01:00`, `+0100`,
-/// `+01`); no zone is UTC. A date alone, or with a `T` and nothing after
-/// it, is midnight UTC. Each part is checked against a limit (month 12, day
-/// 31, hour 24, minute 60, second 60, offset 99 hours and 99 minutes) and
-/// the parts are then added up with no calendar check: month 00 is January,
-/// day 00 is the day before the first, `2026-02-30` is 2 March and
-/// `T24:00:00` is the next midnight. A part over its limit, a lower-case
-/// `t` or `z`, a space for `T`, a `,` before the fraction, a time without
-/// seconds and a `T` followed by a zone alone are refused.
+/// Parse the request date to the instant in UTC, in the forms below, which
+/// the service reads (measured in us-east-1 on 2026-11-21, 2026-11-22 and
+/// 2026-12-03). The date is `YYYYMMDD` or `YYYY-MM-DD`, from year 0001.
+/// The time, after an upper-case `T`, is `HHMMSS` or `HH:MM:SS`, each form
+/// chosen on its own (`2026-11-21T220639Z` and `20261121T22:06:40Z` are
+/// read). An optional fraction follows: a `.` and up to nine digits, none
+/// included. Then an optional zone: `Z`, `z`, or an offset of two digits of
+/// hours and optional two digits of minutes (`+01:00`, `+0100`, `+01`). No
+/// zone is UTC. The sign of an offset applies to its hours only, as the
+/// service reads it: `-03:30` is 2 hours 30 minutes behind UTC, and
+/// `-00:30` is 30 minutes ahead. A date alone, or with a `T` and nothing
+/// after it, is midnight UTC. Each part is checked against a limit (month
+/// 12, day 31, hour 24, minute 60, second 60, offset 99 hours and 99
+/// minutes) and the parts are then added up with no calendar check: month
+/// 00 is January, day 00 is the day before the first, `2026-02-30` is 2
+/// March and `T24:00:00` is the next midnight.
+///
+/// Every other value is refused, among them year 0000, a part over its
+/// limit, a fraction of ten or more digits, a `,` before or inside the
+/// fraction, a lower-case `t`, a space for `T`, a one-digit offset hour,
+/// text after the offset and a `T` followed by a zone alone. A time without
+/// seconds is refused too. The service reads a time of hours, or of hours
+/// and minutes, when nothing follows it, and an ordinal date such as
+/// `2026-333`. This parse refuses both.
 ///
 /// `request_date` reads each byte as a Latin-1 character, and a character
 /// above 0x7F takes two bytes in a `str`, so a value that is not ASCII is
@@ -247,7 +256,7 @@ fn parse_request_date(s: &str) -> Option<time::OffsetDateTime> {
         return None;
     }
     let (year, month, day, rest) = three(s, 4, '-')?;
-    if month > 12 || day > 31 {
+    if year == 0 || month > 12 || day > 31 {
         return None;
     }
 
@@ -259,16 +268,17 @@ fn parse_request_date(s: &str) -> Option<time::OffsetDateTime> {
             if hour > 24 || minute > 60 || second > 60 {
                 return None;
             }
-            let rest = rest
-                .strip_prefix('.')
-                .map_or(rest, |f| f.trim_start_matches(|c: char| c.is_ascii_digit()));
+            let rest = rest.strip_prefix('.').map_or(Some(rest), |f| {
+                let after = f.trim_start_matches(|c: char| c.is_ascii_digit());
+                (f.len() - after.len() <= 9).then_some(after)
+            })?;
             let clock = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
             (clock, rest)
         }
     };
 
     let offset = match rest {
-        "" | "Z" => 0,
+        "" | "Z" | "z" => 0,
         _ => {
             let (sign, rest) = match rest.strip_prefix('+') {
                 Some(rest) => (1, rest),
@@ -280,7 +290,7 @@ fn parse_request_date(s: &str) -> Option<time::OffsetDateTime> {
             if !rest.is_empty() {
                 return None;
             }
-            sign * (hours * 3600 + minutes * 60)
+            sign * hours * 3600 + minutes * 60
         }
     };
 

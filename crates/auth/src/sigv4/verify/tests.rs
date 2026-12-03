@@ -62,6 +62,30 @@ fn the_request_date_is_read_in_the_basic_and_the_extended_form() {
         ("2026-11-21T22:57:03+00:99", Some("20261121T211803Z")),
         ("2026-11-21T24:00:00Z", Some("20261122T000000Z")),
         ("2026-11-21TZ", None),
+        // Measured 3 Dec 2026 13:05Z. The minus of an offset applies to the
+        // hours only (the first row's expiry text names 20260101T023000Z).
+        ("2026-01-01T00:00:00-03:30", Some("20260101T023000Z")),
+        ("2026-12-03T10:35:04-03:30", Some("20261203T130504Z")),
+        ("20261203T103505-0330", Some("20261203T130505Z")),
+        ("2026-12-03T13:35:05-00:30", Some("20261203T130505Z")),
+        // Nine fraction digits are read, ten are refused.
+        ("2026-12-03T13:05:06.123456789Z", Some("20261203T130506Z")),
+        ("2026-12-03T13:05:07.1234567890Z", None),
+        // One past each limit: minute 61, second 61, day 32, a one-digit
+        // offset hour, text after the offset and a `,` in the fraction. Month
+        // 12 is read, and so is hour 24 with minutes.
+        ("20261203T136107Z", None),
+        ("20261203T130561Z", None),
+        ("20261232T130509Z", None),
+        ("2026-12-03T13:05:09+5:30", None),
+        ("2026-12-03T13:05:10+05:30:00", None),
+        ("2026-12-03T13:05:10.12,3Z", None),
+        ("20261231T000000Z", Some("20261231T000000Z")),
+        ("20261121T240100Z", Some("20261122T000100Z")),
+        // Year 0000 is refused and 0001 is read. A lower-case z is read.
+        ("00001203T130512Z", None),
+        ("00010101T000000Z", Some("00010101T000000Z")),
+        ("2026-12-03T13:05:14z", Some("20261203T130514Z")),
     ];
     for (value, want) in rows {
         let got = parse_request_date(value).map(basic_form);

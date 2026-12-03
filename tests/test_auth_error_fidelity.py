@@ -359,6 +359,21 @@ _DATE_FORMS = [
     # Five digits of time (measured 2026-11-22 00:52Z: `20261122T00524Z`).
     pytest.param("%Y%m%dT%H%M0Z", 0, "utc", "format", id="five-digit-time"),
     pytest.param("%Y-%m-%dTZ", 0, "utc", "format", id="t-and-zone"),
+    # Measured 2026-12-03 13:05Z. The minus of an offset applies to the hours
+    # only, so -03:30 is 2 h 30 min behind UTC and -00:30 is 30 min ahead.
+    pytest.param("%Y-%m-%dT%H:%M:%S-03:30", -9000, "utc", "key", id="minus-three-thirty"),
+    pytest.param("%Y%m%dT%H%M%S-0330", -9000, "utc", "key", id="basic-minus-three-thirty"),
+    pytest.param("%Y-%m-%dT%H:%M:%S-00:30", 1800, "utc", "key", id="minus-zero-thirty"),
+    pytest.param("%Y-%m-%dT%H:%M:%S.123456789Z", 0, "utc", "key", id="nine-digit-fraction"),
+    pytest.param("%Y-%m-%dT%H:%M:%S.1234567890Z", 0, "utc", "format", id="ten-digit-fraction"),
+    pytest.param("%Y%m%dT%H61%SZ", 0, "utc", "format", id="minute-61"),
+    pytest.param("%Y%m%dT%H%M61Z", 0, "utc", "format", id="second-61"),
+    pytest.param("%Y%m32T%H%M%SZ", 0, "utc", "format", id="day-32"),
+    pytest.param("%Y-%m-%dT%H:%M:%S+5:30", 0, "utc", "format", id="one-digit-offset-hour"),
+    pytest.param("%Y-%m-%dT%H:%M:%S+05:30:00", 0, "utc", "format", id="text-after-offset"),
+    pytest.param("%Y-%m-%dT%H:%M:%S.12,3Z", 0, "utc", "format", id="comma-in-fraction"),
+    pytest.param("0000%m%dT%H%M%SZ", 0, "utc", "format", id="year-0000"),
+    pytest.param("%Y-%m-%dT%H:%M:%Sz", 0, "utc", "key", id="lower-case-z"),
 ]
 
 
@@ -749,12 +764,13 @@ class TestRequestChecks:
 
     @pytest.mark.parametrize("template,shift,scope,want", _DATE_FORMS)
     def test_request_date_forms(self, template, shift, scope, want):
-        # Measured against the service on 2026-11-21: X-Amz-Date is read as an
-        # ISO-8601 date and time in the basic or the extended form, with an
-        # optional fraction and an optional zone, and a date with no time as
-        # midnight UTC. The scope date is compared with the UTC day of that
-        # instant. A lower-case t or z, a space for T, a time without seconds
-        # and a part over its limit get the basic format text with the value.
+        # Measured against the service on 2026-11-21 and 2026-12-03: X-Amz-Date
+        # is read as an ISO-8601 date and time in the basic or the extended
+        # form, with an optional fraction of up to nine digits and an optional
+        # zone, and a date with no time as midnight UTC. The scope date is
+        # compared with the UTC day of that instant. A lower-case t, a space
+        # for T, a time with a zone and no seconds and a part over its limit
+        # get the basic format text with the value.
         now = time.time()
         value = time.strftime(template, time.gmtime(now + shift))
         day = time.strftime("%Y%m%d", time.gmtime(
