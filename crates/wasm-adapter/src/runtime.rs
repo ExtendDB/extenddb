@@ -333,15 +333,47 @@ mod tests {
         }
     }
 
-    /// An error answer is the body the server sends, with `__type` first. In
-    /// name order, the `Message` of a `SerializationException` would come
-    /// before `__type`.
+    /// An error answer is the body the server sends: `__type` first, then
+    /// `Item` or `CancellationReasons`, then the message, and a cancellation
+    /// reason as `Code`, `Item`, `Message`. In name order, the `Message` of a
+    /// `SerializationException` would come before `__type`.
     #[tokio::test]
     async fn an_error_answer_writes_type_first() {
-        let out = engine().await.submit("ListTables", "not json").await;
-        assert_eq!(
-            out,
-            r#"{"__type":"com.amazon.coral.service#SerializationException","Message":"Start of structure or map found where not expected: expected ident at line 1 column 2"}"#
-        );
+        let engine = engine().await;
+        for (operation, body) in [
+            (
+                "CreateTable",
+                r#"{"TableName":"ErrorOrder","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"BillingMode":"PAY_PER_REQUEST"}"#,
+            ),
+            (
+                "PutItem",
+                r#"{"TableName":"ErrorOrder","Item":{"pk":{"S":"a"}}}"#,
+            ),
+        ] {
+            ok_value(&engine.submit(operation, body).await);
+        }
+        let cases = [
+            (
+                "ListTables",
+                "not json",
+                r#"{"__type":"com.amazon.coral.service#SerializationException","Message":"Start of structure or map found where not expected: expected ident at line 1 column 2"}"#,
+            ),
+            (
+                "PutItem",
+                r#"{"TableName":"ErrorOrder","Item":{"pk":{"S":"a"}},"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}"#,
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"a"}},"message":"The conditional request failed"}"#,
+            ),
+            (
+                "TransactWriteItems",
+                r#"{"TransactItems":[{"ConditionCheck":{"TableName":"ErrorOrder","Key":{"pk":{"S":"a"}},"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]}"#,
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"a"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
+            ),
+        ];
+        let mut got = Vec::new();
+        for (operation, body, _) in cases {
+            got.push(engine.submit(operation, body).await);
+        }
+        let want: Vec<&str> = cases.iter().map(|(_, _, answer)| *answer).collect();
+        assert_eq!(got, want);
     }
 }
