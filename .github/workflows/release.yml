@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Keeps the release PR up to date, and creates the tag and a draft GitHub
-# release when the release PR merges. It publishes nothing.
+# release when the release PR merges. Its publish job then dispatches
+# release-publish.yml, which publishes the tag.
 #
 # release-please (release-please-config.json, .release-please-manifest.json)
 # reads the conventional commits on main since the last release and keeps
@@ -16,7 +17,8 @@
 # release-please cannot make: Cargo.lock, the four license notices, and the
 # migration freeze (devtools/freeze-migrations). When the release PR merges,
 # release-please creates the tag vX.Y.Z on the merge commit and a draft
-# release. Publishing then follows packaging/README.md.
+# release, and the publish job dispatches release-publish.yml with the tag;
+# packaging/README.md, "Publishing with release-publish.yml".
 #
 # Jobs, and why they are split:
 #
@@ -42,6 +44,13 @@
 #                    devtools/freeze-migrations. It holds no credential:
 #                    cargo runs build scripts and installs cargo-about, so
 #                    the result leaves the job as a patch artifact.
+#
+#   publish          After a release, dispatches release-publish.yml from
+#                    main with the tag, with GITHUB_TOKEN: a dispatch is
+#                    the event that a GITHUB_TOKEN call still turns into a
+#                    run. crates.io refuses trusted publishing from a run
+#                    that workflow_run starts, so the publish run is a
+#                    dispatch.
 #
 #   push-release-pr  Applies that patch, refuses it unless the index then
 #                    holds only content changes to the files that
@@ -175,6 +184,24 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  publish:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write   # dispatch release-publish.yml
+    steps:
+      - name: Dispatch release-publish.yml with the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected tag '${TAG}'"; exit 1; }
+          gh workflow run release-publish.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+          echo "### Dispatched release-publish.yml for ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+
   prepare-release-pr:
     needs: release-please
     if: needs.release-please.outputs.prs_created == 'true'
@@ -261,8 +288,9 @@ jobs:
           set -euo pipefail
           VERSION=$(jq -r '."."' .release-please-manifest.json)
           # devtools/release-tags holds the rule for a release version and
-          # finds the highest release tag on main. The tree is main's apart
-          # from the version lines (previous step).
+          # finds the highest release tag on main; release-publish.yml uses it
+          # too. The tree is main's apart from the version lines (previous
+          # step).
           python3 -I devtools/release-tags check-version "$VERSION" \
             || { echo "::error::the manifest's version '${VERSION}' is not MAJOR.MINOR.PATCH"; exit 1; }
           CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)

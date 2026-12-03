@@ -6,7 +6,7 @@
   "include-v-in-tag": true,
   "include-component-in-tag": false,
   "pull-request-title-pattern": "chore(release): ${version}",
-  "pull-request-header": "This PR releases the commits listed below. Merging it creates the tag and a draft GitHub release; see packaging/README.md.",
+  "pull-request-header": "This PR releases the commits listed below. Merging it publishes the release: it creates the tag and a draft GitHub release, and release-publish.yml then publishes the images, the npm packages and the crates. See packaging/README.md.",
   "draft": true,
   "force-tag-creation": true,
   "changelog-sections": [
