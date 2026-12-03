@@ -1280,41 +1280,73 @@ pub(crate) mod tests {
         );
     }
 
-    /// A stored policy is parsed with the configured
-    /// `max_policy_document_bytes`. One byte over it, the load fails as a
-    /// parse failure, which authorization answers with `AccessDenied`.
+    /// `Ok` for a load, or the message of the internal error it failed with.
+    fn loaded<T>(result: OpResult<T>) -> Result<(), String> {
+        match result {
+            Ok(_) => Ok(()),
+            Err(OpError::Internal(msg)) => Err(msg),
+            Err(other) => panic!("expected a parse failure, got {other:?}"),
+        }
+    }
+
+    /// Every loader that reads a stored policy parses it with the configured
+    /// `max_policy_document_bytes`: the principal's inline policies, its
+    /// groups' policies, both permissions boundaries and a role session's
+    /// policy. One byte over the key, the load fails as a parse failure, which
+    /// authorization answers with `AccessDenied`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stored_policy_over_the_configured_size_does_not_load() {
         let policy = allow_policy("dynamodb:GetItem");
+        let principal = || ("a".to_owned(), "p".to_owned());
         let inner = Arc::new(CountingAuthzStore::default());
-        inner
-            .user_policies
-            .lock()
-            .unwrap()
-            .insert(("a".to_owned(), "u".to_owned()), vec![policy.clone()]);
-
-        let at = CachedAuthzStore::new(
-            inner.clone(),
-            AuthzCacheConfig {
-                max_policy_document_bytes: policy.len(),
-                ..fast_authz_cfg()
-            },
-        );
-        assert_eq!(at.fetch_user_policies("a", "u").await.unwrap().len(), 1);
-
-        let under = CachedAuthzStore::new(
-            inner,
-            AuthzCacheConfig {
-                max_policy_document_bytes: policy.len() - 1,
-                ..fast_authz_cfg()
-            },
-        );
-        match under.fetch_user_policies("a", "u").await {
-            Err(OpError::Internal(msg)) => assert!(
-                msg.starts_with("policy parse failed"),
-                "unexpected message: {msg}"
-            ),
-            other => panic!("expected a parse failure, got {other:?}"),
+        let stored = || vec![policy.clone()];
+        inner.user_policies.lock().unwrap().insert(principal(), stored());
+        let group = vec![("g".to_owned(), policy.clone())];
+        inner.user_group_policies.lock().unwrap().insert(principal(), group);
+        inner.user_boundary.lock().unwrap().insert(principal(), Some(policy.clone()));
+        inner.role_policies.lock().unwrap().insert(principal(), stored());
+        inner.role_boundary.lock().unwrap().insert(principal(), Some(policy.clone()));
+        let session = SessionData {
+            session_policy: Some(policy.clone()),
+            session_tags: Vec::new(),
+            created_at: None,
+        };
+        inner.session_data.lock().unwrap().insert("ASIAKEY1".to_owned(), Some(session));
+        let owners = [
+            "an inline policy of user p in account a",
+            "an inline policy of group g in account a (user p is a member)",
+            "the permissions boundary of user p in account a",
+            "an inline policy of role p in account a",
+            "the permissions boundary of role p in account a",
+            "the session policy of the session with access key ASIAKEY1 of role p in account a",
+        ];
+        for max in [policy.len(), policy.len() - 1] {
+            let cache = CachedAuthzStore::new(
+                inner.clone(),
+                AuthzCacheConfig {
+                    max_policy_document_bytes: max,
+                    ..fast_authz_cfg()
+                },
+            );
+            let loads = [
+                loaded(cache.fetch_user_policies("a", "p").await),
+                loaded(cache.fetch_user_group_policies("a", "p").await),
+                loaded(cache.fetch_user_boundary("a", "p").await),
+                loaded(cache.fetch_role_policies("a", "p").await),
+                loaded(cache.fetch_role_boundary("a", "p").await),
+                loaded(cache.fetch_session_data("a", "p", "ASIAKEY1").await),
+            ];
+            for (owner, load) in owners.iter().zip(loads) {
+                let want = if max == policy.len() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "policy parse failed: {owner}: policy parse error: policy document \
+                         exceeds maximum size ({max} bytes)"
+                    ))
+                };
+                assert_eq!(load, want, "{owner} at {max} bytes");
+            }
         }
     }
 
