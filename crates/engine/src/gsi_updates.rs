@@ -529,11 +529,15 @@ mod tests {
     #[test]
     fn a_key_schema_naming_one_attribute_twice_is_refused_before_the_definitions_are_read() {
         // Rows of #1509, measured in us-east-1 on 2026-11-25.
-        let key = |name: &str, key_type: &str| json!({ "AttributeName": name, "KeyType": key_type });
+        let key =
+            |name: &str, key_type: &str| json!({ "AttributeName": name, "KeyType": key_type });
         let rows = [
             (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "y"]),
             (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "x"]),
-            (vec![key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")], vec!["a", "b"]),
+            (
+                vec![key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")],
+                vec!["a", "b"],
+            ),
             (
                 vec![key("g", "HASH"), key("h", "HASH"), key("g", "RANGE")],
                 vec!["x", "y", "z"],

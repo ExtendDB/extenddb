@@ -68,7 +68,12 @@ mod tests {
         use KeyType::{Hash, Range};
         assert!(refused(&[("g", Hash), ("g", Hash)]));
         assert!(refused(&[("a", Hash), ("b", Hash), ("a", Range)]));
-        assert!(refused(&[("a", Hash), ("b", Hash), ("b", Hash), ("c", Range)]));
+        assert!(refused(&[
+            ("a", Hash),
+            ("b", Hash),
+            ("b", Hash),
+            ("c", Range)
+        ]));
     }
 
     #[test]
@@ -122,7 +127,11 @@ mod tests {
 
         #[test]
         fn a_table_key_schema_naming_pk_twice_gets_the_sentence() {
-            let input = table(json!([key("pk", "HASH"), key("pk", "HASH")]), Value::Null, &["pk"]);
+            let input = table(
+                json!([key("pk", "HASH"), key("pk", "HASH")]),
+                Value::Null,
+                &["pk"],
+            );
             assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
         }
 
@@ -131,7 +140,12 @@ mod tests {
             let pk = || json!([key("pk", "HASH")]);
             let rows = [
                 json!([key("g", "HASH"), key("g", "HASH")]),
-                json!([key("a", "HASH"), key("b", "HASH"), key("b", "HASH"), key("c", "RANGE")]),
+                json!([
+                    key("a", "HASH"),
+                    key("b", "HASH"),
+                    key("b", "HASH"),
+                    key("c", "RANGE")
+                ]),
                 json!([key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")]),
             ];
             for gsi in rows {
@@ -154,12 +168,20 @@ mod tests {
 
         #[test]
         fn a_billing_fault_comes_before_the_sentence() {
-            let mut input = table(json!([key("pk", "HASH"), key("pk", "HASH")]), Value::Null, &["pk"]);
+            let mut input = table(
+                json!([key("pk", "HASH"), key("pk", "HASH")]),
+                Value::Null,
+                &["pk"],
+            );
             input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
                 read_capacity_units: 1,
                 write_capacity_units: 1,
             });
-            assert!(answer(&input).contains("Neither ReadCapacityUnits"), "{}", answer(&input));
+            assert!(
+                answer(&input).contains("Neither ReadCapacityUnits"),
+                "{}",
+                answer(&input)
+            );
         }
 
         #[test]
