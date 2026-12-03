@@ -43,20 +43,25 @@ fn create(name: &str, read: i64, write: i64) -> Op {
     Op::Create(provisioned(name, read, write))
 }
 
-/// A table at `read` and 1 write units with an index `gix` at `index_read`
-/// and 1 write units.
+/// The index `gix` on the attribute `g`, at `read` and 1 write units.
+fn gix(read: i64) -> Value {
+    json!({
+        "IndexName": "gix",
+        "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" },
+        "ProvisionedThroughput": throughput(read, 1),
+    })
+}
+
+/// A table at `read` and 1 write units with the index [`gix`] at
+/// `index_read`.
 fn create_with_index(name: &str, read: i64, index_read: i64) -> Op {
     let mut request = provisioned(name, read, 1);
     let definitions = request["AttributeDefinitions"]
         .as_array_mut()
         .expect("a list");
     definitions.push(json!({ "AttributeName": "g", "AttributeType": "S" }));
-    request["GlobalSecondaryIndexes"] = json!([{
-        "IndexName": "gix",
-        "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
-        "Projection": { "ProjectionType": "ALL" },
-        "ProvisionedThroughput": throughput(index_read, 1),
-    }]);
+    request["GlobalSecondaryIndexes"] = json!([gix(index_read)]);
     Op::Create(request)
 }
 
@@ -73,18 +78,12 @@ fn update(name: &str, read: i64, write: i64) -> Op {
     Op::Update(json!({ "TableName": name, "ProvisionedThroughput": throughput(read, write) }))
 }
 
-/// An `UpdateTable` of `name` that creates the index `gix` at `read` and 1
-/// write units.
+/// An `UpdateTable` of `name` that creates the index [`gix`] at `read`.
 fn index_create(name: &str, read: i64) -> Op {
     Op::Update(json!({
         "TableName": name,
         "AttributeDefinitions": [{ "AttributeName": "g", "AttributeType": "S" }],
-        "GlobalSecondaryIndexUpdates": [{ "Create": {
-            "IndexName": "gix",
-            "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
-            "Projection": { "ProjectionType": "ALL" },
-            "ProvisionedThroughput": throughput(read, 1),
-        }}],
+        "GlobalSecondaryIndexUpdates": [{ "Create": gix(read) }],
     }))
 }
 
