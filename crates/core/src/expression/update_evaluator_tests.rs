@@ -772,9 +772,10 @@ mod number_arithmetic {
         }
     }
 
-    /// A result that is zero is `0`, whatever scale the arithmetic gave it:
+    /// A result that is zero is `0`, whatever scale the arithmetic gave it.
     /// `1.5E-130 - 1.5E-130` has 131 fraction digits, which as a written
-    /// number would be below the range.
+    /// number would be below the range, but `BigDecimal` displays a zero of
+    /// any scale as `0`, so the result check reads `0`.
     #[test]
     fn a_zero_result_is_zero_whatever_its_scale() {
         let small = "1.5E-130";
