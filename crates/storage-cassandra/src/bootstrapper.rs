@@ -11,8 +11,8 @@ use cdrs_tokio::frame::TryFromRow as TryFromRowTrait;
 use extenddb_storage::bootstrapper::{
     AdminBootstrapResult, BootstrapConfig, Bootstrapper,
     helpers::{
-        check_conflict, extract_arg, generate_account_id, generate_encryption_key,
-        generate_random_password, hash_password_async,
+        check_conflict, check_conflict_redacted, extract_arg, generate_account_id,
+        generate_encryption_key, generate_random_password, hash_password_async,
     },
 };
 use extenddb_storage::management_store::{OpError, OpResult};
@@ -231,7 +231,7 @@ impl CassandraBootstrapper {
                 config.username.as_ref().unwrap_or(&"extenddb".to_string()),
                 "--extenddb-user",
             )?;
-            check_conflict(
+            check_conflict_redacted(
                 extenddb_pass.as_ref(),
                 config
                     .password
@@ -1458,5 +1458,36 @@ mod tests {
                 "{dc:?} accepted"
             );
         }
+    }
+
+    /// `init` with an `--extenddb-pass` that differs from the config file's
+    /// password refuses, and the error carries neither password (issue #1441).
+    /// The refusal comes before any connection, so no Cassandra is needed.
+    #[tokio::test]
+    async fn init_password_conflict_error_has_neither_password() {
+        const FILE_PASS: &str = "file-pass-sentinel-1441";
+        const CLI_PASS: &str = "cli-pass-sentinel-1441";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("extenddb.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[storage.cassandra]\ncontact_points = [\"localhost:9042\"]\n\
+                 username = \"extenddb\"\npassword = \"{FILE_PASS}\"\n"
+            ),
+        )
+        .expect("write config");
+        let args = vec!["--extenddb-pass".to_owned(), CLI_PASS.to_owned()];
+        let err = match CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args)
+            .await
+        {
+            Ok(_) => panic!("a conflicting --extenddb-pass must be refused"),
+            Err(e) => format!("{e} / {e:?}"),
+        };
+        assert!(err.contains("--extenddb-pass"), "{err}");
+        assert!(
+            !err.contains(FILE_PASS) && !err.contains(CLI_PASS),
+            "the error carries a password: {err}"
+        );
     }
 }
