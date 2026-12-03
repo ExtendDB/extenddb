@@ -97,7 +97,8 @@ async fn single_user_operations_use_an_index() {
         expect_index(&catalog, &mut seen, "verify_iam_user_password").await;
 
         let changed = store.change_user_password(ACCOUNT, name, &hash).await;
-        assert_eq!(changed.is_ok(), exists, "{name}: {changed:?}");
+        // Only the outcome is printed: the call carries a password hash.
+        assert_eq!(changed.is_ok(), exists, "{name}: change_user_password");
         expect_index(&catalog, &mut seen, "change_user_password").await;
 
         let stored = store.get_user_password_hash(ACCOUNT, name).await.unwrap();
