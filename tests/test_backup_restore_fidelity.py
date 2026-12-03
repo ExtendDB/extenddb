@@ -2342,8 +2342,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
         # A BackupArn of another JSON type is answered before the target name, a
-        # missing target and the overrides (measured 21 Nov 2026). A null one is an
-        # absent member, whose text is #1272, so only its type is checked.
+        # missing target and the overrides (measured 21 Nov 2026).
         restored = f"{source}-r"
         for arn in (5, True, {}, [], ["a"], 5.5):
             cases.append(("RestoreTableFromBackup",
@@ -2358,9 +2357,6 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             {"BackupArn": 5, "TargetTableName": restored, "GlobalSecondaryIndexOverride": [{}]},
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
-        invalid = "ValidationException"
-        cases.append(("RestoreTableFromBackup",
-                      {"BackupArn": None, "TargetTableName": restored}, invalid))
         # With a TargetTableName outside the pattern, an override member of another JSON
         # kind and a BackupArn of another account are answered first, and any other
         # override fault after the name (measured 20 Nov 2026, and on 25 Nov 2026 for
@@ -2390,12 +2386,34 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup",
                           {"BackupArn": missing, **members, "TargetTableName": name}, expected))
+        # An absent or null BackupArn on the three operations, an upper-case
+        # backup id, an S3 ARN, and the order of two malformed BackupArns
+        # against a short target name (measured on 3 Dec 2026).
+        invalid_arn = "Invalid Backup ARN"
+        for operation in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"):
+            extra = {"TargetTableName": restored} if operation.startswith("Restore") else {}
+            for body in ({}, {"BackupArn": None}):
+                cases.append((operation, {**body, **extra}, invalid_arn))
+        upper = missing[:-len("abcdef12")] + "ABCDEF12"
+        cases += [
+            ("RestoreTableFromBackup", {"BackupArn": upper, "TargetTableName": restored},
+             ("BackupNotFoundException", f"Backup not found: {upper}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": "arn:aws:s3:::restore-names-bucket", "TargetTableName": restored},
+             denied),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "ab"}, invalid_arn),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing.rsplit("/", 1)[0] + "/bad", "TargetTableName": "ab"}, length),
+        ]
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
-            if expected in (serialization, invalid):
+            if expected == serialization:
                 assert code == expected, (operation, body, resp.text)
+                continue
+            if isinstance(expected, tuple):
+                assert (code, message) == expected, (operation, body, resp.text)
                 continue
             if expected == denied:
                 assert (code, message) == ("AccessDeniedException", denied), (body, resp.text)
@@ -2424,14 +2442,15 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
 
 def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
     """BackupArn shapes the service refuses as ValidationException "Invalid
-    Request: BackupArn is not valid" (not an ARN, oversize, control
-    characters, a slash in the region) or "Invalid Backup ARN" (an id suffix
-    of the wrong length or not hex, a wildcard), on DescribeBackup,
-    DeleteBackup, RestoreTableFromBackup and as ExclusiveStartBackupArn; a
-    trailing newline is trimmed and an ARN naming another region of the
-    caller's account resolves (all measured on DynamoDB).
-    Which text goes with which input was not captured; the pairing here is
-    ExtendDB's and is checked on ExtendDB only.
+    Request: BackupArn is not valid" (control characters in the id, a slash
+    in the region, an id suffix of the wrong length or not hex) or "Invalid
+    Backup ARN" (oversize, a wildcard id), on DescribeBackup, DeleteBackup
+    and RestoreTableFromBackup (measured on DynamoDB in us-east-1 on
+    21 Nov 2026; the restore answers the region with its cross-region text).
+    ExtendDB gives ExclusiveStartBackupArn the same texts; the service's
+    are its own. A trailing newline is trimmed and an ARN naming another
+    region of the caller's account resolves (measured on DynamoDB). The
+    texts are checked on ExtendDB only.
     """
     client = dynamodb_client
     source = f"restore-arnshape-{uuid.uuid4().hex[:10]}"
@@ -2453,16 +2472,16 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
             assert desc["BackupDetails"]["BackupStatus"] == "AVAILABLE"
 
         not_valid = "Invalid Request: BackupArn is not valid"
-        invalid_id = "Invalid Backup ARN"
+        invalid_arn = "Invalid Backup ARN"
         bad = [
             (f"{prefix}/{backup_id}\x00", not_valid),
             (f"{prefix}/{backup_id}\x07", not_valid),
             (backup_arn.replace(f":{region}:", f":{region}/..:"), not_valid),
-            (backup_arn.replace(f"table/{source}", "table/" + "x" * 1000), not_valid),
-            (f"{prefix}/*", invalid_id),
-            (f"{prefix}/{backup_id[:-1]}", invalid_id),
-            (f"{prefix}/{backup_id}0", invalid_id),
-            (f"{prefix}/{backup_id[:-2]}zz", invalid_id),
+            (backup_arn.replace(f"table/{source}", "table/" + "x" * 1000), invalid_arn),
+            (f"{prefix}/*", invalid_arn),
+            (f"{prefix}/{backup_id[:-1]}", not_valid),
+            (f"{prefix}/{backup_id}0", not_valid),
+            (f"{prefix}/{backup_id[:-2]}zz", not_valid),
         ]
         for arn, expected in bad:
             for operation, body in (
@@ -2478,7 +2497,7 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
                 if not _is_real_dynamodb():
                     assert message == expected, (operation, arn, message)
                 else:
-                    assert message in (not_valid, invalid_id), (operation, arn, message)
+                    assert message in (not_valid, invalid_arn), (operation, arn, message)
         # A BackupArn of another JSON type is a SerializationException (measured
         # 21 Nov 2026). Only its type is checked (#1012).
         for operation in ("DescribeBackup", "DeleteBackup"):
