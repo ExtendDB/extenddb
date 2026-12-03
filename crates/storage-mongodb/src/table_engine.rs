@@ -658,7 +658,7 @@ impl MongoEngine {
             } else {
                 TableStatus::Active
             },
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: 0,
             item_count: 0,
             table_arn: table_arn_val,
@@ -1805,7 +1805,7 @@ impl MongoEngine {
             key_schema,
             attribute_definitions,
             table_status,
-            creation_date_time: creation_dt,
+            creation_date_time: Some(creation_dt),
             table_size_bytes,
             item_count,
             table_arn: table_arn_val,
