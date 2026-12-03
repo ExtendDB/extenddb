@@ -138,20 +138,25 @@ async fn batch_write_item_alone_reads_a_binary_only_with_its_padding() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The check reads only the items and keys, in the order the deserializer
-/// reads them. Measured on the service in us-east-1 on 2026-12-02, each
-/// request twice, on a table that does not exist. A `B` or `BS` member beside
-/// `Item`, `PutRequest` or `Key` is not read: the service answered
-/// `ResourceNotFoundException` (m1 to m3). A `BS` member that is not a
-/// string (m4), a string where an attribute value belongs (m5), and a value
-/// of the wrong JSON type ahead of a `B` without its padding (m6) get a
-/// `SerializationException` of the deserializer. Here each of these gets the
-/// answer of a `PutItem` of the same item. A `B` without its padding ahead of
-/// such a value gets the text of its length (m7).
+/// The check reads only the items and keys, in request order, inside a
+/// value too. Measured on the service in us-east-1, each request twice, on a
+/// table that does not exist: m1 to m7 on 2026-12-02, n1 to n15 on
+/// 2026-12-03. A `B` or `BS` member beside `Item`, `PutRequest` or `Key` is
+/// not read: the service answered `ResourceNotFoundException` (m1 to m3). A
+/// fault of the wrong JSON type gets a `SerializationException` of the
+/// deserializer: a `BS` member that is not a string (m4), a string where an
+/// attribute value belongs (m5), and such a fault ahead of a `B` without its
+/// padding, in the item (m6, n14), an `M` (n1), an `L` (n2) and a `BS` (n5,
+/// n6). Here each of these gets the answer of a `PutItem` of the same item.
+/// A `B` without its padding ahead of such a fault (m7, n3, n4, n8) gets the
+/// text of its length, and so does one after an unknown type descriptor
+/// (n9), a second type descriptor (n10 to n12), a null payload (n13) or a
+/// null member (n7, n15).
 #[tokio::test]
 async fn batch_write_item_checks_the_padding_of_the_items_and_keys_alone() {
+    let yq = || json!({"B": "YQ"});
     #[rustfmt::skip]
-    let rows: [(&str, Value, Option<Answer>); 7] = [
+    let rows: [(&str, Value, Option<Answer>); 22] = [
         ("m1", json!({"PutRequest": {"Item": {"pk": {"S": "m1"}}, "B": "x"}}), Some(Ok(None))),
         ("m2", json!({"PutRequest": {"Item": {"pk": {"S": "m2"}}}, "BS": ["x"]}), Some(Ok(None))),
         ("m3", json!({"DeleteRequest": {"Key": {"pk": {"S": "m3"}}, "B": "x"}}), Some(Ok(None))),
@@ -159,6 +164,21 @@ async fn batch_write_item_checks_the_padding_of_the_items_and_keys_alone() {
         ("m5", put(json!({"pk": {"S": "m5"}, "B": "YQ"})), None),
         ("m6", put(json!({"pk": {"S": 1}, "v": {"B": "YQ"}})), None),
         ("m7", put(json!({"a": {"B": "YQ"}, "pk": {"S": 1}})), Some(length(2))),
+        ("n1", put(item("n1", json!({"M": {"a": {"S": 1}, "b": yq()}}))), None),
+        ("n2", put(item("n2", json!({"L": [{"S": 1}, yq()]}))), None),
+        ("n3", put(item("n3", json!({"M": {"a": yq(), "b": {"S": 1}}}))), Some(length(2))),
+        ("n4", put(item("n4", json!({"L": [yq(), {"S": 1}]}))), Some(length(2))),
+        ("n5", put(item("n5", json!({"BS": [yq(), "YQ"]}))), None),
+        ("n6", put(item("n6", json!({"BS": [1, "YQ"]}))), None),
+        ("n7", put(item("n7", json!({"BS": [null, "YQ"]}))), Some(length(2))),
+        ("n8", put(item("n8", json!({"BS": ["YQ", 1]}))), Some(length(2))),
+        ("n9", put(json!({"a": {"X": "y"}, "v": yq()})), Some(length(2))),
+        ("n10", put(item("n10", json!({"B": "YQ", "S": "x"}))), Some(length(2))),
+        ("n11", put(item("n11", json!({"M": {"a": {"B": "YQ", "NULL": true}}}))), Some(length(2))),
+        ("n12", put(item("n12", json!({"S": "x", "B": "YQ"}))), Some(length(2))),
+        ("n13", put(json!({"pk": {"S": "n13"}, "u": {"S": null}, "v": yq()})), Some(length(2))),
+        ("n14", put(json!({"pk": {"S": "n14"}, "u": {"SS": [1]}, "v": yq()})), None),
+        ("n15", put(json!({"pk": {"S": "n15"}, "u": {"L": [null]}, "v": yq()})), Some(length(2))),
     ];
     let (ctx, _dir) = tables().await;
     let mut wrong = Vec::new();

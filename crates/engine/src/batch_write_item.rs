@@ -11,10 +11,11 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
+use extenddb_core::partiql::params::check_parameter_types;
 use extenddb_core::types::{
-    AttributeValue, BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement,
-    ReturnItemCollectionMetrics, TableKeyInfo, WriteRequest, check_binaries, decode_padded_base64,
-    extract_key, first_duplicates_as_sent, is_listed_duplicates, item_size_bytes,
+    BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
+    TableKeyInfo, WriteRequest, extract_key, first_duplicates_as_sent, is_base64_refusal,
+    is_listed_duplicates, item_size_bytes,
 };
 use extenddb_core::validation::number::NUMBER_SET_DUPLICATES;
 use extenddb_core::validation::{
@@ -29,7 +30,6 @@ use extenddb_storage::error::StorageError;
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
-use crate::query_key_values::shape_fault;
 use crate::request_limits;
 use crate::serialize_output;
 use crate::stream_capture;
@@ -170,25 +170,22 @@ fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(serde_json::Map::values)
 }
 
-/// The refusal of [`decode_padded_base64`] for the first `B` value or `BS`
-/// member of the [`written_values`], unless a value ahead of it holds a
-/// fault of the wrong JSON type, which the deserializer reports first. The
-/// service reads the request in its order (measured 2026-12-02, each body
-/// twice, on a table that does not exist: an item `{"pk": {"S": 1}, "v":
-/// {"B": "YQ"}}` answers `NUMBER_VALUE cannot be converted to String`, and
-/// `{"v": {"B": "YQ"}, "pk": {"S": 1}}` answers the length text of `YQ`).
-/// Inside one value, the refusal is reported first.
+/// The refusal of the first `B` value or `BS` member of the
+/// [`written_values`] that does not decode with its padding, unless a fault
+/// of the wrong JSON type comes first, which the deserializer reports. The
+/// service reads the items and keys in request order, inside a value too,
+/// as it reads PartiQL parameters in its first pass, so
+/// [`check_parameter_types`] reads them. Measured 2026-12-02 and 2026-12-03,
+/// each body twice, on a table that does not exist: `{"S": 1}` ahead of
+/// `{"B": "YQ"}` answers `NUMBER_VALUE cannot be converted to String`, in an
+/// item, an `M` and an `L`, and so does `{"SS": [1]}`. A `BS` member that is
+/// an object or a number is a fault at its place. An unknown type
+/// descriptor, a second type descriptor, a null payload and a null member of
+/// a `BS` or an `L` are not: the length text of `YQ` comes first.
 fn padding_refusal(request_items: &Value) -> Option<String> {
-    let values: Vec<&Value> = written_values(request_items).collect();
-    let (at, text) = values.iter().enumerate().find_map(|(at, value)| {
-        check_binaries(value, decode_padded_base64)
-            .err()
-            .map(|text| (at, text))
-    })?;
-    values[..at]
-        .iter()
-        .all(|value| shape_fault::<AttributeValue>((*value).clone()).is_none())
-        .then_some(text)
+    written_values(request_items)
+        .find_map(|value| check_parameter_types(std::slice::from_ref(value)).err())
+        .filter(|text| is_base64_refusal(text))
 }
 
 /// Check the whole batch, then write it.

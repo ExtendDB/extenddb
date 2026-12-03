@@ -232,7 +232,7 @@ const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "
 
 /// The deserializer's `SerializationException` for `body` as a `T`, unless it
 /// is the one for an AttributeValue with an unknown type descriptor.
-pub(crate) fn shape_fault<T: DeserializeOwned>(body: Value) -> Option<DynamoDbError> {
+fn shape_fault<T: DeserializeOwned>(body: Value) -> Option<DynamoDbError> {
     match serde_json::from_value::<T>(body).map_err(crate::deserialize_error) {
         Err(DynamoDbError::SerializationException(msg))
             if msg.contains(UNKNOWN_TYPE_DESCRIPTOR) =>
