@@ -52,6 +52,14 @@ pub fn creating_read_refusal(index_name: &str, backfill_started: bool) -> Storag
     }
 }
 
+/// Whether `err` is the refusal [`creating_read_refusal`] gives once the
+/// backfill has started.
+#[must_use]
+pub fn is_backfilling_refusal(err: &StorageError) -> bool {
+    matches!(err, StorageError::Validation(message)
+        if message.starts_with(VECTOR_INDEX_BACKFILLING_SCAN_PREFIX))
+}
+
 /// The hold a `gsi_creating_phase_delay_ms:<table>` setting asks for, from its
 /// stored value. Absent or unreadable means no hold.
 #[must_use]

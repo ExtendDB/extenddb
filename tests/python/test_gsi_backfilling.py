@@ -17,8 +17,12 @@ The CREATING description carries exactly the members in ``CREATING_MEMBERS``.
 ExecuteStatement naming the index is sent in each phase as well. Its answers
 are ExtendDB's, derived from the same index lookup as Query and Scan: in the
 first phase the PartiQL text for an index the table does not have, which
-carries no index name, in the second the backfilling sentence. The service's
-answer to a PartiQL read of a CREATING index is not measured.
+carries no index name, in the second the backfilling sentence. A
+BatchExecuteStatement of a read of the index and a read of a base item gets
+the same refusal for the first statement and the item for the second. Once
+the index is ACTIVE, the first statement gets the refusal of a batch read
+without the full primary key. The service's answer to a PartiQL read of a
+CREATING index is not measured.
 
 On the service the first phase lasted about 30 s and the second about 480 s.
 ExtendDB builds a three-item index in milliseconds, so the test sets the
@@ -42,6 +46,10 @@ from helpers import make_dynamodb_client
 GSI = "gsi_slow"
 NOT_FOUND = f"The table does not have the specified index: {GSI}"
 NOT_FOUND_STATEMENT = "The table does not have the specified index"
+BATCH_KEY_REQUIRED = (
+    "Select statements within BatchExecuteStatement must specify the primary key in the "
+    "where clause."
+)
 BACKFILLING = f"Cannot read from backfilling global secondary index: {GSI}"
 CREATING_MEMBERS = {
     "Backfilling",
@@ -86,6 +94,20 @@ def _outcome(call, **kwargs):
         return ("OK", response["Count"] if "Count" in response else len(response["Items"]))
     except botocore.exceptions.ClientError as e:
         return (e.response["Error"]["Code"], e.response["Error"]["Message"])
+
+
+def _batch(client, table: str):
+    """Each answer of a BatchExecuteStatement of a read of the index and a
+    read of the item ``p0``: ``(code, message)`` or ``("ITEM", pk)``."""
+    responses = client.batch_execute_statement(Statements=[
+        {"Statement": f"SELECT * FROM \"{table}\".\"{GSI}\" WHERE g = 'v'"},
+        {"Statement": f"SELECT * FROM \"{table}\" WHERE pk = 'p0'"},
+    ])["Responses"]
+    return [
+        (r["Error"]["Code"], r["Error"]["Message"]) if "Error" in r
+        else ("ITEM", r["Item"]["pk"]["S"])
+        for r in responses
+    ]
 
 
 def _gsi(client, table: str):
@@ -147,6 +169,7 @@ def test_added_gsi_reports_backfilling_and_refuses_reads_by_phase(
                 dynamodb_client.execute_statement,
                 Statement=f"SELECT * FROM \"{table}\".\"{GSI}\" WHERE g = 'v'",
             )
+            batch = _batch(dynamodb_client, table)
             after = _gsi(dynamodb_client, table)
             if before is None or before != after:
                 time.sleep(0.05)
@@ -157,17 +180,20 @@ def test_added_gsi_reports_backfilling_and_refuses_reads_by_phase(
                 assert query == ("ValidationException", NOT_FOUND), query
                 assert scan == ("ValidationException", NOT_FOUND), scan
                 assert statement == ("ValidationException", NOT_FOUND_STATEMENT), statement
+                assert batch == [("ValidationError", NOT_FOUND_STATEMENT), ("ITEM", "p0")], batch
                 phase = 1
             elif state == ("CREATING", True):
                 assert set(before) == CREATING_MEMBERS, sorted(before)
                 assert query == ("ValidationException", BACKFILLING), query
                 assert scan == ("ValidationException", BACKFILLING), scan
                 assert statement == ("ValidationException", BACKFILLING), statement
+                assert batch == [("ValidationError", BACKFILLING), ("ITEM", "p0")], batch
                 phase = 2
             elif state == ("ACTIVE", ABSENT):
                 assert query == ("OK", 3), query
                 assert scan == ("OK", 3), scan
                 assert statement == ("OK", 3), statement
+                assert batch == [("ValidationError", BATCH_KEY_REQUIRED), ("ITEM", "p0")], batch
                 phase = 3
             else:
                 pytest.fail(f"a state the service does not report: {state}")
