@@ -178,23 +178,24 @@ pub(crate) fn check_batch_counts(
 /// returns one message for both bounds of a `BatchWriteItem` table and one
 /// message per bound for a `BatchGetItem` table (measured 2026-10-21).
 fn per_table_count_error(get: bool, table_name: &str, count: usize) -> DynamoDbError {
-    if get {
+    let clause = if get {
         let bound = if count == 0 {
             "greater than or equal to 1"
         } else {
             "less than or equal to 100"
         };
-        DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
-        ))
+        format!(
+            "Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
+        )
     } else {
-        DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{{{table_name}=[{}]}}' at 'requestItems' failed to satisfy constraint: \
+        format!(
+            "Value '{{{table_name}=[{}]}}' at 'requestItems' failed to satisfy constraint: \
              Map value must satisfy constraint: [Member must have length less than or equal to 25, \
              Member must have length greater than or equal to 1]",
             write_requests_repr(count)
-        ))
-    }
+        )
+    };
+    validation_refusal(vec![clause])
 }
 
 /// Refuse a batch or transaction request whose counts fall outside the
