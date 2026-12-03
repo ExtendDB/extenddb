@@ -8504,7 +8504,26 @@ struct FaultInjectionProxy {
     intent_delay_ms: Arc<std::sync::atomic::AtomicUsize>,
     stream_record_delay_ms: Arc<std::sync::atomic::AtomicUsize>,
     ending_seq_delay_ms: Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of requests carrying [`GOAWAY_AFTER_APPLY_MARKER`] that the proxy
+    /// forwards to the emulator and then answers with an HTTP/2
+    /// `GOAWAY(ENHANCE_YOUR_CALM)` instead of the emulator's response.
+    goaway_after_apply_budget: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// Attribute value that arms `goaway_after_apply_budget` for the write carrying it.
+const GOAWAY_AFTER_APPLY_MARKER: &[u8] = b"goaway-after-apply";
+
+/// HTTP/2 `GOAWAY` frame with last stream id 0 and error code
+/// `ENHANCE_YOUR_CALM` (0xb): every open stream of the connection fails with
+/// that reason, which tonic reports as `RESOURCE_EXHAUSTED`.
+const HTTP2_GOAWAY_ENHANCE_YOUR_CALM: [u8; 17] = [
+    0x00, 0x00, 0x08, // payload length
+    0x07, // type GOAWAY
+    0x00, // flags
+    0x00, 0x00, 0x00, 0x00, // stream 0
+    0x00, 0x00, 0x00, 0x00, // last stream id 0
+    0x00, 0x00, 0x00, 0x0b, // ENHANCE_YOUR_CALM
+];
 
 impl FaultInjectionProxy {
     async fn start(upstream_addr: String) -> Self {
@@ -8523,6 +8542,7 @@ impl FaultInjectionProxy {
         let intent_delay_ms = Arc::new(AtomicUsize::new(0));
         let stream_record_delay_ms = Arc::new(AtomicUsize::new(0));
         let ending_seq_delay_ms = Arc::new(AtomicUsize::new(0));
+        let goaway_after_apply_budget = Arc::new(AtomicUsize::new(0));
 
         let sd = shadow_delay_ms.clone();
         let sdrop = shadow_drop_budget.clone();
@@ -8531,6 +8551,7 @@ impl FaultInjectionProxy {
         let idel = intent_delay_ms.clone();
         let srdel = stream_record_delay_ms.clone();
         let esdel = ending_seq_delay_ms.clone();
+        let goaway_budget = goaway_after_apply_budget.clone();
 
         tokio::spawn(async move {
             while let Ok((client_sock, _)) = listener.accept().await {
@@ -8542,6 +8563,12 @@ impl FaultInjectionProxy {
                 let idel = idel.clone();
                 let srdel = srdel.clone();
                 let esdel = esdel.clone();
+                let goaway_budget = goaway_budget.clone();
+                // Per-connection switches for the GOAWAY-after-apply fault.
+                let discard_responses = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let send_goaway = Arc::new(tokio::sync::Notify::new());
+                let discard_c2s = discard_responses.clone();
+                let send_goaway_c2s = send_goaway.clone();
 
                 tokio::spawn(async move {
                     let Ok(server_sock) = TcpStream::connect(&upstream).await else {
@@ -8603,20 +8630,53 @@ impl FaultInjectionProxy {
                                 }
                             }
 
+                            let goaway_after_apply = contains(GOAWAY_AFTER_APPLY_MARKER)
+                                && !contains(b"__extenddb_")
+                                && goaway_budget
+                                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                                        left.checked_sub(1)
+                                    })
+                                    .is_ok();
+                            if goaway_after_apply {
+                                // Hide the emulator's answer from the client from now on.
+                                discard_c2s.store(true, Ordering::SeqCst);
+                            }
+
                             if sw.write_all(chunk).await.is_err() {
                                 break;
+                            }
+
+                            if goaway_after_apply {
+                                // Give the emulator time to apply the mutation, then
+                                // close the client's connection the way an HTTP/2
+                                // peer does when it asks the sender to slow down.
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                send_goaway_c2s.notify_one();
                             }
                         }
                     });
 
                     let s2c = tokio::spawn(async move {
                         let mut buf = vec![0u8; 65_536];
-                        while let Ok(n) = sr.read(&mut buf).await {
-                            if n == 0 {
-                                break;
-                            }
-                            if cw.write_all(&buf[..n]).await.is_err() {
-                                break;
+                        loop {
+                            tokio::select! {
+                                () = send_goaway.notified() => {
+                                    let _ = cw.write_all(&HTTP2_GOAWAY_ENHANCE_YOUR_CALM).await;
+                                    let _ = cw.shutdown().await;
+                                    break;
+                                }
+                                read = sr.read(&mut buf) => {
+                                    let Ok(n) = read else { break };
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if discard_responses.load(Ordering::SeqCst) {
+                                        continue;
+                                    }
+                                    if cw.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     });
@@ -8638,6 +8698,7 @@ impl FaultInjectionProxy {
             intent_delay_ms,
             stream_record_delay_ms,
             ending_seq_delay_ms,
+            goaway_after_apply_budget,
         }
     }
 }
@@ -9296,6 +9357,143 @@ async fn test_delayed_inline_shadow_write_does_not_resurrect_deleted_gsi_entry()
     assert!(
         gsi_rows.is_empty(),
         "Delayed inline GSI write must not resurrect deleted item in GSI: {gsi_rows:?}"
+    );
+}
+
+/// A `CheckAndMutateRow` whose connection closes with
+/// `GOAWAY(ENHANCE_YOUR_CALM)` after Bigtable applied it must not be retried:
+/// tonic reports the close as `RESOURCE_EXHAUSTED`, the retry would see its own
+/// first attempt as a foreign write, and the OCC loop would apply the update a
+/// second time.
+#[tokio::test]
+async fn test_goaway_after_applied_cas_is_not_retried_or_applied_twice() {
+    use std::sync::atomic::Ordering;
+
+    let Some((_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_goaway_cas");
+    engine_clean
+        .create_table(
+            &acct,
+            CreateTableInput {
+                table_name: tbl.clone(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "pk".into(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".into(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                deletion_protection_enabled: Some(false),
+                ..CreateTableInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let marker = String::from_utf8(GOAWAY_AFTER_APPLY_MARKER.to_vec()).unwrap();
+
+    // --- UpdateItem `ADD n :one` ---------------------------------------------
+    let counter_key = s_item(&[("pk", "counter")]);
+    let mut seed = s_item(&[("pk", "counter"), ("tag", marker.as_str())]);
+    seed.insert("n".into(), AttributeValue::N("0".into()));
+    engine_clean
+        .put_item(&ki, seed, false, None, &ExpressionMaps::default(), None)
+        .await
+        .unwrap();
+    // Open the proxy connection and warm the metadata cache before arming.
+    let _ = engine_proxy.get_item(&ki, &counter_key).await.unwrap();
+
+    let add_one = parse_upd("ADD n :one");
+    let mut add_maps = ExpressionMaps::default();
+    add_maps
+        .values
+        .insert("one".into(), AttributeValue::N("1".into()));
+
+    proxy.goaway_after_apply_budget.store(1, Ordering::SeqCst);
+    let res = engine_proxy
+        .update_item(
+            &ki,
+            &counter_key,
+            &add_one,
+            false,
+            true,
+            None,
+            &add_maps,
+            None,
+        )
+        .await;
+    assert_eq!(
+        proxy.goaway_after_apply_budget.load(Ordering::SeqCst),
+        0,
+        "the fault must have fired on the UpdateItem CAS"
+    );
+    assert!(
+        matches!(res, Err(StorageError::Transient(_))),
+        "a CAS whose outcome is unknown must surface as a retryable error, got {res:?}"
+    );
+    let after = engine_clean
+        .get_item(&ki, &counter_key)
+        .await
+        .unwrap()
+        .expect("counter item");
+    assert_eq!(
+        after.get("n"),
+        Some(&AttributeValue::N("1".into())),
+        "the one UpdateItem request must have been applied exactly once"
+    );
+
+    // A later request over the replaced connection works and adds exactly 1.
+    let (_, new_img) = engine_proxy
+        .update_item(
+            &ki,
+            &counter_key,
+            &add_one,
+            false,
+            true,
+            None,
+            &add_maps,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        new_img.as_ref().and_then(|i| i.get("n")),
+        Some(&AttributeValue::N("2".into()))
+    );
+
+    // --- PutItem with `attribute_not_exists(pk)` -----------------------------
+    let fresh_key = s_item(&[("pk", "fresh")]);
+    let not_exists = parse_cond("attribute_not_exists(pk)");
+    proxy.goaway_after_apply_budget.store(1, Ordering::SeqCst);
+    let put_res = engine_proxy
+        .put_item(
+            &ki,
+            s_item(&[("pk", "fresh"), ("tag", marker.as_str())]),
+            false,
+            Some(&not_exists),
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await;
+    assert_eq!(proxy.goaway_after_apply_budget.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(put_res, Err(StorageError::Transient(_))),
+        "the conditional put stored the item, so it must not answer ConditionFailed: {put_res:?}"
+    );
+    assert!(
+        engine_clean
+            .get_item(&ki, &fresh_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "the first attempt of the conditional put was applied"
     );
 }
 

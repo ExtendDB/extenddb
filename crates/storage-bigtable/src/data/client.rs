@@ -42,6 +42,20 @@ const BIGTABLE_FEATURES_REVERSE_SCANS: &str = "CAE=";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RPC_ATTEMPTS: usize = 6;
 
+/// Fixed HTTP/2 connection-level receive window of every data-plane channel.
+///
+/// hyper's adaptive window starts each connection at 64 KiB and grows it from
+/// bandwidth estimates. While the window is small the server has to cut its
+/// `ReadRows` responses into many small DATA frames, and the `h2` client closes
+/// a connection with `GOAWAY(ENHANCE_YOUR_CALM, "too_many_data_frames")` when
+/// too many small frames arrive. Fixed windows of this size let the server send
+/// full-sized frames from the first response, under concurrent load too.
+const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Fixed HTTP/2 stream-level receive window of every data-plane channel (see
+/// [`HTTP2_CONNECTION_WINDOW_BYTES`]).
+const HTTP2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
 /// Decoded Bigtable cell returned by [`DataHandle::read_rows`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowCell {
@@ -247,18 +261,40 @@ pub fn is_retryable_err(err: &BigtableError) -> bool {
     }
 }
 
+/// Returns `true` when `status` was built by the local gRPC stack from a
+/// transport failure instead of being sent by the server in response trailers.
+///
+/// tonic maps an HTTP/2 connection or stream that closed with
+/// `ENHANCE_YOUR_CALM` to `RESOURCE_EXHAUSTED`, and other HTTP/2 reasons to
+/// `INTERNAL`, `UNAVAILABLE` or `CANCELLED`. Such a status says nothing about
+/// whether the server ran the request: the connection can close after the
+/// server applied the mutation and before its response was read. A status that
+/// tonic derives from an `h2` or `hyper` error carries the `h2 protocol error`
+/// message prefix, and one derived from any other local error carries the
+/// error as its source; a status decoded from trailers has neither.
+#[must_use]
+fn is_locally_synthesized_status(status: &tonic::Status) -> bool {
+    status.source().is_some() || is_status_goaway_or_transport(status)
+}
+
 /// Returns `true` when a non-idempotent `CheckAndMutateRow` failed strictly
-/// before Bigtable applied any mutation (`ResourceExhausted` or `Aborted`).
+/// before Bigtable applied any mutation: the server itself answered
+/// `RESOURCE_EXHAUSTED` or `ABORTED`.
+///
+/// The same two codes are NOT a pre-execution rejection when the status came
+/// from the transport (see [`is_locally_synthesized_status`]). The request may
+/// then have been applied, so a blind retry could observe its own first
+/// attempt as a foreign write (`OccMismatch`) and apply the caller's update a
+/// second time.
 #[must_use]
 fn is_pre_execution_rejection(err: &BigtableError) -> bool {
+    let BigtableError::RpcError(status) = err else {
+        return false;
+    };
     matches!(
-        err,
-        BigtableError::RpcError(status)
-            if matches!(
-                status.code(),
-                tonic::Code::ResourceExhausted | tonic::Code::Aborted
-            )
-    )
+        status.code(),
+        tonic::Code::ResourceExhausted | tonic::Code::Aborted
+    ) && !is_locally_synthesized_status(status)
 }
 
 /// A single reassembled Bigtable row `(row_key, cells)`.
@@ -452,6 +488,15 @@ struct PooledGrpc {
     _balance_tx: tokio::sync::mpsc::Sender<Change<usize, Endpoint>>,
 }
 
+/// Replace hyper's adaptive HTTP/2 flow-control window with the fixed
+/// [`HTTP2_CONNECTION_WINDOW_BYTES`] / [`HTTP2_STREAM_WINDOW_BYTES`] windows.
+fn with_fixed_http2_windows(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .http2_adaptive_window(false)
+        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_BYTES)
+        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+}
+
 fn build_pooled_grpc(
     emulator_host: Option<&str>,
     channel_size: usize,
@@ -470,12 +515,13 @@ fn build_pooled_grpc(
             // Go's default `grpc-go` server enforces a 5-minute minimum ping
             // interval and closes connections with `GoAway` (`ENHANCE_YOUR_CALM`)
             // when idle channels ping every 60 seconds.
-            let endpoint = Endpoint::from_shared(uri.clone())
-                .map_err(|e| format!("invalid Bigtable emulator endpoint '{host}': {e}"))?
-                .timeout(RPC_TIMEOUT)
-                .connect_timeout(Duration::from_secs(10))
-                .tcp_nodelay(true)
-                .http2_adaptive_window(true);
+            let endpoint = with_fixed_http2_windows(
+                Endpoint::from_shared(uri.clone())
+                    .map_err(|e| format!("invalid Bigtable emulator endpoint '{host}': {e}"))?
+                    .timeout(RPC_TIMEOUT)
+                    .connect_timeout(Duration::from_secs(10))
+                    .tcp_nodelay(true),
+            );
             tx.try_send(Change::Insert(i, endpoint))
                 .map_err(|e| format!("register Bigtable emulator channel {i}: {e}"))?;
         }
@@ -485,15 +531,16 @@ fn build_pooled_grpc(
             .with_native_roots()
             .domain_name(BIGTABLE_DATA_HOST);
         for i in 0..count {
-            let endpoint = Endpoint::from_static(BIGTABLE_DATA_ENDPOINT)
-                .tls_config(tls.clone())
-                .map_err(|e| format!("configure Bigtable TLS endpoint: {e}"))?
-                .http2_keep_alive_interval(Duration::from_mins(5))
-                .keep_alive_timeout(Duration::from_secs(20))
-                .http2_adaptive_window(true)
-                .timeout(RPC_TIMEOUT)
-                .connect_timeout(Duration::from_secs(10))
-                .tcp_nodelay(true);
+            let endpoint = with_fixed_http2_windows(
+                Endpoint::from_static(BIGTABLE_DATA_ENDPOINT)
+                    .tls_config(tls.clone())
+                    .map_err(|e| format!("configure Bigtable TLS endpoint: {e}"))?
+                    .http2_keep_alive_interval(Duration::from_mins(5))
+                    .keep_alive_timeout(Duration::from_secs(20))
+                    .timeout(RPC_TIMEOUT)
+                    .connect_timeout(Duration::from_secs(10))
+                    .tcp_nodelay(true),
+            );
             tx.try_send(Change::Insert(i, endpoint))
                 .map_err(|e| format!("register Bigtable TLS channel {i}: {e}"))?;
         }
@@ -865,12 +912,15 @@ impl DataHandle<'_> {
     }
 
     /// Execute `CheckAndMutateRow`. Reconnects on `GoAway` / transport drops
-    /// and retries pre-execution rejections (`ResourceExhausted`, `Aborted`)
-    /// where Bigtable has not applied any mutation.
+    /// and retries only pre-execution rejections: a `ResourceExhausted` or
+    /// `Aborted` status that the server itself sent, so Bigtable has not
+    /// applied any mutation. A transport close is never retried here, whatever
+    /// code tonic maps it to, because the first attempt may have been applied.
     ///
     /// # Errors
     ///
-    /// Returns [`BigtableError`] if the RPC fails after pre-execution retries.
+    /// Returns [`BigtableError`] if the RPC fails after pre-execution retries,
+    /// or at once when the outcome of the request is unknown.
     pub async fn check_and_mutate_row(
         &mut self,
         request: CheckAndMutateRowRequest,
@@ -1031,6 +1081,169 @@ mod tests {
             map_bigtable_err("ReadRows", goaway),
             StorageError::Transient(_)
         ));
+    }
+
+    #[test]
+    fn pre_execution_rejection_is_only_a_status_the_server_sent() {
+        // The server refused the request before running it.
+        for status in [
+            tonic::Status::resource_exhausted("quota exceeded for this table"),
+            tonic::Status::aborted("request aborted, please retry"),
+        ] {
+            assert!(
+                is_pre_execution_rejection(&BigtableError::RpcError(status)),
+                "a server-sent RESOURCE_EXHAUSTED / ABORTED is retried"
+            );
+        }
+
+        // tonic 0.14 gives RESOURCE_EXHAUSTED for an HTTP/2 connection that
+        // closed with ENHANCE_YOUR_CALM. Both shapes it builds must be treated
+        // as "outcome unknown": the hyper path sets only the message prefix,
+        // and the direct h2 path also sets a source.
+        let via_hyper = tonic::Status::new(
+            tonic::Code::ResourceExhausted,
+            "h2 protocol error: http2 error",
+        );
+        assert!(is_status_goaway_or_transport(&via_hyper));
+        assert!(!is_pre_execution_rejection(&BigtableError::RpcError(
+            via_hyper.clone()
+        )));
+        // Idempotent callers still retry it and the pool still reconnects.
+        assert!(is_retryable_err(&BigtableError::RpcError(
+            via_hyper.clone()
+        )));
+        assert!(is_goaway_or_transport_err(&BigtableError::RpcError(
+            via_hyper
+        )));
+
+        let mut with_source =
+            tonic::Status::new(tonic::Code::ResourceExhausted, "connection closed");
+        with_source.set_source(Arc::new(std::io::Error::other(
+            "GoAway(b\"too_many_data_frames\", ENHANCE_YOUR_CALM, Library)",
+        )));
+        assert!(!is_pre_execution_rejection(&BigtableError::RpcError(
+            with_source
+        )));
+
+        let mut opaque_source = tonic::Status::new(tonic::Code::Aborted, "stream ended");
+        opaque_source.set_source(Arc::new(std::io::Error::other("opaque local failure")));
+        assert!(
+            !is_pre_execution_rejection(&BigtableError::RpcError(opaque_source)),
+            "any status built from a local error has an unknown outcome"
+        );
+
+        // Other outcomes are never pre-execution rejections.
+        for err in [
+            BigtableError::RpcError(tonic::Status::unavailable("try again")),
+            BigtableError::RpcError(tonic::Status::deadline_exceeded("too slow")),
+            BigtableError::RpcError(tonic::Status::internal("server fault")),
+            BigtableError::TimeoutError(30),
+            BigtableError::TransportError("connection refused".to_owned()),
+        ] {
+            assert!(!is_pre_execution_rejection(&err), "{err:?}");
+        }
+    }
+
+    /// The channel must advertise the fixed windows on the wire: a 4 MiB
+    /// `SETTINGS_INITIAL_WINDOW_SIZE` and a connection window raised to 16 MiB.
+    #[tokio::test]
+    async fn data_plane_channel_advertises_fixed_http2_windows() {
+        use tokio::io::AsyncReadExt;
+
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        const FRAME_SETTINGS: u8 = 0x4;
+        const FRAME_WINDOW_UPDATE: u8 = 0x8;
+        const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
+        const DEFAULT_CONNECTION_WINDOW: u64 = 65_535;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr").to_string();
+        let cfg = BigtableStorageConfig {
+            project_id: "proj".to_owned(),
+            instance_id: "inst".to_owned(),
+            emulator_host: Some(addr),
+            pool_size: 1,
+            ..BigtableStorageConfig::default()
+        };
+        let client = BigtableClient::connect(&cfg).await.expect("connect");
+        let table_name = client.full_table_name("t0123456789abcdef");
+        // Channels connect lazily, so issue one request to open the connection.
+        let probe = tokio::spawn(async move {
+            let mut data = client.data();
+            let _ = data
+                .read_rows(ReadRowsRequest {
+                    table_name,
+                    rows_limit: 1,
+                    ..ReadRowsRequest::default()
+                })
+                .await;
+        });
+
+        let (mut sock, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("client opens a connection")
+            .expect("accept");
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut stream_window: Option<u32> = None;
+        let mut connection_window: Option<u64> = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stream_window.is_none() || connection_window.is_none() {
+            let mut chunk = [0u8; 4096];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let n = tokio::time::timeout(remaining, sock.read(&mut chunk))
+                .await
+                .expect("client sends its SETTINGS and WINDOW_UPDATE frames")
+                .expect("read");
+            assert!(n > 0, "client closed before sending its HTTP/2 settings");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() < PREFACE.len() {
+                continue;
+            }
+            assert_eq!(&buf[..PREFACE.len()], PREFACE);
+            let mut pos = PREFACE.len();
+            while buf.len() >= pos + 9 {
+                let len = (usize::from(buf[pos]) << 16)
+                    | (usize::from(buf[pos + 1]) << 8)
+                    | usize::from(buf[pos + 2]);
+                let frame_type = buf[pos + 3];
+                let stream_id = u32::from_be_bytes([
+                    buf[pos + 5] & 0x7F,
+                    buf[pos + 6],
+                    buf[pos + 7],
+                    buf[pos + 8],
+                ]);
+                if buf.len() < pos + 9 + len {
+                    break;
+                }
+                let payload = &buf[pos + 9..pos + 9 + len];
+                if frame_type == FRAME_SETTINGS {
+                    for entry in payload.chunks_exact(6) {
+                        let id = u16::from_be_bytes([entry[0], entry[1]]);
+                        let value = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                        if id == SETTINGS_INITIAL_WINDOW_SIZE {
+                            stream_window = Some(value);
+                        }
+                    }
+                } else if frame_type == FRAME_WINDOW_UPDATE && stream_id == 0 && len == 4 {
+                    let increment =
+                        u32::from_be_bytes([payload[0] & 0x7F, payload[1], payload[2], payload[3]]);
+                    connection_window = Some(DEFAULT_CONNECTION_WINDOW + u64::from(increment));
+                }
+                pos += 9 + len;
+            }
+        }
+        probe.abort();
+
+        assert_eq!(stream_window, Some(HTTP2_STREAM_WINDOW_BYTES));
+        assert_eq!(
+            connection_window,
+            Some(u64::from(HTTP2_CONNECTION_WINDOW_BYTES))
+        );
+        assert_eq!(HTTP2_STREAM_WINDOW_BYTES, 4 * 1024 * 1024);
+        assert_eq!(HTTP2_CONNECTION_WINDOW_BYTES, 16 * 1024 * 1024);
     }
 
     #[test]
