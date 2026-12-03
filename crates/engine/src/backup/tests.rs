@@ -5355,7 +5355,7 @@ async fn a_restore_checks_its_members_in_the_services_order() {
             &own,
             &spaced,
             &four,
-            many(&[&[pat.clone()], &four_nulls[..9]].concat()),
+            many(&[std::slice::from_ref(&pat), &four_nulls[..9]].concat()),
         ),
         row(
             &own,
