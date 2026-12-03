@@ -7917,8 +7917,9 @@ async fn list_backups_cursor_must_match_the_account_region_and_table() {
         assert_eq!(answer, Err(expected), "{cursor:?} {table:?}");
     }
     // Another region's cursor of another account or table is refused after
-    // a time range whose lower bound is above its upper (3 Dec 2026; the
-    // service's text has a prefix, #<TIME-RANGE-PREFIX>).
+    // a time range whose lower bound is above its upper (3 Dec 2026). The
+    // service's text starts with "One or more parameter values were
+    // invalid: ", which this build does not give.
     for (cursor, table) in [
         (region_is(WEST).replace(ACCOUNT, OTHER), None),
         (region_is(WEST), Some("Other")),
