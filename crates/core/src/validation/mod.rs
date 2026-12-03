@@ -95,22 +95,30 @@ pub fn validate_name_member(
     path: &str,
     bounds: (usize, usize),
 ) -> Result<(), DynamoDbError> {
-    validate_name_member_after(value, path, bounds, &[])
+    validate_name_member_after(value, path, bounds, &[], &[])
 }
 
+/// The most failed constraints the service lists in one validation
+/// message; its count then says 10 too (measured on DynamoDB in us-east-1
+/// with ExecuteStatement on 2 Nov 2026 and RestoreTableFromBackup on
+/// 3 Dec 2026).
+pub const MAX_CLAUSES: usize = 10;
+
 /// [`validate_name_member`] for a member whose clauses the service lists
-/// after `earlier`, the failed constraints of other members of the request,
-/// in one message.
+/// after `earlier` and before `later`, the failed constraints of other
+/// members of the request, in one message.
 ///
 /// # Errors
 ///
-/// `ValidationException` with every clause of `earlier`, then one clause
-/// per failed constraint of the name.
+/// `ValidationException` with the clauses of `earlier`, then one clause
+/// per failed constraint of the name, then the clauses of `later`, the
+/// first [`MAX_CLAUSES`] of them.
 pub fn validate_name_member_after(
     value: &str,
     path: &str,
     (min, max): (usize, usize),
     earlier: &[(&str, &str, &str)],
+    later: &[(&str, &str, &str)],
 ) -> Result<(), DynamoDbError> {
     let length = value.chars().count();
     let too_short = format!("Member must have length greater than or equal to {min}");
@@ -128,6 +136,8 @@ pub fn validate_name_member_after(
             "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
         ));
     }
+    failed.extend_from_slice(later);
+    failed.truncate(MAX_CLAUSES);
     if failed.is_empty() {
         return Ok(());
     }
@@ -2691,7 +2701,7 @@ mod tests {
             ),
         ];
         for (target, expected) in rows {
-            match validate_name_member_after(target, "targetTableName", (3, 255), &[mode]) {
+            match validate_name_member_after(target, "targetTableName", (3, 255), &[mode], &[]) {
                 Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, expected, "{target}"),
                 other => panic!("{target}: {other:?}"),
             }

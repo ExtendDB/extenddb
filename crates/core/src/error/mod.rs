@@ -3,8 +3,8 @@
 mod messages;
 
 pub use messages::{
-    ErrorMessageKey, INVALID_STREAM_ARN, error_message, validation_error, validation_errors,
-    validation_errors_detected,
+    ErrorMessageKey, INVALID_STREAM_ARN, MEMBER_NOT_NULL, error_message, validation_error,
+    validation_errors, validation_errors_detected,
 };
 
 use crate::types::{CancellationReason, Item};

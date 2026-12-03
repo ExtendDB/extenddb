@@ -209,6 +209,43 @@ impl IndexOverrides {
         })
     }
 
+    /// The member path of each member the model requires of an index entry
+    /// (the three of an LSI entry, which a GSI entry has first) that an
+    /// entry of `body` does not carry, a null being an absent member, at the
+    /// paths [`Self::check_index_names`] uses: the entries of the LSI list
+    /// first, then those of the GSI list, at most
+    /// [`MAX_CLAUSES`](extenddb_core::validation::MAX_CLAUSES), the most
+    /// one message lists. Measured on DynamoDB in us-east-1 on 21 Nov 2026,
+    /// the order of the two lists on 25 Nov 2026, and the count on 3 Dec
+    /// 2026. An entry that is not an object is left to [`Self::parse`].
+    pub(super) fn missing_members(body: &Value) -> Vec<String> {
+        let mut paths = Vec::new();
+        for (field, kind) in [(LSI_FIELD, "local"), (GSI_FIELD, "global")] {
+            let entries = body.get(field).and_then(Value::as_array).into_iter();
+            for (n, entry) in entries.flatten().enumerate() {
+                let Some(entry) = entry.as_object() else {
+                    continue;
+                };
+                for member in LSI_MEMBERS {
+                    if paths.len() == extenddb_core::validation::MAX_CLAUSES {
+                        return paths;
+                    }
+                    if entry.get(member).is_none_or(Value::is_null) {
+                        // A member's path is its name with the first
+                        // letter in lower case.
+                        let (initial, rest) = member.split_at(1);
+                        paths.push(format!(
+                            "{kind}SecondaryIndexOverride.{}.member.{}{rest}",
+                            n + 1,
+                            initial.to_ascii_lowercase()
+                        ));
+                    }
+                }
+            }
+        }
+        paths
+    }
+
     /// Check each entry's `IndexName` with `validate_index_name` at the
     /// entry's member path, numbered from 1, the GSI list first.
     pub(super) fn check_index_names(&self) -> Result<(), DynamoDbError> {
