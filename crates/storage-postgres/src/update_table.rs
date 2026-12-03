@@ -8,7 +8,8 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    TableThroughputRecord, building_refuses, effective_attribute_definitions, enters_updating,
+    StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
+    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
     warm_throughput_record_for_create,
 };
 
@@ -119,6 +120,8 @@ impl PostgresEngine {
         // later check that needs it, matching the SQLite backend. Re-querying it
         // per check cost extra round trips and, because the row is already
         // locked, could never return a different answer.
+        // `in_window` compares `status_transition_at` with the clock that
+        // wrote it, under the lock that a concurrent change waits for.
         #[allow(clippy::type_complexity)]
         let row: Option<(
             String,
@@ -127,9 +130,14 @@ impl PostgresEngine {
             serde_json::Value,
             Option<String>,
             Option<serde_json::Value>,
+            Option<String>,
+            Option<bool>,
             f64,
         )> = sqlx::query_as(
-            "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, provisioned_throughput, EXTRACT(EPOCH FROM NOW())::FLOAT8 FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
+            "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
+             provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
+             EXTRACT(EPOCH FROM NOW())::FLOAT8 \
+             FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
         )
         .bind(account_id)
         .bind(&input.table_name)
@@ -137,8 +145,17 @@ impl PostgresEngine {
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let (status, table_id, ks_json, ad_json, stored_billing_mode, stored_throughput, now) =
-            row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+        let (
+            status,
+            table_id,
+            ks_json,
+            ad_json,
+            stored_billing_mode,
+            stored_throughput,
+            stored_table_class,
+            in_window,
+            now,
+        ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if status != "ACTIVE" {
             return Err(StorageError::TableNotActive(input.table_name.clone()));
         }
@@ -285,10 +302,23 @@ impl PostgresEngine {
             }
         }
 
+        // Of capacity changes sent at the same moment, the first to take the
+        // row lock opens the window and the others read it here.
+        let stored = StoredCapacity {
+            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            units: stored_throughput
+                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
+            table_class: stored_table_class.as_deref(),
+        };
+        if in_window == Some(true) && changes_capacity(&input, &stored) {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        let opens_window = enters_updating(&input, &stored);
+
         // The end of the UPDATING window this request opens, written to
         // `status_transition_at` below. It is on the database clock, which
         // `transition_in_secs` reads it with.
-        let updating_until = if enters_updating(&input) {
+        let updating_until = if opens_window {
             let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
             (delay_secs > 0.0).then_some(now + delay_secs)
         } else {
@@ -885,9 +915,11 @@ impl PostgresEngine {
                     let idx_id = &deleted_index_ids[delete_idx];
                     delete_idx += 1;
                     let idx_table = Self::index_table_name_static(idx_id);
-                    if let Err(e) = sqlx::query(&format!("DROP TABLE IF EXISTS {idx_table}"))
-                        .execute(&self.data_pool)
-                        .await
+                    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP TABLE IF EXISTS {idx_table}"
+                    )))
+                    .execute(&self.data_pool)
+                    .await
                     {
                         tracing::warn!(
                             "Failed to drop data table for deleted GSI on '{}': {e}",
@@ -1066,8 +1098,11 @@ impl PostgresEngine {
         self.restart_created_gsi_warm_throughput(&table_id, &created_warm)
             .await?;
 
-        self.build_table_description(account_id, &input.table_name)
-            .await
+        let mut desc = self
+            .build_table_description(account_id, &input.table_name)
+            .await?;
+        answer_status(&mut desc, opens_window);
+        Ok(desc)
     }
 
     /// Create a vector index's data table and start its backfill.

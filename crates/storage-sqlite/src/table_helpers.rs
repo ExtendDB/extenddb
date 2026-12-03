@@ -126,6 +126,17 @@ pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(s).map_err(|e| StorageError::Internal(format!("{ctx}: {e}")))
 }
 
+/// A stored `status_transition_at`. A value that does not parse is an error,
+/// as an unknown `table_status` is, and not a table outside an UPDATING window.
+pub(crate) fn parse_transition_at(
+    value: Option<&str>,
+) -> Result<Option<time::OffsetDateTime>, StorageError> {
+    value
+        .map(parse_timestamp)
+        .transpose()
+        .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))
+}
+
 /// A GSI's stored `provisioned_throughput`. Written as a
 /// `ProvisionedThroughputDescription`; earlier builds stored the request's
 /// `ProvisionedThroughput` (no `NumberOfDecreasesToday`) for a GSI added by
@@ -169,9 +180,9 @@ impl SqliteEngine {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
-        let row: Option<TableRow> = sqlx::query_as(&format!(
+        let row: Option<TableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TABLE_COLUMNS} FROM tables WHERE account_id = ? AND table_name = ?"
-        ))
+        )))
         .bind(account_id)
         .bind(table_name)
         .fetch_optional(&mut *conn)
@@ -180,17 +191,17 @@ impl SqliteEngine {
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
 
-        let index_rows: Vec<IndexRow> = sqlx::query_as(&format!(
+        let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let vector_rows: Vec<VectorIndexRow> = sqlx::query_as(&format!(
+        let vector_rows: Vec<VectorIndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {VECTOR_INDEX_COLUMNS} FROM vector_indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&mut *conn)
         .await
@@ -296,13 +307,11 @@ impl SqliteEngine {
                 )));
             }
         };
-        let transition_at = row
-            .status_transition_at
-            .as_deref()
-            .map(parse_timestamp)
-            .transpose()
-            .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))?;
-        let table_status = reported_status(stored_status, transition_at, now);
+        let table_status = reported_status(
+            stored_status,
+            parse_transition_at(row.status_transition_at.as_deref())?,
+            now,
+        );
 
         let creation_epoch = parse_timestamp(&row.creation_date_time)
             .map(|dt| dt.unix_timestamp() as f64)
@@ -342,7 +351,7 @@ impl SqliteEngine {
             key_schema,
             attribute_definitions: attr_defs,
             table_status,
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: row.table_size_bytes,
             item_count: row.item_count,
             table_arn: row.table_arn,
@@ -394,7 +403,7 @@ impl SqliteEngine {
         let sql = format!("SELECT item_data FROM {base_table} ORDER BY pk LIMIT ? OFFSET ?");
         let mut offset: i64 = 0;
         loop {
-            let rows: Vec<(String,)> = sqlx::query_as(&sql)
+            let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(BATCH)
                 .bind(offset)
                 .fetch_all(&mut **tx)
@@ -489,9 +498,8 @@ mod stored_value_tests {
 
     const ACCOUNT: &str = "000000000000";
 
-    /// An engine with table `t`, PROVISIONED 5/5 and ACTIVE, whose catalog
-    /// row then holds `value` in `column`.
-    async fn table_with(column: &str, value: &str) -> SqliteEngine {
+    /// An engine with account `ACCOUNT` and no control-plane delay.
+    async fn engine() -> SqliteEngine {
         let engine = SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
             .await
             .expect("engine");
@@ -508,6 +516,13 @@ mod stored_value_tests {
             .execute(&engine.pool)
             .await
             .expect("account");
+        engine
+    }
+
+    /// An engine with table `t`, PROVISIONED 5/5 and ACTIVE, whose catalog
+    /// row then holds `value` in `column`.
+    async fn table_with(column: &str, value: &str) -> SqliteEngine {
+        let engine = engine().await;
         let input = serde_json::from_value(json!({
             "TableName": "t",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
@@ -520,9 +535,9 @@ mod stored_value_tests {
             .create_table_impl(ACCOUNT, input, false)
             .await
             .expect("create table");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE tables SET {column} = ? WHERE table_name = 't'"
-        ))
+        )))
         .bind(value)
         .execute(&engine.pool)
         .await
@@ -576,5 +591,26 @@ mod stored_value_tests {
                 .await
                 .expect("the row");
         assert_eq!(stored.as_deref(), Some(r#"{"x":1}"#));
+    }
+
+    /// The UPDATING window checks every backend runs
+    /// (`extenddb_storage::update_window_conformance`).
+    #[tokio::test]
+    async fn update_table_opens_one_window_for_changes_sent_together() {
+        let engine = engine().await;
+        let pool = engine.pool.clone();
+        let set_delay = move |value: &'static str| -> futures::future::BoxFuture<'static, ()> {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "UPDATE settings SET value = ? WHERE key = 'control_plane_delay_seconds'",
+                )
+                .bind(value)
+                .execute(&pool)
+                .await
+                .expect("delay");
+            })
+        };
+        extenddb_storage::update_window_conformance::run(&engine, ACCOUNT, "w", &set_delay).await;
     }
 }
