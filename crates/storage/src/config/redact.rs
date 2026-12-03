@@ -148,8 +148,13 @@ mod tests {
         connection: String,
     }
 
+    /// The error of reading the text as the backends do: parse to a value
+    /// first, then convert the value to the struct. Parsing the text straight
+    /// into the struct adds the stock source-line snippet, which is the
+    /// syntax-error path covered above.
     fn text(content: &str) -> String {
-        match toml::from_str::<Sample>(content) {
+        let value: toml::Value = toml::from_str(content).expect("valid TOML");
+        match value.try_into::<Sample>() {
             Ok(s) => panic!("expected an error, got {s:?}"),
             Err(e) => e.to_string(),
         }
