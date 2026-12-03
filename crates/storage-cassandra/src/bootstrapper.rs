@@ -191,7 +191,7 @@ impl CassandraBootstrapper {
             // Parse Cassandra config from file
             let config_content = std::fs::read_to_string(config_path)
                 .map_err(|e| StorageError::Internal(format!("Failed to read config: {e}")))?;
-            let app_config: toml::Value = toml::from_str(&config_content)
+            let app_config = extenddb_storage::config::redact::parse_toml(&config_content)
                 .map_err(|e| StorageError::Internal(format!("Failed to parse config: {e}")))?;
 
             let cassandra_config = app_config

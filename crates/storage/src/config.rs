@@ -3,6 +3,8 @@
 
 //! Storage configuration trait and registry for storage backends.
 
+pub mod redact;
+
 /// Operator-facing warning emitted during server startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupWarning {

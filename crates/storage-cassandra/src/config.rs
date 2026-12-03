@@ -6,7 +6,7 @@
 use serde::{Deserialize, Deserializer};
 
 /// Cassandra storage backend configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CassandraStorageConfig {
     /// Cassandra contact points (host:port)
     pub contact_points: Vec<String>,
@@ -15,6 +15,10 @@ pub struct CassandraStorageConfig {
     pub username: Option<String>,
 
     /// Password for authentication
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::redact::secret_string::opt_string"
+    )]
     pub password: Option<String>,
 
     /// Keyspace prefix (default: "extenddb"), in lower case. A prefix with an
@@ -48,6 +52,27 @@ pub struct CassandraStorageConfig {
     /// constructing the engine. Used to derive the HLC node ID.
     #[serde(skip)]
     pub instance_id: Option<String>,
+}
+
+/// The password and the cached connection string (which holds it) are hidden,
+/// as in [`ConnectionParts`].
+impl std::fmt::Debug for CassandraStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CassandraStorageConfig")
+            .field("contact_points", &self.contact_points)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("keyspace_prefix", &self.keyspace_prefix)
+            .field("replication_factor", &self.replication_factor)
+            .field("datacenter", &self.datacenter)
+            .field("max_connections", &self.max_connections)
+            .field(
+                "cached_connection_string",
+                &self.cached_connection_string.as_ref().map(|_| "<redacted>"),
+            )
+            .field("instance_id", &self.instance_id)
+            .finish()
+    }
 }
 
 fn default_keyspace_prefix() -> String {

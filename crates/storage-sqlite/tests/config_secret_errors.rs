@@ -1,0 +1,66 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A config file error does not print the password or connection string
+//! (issue #1441).
+//!
+//! `init` reads the config file, and a TOML syntax error or a value of the
+//! wrong type used to be printed with the text of the line or the value. The
+//! tests use sentinel secrets and fail if a sentinel appears in an error.
+//! None needs a running SQLite.
+
+use extenddb_storage_sqlite::SqliteBootstrapper;
+
+/// A secret that sits in a quoted string.
+const SECRET: &str = "sentinel-secret-1441";
+/// A secret that TOML reads as a number.
+const NUMBER: &str = "7771441";
+
+/// A config file that is removed when the test ends.
+struct ConfigFile(std::path::PathBuf);
+
+impl ConfigFile {
+    fn new(name: &str, content: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "extenddb-1441-{}-{name}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, content).expect("write config");
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().expect("utf-8 path")
+    }
+}
+
+impl Drop for ConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Both forms of the error, as `init` prints (`Display`) and as a log line
+/// with `{:?}` prints it.
+fn both(error: &impl std::fmt::Display, debug: &impl std::fmt::Debug) -> String {
+    format!("{error} / {debug:?}")
+}
+
+fn assert_clean(message: &str) {
+    assert!(!message.contains(SECRET), "the error carries the secret: {message}");
+    assert!(!message.contains(NUMBER), "the error carries the number: {message}");
+}
+
+/// `init` parses the whole file, so a syntax error beside another section's
+/// password line must not print that line.
+#[tokio::test]
+async fn init_syntax_error_on_a_password_line_has_no_secret() {
+    let content = format!("[storage.sqlite]\npath = \":memory:\"\n[other]\npassword = \"{SECRET}\n");
+    let file = ConfigFile::new("password-line", &content);
+    let message = match SqliteBootstrapper::from_config(file.path(), &[]).await {
+        Ok(_) => panic!("the config must be refused"),
+        Err(e) => both(&e, &e),
+    };
+    assert_clean(&message);
+    assert!(message.contains("line 4"), "{message}");
+}
