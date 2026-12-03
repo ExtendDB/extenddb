@@ -392,6 +392,36 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: ExtendDB reads a `B` value with `=` or another character inside as DynamoDB reads it
+
+**What changed** (#1355). DynamoDB stores bytes for some `B` values that the standard base64 decoder refuses, such as a value with `=` or another character inside (measured 2026-11-21 and 2026-11-22). ExtendDB now reads such a value in the same way. This applies to an item, a key, an expression attribute value, a PartiQL parameter and a BatchWriteItem request. 1.1.0 refused each such value with `SerializationException`.
+
+- `Y=Q=` and `A=Q=` store the bytes FF F4, the value `//Q=`, and `=YQ=` stores FD 84, the value `/YQ=`.
+- Of the values that DynamoDB refuses, `A=B=` and `Y=R=` get `Invalid last non-pad Base64 character dectected`, and `Y=QA` and `Y!Q=` get no message. `YQ======` and `Y=======` now get no message too, where the entry for #1260 below gives `Invalid last non-pad Base64 character dectected`.
+- When such a value repeats the bytes of another member of a `BS`, the duplicates text lists each member as the base64 of its bytes. `["Y=Q=", "//Q="]` gets `One or more parameter values were invalid: Input collection [//Q=, //Q=]of type BS contains duplicates.`
+- The echo of a BatchExecuteStatement or ExecuteTransaction list past its limit prints the `B` parameter `Y=Q=` as `java.nio.HeapByteBuffer[pos=0 lim=2 cap=2]`. 1.1.0 printed `b=null`.
+
+ImportTable still refuses such a value, as DynamoDB's import does.
+
+**Who is affected.** A client or a test that expects the refusal of such a value, or that matches the 1.1.0 texts. No catalog migration or configuration change is required, and the stored data does not change. After a rollback to 1.1.0, the server refuses such a value again. Items that 1.2.0 wrote hold the decoded bytes, which 1.1.0 reads as any other `B` value.
+
+### v1.2.0: a `B` value without its full `=` padding decodes in an item, a key and an expression attribute value
+
+**What changed** (#1313). ExtendDB now reads a `B` value or a `BS` member with its `=` padding left out or cut short, as DynamoDB does (measured 2026-11-21). It reads such a value in an item, a key and an expression attribute value. 1.1.0 refused it with `SerializationException`. The stored bytes are those of the padded value: `{"B": "YQ"}` and `{"B": "YQ="}` store `YQ==`, and `{"B": "YWI"}` stores `YWI=`. A value with bits past the last byte in its last character still gets `SerializationException`, such as `YR` with `Base64 encoded length is expected a multiple of 4 bytes but found: 2`.
+
+A PartiQL parameter, BatchWriteItem and ImportTable still read a `B` value only with its padding, as DynamoDB does (measured 2026-11-21 and 2026-11-22). BatchWriteItem checks the padding only in the attribute values of each `PutRequest` `Item` and each `DeleteRequest` `Key` (measured 2026-12-02).
+
+**Who is affected.** A client or a test that expects the refusal of such a value. The request now succeeds and stores the bytes of the padded value. No catalog migration or configuration change is required, and the stored data does not change. After a rollback to 1.1.0, the server refuses such a value again. Items that 1.2.0 wrote hold the same bytes as items written with the padded value.
+
+### v1.2.0: `DeleteTable` refuses a table that is already DELETING, and a DELETING table is described without seven members
+
+**What changed** (#1411, fixes #602). Two answers change, as DynamoDB gives them (measured 2026-11-23 and 2026-11-30):
+
+- On PostgreSQL and SQLite, a `DeleteTable` on a table that is already `DELETING` answers 400 `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being deleted: <name>`. v1.1.0 answered 200 with the table's description. When several `DeleteTable` calls on one table run at once, one answers 200. With a `control_plane_delay_seconds` below 1 (the default is 0.25), SQLite, and PostgreSQL with one shared database when no reader holds the table, remove the table in that first call, and the others answer `ResourceNotFoundException`. Otherwise (a delay of 1 or more, a separate PostgreSQL data database, or a PostgreSQL drop deferred by a reader) the table is `DELETING`, and the others answer this 400. MongoDB and Cassandra do not change: a MongoDB table is `DELETING` only while a `DeleteTable` runs or after one that stopped part-way, and the next `DeleteTable` finishes it and answers 200. A Cassandra table is `DELETING` only when it is a restore target whose restore failed, while the restore reconciler removes it, and a `DeleteTable` then removes it and answers 200.
+- `DeleteTable`'s answer on every backend, and `DescribeTable` while a table is `DELETING`, no longer carry `KeySchema`, `AttributeDefinitions`, `CreationDateTime`, `WarmThroughput`, `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` and `VectorIndexes`. v1.1.0 sent them. The other members stay, and `TableStatus` is `DELETING` in `DeleteTable`'s answer on every backend (Cassandra answered `ACTIVE` in v1.1.0). A table that is not `DELETING` is described as before.
+
+**Who is affected.** A client or tool that reads `KeySchema`, `AttributeDefinitions` or `CreationDateTime` from the answer to `DeleteTable` or from a `DescribeTable` while the table is `DELETING` finds the member absent. A retry loop that treats a second 200 from `DeleteTable` as the sign that the delete is under way gets `ResourceInUseException`, and must treat it as the same sign or poll `DescribeTable` or `ListTables` until the table is gone. No catalog migration or configuration change is required.
+
 ### v1.2.0: on PostgreSQL, a TTL disable bounds its index drop's lock wait
 
 **What changed** (#606). `UpdateTimeToLive` with `Enabled: false` drops the table's TTL index. The drop needs `ACCESS EXCLUSIVE`, and in 1.1.0 it waited with no timeout: behind a long reader, such as a table snapshot or an in-catalog backup, every later request on the table queued behind it until the reader finished. The drop now waits at most 1 s per attempt and retries for up to 5 s, so a reader stalls the table's other requests for at most 1 s at a time. The disable's answer changes in two ways:
