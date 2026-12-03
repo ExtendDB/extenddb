@@ -183,12 +183,13 @@ impl PostgresEngine {
         let data_table_in_use = if delay_secs < 1.0 {
             let relations =
                 crate::data::table_storage_relations(&row.table_id, &index_ids, &vector_index_ids);
-            if self.shared_data_pool {
-                crate::data::storage_in_use(&mut *tx, relations, LockHolders::Readers).await
+            let readers = if self.shared_data_pool {
+                crate::data::storage_holders(&mut *tx, relations, LockHolders::Readers).await
             } else {
-                crate::data::storage_in_use(&self.data_pool, relations, LockHolders::Readers).await
+                crate::data::storage_holders(&self.data_pool, relations, LockHolders::Readers).await
             }
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            !readers.is_empty()
         } else {
             false
         };

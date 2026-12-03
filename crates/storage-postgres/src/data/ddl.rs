@@ -33,13 +33,17 @@ const TEXT_KEY: &str = "TEXT COLLATE \"C\"";
 
 /// The status the data plane classifies a `tables` row by. `abort_restore`
 /// claims a restore target under removal (the backup reconciler's, or a failed
-/// restore's own) by marking it `DELETING` with the epoch as its transition
-/// time, a time no `DeleteTable` mark carries. That row is read as the
-/// `CREATING` restore target it was, which the data plane answers as not
-/// found, as the service answers a table it is still restoring; a row
-/// `DeleteTable` marked is served until it is gone.
-const DATA_PLANE_STATUS: &str = "CASE WHEN table_status = 'DELETING' \
-     AND status_transition_at = 'epoch' THEN 'CREATING' ELSE table_status END";
+/// restore's own) by marking it `DELETING`. Its `table_restores` row is then
+/// `RUNNING` or `FAILED`, because a restore sets `DONE` only in the transaction
+/// that makes its target `ACTIVE`, and `abort_restore` claims only a `CREATING`
+/// target. That row is read as the `CREATING` restore target it was, which the
+/// data plane answers as not found, as the service answers a table it is still
+/// restoring. Every release's claim is read this way, whatever transition time
+/// it wrote. A row `DeleteTable` marked, a restored table's included (`DONE`),
+/// is served until it is gone.
+const DATA_PLANE_STATUS: &str = "CASE WHEN table_status = 'DELETING' AND EXISTS \
+     (SELECT 1 FROM table_restores r WHERE r.table_id = tables.table_id \
+     AND r.status <> 'DONE') THEN 'CREATING' ELSE table_status END";
 use crate::PostgresEngine;
 
 /// Row shape returned by the table-info query: (`key_schema`, `attr_defs`, status, `table_id`, `stream_spec`).
@@ -814,7 +818,7 @@ fn sqlstate_is(e: &sqlx::Error, codes: &[&str]) -> bool {
         .is_some_and(|c| codes.contains(&c.as_ref()))
 }
 
-/// Which sessions [`storage_in_use`] looks for.
+/// Which sessions [`storage_holders`] looks for.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LockHolders {
     /// Sessions holding `ACCESS SHARE` (`AccessShareLock`): the long
@@ -826,30 +830,31 @@ pub(crate) enum LockHolders {
     Any,
 }
 
-/// Whether a session other than this connection's holds a granted lock of
-/// the `holders` kind on one of `relations` ([`table_storage_relations`])
-/// in this database. Runs on `executor`; `pg_locks` is cluster-wide, so the
-/// database filter keeps a lock on the same OID in another database from
+/// The transactions (`virtualtransaction`) of the sessions other than this
+/// connection's that hold a granted lock of the `holders` kind on one of
+/// `relations` ([`table_storage_relations`]) in this database. Empty when no
+/// such session holds one. Runs on `executor`; `pg_locks` is cluster-wide, so
+/// the database filter keeps a lock on the same OID in another database from
 /// matching. `pid <> pg_backend_pid()` keeps the caller's own locks out.
-pub(crate) async fn storage_in_use<'e, E>(
+pub(crate) async fn storage_holders<'e, E>(
     executor: E,
     relations: Vec<String>,
     holders: LockHolders,
-) -> Result<bool, sqlx::Error>
+) -> Result<Vec<String>, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_locks \
+        "SELECT DISTINCT virtualtransaction FROM pg_locks \
          WHERE locktype = 'relation' AND granted \
          AND ($2 OR mode = 'AccessShareLock') \
          AND pid <> pg_backend_pid() \
          AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-         AND relation = ANY (SELECT to_regclass(name)::oid FROM unnest($1::text[]) AS name))",
+         AND relation = ANY (SELECT to_regclass(name)::oid FROM unnest($1::text[]) AS name)",
     )
     .bind(relations)
     .bind(matches!(holders, LockHolders::Any))
-    .fetch_one(executor)
+    .fetch_all(executor)
     .await
 }
 
@@ -857,7 +862,7 @@ where
 /// base data table, then each GSI/LSI data table, then each vector-index data
 /// table. The one list of them: the drops ([`drop_table_relations`]) remove
 /// exactly these, and `DeleteTable` and the control plane probe exactly these
-/// for holders ([`storage_in_use`]), so a relation added to a table's storage
+/// for holders ([`storage_holders`]), so a relation added to a table's storage
 /// is added here and every path sees it.
 ///
 /// The base table goes first. A client write holds the base table (`ROW
