@@ -35,7 +35,9 @@ pub struct ParsedAuthorization {
 /// Parse a `SigV4` `Authorization` header value.
 ///
 /// `has_date` says whether the request carries an `X-Amz-Date` or a `Date`
-/// header.
+/// header. With `by_position`, the first part is read as `Credential`, the
+/// second as `SignedHeaders` and the rest of the value, commas included, as
+/// `Signature`, as DynamoDB reads the header of an item operation.
 ///
 /// Returns `MissingAuthenticationToken` if the value starts with neither
 /// `AWS4-` nor `Bearer` and a space, ignoring ASCII case, or if it is a
@@ -45,6 +47,7 @@ pub struct ParsedAuthorization {
 pub fn parse_authorization(
     header: &[u8],
     has_date: bool,
+    by_position: bool,
 ) -> Result<ParsedAuthorization, DynamoDbError> {
     // S-2: Cap Authorization header length to prevent heap abuse from oversized headers.
     const MAX_AUTH_HEADER_LEN: usize = 8 * 1024;
@@ -71,9 +74,7 @@ pub fn parse_authorization(
     };
     let aws4 = starts_with("AWS4-");
     if !aws4 && !starts_with("Bearer ") {
-        return Err(DynamoDbError::MissingAuthenticationToken(
-            "Missing Authentication Token".to_owned(),
-        ));
+        return Err(DynamoDbError::missing_authentication_token());
     }
     if aws4 && !header.starts_with("AWS4-") {
         return Err(incomplete(&format!(
@@ -88,31 +89,56 @@ pub fn parse_authorization(
     let mut credential = None;
     let mut signed_headers = None;
     let mut signature = None;
+    let invalid_pair = |fault: &str| {
+        incomplete(&format!(
+            "Invalid key=value pair ({fault}) in Authorization header \
+             (hashed with SHA-256 and encoded with Base64): '{}'.",
+            hash()
+        ))
+    };
 
-    // Measured 2026-11-21: DynamoDB splits the pairs at commas and at spaces.
-    for part in rest.split([',', ' ', '\t']).filter(|part| !part.is_empty()) {
-        match part.split_once('=') {
-            Some(("Credential", val)) => credential = Some(val),
-            Some(("SignedHeaders", val)) => signed_headers = Some(val),
-            Some(("Signature", val)) => signature = Some(val),
-            Some((key, _)) if !key.is_empty() => {}
-            // Measured 2026-11-20 and 2026-11-21: DynamoDB refuses a part
-            // with no '=' or no key wherever it sits, before it checks for
-            // missing parameters.
-            pair => {
-                let fault = if pair.is_none() {
-                    "missing equal-sign"
-                } else {
-                    "missing key"
-                };
-                return Err(incomplete(&format!(
-                    "Invalid key=value pair ({fault}) in Authorization header \
-                     (hashed with SHA-256 and encoded with Base64): '{}'.",
-                    hash()
-                )));
+    if by_position {
+        // Measured 2026-12-02 and 2026-12-03 on the item operations: DynamoDB
+        // refuses a part with no key wherever it sits, and a part with no '='
+        // only when a parameter is missing and the part is the last of the
+        // three. The third part is the rest of the value, so a part after the
+        // signature is part of the signature.
+        let (first, after) = next_part(rest);
+        let (second, after) = next_part(after);
+        let slots = [first, second, after.trim_start_matches([' ', '\t'])];
+        if slots.iter().any(|slot| slot.starts_with('=')) {
+            return Err(invalid_pair("missing key"));
+        }
+        credential = slots[0].strip_prefix("Credential=");
+        signed_headers = slots[1].strip_prefix("SignedHeaders=");
+        signature = slots[2].strip_prefix("Signature=");
+        let complete = credential.is_some() && signed_headers.is_some() && signature.is_some();
+        let last = slots.iter().rfind(|slot| !slot.is_empty());
+        if !complete && last.is_some_and(|slot| !slot.contains('=')) {
+            return Err(invalid_pair("missing equal-sign"));
+        }
+    } else {
+        // Measured 2026-11-21: DynamoDB splits the pairs at commas, spaces and
+        // tabs.
+        for part in rest.split([',', ' ', '\t']).filter(|part| !part.is_empty()) {
+            match part.split_once('=') {
+                Some(("Credential", val)) => credential = Some(val),
+                Some(("SignedHeaders", val)) => signed_headers = Some(val),
+                Some(("Signature", val)) => signature = Some(val),
+                Some((key, _)) if !key.is_empty() => {}
+                // Measured 2026-11-20 and 2026-11-21: on the other operations
+                // DynamoDB refuses a part with no '=' or no key wherever it
+                // sits, before it checks for missing parameters.
+                Some(_) => return Err(invalid_pair("missing key")),
+                None => return Err(invalid_pair("missing equal-sign")),
             }
         }
     }
+
+    // Measured 2026-12-02: DynamoDB names an empty `Credential` or `Signature`
+    // as missing, and goes on with an empty `SignedHeaders`.
+    let credential = credential.filter(|val| !val.is_empty());
+    let signature = signature.filter(|val| !val.is_empty());
 
     // Measured 2026-11-21: DynamoDB names every missing parameter and a
     // missing date header in one message, then the hash of the value.
@@ -141,11 +167,9 @@ pub fn parse_authorization(
         )));
     };
 
-    // Measured 2026-11-21: DynamoDB answers a `Bearer` value that passes the
-    // checks above with this text. Its text for a request with no
-    // Authorization header is `Request is missing Authentication Token`, which
-    // ExtendDB sends after the fix for #1075. Until then the two constructions
-    // build the same error.
+    // Measured 2026-11-21 and 2026-12-02: DynamoDB answers a `Bearer` value
+    // that passes the checks above with this text, and not with the text for
+    // a request with no Authorization header.
     if !aws4 {
         return Err(DynamoDbError::MissingAuthenticationToken(
             "Missing Authentication Token".to_owned(),
@@ -181,6 +205,16 @@ fn incomplete(msg: &str) -> DynamoDbError {
     DynamoDbError::IncompleteSignature(msg.to_owned())
 }
 
+/// Split the first part off `value` as DynamoDB splits the header of an item
+/// operation: a part ends at a comma, a space or a tab, and a comma with the
+/// spaces and tabs around it ends one part.
+fn next_part(value: &str) -> (&str, &str) {
+    let value = value.trim_start_matches([' ', '\t']);
+    let (part, rest) = value.split_at(value.find([',', ' ', '\t']).unwrap_or(value.len()));
+    let rest = rest.trim_start_matches([' ', '\t']);
+    (part, rest.strip_prefix(',').unwrap_or(rest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +226,7 @@ mod tests {
             SignedHeaders=content-type;host;x-amz-date;x-amz-target, \
             Signature=abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
 
-        let parsed = parse_authorization(header.as_bytes(), true).unwrap();
+        let parsed = parse_authorization(header.as_bytes(), true, false).unwrap();
         assert_eq!(parsed.access_key_id, "AKIAIOSFODNN7EXAMPLE");
         assert_eq!(parsed.date, "20260415");
         assert_eq!(parsed.region, "us-east-1");
@@ -211,13 +245,13 @@ mod tests {
     fn reject_wrong_algorithm() {
         let header = "AWS4-HMAC-SHA512 Credential=AKID/20260415/us-east-1/dynamodb/aws4_request, \
             SignedHeaders=host, Signature=abc";
-        assert!(parse_authorization(header.as_bytes(), true).is_err());
+        assert!(parse_authorization(header.as_bytes(), true, false).is_err());
     }
 
     #[test]
     fn reject_missing_credential() {
         let header = "AWS4-HMAC-SHA256 SignedHeaders=host, Signature=abc";
-        assert!(parse_authorization(header.as_bytes(), true).is_err());
+        assert!(parse_authorization(header.as_bytes(), true, false).is_err());
     }
 
     /// DynamoDB's text for a part with no '=' (`fault` "missing equal-sign")
@@ -229,7 +263,8 @@ mod tests {
         )
     }
 
-    /// The hashes are DynamoDB's answers of 2026-11-20.
+    /// The hashes are DynamoDB's answers of 2026-11-20, and of 2026-12-03 for
+    /// the space inside the credential.
     #[test]
     fn part_without_equal_sign() {
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261120/us-east-1/dynamodb/aws4_request";
@@ -261,10 +296,17 @@ mod tests {
                 "Credential".to_owned(),
                 eq("KfSoC26UaBDGXxo5AUFS45c1cmAbyLKDOxOTKcZYWt4="),
             ),
+            (
+                format!(
+                    "Credential=AKIAIOSFODNN7EXAMPLE/20261203/us-east-1 /dynamodb/aws4_request, \
+                     {sh}, {sig}"
+                ),
+                eq("RdFRS5L11VyiQMfE3NCK3P3KSqciZYbqGpq42bWMU0M="),
+            ),
         ];
         for (pairs, want) in rows {
             let header = format!("AWS4-HMAC-SHA256 {pairs}");
-            let got = parse_authorization(header.as_bytes(), false)
+            let got = parse_authorization(header.as_bytes(), false, false)
                 .err()
                 .map(|e| e.message().to_owned());
             assert_eq!(got, want, "{header}");
@@ -272,15 +314,17 @@ mod tests {
     }
 
     /// DynamoDB's answers of 2026-11-21, one row per check of the parse, in
-    /// DynamoDB's order. The empty value has ExtendDB's answer to a request
-    /// with no Authorization header (#1075). It and the `Bearer` value with all
-    /// three pairs use ExtendDB's type name. Each header is written one
-    /// character per byte, as DynamoDB reads it. `true` marks a request with an
-    /// `X-Amz-Date` header.
+    /// DynamoDB's order. The empty value stands for a request with no
+    /// Authorization header, and the rows with empty parameters (scope date
+    /// 20261202) were measured on 2026-12-02. `Basic abc` was measured on
+    /// 2026-12-03. Each header is written one character per byte, as DynamoDB
+    /// reads it. `true` marks a request with an `X-Amz-Date` header. `None`
+    /// marks a value the parse accepts.
     #[test]
     fn malformed_authorization_header() {
         let alg = "AWS4-HMAC-SHA256";
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261121/us-east-1/dynamodb/aws4_request";
+        let cred2 = "Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/dynamodb/aws4_request";
         let sh = "SignedHeaders=host;x-amz-target";
         let sig = format!("Signature={}", "0".repeat(64));
         let c = "Authorization header requires 'Credential' parameter.";
@@ -298,7 +342,16 @@ mod tests {
         let (eq, key) = ("missing equal-sign", "missing key");
         let token = |text: &str| Some(DynamoDbError::MissingAuthenticationToken(text.to_owned()));
         let rows = [
-            (String::new(), false, token("Missing Authentication Token")),
+            (
+                String::new(),
+                false,
+                Some(DynamoDbError::missing_authentication_token()),
+            ),
+            (
+                "Basic abc".to_owned(),
+                true,
+                Some(DynamoDbError::missing_authentication_token()),
+            ),
             (
                 "aws4-x garbage".to_owned(),
                 true,
@@ -347,6 +400,17 @@ mod tests {
                 token("Missing Authentication Token"),
             ),
             (
+                format!("{alg} Credential=, {sh}, {sig}"),
+                true,
+                hashed(&[c], "XaHs7MwiVkNo988iy+AVjkmUhMPsyMvTOFqVAWPjvl4="),
+            ),
+            (
+                format!("{alg} {cred2}, {sh}, Signature="),
+                true,
+                hashed(&[s], "PHb3kT6fm9ehBzQUytVfXlGGJ+/4uY4vEoQ9dPRuLvg="),
+            ),
+            (format!("{alg} {cred2}, SignedHeaders=, {sig}"), true, None),
+            (
                 format!("{alg} Credential=x, {sh}, {sig}"),
                 true,
                 Some(incomplete(
@@ -380,7 +444,7 @@ mod tests {
             .into_iter()
             .filter_map(|(header, has_date, want)| {
                 let bytes: Vec<u8> = header.chars().map(|ch| u8::try_from(ch).unwrap()).collect();
-                let got = parse_authorization(&bytes, has_date).err();
+                let got = parse_authorization(&bytes, has_date, false).err();
                 let (got, want) = (got.as_ref().map(answer), want.as_ref().map(answer));
                 (got != want).then_some((header, has_date, got, want))
             })
@@ -388,17 +452,169 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// DynamoDB's answers on the item operations, measured on 2026-12-02 (scope
+    /// date 20261202) and 2026-12-03 (scope date 20261203), where DynamoDB
+    /// reads the parts by position. `true` marks a request with an
+    /// `X-Amz-Date` header. `None` marks a value the parse accepts: DynamoDB
+    /// went on to the key lookup.
+    #[test]
+    fn item_operation_authorization_header() {
+        let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/dynamodb/aws4_request";
+        let cred3 = "Credential=AKIAIOSFODNN7EXAMPLE/20261203/us-east-1/dynamodb/aws4_request";
+        let sh = "SignedHeaders=host;x-amz-target";
+        let sig = format!("Signature={}", "0".repeat(64));
+        let c = "Authorization header requires 'Credential' parameter.";
+        let s = "Authorization header requires 'Signature' parameter.";
+        let h = "Authorization header requires 'SignedHeaders' parameter.";
+        let d =
+            "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header.";
+        let hashed = |sentences: &[&str], hash: &str| {
+            Some(format!(
+                "{} (Hashed with SHA-256 and encoded with Base64) Authorization={hash}",
+                sentences.join(" ")
+            ))
+        };
+        let pair = |fault: &str, hash: &str| Some(invalid_pair(fault, hash));
+        let (eq, key) = ("missing equal-sign", "missing key");
+        let rows = [
+            (
+                "garbage".to_owned(),
+                true,
+                pair(eq, "zUZdJX3JKFekvINdpUsyc8qq7W43kESi0fduBwuIskY="),
+            ),
+            (
+                "garbage".to_owned(),
+                false,
+                pair(eq, "zUZdJX3JKFekvINdpUsyc8qq7W43kESi0fduBwuIskY="),
+            ),
+            (
+                format!("{cred}, garbage"),
+                true,
+                pair(eq, "raKX9hF1xLUy7XPKMAM0+dmi+qVrXW2d2n+tved57HE="),
+            ),
+            (
+                format!("{cred}, {sh}, garbage"),
+                true,
+                pair(eq, "qErYEkNA/5iER04RO9L1nwuBpwTS0Al6aU3ZhxUwfjU="),
+            ),
+            (
+                format!("garbage, {cred}, other"),
+                true,
+                pair(eq, "nV4ediETbyS3nb7oiI1GKaAyNe048olreKS3Mnm4aH0="),
+            ),
+            (
+                format!("garbage, {cred}, {sh}, {sig}"),
+                true,
+                hashed(&[c, s, h], "MKpzcER9KN5tEYeGylJzY6gXFkermfCulzFYR9rDoeY="),
+            ),
+            (
+                format!("garbage, {cred}, {sh}, {sig}"),
+                false,
+                hashed(
+                    &[c, s, h, d],
+                    "MKpzcER9KN5tEYeGylJzY6gXFkermfCulzFYR9rDoeY=",
+                ),
+            ),
+            (
+                format!("{cred}, garbage, {sig}"),
+                true,
+                hashed(&[h], "XxXP+oTegSH7jW/9qYkypJfgf+QMoNoCSXH3OiI61eo="),
+            ),
+            (
+                format!("{cred}, garbage, {sh}, {sig}"),
+                true,
+                hashed(&[s, h], "uE2rIgMfqZkcW9sI8WY6XPapoRWz+6JhBT0EMXzBmhY="),
+            ),
+            (
+                format!("{cred}, {sh}, garbage, {sig}"),
+                true,
+                hashed(&[s], "DDP5alHsYipYOhSJIxIOsodLSYtFTg2dbjE1WzLe/fE="),
+            ),
+            (
+                format!("{cred3}, garbage, {sh}, other"),
+                true,
+                hashed(&[s, h], "AWgdenNFG450EUn2784N/1sBGXoZbGTs7JyicQdLYSQ="),
+            ),
+            (
+                format!("{cred3},, {sh}, {sig}"),
+                true,
+                hashed(&[s, h], "95kcPKF8ljMO2he5Vs0+g5Mc2o3Q9UhTxu+FsjsEv0g="),
+            ),
+            (
+                format!(
+                    "Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1 /dynamodb/aws4_request, \
+                     {sh}, {sig}"
+                ),
+                true,
+                hashed(&[s, h], "Wrpzc23p6hW36/UT3MDIcA+GPYTP5doks0/Wyi3TI9g="),
+            ),
+            (
+                format!("{cred}, {sh},"),
+                true,
+                hashed(&[s], "opQnYvucyFfZtVssydFy/t1inUJ/vvAnccMZsrcOc9Y="),
+            ),
+            (
+                format!("Credential=, {sh}, {sig}"),
+                true,
+                hashed(&[c], "XaHs7MwiVkNo988iy+AVjkmUhMPsyMvTOFqVAWPjvl4="),
+            ),
+            (
+                "=x".to_owned(),
+                true,
+                pair(key, "ZzAuviaOfeYu2+eCrfxsQ3Yn14mlJRh9b9MgRol8IVU="),
+            ),
+            (
+                format!("=x, {cred3}, {sh}, {sig}"),
+                true,
+                pair(key, "C7/PnEsO9l0Oq4maV22+Z2AEHv9ufcMuLsutg7U1kgA="),
+            ),
+            (
+                format!("{cred3}, {sh}, =x"),
+                true,
+                pair(key, "XwpNKTtOgt8UKFUEExmm97FRqRd4mvsbZUTuYk/xzeM="),
+            ),
+            (
+                format!("{cred}, {sh}, {sig}, garbage"),
+                false,
+                hashed(&[d], "U3lyEcUHEwxYlrRXadMfltDncCMb67cWGH43Y+QycAs="),
+            ),
+            (format!("{cred}, {sh}, {sig}, garbage"), true, None),
+            (format!("{cred} {sh} {sig}"), true, None),
+        ];
+        for (pairs, has_date, want) in rows {
+            let header = format!("AWS4-HMAC-SHA256 {pairs}");
+            let got = parse_authorization(header.as_bytes(), has_date, true)
+                .err()
+                .map(|e| e.message().to_owned());
+            assert_eq!(got, want, "{header} {has_date}");
+        }
+    }
+
+    /// Measured 2026-12-02 on PutItem: a part after the signature is part of
+    /// the signature, which then does not match.
+    #[test]
+    fn the_signature_of_an_item_operation_is_the_rest_of_the_value() {
+        let header = "AWS4-HMAC-SHA256 Credential=AKID/20261202/us-east-1/dynamodb/aws4_request, \
+            SignedHeaders=host, Signature=abc, garbage";
+        assert_eq!(
+            parse_authorization(header.as_bytes(), true, true)
+                .unwrap()
+                .signature,
+            "abc, garbage"
+        );
+    }
+
     #[test]
     fn reject_bad_credential_format() {
         let header = "AWS4-HMAC-SHA256 Credential=AKID/20260415/us-east-1, \
             SignedHeaders=host, Signature=abc";
-        assert!(parse_authorization(header.as_bytes(), true).is_err());
+        assert!(parse_authorization(header.as_bytes(), true, false).is_err());
     }
 
     #[test]
     fn reject_oversized_header() {
         // S-2: Headers exceeding 8 KB must be rejected.
         let header = "A".repeat(8 * 1024 + 1);
-        assert!(parse_authorization(header.as_bytes(), true).is_err());
+        assert!(parse_authorization(header.as_bytes(), true, false).is_err());
     }
 }

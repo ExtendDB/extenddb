@@ -45,7 +45,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");
-    let Ok(parsed) = parse_authorization(header.as_bytes(), has_date) else {
+    let Ok(parsed) = parse_authorization(header.as_bytes(), has_date, false) else {
         return;
     };
     // The cache derives one key per access key and scope date. The scope here
