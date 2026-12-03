@@ -392,6 +392,20 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: a set that holds a member twice gets the text of DynamoDB
+
+**What changed** (#1368). A set that holds a member twice still gets HTTP 400 `ValidationException`, and its message is now the text of DynamoDB (measured 2026-11-22, 2026-11-25 and 2026-12-02). 1.1.0 listed the members as sent, such as `One or more parameter values were invalid: Input collection [b, a, b] contains duplicates.` for the `SS` `["b", "a", "b"]`. Below, OOM is `One or more parameter values were invalid: `.
+
+- An `SS` lists the members ahead of the first repeated member sorted, then the rest as sent. It writes them as Rust's `Debug` writes a list of strings: `OOM Input collection ["a", "b", "b"] contains duplicates.`
+- A `BS` orders its members by the same rule, comparing unsigned bytes, and lists the padded base64 of each as a JSON array: `OOM Input collection ["YQ==","Yg==","Yg=="]of type BS contains duplicates.`
+- An `NS` names no member: `OOM Input collection contains duplicates.` Members equal as numbers, such as `1` and `1.0`, are duplicates.
+- PutItem, UpdateItem and DeleteItem put `1 validation error detected: ` ahead of the text. TransactWriteItems, Query and Scan do not.
+- BatchWriteItem lists the members of an `SS` or a `BS` as sent, as 1.1.0 did. Its `NS` text is `Input collection contains duplicates`, with no start and no period.
+- Beside a second type descriptor in `ExpressionAttributeValues`, such as `:z` set to `{"SS": ["b", "a", "b"], "N": "1"}`, a set gets the text of BatchWriteItem, inside `ExpressionAttributeValues contains invalid value: ... for key :z`.
+- A `BS` with a member that only the second reading of #1355 decodes, such as `Y=Q=`, keeps the text that the entry for #1355 gives.
+
+**Who is affected.** A client, a test or an alarm that matches the 1.1.0 text. The status and the `__type` do not change. No catalog migration or configuration change is required. After a rollback to 1.1.0, the server sends the 1.1.0 texts again.
+
 ### v1.2.0: ExtendDB reads a `B` value with `=` or another character inside as DynamoDB reads it
 
 **What changed** (#1355). DynamoDB stores bytes for some `B` values that the standard base64 decoder refuses, such as a value with `=` or another character inside (measured 2026-11-21 and 2026-11-22). ExtendDB now reads such a value in the same way. This applies to an item, a key, an expression attribute value, a PartiQL parameter and a BatchWriteItem request. 1.1.0 refused each such value with `SerializationException`.
