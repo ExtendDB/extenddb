@@ -9,7 +9,9 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::PathElement;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection, tokenize_for};
+use extenddb_core::expression::{
+    ExpressionKind, ExpressionMaps, Projection, check_expression_size, tokenize_for,
+};
 use extenddb_core::types::{
     IndexType, KeyType, QueryInput, QueryOutput, Select, TableKeyInfo,
     VECTOR_INDEX_QUERY_NOT_SUPPORTED,
@@ -20,7 +22,7 @@ use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::{
-    build_expression_maps, check_expression_size, parse_optional_filter, prefix_expression_error,
+    build_expression_maps, parse_optional_filter, prefix_expression_error,
 };
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
@@ -126,12 +128,6 @@ pub async fn handle_query(
         return Err(DynamoDbError::ValidationException(
             "Consistent reads are not supported on global secondary indexes".to_owned(),
         ));
-    }
-
-    // Select=ALL_ATTRIBUTES requires an ALL-projection GSI (shared with Scan).
-    // With an ExclusiveStartKey this runs after the start key checks below.
-    if input.exclusive_start_key.is_none() {
-        validate_query_select_index_support(input.select, index_info.as_ref())?;
     }
 
     // Limit >= 1 is checked at request time in validate_query_request_body.
@@ -479,6 +475,21 @@ pub async fn handle_query(
         )?;
     }
 
+    // Refuse key values over the key size limits (hash 2048 bytes, all range
+    // values together 1024 bytes) before any storage read. Order measured
+    // 2026-10-23 with a 2049-byte hash value plus one other fault: a missing
+    // table, a wrong IndexName, ConsistentRead on a GSI, Limit 0, a key
+    // condition that misses the key schema, a wrong-typed key value (checked
+    // above), a FilterExpression syntax error and an unused expression value
+    // are all reported ahead of the size; an invalid ExclusiveStartKey is
+    // reported after it. KeyConditions is checked like the expression.
+    extenddb_core::validation::validate_query_key_sizes(
+        &key_condition,
+        &query_key_info.key_schema,
+        effective_maps,
+        &ctx.limits,
+    )?;
+
     // Validate ExclusiveStartKey matches the key schema
     if let Some(ref start_key) = input.exclusive_start_key {
         validate_query_exclusive_start_key(start_key, &key_info, index_info.as_ref())?;
@@ -492,8 +503,13 @@ pub async fn handle_query(
                 forward: input.scan_index_forward,
             },
         )?;
-        validate_query_select_index_support(input.select, index_info.as_ref())?;
     }
+
+    // Select=ALL_ATTRIBUTES requires an ALL-projection GSI (shared with Scan).
+    // The service makes this check after the other request checks, the key
+    // size and start key checks included (measured 2026-11-20 in us-east-1 on
+    // a KEYS_ONLY GSI).
+    validate_query_select_index_support(input.select, index_info.as_ref())?;
 
     // Determine which key schema to use for LastEvaluatedKey extraction.
     // For index queries, the LEK includes both the index key and the base table key,
