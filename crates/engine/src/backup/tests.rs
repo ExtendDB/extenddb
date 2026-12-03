@@ -4367,6 +4367,8 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
     let in_region = |region: &str| format!("arn:aws:dynamodb:{region}:{ACCOUNT}:table/Music");
     let upper = format!("{base}/backup/01791976431438-73D8D5BC");
     let not_found = format!("BackupNotFoundException: Backup not found: {upper}");
+    let mixed = format!("{base}/backup/01791976431438-73D8d5bc");
+    let mixed_not_found = format!("BackupNotFoundException: Backup not found: {mixed}");
     let cases: Vec<(String, &str)> = vec![
         ("x".to_owned(), INVALID),
         ("not-an-arn".to_owned(), INVALID),
@@ -4399,6 +4401,12 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("{base}/backup/"), INVALID),
         (format!("{base}/backup/1"), INVALID),
         (format!("{base}/backup/*"), INVALID),
+        // The id is counted in characters: two U+00E9 (4 bytes) and one
+        // U+20AC (3 bytes) are short, three U+00E9 are not an id (measured
+        // on DynamoDB in us-east-1 on 3 Dec 2026).
+        (format!("{base}/backup/\u{e9}\u{e9}"), INVALID),
+        (format!("{base}/backup/\u{20ac}"), INVALID),
+        (format!("{base}/backup/\u{e9}\u{e9}\u{e9}"), NOT_VALID),
         (format!("{base}/backup/bad"), NOT_VALID),
         (format!("{base}/backup/01791976431438-*"), NOT_VALID),
         (format!("{base}/backup/01791976431438-73d8d5b"), NOT_VALID),
@@ -4417,8 +4425,10 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         // The account first, whatever the rest of the ARN.
         (base.replace(ACCOUNT, "") + "/backup/" + id, DENIED),
         ("arn:aws:s3:::bucket".to_owned(), DENIED),
-        // The service's id shape in upper-case hex, which no build issues.
+        // The service's id shape in upper-case hex, which no build issues,
+        // and in mixed case (measured on DynamoDB in us-east-1 on 3 Dec 2026).
         (upper.clone(), not_found.as_str()),
+        (mixed.clone(), mixed_not_found.as_str()),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
     let answer = |e: DynamoDbError| format!("{}: {}", e.error_type(), e.message());
@@ -4434,7 +4444,7 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         }
         let cursor = match *expected {
             DENIED => INVALID,
-            e if e == not_found => NOT_VALID,
+            e if e == not_found || e == mixed_not_found => NOT_VALID,
             e => e,
         };
         let listed = list(&fake, json!({ "ExclusiveStartBackupArn": candidate })).await;
