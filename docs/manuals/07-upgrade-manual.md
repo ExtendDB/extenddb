@@ -425,6 +425,12 @@ deployment, even when no catalog migration is required.
 
 **Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
 
+### v1.2.0: `TransactGetItems` answers `{"Item": {}}` for an item its projection leaves empty
+
+**What changed** (fixes #867). A `Get` member with a `ProjectionExpression` that selects no attribute of an existing item, such as a name the item lacks or `a.b` where `a` is a number, now answers `{"Item": {}}` on every backend. In 1.1.0 it answered `{}`, the entry for a missing item. A missing item still answers `{}`. A list index past the end of the list, such as `l[7]`, still answers `{}`, as the issue measured on DynamoDB.
+
+**Who is affected.** A client that told a present item from a missing one by the absence of `Item` in a `TransactGetItems` entry. No catalog migration or configuration change is required.
+
 ### v1.1.0: latency `segments` are summed into time buckets
 
 **What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:

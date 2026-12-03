@@ -98,6 +98,31 @@ impl Projection {
         }
         result
     }
+
+    /// True when a projected list index lies past the end of the list it
+    /// selects from. `TransactGetItems` answers `{}` rather than `{"Item": {}}`
+    /// for an item whose projection is empty for this reason (issue #867).
+    #[must_use]
+    pub fn reaches_past_list_end(&self, item: &Item) -> bool {
+        self.root
+            .attrs
+            .iter()
+            .any(|(name, child)| item.get(name).is_some_and(|v| past_list_end(v, child)))
+    }
+}
+
+fn past_list_end(value: &AttributeValue, node: &ProjNode) -> bool {
+    match value {
+        AttributeValue::L(list) => node
+            .indices
+            .iter()
+            .any(|(i, c)| list.get(*i).is_none_or(|e| past_list_end(e, c))),
+        AttributeValue::M(map) => node
+            .attrs
+            .iter()
+            .any(|(n, c)| map.get(n).is_some_and(|v| past_list_end(v, c))),
+        _ => false,
+    }
 }
 
 /// Compile (no overlap rejection) and apply to one item. Test-only helper;
@@ -264,6 +289,30 @@ mod tests {
     use crate::expression::resolver::ExpressionMaps;
     use crate::expression::tokenizer::tokenize;
     use std::collections::HashMap;
+
+    #[test]
+    fn reaches_past_list_end_only_for_a_missing_list_element() {
+        let item: Item = [
+            ("pk".to_owned(), AttributeValue::S("k".to_owned())),
+            ("n".to_owned(), AttributeValue::N("1".to_owned())),
+            (
+                "l".to_owned(),
+                AttributeValue::L(vec![AttributeValue::N("1".to_owned())]),
+            ),
+        ]
+        .into();
+        let check = |expr: &str| {
+            let paths = parse_projection(&tokenize(expr).unwrap()).unwrap();
+            let maps = ExpressionMaps::new(HashMap::new(), HashMap::new());
+            Projection::compile(&paths, &maps, true)
+                .unwrap()
+                .reaches_past_list_end(&item)
+        };
+        assert!(check("l[7]"));
+        assert!(!check("l[0]"));
+        assert!(!check("nope"));
+        assert!(!check("n.b"));
+    }
 
     fn project(
         expr_str: &str,

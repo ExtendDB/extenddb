@@ -177,7 +177,13 @@ pub async fn handle_transact_get_items(
         .zip(projections)
         .map(|(opt, proj)| {
             let item = match proj {
-                Some(p) => opt.map(|item| p.apply(&item)).filter(|i| !i.is_empty()),
+                // An existing item whose projection selects nothing is
+                // `{"Item": {}}`, not the missing-item `{}`. Measured exception:
+                // an index past the end of a list answers `{}` (issue #867).
+                Some(p) => opt
+                    .map(|item| (p.apply(&item), p.reaches_past_list_end(&item)))
+                    .filter(|(i, past)| !i.is_empty() || !past)
+                    .map(|(i, _)| i),
                 None => opt,
             };
             ItemResponse { item }

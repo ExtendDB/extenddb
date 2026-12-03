@@ -258,6 +258,34 @@ class TestTransactGetItems:
         assert "a" in item
         assert "b" not in item
 
+    def test_transact_get_projection_selecting_nothing(self, table_factory, dynamodb_client):
+        """An existing item with an empty projection is {"Item": {}}; a missing one is {}.
+
+        An index past the end of a list answers {} (measured, issue #867).
+        """
+        name = table_factory()
+        dynamodb_client.put_item(
+            TableName=name, Item={"pk": {"S": "k1"}, "n": {"N": "1"}, "l": {"L": [{"N": "1"}]}}
+        )
+
+        def get(key, proj):
+            return dynamodb_client.transact_get_items(
+                TransactItems=[
+                    {
+                        "Get": {
+                            "TableName": name,
+                            "Key": {"pk": {"S": key}},
+                            "ProjectionExpression": proj,
+                        }
+                    }
+                ]
+            )["Responses"][0]
+
+        assert get("k1", "nope") == {"Item": {}}
+        assert get("k1", "n.b") == {"Item": {}}
+        assert get("k1", "l[7]") == {}
+        assert get("missing", "nope") == {}
+
     def test_transact_get_empty_items(self, dynamodb_client):
         """Empty TransactItems is rejected (by boto3 or server)."""
         with pytest.raises((ClientError, ParamValidationError)):
