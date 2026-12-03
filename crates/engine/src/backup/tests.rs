@@ -5187,6 +5187,40 @@ fn gsi2_entry(nka: Value, pt: Option<(i64, i64)>) -> Value {
     entry
 }
 
+/// A backup of a table whose GSI names one attribute in two key elements
+/// (`[a HASH, b HASH, a RANGE]`, which an UpdateTable GSI `Create` accepted
+/// before #1509) restores. Both restore paths validate the recorded table:
+/// the legacy one in `backup.rs` and the manifest one in `backup/restore.rs`.
+/// `restored_input` runs both and requires them to agree.
+#[tokio::test]
+async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema = vec![
+        key("a", KeyType::Hash),
+        key("b", KeyType::Hash),
+        key("a", KeyType::Range),
+    ];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("a"), attr("b"), attr("lsk")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    let names: Vec<&str> = input.global_secondary_indexes.as_ref().unwrap()[0]
+        .key_schema
+        .iter()
+        .map(|k| k.attribute_name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "a"]);
+    // CreateTable refuses the same input, so the restore is not simply
+    // running CreateTable's rules.
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m == extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE
+    ));
+}
+
 /// Measured on DynamoDB: an empty index override list
 /// restores no index of that kind. The attribute definitions only those
 /// indexes used go with them, or CreateTable's validation would refuse the

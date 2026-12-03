@@ -77,6 +77,13 @@ mod tests {
     }
 
     #[test]
+    fn a_reversed_hash_range_pair_and_a_three_element_schema_are_refused() {
+        use KeyType::{Hash, Range};
+        assert!(refused(&[("a", Range), ("a", Hash)]));
+        assert!(refused(&[("a", Hash), ("b", Range), ("a", Range)]));
+    }
+
+    #[test]
     fn distinct_names_and_the_hash_range_pair_pass() {
         use KeyType::{Hash, Range};
         assert!(validate_distinct_key_attributes(&schema(&[("a", Hash), ("b", Range)])).is_ok());
@@ -166,21 +173,110 @@ mod tests {
             assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
         }
 
+        fn hash_range(names: [&str; 2]) -> Value {
+            json!([key(names[0], "HASH"), key(names[1], "RANGE")])
+        }
+
+        // The checks below pin where the new rule runs among the checks
+        // that were already there. The issue measures only that the rule
+        // comes before the key definition sentence and the second-element
+        // sentence; every other order here is the order of main, and none
+        // of it is measured against the service.
+
         #[test]
-        fn a_billing_fault_comes_before_the_sentence() {
-            let mut input = table(
-                json!([key("pk", "HASH"), key("pk", "HASH")]),
+        fn the_table_length_rule_and_the_first_element_rule_run_before_the_new_rule() {
+            let three = table(
+                json!([key("pk", "HASH"), key("pk", "HASH"), key("pk", "RANGE")]),
                 Value::Null,
                 &["pk"],
             );
-            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+            assert!(
+                answer(&three).contains("length less than or equal to 2"),
+                "{}",
+                answer(&three)
+            );
+            let reversed = table(
+                json!([key("a", "RANGE"), key("a", "HASH")]),
+                Value::Null,
+                &["a"],
+            );
+            assert_eq!(
+                answer(&reversed),
+                "First KeySchemaElement is not a HASH type"
+            );
+        }
+
+        #[test]
+        fn a_gsi_index_name_fault_and_a_gsi_shape_fault_run_before_the_new_rule() {
+            let mut named = table(
+                json!([key("pk", "HASH")]),
+                json!([key("g", "HASH"), key("g", "HASH")]),
+                &["pk", "g"],
+            );
+            named.global_secondary_indexes.as_mut().unwrap()[0].index_name = "a".to_owned();
+            assert!(answer(&named).contains("indexName"), "{}", answer(&named));
+            let shape = table(
+                json!([key("pk", "HASH")]),
+                json!([key("g", "RANGE"), key("g", "HASH")]),
+                &["pk", "g"],
+            );
+            assert!(
+                answer(&shape).contains("first KeySchemaElement is not a HASH type"),
+                "{}",
+                answer(&shape)
+            );
+        }
+
+        #[test]
+        fn the_billing_checks_keep_their_place_after_the_key_schema_checks() {
+            let throughput = || crate::types::ProvisionedThroughput {
                 read_capacity_units: 1,
                 write_capacity_units: 1,
-            });
+            };
+            // A GSI throughput on a PAY_PER_REQUEST table, valid keys: the
+            // billing sentence, as on main.
+            let mut billing = table(
+                json!([key("pk", "HASH")]),
+                json!([key("g", "HASH")]),
+                &["pk", "g"],
+            );
+            billing.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
+                Some(throughput());
             assert!(
-                answer(&input).contains("Neither ReadCapacityUnits"),
+                answer(&billing).contains("ProvisionedThroughput should not be specified"),
                 "{}",
-                answer(&input)
+                answer(&billing)
+            );
+            // The same fault beside a shape fault: the shape sentence first.
+            let mut shape = table(
+                json!([key("pk", "HASH")]),
+                json!([key("g", "RANGE")]),
+                &["pk", "g"],
+            );
+            shape.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
+                Some(throughput());
+            assert!(
+                answer(&shape).contains("first KeySchemaElement is not a HASH type"),
+                "{}",
+                answer(&shape)
+            );
+            // Beside a repeated name the new rule answers first, because it
+            // runs before the definition checks that precede billing.
+            let mut repeated = table(
+                json!([key("pk", "HASH")]),
+                json!([key("g", "HASH"), key("g", "HASH")]),
+                &["pk", "g"],
+            );
+            repeated.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
+                Some(throughput());
+            assert_eq!(answer(&repeated), DUPLICATE_KEY_ATTRIBUTE);
+            // A table throughput on a PAY_PER_REQUEST table, valid keys.
+            let mut table_billing = table(hash_range(["pk", "sk"]), Value::Null, &["pk", "sk"]);
+            table_billing.provisioned_throughput = Some(throughput());
+            assert!(
+                answer(&table_billing).contains("Neither ReadCapacityUnits"),
+                "{}",
+                answer(&table_billing)
             );
         }
 

@@ -534,6 +534,9 @@ mod tests {
         let rows = [
             (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "y"]),
             (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "x"]),
+            // Not in the issue: the reversed pair is refused here with the
+            // same sentence, as UpdateTable runs no shape check of its own.
+            (vec![key("a", "RANGE"), key("a", "HASH")], vec!["a"]),
             (
                 vec![key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")],
                 vec!["a", "b"],

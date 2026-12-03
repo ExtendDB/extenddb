@@ -280,7 +280,9 @@ where
         )));
     }
 
-    // The target's input, with the overrides, validated as CreateTable does.
+    // The target's input, with the overrides, validated as CreateTable does,
+    // except for the rule that refuses a key schema naming an attribute twice:
+    // an earlier UpdateTable accepted such a GSI, and its backup must restore.
     validate_override_for_source(overrides, billing_mode_name(source_table.billing_mode))?;
     let mut input = restore_input_from_manifest(source_table, target_table_name, overrides);
     index_overrides.apply(&mut input, overrides.billing_mode)?;

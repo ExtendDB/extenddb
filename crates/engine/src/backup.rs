@@ -1350,8 +1350,9 @@ where
 
     // 8. A stored definition the service would refuse at CreateTable is
     // refused here too (the service re-validates on restore): a backup row
-    // is data, and data can be wrong. Only CreateTable's rules apply, so a
-    // table CreateTable or UpdateTable accepted restores.
+    // is data, and data can be wrong. CreateTable's rules apply except the
+    // one that refuses a key schema naming an attribute twice, which an
+    // earlier UpdateTable did not apply to a GSI, so such a table restores.
     extenddb_core::validation::validate_recorded_table(&input, limits)?;
     let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
