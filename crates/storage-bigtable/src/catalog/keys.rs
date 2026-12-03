@@ -270,6 +270,24 @@ pub fn stream_dedup_shard_prefix(shard_id: &str) -> String {
 /// Prefix for scanning stream deduplication markers during retention cleanup.
 pub const STREAM_DEDUP_SCAN_PREFIX: &str = "stream_dedup:";
 
+/// Minute checkpoint of a shard (`stream_minute:<shard_id>:<minute:012>`): the
+/// slot at which the shard first held a record created in that minute (epoch
+/// minutes) or later. `GetShardIterator` with `AT_TIMESTAMP` starts its scan
+/// there instead of at the first record of the shard.
+#[must_use]
+pub fn stream_minute(shard_id: &str, minute: i64) -> String {
+    format!("stream_minute:{shard_id}:{:012}", minute.max(0))
+}
+
+/// Prefix of every minute checkpoint of `shard_id`.
+#[must_use]
+pub fn stream_minute_shard_prefix(shard_id: &str) -> String {
+    format!("stream_minute:{shard_id}:")
+}
+
+/// Prefix for scanning minute checkpoints during retention cleanup.
+pub const STREAM_MINUTE_SCAN_PREFIX: &str = "stream_minute:";
+
 /// Prefix passed to `Catalog::scan_prefix` to enumerate every user in an account.
 #[must_use]
 pub fn user_scan_prefix(account_id: &str) -> String {

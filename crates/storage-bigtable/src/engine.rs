@@ -72,7 +72,7 @@ const GSI_BUILD_LEASE: Duration = Duration::from_mins(1);
 /// its `table_meta` catalog read STARTED (not from the cache insert, which
 /// happens only after the read returns). Kept tight (`1 s`) so online GSI
 /// builds and TTL `ENABLING` backfills only need a `1.35 s` visibility fence.
-const METADATA_CACHE_TTL: Duration = Duration::from_secs(1);
+pub(crate) const METADATA_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Time a write may take on top of the age of the description it used.
 const FAST_WRITE_BUDGET: Duration = Duration::from_millis(250);
@@ -85,7 +85,7 @@ const FAST_WRITE_BUDGET: Duration = Duration::from_millis(250);
 /// A description without a new index was read before the index was published,
 /// so a fast write commits less than `SCHEMA_STALENESS_BUDGET` after the
 /// publishing commit, whatever the catalog read itself took.
-const SCHEMA_STALENESS_BUDGET: Duration = Duration::from_millis(1_250);
+pub(crate) const SCHEMA_STALENESS_BUDGET: Duration = Duration::from_millis(1_250);
 
 /// Fence duration (`SCHEMA_STALENESS_BUDGET + 100 ms`) waited after publishing
 /// `CREATING` (GSI) or `ENABLING` (TTL) before scanning base rows.
@@ -201,6 +201,16 @@ type TableMeta = (String, TableDescription, Option<String>);
 struct CachedTableMeta {
     meta: TableMeta,
     read_started_at: Instant,
+}
+
+/// What the TTL worker needs to know about one table, from one uncached
+/// `table_meta` read.
+pub(crate) struct TtlWorkerTable {
+    pub(crate) key_info: TableKeyInfo,
+    pub(crate) status: TimeToLiveStatus,
+    pub(crate) attribute: Option<String>,
+    /// When the catalog read behind this snapshot started.
+    pub(crate) read_started_at: Instant,
 }
 
 /// Process-local record of which base tables may hold committed work that is
@@ -1237,6 +1247,31 @@ impl BigtableEngine {
     ) -> Result<TableMeta, StorageError> {
         self.table_full_meta_for_raw(&key_info.account_id, &key_info.table_name)
             .await
+    }
+
+    /// Read a table's key info and TTL status for the TTL worker with one
+    /// uncached catalog read, or `None` when the table does not exist.
+    pub(crate) async fn ttl_worker_table(
+        &self,
+        account_id: &str,
+        table_name: &str,
+    ) -> Result<Option<TtlWorkerTable>, StorageError> {
+        let read_started_at = Instant::now();
+        let Some(row) = self
+            .cat()
+            .get(&keys::table_meta(account_id, table_name))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let desc = deserialize_table_description_row(&row)?;
+        let (status, attribute, _) = parse_ttl_status_and_attr(&row);
+        Ok(Some(TtlWorkerTable {
+            key_info: table_key_info_from_description(account_id, table_name, &desc),
+            status,
+            attribute,
+            read_started_at,
+        }))
     }
 
     pub(crate) async fn read_base_row_for_worker(
@@ -4507,6 +4542,56 @@ impl BigtableEngine {
             }
         }
 
+        // Minute checkpoints whose whole minute is past retention. The
+        // records they point at were deleted above.
+        let cutoff_minute = cutoff_ms.div_euclid(60_000);
+        let mut minute_start = keys::STREAM_MINUTE_SCAN_PREFIX.to_owned();
+        let mut minute_inclusive = true;
+        loop {
+            if shutdown.is_cancelled() {
+                return Ok(deleted);
+            }
+            let Ok(checkpoints) = self
+                .cat()
+                .scan_str_range(
+                    &minute_start,
+                    minute_inclusive,
+                    "stream_minute;",
+                    CATALOG_GC_PAGE_SIZE,
+                )
+                .await
+            else {
+                break;
+            };
+            if checkpoints.is_empty() {
+                break;
+            }
+            let batch_len = checkpoints.len();
+            let mut last_key = None;
+            for (key, _) in checkpoints {
+                if shutdown.is_cancelled() {
+                    return Ok(deleted);
+                }
+                let expired = key
+                    .rsplit_once(':')
+                    .and_then(|(_, minute)| minute.parse::<i64>().ok())
+                    .is_some_and(|minute| minute < cutoff_minute);
+                if expired {
+                    let _ = self.cat().delete(&key).await;
+                }
+                last_key = Some(key);
+            }
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < CATALOG_GC_PAGE_SIZE {
+                break;
+            }
+            if let Some(last) = last_key {
+                minute_start = last;
+                minute_inclusive = false;
+            } else {
+                break;
+            }
+        }
+
         Ok(deleted)
     }
 }
@@ -4897,6 +4982,9 @@ impl TableEngine for BigtableEngine {
                     .await?;
                 self.cat()
                     .delete_prefix(&keys::stream_dedup_shard_prefix(&shard.shard_id))
+                    .await?;
+                self.cat()
+                    .delete_prefix(&keys::stream_minute_shard_prefix(&shard.shard_id))
                     .await?;
                 self.cat()
                     .delete(&keys::stream_shard(&shard.shard_id))
@@ -7763,9 +7851,10 @@ impl MetadataEngine for BigtableEngine {
         _table_name: &str,
         _ttl_attribute: &str,
     ) -> BoxFuture<'_, Result<(), StorageError>> {
-        // Stale `__extenddb_ttl_index__` entries are retired lazily in `O(due)`
-        // by `ttl_worker` once their expiry timestamp arrives (`table_id` +
-        // `ttl.status == ENABLED` verification avoids full-table scans on disable).
+        // Entries in `__extenddb_ttl_index__` are not removed here, which would
+        // require scanning all 16 shards. `ttl_worker` deletes each entry once
+        // it is due and the table's TTL is `DISABLED`, and the next enable
+        // backfills every item with a TTL value again.
         Box::pin(async { Ok(()) })
     }
 

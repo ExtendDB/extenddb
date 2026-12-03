@@ -5,12 +5,20 @@
 //!
 //! - Completes any interrupted `ENABLING` table backfills whose per-table
 //!   `lock:ttl_backfill:<table_id>` lease is free.
-//! - Sweeps `__extenddb_ttl_index__` shards `0..16`, verifying each candidate
-//!   against the live base item's TTL attribute (resolving `COMMITTED` 2PC
-//!   intents), evicting items whose current TTL epoch is in `(0, now_epoch_s]`
-//!   when the table's TTL status is `ENABLED`, and leaving index entries intact
-//!   whenever TTL is `ENABLING` or `DISABLED` so no item is missed across status
-//!   transitions.
+//! - Sweeps `__extenddb_ttl_index__` shards `0..16` one after the other. Each
+//!   shard is read in pages of 100 due entries until no due entry is left, so
+//!   one pass handles every due entry; there is no per-pass limit.
+//! - Reads each table's TTL status from the catalog once per pass (again only
+//!   when a pass spends more than a second on the table) and decides per
+//!   entry:
+//!   - `ENABLED`: verifies the candidate against the live base item's TTL
+//!     attribute (resolving `COMMITTED` 2PC intents) and deletes the item when
+//!     its current TTL epoch is in `(0, now_epoch_s]`.
+//!   - `ENABLING`: keeps the entry. The backfill and the writes of that window
+//!     are filling the index, and the entries are due once the table is
+//!     `ENABLED`.
+//!   - `DISABLED`: deletes the entry. A later enable does not need it: its
+//!     backfill indexes every item that has a TTL value.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +28,7 @@ use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement};
 use extenddb_core::metrics::MetricsCollector;
 use extenddb_core::types::{AttributeValue, StreamViewType, TimeToLiveStatus, UserIdentity};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{CancellationToken, DataEngine, MetadataEngine, StreamCapture, TableEngine};
+use extenddb_storage::{CancellationToken, DataEngine, StreamCapture};
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::{
     MutateRowRequest, Mutation, ReadRowsRequest, RowFilter, RowRange, RowSet, TimestampRange,
     mutation,
@@ -35,6 +43,7 @@ pub use crate::data::encoding::ttl_key::TTL_INDEX_TABLE;
 use crate::data::item_ops::{
     next_millis_exclusive, parse_ttl_epoch_secs, version_to_timestamp_micros,
 };
+use crate::engine::{METADATA_CACHE_TTL, SCHEMA_STALENESS_BUDGET, TtlWorkerTable};
 use crate::runtime_hooks::run_leased_worker;
 
 const TTL_PRINCIPAL_ID: &str = "dynamodb.amazonaws.com";
@@ -120,15 +129,110 @@ async fn sweep_once_with_token(
     )
     .unwrap_or(i64::MAX);
 
+    let mut tables = PassTables::new();
     for shard in 0..crate::data::encoding::ttl_key::NUM_SHARDS {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        if let Err(e) = sweep_shard(engine, shard, now, metrics, shutdown).await {
+        if let Err(e) = sweep_shard(engine, shard, now, metrics, shutdown, &mut tables).await {
             tracing::warn!("TTL worker sweep failed for shard {shard}: {e}");
         }
     }
     Ok(())
+}
+
+/// The tables that the due entries of one pass belong to, each with the TTL
+/// status that the pass read for it (`None`: the table does not exist) and the
+/// instant its catalog read started.
+type PassTables = HashMap<(String, String), (Option<TtlWorkerTable>, std::time::Instant)>;
+
+/// The pass's snapshot of a table, read from the catalog on first use.
+///
+/// One read serves every entry of the table in the pass. Only when the pass
+/// has spent longer than [`METADATA_CACHE_TTL`] on the table is the status
+/// read again, so that a pass over a long backlog neither keeps expiring items
+/// of a table whose TTL was turned off, nor deletes entries of a table whose
+/// TTL was turned on, more than a second after the change.
+async fn pass_table<'a>(
+    engine: &BigtableEngine,
+    tables: &'a mut PassTables,
+    account_id: &str,
+    table_name: &str,
+    force_refresh: bool,
+) -> Result<Option<&'a TtlWorkerTable>, StorageError> {
+    let key = (account_id.to_owned(), table_name.to_owned());
+    let fresh_enough = !force_refresh
+        && tables
+            .get(&key)
+            .is_some_and(|(_, read_started_at)| read_started_at.elapsed() < METADATA_CACHE_TTL);
+    if !fresh_enough {
+        let read_started_at = std::time::Instant::now();
+        let snapshot = engine.ttl_worker_table(account_id, table_name).await?;
+        let recorded_at = snapshot
+            .as_ref()
+            .map_or(read_started_at, |t| t.read_started_at);
+        tables.insert(key.clone(), (snapshot, recorded_at));
+    }
+    Ok(tables.get(&key).and_then(|(table, _)| table.as_ref()))
+}
+
+/// One due row of `__extenddb_ttl_index__`.
+struct DueEntry<'a> {
+    raw_key: &'a [u8],
+    /// Newest cell timestamp of the row as this pass read it.
+    idx_ts_micros: i64,
+    base_row_key: &'a [u8],
+}
+
+/// Delete a due index entry of a table whose TTL is `DISABLED`.
+///
+/// The delete must not remove an entry that the backfill of a later enable
+/// wrote: for an unchanged item the backfill writes the very cell that was
+/// there before. An enable publishes `ENABLING` and starts its backfill only
+/// after the schema visibility fence, so a delete that finishes within
+/// [`SCHEMA_STALENESS_BUDGET`] of the status read lands before any backfill
+/// write. A delete that took longer is followed by a fresh status read, and
+/// when the table turned `ENABLING` or `ENABLED` meanwhile the entry of the
+/// live item is written again.
+async fn delete_entry_of_disabled_table(
+    engine: &BigtableEngine,
+    tables: &mut PassTables,
+    account_id: &str,
+    table_name: &str,
+    status_read_at: std::time::Instant,
+    entry: &DueEntry<'_>,
+) {
+    let base_row_key = entry.base_row_key;
+    if delete_ttl_index_entry_up_to(engine, entry.raw_key, entry.idx_ts_micros)
+        .await
+        .is_err()
+        || status_read_at.elapsed() < SCHEMA_STALENESS_BUDGET
+    {
+        return;
+    }
+    let Ok(Some(fresh)) = pass_table(engine, tables, account_id, table_name, true).await else {
+        return;
+    };
+    let (TimeToLiveStatus::Enabling | TimeToLiveStatus::Enabled, Some(ttl_attr)) =
+        (fresh.status, fresh.attribute.as_deref())
+    else {
+        return;
+    };
+    let Ok(base_key) =
+        crate::data::encoding::row_key::decode_key(base_row_key, &fresh.key_info.key_schema)
+    else {
+        return;
+    };
+    if let Ok((Some(item), Some(version))) = engine
+        .get_item_with_version(&fresh.key_info, &base_key)
+        .await
+        && let Some(AttributeValue::N(n)) = item.get(ttl_attr)
+        && let Some(expiry) = parse_ttl_epoch_secs(n)
+    {
+        let _ = engine
+            .ensure_ttl_index_entry(&fresh.key_info, base_row_key, expiry, version)
+            .await;
+    }
 }
 
 // Justification: per-shard TTL sweep pages chronological index entries, verifies table_id and live item state, emits service stream records, and retires stale entries.
@@ -139,6 +243,7 @@ async fn sweep_shard(
     now_epoch_s: i64,
     metrics: Option<&MetricsCollector>,
     shutdown: &CancellationToken,
+    tables: &mut PassTables,
 ) -> Result<(), String> {
     let client = engine.client_ref();
     let mut data = client.data();
@@ -223,42 +328,53 @@ async fn sweep_shard(
                 continue;
             }
 
-            let key_info = match TableEngine::table_key_info(engine, account_id, table_name).await {
-                Ok(ki) => ki,
-                Err(StorageError::TableNotFound(_)) => {
+            let table = match pass_table(engine, tables, account_id, table_name, false).await {
+                Ok(Some(table)) => table,
+                // The table is gone: its entries are orphans.
+                Ok(None) => {
                     let _ = delete_ttl_index_entry_up_to(engine, &raw_key, idx_ts_micros).await;
                     continue;
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "could not fetch key info for table {account_id}/{table_name}: {e}"
+                        "could not read TTL status of table {account_id}/{table_name}: {e}"
                     );
                     continue;
                 }
             };
 
-            if entry_table_id.is_some_and(|tid| tid != key_info.table_id) {
+            if entry_table_id.is_some_and(|tid| tid != table.key_info.table_id) {
                 let _ = delete_ttl_index_entry_up_to(engine, &raw_key, idx_ts_micros).await;
                 continue;
             }
 
-            let ttl_desc = match MetadataEngine::describe_ttl(engine, account_id, table_name).await
-            {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!("could not describe TTL for {account_id}/{table_name}: {e}");
+            let key_info = table.key_info.clone();
+            let ttl_attr = match (table.status, table.attribute.clone()) {
+                (TimeToLiveStatus::Enabled, Some(attr)) => attr,
+                // An enable is in progress: its backfill and the writes of
+                // this window are filling the index. Keep the entry; it is due
+                // again in the pass after the table turns `ENABLED`.
+                (TimeToLiveStatus::Enabling, _) | (TimeToLiveStatus::Enabled, None) => continue,
+                // TTL is off. A later enable indexes every item with a TTL
+                // value again, so the entry is not needed and would only be
+                // read again by every pass.
+                (TimeToLiveStatus::Disabled | TimeToLiveStatus::Disabling, _) => {
+                    let status_read_at = table.read_started_at;
+                    delete_entry_of_disabled_table(
+                        engine,
+                        tables,
+                        account_id,
+                        table_name,
+                        status_read_at,
+                        &DueEntry {
+                            raw_key: &raw_key,
+                            idx_ts_micros,
+                            base_row_key,
+                        },
+                    )
+                    .await;
                     continue;
                 }
-            };
-
-            // Never delete TTL index entries while TTL is `ENABLING`, `DISABLED`,
-            // or `DISABLING`: `ENABLING` is actively populating due entries, and
-            // preserving off-state entries ensures re-enabling never misses items.
-            let Some(ttl_attr) = ttl_desc
-                .attribute_name
-                .filter(|_| ttl_desc.time_to_live_status == TimeToLiveStatus::Enabled)
-            else {
-                continue;
             };
 
             let base_key = match crate::data::encoding::row_key::decode_key(

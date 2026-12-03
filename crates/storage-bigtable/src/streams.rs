@@ -14,6 +14,9 @@
 //! - `stream_dedup:<shard_id>:<dedup_key>` — exact-once publication marker ensuring
 //!   concurrent or retried `roll_forward` / `sweeper` passes never emit duplicate
 //!   stream records.
+//! - `stream_minute:<shard_id>:<minute>` — the slot at which the shard first
+//!   held a record created in that minute or later, so an `AT_TIMESTAMP`
+//!   iterator starts its scan near the timestamp.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -50,6 +53,8 @@ const CREATED_AT_MS_FIELD: &str = "created_at_ms";
 /// Default number of `stream_record:<shard_id>:*` rows fetched per Bigtable
 /// range page during `first_sequence_number_at_or_after`.
 const AT_TIMESTAMP_SCAN_PAGE_SIZE: i64 = 512;
+
+const MILLIS_PER_MINUTE: i64 = 60_000;
 
 /// Read the UTC wall clock once, returning `(epoch_secs, epoch_millis)` from
 /// the same clock read so `ApproximateCreationDateTime` and `created_at_ms`
@@ -107,6 +112,15 @@ pub struct ShardMeta {
     /// carry its token. Absent on rows written by `CreateTable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator: Option<String>,
+    /// Highest creation minute (epoch minutes) among the records the cursor
+    /// has passed. A `stream_minute` checkpoint exists for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint_minute: Option<i64>,
+    /// First slot that the minute checkpoints cover: `1` on a shard created
+    /// with checkpoints, the slot of the first checkpointed record on a
+    /// shard that already held records, absent while it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpointed_from_slot: Option<u64>,
 }
 
 impl ShardMeta {
@@ -124,6 +138,8 @@ impl ShardMeta {
             next_seq_num: 1,
             last_sequence_number: None,
             creator: None,
+            last_checkpoint_minute: None,
+            checkpointed_from_slot: Some(1),
         }
     }
 
@@ -420,6 +436,7 @@ async fn advance_shard_cursor_if_open(
     shard_id: &str,
     min_next_slot: u64,
     committed_seq: &str,
+    checkpoint: Option<(i64, u64)>,
 ) -> Result<bool, StorageError> {
     let rk = keys::stream_shard(shard_id);
     cat.mutate_json_cas(&rk, std::convert::identity, |existing| {
@@ -448,6 +465,16 @@ async fn advance_shard_cursor_if_open(
             meta.last_sequence_number = Some(committed_seq.to_owned());
             changed = true;
         }
+        if let Some((minute, slot)) = checkpoint {
+            if meta.last_checkpoint_minute.is_none_or(|last| minute > last) {
+                meta.last_checkpoint_minute = Some(minute);
+                changed = true;
+            }
+            if meta.checkpointed_from_slot.is_none() {
+                meta.checkpointed_from_slot = Some(slot);
+                changed = true;
+            }
+        }
         if !changed {
             return Ok((CatalogJsonAction::NoOp, true));
         }
@@ -456,6 +483,39 @@ async fn advance_shard_cursor_if_open(
         Ok((CatalogJsonAction::Put(encoded), true))
     })
     .await
+}
+
+/// Advance the cursor of `meta`'s shard past the record in `slot`, and write
+/// the record's minute checkpoint first when its creation minute is past the
+/// last checkpoint that `meta` shows.
+///
+/// Records take their slots in commit order, not in creation order, so the
+/// checkpoint of a minute is the slot of the first record whose creation
+/// minute is a new maximum for the shard. Every record created in that minute
+/// or later sits at that slot or after it: an earlier slot would have raised
+/// the maximum first. The checkpoint row is written before the cursor moves,
+/// so a reader that sees the record also finds a checkpoint at or before it.
+/// `meta` must be the row that `slot` was read from: the cursor passes slots
+/// in order, so its `last_checkpoint_minute` covers every earlier slot.
+async fn advance_past_record(
+    cat: &Catalog<'_>,
+    meta: &ShardMeta,
+    slot: u64,
+    seq: &str,
+    created_at_ms: i64,
+) -> Result<bool, StorageError> {
+    let minute = created_at_ms.div_euclid(MILLIS_PER_MINUTE);
+    let checkpoint = if meta.last_checkpoint_minute.is_none_or(|last| minute > last) {
+        cat.put_if_absent(
+            &keys::stream_minute(&meta.shard_id, minute),
+            &json!({ "slot": slot }),
+        )
+        .await?;
+        Some((minute, slot))
+    } else {
+        None
+    };
+    advance_shard_cursor_if_open(cat, &meta.shard_id, slot.saturating_add(1), seq, checkpoint).await
 }
 
 /// Ensure `ShardMeta.next_seq_num` is strictly past a `stream_record:<shard_id>:<seq>`
@@ -476,7 +536,8 @@ pub async fn ensure_shard_past_record(
         return Ok(());
     };
     if let Some(slot) = parse_slot_from_sequence(seq) {
-        let _ = advance_shard_cursor_if_open(cat, shard_id, slot.saturating_add(1), seq).await?;
+        let _ =
+            advance_shard_cursor_if_open(cat, shard_id, slot.saturating_add(1), seq, None).await?;
     }
     Ok(())
 }
@@ -612,11 +673,12 @@ pub async fn write_record_ordered_at(
         {
             if let Some(existing_seq) = read_dedup_seq(cat, drk).await? {
                 if let Some(slot) = parse_slot_from_sequence(&existing_seq)
-                    && !advance_shard_cursor_if_open(
+                    && !advance_past_record(
                         cat,
-                        shard_id,
-                        slot.saturating_add(1),
+                        &meta,
+                        slot,
                         &existing_seq,
+                        effective_created_at_ms,
                     )
                     .await?
                 {
@@ -670,7 +732,7 @@ pub async fn write_record_ordered_at(
                 )
                 .await;
             }
-            if !advance_shard_cursor_if_open(cat, shard_id, cand_slot.saturating_add(1), &cand_seq)
+            if !advance_past_record(cat, &meta, cand_slot, &cand_seq, effective_created_at_ms)
                 .await?
             {
                 let _ = cat.delete(&rec_rk).await;
@@ -688,10 +750,12 @@ pub async fn write_record_ordered_at(
         // Another writer claimed `cand_slot` (or an idempotent `put_if_absent` retry
         // observed our own slot). Persist that winner's dedup marker BEFORE advancing
         // `ShardMeta.next_seq_num`, then verify via CAS that the shard remains open.
-        let winner_opt = cat
-            .get(&rec_rk)
-            .await?
-            .and_then(|v| serde_json::from_value::<StreamRecord>(v).ok())
+        let winner_stored = cat.get(&rec_rk).await?.and_then(decode_stored_record);
+        // The cursor passes the winner's slot below, so its creation time
+        // decides the minute checkpoint.
+        let winner_created_at_ms = winner_stored.as_ref().map(|(_, ms)| *ms);
+        let winner_opt = winner_stored
+            .map(|(rec, _)| rec)
             .filter(|w| !w.event_id.is_empty());
         if let Some(ref winner_rec) = winner_opt {
             let winner_drk = keys::stream_dedup(shard_id, &winner_rec.event_id);
@@ -715,9 +779,20 @@ pub async fn write_record_ordered_at(
             }
         }
 
-        if !advance_shard_cursor_if_open(cat, shard_id, cand_slot.saturating_add(1), &cand_seq)
-            .await?
-        {
+        let advanced = match winner_created_at_ms {
+            Some(ms) => advance_past_record(cat, &meta, cand_slot, &cand_seq, ms).await?,
+            None => {
+                advance_shard_cursor_if_open(
+                    cat,
+                    shard_id,
+                    cand_slot.saturating_add(1),
+                    &cand_seq,
+                    None,
+                )
+                .await?
+            }
+        };
+        if !advanced {
             let _ = cat.delete(&rec_rk).await;
             if let Some(ref winner_rec) = winner_opt {
                 let _ = cat
@@ -797,10 +872,10 @@ pub async fn latest_sequence_for_shard(
     let Some(val) = cat.get(&keys::stream_shard(shard_id)).await? else {
         return Ok(None);
     };
-    let meta: ShardMeta = serde_json::from_value(val)
+    let mut meta: ShardMeta = serde_json::from_value(val)
         .map_err(|e| StorageError::Internal(format!("decode shard meta {shard_id}: {e}")))?;
 
-    let mut best: Option<String> = meta.last_sequence_number;
+    let mut best: Option<String> = meta.last_sequence_number.clone();
     if best.is_none() && meta.next_seq_num > 1 {
         best = Some(slot_sequence_number(shard_id, meta.next_seq_num - 1));
     }
@@ -824,16 +899,37 @@ pub async fn latest_sequence_for_shard(
             break;
         }
         let rk = keys::stream_record(shard_id, &probe_seq);
-        if cat.get(&rk).await?.is_some() {
-            if !advance_shard_cursor_if_open(
-                cat,
-                shard_id,
-                probe_slot.saturating_add(1),
-                &probe_seq,
-            )
-            .await?
-            {
+        if let Some(stored) = cat.get(&rk).await? {
+            let created_ms = decode_stored_record(stored).map(|(_, ms)| ms);
+            let advanced = match created_ms {
+                Some(created_at_ms) => {
+                    advance_past_record(cat, &meta, probe_slot, &probe_seq, created_at_ms).await?
+                }
+                None => {
+                    advance_shard_cursor_if_open(
+                        cat,
+                        shard_id,
+                        probe_slot.saturating_add(1),
+                        &probe_seq,
+                        None,
+                    )
+                    .await?
+                }
+            };
+            if !advanced {
                 break;
+            }
+            // Keep our local `meta` watermark current across consecutive
+            // probed slots so a later slot with an earlier creation minute
+            // never writes a checkpoint after a higher minute already passed.
+            if let Some(ms) = created_ms {
+                let minute = ms.div_euclid(MILLIS_PER_MINUTE);
+                if meta.last_checkpoint_minute.is_none_or(|last| minute > last) {
+                    meta.last_checkpoint_minute = Some(minute);
+                }
+                if meta.checkpointed_from_slot.is_none() {
+                    meta.checkpointed_from_slot = Some(probe_slot);
+                }
             }
             best = Some(probe_seq);
             probe_slot = probe_slot.saturating_add(1);
@@ -850,8 +946,10 @@ pub async fn latest_sequence_for_shard(
 /// for legacy rows) is at or after `at_ms` (Unix epoch milliseconds), or `None`
 /// when the shard is absent or holds no qualifying record.
 ///
-/// Pages `stream_record:<shard_id>:*` in ascending sequence-number order,
-/// bounded by [`ShardMeta::readable_upper_sequence`] (the ending sequence
+/// The scan starts at the shard's minute checkpoint for `at_ms`
+/// (`stream_minute:<shard_id>:<minute>`), not at the first record of the
+/// shard, and reads `stream_record:<shard_id>:*` in ascending sequence-number
+/// order up to [`ShardMeta::readable_upper_sequence`] (the ending sequence
 /// number of a closed shard, the cursor of an open one), so the first matching
 /// record is the minimum qualifying sequence number even under non-monotonic
 /// clocks.
@@ -895,12 +993,80 @@ pub async fn first_sequence_number_at_or_after_paged(
     let prefix = keys::stream_record_shard_prefix(shard_id);
     let end_open = format!("{prefix}{upper_seq}\x00");
     let page_limit = page_size.max(1);
-    let mut start_key = prefix;
+
+    // Slots below `checkpointed_from_slot` have no checkpoint (records of a
+    // shard that existed before checkpoints did), so that range is scanned
+    // from its start. It is empty on a shard created with checkpoints.
+    let covered_from = meta.checkpointed_from_slot;
+    if covered_from != Some(1) {
+        let uncovered_end = match covered_from {
+            Some(slot) => format!("{prefix}{}", slot_sequence_number(shard_id, slot)),
+            None => end_open.clone(),
+        };
+        let uncovered_end = uncovered_end.min(end_open.clone());
+        if let Some(seq) = scan_first_at_or_after(
+            cat,
+            prefix.clone(),
+            &uncovered_end,
+            &upper_seq,
+            at_ms,
+            page_limit,
+        )
+        .await?
+        {
+            return Ok(Some(seq));
+        }
+        if covered_from.is_none() {
+            return Ok(None);
+        }
+    }
+
+    let minute = at_ms.div_euclid(MILLIS_PER_MINUTE);
+    let Some(last_minute) = meta.last_checkpoint_minute else {
+        return Ok(None);
+    };
+    if minute > last_minute {
+        // No record the cursor has passed was created in this minute or later.
+        return Ok(None);
+    }
+    // The first checkpoint of this minute or a later one. Its slot is at or
+    // before every record created at or after `at_ms`.
+    let minute_prefix = keys::stream_minute_shard_prefix(shard_id);
+    let checkpoint = cat
+        .scan_str_range(
+            &keys::stream_minute(shard_id, minute),
+            true,
+            &format!("{minute_prefix};"),
+            1,
+        )
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|(_, v)| v.get("slot").and_then(serde_json::Value::as_u64));
+    let start_key = match checkpoint {
+        Some(slot) => format!("{prefix}{}", slot_sequence_number(shard_id, slot)),
+        // The checkpoint was pruned with its records: scan what is left.
+        None => prefix,
+    };
+    scan_first_at_or_after(cat, start_key, &end_open, &upper_seq, at_ms, page_limit).await
+}
+
+/// Scan `stream_record` rows from `start_key` (inclusive) to `end_open` in
+/// pages, and return the sequence number of the first record created at or
+/// after `at_ms`, ignoring any record above `upper_seq`.
+async fn scan_first_at_or_after(
+    cat: &Catalog<'_>,
+    mut start_key: String,
+    end_open: &str,
+    upper_seq: &str,
+    at_ms: i64,
+    page_limit: i64,
+) -> Result<Option<String>, StorageError> {
     let mut inclusive = true;
 
     loop {
         let rows = cat
-            .scan_str_range(&start_key, inclusive, &end_open, page_limit)
+            .scan_str_range(&start_key, inclusive, end_open, page_limit)
             .await?;
         if rows.is_empty() {
             return Ok(None);
@@ -912,7 +1078,7 @@ pub async fn first_sequence_number_at_or_after_paged(
             let Some((record, rec_ms)) = decode_stored_record(value) else {
                 continue;
             };
-            if record.dynamodb.sequence_number.as_str() > upper_seq.as_str() {
+            if record.dynamodb.sequence_number.as_str() > upper_seq {
                 return Ok(None);
             }
             if rec_ms >= at_ms {

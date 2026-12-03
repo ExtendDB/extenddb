@@ -7185,10 +7185,11 @@ async fn test_gsi_large_keys_digest_and_same_key_schema_index_query() {
 }
 
 // -----------------------------------------------------------------------------
-// Test 24: TTL Pre-Enable Backfill (`ENABLING -> ENABLED`) & Preservation While Off (#8)
+// Test 24: TTL Pre-Enable Backfill (`ENABLING -> ENABLED`), Due Entries Deleted
+//          While DISABLED and Kept While ENABLING (#8)
 // -----------------------------------------------------------------------------
 #[tokio::test]
-async fn test_ttl_backfill_preexisting_items_and_disabled_preservation() {
+async fn test_ttl_backfill_preexisting_items_and_due_entries_while_disabled_or_enabling() {
     let Some(ctx) = setup_emulator_context().await else {
         eprintln!("Skipping Bigtable test: emulator unavailable");
         return;
@@ -7280,9 +7281,9 @@ async fn test_ttl_backfill_preexisting_items_and_disabled_preservation() {
             .is_some()
     );
 
-    // 2. Disable TTL, seed an item + due index entry while TTL is DISABLED, verify
-    //    `ttl_worker::sweep_once` does NOT delete the index entry while off, and
-    //    verify re-enabling TTL deletes the item!
+    // 2. Disable TTL and seed an item plus a due index entry. A TTL pass deletes
+    //    the entry (a later enable indexes every item with a TTL value again, so
+    //    the entry is not needed) and leaves the item alone.
     ctx.engine
         .update_ttl(&ctx.account_id, &table_name, "exp", false)
         .await
@@ -7292,14 +7293,15 @@ async fn test_ttl_backfill_preexisting_items_and_disabled_preservation() {
         .await
         .unwrap();
 
-    let mut off_exp = s_item(&[("pk", "due_while_ttl_off")]);
+    let off_key = s_item(&[("pk", "due_while_ttl_off")]);
+    let mut off_exp = off_key.clone();
     off_exp.insert("exp".into(), AttributeValue::N("1000".into()));
     ctx.engine
         .put_item(&key_info, off_exp, false, None, &empty_maps, None)
         .await
         .unwrap();
     let enc_off = extenddb_storage_bigtable::data::encoding::row_key::encode_key(
-        &s_item(&[("pk", "due_while_ttl_off")]),
+        &off_key,
         &key_info.key_schema,
     )
     .unwrap();
@@ -7309,60 +7311,115 @@ async fn test_ttl_backfill_preexisting_items_and_disabled_preservation() {
         &enc_off,
         1000,
     );
-    ctx.client
-        .data()
-        .mutate_row(MutateRowRequest {
-            table_name: ctx.client.full_table_name(
-                extenddb_storage_bigtable::data::encoding::ttl_key::TTL_INDEX_TABLE,
-            ),
-            row_key: off_ttl_rk.clone(),
-            mutations: vec![Mutation {
-                mutation: Some(mutation::Mutation::SetCell(mutation::SetCell {
-                    family_name: "d".into(),
-                    column_qualifier: Vec::new(),
-                    timestamp_micros: extenddb_storage_bigtable::data::item_ops::now_millis_micros(
-                    ),
-                    value: Vec::new(),
-                })),
-            }],
-            ..MutateRowRequest::default()
-        })
-        .await
-        .unwrap();
-
-    sweep_once(&ctx.engine).await.unwrap();
-    let preserved_rows = ctx
+    let ttl_index_table = ctx
         .client
-        .data()
-        .read_rows(ReadRowsRequest {
-            table_name: ctx.client.full_table_name(
-                extenddb_storage_bigtable::data::encoding::ttl_key::TTL_INDEX_TABLE,
-            ),
-            rows_limit: 1,
-            rows: Some(RowSet {
-                row_keys: vec![off_ttl_rk],
-                row_ranges: vec![],
-            }),
-            ..ReadRowsRequest::default()
-        })
-        .await
-        .unwrap();
+        .full_table_name(extenddb_storage_bigtable::data::encoding::ttl_key::TTL_INDEX_TABLE);
+    let plant_due_entry = || async {
+        ctx.client
+            .data()
+            .mutate_row(MutateRowRequest {
+                table_name: ttl_index_table.clone(),
+                row_key: off_ttl_rk.clone(),
+                mutations: vec![Mutation {
+                    mutation: Some(mutation::Mutation::SetCell(mutation::SetCell {
+                        family_name: "d".into(),
+                        column_qualifier: Vec::new(),
+                        timestamp_micros:
+                            extenddb_storage_bigtable::data::item_ops::now_millis_micros(),
+                        value: Vec::new(),
+                    })),
+                }],
+                ..MutateRowRequest::default()
+            })
+            .await
+            .unwrap();
+    };
+    let due_entry_rows = || async {
+        ctx.client
+            .data()
+            .read_rows(ReadRowsRequest {
+                table_name: ttl_index_table.clone(),
+                rows_limit: 1,
+                rows: Some(RowSet {
+                    row_keys: vec![off_ttl_rk.clone()],
+                    row_ranges: vec![],
+                }),
+                ..ReadRowsRequest::default()
+            })
+            .await
+            .unwrap()
+            .len()
+    };
+
+    plant_due_entry().await;
+    sweep_once(&ctx.engine).await.unwrap();
     assert_eq!(
-        preserved_rows.len(),
-        1,
-        "ttl_worker must NOT delete due index entries while TTL is DISABLED (#8)"
+        due_entry_rows().await,
+        0,
+        "the worker deletes a due index entry of a table whose TTL is DISABLED"
+    );
+    assert!(
+        ctx.engine
+            .get_item(&key_info, &off_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "an item of a table whose TTL is DISABLED is never expired"
     );
 
+    // 3. While an enable is ENABLING, a due entry is kept. Another holder has the
+    //    backfill lease here, so the pass cannot finish the enable itself.
+    let cat = extenddb_storage_bigtable::catalog::Catalog::new(ctx.engine.catalog_client_ref());
+    let backfill_lock = format!("ttl_backfill:{}", key_info.table_id);
+    assert!(
+        cat.try_lock(&backfill_lock, "other-holder", Duration::from_secs(120))
+            .await
+            .unwrap()
+    );
     ctx.engine
         .update_ttl(&ctx.account_id, &table_name, "exp", true)
         .await
         .unwrap();
-    // Even without calling create_ttl_index manually, ttl_worker::sweep_once resumes
-    // ENABLING backfills, promotes to ENABLED, and evicts due items!
+    plant_due_entry().await;
     sweep_once(&ctx.engine).await.unwrap();
+    assert_eq!(
+        ctx.engine
+            .describe_ttl(&ctx.account_id, &table_name)
+            .await
+            .unwrap()
+            .time_to_live_status,
+        TimeToLiveStatus::Enabling
+    );
+    assert_eq!(
+        due_entry_rows().await,
+        1,
+        "the worker keeps a due index entry while TTL is ENABLING"
+    );
     assert!(
         ctx.engine
-            .get_item(&key_info, &s_item(&[("pk", "due_while_ttl_off")]))
+            .get_item(&key_info, &off_key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 4. Once the lease is free, a pass resumes the backfill, promotes the table
+    //    to ENABLED and evicts the item that came due while TTL was off.
+    cat.release_lock(&backfill_lock, "other-holder")
+        .await
+        .unwrap();
+    sweep_once(&ctx.engine).await.unwrap();
+    assert_eq!(
+        ctx.engine
+            .describe_ttl(&ctx.account_id, &table_name)
+            .await
+            .unwrap()
+            .time_to_live_status,
+        TimeToLiveStatus::Enabled
+    );
+    assert!(
+        ctx.engine
+            .get_item(&key_info, &off_key)
             .await
             .unwrap()
             .is_none(),
@@ -8546,6 +8603,10 @@ struct FaultInjectionProxy {
     table_meta_delay_ms: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     table_meta_pass_before_delay: Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of catalog requests referencing `table_meta:`.
+    table_meta_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of catalog requests referencing `stream_record:`.
+    stream_record_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Attribute value that arms `goaway_after_apply_budget` for the write carrying it.
@@ -8585,6 +8646,8 @@ impl FaultInjectionProxy {
         let txn_log_requests = Arc::new(AtomicUsize::new(0));
         let table_meta_delay_ms = Arc::new(AtomicUsize::new(0));
         let table_meta_pass_before_delay = Arc::new(AtomicUsize::new(0));
+        let table_meta_requests = Arc::new(AtomicUsize::new(0));
+        let stream_record_requests = Arc::new(AtomicUsize::new(0));
 
         let sd = shadow_delay_ms.clone();
         let sdrop = shadow_drop_budget.clone();
@@ -8598,6 +8661,8 @@ impl FaultInjectionProxy {
         let txn_log_count = txn_log_requests.clone();
         let tm_delay = table_meta_delay_ms.clone();
         let tm_pass = table_meta_pass_before_delay.clone();
+        let tm_count = table_meta_requests.clone();
+        let sr_count = stream_record_requests.clone();
 
         tokio::spawn(async move {
             while let Ok((client_sock, _)) = listener.accept().await {
@@ -8614,6 +8679,8 @@ impl FaultInjectionProxy {
                 let txn_log_count = txn_log_count.clone();
                 let tm_delay = tm_delay.clone();
                 let tm_pass = tm_pass.clone();
+                let tm_count = tm_count.clone();
+                let sr_count = sr_count.clone();
                 // Per-connection switches for the GOAWAY-after-apply fault.
                 let discard_responses = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let send_goaway = Arc::new(tokio::sync::Notify::new());
@@ -8683,7 +8750,11 @@ impl FaultInjectionProxy {
                             if contains(b"__extenddb_txn_log__") {
                                 txn_log_count.fetch_add(1, Ordering::SeqCst);
                             }
+                            if contains(b"__extenddb_catalog__") && contains(b"stream_record:") {
+                                sr_count.fetch_add(1, Ordering::SeqCst);
+                            }
                             if contains(b"__extenddb_catalog__") && contains(b"table_meta:") {
+                                tm_count.fetch_add(1, Ordering::SeqCst);
                                 let passed_first = tm_pass
                                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                                         left.checked_sub(1)
@@ -8778,6 +8849,8 @@ impl FaultInjectionProxy {
             txn_log_requests,
             table_meta_delay_ms,
             table_meta_pass_before_delay,
+            table_meta_requests,
+            stream_record_requests,
         }
     }
 }
@@ -14375,5 +14448,283 @@ async fn test_retried_commit_that_finds_its_coordinator_row_gone_answers_unknown
             .unwrap(),
         Some(item),
         "the committed write is applied"
+    );
+}
+
+/// One TTL worker pass reads a table's TTL status once, not once per index
+/// entry, and deletes the due entries of a table whose TTL is DISABLED.
+#[tokio::test]
+async fn test_ttl_pass_reads_a_table_once_and_clears_due_entries_of_a_disabled_table() {
+    use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::RowRange;
+    use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_range::{EndKey, StartKey};
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_ttl_once");
+    engine_clean
+        .create_table(&acct, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    engine_clean
+        .update_ttl(&acct, &tbl, "exp", true)
+        .await
+        .unwrap();
+    engine_clean
+        .create_ttl_index(&acct, &tbl, "exp")
+        .await
+        .unwrap();
+
+    const ITEMS: usize = 12;
+    for i in 0..ITEMS {
+        let mut item = s_item(&[("pk", &format!("due-{i}"))]);
+        item.insert("exp".into(), AttributeValue::N("1000".into()));
+        engine_clean
+            .put_item(&ki, item, false, None, &ExpressionMaps::default(), None)
+            .await
+            .unwrap();
+    }
+    engine_clean
+        .update_ttl(&acct, &tbl, "exp", false)
+        .await
+        .unwrap();
+
+    let ttl_index = clean_client
+        .full_table_name(extenddb_storage_bigtable::data::encoding::ttl_key::TTL_INDEX_TABLE);
+    let count_entries = || async {
+        clean_client
+            .data()
+            .read_rows(ReadRowsRequest {
+                table_name: ttl_index.clone(),
+                rows: Some(RowSet {
+                    row_keys: vec![],
+                    row_ranges: vec![RowRange {
+                        start_key: Some(StartKey::StartKeyClosed(vec![0u8])),
+                        end_key: Some(EndKey::EndKeyOpen(vec![
+                            extenddb_storage_bigtable::data::encoding::ttl_key::NUM_SHARDS,
+                        ])),
+                    }],
+                }),
+                ..ReadRowsRequest::default()
+            })
+            .await
+            .expect("read TTL index")
+            .len()
+    };
+    assert_eq!(count_entries().await, ITEMS);
+
+    proxy.table_meta_requests.store(0, Ordering::SeqCst);
+    sweep_once(&engine_proxy).await.unwrap();
+    let meta_requests = proxy.table_meta_requests.load(Ordering::SeqCst);
+    assert!(
+        meta_requests <= 3,
+        "a pass over {ITEMS} entries of one table made {meta_requests} table_meta requests"
+    );
+    assert_eq!(
+        count_entries().await,
+        0,
+        "the due entries of a table whose TTL is DISABLED are deleted immediately"
+    );
+    for i in 0..ITEMS {
+        assert!(
+            engine_clean
+                .get_item(&ki, &s_item(&[("pk", &format!("due-{i}"))]))
+                .await
+                .unwrap()
+                .is_some(),
+            "no item expires while TTL is DISABLED"
+        );
+    }
+
+    // The next enable indexes every item again, and the items expire.
+    engine_clean
+        .update_ttl(&acct, &tbl, "exp", true)
+        .await
+        .unwrap();
+    sweep_once(&engine_clean).await.unwrap();
+    for i in 0..ITEMS {
+        assert!(
+            engine_clean
+                .get_item(&ki, &s_item(&[("pk", &format!("due-{i}"))]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// AT_TIMESTAMP starts at the shard's minute checkpoint even when timestamps
+/// are not sorted along the shard; the lookup still returns the first slot
+/// whose creation time is at or after the requested timestamp, reads only near
+/// the checkpoint, and retention/DeleteTable clean up old checkpoints.
+#[tokio::test]
+async fn test_at_timestamp_starts_at_the_minute_checkpoint() {
+    use extenddb_storage_bigtable::catalog::keys;
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, _engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_at_ts_ckpt");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::KeysOnly),
+    });
+    engine_clean.create_table(&acct, create).await.unwrap();
+    let shard = engine_clean.assign_shard(&acct, &tbl, "k").await.unwrap();
+
+    // Offsets in seconds from a minute boundary (1,800,000,000,000 ms is a
+    // multiple of 60,000), in slot order. Late commits put earlier creation
+    // times after later ones.
+    let base_ms: i64 = 1_800_000_000_000;
+    let mut offsets_s: Vec<i64> = vec![10, 50, 70, 40, 130, 125, 65, 200, 190, 250];
+    offsets_s.extend((0..40).map(|i| 300 + i * 9));
+    offsets_s.extend([640, 610, 700]);
+
+    let cat = extenddb_storage_bigtable::catalog::Catalog::new(clean_client.as_ref());
+    let template = extenddb_storage_bigtable::streams::build_record(
+        None,
+        Some(&StreamCapture {
+            view_type: StreamViewType::KeysOnly,
+            user_identity: None,
+            region: Arc::from("us-east-1"),
+        }),
+        &[KeySchemaElement {
+            attribute_name: "pk".into(),
+            key_type: KeyType::Hash,
+        }],
+        None,
+        Some(&s_item(&[("pk", "k")])),
+        extenddb_storage_bigtable::streams::UNASSIGNED_SEQUENCE_NUMBER,
+        "us-east-1",
+    )
+    .expect("stream record");
+    let mut created_ms = Vec::with_capacity(offsets_s.len());
+    for off in &offsets_s {
+        let ms = base_ms + off * 1_000;
+        let mut record = template.clone();
+        record.event_id = Uuid::new_v4().to_string();
+        record.dynamodb.approximate_creation_date_time = ms.div_euclid(1_000);
+        extenddb_storage_bigtable::streams::write_record_ordered_at(
+            &cat,
+            &shard,
+            &record,
+            Some(ms),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("appended");
+        created_ms.push(ms);
+    }
+
+    let seq_of_slot = |slot: usize| {
+        extenddb_storage_bigtable::streams::slot_sequence_number(&shard, slot as u64 + 1)
+    };
+    let expected_for = |at_ms: i64| {
+        created_ms
+            .iter()
+            .position(|ms| *ms >= at_ms)
+            .map(seq_of_slot)
+    };
+
+    // Every lookup equals a scan of the whole shard.
+    let mut at_ms = base_ms - 60_000;
+    while at_ms <= base_ms + 760_000 {
+        assert_eq!(
+            extenddb_storage_bigtable::streams::first_sequence_number_at_or_after(
+                &cat, &shard, at_ms
+            )
+            .await
+            .unwrap(),
+            expected_for(at_ms),
+            "AT_TIMESTAMP at {} s after the base",
+            (at_ms - base_ms) / 1_000
+        );
+        at_ms += 7_000;
+    }
+
+    // A lookup near the end of the shard reads only the records near its
+    // checkpoint: with one record per page, a scan from the first record
+    // would need a request for every record before the answer.
+    let proxied_client = Arc::new(
+        BigtableClient::connect(&BigtableStorageConfig {
+            project_id: clean_client.project_id.clone(),
+            instance_id: clean_client.instance_id.clone(),
+            emulator_host: Some(proxy.listen_addr.clone()),
+            pool_size: 1,
+            ..BigtableStorageConfig::default()
+        })
+        .await
+        .unwrap(),
+    );
+    let proxied_cat = extenddb_storage_bigtable::catalog::Catalog::new(proxied_client.as_ref());
+    let late_at_ms = base_ms + 630_000;
+    let late_expected = expected_for(late_at_ms);
+    let late_slot = created_ms
+        .iter()
+        .position(|ms| *ms >= late_at_ms)
+        .expect("a record at or after the late timestamp");
+    assert!(late_slot >= 45, "the answer sits near the end of the shard");
+    proxy.stream_record_requests.store(0, Ordering::SeqCst);
+    assert_eq!(
+        extenddb_storage_bigtable::streams::first_sequence_number_at_or_after_paged(
+            &proxied_cat,
+            &shard,
+            late_at_ms,
+            1,
+        )
+        .await
+        .unwrap(),
+        late_expected
+    );
+    let record_requests = proxy.stream_record_requests.load(Ordering::SeqCst);
+    assert!(
+        record_requests <= 8,
+        "the lookup made {record_requests} stream_record requests for an answer in slot {}",
+        late_slot + 1
+    );
+
+    // Retention cleanup removes checkpoints older than 24h while keeping fresh ones.
+    let old_minute = 1_000i64;
+    let old_ckpt_key = keys::stream_minute(&shard, old_minute);
+    cat.put(&old_ckpt_key, &serde_json::json!({ "slot": 1 }))
+        .await
+        .unwrap();
+    let _ = engine_clean
+        .cleanup_expired_stream_records(24)
+        .await
+        .unwrap();
+    assert!(
+        cat.get(&old_ckpt_key).await.unwrap().is_none(),
+        "retention cleanup removes expired minute checkpoints"
+    );
+
+    // DeleteTable removes all surviving minute checkpoints of the table's shards.
+    engine_clean
+        .delete_table(
+            &acct,
+            extenddb_core::types::DeleteTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let surviving = cat
+        .scan_prefix(&keys::stream_minute_shard_prefix(&shard))
+        .await
+        .unwrap();
+    assert!(
+        surviving.is_empty(),
+        "DeleteTable must remove all minute checkpoints of the shard"
     );
 }
