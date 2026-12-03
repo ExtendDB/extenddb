@@ -217,10 +217,17 @@ fn arithmetic_operand(n: &str) -> Result<bigdecimal::BigDecimal, DynamoDbError> 
 /// `Number overflow` for `1.1E-130 - 1E-130` and for `1E125 + 1` (measured
 /// the same way).
 ///
+/// A result that is zero is `0` whatever its scale: `1.5E-130 - 1.5E-130`
+/// has 131 fraction digits, and the number check refuses a zero written
+/// that way.
+///
 /// # Errors
 ///
 /// Returns `ValidationException` with the overflow message.
 fn arithmetic_result(result: &bigdecimal::BigDecimal) -> Result<AttributeValue, DynamoDbError> {
+    if bigdecimal::Zero::is_zero(result) {
+        return Ok(AttributeValue::N("0".to_owned()));
+    }
     crate::validation::number::validate_and_normalize_number(&result.to_string())
         .map(AttributeValue::N)
         .map_err(|_| {
