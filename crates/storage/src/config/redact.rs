@@ -103,7 +103,10 @@ pub mod secret_string {
             Ok(None)
         }
 
-        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
             string(deserializer).map(Some)
         }
     }
@@ -172,7 +175,9 @@ mod tests {
     #[test]
     fn syntax_error_position_matches_the_parser() {
         let content = format!("a = 1\npassword = {SECRET}\n");
-        let stock = toml::from_str::<toml::Value>(&content).expect_err("error").to_string();
+        let stock = toml::from_str::<toml::Value>(&content)
+            .expect_err("error")
+            .to_string();
         assert!(stock.contains("line 2, column 12"), "{stock}");
         let message = parse_toml(&content).expect_err("error");
         assert!(message.contains("line 2, column 12"), "{message}");
@@ -188,13 +193,25 @@ mod tests {
     #[test]
     fn wrong_type_is_refused_without_the_value() {
         for (content, key) in [
-            (format!("connection = \"c\"\npassword = {NUMBER}\n"), "password"),
-            ("connection = \"c\"\npassword = true\n".to_owned(), "password"),
-            ("connection = \"c\"\npassword = 1.5\n".to_owned(), "password"),
+            (
+                format!("connection = \"c\"\npassword = {NUMBER}\n"),
+                "password",
+            ),
+            (
+                "connection = \"c\"\npassword = true\n".to_owned(),
+                "password",
+            ),
+            (
+                "connection = \"c\"\npassword = 1.5\n".to_owned(),
+                "password",
+            ),
             (format!("connection = {NUMBER}\n"), "connection"),
         ] {
             let message = text(&content);
-            assert!(!message.contains(NUMBER) && !message.contains("1.5"), "{message}");
+            assert!(
+                !message.contains(NUMBER) && !message.contains("1.5"),
+                "{message}"
+            );
             assert!(message.contains("expected a string"), "{message}");
             assert!(message.contains(key), "{message}");
         }

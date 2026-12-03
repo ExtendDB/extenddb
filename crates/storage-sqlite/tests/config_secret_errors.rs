@@ -21,10 +21,8 @@ struct ConfigFile(std::path::PathBuf);
 
 impl ConfigFile {
     fn new(name: &str, content: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "extenddb-1441-{}-{name}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("extenddb-1441-{}-{name}.toml", std::process::id()));
         std::fs::write(&path, content).expect("write config");
         Self(path)
     }
@@ -47,15 +45,22 @@ fn both(error: &impl std::fmt::Display, debug: &impl std::fmt::Debug) -> String 
 }
 
 fn assert_clean(message: &str) {
-    assert!(!message.contains(SECRET), "the error carries the secret: {message}");
-    assert!(!message.contains(NUMBER), "the error carries the number: {message}");
+    assert!(
+        !message.contains(SECRET),
+        "the error carries the secret: {message}"
+    );
+    assert!(
+        !message.contains(NUMBER),
+        "the error carries the number: {message}"
+    );
 }
 
 /// `init` parses the whole file, so a syntax error beside another section's
 /// password line must not print that line.
 #[tokio::test]
 async fn init_syntax_error_on_a_password_line_has_no_secret() {
-    let content = format!("[storage.sqlite]\npath = \":memory:\"\n[other]\npassword = \"{SECRET}\n");
+    let content =
+        format!("[storage.sqlite]\npath = \":memory:\"\n[other]\npassword = \"{SECRET}\n");
     let file = ConfigFile::new("password-line", &content);
     let message = match SqliteBootstrapper::from_config(file.path(), &[]).await {
         Ok(_) => panic!("the config must be refused"),

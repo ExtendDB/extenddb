@@ -29,7 +29,10 @@ fn syntax_error_on_a_secret_line_names_the_line_and_not_its_text() {
         format!("connection_string = \"postgresql://u:{SECRET}@h:5432/d\n"),
     ] {
         let message = load_error(&format!("[storage.x]\n{line}"));
-        assert!(!message.contains(SECRET), "the error carries the secret: {message}");
+        assert!(
+            !message.contains(SECRET),
+            "the error carries the secret: {message}"
+        );
         assert!(message.contains("line 2,"), "{message}");
         assert!(message.contains("extenddb.toml"), "{message}");
     }
