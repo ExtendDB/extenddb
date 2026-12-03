@@ -107,3 +107,34 @@ fn debug_of_the_config_hides_the_connection_string() {
     assert!(shown.contains("<redacted>"), "{shown}");
     assert!(shown.contains("max_connections"), "{shown}");
 }
+
+/// `destroy` prints the endpoint the bootstrapper reports. A connection string
+/// with a password shows its user and not the password.
+#[tokio::test]
+async fn destroy_endpoint_has_no_password() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+
+    let url = format!(
+        "mongodb://alice:{SECRET}@127.0.0.1:1/?serverSelectionTimeoutMS=300&connectTimeoutMS=300"
+    );
+    let file = ConfigFile::new(
+        "endpoint",
+        &format!("{SECTION}connection_string = \"{url}\"\n"),
+    );
+    let bootstrapper = MongoBootstrapper::from_config(file.path(), &[])
+        .await
+        .expect("the driver connects lazily");
+    let endpoint = bootstrapper.endpoint_info();
+    assert_clean(&endpoint);
+    assert!(endpoint.contains("alice"), "{endpoint}");
+    assert!(endpoint.contains("127.0.0.1:1"), "{endpoint}");
+}
+
+/// The migration target holds the connection string and does not print it.
+#[test]
+fn debug_of_the_migration_target_hides_the_connection_string() {
+    let target = extenddb_storage_mongodb::migrations::MongoTarget::new(&format!(
+        "mongodb://alice:{SECRET}@h:27017/"
+    ));
+    assert_clean(&format!("{target:?} {target:#?}"));
+}

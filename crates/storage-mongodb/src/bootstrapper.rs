@@ -381,8 +381,9 @@ impl Bootstrapper for MongoBootstrapper {
         self.catalog.clone()
     }
 
+    /// Shown by `destroy`, so the password is left out.
     fn endpoint_info(&self) -> String {
-        self.connection_string.clone()
+        redact_connection_string(&self.connection_string)
     }
 
     fn catalog_connection_url(&self) -> String {
