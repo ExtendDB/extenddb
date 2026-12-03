@@ -11994,7 +11994,7 @@ fn music_table() -> TableDescription {
         ],
         attribute_definitions: vec![attr("Artist"), attr("SongTitle"), attr("Genre")],
         table_status: TableStatus::Active,
-        creation_date_time: 1_757_400_000.0,
+        creation_date_time: Some(1_757_400_000.0),
         table_size_bytes: 123_456,
         item_count: 100_000,
         table_arn: source_arn(),
