@@ -657,12 +657,14 @@ class TestRequestChecks:
     )
     def test_item_operation_authorization_header(self, date, pairs, want):
         # Measured against the service on 2026-12-02 and 2026-12-03 with
-        # PutItem, which reads the parts by position, as GetItem, DeleteItem,
-        # UpdateItem, Query, Scan, BatchGetItem, TransactGetItems and
-        # TransactWriteItems do. The third part is the rest of the value. A
-        # part with no '=' is named only when a parameter is missing and the
-        # part is the last of the three, and a part after the signature is part
-        # of the signature.
+        # PutItem and a valid body, as here. Then PutItem reads the parts by
+        # position, as GetItem, DeleteItem, UpdateItem, Query, Scan,
+        # BatchGetItem, TransactGetItems and TransactWriteItems do. The third
+        # part is the rest of the value. A part with no '=' is named only when
+        # a parameter is missing and the part is the last of the three, and a
+        # part after the signature is part of the signature. With a body that
+        # is not a valid request, DynamoDB reads the parts by key (measured
+        # 2026-12-03), which ExtendDB does not do.
         header = f"{_ALG} {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
         status, payload = self._describe(header, date, "PutItem")
         assert status == 400, (status, payload)

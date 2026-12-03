@@ -37,7 +37,8 @@ pub struct ParsedAuthorization {
 /// `has_date` says whether the request carries an `X-Amz-Date` or a `Date`
 /// header. With `by_position`, the first part is read as `Credential`, the
 /// second as `SignedHeaders` and the rest of the value, commas included, as
-/// `Signature`, as DynamoDB reads the header of an item operation.
+/// `Signature`, as DynamoDB reads the header of an item operation whose body
+/// is a valid request.
 ///
 /// Returns `MissingAuthenticationToken` if the value starts with neither
 /// `AWS4-` nor `Bearer` and a space, ignoring ASCII case, or if it is a
