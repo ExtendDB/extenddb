@@ -52,19 +52,22 @@ READS = {
 # fault of its path, and an overlap is a fault of the later path. The first
 # four rows were measured on GetItem 2026-11-14 and on the other reads
 # 2026-11-18. name.#u was measured on GetItem and Query 2026-11-18, and on
-# Scan, BatchGetItem and TransactGetItems 2026-11-24.
+# Scan, BatchGetItem and TransactGetItems 2026-11-24. #u.name and a, a.name
+# were measured on all five reads 2026-12-03. In a, a.name the reserved word
+# of the later path comes before its overlap.
 FIRST_FAULT_ALL_READS = [
     ("#u, name", UNDEFINED_U),
     ("a, a.b, name", OVERLAP.format(one="[a]", two="[a, b]")),
     ("a, a.b, #u", OVERLAP.format(one="[a]", two="[a, b]")),
     ("a.b, c.d, c, a", OVERLAP.format(one="[c, d]", two="[c]")),
     ("name.#u", RESERVED_NAME),
+    ("#u.name", UNDEFINED_U),
+    ("a, a.name", RESERVED_NAME),
 ]
 # Measured on GetItem 2026-11-18.
 FIRST_FAULT_GET_ITEM = [
     ("name, #u", RESERVED_NAME),
     ("a, name, a.b", RESERVED_NAME),
-    ("#u.name", UNDEFINED_U),
 ]
 
 
