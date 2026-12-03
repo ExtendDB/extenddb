@@ -63,7 +63,7 @@ pub(super) async fn check(
     account_id: &str,
     limits: &LimitsConfig,
 ) -> Result<Checked, DynamoDbError> {
-    let input = SearchVectorsInput::deserialize(body).map_err(crate::deserialize_error)?;
+    let input = SearchVectorsInput::deserialize(body).map_err(read_error)?;
 
     crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
 
@@ -123,6 +123,20 @@ pub(super) async fn check(
         query_vector,
         parsed,
     })
+}
+
+/// The error of a body that does not read as a [`SearchVectorsInput`].
+///
+/// The service answers a body without `TopK` with a `ValidationException`
+/// that reads `missing field `TopK``, followed by the position in the body
+/// (measured on 2026-11-24 in us-east-1). The body reaches this check parsed,
+/// so the position is not known here and the message ends at the member name.
+/// Every other read failure keeps [`crate::deserialize_error`]'s answer.
+fn read_error(e: serde_json::Error) -> DynamoDbError {
+    if e.to_string() == "missing field `TopK`" {
+        return DynamoDbError::ValidationException(e.to_string());
+    }
+    crate::deserialize_error(e)
 }
 
 /// Validate a `SearchVector` and convert it into `f32`.

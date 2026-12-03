@@ -197,3 +197,16 @@ async fn the_size_counts_a_name_at_each_use_before_a_missing_table() {
         "{missing:?}"
     );
 }
+
+/// A body without `TopK` answers a ValidationException that names the member,
+/// ahead of a missing table. The service answers it so, with the position in
+/// the body after the member name (measured on 2026-11-24 in us-east-1).
+#[tokio::test]
+async fn a_body_without_top_k_answers_validation_before_a_missing_table() {
+    let dir = TempDir::new().unwrap();
+    let ctx = context(&dir).await;
+    let mut body = request("missing", 4, us(), None);
+    body.as_object_mut().unwrap().remove("TopK");
+    let refused = answer(&ctx, body).await;
+    assert!(validation("missing field `TopK`")(&refused), "{refused:?}");
+}
