@@ -213,6 +213,23 @@ class TestDeletingWindowDataPlane:
         with pytest.raises(ClientError) as exc:
             dynamodb_client.get_item(TableName=name, Key={"pk": {"S": "w1"}}, ConsistentRead=True)
         assert_validation(exc.value, NOT_FOUND, "ResourceNotFoundException")
+        # The window write went with the table: a table created again under
+        # the name does not have it.
+        dynamodb_client.create_table(
+            TableName=name,
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        wait_for_active(dynamodb_client, name)
+        try:
+            got = dynamodb_client.get_item(
+                TableName=name, Key={"pk": {"S": "w1"}}, ConsistentRead=True
+            )
+            assert "Item" not in got
+        finally:
+            dynamodb_client.delete_table(TableName=name)
+            wait_for_deleted(dynamodb_client, name, timeout=120.0)
 
     def test_index_reads_after_the_table_is_gone_are_not_found(self, dynamodb_client, is_extenddb):
         """Query and Scan on an index of a table that is gone are ResourceNotFoundException,
