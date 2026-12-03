@@ -410,6 +410,20 @@ deployment, even when no catalog migration is required.
 
 **Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
 
+### v1.2.0: a request refused in the authorization step counts in `UserErrors` and `RequestCount`
+
+**What changed** (#1427). A request the server refuses in its authorization step now records `UserErrors` and `RequestCount` under the account and the operation, as a request the engine refuses does. The step refuses these requests before the IAM decision:
+
+- a `TableName`, index name or ARN that breaks the naming rules
+- a batch or transaction outside its count limits
+- a malformed stream, backup, export or tag ARN
+- a shard iterator the server cannot read
+- a resource in another account
+
+The IAM decision itself refuses with `AccessDeniedException`. 1.1.0 and earlier answered each of them with the same HTTP 400 and recorded no metric for it. A storage fault during the key lookup of that step records `SystemErrors` and `RequestCount`.
+
+**Who is affected.** An operator who reads `UserErrors` or `RequestCount` from `/metrics` or the console sees the refused requests counted from this release. A client that sends a refused request shape in a loop raises `UserErrors` where 1.1.0 showed nothing. A request refused before the account is known still records no metric. Such a request has a missing or failed signature, an unknown operation or a body that does not parse. A throttled request still records the throttle metrics only. No catalog migration is required, and a rollback to 1.1.0 brings back the old counts.
+
 ### v1.1.0: latency `segments` are summed into time buckets
 
 **What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:
@@ -605,12 +619,6 @@ Under `off`, for an account the setting leaves out, and in a build without the `
 **What changed** (#1523). A request signed with a role session's credentials is authorized with the session policy, the session tags and the issue time (`aws:TokenIssueTime`) of the session whose access key signed it. Earlier releases read them by account, role and session name. AssumeRole stores a new session for every call, so once a session name had been used more than once, which session's data a request read could depend on row order.
 
 **Who is affected.** A deployment where a role has been assumed more than once under one session name, and a SQLite, PostgreSQL or MongoDB deployment that read a role session's data from the store for a request authenticated just before the session expired: there the read compared the session's expiry again, a moment after authentication had, and on PostgreSQL with the database's clock in place of the server's. No catalog migration or configuration change is required.
-
-### v1.1.0: a request refused in the authorization step counts in `UserErrors` and `RequestCount`
-
-**What changed.** A request the server refuses in its authorization step, before the IAM decision or by it, now records `UserErrors` and `RequestCount` under the account and the operation, as a request the engine refuses does. The refusals in that step are a `TableName`, index name or ARN that breaks the naming rules, a batch or transaction outside its count limits, a malformed stream, backup, export or tag ARN, a shard iterator the server cannot read, a resource in another account, and the IAM denial itself (`AccessDeniedException`). 1.0.0 answered each of them with the same HTTP 400 and recorded no metric for it. A storage fault during the key lookup of that step records `SystemErrors` and `RequestCount`. The DynamoDB metrics documentation counts every request answered with an HTTP 400 in `UserErrors`.
-
-**Who is affected.** An operator who reads `UserErrors` or `RequestCount` from `/metrics` or the console sees the refused requests counted from this release, so a client that sends a refused request shape in a loop raises `UserErrors` where 1.0.0 showed nothing. A request refused before the account is known (a missing or failed signature, an unknown operation, a body that does not parse) still records no metric, and a throttled request still records the throttle metrics only. No catalog migration is required, and a rollback to 1.0.0 brings back the old counts.
 
 ### v1.0.0: Cassandra reads and writes at `LOCAL_QUORUM`
 
