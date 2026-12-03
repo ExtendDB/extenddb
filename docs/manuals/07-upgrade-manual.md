@@ -401,6 +401,16 @@ deployment, even when no catalog migration is required.
 
 **Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
 
+### v1.2.0: on MongoDB, a contended write retries for up to 10 seconds, and a `BatchExecuteStatement` statement that loses answers `TransactionConflict`
+
+**What changed** (#487). On MongoDB, a `PutItem`, `DeleteItem`, `UpdateItem` or `TransactWriteItems` that loses to other writes on one item tries again. It stops when it commits, after 1,000 attempts, or 10 seconds after the start of the request. 1.1.0 stopped after 50 attempts. The requests of a `BatchWriteItem` and the statements of a `BatchExecuteStatement` share one 10 second deadline. Three answers change:
+
+- More contended writes commit, and a write that does not commit answers later. `PutItem`, `DeleteItem` and `UpdateItem` answer 503 `ServiceUnavailable`, and `TransactWriteItems` answers `TransactionCanceledException` with a `TransactionConflict` reason for each item, as in 1.1.0. The answer comes after the attempt that runs when the 10 seconds end. With 256 writers on one key, the longest call took 11.7 seconds, so a client read timeout near that can expire first. The writes that lose keep trying for that time, which uses more CPU on the MongoDB server.
+- On MongoDB, a `BatchExecuteStatement` statement that reaches either bound answers the per-statement error `TransactionConflict` with the message `Transaction is ongoing for the item`, and the entry names the table. 1.1.0 answered `ValidationError` with the message `Service is temporarily unavailable`.
+- On every backend, a `BatchExecuteStatement` statement that meets a fault that the server answers with 503, such as a lost storage connection, answers the same `TransactionConflict` entry. On Cassandra, so does a statement whose item a transaction holds. 1.1.0 answered these statements with `ValidationError` and the message of the error.
+
+**Who is affected.** MongoDB deployments with concurrent writers on one item, the read timeouts of their clients, and clients on any backend that read the `Code` of a `BatchExecuteStatement` entry. No catalog migration or configuration change is required.
+
 ### v1.1.0: latency `segments` are summed into time buckets
 
 **What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:
