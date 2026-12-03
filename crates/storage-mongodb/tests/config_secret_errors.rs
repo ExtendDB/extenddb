@@ -133,7 +133,7 @@ async fn destroy_endpoint_has_no_password() {
 /// The migration target holds the connection string and does not print it.
 #[test]
 fn debug_of_the_migration_target_hides_the_connection_string() {
-    let target = extenddb_storage_mongodb::migrations::MongoTarget::new(&format!(
+    let target = extenddb_storage_mongodb::migrations::MongoTarget::new(format!(
         "mongodb://alice:{SECRET}@h:27017/"
     ));
     assert_clean(&format!("{target:?} {target:#?}"));
