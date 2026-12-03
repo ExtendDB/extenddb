@@ -2342,8 +2342,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
         # A BackupArn of another JSON type is answered before the target name, a
-        # missing target and the overrides (measured 21 Nov 2026). A null one is an
-        # absent member, whose text is #1272, so only its type is checked.
+        # missing target and the overrides (measured 21 Nov 2026).
         restored = f"{source}-r"
         for arn in (5, True, {}, [], ["a"], 5.5):
             cases.append(("RestoreTableFromBackup",
@@ -2358,9 +2357,6 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             {"BackupArn": 5, "TargetTableName": restored, "GlobalSecondaryIndexOverride": [{}]},
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
-        invalid = "ValidationException"
-        cases.append(("RestoreTableFromBackup",
-                      {"BackupArn": None, "TargetTableName": restored}, invalid))
         # With a TargetTableName outside the pattern, an override member of another JSON
         # kind and a BackupArn of another account are answered first, and any other
         # override fault after the name (measured 20 Nov 2026, and on 25 Nov 2026 for
@@ -2390,12 +2386,75 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup",
                           {"BackupArn": missing, **members, "TargetTableName": name}, expected))
+        # An absent or null BackupArn on the three operations, an upper-case
+        # backup id, an S3 ARN, and the order of two malformed BackupArns
+        # against a short target name (measured on 3 Dec 2026).
+        invalid_arn = "Invalid Backup ARN"
+        for operation in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"):
+            extra = {"TargetTableName": restored} if operation.startswith("Restore") else {}
+            for body in ({}, {"BackupArn": None}):
+                cases.append((operation, {**body, **extra}, invalid_arn))
+        upper = missing[:-len("abcdef12")] + "ABCDEF12"
+        cases += [
+            ("RestoreTableFromBackup", {"BackupArn": upper, "TargetTableName": restored},
+             ("BackupNotFoundException", f"Backup not found: {upper}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": "arn:aws:s3:::restore-names-bucket", "TargetTableName": restored},
+             denied),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "ab"}, invalid_arn),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing.rsplit("/", 1)[0] + "/bad", "TargetTableName": "ab"}, length),
+        ]
+        # The restore's order: a list or an object of the other compound kind
+        # inside an override entry, then the shape of the BackupArn, then one
+        # message with the override values and the name (WriteCapacityUnits
+        # first), then the backup id, then the PROVISIONED rule (measured on
+        # 3 Dec 2026).
+        units = "Member must have value greater than or equal to 1"
+        pto = "provisionedThroughputOverride"
+        rcu = constraint.format(v="0", path=f"{pto}.readCapacityUnits", c=units)
+        wcu = constraint.format(v="0", path=f"{pto}.writeCapacityUnits", c=units)
+        mode = constraint.format(
+            v="PAY", path="billingModeOverride",
+            c="Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]")
+        spaced = constraint.format(v="a b", path="targetTableName", c=pattern)
+        values = {"BillingModeOverride": "PAY",
+                  "ProvisionedThroughputOverride": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 1}}
+        bad_id = missing.rsplit("/", 1)[0] + "/bad"
+        entry = {"IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+                 "Projection": {"ProjectionType": "ALL"}}
+        refused = ("ValidationException", "Invalid Request: BackupArn is not valid")
+        cases += [
+            ("RestoreTableFromBackup",
+             {"BackupArn": "x", "TargetTableName": "ab", "GlobalSecondaryIndexOverride":
+              [dict(entry, KeySchema={"AttributeName": "k", "KeyType": "HASH"})]}, serialization),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing, "TargetTableName": "a b",
+              "GlobalSecondaryIndexOverride": [dict(entry, Projection=["ALL"])]}, serialization),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "a b", **values},
+             ("ValidationException", invalid_arn)),
+            ("RestoreTableFromBackup", {"BackupArn": missing, "TargetTableName": "a b", **values},
+             ("ValidationException", f"3 validation errors detected: {rcu}; {mode}; {spaced}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing, "TargetTableName": restored,
+              "ProvisionedThroughputOverride": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}},
+             ("ValidationException", f"2 validation errors detected: {wcu}; {rcu}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": bad_id, "TargetTableName": restored, "BillingModeOverride": "PAY"},
+             ("ValidationException", f"1 validation error detected: {mode}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": bad_id, "TargetTableName": restored, "BillingModeOverride": "PROVISIONED"},
+             refused),
+        ]
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
-            if expected in (serialization, invalid):
+            if expected == serialization:
                 assert code == expected, (operation, body, resp.text)
+                continue
+            if isinstance(expected, tuple):
+                assert (code, message) == expected, (operation, body, resp.text)
                 continue
             if expected == denied:
                 assert (code, message) == ("AccessDeniedException", denied), (body, resp.text)
@@ -2448,9 +2507,12 @@ def caller_account(dynamodb_client) -> str:
 # on 25 Nov 2026 with RestoreTableFromBackup for the us-west-2, aws-cn and
 # 300-character rows, `arn:aws` and the caller's `a b` segment, and with
 # DeleteBackup for the us-west-2 row, the caller's `a b` segment and the
-# empty resource. Each row is sent to the three operations, which answered
-# alike on every row measured on more than one. `{own}` is the caller's
-# account; no backup exists.
+# empty resource. The two rows with whitespace were measured on the three
+# operations on 3 Dec 2026: the account is read as sent, so a leading space
+# is the shape's answer and a resource of only a newline is not empty. Each
+# row is sent to the three operations, which answered alike on every row
+# measured on more than one. `{own}` is the caller's account; no backup
+# exists.
 _DENIED = ("AccessDeniedException", "Access is denied")
 _INVALID_ARN = ("ValidationException", "Invalid Backup ARN")
 _BACKUP_ARN_ACCOUNT_ROWS = [
@@ -2474,6 +2536,8 @@ _BACKUP_ARN_ACCOUNT_ROWS = [
     ("arn:aws", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:000000000000", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:000000000000:", _INVALID_ARN),
+    ("arn:aws:dynamodb:us-east-1:000000000000:\n", _DENIED),
+    (" arn:aws:dynamodb:us-east-1:000000000000:x", _INVALID_ARN),
     ("arn:aws:dynamodb:us-east-1:{own}:table/restore-arnacct-music", _INVALID_ARN),
 ]
 

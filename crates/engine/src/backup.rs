@@ -128,7 +128,8 @@ pub fn check_restore_backup_arn(body: &Value, account_id: &str) -> Result<(), Dy
 }
 
 /// The `BackupArn` member as sent, trimmed ([`trim_backup_arn`]); an absent
-/// one is empty. The one read of the member, for every check of it.
+/// one is empty. The one read of the member, for every check of it but the
+/// account's ([`check_backup_arn_account`]).
 ///
 /// [`trim_backup_arn`]: extenddb_core::backup_format::trim_backup_arn
 fn backup_arn_text(body: &Value) -> &str {
@@ -169,10 +170,17 @@ fn cross_region_restore(body: &Value, region: &str) -> Option<DynamoDbError> {
 /// 22 Nov 2026 with DescribeBackup, DeleteBackup and RestoreTableFromBackup,
 /// for an account that does not exist. This check reads no catalog: for an
 /// account that exists the service answers the owner-only
-/// `ValidationException` (measured on 25 Nov 2026). An absent member is an
-/// empty one. Reads no storage.
+/// `ValidationException` (measured on 25 Nov 2026). The member is read as
+/// sent, not trimmed: the service answers an ARN with a leading space with
+/// the shape's `Invalid Backup ARN`, and a resource that is only a newline
+/// as one that is not empty (measured on 3 Dec 2026). An absent member is
+/// an empty one. Reads no storage.
 pub fn check_backup_arn_account(body: &Value, account_id: &str) -> Result<(), DynamoDbError> {
-    if extenddb_core::arn::fields(backup_arn_text(body))
+    let backup_arn = body
+        .get("BackupArn")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if extenddb_core::arn::fields(backup_arn)
         .is_some_and(|f| !f.resource.is_empty() && f.account != account_id)
     {
         return Err(DynamoDbError::AccessDeniedException(
