@@ -104,5 +104,8 @@ mod transact_write_stream_tables;
 mod transact_write_tokens;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/update_item_retry.rs"]
+mod update_item_retry;
 #[path = "direct/users.rs"]
 mod users;
