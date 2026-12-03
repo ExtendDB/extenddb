@@ -486,8 +486,15 @@ mod tests {
             let err = validate_and_normalize_number(input).unwrap_err();
             assert_eq!(err.to_string(), expected, "{input}");
         }
-        for zero in [".00E-2147483647", "0.0E-2147483648", "00.000E2147483647"] {
-            assert_eq!(validate_and_normalize_number(zero).unwrap(), "0", "{zero}");
+        // A zero is classified the same way: its magnitude is its exponent
+        // less its fraction digits.
+        for (zero, expected) in [
+            (".00E-2147483647", underflow),
+            ("0.0E-2147483648", underflow),
+            ("00.000E2147483647", overflow),
+        ] {
+            let err = validate_and_normalize_number(zero).unwrap_err();
+            assert_eq!(err.to_string(), expected, "{zero}");
         }
     }
 

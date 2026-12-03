@@ -1227,13 +1227,17 @@ mod tests {
                 "{refused:?}"
             );
         }
+        // A zero is range checked on its exponent less its fraction digits.
+        for zero in ["0E125", "0E-130", "0E+125", "0.0E126"] {
+            assert_eq!(validate_and_normalize_number(zero).unwrap(), "0", "{zero}");
+        }
         for zero in [
             "0E2147483647",
             "0E-2147483648",
             "0E+2147483647",
             "0.0E-2147483648",
         ] {
-            assert_eq!(validate_and_normalize_number(zero).unwrap(), "0", "{zero}");
+            assert!(validate_and_normalize_number(zero).is_err(), "{zero}");
         }
         // A non-zero value with an exponent at either end is refused by its
         // magnitude, without overflow in the exponent arithmetic.

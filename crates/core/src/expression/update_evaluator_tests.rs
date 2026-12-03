@@ -757,12 +757,13 @@ mod number_arithmetic {
         }
     }
 
-    /// A zero whose exponent fits in 32 bits is read as `0`, as the number
-    /// check reads it, so `1 + 0E-999999999` is `1`. Read as written, the
-    /// zero's scale of 999999999 would scale the `1` to match it.
+    /// A zero is read as `0`, as the number check reads it, so `1 + 0E-130`
+    /// is `1`. Read as written, the zero's scale of 130 would scale the `1`
+    /// to match it. A zero with an exponent outside the range is refused
+    /// before it is stored, so none is stored.
     #[test]
     fn a_stored_zero_adds_as_zero_whatever_its_exponent() {
-        for stored in ["0E-999999999", "0E999999999", "-0.0E-999999999"] {
+        for stored in ["0E-130", "0E125", "-0.0E125"] {
             for expression in EXPRESSIONS {
                 let (result, n) = update_n(expression, stored, "1");
                 result.unwrap_or_else(|e| panic!("`{expression}`, n = {stored}: {e:?}"));
