@@ -3283,7 +3283,7 @@
       ]
     },
     {
-      "name": "control plane: DeleteTable right after that UpdateTable reports DELETING with the new WarmThroughput ACTIVE",
+      "name": "control plane: DeleteTable right after that UpdateTable reports DELETING without WarmThroughput, as the service does",
       "op": "DeleteTable",
       "body": {
         "TableName": "CpWarm"
@@ -3296,11 +3296,7 @@
         },
         {
           "path": "/TableDescription/WarmThroughput",
-          "equals": {
-            "ReadUnitsPerSecond": 14000,
-            "Status": "ACTIVE",
-            "WriteUnitsPerSecond": 6000
-          }
+          "absent": true
         }
       ]
     },
