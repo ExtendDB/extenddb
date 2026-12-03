@@ -128,7 +128,8 @@ pub fn check_restore_backup_arn(body: &Value, account_id: &str) -> Result<(), Dy
 }
 
 /// The `BackupArn` member as sent, trimmed ([`trim_backup_arn`]); an absent
-/// one is empty. The one read of the member, for every check of it.
+/// one is empty. The one read of the member, for every check of it but the
+/// account's ([`check_backup_arn_account`]).
 ///
 /// [`trim_backup_arn`]: extenddb_core::backup_format::trim_backup_arn
 fn backup_arn_text(body: &Value) -> &str {
@@ -139,14 +140,44 @@ fn backup_arn_text(body: &Value) -> &str {
     )
 }
 
+/// Whether the table segment of `arn`, a `BackupArn` as trimmed, is outside
+/// `bounds`. `false` for a string that is not a table resource ARN.
+fn segment_out_of_bounds(arn: &str, (min, max): (usize, usize)) -> bool {
+    extenddb_core::arn::parse(arn).is_some_and(|r| !(min..=max).contains(&r.table.len()))
+}
+
+/// Whether a backup this deployment holds answers to `parts`, read as
+/// DescribeBackup reads it: a stored backup whose table name is outside the
+/// current bounds, one taken under other `[limits]`, is still restored. An
+/// ARN with another fault names none.
+async fn names_a_stored_backup<S: BackupCatalog + LegacyBackupReader + ?Sized>(
+    storage: &S,
+    account_id: &str,
+    region: &str,
+    parts: &Result<BackupArnParts<'_>, DynamoDbError>,
+) -> Result<bool, DynamoDbError> {
+    let Ok(parts) = parts else {
+        return Ok(false);
+    };
+    let spellings = BackupArnSpellings::new(parts, region);
+    match describe_backup(storage, account_id, region, &spellings).await {
+        Ok(_) => Ok(true),
+        Err(DynamoDbError::BackupNotFoundException(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The service's cross-region text (measured on DynamoDB in us-east-1 on 21
 /// and 22 Nov 2026) for a restore of a `BackupArn` whose region field is not
 /// `region` as written (an empty one included, not measured) with no
 /// `SSESpecificationOverride` or a `null` one; `None` with one of any
-/// content, `{}` included. Given after the `TargetTableName` and the
-/// override values, before the id, partition and region shape checks and the
-/// backup read, for an ARN naming no backup here: a stored backup named with
-/// another region restores, its service answer not measured.
+/// content, `{}` included. Given after the `TargetTableName`, the override
+/// values and the override index names, and before the PROVISIONED rule,
+/// for every ARN shape (measured on 3 Dec 2026). For an ARN with another
+/// fault it comes before the id, partition and region shape checks. For a
+/// well-formed one it comes when the backup read finds nothing: a stored
+/// backup named with another region restores, its service answer not
+/// measured.
 fn cross_region_restore(body: &Value, region: &str) -> Option<DynamoDbError> {
     let fields = extenddb_core::arn::fields(backup_arn_text(body))?;
     let cross_region =
@@ -169,10 +200,17 @@ fn cross_region_restore(body: &Value, region: &str) -> Option<DynamoDbError> {
 /// 22 Nov 2026 with DescribeBackup, DeleteBackup and RestoreTableFromBackup,
 /// for an account that does not exist. This check reads no catalog: for an
 /// account that exists the service answers the owner-only
-/// `ValidationException` (measured on 25 Nov 2026). An absent member is an
-/// empty one. Reads no storage.
+/// `ValidationException` (measured on 25 Nov 2026). The member is read as
+/// sent, not trimmed: the service answers an ARN with a leading space with
+/// the shape's `Invalid Backup ARN`, and a resource that is only a newline
+/// as one that is not empty (measured on 3 Dec 2026). An absent member is
+/// an empty one. Reads no storage.
 pub fn check_backup_arn_account(body: &Value, account_id: &str) -> Result<(), DynamoDbError> {
-    if extenddb_core::arn::fields(backup_arn_text(body))
+    let backup_arn = body
+        .get("BackupArn")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if extenddb_core::arn::fields(backup_arn)
         .is_some_and(|f| !f.resource.is_empty() && f.account != account_id)
     {
         return Err(DynamoDbError::AccessDeniedException(
@@ -1126,9 +1164,10 @@ pub(crate) async fn finish_backup_delete<S: BackupCatalog + ?Sized>(
 const UNSUPPORTED_RESTORE_TABLE_OVERRIDE_FIELDS: [&str; 1] = ["VectorIndexOverride"];
 
 /// The rule that depends only on the request itself: a PROVISIONED override
-/// needs a throughput. Checked before anything is read from storage, after
-/// the `BackupArn`'s id and region. DynamoDB checks it after it reads the
-/// backup.
+/// needs a throughput. Checked after the backup is read, as DynamoDB checks
+/// it (measured on 3 Dec 2026: a backup that does not exist is
+/// `BackupNotFoundException`, and one named with another region and no
+/// override gets the cross-region text).
 fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), DynamoDbError> {
     if matches!(overrides.billing_mode, Some(BillingMode::Provisioned))
         && overrides.provisioned_throughput.is_none()
@@ -1470,19 +1509,20 @@ where
 /// One restore, returning the target name and the response body. Steps, in
 /// order: (1) refuse an override member of another JSON kind
 /// ([`check_restore_override_kinds`]); (2) check `BackupArn`'s account and
-/// shape ([`backup_arn_member`]); (3) check `TargetTableName` and the
-/// override values ([`check_restore_name_and_overrides`]), then the rest
-/// of the `BackupArn` checks ([`cross_region_restore`] for one naming
-/// another region), then parse the overrides and check their shape and the
-/// `IndexName` of each index override
-/// ([`overrides::IndexOverrides::check_index_names`]), with no storage read;
+/// shape ([`backup_arn_member`]), and a table segment outside the name
+/// bounds when no backup has that name ([`names_a_stored_backup`]); (3) check
+/// `TargetTableName` and the override values
+/// ([`check_restore_name_and_overrides`]), then the `IndexName` of each
+/// index override ([`overrides::IndexOverrides::check_index_names`]), then
+/// the rest of the `BackupArn` checks ([`cross_region_restore`] for one
+/// naming another region), then parse the overrides, with no storage read;
 /// (4) read the backup: the catalog index's row first
 /// ([`check_catalog_row_status`]: a CREATING row is `BackupInUseException`,
 /// a DELETING, DELETED or FAILED row `BackupNotFoundException`), else the
 /// legacy reader's restore source, a missing backup being
 /// `BackupNotFoundException` (named with another region and without an
 /// override, [`cross_region_restore`]'s answer) whatever the target name's
-/// state; (5) check the target name under the account through
+/// state, and then check the overrides' shape; (5) check the target name under the account through
 /// `describe_table` ([`check_restore_target_name`]: a table of that name is
 /// `TableAlreadyExistsException`, a CREATING restore target
 /// `TableInUseException` naming its source backup), after the backup is
@@ -1543,34 +1583,34 @@ where
     // 2. The ARN's account and shape before the target name, its region and
     // id after (measured on DynamoDB on 21 Nov 2026; `backup_arn_member`).
     // A table segment outside the deployment's name bounds is the shape's
-    // answer too, before the cross-region text (measured on 22 Nov 2026 with
-    // 2 and 300 characters, in this region and in another); the alphabet is
-    // `check_backup_arn`'s, which takes no bounds, a backup's table being
-    // any name the deployment allowed.
+    // answer too, before the target name, the override values and the
+    // cross-region text (measured on 22 Nov and 3 Dec 2026 with 1, 2, 256
+    // and 300 characters), for an ARN that names no backup here. A backup
+    // taken under other `[limits]` is read and restored (ExtendDB's
+    // choice). The alphabet is `check_backup_arn`'s, which takes no bounds.
     let backup_arn = backup_arn_member(body, account_id)?;
-    let (min, max) = table_name_bounds(limits);
-    if extenddb_core::arn::parse(backup_arn_text(body))
-        .is_some_and(|r| !(min..=max).contains(&r.table.len()))
+    if segment_out_of_bounds(backup_arn_text(body), table_name_bounds(limits))
+        && !names_a_stored_backup(&**storage, account_id, region, &backup_arn).await?
     {
         return Err(backup_arn_refusal(BackupArnError::Invalid));
     }
 
     // 3. Before the backup is read: the target name with the restore's
     // checks, not CreateTable's, in one message with the override values
-    // the model refuses (measured on 21 Nov 2026), then the rest of the ARN
-    // checks, one naming another region without an override being the
-    // cross-region answer, then the overrides, parsed, each index override's
-    // name and the PROVISIONED rule. DynamoDB answers a bad override name
-    // only after the ARN's account and the target name (measured on 20 Nov
-    // 2026), and the PROVISIONED rule after it reads the backup.
+    // the model refuses (measured on 21 Nov 2026), then each index
+    // override's name, then the rest of the ARN checks, one naming another
+    // region without an override being the cross-region answer, then the
+    // overrides, parsed. An `IndexName` of `a` comes before the cross-region
+    // text and the id for every ARN shape (measured on 3 Dec 2026), and a bad
+    // override name after the ARN's account and the target name (20 Nov
+    // 2026).
     let target_table_name = pitr::table_name_member(body, "TargetTableName")?;
     check_restore_name_and_overrides(body, target_table_name, table_name_bounds(limits))?;
+    let index_overrides = overrides::IndexOverrides::parse(body)?;
+    index_overrides.check_index_names()?;
     let backup_arn = backup_arn.map_err(|e| cross_region_restore(body, region).unwrap_or(e))?;
     let backup_arn = BackupArnSpellings::new(&backup_arn, region);
     let overrides = parse_restore_table_overrides(body)?;
-    validate_override_shape(&overrides)?;
-    let index_overrides = overrides::IndexOverrides::parse(body)?;
-    index_overrides.check_index_names()?;
 
     // 4. The catalog index first: a row of the healthy configured store is
     // restored from the store. With no row, the legacy reader under the ARN
@@ -1599,6 +1639,8 @@ where
             Err(e) => return Err(storage_err_to_dynamo(e)),
         }
     }
+    // The PROVISIONED rule, after the read, as DynamoDB checks it.
+    validate_override_shape(&overrides)?;
     if let Some((arn, row)) = held {
         return restore_from_row(
             storage,

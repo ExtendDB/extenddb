@@ -3256,7 +3256,7 @@ impl RestoreEngine for Fake {
             pass(gate.as_deref()).await;
             // Take one error from the budget, if any is left: a
             // compare-exchange loop, since `fetch_update` is deprecated on
-            // current stable and its replacement is unstable on 1.91.1.
+            // current stable and its replacement is unstable on 1.94.0.
             let mut left = self.count_errors.load(std::sync::atomic::Ordering::Acquire);
             while let Some(next) = left.checked_sub(1) {
                 match self.count_errors.compare_exchange(
@@ -4369,6 +4369,8 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
     let base = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music");
     let upper = format!("{base}/backup/01791976431438-73D8D5BC");
     let not_found = format!("BackupNotFoundException: Backup not found: {upper}");
+    let mixed = format!("{base}/backup/01791976431438-73D8d5bc");
+    let mixed_not_found = format!("BackupNotFoundException: Backup not found: {mixed}");
     let cases: Vec<(String, &str)> = vec![
         ("x".to_owned(), INVALID),
         ("not-an-arn".to_owned(), INVALID),
@@ -4401,6 +4403,12 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("{base}/backup/"), INVALID),
         (format!("{base}/backup/1"), INVALID),
         (format!("{base}/backup/*"), INVALID),
+        // The id is counted in characters: two U+00E9 (4 bytes) and one
+        // U+20AC (3 bytes) are short, three U+00E9 are not an id (measured
+        // on DynamoDB in us-east-1 on 3 Dec 2026).
+        (format!("{base}/backup/\u{e9}\u{e9}"), INVALID),
+        (format!("{base}/backup/\u{20ac}"), INVALID),
+        (format!("{base}/backup/\u{e9}\u{e9}\u{e9}"), NOT_VALID),
         (format!("{base}/backup/bad"), NOT_VALID),
         (format!("{base}/backup/01791976431438-*"), NOT_VALID),
         (format!("{base}/backup/01791976431438-73d8d5b"), NOT_VALID),
@@ -4428,6 +4436,14 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
             "arn:aws-cn:dynamodb:cn-north-1:000000000000:x".to_owned(),
             DENIED,
         ),
+        // The account is read as sent: a leading space is the shape's
+        // answer, and a resource of only a newline is not empty (measured on
+        // 3 Dec 2026 on the three operations).
+        (
+            format!(" arn:aws:dynamodb:{REGION}:000000000000:x"),
+            INVALID,
+        ),
+        (format!("arn:aws:dynamodb:{REGION}:000000000000:\n"), DENIED),
         // A table segment outside the pattern, or of 300 characters, in
         // another account (measured on 22 Nov 2026 on the three operations);
         // the caller's own with the same segment is the shape's answer.
@@ -4449,8 +4465,10 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("arn:aws:dynamodb:{REGION}:000000000000"), INVALID),
         (format!("arn:aws:dynamodb:{REGION}:000000000000:"), INVALID),
         (format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:"), INVALID),
-        // The service's id shape in upper-case hex, which no build issues.
+        // The service's id shape in upper-case hex, which no build issues,
+        // and in mixed case (measured on DynamoDB in us-east-1 on 3 Dec 2026).
         (upper.clone(), not_found.as_str()),
+        (mixed.clone(), mixed_not_found.as_str()),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
     let answer = |e: DynamoDbError| format!("{}: {}", e.error_type(), e.message());
@@ -4470,7 +4488,7 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         let cursor = match *expected {
             DENIED if extenddb_storage::util::check_backup_arn(candidate).is_ok() => MISMATCH,
             DENIED => INVALID,
-            e if e == not_found => NOT_VALID,
+            e if e == not_found || e == mixed_not_found => NOT_VALID,
             e => e,
         };
         let listed = list(&fake, json!({ "ExclusiveStartBackupArn": candidate })).await;
@@ -4664,7 +4682,7 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
 /// (`arn_field`) and the `ListBackups` cursor keep the shape's answer.
 /// Measured on DynamoDB in us-east-1 on 21 and 22 Nov 2026, each request
 /// twice (DescribeBackup for the four region fields outside the shape,
-/// DeleteBackup for the first three of them).
+/// DeleteBackup for the first three of them), and the rows of 3 Dec 2026.
 #[tokio::test]
 async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer() {
     const XREGION: &str = "ValidationException: Invalid Request: sseSpecificationOverride \
@@ -4675,6 +4693,9 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
                           and at most 255 characters long";
     // `{arn}` is the ARN as sent.
     const NOT_FOUND: &str = "BackupNotFoundException: Backup not found: {arn}";
+    const INDEX_A: &str = "ValidationException: 1 validation error detected: Value 'a' at \
+                           'globalSecondaryIndexOverride.1.member.indexName' failed to satisfy \
+                           constraint: Member must have length greater than or equal to 3";
     const ID: &str = "01791976431438-73d8d5bc";
     const UPPER: &str = "01791976431438-73D8D5BC";
     let arn_of = |partition: &str, region: &str, table: &str, id: &str| {
@@ -4687,6 +4708,15 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
     let null = json!({ "SSESpecificationOverride": null });
     let on = json!({ "SSESpecificationOverride": { "Enabled": true } });
     let empty = json!({ "SSESpecificationOverride": {} });
+    let prov = json!({ "BillingModeOverride": "PROVISIONED" });
+    let on_prov = json!({ "SSESpecificationOverride": { "Enabled": true },
+        "BillingModeOverride": "PROVISIONED" });
+    let index_a = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "a",
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" } }] });
+    let target_ab = json!({ "TargetTableName": "ab" });
+    let pay = json!({ "BillingModeOverride": "PAY" });
+    let (t255, t256) = ("t".repeat(255), "t".repeat(256));
     let long = "t".repeat(300);
     // (BackupArn, the request's other members, the restore's answer)
     let rows = [
@@ -4714,6 +4744,36 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
         (arn_of("aws", "us-west-2", &long, ID), &none, INVALID),
         (arn_of("aws", REGION, "ab", ID), &none, INVALID),
         (arn_of("aws", REGION, &long, ID), &none, INVALID),
+        // 3 Dec 2026: the cross-region text after an override's `IndexName`
+        // and before the PROVISIONED rule, for every ARN shape, and the
+        // PROVISIONED rule after the read.
+        (arn_of("aws", "us-west-2", "Music", ID), &prov, XREGION),
+        (arn_of("aws", "us-west-2", "Music", "bad"), &prov, XREGION),
+        (arn_of("aws", "us-west-2", "Music", ID), &on_prov, NOT_FOUND),
+        (arn_of("aws", REGION, "Music", ID), &prov, NOT_FOUND),
+        (arn_of("aws", "us-west-2", "Music", ID), &index_a, INDEX_A),
+        (
+            arn_of("aws", "us-west-2", "Music", "bad"),
+            &index_a,
+            INDEX_A,
+        ),
+        (arn_of("aws", "us/east-1", "Music", ID), &index_a, INDEX_A),
+        (arn_of("aws", REGION, "Music", "bad"), &index_a, INDEX_A),
+        // 3 Dec 2026: the bounds, a trailing newline, and a segment of 2
+        // characters before a bad TargetTableName or override value.
+        (arn_of("aws", "us-west-2", &t255, ID), &none, XREGION),
+        (arn_of("aws", "us-west-2", &t256, ID), &none, INVALID),
+        (arn_of("aws", REGION, &t255, ID), &none, NOT_FOUND),
+        (arn_of("aws", REGION, &t256, ID), &none, INVALID),
+        (arn_of("aws", REGION, "a", ID), &none, INVALID),
+        (
+            arn_of("aws", "us-west-2", "Music", ID) + "\n",
+            &none,
+            XREGION,
+        ),
+        (arn_of("aws", REGION, "ab", ID) + "\n", &none, INVALID),
+        (arn_of("aws", REGION, "ab", ID), &target_ab, INVALID),
+        (arn_of("aws", REGION, "ab", ID), &pay, INVALID),
     ];
     for (candidate, extra, restored) in rows {
         let mut body = extra.clone();
@@ -4735,6 +4795,36 @@ async fn a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
         }
     }
     assert!(fake.restores().is_empty());
+}
+
+/// A backup stored under a table name outside the deployment's current
+/// bounds, one taken before `min_table_name_length` went up, still
+/// restores. With no backup of that name, the segment is `Invalid Backup
+/// ARN` before a target name of a bad length (measured on DynamoDB in
+/// us-east-1 on 3 Dec 2026).
+#[tokio::test]
+async fn a_backup_of_a_name_outside_the_current_bounds_restores() {
+    let stored = arn(ACCOUNT).replace("table/Music/", "table/ab/");
+    let mut src = source(None);
+    src.backup_arn.clone_from(&stored);
+    src.source_table_name = "ab".to_owned();
+    let fake = Fake::with_source(src);
+    fake.descriptions.lock().unwrap().insert(
+        stored.clone(),
+        backup_description("AVAILABLE", "PROVISIONED"),
+    );
+    restore(&fake, restore_body(json!({ "BackupArn": stored })))
+        .await
+        .unwrap();
+    assert_eq!(fake.restores().len(), 1);
+    let missing = stored.replace("73d8d5bc", "73d8d5bd");
+    let body = restore_body(json!({ "BackupArn": missing, "TargetTableName": "ab" }));
+    let err = restore(&fake, body).await.unwrap_err();
+    assert_eq!(
+        format!("{}: {}", err.error_type(), err.message()),
+        "ValidationException: Invalid Backup ARN"
+    );
+    assert_eq!(fake.restores().len(), 1);
 }
 
 /// An ARN in another partition names nothing here. One naming the caller's
@@ -4968,8 +5058,9 @@ fn throughput_override_under_pay_per_request_is_refused() {
 /// empty `VectorIndexOverride` is no override. Measured on DynamoDB in
 /// us-east-1 on 21 Nov 2026; the `{0, 0}` row on 13 and 14 Nov 2026
 /// (#1048); the rows of both index override lists and of a null throughput
-/// member on 25 Nov 2026. Only the type of a `SerializationException` is
-/// checked (#1012).
+/// member on 25 Nov 2026; a `KeySchema` object and a `Projection` list
+/// inside a GSI override entry on 3 Dec 2026. Only the type of a
+/// `SerializationException` is checked (#1012).
 #[tokio::test]
 async fn a_restore_checks_its_members_in_the_services_order() {
     let at = |value: &str, path: &str, c: &str| {
@@ -5075,6 +5166,12 @@ async fn a_restore_checks_its_members_in_the_services_order() {
     let r_null_w1 = json!({ "ProvisionedThroughputOverride":
         { "ReadCapacityUnits": null, "WriteCapacityUnits": 1 } });
     let named_pat = many(&[&pat, &gsi_nulls[2], &gsi_nulls[3]]);
+    let key_schema_object = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "gsi",
+        "KeySchema": { "AttributeName": "pk", "KeyType": "HASH" },
+        "Projection": { "ProjectionType": "ALL" } }] });
+    let projection_list = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "gsi",
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "Projection": ["ALL"] }] });
     // (BackupArn, TargetTableName, overrides, answer); a null member stands
     // for an absent one.
     let mut rows: Vec<(Value, Value, Value, String)> = vec![
@@ -5125,6 +5222,9 @@ async fn a_restore_checks_its_members_in_the_services_order() {
         (json!(bad_id), ok.clone(), read_string, ser.clone()),
         (json!("x"), short.clone(), enabled, ser.clone()),
         (json!(own), ok.clone(), pto_list, ser.clone()),
+        // A list or an object of the other compound kind inside an entry.
+        (json!("x"), short.clone(), key_schema_object, ser.clone()),
+        (json!(own), spaced.clone(), projection_list, ser.clone()),
     ];
     // A missing member, an SSE type outside its enum and a fraction among
     // the clauses, and an empty vector override (#1348).
@@ -5311,7 +5411,35 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
             };
             assert_eq!(got, answer, "{field} {name} {target} {account}");
             assert_eq!(fake.source_reads(), 0, "{field} {name}");
+            assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
         }
+    }
+}
+
+/// A restore's `TargetTableName` is checked against the deployment's table
+/// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
+/// 20, a name of 4 or 21 characters gets the restore's length text with
+/// those bounds, and no backup is read.
+#[tokio::test]
+async fn a_restore_target_name_is_checked_against_the_deployments_bounds() {
+    let limits = LimitsConfig {
+        min_table_name_length: 5,
+        max_table_name_length: 20,
+        ..LimitsConfig::default()
+    };
+    for target in ["abcd".to_owned(), "x".repeat(21)] {
+        let fake = Arc::new(Fake::default());
+        let body = restore_body(json!({ "TargetTableName": target }));
+        let err = restore_table_from_backup(&fake, &runtime(), ACCOUNT, REGION, &limits, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            validation_message(err),
+            "TableName must be at least 5 characters long and at most 20 characters long",
+            "{target}"
+        );
+        assert_eq!(fake.source_reads(), 0, "{target}");
+        assert!(fake.row_reads.lock().unwrap().is_empty(), "{target}");
     }
 }
 
@@ -6280,8 +6408,11 @@ async fn provisioned_override_on_an_on_demand_gsi_has_the_services_text() {
     );
 }
 
+/// The PROVISIONED rule comes after the backup is read, as DynamoDB checks
+/// it: a backup that does not exist is `BackupNotFoundException` (measured
+/// on DynamoDB in us-east-1 on 3 Dec 2026).
 #[tokio::test]
-async fn override_shape_is_refused_before_any_storage_read() {
+async fn override_shape_is_refused_after_the_backup_is_read() {
     let fake = Arc::new(Fake::default());
     let err = restore(
         &fake,
@@ -6289,10 +6420,12 @@ async fn override_shape_is_refused_before_any_storage_read() {
     )
     .await
     .unwrap_err();
-    assert!(validation_message(err).contains("ProvisionedThroughputOverride must"));
-    assert_eq!(fake.source_reads(), 0);
-    // The manifest path refuses the shape the same way, before any store or
-    // row read.
+    assert!(
+        matches!(err, DynamoDbError::BackupNotFoundException(_)),
+        "{err:?}"
+    );
+    // A backup that exists gets the rule's text, on the legacy path and on
+    // the manifest path, before any restore is registered.
     let err = restored_input(
         source(Some(definition("PROVISIONED"))),
         json!({ "BillingModeOverride": "PROVISIONED" }),

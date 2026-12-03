@@ -715,6 +715,8 @@ mod tests {
 
     /// Measured on DynamoDB on 22 Nov 2026 on DescribeBackup, DeleteBackup and
     /// RestoreTableFromBackup: denied, passed on to later checks, or invalid.
+    /// The two rows with a leading space or a newline as the resource on
+    /// 3 Dec 2026: the account is read as sent.
     #[test]
     fn a_backup_arn_of_another_account_is_refused_before_its_shape() {
         let denied = "Access is denied";
@@ -731,6 +733,8 @@ mod tests {
             ("arn:aws:dynamodb:us-west-2:000000000000:x", denied),
             ("arn:aws-cn:dynamodb:cn-north-1:000000000000:x", denied),
             ("arn:aws:dynamodb:us-east-1:000000000000:x\n", denied),
+            ("arn:aws:dynamodb:us-east-1:000000000000:\n", denied),
+            (" arn:aws:dynamodb:us-east-1:000000000000:x", "passed"),
             (
                 "arn:aws:dynamodb:us-east-1:000000000000:table/t367name",
                 "passed",
