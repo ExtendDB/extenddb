@@ -426,7 +426,7 @@ pub fn source_table_schema(
         table_name: description.table_name.clone(),
         table_id: description.table_id.clone(),
         table_arn: description.table_arn.clone(),
-        table_creation_date_time: description.creation_date_time,
+        table_creation_date_time: description.creation_date_time.unwrap_or(0.0),
         key_schema: description.key_schema.clone(),
         attribute_definitions: description.attribute_definitions.clone(),
         billing_mode,
