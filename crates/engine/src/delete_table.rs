@@ -39,11 +39,9 @@ pub async fn handle_delete_table(
     );
     ctx.auth_cache.invalidate_resource_tags(&arn).await;
 
-    let mut table_description = deleting_description(table_desc);
-    // The service sends no LastIncreaseDateTime in this response, also after
-    // a raise that DescribeTable reports (measured in us-east-1 on 2026-11-19).
-    table_description.provisioned_throughput.last_increase_date_time = None;
-    let output = DeleteTableOutput { table_description };
+    let output = DeleteTableOutput {
+        table_description: deleting_description(table_desc),
+    };
     serialize_output(&output)
 }
 
