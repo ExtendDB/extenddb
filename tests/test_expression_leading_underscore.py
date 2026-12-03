@@ -7,10 +7,12 @@ Amazon DynamoDB refuses it in every expression member with a syntax error at
 the `_`. The `near` text runs from the token before the `_` to the token
 after it. PutItem, UpdateItem and DeleteItem put "1 validation error
 detected: " ahead of the text, and the other operations do not. A key
-condition, a filter and an update expression are checked before the table
-lookup. The same name through ExpressionAttributeNames is served, and so are
-`a_b`, `#_x`, `:_v` and a PartiQL statement that names `_x`. Measured in
-us-east-1 on 2026-11-14 and 2026-11-18, each request twice.
+condition, a filter, a Query projection and an update expression are checked
+before the table lookup. The same name through ExpressionAttributeNames is
+served, and so are `a_b`, `#_x`, `:_v` and a PartiQL statement that names
+`_x`. Measured in us-east-1 on 2026-11-14 and 2026-11-18, and on 2026-12-03
+for the Query filter and projection on a table that does not exist, each
+request twice.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -133,6 +135,18 @@ REFUSED = [
     ("scan-missing-table", ("scan", {"TableName": MISSING,
                                      "FilterExpression": "attribute_exists(_x)"}),
      _syntax("FilterExpression", "(_x")),
+    ("query-filter-missing-table", ("query", {
+        "TableName": MISSING, "KeyConditionExpression": "pk = :v", "FilterExpression": "_x = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+     _syntax("FilterExpression", "_x")),
+    ("query-projection-missing-table", ("query", {
+        "TableName": MISSING, "KeyConditionExpression": "pk = :v", "ProjectionExpression": "_x",
+        "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+     _syntax("ProjectionExpression", "_x")),
+    ("query-filter-ahead-of-key-condition-missing-table", ("query", {
+        "TableName": MISSING, "KeyConditionExpression": "_g = :v", "FilterExpression": "_x = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+     _syntax("FilterExpression", "_x")),
     ("update-missing-table", ("update_item", {"TableName": MISSING, "Key": _key("upd"),
                                               "UpdateExpression": "SET _x = :v", **_v()}),
      COUNT + _syntax("UpdateExpression", "SET _x")),

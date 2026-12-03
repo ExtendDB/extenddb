@@ -57,25 +57,37 @@ pub async fn handle_query(
     let input: QueryInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
-    // Amazon DynamoDB reads the key condition before it looks up the table:
-    // on a table that does not exist, `_g = :v` answers the syntax error, an
-    // empty key condition the empty-expression error, and a key condition
-    // over the size limit the size error (measured 2026-11-14, 2026-11-18
-    // and 2026-11-25). Only the size check and the tokenizer run here, and
-    // only when the lookup fails, so every check below keeps its order on a
-    // table that exists.
+    // Amazon DynamoDB reads the expressions before it looks up the table: on
+    // a table that does not exist, `_g = :v` in the key condition answers the
+    // syntax error, an empty key condition the empty-expression error, and a
+    // key condition over the size limit the size error (measured 2026-11-14,
+    // 2026-11-18 and 2026-11-25). A filter and a projection that the
+    // tokenizer refuses get their errors there too, the filter's ahead of
+    // the key condition's and the projection's after them (measured
+    // 2026-12-03). Only the key condition size check and the tokenizer run
+    // here, and only when the lookup fails, so every check below keeps its
+    // order on a table that exists.
     let key_info = match ctx.table_key_info(&input.table_name).await {
         Ok(key_info) => key_info,
         Err(err) => {
+            let tokenize = |expr: Option<&str>, kind: ExpressionKind| match expr {
+                Some(expr) => tokenize_for(expr, ctx.limits.max_expression_tokens, kind)
+                    .map(drop)
+                    .map_err(|e| prefix_expression_error(e, kind)),
+                None => Ok(()),
+            };
+            tokenize(input.filter_expression.as_deref(), ExpressionKind::Filter)?;
             if let Some(kce) = input.key_condition_expression.as_deref() {
                 check_expression_size(kce, ExpressionKind::KeyCondition, &ctx.limits)?;
-                tokenize_for(
-                    kce,
-                    ctx.limits.max_expression_tokens,
-                    ExpressionKind::KeyCondition,
-                )
-                .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))?;
             }
+            tokenize(
+                input.key_condition_expression.as_deref(),
+                ExpressionKind::KeyCondition,
+            )?;
+            tokenize(
+                input.projection_expression.as_deref(),
+                ExpressionKind::Projection,
+            )?;
             return Err(storage_err_to_dynamo(err));
         }
     };
