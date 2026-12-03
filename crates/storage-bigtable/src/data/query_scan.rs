@@ -4,6 +4,7 @@
 //! Query and Scan over a Bigtable data table (base table, GSI shadow table, or
 //! LSI shadow table).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use extenddb_core::expression::{
@@ -393,6 +394,71 @@ pub(crate) fn build_base_range_for_query(
     Ok((start, end, end_open))
 }
 
+/// `kc` with its clauses assigned to the HASH and RANGE attributes of an
+/// index key schema. Only a schema with several HASH or several RANGE
+/// attributes needs the reassignment; every other condition is used as parsed.
+fn index_key_condition<'k>(
+    index_key_schema: &[KeySchemaElement],
+    kc: &'k KeyCondition,
+    maps: &ExpressionMaps,
+) -> Result<Cow<'k, KeyCondition>, StorageError> {
+    let attrs_of = |key_type: KeyType| -> Vec<&str> {
+        index_key_schema
+            .iter()
+            .filter(|k| k.key_type == key_type)
+            .map(|k| k.attribute_name.as_str())
+            .collect()
+    };
+    let hash_attrs = attrs_of(KeyType::Hash);
+    let range_attrs = attrs_of(KeyType::Range);
+    if hash_attrs.len() <= 1 && range_attrs.len() <= 1 {
+        return Ok(Cow::Borrowed(kc));
+    }
+    let mut resolved = kc.clone();
+    resolved
+        .resolve_multipart(&hash_attrs, &range_attrs, &maps.names)
+        .map_err(|e| StorageError::Validation(e.to_string()))?;
+    Ok(Cow::Owned(resolved))
+}
+
+/// `true` when `value` is a number that no stored key holds: an `N` written
+/// with a character outside ASCII.
+///
+/// When the engine checks that a key condition value is a number, it counts a
+/// Unicode decimal digit as the digit it stands for, and it passes the value
+/// on as the request wrote it. A key is stored only from an ASCII number
+/// (`encoding::number::encode` refuses every other text), so no stored key
+/// equals such a value.
+fn is_number_no_key_holds(value: &AttributeValue) -> bool {
+    matches!(value, AttributeValue::N(text) if !text.is_ascii())
+}
+
+/// Whether one of the partition (HASH) equalities of a `Query` compares with
+/// a number that no stored key holds (see [`is_number_no_key_holds`]). Such a
+/// query selects no item. The backends that store the partition key as text
+/// answer an empty page for it, and so does this one; without this check the
+/// key encoder would refuse the request.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Validation`] for a key condition that the range
+/// builders refuse as well (an undefined placeholder, a HASH attribute with
+/// no equality).
+fn hash_equalities_select_nothing(
+    key_schema: &[KeySchemaElement],
+    is_index: bool,
+    kc: &KeyCondition,
+    maps: &ExpressionMaps,
+) -> Result<bool, StorageError> {
+    if !is_index {
+        return resolve_expr_value_with_maps(&kc.pk_value, maps).map(is_number_no_key_holds);
+    }
+    let kc_work = index_key_condition(key_schema, kc, maps)?;
+    Ok(resolve_index_hash_equalities(key_schema, &kc_work, maps)?
+        .iter()
+        .any(|(_, value)| is_number_no_key_holds(value)))
+}
+
 fn resolve_index_hash_equalities<'b>(
     index_key_schema: &[KeySchemaElement],
     kc_work: &KeyCondition,
@@ -463,16 +529,8 @@ pub(crate) fn build_gsi_range_for_query(
         .map(|k| k.attribute_name.as_str())
         .collect();
 
-    let owned_kc;
-    let kc_work: &KeyCondition = if hash_attrs.len() > 1 || range_attrs.len() > 1 {
-        let mut tmp = kc.clone();
-        tmp.resolve_multipart(&hash_attrs, &range_attrs, &maps.names)
-            .map_err(|e| StorageError::Validation(e.to_string()))?;
-        owned_kc = tmp;
-        &owned_kc
-    } else {
-        kc
-    };
+    let kc_work = index_key_condition(index_key_schema, kc, maps)?;
+    let kc_work: &KeyCondition = &kc_work;
 
     let hash_pairs = resolve_index_hash_equalities(index_key_schema, kc_work, maps)?;
     let hash_vals: Vec<&AttributeValue> = hash_pairs.iter().map(|(_, v)| *v).collect();
@@ -780,6 +838,9 @@ impl<'a> QueryScan<'a> {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
     ) -> Result<(Vec<Item>, Option<Item>), StorageError> {
+        if hash_equalities_select_nothing(&key_info.key_schema, is_index, kc, maps)? {
+            return Ok((Vec::new(), None));
+        }
         let ((mut start, mut end, mut end_open), expected_hashes) = if is_index {
             build_gsi_range_for_query(&key_info.key_schema, kc, maps)?
         } else {
@@ -1756,5 +1817,91 @@ mod tests {
                 .collect();
             assert_eq!(got_gsi, expected, "gsi binary begins_with {prefix:02x?}");
         }
+    }
+
+    /// A partition (HASH) equality on a number written with digits outside
+    /// ASCII selects no item, on a base table and on an index. The same number
+    /// in ASCII, a string with such characters, and a sort key value are
+    /// ordinary key condition values.
+    #[test]
+    fn hash_equality_on_a_number_no_key_holds_selects_nothing() {
+        use extenddb_core::expression::{parse_key_condition, tokenize};
+
+        fn ks(name: &str, key_type: KeyType) -> KeySchemaElement {
+            KeySchemaElement {
+                attribute_name: name.into(),
+                key_type,
+            }
+        }
+        fn maps_of(values: &[(&str, AttributeValue)]) -> ExpressionMaps {
+            let mut maps = ExpressionMaps::default();
+            for (name, value) in values {
+                maps.values.insert((*name).to_owned(), value.clone());
+            }
+            maps
+        }
+        let n = |text: &str| AttributeValue::N(text.to_owned());
+        let fullwidth_one = "\u{ff11}";
+        let devanagari_twelve = "\u{967}\u{968}";
+
+        assert!(is_number_no_key_holds(&n(fullwidth_one)));
+        assert!(is_number_no_key_holds(&n(devanagari_twelve)));
+        assert!(!is_number_no_key_holds(&n("12")));
+        assert!(!is_number_no_key_holds(&n("-1.5e3")));
+        assert!(!is_number_no_key_holds(&AttributeValue::S(
+            fullwidth_one.to_owned()
+        )));
+        // The key encoder is what would refuse the value otherwise.
+        assert!(row_key::sk_tag_and_bytes(&n(fullwidth_one)).is_err());
+
+        // Base table: the partition key value.
+        let base_ks = vec![ks("pk", KeyType::Hash), ks("sk", KeyType::Range)];
+        let pk_only = parse_key_condition(&tokenize("pk = :p").unwrap()).unwrap();
+        for (value, selects_nothing) in [
+            (n(fullwidth_one), true),
+            (n(devanagari_twelve), true),
+            (n("1"), false),
+            (AttributeValue::S(fullwidth_one.to_owned()), false),
+        ] {
+            let maps = maps_of(&[("p", value.clone())]);
+            assert_eq!(
+                hash_equalities_select_nothing(&base_ks, false, &pk_only, &maps).unwrap(),
+                selects_nothing,
+                "{value:?}"
+            );
+        }
+        // A sort key value is not a partition equality.
+        let with_sort = parse_key_condition(&tokenize("pk = :p AND sk = :s").unwrap()).unwrap();
+        let maps = maps_of(&[("p", n("1")), ("s", n(fullwidth_one))]);
+        assert!(!hash_equalities_select_nothing(&base_ks, false, &with_sort, &maps).unwrap());
+
+        // Index with one HASH attribute.
+        let gsi_ks = vec![ks("n", KeyType::Hash)];
+        let on_n = parse_key_condition(&tokenize("n = :v").unwrap()).unwrap();
+        let maps = maps_of(&[("v", n(devanagari_twelve))]);
+        assert!(hash_equalities_select_nothing(&gsi_ks, true, &on_n, &maps).unwrap());
+        let maps = maps_of(&[("v", n("12"))]);
+        assert!(!hash_equalities_select_nothing(&gsi_ks, true, &on_n, &maps).unwrap());
+        assert!(build_gsi_range_for_query(&gsi_ks, &on_n, &maps).is_ok());
+
+        // Index with two HASH attributes: either one decides.
+        let multi_ks = vec![
+            ks("h1", KeyType::Hash),
+            ks("h2", KeyType::Hash),
+            ks("r1", KeyType::Range),
+        ];
+        let on_both = parse_key_condition(&tokenize("h1 = :a AND h2 = :b").unwrap()).unwrap();
+        let maps = maps_of(&[("a", n("1")), ("b", n(fullwidth_one))]);
+        assert!(hash_equalities_select_nothing(&multi_ks, true, &on_both, &maps).unwrap());
+        let maps = maps_of(&[("a", n(fullwidth_one)), ("b", n("2"))]);
+        assert!(hash_equalities_select_nothing(&multi_ks, true, &on_both, &maps).unwrap());
+        let maps = maps_of(&[("a", n("1")), ("b", n("2"))]);
+        assert!(!hash_equalities_select_nothing(&multi_ks, true, &on_both, &maps).unwrap());
+
+        // A placeholder that is not defined is still refused.
+        assert!(matches!(
+            hash_equalities_select_nothing(&base_ks, false, &pk_only, &ExpressionMaps::default()),
+            Err(StorageError::Validation(_))
+        ));
     }
 }
