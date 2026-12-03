@@ -1,8 +1,9 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The account limits `CreateTable` and `UpdateTable` enforce before the
-//! backend is called: the table quota and the provisioned-capacity maxima.
+//! The account limits `CreateTable`, `ImportTable` and `UpdateTable` enforce
+//! before the backend is called: the table quota and the provisioned-capacity
+//! maxima.
 //! The checks and their sentences are in
 //! [`extenddb_core::validation::provisioned_limits`]; this module reads what
 //! the account holds.
@@ -20,31 +21,36 @@ use crate::create_table::storage_err_to_dynamo;
 /// The page size the account's tables are listed in.
 const LIST_PAGE: i32 = 100;
 
-/// Refuse a `CreateTable` the account's limits do not admit.
+/// Refuse a `CreateTable`, or the table of an `ImportTable`, that the
+/// account's limits do not admit.
 ///
 /// The service reports a taken name ahead of any limit (measured), so a name
-/// the account already holds is left for the backend to refuse. After that,
-/// the capacity a provisioned table asks for, then the table quota.
-/// Concurrent requests can each pass the quota with one slot left, so the
-/// account can end over it by one table fewer than the number of those
-/// requests.
+/// the account already holds gets the backend's `ResourceInUseException`
+/// here. A `DeleteTable` of that name between this read and the create then
+/// cannot let the create through unchecked. After that, the capacity a
+/// provisioned table asks for, then the table quota. Nothing holds the
+/// account between this read and the create, so concurrent requests can each
+/// pass a check: the account can end over a capacity maximum, or over the
+/// quota by one table fewer than the number of those requests.
 ///
 /// # Errors
 ///
-/// `LimitExceededException` when a limit refuses the table, or the storage
-/// error that stopped the account's tables from being read.
+/// `ResourceInUseException` for a taken name, `LimitExceededException` when
+/// a limit refuses the table, or the storage error that stopped the
+/// account's tables from being read.
 pub(crate) async fn enforce_create_table(
     ctx: &OperationContext,
     input: &CreateTableInput,
 ) -> Result<(), DynamoDbError> {
     let names = table_names(ctx).await?;
     if names.contains(&input.table_name) {
-        return Ok(());
+        return Err(storage_err_to_dynamo(StorageError::TableAlreadyExists(
+            input.table_name.clone(),
+        )));
     }
-    if let Some(requested) = limits::create_table_capacity(input) {
+    if limits::create_table_capacity(input).is_some() {
         let reserved = reserved_capacity(ctx, &names).await?;
-        limits::check_create_table_capacity(requested, reserved, &ctx.limits, &ctx.region)?;
-        limits::check_create_table_indexes(input, &ctx.limits, &ctx.region)?;
+        limits::check_create_table_capacity(input, reserved, &ctx.limits, &ctx.region)?;
     }
     limits::check_table_count(names.len(), &ctx.limits)
 }

@@ -9,8 +9,8 @@
 //! The checks are pure: the engine reads the account's tables and passes in
 //! what it found. Every refusal but [`check_table_capacity_bounds`] is
 //! `LimitExceededException`. The capacity sentences are the ones Amazon
-//! `DynamoDB` returns, measured on 2026-10-31 and 2026-11-16; the table-quota
-//! sentence was not measured.
+//! `DynamoDB` returns, measured on 2026-10-31, 2026-11-16 and 2026-11-27; the
+//! table-quota sentence was not measured.
 
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
@@ -220,25 +220,31 @@ pub fn update_table_capacity(
     )
 }
 
-/// Refuse a `CreateTable` that would provision more than the account or one
-/// table may hold.
+/// Refuse a `CreateTable` that would provision more than the account, the
+/// table or one of its global secondary indexes may hold.
 ///
-/// `requested` is what the request provisions ([`create_table_capacity`]) and
-/// `reserved` what the account's tables hold already. The account maximum is
-/// checked first, read units before write units, as measured. The per-table
-/// maximum bounds the table and its global secondary indexes together; its
-/// sentence on this path was not measured, so it is the sentence `UpdateTable`
-/// returns.
+/// `reserved` is what the account's tables hold already. The account maximum
+/// is checked first, against what the request provisions
+/// ([`create_table_capacity`]), read units before write units. Then the
+/// table's own throughput is checked against the per-table maximum, and then
+/// each index's throughput against the same maximum, with the per-index
+/// sentence. The service does not hold the table and its indexes together to
+/// the per-table maximum: a table at 20001 read units with an index at 20000
+/// is created under a per-table maximum of 40000 (measured 2026-11-27).
 ///
 /// # Errors
 ///
-/// `LimitExceededException` naming the first unit over a maximum.
+/// `LimitExceededException` naming the first unit over a maximum, and the
+/// index that holds it.
 pub fn check_create_table_capacity(
-    requested: CapacityUnits,
+    input: &CreateTableInput,
     reserved: CapacityUnits,
     limits: &LimitsConfig,
     region: &str,
 ) -> Result<(), DynamoDbError> {
+    let Some(requested) = create_table_capacity(input) else {
+        return Ok(());
+    };
     for unit in Unit::BOTH {
         let limit = unit.account_max(limits);
         let (reserved, requested) = (unit.of(reserved), unit.of(requested));
@@ -248,26 +254,17 @@ pub fn check_create_table_capacity(
             ));
         }
     }
-    check_table_max(requested, None, limits, region)
-}
-
-/// Refuse a `CreateTable` whose global secondary index asks for more units
-/// than one table may hold, with the per-index sentence (measured 2026-11-16).
-///
-/// # Errors
-///
-/// `LimitExceededException` naming the index and its first unit over the
-/// per-table maximum.
-pub fn check_create_table_indexes(
-    input: &CreateTableInput,
-    limits: &LimitsConfig,
-    region: &str,
-) -> Result<(), DynamoDbError> {
-    for gsi in input.global_secondary_indexes.iter().flatten() {
-        if let Some(throughput) = &gsi.provisioned_throughput {
-            let requested = CapacityUnits::of(throughput);
-            check_table_max(requested, Some(&gsi.index_name), limits, region)?;
-        }
+    let table = input.provisioned_throughput.as_ref().map(|t| (t, None));
+    let indexes = input
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .filter_map(|gsi| {
+            let throughput = gsi.provisioned_throughput.as_ref()?;
+            Some((throughput, Some(gsi.index_name.as_str())))
+        });
+    for (throughput, index) in table.into_iter().chain(indexes) {
+        check_table_max(CapacityUnits::of(throughput), index, limits, region)?;
     }
     Ok(())
 }
@@ -384,7 +381,7 @@ pub fn check_table_count(existing: usize, limits: &LimitsConfig) -> Result<(), D
 }
 
 /// The per-table sentence, or with `index` the per-index one, which names the
-/// same per-table maximum (measured 2026-11-16).
+/// same per-table maximum (measured 2026-11-16 and 2026-11-27).
 fn per_table_refusal(
     unit: Unit,
     index: Option<&str>,

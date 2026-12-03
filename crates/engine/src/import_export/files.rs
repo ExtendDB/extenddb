@@ -70,6 +70,7 @@ pub(super) async fn import_table(
     }
 
     let create_input = create_table_input_from_params(tcp);
+    crate::table_limits::enforce_create_table(ctx, &create_input).await?;
 
     let table_desc = ctx
         .storage

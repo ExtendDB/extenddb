@@ -52,12 +52,12 @@ mod expr_bridge;
 mod index_read;
 mod item_depth;
 mod next_token;
-mod request_checks;
+pub(crate) mod request_checks;
 mod returning;
 mod select;
 mod snapshot;
 #[cfg(test)]
-pub(crate) mod test_context;
+mod test_context;
 mod transaction;
 mod write;
 

@@ -7,11 +7,16 @@ use super::*;
 use extenddb_storage::error::StorageError;
 
 /// Measured 2026-10-24: a stream change beside a billing or throughput
-/// change, beside an index create or delete, or beside a deletion protection
-/// change is refused with its own sentence; alone it is not.
+/// change, beside an index create, or beside a deletion protection change is
+/// refused with its own sentence; alone it is not. Measured 2026-11-11:
+/// beside an index delete it answers the index sentence, beside an index
+/// Update carrying WarmThroughput the WarmThroughput sentence, and beside an
+/// index Update of ProvisionedThroughput it is not refused. A Create beside an
+/// Update (not measured) answers the index sentence: any Create or Delete
+/// decides it.
 #[test]
-fn a_stream_change_travels_alone() {
-    let with = |extra: Value| -> UpdateTableInput {
+fn a_stream_change_refuses_its_companions() {
+    let with = |extra: &Value| -> UpdateTableInput {
         let mut body = serde_json::json!({
             "TableName": "t",
             "StreamSpecification": {"StreamEnabled": false},
@@ -23,41 +28,55 @@ fn a_stream_change_travels_alone() {
     };
     let iops = "One or more parameter values were invalid: You cannot modify stream status while updating table IOPS";
     let index = "One or more parameter values were invalid: You cannot create or delete index while changing stream status";
-    assert_eq!(
-        stream_change_companion(&with(serde_json::json!({"BillingMode": "PROVISIONED"}))),
-        Some(iops)
-    );
-    assert_eq!(
-        stream_change_companion(&with(serde_json::json!({
-            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
-        }))),
-        Some(iops)
-    );
-    assert_eq!(
-        stream_change_companion(&with(serde_json::json!({
-            "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "g"}}]
-        }))),
-        Some(index)
-    );
-    assert_eq!(
-        stream_change_companion(&with(serde_json::json!({
-            "GlobalSecondaryIndexUpdates": [{"Create": {
+    let warm = "One or more parameter values were invalid: WarmThroughput must be the only operation in the request";
+    let protection = "One or more parameter values were invalid: DeletionProtection modification must be the only operation in the request";
+    let units = serde_json::json!({"ReadCapacityUnits": 5, "WriteCapacityUnits": 5});
+    let create = serde_json::json!({"Create": {
+        "IndexName": "g",
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "ALL"}
+    }});
+    let gsi = |update: Value| serde_json::json!({"GlobalSecondaryIndexUpdates": [update]});
+    for (extra, expected) in [
+        (
+            serde_json::json!({"BillingMode": "PROVISIONED"}),
+            Some(iops),
+        ),
+        (
+            serde_json::json!({"ProvisionedThroughput": units}),
+            Some(iops),
+        ),
+        (
+            gsi(serde_json::json!({"Delete": {"IndexName": "g"}})),
+            Some(index),
+        ),
+        (gsi(create.clone()), Some(index)),
+        (
+            serde_json::json!({"GlobalSecondaryIndexUpdates": [
+                create,
+                {"Update": {"IndexName": "h", "ProvisionedThroughput": units}}
+            ]}),
+            Some(index),
+        ),
+        (
+            gsi(serde_json::json!({"Update": {"IndexName": "g", "ProvisionedThroughput": units}})),
+            None,
+        ),
+        (
+            gsi(serde_json::json!({"Update": {
                 "IndexName": "g",
-                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "ALL"}
-            }}]
-        }))),
-        Some(index)
-    );
-    assert_eq!(stream_change_companion(&with(serde_json::json!({}))), None);
-    assert_eq!(
-        stream_change_companion(&with(
-            serde_json::json!({"DeletionProtectionEnabled": true})
-        )),
-        Some(
-            "One or more parameter values were invalid: DeletionProtection modification must be the only operation in the request"
-        )
-    );
+                "WarmThroughput": {"ReadUnitsPerSecond": 5, "WriteUnitsPerSecond": 5}
+            }})),
+            Some(warm),
+        ),
+        (
+            serde_json::json!({"DeletionProtectionEnabled": true}),
+            Some(protection),
+        ),
+        (serde_json::json!({}), None),
+    ] {
+        assert_eq!(stream_change_companion(&with(&extra)), expected, "{extra}");
+    }
     let no_stream: UpdateTableInput =
         serde_json::from_value(serde_json::json!({"TableName": "t", "BillingMode": "PROVISIONED"}))
             .unwrap();
@@ -226,4 +245,76 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
     }
     let body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
     crate::require_stream_enabled_member(&body).expect("an absent member");
+}
+
+/// A table that is not ACTIVE, and an index `Create` naming an index the
+/// table holds, get the backend's answers ahead of the provisioned-capacity
+/// maxima. The table states were measured on 2026-11-27.
+#[test]
+fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() {
+    use extenddb_core::types::{
+        GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription, TableStatus,
+    };
+    let projection = || Projection {
+        projection_type: ProjectionType::All,
+        non_key_attributes: None,
+    };
+    let existing = |status| TableDescription {
+        table_status: status,
+        global_secondary_indexes: Some(vec![GsiDescription {
+            index_name: "g".to_owned(),
+            key_schema: Vec::new(),
+            projection: projection(),
+            index_status: "ACTIVE".to_owned(),
+            provisioned_throughput: None,
+            index_size_bytes: 0,
+            item_count: 0,
+            index_arn: String::new(),
+            warm_throughput: None,
+            warm_throughput_record: None,
+        }]),
+        local_secondary_indexes: Some(vec![LsiDescription {
+            index_name: "l".to_owned(),
+            key_schema: Vec::new(),
+            projection: projection(),
+            index_size_bytes: 0,
+            item_count: 0,
+            index_arn: String::new(),
+        }]),
+        ..TableDescription::default()
+    };
+    let creating = |name: &str| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [{ "Create": {
+                "IndexName": name,
+                "KeySchema": [{ "AttributeName": "x", "KeyType": "HASH" }],
+                "Projection": { "ProjectionType": "ALL" },
+                "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
+            }}],
+        }))
+        .unwrap()
+    };
+    let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
+    let taken = |message| Some(("ValidationException", message));
+    for (status, name, want) in [
+        (TableStatus::Creating, "new", in_use),
+        (TableStatus::Deleting, "new", in_use),
+        (TableStatus::Updating, "new", in_use),
+        (
+            TableStatus::Active,
+            "g",
+            taken("One or more parameter values were invalid: Index already exists: g"),
+        ),
+        (
+            TableStatus::Active,
+            "l",
+            taken("One or more parameter values were invalid: Index already exists: l"),
+        ),
+        (TableStatus::Active, "new", None),
+    ] {
+        let got = refuse_ahead_of_the_maxima(&creating(name), &existing(status)).err();
+        let got = got.as_ref().map(|e| (e.error_type(), e.message()));
+        assert_eq!(got, want, "{status:?} {name}");
+    }
 }
