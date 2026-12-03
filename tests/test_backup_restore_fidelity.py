@@ -2567,8 +2567,10 @@ def test_backup_arn_account_is_checked_before_its_shape(dynamodb_client, caller_
 # DeleteBackup answer a region field outside [a-z0-9-] with "Invalid Request:
 # BackupArn is not valid". A table segment outside the length bounds is
 # "Invalid Backup ARN" first, in another region and in the endpoint's.
-# Measured on DynamoDB in us-east-1 on 21 and 22 Nov 2026, each request
-# twice; None is not measured. The rows assume an endpoint in us-east-1.
+# The cross-region text comes after an override's IndexName and before the
+# PROVISIONED rule, which comes after the backup read.
+# Measured on DynamoDB in us-east-1 on 21 and 22 Nov and 3 Dec 2026, each
+# request twice; None is not measured. The rows assume an endpoint in us-east-1.
 # Columns: region field, table segment, the restore's other members (a
 # TargetTableName when not a valid one), and the answers of
 # RestoreTableFromBackup ({arn} the ARN as sent), DescribeBackup and
@@ -2580,6 +2582,13 @@ _NOT_FOUND = ("BackupNotFoundException", "Backup not found: {arn}")
 _LENGTH = ("ValidationException",
            "TableName must be at least 3 characters long and at most 255 characters long")
 _ENABLED = {"SSESpecificationOverride": {"Enabled": True}}
+_PROVISIONED = {"BillingModeOverride": "PROVISIONED"}
+_INDEX_A = {"GlobalSecondaryIndexOverride": [{
+    "IndexName": "a", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    "Projection": {"ProjectionType": "ALL"}}]}
+_INDEX_A_TEXT = ("ValidationException", "1 validation error detected: Value 'a' at "
+                 "'globalSecondaryIndexOverride.1.member.indexName' failed to satisfy "
+                 "constraint: Member must have length greater than or equal to 3")
 _MUSIC = "restore-xregion-music"
 _BACKUP_ARN_REGION_ROWS = [
     ("us-west-2", _MUSIC, {}, _XREGION, None, None),
@@ -2598,6 +2607,19 @@ _BACKUP_ARN_REGION_ROWS = [
     ("us-west-2", "t" * 300, {}, _INVALID_ARN, None, None),
     ("us-east-1", "ab", {}, _INVALID_ARN, None, None),
     ("us-east-1", "t" * 300, {}, _INVALID_ARN, None, None),
+    # 3 Dec 2026: the order of the cross-region text, and the bounds.
+    ("us-west-2", _MUSIC, _PROVISIONED, _XREGION, None, None),
+    ("us-west-2", _MUSIC, {**_ENABLED, **_PROVISIONED}, _NOT_FOUND, None, None),
+    ("us-east-1", _MUSIC, _PROVISIONED, _NOT_FOUND, None, None),
+    ("us-west-2", _MUSIC, _INDEX_A, _INDEX_A_TEXT, None, None),
+    ("us/east-1", _MUSIC, _INDEX_A, _INDEX_A_TEXT, None, None),
+    ("us-west-2", "t" * 255, {}, _XREGION, None, None),
+    ("us-west-2", "t" * 256, {}, _INVALID_ARN, None, None),
+    ("us-east-1", "t" * 255, {}, _NOT_FOUND, None, None),
+    ("us-east-1", "t" * 256, {}, _INVALID_ARN, None, None),
+    ("us-east-1", "a", {}, _INVALID_ARN, None, None),
+    ("us-east-1", "ab", {"TargetTableName": "ab"}, _INVALID_ARN, None, None),
+    ("us-east-1", "ab", {"BillingModeOverride": "PAY"}, _INVALID_ARN, None, None),
 ]
 
 
