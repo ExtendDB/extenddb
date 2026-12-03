@@ -21,10 +21,8 @@ struct ConfigFile(std::path::PathBuf);
 
 impl ConfigFile {
     fn new(name: &str, content: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "extenddb-1441-{}-{name}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("extenddb-1441-{}-{name}.toml", std::process::id()));
         std::fs::write(&path, content).expect("write config");
         Self(path)
     }
@@ -47,8 +45,14 @@ fn both(error: &impl std::fmt::Display, debug: &impl std::fmt::Debug) -> String 
 }
 
 fn assert_clean(message: &str) {
-    assert!(!message.contains(SECRET), "the error carries the secret: {message}");
-    assert!(!message.contains(NUMBER), "the error carries the number: {message}");
+    assert!(
+        !message.contains(SECRET),
+        "the error carries the secret: {message}"
+    );
+    assert!(
+        !message.contains(NUMBER),
+        "the error carries the number: {message}"
+    );
 }
 
 const SECTION: &str = "[storage.postgres]\n";
@@ -79,7 +83,8 @@ async fn init_syntax_error_on_the_connection_string_line_has_no_secret() {
 /// A connection string of the wrong type is refused with the key name and no value.
 #[test]
 fn serve_connection_string_of_the_wrong_type_has_no_value() {
-    let table: toml::Table = toml::from_str(&format!("connection_string = {NUMBER}\n")).expect("table");
+    let table: toml::Table =
+        toml::from_str(&format!("connection_string = {NUMBER}\n")).expect("table");
     let message = match (backend().storage_config)(&table) {
         Ok(_) => panic!("the section must be refused"),
         Err(e) => e,
@@ -92,7 +97,10 @@ fn serve_connection_string_of_the_wrong_type_has_no_value() {
 /// The connection string stays out of `{:?}`.
 #[test]
 fn debug_of_the_config_hides_the_connection_string() {
-    let table: toml::Table = toml::from_str(&format!("connection_string = \"postgresql://u:{SECRET}@h:5432/d\"\npool_size = 7\n")).expect("table");
+    let table: toml::Table = toml::from_str(&format!(
+        "connection_string = \"postgresql://u:{SECRET}@h:5432/d\"\npool_size = 7\n"
+    ))
+    .expect("table");
     let config: PostgresStorageConfig = table.try_into().expect("config");
     let shown = format!("{config:?} {config:#?}");
     assert_clean(&shown);

@@ -21,10 +21,8 @@ struct ConfigFile(std::path::PathBuf);
 
 impl ConfigFile {
     fn new(name: &str, content: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "extenddb-1441-{}-{name}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("extenddb-1441-{}-{name}.toml", std::process::id()));
         std::fs::write(&path, content).expect("write config");
         Self(path)
     }
@@ -47,8 +45,14 @@ fn both(error: &impl std::fmt::Display, debug: &impl std::fmt::Debug) -> String 
 }
 
 fn assert_clean(message: &str) {
-    assert!(!message.contains(SECRET), "the error carries the secret: {message}");
-    assert!(!message.contains(NUMBER), "the error carries the number: {message}");
+    assert!(
+        !message.contains(SECRET),
+        "the error carries the secret: {message}"
+    );
+    assert!(
+        !message.contains(NUMBER),
+        "the error carries the number: {message}"
+    );
 }
 
 const SECTION: &str = "[storage.cassandra]\ncontact_points = [\"h:9042\"]\n";
@@ -79,7 +83,8 @@ async fn init_syntax_error_on_the_password_line_has_no_secret() {
 /// password.
 #[tokio::test]
 async fn init_syntax_error_reported_on_the_password_line_has_no_secret() {
-    let content = format!("[storage.cassandra]\ncontact_points = [\"h:9042\"\npassword = \"{SECRET}\"\n");
+    let content =
+        format!("[storage.cassandra]\ncontact_points = [\"h:9042\"\npassword = \"{SECRET}\"\n");
     let message = init_error("unclosed", &content).await;
     assert_clean(&message);
     assert!(message.contains("line 3"), "{message}");
@@ -97,7 +102,10 @@ async fn init_password_of_the_wrong_type_has_no_value() {
 /// `serve` reads the section through the backend's own deserializer.
 #[test]
 fn serve_password_of_the_wrong_type_has_no_value() {
-    let table: toml::Table = toml::from_str(&format!("contact_points = [\"h:9042\"]\npassword = {NUMBER}\n")).expect("table");
+    let table: toml::Table = toml::from_str(&format!(
+        "contact_points = [\"h:9042\"]\npassword = {NUMBER}\n"
+    ))
+    .expect("table");
     let message = match (backend().storage_config)(&table) {
         Ok(_) => panic!("the section must be refused"),
         Err(e) => e,
@@ -109,10 +117,18 @@ fn serve_password_of_the_wrong_type_has_no_value() {
 /// The password and the connection string built from it stay out of `{:?}`.
 #[test]
 fn debug_of_the_config_hides_the_password() {
-    let table: toml::Table = toml::from_str(&format!("contact_points = [\"h:9042\"]\nusername = \"u\"\npassword = \"{SECRET}\"\n")).expect("table");
+    let table: toml::Table = toml::from_str(&format!(
+        "contact_points = [\"h:9042\"]\nusername = \"u\"\npassword = \"{SECRET}\"\n"
+    ))
+    .expect("table");
     let mut config: CassandraStorageConfig = table.try_into().expect("config");
     config.ensure_cached_connection_string();
-    assert!(config.cached_connection_string.as_deref().is_some_and(|c| c.contains(SECRET)));
+    assert!(
+        config
+            .cached_connection_string
+            .as_deref()
+            .is_some_and(|c| c.contains(SECRET))
+    );
     let shown = format!("{config:?} {config:#?}");
     assert_clean(&shown);
     assert!(shown.contains("<redacted>"), "{shown}");
