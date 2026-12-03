@@ -36,33 +36,6 @@ use crate::{OperationContext, serialize_output};
 /// it accepts (`BackupsInputLimit`: min 1, max 100).
 const LIST_BACKUPS_MAX_LIMIT: i64 = 100;
 
-/// The ARN this deployment issued for the backup `parts` names: its own
-/// region, whatever region the caller wrote.
-pub(crate) fn canonical_backup_arn(
-    parts: &extenddb_storage::util::BackupArnParts<'_>,
-    region: &str,
-) -> String {
-    extenddb_storage::util::backup_arn(region, parts.account_id, parts.table_name, parts.backup_id)
-}
-
-/// The partition check of `backup::backup_arn_member`, after the shape: a
-/// partition other than [`ARN_PARTITION`] is refused with `Invalid Request:
-/// BackupArn is not valid` for an ARN naming the caller's account, which a
-/// restore answers after its `TargetTableName` (measured on DynamoDB in
-/// us-east-1 on 21 Nov 2026 for `aws-cn`).
-///
-/// [`ARN_PARTITION`]: extenddb_storage::util::ARN_PARTITION
-pub(crate) fn check_partition(
-    parts: extenddb_storage::util::BackupArnParts<'_>,
-) -> Result<extenddb_storage::util::BackupArnParts<'_>, DynamoDbError> {
-    if parts.partition != extenddb_storage::util::ARN_PARTITION {
-        return Err(DynamoDbError::ValidationException(
-            BACKUP_ARN_NOT_VALID.to_owned(),
-        ));
-    }
-    Ok(parts)
-}
-
 /// The service's text for each [`extenddb_storage::util::BackupArnError`].
 pub(crate) fn backup_arn_refusal(e: extenddb_storage::util::BackupArnError) -> DynamoDbError {
     use extenddb_storage::util::BackupArnError;
