@@ -392,6 +392,17 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: item and batch requests refuse a table name of a bad length before the lookup
+
+**What changed** (#1127, refs #1056). GetItem, BatchGetItem, BatchWriteItem and TransactWriteItems refuse a table name of a bad length with `ValidationException` and DynamoDB's texts (measured 2026-11-13 to 2026-12-03). 1.1.0 answered `ResourceNotFoundException`, `Requested resource not found`, after the table lookup. On every backend:
+
+- A name outside the deployment's `[limits]` bounds, 3 and 255 characters by default, gets the length clause at `tableName` in GetItem. BatchGetItem and BatchWriteItem give the map-key sentence at `requestItems`. TransactWriteItems lists the length clause of each such action at `transactItems.<n>.member.<op>.tableName`.
+- A name over 1024 characters gets `Value at '<member>' failed to satisfy constraint: Member must have length less than or equal to 1024`, with no value quoted, at `TableName`, `RequestItems.<key>` or `TransactItems.<n>.member.<Op>.TableName`. BatchWriteItem gives the map-key sentence with the list `[Member must have length less than or equal to 1024, Member must have length greater than or equal to 1]`. PutItem gives this answer too, where 1.1.0 gave the 255 clause. A deployment whose `max_table_name_length` is above 1024 takes that maximum as the bound.
+- An empty name in GetItem and PutItem gets `1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length greater than or equal to 1`. An empty DescribeTable name gets the length clause and the pattern clause in one message, before authorization.
+- TransactWriteItems checks the names after the `ClientRequestToken` and ahead of the check that each action holds one operation, and ahead of the attribute name sizes. The token comes ahead of that check too. BatchWriteItem checks the keys ahead of a WriteRequest that holds no request, the attribute name sizes and the numbers. 1.1.0 answered those other faults.
+
+**Who is affected.** Clients that match `ResourceNotFoundException` for such a name, or the texts that 1.1.0 gave to the requests above. No catalog migration or configuration change is required. After a rollback to 1.1.0 the earlier answers return.
+
 ### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
 
 **What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.
