@@ -93,23 +93,56 @@ pub fn validate_table_name_chars(name: &str) -> Result<(), DynamoDbError> {
 pub fn validate_name_member(
     value: &str,
     path: &str,
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    validate_name_members(&[(value, path)], bounds)
+}
+
+/// The count of failed constraints after which DynamoDB checks no more
+/// members. It lists every clause of the member that reaches the count, so an
+/// answer that reaches it lists 10 or 11 clauses, and its count says the
+/// same. Measured in us-east-1 on 2026-12-03 with the index names of the
+/// override lists of a RestoreTableFromBackup: 100 and 5000 bad names in each
+/// list got 10 clauses, six names that fail both constraints got the 10
+/// clauses of the first five, 3 bad names in the LSI list and 100 in the GSI
+/// list got the 3 and the first 7, and nine names that fail one constraint
+/// before a name that fails both got 11, in one list and across the two
+/// lists. The engine's PartiQL request checks list at most 10 clauses,
+/// `MAX_PARTS` in `crates/engine/src/partiql/request_checks.rs`.
+const CLAUSE_LIMIT: usize = 10;
+
+/// [`validate_name_member`] on several `(value, path)` members, answered in
+/// one message that lists each member's clauses in the order of `members`, up
+/// to the member that brings the count to 10 (`CLAUSE_LIMIT`).
+///
+/// # Errors
+///
+/// `ValidationException` with one clause per failed constraint.
+pub fn validate_name_members<P: AsRef<str>>(
+    members: &[(&str, P)],
     (min, max): (usize, usize),
 ) -> Result<(), DynamoDbError> {
-    let length = value.chars().count();
     let too_short = format!("Member must have length greater than or equal to {min}");
     let too_long = format!("Member must have length less than or equal to {max}");
     let mut failed = Vec::new();
-    if length < min {
-        failed.push((value, path, too_short.as_str()));
-    } else if length > max {
-        failed.push((value, path, too_long.as_str()));
-    }
-    if validate_table_name_chars(value).is_err() {
-        failed.push((
-            value,
-            path,
-            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
-        ));
+    for (value, path) in members {
+        if failed.len() >= CLAUSE_LIMIT {
+            break;
+        }
+        let (value, path) = (*value, path.as_ref());
+        let length = value.chars().count();
+        if length < min {
+            failed.push((value, path, too_short.as_str()));
+        } else if length > max {
+            failed.push((value, path, too_long.as_str()));
+        }
+        if validate_table_name_chars(value).is_err() {
+            failed.push((
+                value,
+                path,
+                "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+            ));
+        }
     }
     if failed.is_empty() {
         return Ok(());
@@ -134,8 +167,11 @@ pub fn validate_name_member(
 ///
 /// `ValidationException` from [`validate_name_member`].
 pub fn validate_index_name(name: &str, location: &str) -> Result<(), DynamoDbError> {
-    validate_name_member(name, location, (3, 255))
+    validate_name_member(name, location, INDEX_NAME_BOUNDS)
 }
+
+/// The length bounds of an index name, in characters.
+pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 
 #[cfg(test)]
 mod index_name_tests;
