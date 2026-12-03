@@ -414,15 +414,23 @@ stay at the high-water mark the allocator reached. So the segments grow with
 the number of accounts that sent a request in the last day. They also grow with
 the seconds and minutes in which each of those accounts was active. Below one
 request a second per operation, they grow with the request rate. Above it, and
-with the table count or uptime, they do not grow. With
-`throttling_enabled = true` the throttle manager keeps a read and a write token
-bucket for each distinct value of the first attribute in the `Key` or `Item`
-of a GetItem, PutItem, UpdateItem or DeleteItem. That attribute comes first in
-name order, or in the request's order on a build with the MongoDB backend. So
-it can be the sort key, and on a PutItem it can be any attribute of the `Item`.
-A first value that is a map, a list, a set, a BOOL or a NULL keys its buckets
-on the empty string. It never drops a bucket. Resident memory then grows
-with the number of distinct values those requests carry.
+with the table count or uptime, they do not grow.
+
+With `throttling_enabled = true` the throttle manager keeps a read and a write
+token bucket for each account, table name and first value. The first value is
+the value of the first attribute in the `Key` or `Item` of a GetItem, PutItem,
+UpdateItem or DeleteItem. That attribute comes first in name order, or in the
+request's order on a build with the MongoDB backend. So it can be the sort
+key, and on a PutItem it can be any attribute of the `Item`. The pair keeps
+the text of the value and drops its type, so `{"N": "5"}` and `{"S": "5"}`
+share a pair. A first value that is a map, a list, a set, a BOOL or a NULL
+keys its buckets on the empty string. An `S` of `""` keys them there too.
+
+The table name is the `TableName` string as the request sends it. So a table
+ARN and the bare name of the same table key two pairs. The throttle manager
+adds a pair before dispatch, so a request that the engine then refuses still
+adds one. It never drops a bucket. Resident memory then grows with the number
+of accounts, table names and values those requests carry.
 
 Every release through 1.0.0 kept one latency segment record per request that
 reaches dispatch in memory for 24 hours. The upgrade manual's
