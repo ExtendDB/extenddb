@@ -1347,6 +1347,40 @@ def test_transact_write_items_total_counts_its_index_units(dynamodb_client, gtab
     ]
 
 
+def test_transact_write_items_members_that_write_no_index_entry_report_no_index_units(
+    dynamodb_client, gtable
+):
+    """A Put of an item outside the sparse index, a ConditionCheck and a Delete
+    of a missing item write nothing to `gsi`, so the total is the table's."""
+    checked = put(dynamodb_client, gtable, "ct19")
+    run = key("ct19-new")
+    try:
+        resp = dynamodb_client.transact_write_items(
+            TransactItems=[
+                {
+                    "Put": {
+                        "TableName": gtable,
+                        "Item": {"pk": {"S": run}, "sk": {"S": "b"}, "a": {"N": "1"}},
+                    }
+                },
+                {
+                    "ConditionCheck": {
+                        "TableName": gtable,
+                        "Key": {"pk": {"S": checked}, "sk": {"S": "b"}},
+                        "ConditionExpression": "attribute_exists(pk)",
+                    }
+                },
+                {"Delete": {"TableName": gtable, "Key": {"pk": {"S": f"{run}-gone"}, "sk": {"S": "b"}}}},
+            ],
+            ReturnConsumedCapacity="INDEXES",
+        )
+        (capacity,) = resp["ConsumedCapacity"]
+        assert "GlobalSecondaryIndexes" not in capacity
+        assert capacity["CapacityUnits"] == capacity["Table"]["CapacityUnits"]
+    finally:
+        dynamodb_client.delete_item(TableName=gtable, Key={"pk": {"S": run}, "sk": {"S": "b"}})
+
+
 # --- a member with a call an update cannot make ---------------------------------
 # A SET value that calls a condition function or a function the service does
 # not know fails the request with the member's position, at its place among

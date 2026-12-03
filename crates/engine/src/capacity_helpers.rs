@@ -406,6 +406,37 @@ pub fn transact_read_capacity<'a>(
 /// Write units per index name.
 pub type IndexUnits = std::collections::HashMap<String, f64>;
 
+/// Sum the index write units of a transaction's members per table.
+///
+/// Each member is `(table name, table metadata, old image, new image)`; a
+/// member that wrote nothing (a `ConditionCheck`, a `Delete` of a missing item)
+/// has no image and adds nothing.
+#[must_use]
+pub fn transact_index_units<'a>(
+    members: impl Iterator<
+        Item = (
+            &'a str,
+            &'a TableKeyInfo,
+            Option<&'a Item>,
+            Option<&'a Item>,
+        ),
+    >,
+) -> std::collections::HashMap<&'a str, (IndexUnits, IndexUnits)> {
+    let mut per_table: std::collections::HashMap<&str, (IndexUnits, IndexUnits)> =
+        std::collections::HashMap::new();
+    for (table, key_info, old, new) in members {
+        let (gsi, lsi) = index_write_units(old, new, false, key_info);
+        let (table_gsi, table_lsi) = per_table.entry(table).or_default();
+        for (name, cu) in gsi {
+            *table_gsi.entry(name).or_default() += cu;
+        }
+        for (name, cu) in lsi {
+            *table_lsi.entry(name).or_default() += cu;
+        }
+    }
+    per_table
+}
+
 /// Build a `Vec<ConsumedCapacity>` for `TransactWriteItems`, or `None` if not requested.
 ///
 /// Transactions differ from single-item/batch writes: real DynamoDB emits the
@@ -500,6 +531,86 @@ mod tests {
             item.insert("gsi_pk".to_owned(), AttributeValue::S(value.to_owned()));
         }
         item
+    }
+
+    fn index(
+        name: &str,
+        kind: extenddb_core::types::IndexType,
+        attr: &str,
+    ) -> extenddb_core::types::IndexInfo {
+        extenddb_core::types::IndexInfo {
+            index_name: name.to_owned(),
+            index_id: format!("id-{name}"),
+            index_type: kind,
+            key_schema: vec![key(attr)],
+            projection: keys_only(),
+        }
+    }
+
+    fn indexed_table(name: &str) -> TableKeyInfo {
+        let mut info = TableKeyInfo {
+            table_name: name.to_owned(),
+            account_id: "123456789012".to_owned(),
+            table_id: format!("id-{name}"),
+            key_schema: vec![key("pk")],
+            base_key_schema: vec![key("pk")],
+            attribute_definitions: vec![],
+            has_lsi: true,
+            global_secondary_indexes: vec![],
+            local_secondary_indexes: vec![],
+            stream_specification: None,
+            vector_indexes: vec![],
+        };
+        info.global_secondary_indexes.push(index(
+            "gsi",
+            extenddb_core::types::IndexType::Gsi,
+            "gsi_pk",
+        ));
+        info.local_secondary_indexes.push(index(
+            "lsi",
+            extenddb_core::types::IndexType::Lsi,
+            "lsi_pk",
+        ));
+        info
+    }
+
+    /// A transaction sums its members' index units per table and index: an
+    /// entry changing key costs a delete and an insert, a member that wrote
+    /// nothing (`ConditionCheck`, `Delete` of a missing item) costs nothing,
+    /// and a second table keeps its own totals.
+    #[test]
+    fn a_transaction_sums_index_units_per_table() {
+        let t1 = indexed_table("t1");
+        let t2 = indexed_table("t2");
+        let old = item("a", Some("old"));
+        let new = item("a", Some("new"));
+        let mut both = item("b", Some("x"));
+        both.insert("lsi_pk".to_owned(), AttributeValue::S("l".to_owned()));
+        let units = transact_index_units(
+            [
+                ("t1", &t1, Some(&old), Some(&new)), // key change: 2
+                ("t1", &t1, None, Some(&both)),      // enters gsi and lsi: 1 and 1
+                ("t1", &t1, None, None),             // ConditionCheck or Delete of a miss
+                ("t1", &t1, Some(&both), None),      // leaves gsi and lsi: 1 and 1
+                ("t2", &t2, Some(&new), None),       // leaves gsi: 1
+            ]
+            .into_iter(),
+        );
+        assert_eq!(units["t1"].0["gsi"], 4.0);
+        assert_eq!(units["t1"].1["lsi"], 2.0);
+        assert_eq!(units["t2"].0["gsi"], 1.0);
+        assert!(units["t2"].1.is_empty());
+        assert!(transact_index_units(std::iter::empty()).is_empty());
+    }
+
+    /// An Update that leaves the index key and the projected entry alone is
+    /// free, as it is for a single-item write.
+    #[test]
+    fn a_transaction_member_that_leaves_its_index_entry_alone_costs_nothing() {
+        let t = indexed_table("t");
+        let same = item("a", Some("k"));
+        let units = transact_index_units([("t", &t, Some(&same), Some(&same))].into_iter());
+        assert!(units["t"].0.is_empty() && units["t"].1.is_empty());
     }
 
     fn keys_only() -> Projection {

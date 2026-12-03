@@ -265,27 +265,15 @@ pub async fn handle_transact_write_items(
 
     // Each member's index writes are rated as a single-item write rates them,
     // from the member's old and new image, and added to the table's units.
-    let mut per_table_indexes: HashMap<
-        &str,
-        (capacity_helpers::IndexUnits, capacity_helpers::IndexUnits),
-    > = HashMap::new();
-    if input.return_consumed_capacity != extenddb_core::types::ReturnConsumedCapacity::None {
-        for (op, (old, new)) in prepared.iter().zip(&images) {
-            let (g, l) = capacity_helpers::index_write_units(
-                old.as_ref(),
-                new.as_ref(),
-                false,
-                op.key_info(),
-            );
-            let (tg, tl) = per_table_indexes.entry(op.table_name()).or_default();
-            for (name, cu) in g {
-                *tg.entry(name).or_default() += cu;
-            }
-            for (name, cu) in l {
-                *tl.entry(name).or_default() += cu;
-            }
-        }
-    }
+    debug_assert_eq!(images.len(), prepared.len(), "one image pair per member");
+    let mut per_table_indexes =
+        if input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None {
+            HashMap::new()
+        } else {
+            capacity_helpers::transact_index_units(prepared.iter().zip(&images).map(
+                |(op, (old, new))| (op.table_name(), op.key_info(), old.as_ref(), new.as_ref()),
+            ))
+        };
     let consumed_capacity = capacity_helpers::transact_write_capacity(
         input.return_consumed_capacity,
         per_table_wcu.iter().map(|(t, cu)| {
