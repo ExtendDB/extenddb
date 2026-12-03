@@ -4854,8 +4854,9 @@ fn throughput_override_under_pay_per_request_is_refused() {
 /// clauses (each throughput member below 1, the billing mode's enum, the
 /// name's pattern), then the `BackupArn`'s id, then the PROVISIONED rule.
 /// Measured on DynamoDB in us-east-1 on 21 Nov 2026; the
-/// `{0, 0}` row on 13 and 14 Nov 2026 (#1048). Only the type of a
-/// `SerializationException` is checked (#1012).
+/// `{0, 0}` row on 13 and 14 Nov 2026 (#1048); a `KeySchema` object and a
+/// `Projection` list inside a GSI override entry on 3 Dec 2026. Only the
+/// type of a `SerializationException` is checked (#1012).
 #[tokio::test]
 async fn a_restore_checks_its_members_in_the_services_order() {
     let at = |value: &str, path: &str, c: &str| {
@@ -4914,6 +4915,12 @@ async fn a_restore_checks_its_members_in_the_services_order() {
         { "ReadCapacityUnits": "x", "WriteCapacityUnits": 1 } });
     let enabled = json!({ "SSESpecificationOverride": { "Enabled": "x" } });
     let pto_list = json!({ "ProvisionedThroughputOverride": [0, 1] });
+    let key_schema_object = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "gsi",
+        "KeySchema": { "AttributeName": "pk", "KeyType": "HASH" },
+        "Projection": { "ProjectionType": "ALL" } }] });
+    let projection_list = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "gsi",
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "Projection": ["ALL"] }] });
     // (BackupArn, TargetTableName, overrides, answer); a null member stands
     // for an absent one.
     let rows: Vec<(Value, Value, Value, String)> = vec![
@@ -4964,6 +4971,9 @@ async fn a_restore_checks_its_members_in_the_services_order() {
         (json!(bad_id), ok.clone(), read_string, ser.clone()),
         (json!("x"), short.clone(), enabled, ser.clone()),
         (json!(own), ok.clone(), pto_list, ser.clone()),
+        // A list or an object of the other compound kind inside an entry.
+        (json!("x"), short.clone(), key_schema_object, ser.clone()),
+        (json!(own), spaced.clone(), projection_list, ser.clone()),
     ];
     for (backup_arn, target, overrides, expected) in rows {
         let mut body = overrides.clone();

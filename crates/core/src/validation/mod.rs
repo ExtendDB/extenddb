@@ -2666,6 +2666,38 @@ fn validate_unique_index_names(input: &CreateTableInput) -> Result<(), DynamoDbE
 #[cfg(test)]
 mod tests {
 
+    /// The clauses of `earlier` come first, in one message with the name's,
+    /// and alone when the name passes: RestoreTableFromBackup with a
+    /// `BillingModeOverride` of `PAY` (measured on DynamoDB in us-east-1 on
+    /// 21 Nov and 3 Dec 2026).
+    #[test]
+    fn the_clauses_of_earlier_members_come_before_the_names() {
+        use super::{DynamoDbError, validate_name_member_after};
+        let modes = "Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]";
+        let mode = ("PAY", "billingModeOverride", modes);
+        let at = |(value, path, constraint): (&str, &str, &str)| {
+            format!("Value '{value}' at '{path}' failed to satisfy constraint: {constraint}")
+        };
+        let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+        let name = ("a b", "targetTableName", pattern);
+        let rows = [
+            (
+                "a b",
+                format!("2 validation errors detected: {}; {}", at(mode), at(name)),
+            ),
+            (
+                "Music",
+                format!("1 validation error detected: {}", at(mode)),
+            ),
+        ];
+        for (target, expected) in rows {
+            match validate_name_member_after(target, "targetTableName", (3, 255), &[mode]) {
+                Err(DynamoDbError::ValidationException(m)) => assert_eq!(m, expected, "{target}"),
+                other => panic!("{target}: {other:?}"),
+            }
+        }
+    }
+
     /// A create arriving by UpdateTable gets the same rules as one arriving by
     /// CreateTable, including the field name in the message path.
     #[test]

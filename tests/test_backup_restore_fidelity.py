@@ -2405,6 +2405,47 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             ("RestoreTableFromBackup",
              {"BackupArn": missing.rsplit("/", 1)[0] + "/bad", "TargetTableName": "ab"}, length),
         ]
+        # The restore's order: a list or an object of the other compound kind
+        # inside an override entry, then the shape of the BackupArn, then one
+        # message with the override values and the name (WriteCapacityUnits
+        # first), then the backup id, then the PROVISIONED rule (measured on
+        # 3 Dec 2026).
+        units = "Member must have value greater than or equal to 1"
+        pto = "provisionedThroughputOverride"
+        rcu = constraint.format(v="0", path=f"{pto}.readCapacityUnits", c=units)
+        wcu = constraint.format(v="0", path=f"{pto}.writeCapacityUnits", c=units)
+        mode = constraint.format(
+            v="PAY", path="billingModeOverride",
+            c="Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]")
+        spaced = constraint.format(v="a b", path="targetTableName", c=pattern)
+        values = {"BillingModeOverride": "PAY",
+                  "ProvisionedThroughputOverride": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 1}}
+        bad_id = missing.rsplit("/", 1)[0] + "/bad"
+        entry = {"IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+                 "Projection": {"ProjectionType": "ALL"}}
+        refused = ("ValidationException", "Invalid Request: BackupArn is not valid")
+        cases += [
+            ("RestoreTableFromBackup",
+             {"BackupArn": "x", "TargetTableName": "ab", "GlobalSecondaryIndexOverride":
+              [dict(entry, KeySchema={"AttributeName": "k", "KeyType": "HASH"})]}, serialization),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing, "TargetTableName": "a b",
+              "GlobalSecondaryIndexOverride": [dict(entry, Projection=["ALL"])]}, serialization),
+            ("RestoreTableFromBackup", {"BackupArn": "x", "TargetTableName": "a b", **values},
+             ("ValidationException", invalid_arn)),
+            ("RestoreTableFromBackup", {"BackupArn": missing, "TargetTableName": "a b", **values},
+             ("ValidationException", f"3 validation errors detected: {rcu}; {mode}; {spaced}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": missing, "TargetTableName": restored,
+              "ProvisionedThroughputOverride": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}},
+             ("ValidationException", f"2 validation errors detected: {wcu}; {rcu}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": bad_id, "TargetTableName": restored, "BillingModeOverride": "PAY"},
+             ("ValidationException", f"1 validation error detected: {mode}")),
+            ("RestoreTableFromBackup",
+             {"BackupArn": bad_id, "TargetTableName": restored, "BillingModeOverride": "PROVISIONED"},
+             refused),
+        ]
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
