@@ -22,8 +22,14 @@
 //! [`check_transact_count`], so they apply the checks in one order and return
 //! the same text.
 
+use std::collections::HashMap;
+
 use extenddb_core::error::DynamoDbError;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
+
+use crate::query_key_values::reads_as_boolean;
 
 /// Maximum number of keys across all tables in one `BatchGetItem` request,
 /// and the maximum number of tables in its `RequestItems`.
@@ -219,12 +225,14 @@ pub(crate) fn check_batch_counts(
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
 /// handlers run on the parsed request. A body whose top-level container is
 /// missing or not the expected type is left to the handler, which rejects it
-/// when it parses the request. Any other operation passes.
+/// when it parses the request. A batch outside its counts that holds a value
+/// of another JSON type gets a `SerializationException` instead, as
+/// `type_fault` says. Any other operation passes.
 ///
 /// # Errors
 ///
 /// Returns the `ValidationException` the operation's handler returns for the
-/// same request.
+/// same request, or the `SerializationException` of `type_fault`.
 pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
     match operation {
         "TransactGetItems" | "TransactWriteItems" => {
@@ -253,12 +261,120 @@ pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), Dy
                         )
                     })
                     .collect();
-                check_batch_counts(operation, &tables)?;
+                check_batch_counts(operation, &tables)
+                    .map_err(|count| type_fault(operation, body).unwrap_or(count))?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// The JSON a member of a batch request takes, for [`other_type`].
+enum Member {
+    /// A string.
+    Text,
+    /// A boolean.
+    Flag,
+    /// An array of the inner member.
+    List(&'static Member),
+    /// An object whose every value is the inner member.
+    Map(&'static Member),
+    /// An object with these members. Any other member is not read.
+    Struct(&'static [(&'static str, Member)]),
+}
+
+static ATTRIBUTE_VALUE: Member = Member::Struct(&[
+    ("S", Member::Text),
+    ("N", Member::Text),
+    ("B", Member::Text),
+    ("SS", Member::List(&Member::Text)),
+    ("NS", Member::List(&Member::Text)),
+    ("BS", Member::List(&Member::Text)),
+    ("M", Member::Map(&ATTRIBUTE_VALUE)),
+    ("L", Member::List(&ATTRIBUTE_VALUE)),
+    ("NULL", Member::Flag),
+    ("BOOL", Member::Flag),
+]);
+
+static BATCH_GET: Member = Member::Struct(&[
+    (
+        "RequestItems",
+        Member::Map(&Member::Struct(&[
+            ("Keys", Member::List(&Member::Map(&ATTRIBUTE_VALUE))),
+            ("ConsistentRead", Member::Flag),
+            ("ProjectionExpression", Member::Text),
+            ("ExpressionAttributeNames", Member::Map(&Member::Text)),
+            ("AttributesToGet", Member::List(&Member::Text)),
+        ])),
+    ),
+    ("ReturnConsumedCapacity", Member::Text),
+]);
+
+static BATCH_WRITE: Member = Member::Struct(&[
+    (
+        "RequestItems",
+        Member::Map(&Member::List(&Member::Struct(&[
+            (
+                "PutRequest",
+                Member::Struct(&[("Item", Member::Map(&ATTRIBUTE_VALUE))]),
+            ),
+            (
+                "DeleteRequest",
+                Member::Struct(&[("Key", Member::Map(&ATTRIBUTE_VALUE))]),
+            ),
+        ]))),
+    ),
+    ("ReturnConsumedCapacity", Member::Text),
+    ("ReturnItemCollectionMetrics", Member::Text),
+]);
+
+/// serde's error for the first value in `value` of another JSON type than
+/// `member`. A null is an absent member, and a string that
+/// [`reads_as_boolean`] is a boolean.
+fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
+    match (member, value) {
+        (_, Value::Null) | (Member::Text, Value::String(_)) | (Member::Flag, Value::Bool(_)) => {
+            None
+        }
+        (Member::Flag, Value::String(text)) if reads_as_boolean(text) => None,
+        (Member::List(inner), Value::Array(values)) => {
+            values.iter().find_map(|v| other_type(v, inner))
+        }
+        (Member::Map(inner), Value::Object(entries)) => {
+            entries.values().find_map(|v| other_type(v, inner))
+        }
+        (Member::Struct(members), Value::Object(entries)) => members
+            .iter()
+            .find_map(|(name, inner)| other_type(entries.get(*name)?, inner)),
+        (Member::Text, _) => String::deserialize(value).err(),
+        (Member::Flag, _) => bool::deserialize(value).err(),
+        (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value).err(),
+        (Member::Map(_) | Member::Struct(_), _) => {
+            HashMap::<String, IgnoredAny>::deserialize(value).err()
+        }
+    }
+}
+
+/// The `SerializationException` for a batch body that holds a value of
+/// another JSON type than its member's, in any table. The service answers
+/// that ahead of the counts, whatever faults the other tables hold (measured
+/// 2026-11-20, 2026-11-21 and 2026-12-02). It reads a null as an absent
+/// member, a string where a boolean goes as a boolean when
+/// [`reads_as_boolean`] says so, and no member that the request does not
+/// name. Each of these keeps the count clause: measured 2026-11-20,
+/// 2026-11-21 and 2026-12-02, and 2026-11-25 for `"TRUE"`, `"True"`, `"1"`,
+/// `"yes"`, `"FALSE"` and `"0"`.
+fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
+    let request = if operation == "BatchGetItem" {
+        &BATCH_GET
+    } else {
+        &BATCH_WRITE
+    };
+    match crate::deserialize_error(other_type(body, request)?) {
+        fault @ DynamoDbError::SerializationException(_) => Some(fault),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -492,24 +608,131 @@ mod tests {
     }
 
     #[test]
-    fn malformed_entries_count_as_tables_only() {
-        // A table entry of the wrong shape is left to the handler, but it still
-        // counts towards the number of tables.
-        assert!(
-            check_request_item_counts("BatchWriteItem", &json!({"RequestItems": {"a": 1}})).is_ok()
-        );
-        assert!(
-            check_request_item_counts("BatchGetItem", &json!({"RequestItems": {"a": {}}})).is_ok()
-        );
-        let map: serde_json::Map<String, Value> =
-            names(101).into_iter().map(|t| (t, json!({}))).collect();
-        assert!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &json!({ "RequestItems": map })
+    fn malformed_entries_in_order() {
+        // Measured 2026-11-20 and 2026-11-21, 2026-11-25 for rows 17 and 18,
+        // and 2026-12-02 for rows 4, 13, 15 and 17 to 37. Rows 0 to 3, 6, 7, 20
+        // and 21 to 36 have the service's error type. Rows 4, 13 to 15 and 37
+        // have its text outside the quoted map. Rows 8 to 10 and 16 to 19 pin
+        // this server's answer, which has the service's type only. Rows 5, 11
+        // and 12 are within the counts, where the check passes. Rows 22 to 31
+        // hold a fault that a typed parse stops at in an earlier table and a
+        // value of another type in a later one, then the two in the other order.
+        let many = names(101);
+        // `n` tables of one item each, with the value of `odd` at its indexes.
+        let body = |op: &str, n: usize, odd: &[(usize, Value)]| {
+            let tables: Vec<(&str, usize)> = many[..n].iter().map(|t| (t.as_str(), 1)).collect();
+            let mut body = if op == "BatchGetItem" {
+                bgi(&tables)
+            } else {
+                bwi(&tables)
+            };
+            for (i, value) in odd {
+                body["RequestItems"][many[*i].as_str()] = value.clone();
+            }
+            body
+        };
+        let count = |limit: usize| {
+            format!(
+                "Value at 'RequestItems' failed to satisfy constraint: Member must have length less than or equal to {limit}"
+            )
+        };
+        let one = |c: String| format!("1 validation error detected: {c}");
+        // The `BatchWriteItem` table count clause, which quotes the 26 tables.
+        let map: Vec<String> = many[..26]
+            .iter()
+            .map(|t| format!("{t}=[WriteRequest]"))
+            .collect();
+        let quoted = || {
+            one(format!(
+                "Value '{{{}}}' at 'requestItems' failed to satisfy constraint: Member must have length less than or equal to 25",
+                map.join(", ")
             ))
-            .ends_with("Member must have length less than or equal to 100")
-        );
+        };
+        // A write list of one put whose attribute `x` is `v`.
+        let put_x = |v: Value| json!([{"PutRequest": {"Item": {"pk": {"S": "a"}, "x": v}}}]);
+        // A get of one key with the `ConsistentRead` string `v`.
+        let read = |v: &str| json!({"Keys": [{"pk": {"S": "a"}}], "ConsistentRead": v});
+        // Faults that a typed parse stops at, and a value of another type.
+        let null_keys = || json!({"Keys": null});
+        let null_s = || put_x(json!({"S": null}));
+        let bool_text = || put_x(json!({"BOOL": "true"}));
+        let empty_value = || put_x(json!({}));
+        let num = || json!(1);
+        let ser = || "SerializationException".to_owned();
+        let ok = || "Ok".to_owned();
+        let (bw, bg) = ("BatchWriteItem", "BatchGetItem");
+        let cases = [
+            (bw, 26, vec![(5, json!(1))], ser()),
+            (bw, 26, vec![(5, json!(1)), (9, json!([]))], ser()),
+            (bw, 26, vec![(5, json!({}))], ser()),
+            (bw, 26, vec![(5, json!([1]))], ser()),
+            (bw, 26, vec![(5, json!([{}]))], quoted()),
+            (bw, 2, vec![(1, json!(1))], ok()),
+            (bg, 101, vec![(5, json!(1))], ser()),
+            (bg, 101, vec![(5, json!({"Keys": 1}))], ser()),
+            (bg, 101, vec![(5, json!({}))], one(count(100))),
+            (bg, 101, vec![(5, json!({"Keys": null}))], one(count(100))),
+            (
+                bg,
+                101,
+                vec![(5, json!({})), (9, json!({"Keys": []}))],
+                format!(
+                    "2 validation errors detected: {}; Value at 'RequestItems.t009.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1",
+                    count(100)
+                ),
+            ),
+            (bg, 2, vec![(1, json!({}))], ok()),
+            (bg, 2, vec![(1, json!(1))], ok()),
+            (bw, 26, vec![(5, put_x(json!({"S": null})))], quoted()),
+            (bw, 26, vec![(5, put_x(json!({"X": "a"})))], quoted()),
+            (bw, 26, vec![(5, put_x(json!({"BOOL": "true"})))], quoted()),
+            (bg, 101, vec![(5, read("true"))], one(count(100))),
+            (bg, 101, vec![(5, read("TRUE"))], one(count(100))),
+            (bg, 101, vec![(5, read("1"))], one(count(100))),
+            (bg, 101, vec![(5, read("false"))], one(count(100))),
+            (bg, 101, vec![(5, read("x"))], ser()),
+            (
+                bg,
+                101,
+                vec![(5, json!({"Keys": 1, "ConsistentRead": "true"}))],
+                ser(),
+            ),
+            (bg, 101, vec![(0, read("true")), (5, num())], ser()),
+            (bg, 101, vec![(0, num()), (5, read("true"))], ser()),
+            (bg, 101, vec![(0, null_keys()), (5, num())], ser()),
+            (bg, 101, vec![(0, num()), (5, null_keys())], ser()),
+            (bw, 26, vec![(0, null_s()), (5, num())], ser()),
+            (bw, 26, vec![(0, num()), (5, null_s())], ser()),
+            (bw, 26, vec![(0, bool_text()), (5, num())], ser()),
+            (bw, 26, vec![(0, num()), (5, bool_text())], ser()),
+            (bw, 26, vec![(0, empty_value()), (5, num())], ser()),
+            (bw, 26, vec![(0, num()), (5, empty_value())], ser()),
+            (
+                bw,
+                26,
+                vec![(0, json!([{"PutRequest": {}}])), (5, num())],
+                ser(),
+            ),
+            (bg, 101, vec![(5, json!([]))], ser()),
+            (bw, 26, vec![(5, json!([[]]))], ser()),
+            (bw, 26, vec![(5, json!([{"PutRequest": []}]))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"S": 1})))], ser()),
+            (bw, 26, vec![(5, empty_value())], quoted()),
+        ];
+        let failed: Vec<String> = cases
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, (op, n, odd, expected))| {
+                let got = match check_request_item_counts(op, &body(op, n, &odd)) {
+                    Ok(()) => ok(),
+                    Err(DynamoDbError::SerializationException(_)) => ser(),
+                    Err(DynamoDbError::ValidationException(m)) => m,
+                    Err(other) => format!("{other:?}"),
+                };
+                (got != expected).then(|| format!("row {row}: {got}"))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
         assert!(check_request_item_counts("TransactWriteItems", &json!({})).is_ok());
         assert!(check_request_item_counts("Query", &transact("TransactGetItems", 101)).is_ok());
     }
