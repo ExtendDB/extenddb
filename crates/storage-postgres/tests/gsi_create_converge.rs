@@ -64,9 +64,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -134,10 +134,12 @@ async fn scratch_with_delay(delay_ms: &str) -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(8)
@@ -147,7 +149,7 @@ async fn scratch_with_delay(delay_ms: &str) -> Scratch {
     // One scratch database stands in for both the catalog and the data database,
     // so every shipped migration from both directories is applied to it.
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -227,10 +229,10 @@ async fn gsi_index_id(db: &PgPool, tid: &str) -> String {
 /// `(pk, g1)` of every base row that carries `g1`, sorted. This is the KEYS_ONLY
 /// projection the index must hold.
 async fn base_projection(db: &PgPool, tid: &str) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = sqlx::query_as(&format!(
+    let mut rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_data->'pk'->>'S', item_data->'g1'->>'S' FROM \"_ddb_{tid}\" \
          WHERE item_data ? 'g1'"
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the base projection");
@@ -240,9 +242,9 @@ async fn base_projection(db: &PgPool, tid: &str) -> Vec<(String, String)> {
 
 /// `(pk, g1)` of every index row, sorted.
 async fn index_rows(db: &PgPool, iid: &str) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = sqlx::query_as(&format!(
+    let mut rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_data->'pk'->>'S', item_data->'g1'->>'S' FROM \"_ddb_{iid}\""
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the index rows");
@@ -370,7 +372,7 @@ async fn run_once(s: &Scratch, iter: usize) -> Result<(), String> {
 
     // Seed the base table directly, so the setup is one statement rather than
     // thousands of writes. No index exists yet, so no maintenance is due.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO \"_ddb_{tid}\" (pk, item_data) \
          SELECT 'k'||g, jsonb_build_object( \
              'pk', jsonb_build_object('S', 'k'||g), \
@@ -378,7 +380,7 @@ async fn run_once(s: &Scratch, iter: usize) -> Result<(), String> {
              'pad', jsonb_build_object('S', repeat('x', 300))) \
          FROM generate_series(0, {}) g",
         SEED_ROWS - 1
-    ))
+    )))
     .execute(&s.db)
     .await
     .map_err(|e| format!("seed: {e}"))?;

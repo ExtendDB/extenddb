@@ -85,10 +85,12 @@ impl Scratch {
             .connect(&format!("{base}/postgres"))
             .await
             .expect("connect to the postgres maintenance database");
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&admin)
-            .await
-            .expect("create the scratch database");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{db_name}\""
+        )))
+        .execute(&admin)
+        .await
+        .expect("create the scratch database");
         let url = format!("{base}/{db_name}");
         let db = PgPoolOptions::new()
             .max_connections(3)
@@ -97,7 +99,7 @@ impl Scratch {
             .expect("connect to the scratch database");
         // One scratch database stands in for both the catalog and the data database.
         for sql in shipped_migrations() {
-            sqlx::raw_sql(&sql)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
                 .execute(&db)
                 .await
                 .expect("apply a shipped migration");
@@ -266,10 +268,10 @@ impl Scratch {
     async fn cleanup(self) {
         drop(self.engine);
         self.db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
             self.db_name
-        ))
+        )))
         .execute(&self.admin)
         .await
         .expect("drop the scratch database");
@@ -334,10 +336,12 @@ async fn the_index_stays_backfilling_from_the_end_of_its_backfill_to_the_flip() 
                 .await
                 .expect("read the index row");
         let rows: Option<i64> = match index_id {
-            Some((id,)) => sqlx::query_scalar(&format!("SELECT count(*) FROM \"_ddb_{id}\""))
-                .fetch_one(&s.db)
-                .await
-                .ok(),
+            Some((id,)) => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM \"_ddb_{id}\""
+            )))
+            .fetch_one(&s.db)
+            .await
+            .ok(),
             None => None,
         };
         if rows == Some(3) {
