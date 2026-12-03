@@ -84,10 +84,11 @@ def test_a_body_with_a_syntax_fault_gets_no_message(
 
 # Rows: the body, and whether the service refuses it before authentication.
 # Each body went to DescribeTable twice with no signature and twice signed for
-# an access key that does not exist, in us-east-1 on 2026-11-20, with the same
-# answer each time. A body refused first gets the SerializationException with
-# no message. Every other body, the empty one included, gets the
-# authentication error.
+# an access key that does not exist, in us-east-1 on 2026-11-20. Each body also
+# went twice signed with the caller's key and a wrong secret: the empty body on
+# 2026-11-20, the others on 2026-12-03. Each request got the same answer both
+# times. A body refused first gets the SerializationException with no message.
+# Every other body, the empty one included, gets the authentication error.
 UNAUTHENTICATED_ROWS = {
     "empty": (b"", False),
     "one-space": (b" ", True),
@@ -98,6 +99,7 @@ UNAUTHENTICATED_ROWS = {
     "byte-order-mark-alone": (b"\xef\xbb\xbf", True),
     "not-json": (b"{not json", True),
     "nul-byte": (b"\x00", True),
+    "empty-object": (b"{}", False),
     "null": (b"null", False),
     "empty-array": (b"[]", False),
     "one-object": (NAMED, False),
@@ -115,6 +117,12 @@ AUTHENTICATION_ERRORS = {
     "unknown-key": (
         "UnrecognizedClientException",
         "The security token included in the request is invalid.",
+    ),
+    "bad-signature": (
+        "InvalidSignatureException",
+        "The request signature we calculated does not match the signature you"
+        " provided. Check your AWS Secret Access Key and signing method. Consult"
+        " the service documentation for details.",
     ),
 }
 
