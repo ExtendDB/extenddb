@@ -25,7 +25,7 @@ the service reads. boto3 encodes a binary value itself, so the bodies go
 out as written.
 
 Dual-target: runs against the service and against extenddb with the same
-assertions.
+assertions, except the last test, which runs against extenddb only.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import uuid
 
 import pytest
 
+from conftest import _is_real_dynamodb
 from raw_signed_request import client_post
 
 MISSING = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
@@ -244,3 +245,30 @@ def test_the_answer_names_what_does_not_decode(dynamodb_client, row, expected):
     assert status == 400, payload
     code = payload.get("__type", "").rsplit("#", 1)[-1]
     assert (code, payload.get("message", payload.get("Message"))) == expected, payload
+
+
+@pytest.mark.skipif(_is_real_dynamodb(), reason="extenddb_only: the stored bytes are not measured")
+def test_update_and_insert_store_y_q_as_ff_f4(dynamodb_client, create_and_cleanup_table,
+                                              unique_table_name):
+    """Y=Q= written with UpdateItem SET and with an ExecuteStatement INSERT
+    reads back as //Q=, the bytes FF F4. On the service, both writes read
+    Y=Q= (ResourceNotFoundException on a table that does not exist, measured
+    2026-12-02), but no table was created there to read the stored bytes
+    back, so this test runs against extenddb only."""
+    create_and_cleanup_table()
+    table = unique_table_name
+    writes = [
+        ("u", "UpdateItem", {"TableName": table, "Key": {"pk": {"S": "u"}},
+                             "UpdateExpression": "SET b = :v",
+                             "ExpressionAttributeValues": {":v": {"B": "Y=Q="}}}),
+        ("i", "ExecuteStatement", {
+            "Statement": f"INSERT INTO \"{table}\" VALUE {{'pk': 'i', 'b': ?}}",
+            "Parameters": [{"B": "Y=Q="}]}),
+    ]
+    for key, operation, body in writes:
+        status, payload = client_post(dynamodb_client, operation, body)
+        assert status == 200, (operation, payload)
+        get = {"TableName": table, "Key": {"pk": {"S": key}}, "ConsistentRead": True}
+        status, payload = client_post(dynamodb_client, "GetItem", get)
+        stored = payload.get("Item", {}).get("b")
+        assert (status, stored) == (200, {"B": "//Q="}), (operation, payload)
