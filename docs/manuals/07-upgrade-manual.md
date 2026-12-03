@@ -392,6 +392,15 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: the console's create forms move, and a user, group, role or inline policy cannot be named `.` or `..`
+
+**What changed** (fixes #845). Two changes:
+
+- The console serves the forms that create a user, a group and a role at `/console/accounts/{id}/new-user`, `/new-group` and `/new-role`. In 1.1.0 they were at `/console/accounts/{id}/users/new`, `/groups/new` and `/roles/new`, which hid the page of a user, group or role named `new`. Those paths now open that principal's page, or answer as for any missing name.
+- The management API and the console refuse `.` and `..` as the name of a user, group, role or inline policy, with 400 (the console shows the error on the form) and the message `<kind>_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..`. A browser resolves such a segment out of a URL, so the console could not open these principals' pages, and the delete button of an inline policy named `..` posted to the delete of the user, group or role that held it. Other names with dots, such as `...` or `a.b`, are accepted as before.
+
+**Who is affected.** Bookmarks or scripts that open or post to the old create-form paths. A deployment that already holds a user, group, role or inline policy named `.` or `..` keeps it, and `extenddb manage`, which sends the raw path, still reads and deletes it. Do not delete an inline policy named `..` from the console in 1.1.0; use `extenddb manage delete-user-policy` (or `delete-group-policy`, `delete-role-policy`). To rename a principal, create it again under another name with its policies, group memberships and access keys, then delete the old one with `extenddb manage delete-user` (or `delete-group`, `delete-role`). No catalog migration or configuration change is required.
+
 ### v1.2.0: on Cassandra, a contended UpdateItem retries over a window that grows to 256 ms
 
 **What changed** (#878). On Cassandra, an UpdateItem that loses its version check to another writer on the same item, or finds the item held by another owner, sleeps a random time and tries again, up to 20 times. In 1.1.0 the sleeps were below a window that grew from 2 ms to 16 ms, 286 ms in all if every window were used. They are now below the window that PutItem and DeleteItem use, 4 ms doubling to 256 ms, 3,836 ms in all. PartiQL `UPDATE` and a TTL table take the same retries. The number of attempts, 21, does not change, and PutItem and DeleteItem, which make 9 attempts, behave as before. Two things change:

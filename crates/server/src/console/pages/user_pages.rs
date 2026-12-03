@@ -21,7 +21,7 @@ use crate::management::CallerIdentity;
 use super::account_scope::{require_account_session, require_user_session};
 use super::{CsrfOnly, SessionData, identity_label, is_admin, op_error_message, require_csrf};
 
-/// GET /console/accounts/{id}/users/new
+/// GET /console/accounts/{id}/new-user
 pub async fn new_user_form(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
@@ -47,7 +47,7 @@ pub async fn new_user_form(
     let content = format!(
         r#"{crumbs}<h1>Create User</h1>
 <div class="card">
-<form method="post" action="/console/accounts/{eid}/users/new">
+<form method="post" action="/console/accounts/{eid}/new-user">
 <label for="user_name">User Name</label>
 <input id="user_name" name="user_name" type="text" required>
 <label for="password">Console Password (optional)</label>
@@ -69,7 +69,7 @@ pub async fn new_user_form(
     .into_response()
 }
 
-/// POST /console/accounts/{id}/users/new
+/// POST /console/accounts/{id}/new-user
 #[derive(Deserialize)]
 pub struct CreateUserForm {
     #[serde(rename = "_csrf", default)]
@@ -96,12 +96,12 @@ pub async fn create_user(
     }
 
     // Validation stays in the server layer.
-    if !crate::management::is_valid_iam_name(&form.user_name) {
+    if !crate::management::is_valid_path_name(&form.user_name) {
         let nav = html::nav_bar(&identity_label(&session.identity));
         let content = format!(
             "<h1>Create User</h1>{}",
             html::alert_error(
-                "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at"
+                "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or .."
             )
         );
         return Html(html::layout_csrf(
