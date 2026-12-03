@@ -306,13 +306,16 @@ async fn an_index_read_after_the_drop_is_table_not_found() {
 }
 
 /// Requests served during the window do not hold off the control plane's
-/// drop. Two sessions read the data table in turn, each in a transaction of
-/// 20 ms, overlapping, so a lock is held at every instant, as a steady stream
-/// of requests holds one. A control-plane pass still drops the table, within
-/// 5 s of the release of the reader that held the window open. A holder that
-/// stays past the recheck still defers the drop
+/// drop. A request starts every 10 ms and reads the data table in a
+/// transaction of 40 ms, so a lock is held at every instant, as a steady
+/// stream of requests holds one, and no transaction lasts to the 50 ms
+/// recheck. A control-plane pass still drops the table, within 5 s of the
+/// release of the reader that held the window open. A holder that stays past
+/// the recheck still defers the drop
 /// (`held_deleting_tables_are_probed_not_waited_on` in `table_snapshot.rs`).
-#[tokio::test]
+/// The requests run on worker threads of their own, so the passes do not
+/// delay them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn served_requests_do_not_hold_off_the_drop() {
     let Some(base) = base_conn() else {
         return skip("served_requests_do_not_hold_off_the_drop");
@@ -349,30 +352,39 @@ async fn served_requests_do_not_hold_off_the_drop() {
     );
 
     let traffic = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(8)
         .connect(&format!("{base}/{}", s.db_name))
         .await
         .expect("a pool for the requests");
-    let session = |offset: u64| {
-        let (pool, read) = (traffic.clone(), read.clone());
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let requests = {
+        let (pool, read, gone) = (traffic.clone(), read.clone(), gone.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(offset)).await;
-            loop {
-                let mut tx = pool.begin().await.expect("a request's transaction");
-                if sqlx::query(sqlx::AssertSqlSafe(read.clone()))
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                {
-                    // The table is gone.
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                tx.commit().await.expect("end the request");
+            let mut ticks = tokio::time::interval(std::time::Duration::from_millis(10));
+            let mut started = Vec::new();
+            while !gone.load(std::sync::atomic::Ordering::Relaxed) {
+                ticks.tick().await;
+                let (pool, read, gone) = (pool.clone(), read.clone(), gone.clone());
+                started.push(tokio::spawn(async move {
+                    let mut tx = pool.begin().await.expect("a request's transaction");
+                    if sqlx::query(sqlx::AssertSqlSafe(read))
+                        .execute(&mut *tx)
+                        .await
+                        .is_err()
+                    {
+                        // The table is gone.
+                        gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    tx.commit().await.expect("end the request");
+                }));
+            }
+            for request in started {
+                request.await.expect("a request");
             }
         })
     };
-    let sessions = [session(0), session(10)];
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     reader.rollback().await.expect("release the reader");
 
@@ -392,9 +404,7 @@ async fn served_requests_do_not_hold_off_the_drop() {
         "dropped {:?} after the reader's release",
         released.elapsed()
     );
-    for session in sessions {
-        session.await.expect("a request session");
-    }
+    requests.await.expect("the requests");
     traffic.close().await;
 
     s.cleanup().await;
