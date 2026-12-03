@@ -4414,6 +4414,10 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("{base}/backup/0179197643143x-73d8d5bc"), NOT_VALID),
         (format!("{base}/backup/{id}\u{0}"), NOT_VALID),
         (format!("{base}/backup/{id}\n\u{7}"), NOT_VALID),
+        // An id of 255 characters is not a backup id, and one of 256 is
+        // structure (measured on 3 Dec 2026 with DescribeBackup).
+        (format!("{base}/backup/{id}{}", "x".repeat(232)), NOT_VALID),
+        (format!("{base}/backup/{id}{}", "x".repeat(233)), INVALID),
         // The account first, whatever the rest of a six-field ARN with a
         // non-empty resource: an empty account, another service, another
         // partition or region, a resource that is not a backup (measured on
@@ -7712,10 +7716,15 @@ async fn list_backups_resumes_after_a_cursor_whose_backup_was_deleted() {
 
 #[tokio::test]
 async fn list_backups_refuses_a_cursor_it_cannot_place() {
-    let fake = fake_with_summaries(vec![summary(1, 1)]);
-    // Well formed, ours, not listed, and its id (one of the two shapes
-    // earlier builds issued: 13 digits with the hex suffix, 13 bare digits)
-    // carries no time: `backup_id_epoch_millis` needs the 14-digit form.
+    // Well formed, ours, not listed, and its id one of the two shapes
+    // earlier builds issued (13 digits with the hex suffix, 13 bare digits):
+    // the service's text for an id it does not issue (measured on DynamoDB in
+    // us-east-1 on 3 Dec 2026). A listed backup's ARN of either shape pages
+    // on.
+    let mut listed = summary(2, 2);
+    listed.backup_arn =
+        format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/1791976431437");
+    let fake = fake_with_summaries(vec![summary(1, 1), listed.clone()]);
     for id in ["1791976431438-73d8d5bc", "1791976431438"] {
         let legacy = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/{id}");
         let msg = validation_message(
@@ -7723,9 +7732,17 @@ async fn list_backups_refuses_a_cursor_it_cannot_place() {
                 .await
                 .unwrap_err(),
         );
-        assert!(msg.contains("ExclusiveStartBackupArn"), "{id}: {msg}");
-        assert!(msg.contains("carries no creation time"), "{id}: {msg}");
+        assert_eq!(
+            msg, "Invalid Request: The supplied ExclusiveStartBackupArn is not a valid backup arn",
+            "{id}"
+        );
     }
+    list(
+        &fake,
+        json!({ "ExclusiveStartBackupArn": listed.backup_arn }),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         validation_message(
@@ -7780,6 +7797,8 @@ async fn list_backups_cursor_must_match_the_account_region_and_table() {
         format!("{ok}\n"),
         id_is("01791976431438-73D8D5BC"),
         short.backup_arn.clone(),
+        // A segment of 255 characters (3 Dec 2026).
+        table_is(&"t".repeat(255)),
     ];
     for page in pages {
         let body = json!({ "ExclusiveStartBackupArn": page });
@@ -7798,7 +7817,8 @@ async fn list_backups_cursor_must_match_the_account_region_and_table() {
         (ok[..37].to_owned(), IBA),
         (format!("{ok}{}", "x".repeat(950)), MAX),
         (table_is(&"x".repeat(1000)), MAX),
-        (format!("{ok}{}", "x".repeat(1024 - ok.len())), NOT_BACKUP),
+        // An id of 954 characters (3 Dec 2026).
+        (format!("{ok}{}", "x".repeat(1024 - ok.len())), IBA),
         // 2. The structure.
         (format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}"), IBA),
         (ok.replace(&format!("/backup/{id}"), ""), IBA),
@@ -7820,6 +7840,10 @@ async fn list_backups_cursor_must_match_the_account_region_and_table() {
         (table_is("Mu\u{0}sic"), IBA),
         (table_is("Mu\u{1}sic"), IBA),
         (table_is("Mu sic").replace(ACCOUNT, OTHER), IBA),
+        // An id of 256 characters is structure, one of 255 is not a backup
+        // id (3 Dec 2026).
+        (id_is(&format!("{id}{}", "x".repeat(233))), IBA),
+        (id_is(&format!("{id}{}", "x".repeat(232))), NOT_BACKUP),
         // 3. A backup ARN: the partition, the service, the region's shape,
         // an account that is not empty and the id.
         (ok.replace("arn:aws:", "arn:aws-cn:"), NOT_BACKUP),
@@ -7829,6 +7853,13 @@ async fn list_backups_cursor_must_match_the_account_region_and_table() {
         (region_is("us/east-1"), NOT_BACKUP),
         (region_is(".."), NOT_BACKUP),
         (region_is("us-east-1/.."), NOT_BACKUP),
+        // A region outside `[a-zA-Z0-9-]` without a slash or `..`, and an
+        // id of 13 digits with or without the hex suffix (3 Dec 2026).
+        (region_is("us_east_1"), NOT_BACKUP),
+        (region_is("us.east-1"), NOT_BACKUP),
+        (region_is("us-east-1\u{0}"), NOT_BACKUP),
+        (id_is("0179197643143"), NOT_BACKUP),
+        (id_is("0179197643143-73d8d5bc"), NOT_BACKUP),
         (account_is(""), NOT_BACKUP),
         (id_is("abc"), NOT_BACKUP),
         (id_is("bad-id"), NOT_BACKUP),
@@ -7884,6 +7915,28 @@ async fn list_backups_cursor_must_match_the_account_region_and_table() {
             .map_err(validation_message);
         let expected = expected.replace("{value}", &cursor);
         assert_eq!(answer, Err(expected), "{cursor:?} {table:?}");
+    }
+    // Another region's cursor of another account or table is refused after
+    // a time range whose lower bound is above its upper (3 Dec 2026; the
+    // service's text has a prefix, #<TIME-RANGE-PREFIX>).
+    for (cursor, table) in [
+        (region_is(WEST).replace(ACCOUNT, OTHER), None),
+        (region_is(WEST), Some("Other")),
+    ] {
+        let mut body = json!({ "ExclusiveStartBackupArn": cursor,
+            "TimeRangeLowerBound": 2_000_000_000, "TimeRangeUpperBound": 1_000_000_000 });
+        if let Some(table) = table {
+            body["TableName"] = json!(table);
+        }
+        let answer = list(&fake, body)
+            .await
+            .map(drop)
+            .map_err(validation_message);
+        assert_eq!(
+            answer,
+            Err("Time range lower bound must be less than or equal to upper bound".to_owned()),
+            "{cursor:?}"
+        );
     }
     // Another table's cursor without TableName is fine (the listing is the
     // account's), and a trailing newline is trimmed.

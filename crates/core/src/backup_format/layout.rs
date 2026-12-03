@@ -324,8 +324,10 @@ pub fn check_backup_arn(arn: &str) -> Result<BackupArnParts<'_>, BackupArnError>
 }
 
 /// The structure checks of [`check_backup_arn`] on an ARN already trimmed,
-/// returning the fields, the name and the id. The service, region, account
-/// and id are left to the caller.
+/// returning the fields, the name and the id. The id has 3 to 255
+/// characters: the service answers a longer one as structure (measured on
+/// DynamoDB in us-east-1 on 25 Nov and 3 Dec 2026). The service, region,
+/// account and the id's shape are left to the caller.
 ///
 /// # Errors
 ///
@@ -351,7 +353,7 @@ pub fn split_backup_arn(
     // name this parser accepts.
     if table_name.is_empty()
         || crate::validation::validate_table_name_chars(table_name).is_err()
-        || backup_id.chars().count() < 3
+        || !(3..=255).contains(&backup_id.chars().count())
     {
         return Err(BackupArnError::Invalid);
     }
