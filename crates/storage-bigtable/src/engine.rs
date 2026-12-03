@@ -235,6 +235,23 @@ struct StagedSideEffects {
     guard: crate::transact::SideEffectBaseGuard,
 }
 
+/// What happens to the coordinator row of a transaction once it is rolled
+/// forward and `CLEANED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinishedRow {
+    /// Drop the row. For the writer that committed the transaction, and for
+    /// the sweeper, which handles entries older than the intent timeout.
+    Drop,
+    /// Leave the row while the transaction is younger than the intent
+    /// timeout. For everybody else who finishes a transaction (a reader,
+    /// another writer): the committer may still be waiting for the answer of
+    /// its commit CAS, and the `CLEANED` row is the only thing that can tell
+    /// it that the commit was applied. The committer drops the row when it
+    /// finishes; otherwise the sweeper does once the transaction is older
+    /// than the intent timeout.
+    KeepForCommitter,
+}
+
 /// What the base row says about a side-effect recovery entry's guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BaseGuardVerdict {
@@ -1494,6 +1511,16 @@ impl BigtableEngine {
         Duration::from_millis((grace_ms.saturating_mul(2) / 5).clamp(500, 10_000))
     }
 
+    /// Whether the writer that committed a transaction started at
+    /// `started_at_micros` may still be waiting for the answer of its commit
+    /// CAS: the transaction is younger than the intent timeout. Until then
+    /// only that writer drops the transaction's `CLEANED` coordinator row.
+    fn committer_may_still_wait(&self, started_at_micros: i64) -> bool {
+        let intent_timeout_micros =
+            i64::try_from(self.intent_timeout_secs.max(1).saturating_mul(1_000_000))
+                .unwrap_or(i64::MAX);
+        now_millis_micros().saturating_sub(started_at_micros) < intent_timeout_micros
+    }
     /// Enqueue a best-effort delayed reclamation entry (`b"tomb:"`) in
     /// `__extenddb_ttl_index__` so `sweeper` deletes pure version-only tombstone
     /// rows once `intent_timeout_secs` has elapsed past `max(expected_version + 1, now_millis())`.
@@ -1806,7 +1833,7 @@ impl BigtableEngine {
                 }
                 Some(ts) => match ts.state.as_str() {
                     "COMMITTED" => {
-                        self.roll_forward(&tid, &ts).await?;
+                        self.roll_forward_as_peer(&tid, &ts).await?;
                     }
                     "CLEANED" | "ABORTED" => {
                         let bound = intent_ts.max(ts.state_ts_micros);
@@ -1849,7 +1876,7 @@ impl BigtableEngine {
                                 }
                             } else if let Some(fresh) = coord.get_state(&tid).await? {
                                 if fresh.state == "COMMITTED" && fresh.started_at == Some(start) {
-                                    self.roll_forward(&tid, &fresh).await?;
+                                    self.roll_forward_as_peer(&tid, &fresh).await?;
                                 } else if fresh.state == "ABORTED" || fresh.state == "CLEANED" {
                                     let bound = intent_ts.max(fresh.state_ts_micros);
                                     let _ = coord.clear_intent_up_to(&tid, &this_part, bound).await;
@@ -3106,13 +3133,22 @@ impl BigtableEngine {
             {
                 Ok(Some(ts)) => ts,
                 Ok(None) => {
-                    abort_cleanly(txn_id, participant.clone()).await;
-                    if condition.is_none() && incarnation + 1 < 8 {
-                        continue;
+                    // The commit CAS did not apply now. When an earlier
+                    // attempt of it was applied and somebody else has finished
+                    // the transaction since, the row is `CLEANED`: the write
+                    // is committed and must not run again.
+                    if let crate::transact::AbortOutcome::Committed(st) =
+                        abort_cleanly(txn_id.clone(), participant.clone()).await
+                    {
+                        st.state_ts_micros
+                    } else {
+                        if condition.is_none() && incarnation + 1 < 8 {
+                            continue;
+                        }
+                        return Err(StorageError::TransactionConflict(
+                            "fenced single-item write aborted due to intent timeout".to_string(),
+                        ));
                     }
-                    return Err(StorageError::TransactionConflict(
-                        "fenced single-item write aborted due to intent timeout".to_string(),
-                    ));
                 }
                 Err(e) => {
                     // The commit CAS failed without a definite answer. If it
@@ -3562,13 +3598,33 @@ impl BigtableEngine {
     /// Idempotently roll forward a `COMMITTED` coordinator entry across base
     /// participants, version-guarded GSI + LSI shadow rows, OCC-bounded TTL
     /// index mutations, contiguous stream records, and `ClientRequestToken`
-    /// `idem:` persistence. Treats `TableNotFound` on deleted tables as done (`#10`).
+    /// `idem:` persistence, and drop its coordinator row. Treats
+    /// `TableNotFound` on deleted tables as done (`#10`).
+    ///
+    /// This is the call of the writer that committed the transaction, and of
+    /// the sweeper for an entry that is older than the intent timeout. A
+    /// reader or another writer that meets a committed transaction uses
+    /// [`Self::roll_forward_as_peer`] instead.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if any participant, shadow, TTL, stream, or
     /// coordinator mutation fails transiently or permanently.
     pub async fn roll_forward(
+        &self,
+        txn_id: &str,
+        state: &crate::transact::TxnState,
+    ) -> Result<(), StorageError> {
+        self.roll_forward_inner(txn_id, state, None, FinishedRow::Drop)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::roll_forward`] for a caller that did not commit `txn_id`
+    /// itself: a reader or another writer that met the committed transaction.
+    /// It leaves the coordinator row of a young transaction for its committer
+    /// (see [`FinishedRow::KeepForCommitter`]).
+    async fn roll_forward_as_peer(
         &self,
         txn_id: &str,
         state: &crate::transact::TxnState,
@@ -3665,35 +3721,46 @@ impl BigtableEngine {
 
     /// [`Self::roll_forward`] for the sweeper, reporting whether the entry is
     /// settled (`Ok(false)` leaves an unsettled entry in place so the sweeper
-    /// holds back tombstone reclamation for its table).
+    /// holds back tombstone reclamation for its table). Leaves young `CLEANED`
+    /// rows for their committers; drops rows at or past `unapplied_cutoff_micros`
+    /// (or the intent timeout).
     pub(crate) async fn roll_forward_with(
         &self,
         txn_id: &str,
         state: &crate::transact::TxnState,
         unapplied_cutoff_micros: Option<i64>,
     ) -> Result<bool, StorageError> {
-        self.roll_forward_settling_with(txn_id, state, unapplied_cutoff_micros)
-            .await
+        self.roll_forward_inner(
+            txn_id,
+            state,
+            unapplied_cutoff_micros,
+            FinishedRow::KeepForCommitter,
+        )
+        .await
     }
 
-    /// [`Self::roll_forward`], returning `Ok(false)` when a staged side-effect
-    /// entry was left in place because the write it belongs to may still be in
-    /// flight, and `Ok(true)` when the entry was settled.
+    /// [`Self::roll_forward_as_peer`], returning `Ok(false)` when a staged
+    /// side-effect entry was left in place because the write it belongs to
+    /// may still be in flight, and `Ok(true)` when the entry was settled.
     async fn roll_forward_settling(
         &self,
         txn_id: &str,
         state: &crate::transact::TxnState,
     ) -> Result<bool, StorageError> {
-        self.roll_forward_settling_with(txn_id, state, None).await
+        self.roll_forward_inner(txn_id, state, None, FinishedRow::KeepForCommitter)
+            .await
     }
 
+    /// Roll `txn_id` forward (see [`Self::roll_forward_settling`] for the
+    /// answer), and treat its coordinator row as `finished_row` says.
     // Justification: 2PC roll_forward applies base participants, version-guarded shadow rows, TTL entries, ordered stream records, idempotency tokens, and intent cleanup in strict order.
     #[allow(clippy::too_many_lines)]
-    async fn roll_forward_settling_with(
+    async fn roll_forward_inner(
         &self,
         txn_id: &str,
         state: &crate::transact::TxnState,
         unapplied_cutoff_micros: Option<i64>,
+        finished_row: FinishedRow,
     ) -> Result<bool, StorageError> {
         let client = &self.client;
         let coord = crate::transact::TxnCoordinator::new(
@@ -3931,7 +3998,16 @@ impl BigtableEngine {
         }
 
         coord.cleaned(txn_id, after_ts).await?;
-        if all_intents_cleared {
+        // A side-effect entry has no committer that waits for it.
+        let committer_may_wait = finished_row == FinishedRow::KeepForCommitter
+            && !is_side_effect_only
+            && state.started_at.is_some_and(|start| {
+                unapplied_cutoff_micros.map_or_else(
+                    || self.committer_may_still_wait(start),
+                    |cutoff| start > cutoff,
+                )
+            });
+        if all_intents_cleared && !committer_may_wait {
             if let Some(start) = state.started_at {
                 coord.drop_matching_start(txn_id, start).await?;
             } else {
@@ -6835,7 +6911,7 @@ impl DataEngine for BigtableEngine {
 
                     match ts.state.as_str() {
                         "COMMITTED" => {
-                            if let Err(e) = self.roll_forward(&txn_id, &ts).await {
+                            if let Err(e) = self.roll_forward_as_peer(&txn_id, &ts).await {
                                 tracing::warn!(
                                     txn_id = %txn_id,
                                     error = %e,
@@ -6871,10 +6947,17 @@ impl DataEngine for BigtableEngine {
                                     )
                                     .await;
                             }
-                            if let Some(s) = ts.started_at {
-                                let _ = coord.drop_matching_start(&txn_id, s).await;
-                            } else {
-                                let _ = coord.drop(&txn_id).await;
+                            // The request that committed this transaction
+                            // may still be waiting for the answer of its
+                            // commit CAS; a young row is left for it.
+                            match ts.started_at {
+                                Some(s) if self.committer_may_still_wait(s) => {}
+                                Some(s) => {
+                                    let _ = coord.drop_matching_start(&txn_id, s).await;
+                                }
+                                None => {
+                                    let _ = coord.drop(&txn_id).await;
+                                }
                             }
                             return Err(StorageError::IdempotentReplay);
                         }
@@ -7326,19 +7409,25 @@ impl DataEngine for BigtableEngine {
             {
                 Ok(Some(ts)) => ts,
                 Ok(None) => {
-                    rollback_pending_txn(
+                    // As for a single fenced write: a `CLEANED` row means an
+                    // earlier attempt of the commit CAS was applied.
+                    if let crate::transact::AbortOutcome::Committed(st) = rollback_pending_txn(
                         &coord,
                         &txn_id,
                         started_at_micros,
                         &intents_placed,
                         &participants,
                     )
-                    .await;
-                    return Err(Self::transaction_conflict_canceled(
-                        resolved.len(),
-                        0,
-                        "transaction exceeded intent timeout and was rolled back",
-                    ));
+                    .await
+                    {
+                        st.state_ts_micros
+                    } else {
+                        return Err(Self::transaction_conflict_canceled(
+                            resolved.len(),
+                            0,
+                            "transaction exceeded intent timeout and was rolled back",
+                        ));
+                    }
                 }
                 Err(e) => {
                     // The commit CAS failed without a definite answer. If it

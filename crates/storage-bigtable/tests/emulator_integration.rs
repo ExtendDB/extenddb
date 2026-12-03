@@ -14146,3 +14146,234 @@ async fn test_commit_whose_answer_is_lost_is_rolled_forward_and_answers_success(
         "the committed write produced exactly one stream record"
     );
 }
+
+/// The commit CAS of a fenced write is applied and its answer is lost. Before
+/// the writer learns anything, a reader meets the committed transaction and
+/// finishes it. The reader leaves the `CLEANED` coordinator row for the
+/// writer, which then answers success and does not run the write again.
+#[tokio::test]
+async fn test_commit_finished_by_a_reader_before_its_writer_learns_of_it_is_applied_once() {
+    use std::sync::atomic::Ordering;
+
+    let Some((_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_reader_finishes");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::NewImage),
+    });
+    engine_clean.create_table(&acct, create).await.unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let key = s_item(&[("pk", "counter")]);
+    let marker = String::from_utf8(GOAWAY_AFTER_APPLY_MARKER.to_vec()).unwrap();
+    let mut seed = s_item(&[("pk", "counter"), ("tag", marker.as_str())]);
+    seed.insert("n".into(), AttributeValue::N("0".into()));
+    engine_clean
+        .put_item(&ki, seed, false, None, &ExpressionMaps::default(), None)
+        .await
+        .unwrap();
+    // Open the proxy connection and warm the metadata cache before arming.
+    let _ = engine_proxy.get_item(&ki, &key).await.unwrap();
+    let cap = StreamCapture {
+        view_type: StreamViewType::NewImage,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    let add_one = parse_upd("ADD n :one");
+    let mut add_maps = ExpressionMaps::default();
+    add_maps
+        .values
+        .insert("one".into(), AttributeValue::N("1".into()));
+
+    // The first attempt of the commit CAS reaches the emulator; the proxy
+    // holds its answer back for 300 ms and then closes the connection.
+    proxy
+        .goaway_after_txn_commit_budget
+        .store(1, Ordering::SeqCst);
+    let writer = engine_proxy.update_item(
+        &ki,
+        &key,
+        &add_one,
+        false,
+        true,
+        None,
+        &add_maps,
+        Some(&cap),
+    );
+    let reader = async {
+        for _ in 0..1_000 {
+            if proxy.goaway_after_txn_commit_budget.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // The commit is applied well before the writer's connection closes.
+        // This read meets the committed intent, rolls the transaction forward
+        // and returns once it is finished.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        engine_clean.get_item(&ki, &key).await
+    };
+    let (write_res, read_res) = tokio::join!(writer, reader);
+
+    assert_eq!(
+        proxy.goaway_after_txn_commit_budget.load(Ordering::SeqCst),
+        0,
+        "the commit CAS lost its answer"
+    );
+    assert_eq!(
+        read_res.unwrap().expect("counter item").get("n"),
+        Some(&AttributeValue::N("1".into())),
+        "the reader sees the committed write"
+    );
+    let (_, new_image) = write_res.expect("the commit was applied, so the write answers success");
+    assert_eq!(
+        new_image.expect("new image").get("n"),
+        Some(&AttributeValue::N("1".into())),
+        "the write answers the image it committed"
+    );
+    assert_eq!(
+        engine_clean
+            .get_item(&ki, &key)
+            .await
+            .unwrap()
+            .expect("counter item")
+            .get("n"),
+        Some(&AttributeValue::N("1".into())),
+        "the one UpdateItem request was applied exactly once"
+    );
+
+    let arn = engine_clean
+        .describe_table(
+            &acct,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .latest_stream_arn
+        .unwrap();
+    let sdesc = engine_clean
+        .describe_stream(
+            &acct,
+            &DescribeStreamInput {
+                stream_arn: arn.clone(),
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_all_stream_records(&engine_clean, &acct, &arn, &sdesc)
+            .await
+            .len(),
+        1,
+        "the one committed write produced exactly one stream record"
+    );
+}
+
+/// A commit CAS is applied and its answer is lost, and by the time the CAS is
+/// tried again the transaction was finished and its coordinator row dropped
+/// (what the sweeper does for an entry older than the intent timeout). The
+/// outcome can no longer be established, so the commit answers a retryable
+/// error. It does not answer "not committed", which would let its caller run
+/// the write a second time.
+#[tokio::test]
+async fn test_retried_commit_that_finds_its_coordinator_row_gone_answers_unknown() {
+    use extenddb_storage_bigtable::transact::{
+        ParticipantMutation, ParticipantRow, TxnCoordinator, TxnOpPayload,
+    };
+    use std::sync::atomic::Ordering;
+
+    let Some((_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_commit_row_gone");
+    engine_clean
+        .create_table(&acct, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let data_table = engine_clean.data_table_for(&ki).await.unwrap();
+    let marker = String::from_utf8(GOAWAY_AFTER_APPLY_MARKER.to_vec()).unwrap();
+    let item = s_item(&[("pk", "row_gone"), ("tag", marker.as_str())]);
+    let part = ParticipantRow {
+        data_table,
+        row_key: extenddb_storage_bigtable::data::encoding::row_key::encode_key(
+            &item,
+            &ki.key_schema,
+        )
+        .unwrap(),
+    };
+
+    let coord_clean = TxnCoordinator::new(engine_clean.client_ref(), Duration::from_secs(2));
+    let coord_proxy = TxnCoordinator::new(engine_proxy.client_ref(), Duration::from_secs(2));
+    let txn_id = TxnCoordinator::new_txn_id();
+    let (_, started_at) = coord_clean
+        .open(&txn_id, std::slice::from_ref(&part))
+        .await
+        .unwrap();
+    assert!(coord_clean.place_intent_once(&txn_id, &part).await.unwrap());
+    // Open the proxy connection before arming the fault.
+    assert!(coord_proxy.get_state(&txn_id).await.unwrap().is_some());
+
+    let mutations = [ParticipantMutation {
+        participant: part.clone(),
+        payload: TxnOpPayload::Put { item: item.clone() },
+        expected_version: None,
+        row_existed: false,
+        new_version: Some(extenddb_storage_bigtable::data::item_ops::next_occ_version(
+            None,
+        )),
+    }];
+    // The first attempt of the commit CAS reaches the emulator; the proxy
+    // holds its answer back for 300 ms and then closes the connection.
+    proxy
+        .goaway_after_txn_commit_budget
+        .store(1, Ordering::SeqCst);
+    let commit = coord_proxy.try_commit_full(&txn_id, started_at, &mutations, None, None);
+    let finish_and_drop = async {
+        for _ in 0..1_000 {
+            if let Some(state) = coord_clean.get_state(&txn_id).await.unwrap()
+                && state.state == "COMMITTED"
+            {
+                engine_clean.roll_forward(&txn_id, &state).await.unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        coord_clean.get_state(&txn_id).await.unwrap()
+    };
+    let (commit_res, row_after_finish) = tokio::join!(commit, finish_and_drop);
+
+    assert_eq!(
+        proxy.goaway_after_txn_commit_budget.load(Ordering::SeqCst),
+        0,
+        "the commit CAS lost its answer"
+    );
+    assert!(
+        row_after_finish.is_none(),
+        "the transaction was finished and its coordinator row dropped before the retry"
+    );
+    assert!(
+        matches!(commit_res, Err(StorageError::Transient(_))),
+        "a retried commit that finds its row gone must answer an unknown outcome, got {commit_res:?}"
+    );
+    assert_eq!(
+        engine_clean
+            .get_item(&ki, &s_item(&[("pk", "row_gone")]))
+            .await
+            .unwrap(),
+        Some(item),
+        "the committed write is applied"
+    );
+}

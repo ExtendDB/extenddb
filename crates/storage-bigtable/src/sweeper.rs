@@ -299,7 +299,13 @@ async fn sweep_txn_log(
                     );
                     continue;
                 }
-                if let Err(e) = coord.drop_matching_start(&txn_id, start).await {
+                // A young `CLEANED` row is kept: the writer that committed the
+                // transaction may still be waiting for the answer of its
+                // commit CAS, and this row tells it that the commit was
+                // applied.
+                if start <= cutoff
+                    && let Err(e) = coord.drop_matching_start(&txn_id, start).await
+                {
                     tracing::warn!(
                         "2PC Sweeper: failed to drop CLEANED coordinator row for {txn_id}: {e}"
                     );

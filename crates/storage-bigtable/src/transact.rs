@@ -606,11 +606,16 @@ impl<'a> TxnCoordinator<'a> {
     /// to `"COMMITTED"`.
     ///
     /// Returns `Ok(Some(commit_ts_micros))` if committed, or `Ok(None)` if the
-    /// coordinator incarnation was already aborted or swept.
+    /// coordinator incarnation was not committed by this call: it was aborted
+    /// or swept, or (after an earlier attempt of this call was applied and its
+    /// answer lost) it is already `CLEANED`. A caller tells these apart with
+    /// [`Self::abort_pending_or_observe`].
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] if serialization or the `CheckAndMutateRow` RPC fails.
+    /// Returns [`StorageError`] if serialization or the `CheckAndMutateRow` RPC
+    /// fails, and [`StorageError::Transient`] when a retried attempt finds the
+    /// coordinator row gone, so that the outcome of the commit is unknown.
     pub async fn try_commit_full(
         &self,
         txn_id: &str,
@@ -664,19 +669,31 @@ impl<'a> TxnCoordinator<'a> {
             false_mutations: vec![],
             ..CheckAndMutateRowRequest::default()
         };
-        let resp = data
-            .check_and_mutate_row_idempotent(req)
+        let (resp, attempt) = data
+            .check_and_mutate_row_idempotent_with_attempt(req)
             .await
             .map_err(|e| map_bigtable_err("txn try_commit_full", e))?;
         if resp.predicate_matched {
-            Ok(Some(ts_micros))
-        } else if let Some(st) = self.get_state(txn_id).await?
-            && st.state == "COMMITTED"
-            && st.started_at == Some(started_at_micros)
-        {
-            Ok(Some(st.state_ts_micros))
-        } else {
-            Ok(None)
+            return Ok(Some(ts_micros));
+        }
+        match self.get_state(txn_id).await? {
+            Some(st)
+                if (st.state == "COMMITTED" || st.state == "CLEANED")
+                    && st.started_at == Some(started_at_micros) =>
+            {
+                Ok(Some(st.state_ts_micros))
+            }
+            Some(st) if st.state == "ABORTED" && st.started_at == Some(started_at_micros) => {
+                Ok(None)
+            }
+            // An earlier attempt of this CAS failed without a definite answer
+            // and this incarnation's coordinator row is gone or replaced. Either
+            // that attempt was applied and finished/dropped, or the transaction
+            // was aborted and dropped; the two can no longer be told apart.
+            _ if attempt > 0 => Err(StorageError::Transient(
+                "the outcome of the transaction commit is unknown".to_owned(),
+            )),
+            _ => Ok(None),
         }
     }
 
