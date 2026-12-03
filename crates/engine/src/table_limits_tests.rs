@@ -71,6 +71,21 @@ fn update(name: &str, read: i64, write: i64) -> Op {
     Op::Update(json!({ "TableName": name, "ProvisionedThroughput": throughput(read, write) }))
 }
 
+/// An `UpdateTable` of `name` that creates the index `gix` at `read` and 1
+/// write units.
+fn index_create(name: &str, read: i64) -> Op {
+    Op::Update(json!({
+        "TableName": name,
+        "AttributeDefinitions": [{ "AttributeName": "g", "AttributeType": "S" }],
+        "GlobalSecondaryIndexUpdates": [{ "Create": {
+            "IndexName": "gix",
+            "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+            "Projection": { "ProjectionType": "ALL" },
+            "ProvisionedThroughput": throughput(read, 1),
+        }}],
+    }))
+}
+
 fn per_table(unit: &str, requested: i64) -> String {
     format!(
         "The requested {unit}, {requested}, is above the per table maximum for the account in \
@@ -106,16 +121,6 @@ fn rows() -> Vec<Row> {
     let limit = |message| Some(("LimitExceededException", message));
     let mut undefined_key = provisioned("lim-a", 101, 1);
     undefined_key["AttributeDefinitions"][0]["AttributeName"] = json!("x");
-    let gsi_create = Op::Update(json!({
-        "TableName": "lim-b",
-        "AttributeDefinitions": [{ "AttributeName": "g", "AttributeType": "S" }],
-        "GlobalSecondaryIndexUpdates": [{ "Create": {
-            "IndexName": "gix",
-            "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
-            "Projection": { "ProjectionType": "ALL" },
-            "ProvisionedThroughput": throughput(11, 1),
-        }}],
-    }));
     vec![
         (
             "an undefined key at 101 RCU",
@@ -166,8 +171,17 @@ fn rows() -> Vec<Row> {
         ("UpdateTable down to 39 RCU", update("lim-b", 39, 1), None),
         (
             "UpdateTable with a GSI create of 11 RCU",
-            gsi_create,
+            index_create("lim-b", 11),
             limit(account(140, Some(39), 50)),
+        ),
+        // Over the account maximum too: 140 - 101 + 51 + 50 + 11 = 151.
+        (
+            "UpdateTable with a GSI create naming an index the table holds",
+            index_create("lim-a", 11),
+            Some((
+                "ValidationException",
+                "One or more parameter values were invalid: Index already exists: gix".to_owned(),
+            )),
         ),
         ("a third table, on-demand", on_demand("lim-c"), None),
         (

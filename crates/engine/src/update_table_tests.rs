@@ -246,3 +246,75 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
     let body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
     crate::require_stream_enabled_member(&body).expect("an absent member");
 }
+
+/// A table that is not ACTIVE, and an index `Create` naming an index the
+/// table holds, get the backend's answers ahead of the provisioned-capacity
+/// maxima. The table states were measured on 2026-11-27.
+#[test]
+fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() {
+    use extenddb_core::types::{
+        GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription, TableStatus,
+    };
+    let projection = || Projection {
+        projection_type: ProjectionType::All,
+        non_key_attributes: None,
+    };
+    let existing = |status| TableDescription {
+        table_status: status,
+        global_secondary_indexes: Some(vec![GsiDescription {
+            index_name: "g".to_owned(),
+            key_schema: Vec::new(),
+            projection: projection(),
+            index_status: "ACTIVE".to_owned(),
+            provisioned_throughput: None,
+            index_size_bytes: 0,
+            item_count: 0,
+            index_arn: String::new(),
+            warm_throughput: None,
+            warm_throughput_record: None,
+        }]),
+        local_secondary_indexes: Some(vec![LsiDescription {
+            index_name: "l".to_owned(),
+            key_schema: Vec::new(),
+            projection: projection(),
+            index_size_bytes: 0,
+            item_count: 0,
+            index_arn: String::new(),
+        }]),
+        ..TableDescription::default()
+    };
+    let creating = |name: &str| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [{ "Create": {
+                "IndexName": name,
+                "KeySchema": [{ "AttributeName": "x", "KeyType": "HASH" }],
+                "Projection": { "ProjectionType": "ALL" },
+                "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
+            }}],
+        }))
+        .unwrap()
+    };
+    let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
+    let taken = |message| Some(("ValidationException", message));
+    for (status, name, want) in [
+        (TableStatus::Creating, "new", in_use),
+        (TableStatus::Deleting, "new", in_use),
+        (TableStatus::Updating, "new", in_use),
+        (
+            TableStatus::Active,
+            "g",
+            taken("One or more parameter values were invalid: Index already exists: g"),
+        ),
+        (
+            TableStatus::Active,
+            "l",
+            taken("One or more parameter values were invalid: Index already exists: l"),
+        ),
+        (TableStatus::Active, "new", None),
+    ] {
+        let got = refuse_ahead_of_the_maxima(&creating(name), &existing(status)).err();
+        let got = got.as_ref().map(|e| (e.error_type(), e.message()));
+        assert_eq!(got, want, "{status:?} {name}");
+    }
+}

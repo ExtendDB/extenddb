@@ -264,6 +264,7 @@ pub async fn handle_update_table(
                 crate::warm_throughput::on_demand_switch_warm_throughput(&existing);
         }
         if raises_capacity {
+            refuse_ahead_of_the_maxima(&input, &existing)?;
             crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
         }
     }
@@ -338,6 +339,45 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
         return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
     }
     None
+}
+
+/// The two refusals of the backend that the service also answers ahead of
+/// the provisioned-capacity maxima: a table that is not `ACTIVE` (measured
+/// 2026-11-27 on CREATING, DELETING and UPDATING tables), and an index
+/// `Create` naming an index the table holds. The backend makes both checks
+/// again when it applies the change.
+fn refuse_ahead_of_the_maxima(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+) -> Result<(), DynamoDbError> {
+    use extenddb_storage::error::StorageError;
+    let table = &input.table_name;
+    if existing.table_status != extenddb_core::types::TableStatus::Active {
+        return Err(update_table_err_to_dynamo(
+            StorageError::TableNotActive(table.clone()),
+            table,
+        ));
+    }
+    let held = |name: &str| {
+        let gsis = existing.global_secondary_indexes.iter().flatten();
+        let lsis = existing.local_secondary_indexes.iter().flatten();
+        gsis.map(|g| &g.index_name)
+            .chain(lsis.map(|l| &l.index_name))
+            .any(|n| n == name)
+    };
+    let taken = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.create.as_ref())
+        .find(|c| held(&c.index_name));
+    match taken {
+        Some(create) => Err(update_table_err_to_dynamo(
+            StorageError::IndexAlreadyExists(create.index_name.clone()),
+            table,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The table's projected `NonKeyAttributes` once `updates` apply: its LSIs,
