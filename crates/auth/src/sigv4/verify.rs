@@ -329,6 +329,7 @@ mod tests {
         let valid: &[u8] = b"20261202T210318Z";
         let read = "20261202T210318Z\u{80}";
         let inside: &[u8] = b"20150930T136\xce0Z";
+        #[allow(clippy::type_complexity)]
         let rows: [(&[(&str, &[u8])], &str); 4] = [
             (&[("x-amz-date", value)], read),
             (&[("date", value)], read),
