@@ -10,7 +10,7 @@
   review of the round-7 comment on the identical-image rule and fixed at
   `aaaac8b`; see "Plain writes and transactions on one document"; a real change of up to 4 ulps is still taken as unchanged, which stays OPEN in Gap A (b)), and a
   single-item write's own transaction task ends its lease, so a client that
-  times out no longer leaves the item locked until `commit_by` (a defect of
+  times out no longer leaves the item locked until `commit_by` once its lease is taken (a request dropped while its lease write is in flight still does, for the lease's full life: open; a defect of
   revisions 8 and 9 found by reading the code after round 7, not by a test, and fixed at
   `aaaac8b`; see "The takeover rule" and Drawbacks). Revision 9
   also reports a second kill-harness run that follows only trials in which the
@@ -1057,7 +1057,7 @@ stale "no transactions here" view.
   transaction that committed nothing (a failed condition, a rollback, a
   cancellation, a failed settle, an absence check) puts the marker back; an
   unknown outcome keeps `committing`. A request dropped by its client does not
-  decide the lease: a single-item write's own transaction task ends the lease
+  decide the lease once it is taken: a single-item write's own transaction task ends the lease
   for the outcome it knows, and a lost `COMMIT` answer keeps it `committing`
   until `commit_by` (see "The takeover rule" below and Drawbacks).
   `TransactGetItems` never takes a lease over. Two
@@ -1391,7 +1391,7 @@ stale "no transactions here" view.
   leaves it `committing` when the outcome is unknown. A background rewrite
   that took a lease over (`replace_at_cas`) follows the same table
   (revision-8 code `[ref-repo]`).
-- **A request dropped by its client does not decide the lease (revision-9
+- **A request dropped by its client does not decide the lease once it is taken (revision-9
   code; a defect of revisions 8 and 9, fixed at `aaaac8b`).** Every single-item
   write on a stream-enabled table, every escalated write, and a `replace_at_cas`
   rewrite under an escalated lease runs its transaction as a detached task
@@ -1403,8 +1403,8 @@ stale "no transactions here" view.
   taken-over marker back, a commit that is not yet visible rewrites it
   `committed`, and a lost `COMMIT` answer keeps it `committing` until
   `commit_by`. The guard that runs when a request is
-  dropped acts only when no transaction is in flight (the request died before
-  its first transaction or between two attempts): it then ends the lease as the
+  dropped acts only when no transaction is in flight (the request died after its lease was taken and
+  before its first transaction, or between two attempts; a request dropped while its lease write is in flight has no guard yet, see the residuals): it then ends the lease as the
   request's tail would. While a transaction is in flight it only notes that the
   request is gone, and a lost-race retry that no live request will make ends as
   "not committed". A task that dies silently (a panic) after its transaction
@@ -1416,7 +1416,7 @@ stale "no transactions here" view.
   `tail_may_end_lease` and a reading of the code cover it; no live panic test
   exists). A plain write that is not a stream-table write is one KV write, so a
   request dropped in the middle of it leaves a plain lease, which lapses at its
-  `exp`. The sweeper, the reconciler and the backfill, when they hold a plain
+  `exp`. A request dropped while its lease is being taken, before the guard exists, leaves that lease (a lease that took a marker over carries the marker) for its full life, 50 s at the default `txtimeout`: a following writer waits 10 s and answers 503 until it lapses; this window has no test and is open. The sweeper, the reconciler and the backfill, when they hold a plain
   lease and replace by KV, are unchanged. Escalated writes and the
   `replace_at_cas` background rewrites now run detached: before, a dropped
   request cancelled an escalated write and the request's guard put the marker
@@ -2863,7 +2863,7 @@ propagates to another's manifest, a pre-existing multi-node race.
   no marker in the build-up test, and 12.2 ms against 5.0 ms in the lease driver.
   (4) Each `TransactWriteItems` attempt makes one extra KV read per mutation action
   (in one parallel round; up to 100 for a 100-action request). (5) A request
-  dropped by its client does not decide the lease: the single-item write's own
+  dropped by its client does not decide the lease once it is taken: the single-item write's own
   transaction task ends the lease for the outcome it knows. A lost `COMMIT`
   answer still keeps the lease `committing` until `commit_by` (50 s at the default
   `txtimeout`), so a client that times out at the moment the answer is lost
@@ -2874,7 +2874,7 @@ propagates to another's manifest, a pre-existing multi-node race.
   is refused for that long too), because the request's
   tail acts only when no transaction is in flight (`tail_may_end_lease`). A plain
   write that is not a stream-table write, dropped in the middle of its one KV
-  write, leaves a plain lease until its `exp`. The revision-8 code and the
+  write, leaves a plain lease until its `exp`, and so does a write dropped while its lease is being taken (the lease's full life, 50 s at the default `txtimeout`; open). The revision-8 code and the
   revision-9 code before `aaaac8b` left the lease `committing` for 50 s after
   any client timeout on a single-item stream-table write, even after a clean
   commit; this was found by reading the code after round 7, not by a test, and fixed at
