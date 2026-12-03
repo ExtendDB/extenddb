@@ -658,7 +658,7 @@ impl MongoEngine {
             } else {
                 TableStatus::Active
             },
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: 0,
             item_count: 0,
             table_arn: table_arn_val,
@@ -818,7 +818,10 @@ impl MongoEngine {
         // Remove the document and the tags in one transaction, so no tag
         // outlives the document, and remove the tags only when this call
         // removed this table id's DELETING document: tags are keyed by the
-        // ARN, which a table created into the same name shares. A write
+        // ARN, which a table created into the same name shares. Until then
+        // authorization's `aws:ResourceTag` reads see the tags while the table
+        // reads DELETING (#604); ListTagsOfResource is unaffected, since its
+        // existence check refuses a table that is not ACTIVE. A write
         // conflict aborts the transaction with nothing removed. The writer it
         // met is another run of these steps, claiming or removing the
         // document, so the document is left to that run, or to the control
@@ -1407,7 +1410,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "_id": { "account_id": account_id, "table_name": table_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, true).await
@@ -1428,7 +1431,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "table_id": table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_id.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, false).await
@@ -1496,12 +1499,12 @@ impl MongoEngine {
         let mut idx_cursor = indexes_coll
             .find(doc! { "_id.table_id": &table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?;
         let mut infos = Vec::new();
         while let Some(idx_doc) = idx_cursor
             .try_next()
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
         {
             infos.push(index_info_from_doc(&idx_doc)?);
         }
@@ -1559,7 +1562,7 @@ impl MongoEngine {
         let index_doc = indexes_coll
             .find_one(doc! { "_id": { "table_id": table_id, "index_name": index_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         let index_id = index_doc
@@ -1908,7 +1911,7 @@ impl MongoEngine {
             key_schema,
             attribute_definitions,
             table_status,
-            creation_date_time: creation_dt,
+            creation_date_time: Some(creation_dt),
             table_size_bytes,
             item_count,
             table_arn: table_arn_val,
@@ -2116,7 +2119,7 @@ mod deleting_window_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::active_table_filter;
+    use super::{StorageError, active_table_filter};
     use mongodb::bson::doc;
 
     #[test]
@@ -2126,5 +2129,29 @@ mod tests {
         assert_eq!(active.get_str("table_status"), Ok("ACTIVE"));
         assert_eq!(active.get_document("_id"), filter.get_document("_id"));
         assert_eq!(active.len(), 2);
+    }
+
+    /// The `indexes` read of `table_key_info_from_doc`. Through the lookups
+    /// the closed-port engine fails at the `tables` read before it, so this
+    /// test hands the function a catalog document as `create_table` writes
+    /// one, and the index list is then the first read that reaches the driver.
+    #[tokio::test]
+    async fn an_unreachable_deployment_makes_the_index_list_read_transient() {
+        let engine = crate::error_class::engine_on_a_closed_port().await;
+        let table_doc = doc! {
+            "_id": { "account_id": "444455556666", "table_name": "t" },
+            "table_id": "t-id",
+            "table_status": "ACTIVE",
+            "key_schema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "attribute_definitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+        };
+        let err = engine
+            .table_key_info_from_doc(&table_doc, true)
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(err, StorageError::Transient(_)),
+            "the index list read must report an unreachable deployment as Transient, got {err:?}"
+        );
     }
 }

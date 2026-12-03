@@ -164,10 +164,10 @@ async fn data_plane_is_served_during_the_window() {
 #[tokio::test]
 async fn a_request_after_the_data_drop_is_table_not_found() {
     let (engine, key_info) = engine_with_deleting_table().await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP TABLE {}",
         crate::data::data_table_name(&key_info.table_id)
-    ))
+    )))
     .execute(&engine.pool)
     .await
     .expect("drop the data table under the DELETING row");

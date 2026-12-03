@@ -41,8 +41,9 @@ impl PostgresEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         // Lock and fetch the row atomically with SELECT ... FOR UPDATE. A
-        // DELETING row is fetched too, so that a DeleteTable of a table already
-        // being deleted can be answered the way the service answers it.
+        // DELETING row is fetched too, so DeleteTable of a table that is
+        // already being deleted is refused as the service refuses it, not
+        // answered as a table that does not exist.
         let row: Option<TableRow> = sqlx::query_as(
             r"SELECT table_name, key_schema, attribute_definitions, billing_mode,
                       provisioned_throughput, stream_specification, table_status,
@@ -63,10 +64,11 @@ impl PostgresEngine {
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if row.table_status == "DELETING" {
+            // Already being removed (a deferred drop the control plane
+            // retries, or a delay of a second or more): nothing to change.
             // The service answers a DeleteTable of a table that is already
-            // being deleted as a table still in use (measured 2026-10-25 and
-            // 2026-10-30), not with the table's description. The rollback
-            // releases the row lock.
+            // being deleted as a table still in use (measured 2026-10-25,
+            // 2026-10-30 and 2026-11-30). The rollback releases the row lock.
             tx.rollback()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;

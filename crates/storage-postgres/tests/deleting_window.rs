@@ -66,9 +66,9 @@ impl Scratch {
         } = self;
         drop(engine);
         catalog.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -129,7 +129,7 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
         .execute(&admin)
         .await
         .expect("create the scratch database");
@@ -141,7 +141,7 @@ async fn scratch() -> Scratch {
         .await
         .expect("connect to the scratch database");
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&catalog)
             .await
             .expect("apply a shipped migration");
@@ -461,9 +461,9 @@ async fn an_abandoned_restore_target_being_removed_is_not_found() {
     .expect("make the table a restore target");
 
     let mut holder = s.catalog.begin().await.expect("the holder's transaction");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE \"_ddb_{table_id}\" IN ACCESS SHARE MODE"
-    ))
+    )))
     .execute(&mut *holder)
     .await
     .expect("hold the data table");

@@ -56,7 +56,8 @@ pub enum ErrorMessageKey {
     TableInUse,
     /// A control-plane change refused because the table is `DELETING`.
     /// Measured on the service 2026-10-24 for a second `DeleteTable` and for
-    /// `UpdateTable` during the window.
+    /// `UpdateTable` during the window, and 2026-11-30 for a second
+    /// `DeleteTable`.
     TableBeingDeleted,
     MissingKeySchema,
     KeySchemaTooMany,

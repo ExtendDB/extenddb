@@ -129,7 +129,10 @@ async fn a_request_after_the_data_drop_is_table_not_found() {
     }
     let s = scratch().await;
     let key_info = open_window_with_item(&s).await;
-    sqlx::query(&format!("DROP TABLE \"_ddb_{}\"", key_info.table_id))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE \"_ddb_{}\"",
+        key_info.table_id
+    )))
         .execute(&s.catalog)
         .await
         .expect("drop the data table under the DELETING row");
