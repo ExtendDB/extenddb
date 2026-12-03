@@ -1270,7 +1270,8 @@ pub fn check_restore_name_and_overrides(
 
 /// A capacity figure as the range clause reads it: a fraction is dropped
 /// (measured on DynamoDB in us-east-1 on 21 Nov 2026: 0.5 is answered as
-/// 0) and a figure past the 64-bit range is saturated. The parse of the
+/// 0) and a figure past the 64-bit range is saturated (measured on 3 Dec
+/// 2026: -1e30 is answered as -9223372036854775808). The parse of the
 /// override still refuses a figure above `i64::MAX` and a fraction of 1 or
 /// more.
 fn capacity_units(units: &serde_json::Number) -> i64 {

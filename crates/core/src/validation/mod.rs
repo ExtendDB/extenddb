@@ -98,14 +98,21 @@ pub fn validate_name_member(
     validate_name_member_after(value, path, bounds, &[], &[])
 }
 
+/// The most failed constraints the service lists in one validation
+/// message; its count then says 10 too (measured on DynamoDB in us-east-1
+/// with ExecuteStatement on 2 Nov 2026 and RestoreTableFromBackup on
+/// 3 Dec 2026).
+pub const MAX_CLAUSES: usize = 10;
+
 /// [`validate_name_member`] for a member whose clauses the service lists
 /// after `earlier` and before `later`, the failed constraints of other
 /// members of the request, in one message.
 ///
 /// # Errors
 ///
-/// `ValidationException` with every clause of `earlier`, then one clause
-/// per failed constraint of the name, then every clause of `later`.
+/// `ValidationException` with the clauses of `earlier`, then one clause
+/// per failed constraint of the name, then the clauses of `later`, the
+/// first [`MAX_CLAUSES`] of them.
 pub fn validate_name_member_after(
     value: &str,
     path: &str,
@@ -130,6 +137,7 @@ pub fn validate_name_member_after(
         ));
     }
     failed.extend_from_slice(later);
+    failed.truncate(MAX_CLAUSES);
     if failed.is_empty() {
         return Ok(());
     }

@@ -2653,7 +2653,9 @@ def test_a_restore_of_a_backup_arn_in_another_region_is_the_cross_region_answer(
 # override. Measured on DynamoDB in us-east-1 on 21 Nov 2026, each request
 # twice, with the caller's account; no backup exists. The row of both index
 # override lists and the row of a null ReadCapacityUnits were measured the
-# same way on 25 Nov 2026. Columns: the overrides, the TargetTableName (None
+# same way on 25 Nov 2026, and the rows below the 3 Dec 2026 mark on that
+# day: the service lists the first 10 clauses alone. Columns: the
+# overrides, the TargetTableName (None
 # for a valid one), the backup id (None for one of the right shape), and the
 # clauses in order or the whole answer.
 _NULL = "Value null at '{}' failed to satisfy constraint: Member must not be null"
@@ -2673,6 +2675,16 @@ _LSI = [_NULL.format(f"localSecondaryIndexOverride.1.member.{m}")
         for m in ("indexName", "keySchema", "projection")]
 _NO_WRITE = {"ProvisionedThroughputOverride": {"ReadCapacityUnits": 1}}
 _HALF = {"ProvisionedThroughputOverride": {"ReadCapacityUnits": 0.5, "WriteCapacityUnits": 1}}
+_FOUR = {"GlobalSecondaryIndexOverride": [{}, {}, {}, {}]}
+_GSI4 = [_NULL.format(f"globalSecondaryIndexOverride.{n}.member.{m}")
+         for n in range(1, 5) for m in ("indexName", "keySchema", "projection")]
+_SSE_OF = ("Value '{}' at 'sSESpecificationOverride.sSEType' failed to satisfy constraint: "
+           "Member must satisfy enum value set: [AES256, KMS]")
+_INDEX_NULL = {"GlobalSecondaryIndexOverride": [{
+    "IndexName": None, "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    "Projection": {"ProjectionType": "ALL"}}]}
+_R_MIN = ("Value '-9223372036854775808' at 'provisionedThroughputOverride.readCapacityUnits' "
+          "failed to satisfy constraint: Member must have value greater than or equal to 1")
 _OVERRIDE_MEMBER_ROWS = [
     (_NO_WRITE, None, None, [_W_NULL]),
     (_NO_WRITE, "ab", None, _LENGTH),
@@ -2708,6 +2720,15 @@ _OVERRIDE_MEMBER_ROWS = [
      [*_LSI, *_GSI]),
     ({"ProvisionedThroughputOverride": {"ReadCapacityUnits": None, "WriteCapacityUnits": 1}},
      None, None, [_R_NULL]),
+    # 3 Dec 2026.
+    (_FOUR, None, None, _GSI4[:10]),
+    (_FOUR, "a b", None, [_PAT, *_GSI4[:9]]),
+    ({"ProvisionedThroughputOverride": {}, **_FOUR}, None, None, [_W_NULL, _R_NULL, *_GSI4[:8]]),
+    (_INDEX_NULL, None, None, [_GSI[0]]),
+    ({"SSESpecificationOverride": {"SSEType": ""}}, None, None, [_SSE_OF.format("")]),
+    ({"SSESpecificationOverride": {"SSEType": "kms"}}, None, None, [_SSE_OF.format("kms")]),
+    ({"ProvisionedThroughputOverride": {"ReadCapacityUnits": -1e30, "WriteCapacityUnits": 1}},
+     None, None, [_R_MIN]),
 ]
 
 

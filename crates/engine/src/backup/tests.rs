@@ -5165,6 +5165,28 @@ async fn a_restore_checks_its_members_in_the_services_order() {
     let both_nulls = [&lsi_nulls[1..], &gsi_nulls[1..]].concat();
     let r_null_w1 = json!({ "ProvisionedThroughputOverride":
         { "ReadCapacityUnits": null, "WriteCapacityUnits": 1 } });
+    let four = json!({ "GlobalSecondaryIndexOverride": [{}, {}, {}, {}] });
+    let units_four = json!({ "ProvisionedThroughputOverride": {},
+        "GlobalSecondaryIndexOverride": [{}, {}, {}, {}] });
+    // The three clauses of each of the four entries, in order.
+    let four_nulls: Vec<String> = (1..=4)
+        .flat_map(|n| {
+            ["indexName", "keySchema", "projection"]
+                .map(|m| null(&format!("globalSecondaryIndexOverride.{n}.member.{m}")))
+        })
+        .collect();
+    let index_null = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": null,
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" } }] });
+    let sse_of = |t: &str| json!({ "SSESpecificationOverride": { "SSEType": t } });
+    let sse_clause = |t: &str| at(t, "sSESpecificationOverride.sSEType", sse_types);
+    let below_min = json!({ "ProvisionedThroughputOverride":
+        { "ReadCapacityUnits": -1e30, "WriteCapacityUnits": 1 } });
+    let rcu_min = at(
+        "-9223372036854775808",
+        &format!("{pto}.readCapacityUnits"),
+        units,
+    );
     let named_pat = many(&[&pat, &gsi_nulls[2], &gsi_nulls[3]]);
     let key_schema_object = json!({ "GlobalSecondaryIndexOverride": [{ "IndexName": "gsi",
         "KeySchema": { "AttributeName": "pk", "KeyType": "HASH" },
@@ -5272,7 +5294,29 @@ async fn a_restore_checks_its_members_in_the_services_order() {
         // null throughput member as a missing one (25 Nov 2026).
         row(&own, &ok, &both_lists, many(&both_nulls)),
         row(&own, &ok, &r_null_w1, one(&r_null)),
+        // The first 10 clauses alone, the name's and a throughput's among
+        // them; a null IndexName; two SSE types outside the enum; a figure
+        // below the 64-bit range (3 Dec 2026).
+        row(&own, &ok, &four, many(&four_nulls[..10])),
+        row(
+            &own,
+            &spaced,
+            &four,
+            many(&[&[pat.clone()], &four_nulls[..9]].concat()),
+        ),
+        row(
+            &own,
+            &ok,
+            &units_four,
+            many(&[&[w_null.clone(), r_null.clone()], &four_nulls[..8]].concat()),
+        ),
+        row(&own, &ok, &index_null, one(&gsi_nulls[1])),
+        row(&own, &ok, &sse_of(""), one(&sse_clause(""))),
+        row(&own, &ok, &sse_of("kms"), one(&sse_clause("kms"))),
+        row(&own, &ok, &below_min, one(&rcu_min)),
     ]);
+    // The paths stop at the 10 a message lists.
+    assert_eq!(overrides::IndexOverrides::missing_members(&four).len(), 10);
     for (backup_arn, target, overrides, expected) in rows {
         let mut body = overrides.clone();
         body["BackupArn"] = backup_arn;

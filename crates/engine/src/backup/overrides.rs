@@ -213,9 +213,11 @@ impl IndexOverrides {
     /// (the three of an LSI entry, which a GSI entry has first) that an
     /// entry of `body` does not carry, a null being an absent member, at the
     /// paths [`Self::check_index_names`] uses: the entries of the LSI list
-    /// first, then those of the GSI list. Measured on DynamoDB in us-east-1
-    /// on 21 Nov 2026, and the order of the two lists on 25 Nov 2026. An
-    /// entry that is not an object is left to [`Self::parse`].
+    /// first, then those of the GSI list, at most
+    /// [`MAX_CLAUSES`](extenddb_core::validation::MAX_CLAUSES), the most
+    /// one message lists. Measured on DynamoDB in us-east-1 on 21 Nov 2026,
+    /// the order of the two lists on 25 Nov 2026, and the count on 3 Dec
+    /// 2026. An entry that is not an object is left to [`Self::parse`].
     pub(super) fn missing_members(body: &Value) -> Vec<String> {
         let mut paths = Vec::new();
         for (field, kind) in [(LSI_FIELD, "local"), (GSI_FIELD, "global")] {
@@ -225,6 +227,9 @@ impl IndexOverrides {
                     continue;
                 };
                 for member in LSI_MEMBERS {
+                    if paths.len() == extenddb_core::validation::MAX_CLAUSES {
+                        return paths;
+                    }
                     if entry.get(member).is_none_or(Value::is_null) {
                         // A member's path is its name with the first
                         // letter in lower case.

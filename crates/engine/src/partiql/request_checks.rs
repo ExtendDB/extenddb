@@ -30,6 +30,7 @@ use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, MEMBER_NOT_NULL as NOT_NULL};
 use extenddb_core::partiql::statement_length_refusal;
+use extenddb_core::validation::MAX_CLAUSES;
 
 use crate::int32_member;
 use crate::request_limits::{AT_LEAST_ONE, MAX_CLIENT_REQUEST_TOKEN, length_constraint};
@@ -46,10 +47,6 @@ const MAX_TRANSACTION_STATEMENTS: usize = 100;
 
 /// The longest `NextToken`, in code points.
 const MAX_NEXT_TOKEN: usize = 32768;
-
-/// The most failed constraints one refusal lists; its count then says 10 too
-/// (measured 2026-11-02).
-const MAX_PARTS: usize = 10;
 
 /// The values of `ReturnValuesOnConditionCheckFailure`, as the service lists
 /// them.
@@ -288,9 +285,9 @@ impl Found {
         }
     }
 
-    /// The refusal, listing the first [`MAX_PARTS`] failed constraints.
+    /// The refusal, listing the first [`MAX_CLAUSES`] failed constraints.
     fn into_result(mut self) -> Result<(), DynamoDbError> {
-        self.0.truncate(MAX_PARTS);
+        self.0.truncate(MAX_CLAUSES);
         let message = match self.0.as_slice() {
             [] => return Ok(()),
             [part] => format!("1 validation error detected: {part}"),
