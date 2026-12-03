@@ -3256,7 +3256,7 @@ impl RestoreEngine for Fake {
             pass(gate.as_deref()).await;
             // Take one error from the budget, if any is left: a
             // compare-exchange loop, since `fetch_update` is deprecated on
-            // current stable and its replacement is unstable on 1.91.1.
+            // current stable and its replacement is unstable on 1.94.0.
             let mut left = self.count_errors.load(std::sync::atomic::Ordering::Acquire);
             while let Some(next) = left.checked_sub(1) {
                 match self.count_errors.compare_exchange(
@@ -5009,6 +5009,7 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
             };
             assert_eq!(got, answer, "{field} {name} {target} {account}");
             assert_eq!(fake.source_reads(), 0, "{field} {name}");
+            assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
         }
     }
 }
@@ -5077,6 +5078,33 @@ async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
         assert_eq!(clauses.next(), None, "{message}");
         let plural = if count == 1 { "" } else { "s" };
         assert_eq!(head, format!("{count} validation error{plural} detected"));
+    }
+}
+
+/// A restore's `TargetTableName` is checked against the deployment's table
+/// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
+/// 20, a name of 4 or 21 characters gets the restore's length text with
+/// those bounds, and no backup is read.
+#[tokio::test]
+async fn a_restore_target_name_is_checked_against_the_deployments_bounds() {
+    let limits = LimitsConfig {
+        min_table_name_length: 5,
+        max_table_name_length: 20,
+        ..LimitsConfig::default()
+    };
+    for target in ["abcd".to_owned(), "x".repeat(21)] {
+        let fake = Arc::new(Fake::default());
+        let body = restore_body(json!({ "TargetTableName": target }));
+        let err = restore_table_from_backup(&fake, &runtime(), ACCOUNT, REGION, &limits, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            validation_message(err),
+            "TableName must be at least 5 characters long and at most 20 characters long",
+            "{target}"
+        );
+        assert_eq!(fake.source_reads(), 0, "{target}");
+        assert!(fake.row_reads.lock().unwrap().is_empty(), "{target}");
     }
 }
 
