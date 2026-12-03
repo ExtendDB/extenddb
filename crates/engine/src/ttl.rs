@@ -165,25 +165,35 @@ pub async fn handle_update_time_to_live(
     // index statements is not: that work then runs on a DELETING table. A
     // missing row means the delete finished after the write and removed the
     // row the write landed on, so there is no index left to change. A failed
-    // read skips the index work too, with a warning, as a failed index
+    // read skips an enable's index work, with a warning, as a failed index
     // statement below does: the write is made, and the TTL worker's
-    // pending-index pass builds an enabled table's index later.
+    // pending-index pass builds the index later. A disable's drop runs after
+    // a failed read: skipped, the index would stay on an ACTIVE table on
+    // SQLite and MongoDB, where no later pass drops it (PostgreSQL's TTL
+    // worker drops a disabled table's index on its next pass).
     let skip_index_ddl =
         match crate::table_lifecycle::read_table_description(&input.table_name, ctx).await {
             Ok(desc) => desc.table_status == TableStatus::Deleting,
             Err(StorageError::TableNotFound(_)) => true,
-            Err(e) => {
+            Err(e) if input.time_to_live_specification.enabled => {
                 tracing::warn!("TTL index work skipped for {}: {e}", input.table_name);
                 true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "TTL status read failed for {}, the index drop runs: {e}",
+                    input.table_name
+                );
+                false
             }
         };
 
     if skip_index_ddl {
         // No index DDL for a table being deleted: the delete removes its data
         // table or collection with the index, so the catalog write above is
-        // the whole change. If it ran, a PostgreSQL DROP INDEX would wait, with
-        // no lock timeout, behind whatever holds the data table, and the
-        // table's data-plane requests would queue behind it; a MongoDB
+        // the whole change. If it ran, a PostgreSQL DROP INDEX would retry for
+        // up to 5 s behind whatever holds the data table, and the table's
+        // data-plane requests would queue behind each attempt; a MongoDB
         // create_index on the dropped collection would create the collection
         // again, and no catalog document would be left to name it.
     } else if input.time_to_live_specification.enabled {

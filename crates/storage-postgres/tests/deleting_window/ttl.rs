@@ -194,6 +194,44 @@ async fn update_ttl_disable_during_the_window_sends_no_drop_index() {
     s.cleanup().await;
 }
 
+/// A disable whose status read after the write fails still drops the TTL
+/// index of the ACTIVE table: skipping it, as an enable skips its index
+/// work, left the index on the table. The read fails because
+/// `table_restores`, which `describe_table` reads and the TTL write does not,
+/// is renamed for the call.
+#[tokio::test]
+async fn a_failed_status_read_after_a_disable_still_drops_the_index() {
+    if base_conn().is_none() {
+        return skip("a_failed_status_read_after_a_disable_still_drops_the_index");
+    }
+    let s = scratch().await;
+    table_with_a_ttl_index(&s).await;
+    sqlx::query("ALTER TABLE table_restores RENAME TO table_restores_hidden")
+        .execute(&s.catalog)
+        .await
+        .expect("hide table_restores");
+
+    let ctx = engine_context(&s);
+    let out = extenddb_engine::handle_update_time_to_live(disable_ttl(), &ctx).await;
+    drop(ctx);
+    sqlx::query("ALTER TABLE table_restores_hidden RENAME TO table_restores")
+        .execute(&s.catalog)
+        .await
+        .expect("restore table_restores");
+    let out = out.expect("UpdateTimeToLive disable with a failed status read");
+    assert_eq!(
+        out["TimeToLiveSpecification"],
+        json!({"Enabled": false, "AttributeName": "ttl"})
+    );
+    assert_eq!(ttl_indexes(&s).await, Vec::<String>::new(), "the drop ran");
+    assert_eq!(
+        status_of(&s.catalog, TABLE).await.as_deref(),
+        Some("ACTIVE")
+    );
+
+    s.cleanup().await;
+}
+
 /// A DELETING mark that commits while the handler's UpdateTimeToLive write
 /// waits for the row lock is seen by the handler's status read, which comes
 /// after the write, so the disable sends no DROP INDEX. The test holds the
