@@ -288,6 +288,7 @@ EMPTY = (
 )
 A1024 = "a" * 1024
 A1025 = "a" * 1025
+X65536 = "x" * 65536
 MAP_KEYS_MEMBER = (
     "Map keys must satisfy constraint: [Member must have length less than or equal to 1024, "
     "Member must have length greater than or equal to 1]"
@@ -487,6 +488,58 @@ LENGTH_ROWS = [
         ),
         _one(A1024, "transactItems.1.member.put.tableName", LEN255),
         id="TransactWriteItems-1024",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[{"Put": {"TableName": "ab", "Item": {**_pk("a"), X65536: {"S": "v"}}}}]
+        ),
+        _one("ab", "transactItems.1.member.put.tableName", LEN3),
+        id="TransactWriteItems-short-before-attribute-name",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[
+                {
+                    "Update": {
+                        "TableName": "ab",
+                        "Key": _pk("a"),
+                        "UpdateExpression": "SET #n = :v",
+                        "ExpressionAttributeNames": {"#n": X65536},
+                        "ExpressionAttributeValues": {":v": {"S": "x"}},
+                    }
+                }
+            ]
+        ),
+        _one("ab", "transactItems.1.member.update.tableName", LEN3),
+        id="TransactWriteItems-short-before-expression-name",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[
+                {
+                    "Put": {"TableName": "ab", "Item": _pk("a")},
+                    "Delete": {"TableName": f"{t}-absent", "Key": _pk("a")},
+                }
+            ]
+        ),
+        _one("ab", "transactItems.1.member.put.tableName", LEN3),
+        id="TransactWriteItems-short-before-two-members",
+    ),
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            ClientRequestToken="t" * 37,
+            TransactItems=[{"Put": {"TableName": "ab", "Item": _pk("a")}}],
+        ),
+        "1 validation error detected: Value at 'ClientRequestToken' failed to satisfy constraint: "
+        "Member must have length less than or equal to 36",
+        id="TransactWriteItems-token-before-short",
+    ),
+    pytest.param(
+        lambda c, t: c.batch_write_item(
+            RequestItems={"ab": [{"PutRequest": {"Item": {**_pk("a"), X65536: {"S": "v"}}}}]}
+        ),
+        ("requestItems", "ab"),
+        id="BatchWriteItem-short-before-attribute-name",
     ),
 ]
 

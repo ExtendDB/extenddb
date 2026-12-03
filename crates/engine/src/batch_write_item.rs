@@ -58,6 +58,15 @@ pub async fn handle_batch_write_item(
         .collect();
     request_limits::check_batch_counts("BatchWriteItem", &counts)?;
 
+    // A key of a bad length comes ahead of a WriteRequest that holds no
+    // request, an attribute name over the size limit and a number the service
+    // cannot read (measured 2026-12-03).
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchWriteItem",
+        input.request_items.keys(),
+        &ctx.limits,
+    )?;
+
     // Validate: each WriteRequest has exactly one of PutRequest or DeleteRequest
     for reqs in input.request_items.values() {
         for wr in reqs {
@@ -92,12 +101,6 @@ pub async fn handle_batch_write_item(
     // An attribute name over the size limit comes first: for one item holding
     // both, the service answered either fault (measured 2026-11-11).
     extenddb_core::validation::number::operations::batch_write_item(&input)?;
-
-    extenddb_core::validation::table_name_length::validate_request_items_keys(
-        "BatchWriteItem",
-        input.request_items.keys(),
-        &ctx.limits,
-    )?;
 
     // Read every table's key info before anything is written. A lookup that
     // failed is reported where `check_batch` reaches its table, so the first

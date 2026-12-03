@@ -59,6 +59,69 @@ fn member(locations: &[&str], clause: &str) -> Option<String> {
     Some(extenddb_core::error::validation_errors_detected(&clauses))
 }
 
+/// The rows of the order of the name checks (measured 2026-12-03): a name of
+/// a bad length is answered ahead of the faults that follow it in each row,
+/// and a 37-character `ClientRequestToken` ahead of the name.
+fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
+    let x65536 = "x".repeat(65536);
+    let token = "t".repeat(37);
+    let token_fault = member(
+        &["ClientRequestToken"],
+        "Member must have length less than or equal to 36",
+    );
+    let ab_put = one("ab", "transactItems.1.member.put.tableName", LEN3);
+    let ab_key = one("ab", "requestItems", MAP_KEYS);
+    let twi = |items: Value| json!({ "TransactItems": items });
+    let bwi = |requests: Value| json!({ "RequestItems": { "ab": requests } });
+    vec![
+        (
+            "TransactWriteItems",
+            twi(json!([{ "Put": { "TableName": "ab",
+                "Item": { "pk": { "S": "a" }, x65536.as_str(): { "S": "v" } } } }])),
+            ab_put.clone(),
+        ),
+        (
+            "TransactWriteItems",
+            twi(json!([{ "Update": { "TableName": "ab", "Key": key("a"),
+                "UpdateExpression": "SET #n = :v", "ExpressionAttributeNames": { "#n": x65536 },
+                "ExpressionAttributeValues": { ":v": { "S": "x" } } } }])),
+            one("ab", "transactItems.1.member.update.tableName", LEN3),
+        ),
+        (
+            "TransactWriteItems",
+            twi(json!([{ "Put": { "TableName": "ab", "Item": key("a") },
+                "Delete": { "TableName": "abc", "Key": key("a") } }])),
+            ab_put,
+        ),
+        (
+            "TransactWriteItems",
+            json!({ "ClientRequestToken": token,
+                "TransactItems": [{ "Put": { "TableName": "ab", "Item": key("a") } }] }),
+            token_fault.clone(),
+        ),
+        (
+            "TransactWriteItems",
+            json!({ "ClientRequestToken": token, "TransactItems": [{
+                "Put": { "TableName": "abc", "Item": key("a") },
+                "Delete": { "TableName": "abc", "Key": key("a") } }] }),
+            token_fault,
+        ),
+        (
+            "BatchWriteItem",
+            bwi(
+                json!([{ "PutRequest": { "Item": { "pk": { "S": "a" }, x65536.as_str(): { "S": "v" } } } }]),
+            ),
+            ab_key.clone(),
+        ),
+        ("BatchWriteItem", bwi(json!([{}])), ab_key.clone()),
+        (
+            "BatchWriteItem",
+            bwi(json!([{ "PutRequest": { "Item": { "pk": { "S": "a" }, "v": { "N": "x" } } } }])),
+            ab_key,
+        ),
+    ]
+}
+
 /// `None` stands for `SerializationException`: the service answers a member
 /// of the wrong type ahead of the name, with a message ExtendDB does not
 /// match.
@@ -139,6 +202,7 @@ fn rows() -> Vec<(&'static str, Value, Option<String>)> {
             one(&a1024, "transactItems.1.member.put.tableName", LEN255),
         ),
     ];
+    rows.extend(order_rows());
     rows.extend(vec![
         (
             "GetItem",

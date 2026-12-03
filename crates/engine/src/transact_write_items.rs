@@ -69,6 +69,29 @@ pub async fn handle_transact_write_items(
     // before authorization.
     request_limits::check_transact_count(input.transact_items.len(), "TransactWriteItem")?;
 
+    // The client request token's length is checked after the item count and
+    // the enum members read during deserialization, and ahead of the table
+    // names, the one-operation check and each item's own checks (measured
+    // 2026-10-27: a 37-character token is reported ahead of a missing table,
+    // a condition syntax error and a malformed key number; measured
+    // 2026-11-11: ahead of an attribute name over the size limit and a
+    // number the service cannot read; measured 2026-12-03: ahead of a table
+    // name of 2 characters and an action with two members). DynamoDB checks
+    // it ahead of the count and the enum members too, and lists it with a
+    // count fault or a table name over 1024 characters in one message
+    // (measured 2026-11-24 and 2026-12-03).
+    if let Some(ref token) = input.client_request_token {
+        validate_client_request_token(token)?;
+    }
+
+    // A table name of a bad length comes ahead of an action with two members,
+    // an attribute name over the size limit and an `ExpressionAttributeNames`
+    // value over it (measured 2026-12-03).
+    extenddb_core::validation::table_name_length::validate_transact_write_names(
+        &input.transact_items,
+        &ctx.limits,
+    )?;
+
     // Validate each item has exactly one operation
     for (i, twi) in input.transact_items.iter().enumerate() {
         let count = [
@@ -87,18 +110,6 @@ pub async fn handle_transact_write_items(
         }
     }
 
-    // The client request token's length is checked after the item count,
-    // the one-operation check above and the enum members read during
-    // deserialization, and ahead of each item's own checks (measured
-    // 2026-10-27: a 37-character token is reported ahead of a missing table,
-    // a condition syntax error and a malformed key number; measured
-    // 2026-11-11: ahead of an attribute name over the size limit and a
-    // number the service cannot read). DynamoDB checks it ahead of all three,
-    // and lists it with a count fault in one message (measured 2026-11-24).
-    if let Some(ref token) = input.client_request_token {
-        validate_client_request_token(token)?;
-    }
-
     // Attribute names over the size limit are request-shape validation of
     // each member, run for every member in request order before any member's
     // table lookup: a request whose first member names a missing table
@@ -106,11 +117,6 @@ pub async fn handle_transact_write_items(
     for twi in &input.transact_items {
         validate_member_attribute_name_sizes(twi, &ctx.limits)?;
     }
-
-    extenddb_core::validation::table_name_length::validate_transact_write_names(
-        &input.transact_items,
-        &ctx.limits,
-    )?;
 
     // Resolve table key info, validate inputs, parse expressions, and check
     // for duplicate targets — all in a single pass to avoid redundant
