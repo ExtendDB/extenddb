@@ -9,7 +9,11 @@ few seconds after ``DeleteTable`` returns. In that window a second
 ``Attempt to change a resource which is still in use: Table is being deleted:
 <name>`` (measured 2026-10-24), and ``PutItem``, ``GetItem``, ``Query`` and
 ``Scan`` are served; once the table is gone, ``GetItem`` of an item written in
-the window is ``ResourceNotFoundException`` (measured 2026-10-25).
+the window is ``ResourceNotFoundException`` (measured 2026-10-25). The service
+serves the data plane for the first seconds of the window only, and then
+answers ``ResourceNotFoundException`` while ``DescribeTable`` still reads
+``DELETING`` (measured 2026-11-27), so these tests send their requests at once
+after ``DeleteTable``. ExtendDB serves them for the whole window.
 
 ``TagResource`` and ``UntagResource`` on the table ARN answer that same
 sentence in the window and ``ListTagsOfResource`` is served with the tags; on
@@ -256,6 +260,23 @@ class TestDeletingWindowDataPlane:
         with pytest.raises(ClientError) as exc:
             dynamodb_client.get_item(TableName=name, Key={"pk": {"S": "w1"}}, ConsistentRead=True)
         assert_validation(exc.value, NOT_FOUND, "ResourceNotFoundException")
+        # The window write went with the table: a table created again under
+        # the name does not have it.
+        dynamodb_client.create_table(
+            TableName=name,
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        wait_for_active(dynamodb_client, name)
+        try:
+            got = dynamodb_client.get_item(
+                TableName=name, Key={"pk": {"S": "w1"}}, ConsistentRead=True
+            )
+            assert "Item" not in got
+        finally:
+            dynamodb_client.delete_table(TableName=name)
+            wait_for_deleted(dynamodb_client, name, timeout=120.0)
 
     def test_index_reads_after_the_table_is_gone_are_not_found(self, dynamodb_client, is_extenddb):
         """Query and Scan on an index of a table that is gone are ResourceNotFoundException,

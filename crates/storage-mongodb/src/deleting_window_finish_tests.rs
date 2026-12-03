@@ -105,44 +105,51 @@ async fn the_control_plane_finishes_a_delete_left_deleting() {
 /// pass), so one can reach its last steps after the other has removed the
 /// document and the name has been created again. That late run leaves the new
 /// table whole, its tag included: tags are keyed by the ARN, which the new
-/// table shares.
+/// table shares. The new table is ACTIVE, or itself `DELETING` (a DeleteTable
+/// of it under way), where only the table id in the last step's filter tells
+/// the two documents apart.
 #[tokio::test]
 async fn a_late_second_run_of_a_delete_leaves_a_new_table_of_the_name_whole() {
-    let Some(f) = Fixture::new().await else {
-        return;
-    };
-    let (old, old_index_ids) = f.create_full_table().await;
-    f.leave_deleting(transition_in(60)).await;
+    for new_status in ["ACTIVE", "DELETING"] {
+        let Some(f) = Fixture::new().await else {
+            return;
+        };
+        let (old, old_index_ids) = f.create_full_table().await;
+        f.leave_deleting(transition_in(60)).await;
 
-    f.engine
-        .finish_table_delete(ACCOUNT, TABLE, &old.table_id, &old.table_arn)
-        .await
-        .expect("the first run");
-    let left = f.leftovers(&old, &old_index_ids).await;
-    assert!(
-        left.is_empty(),
-        "after the first run these remain: {left:?}"
-    );
+        f.engine
+            .finish_table_delete(ACCOUNT, TABLE, &old.table_id, &old.table_arn)
+            .await
+            .expect("the first run");
+        let left = f.leftovers(&old, &old_index_ids).await;
+        assert!(
+            left.is_empty(),
+            "after the first run these remain: {left:?}"
+        );
 
-    let (new, new_index_ids) = f.create_full_table().await;
-    assert_eq!(
-        new.table_arn, old.table_arn,
-        "precondition: the ARN is shared"
-    );
-    f.engine
-        .finish_table_delete(ACCOUNT, TABLE, &old.table_id, &old.table_arn)
-        .await
-        .expect("the late second run");
-    let left = f.leftovers(&new, &new_index_ids).await;
-    assert_eq!(
-        left.len(),
-        6,
-        "the new table's document, collections, index document, tag and stream shards \
-         stay: {left:?}"
-    );
-    assert_eq!(f.status().await.as_deref(), Some("ACTIVE"));
+        let (new, new_index_ids) = f.create_full_table().await;
+        assert_eq!(
+            new.table_arn, old.table_arn,
+            "precondition: the ARN is shared"
+        );
+        if new_status == "DELETING" {
+            f.leave_deleting(transition_in(60)).await;
+        }
+        f.engine
+            .finish_table_delete(ACCOUNT, TABLE, &old.table_id, &old.table_arn)
+            .await
+            .expect("the late second run");
+        let left = f.leftovers(&new, &new_index_ids).await;
+        assert_eq!(
+            left.len(),
+            6,
+            "{new_status}: the new table's document, collections, index document, tag and \
+             stream shards stay: {left:?}"
+        );
+        assert_eq!(f.status().await.as_deref(), Some(new_status));
 
-    f.finish().await;
+        f.finish().await;
+    }
 }
 
 /// A delete whose transition time is still ahead belongs to a DeleteTable

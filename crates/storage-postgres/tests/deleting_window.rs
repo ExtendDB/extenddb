@@ -22,11 +22,13 @@
 //! `EXTENDDB_TEST_PG_REQUIRED` is set, as in CI, which makes it a failure.
 //!
 //! The data-plane tests (`deleting_window/data_plane.rs`) pin the other half of
-//! the window: DynamoDB serves `PutItem`, `GetItem`, `Query` and `Scan` on a
-//! `DELETING` table until the table is gone, then answers
-//! `ResourceNotFoundException` (measured 2026-10-25). Two `DeleteTable` calls
-//! on one `ACTIVE` table get one `200` and one `ResourceInUseException` with
-//! the `Table is being deleted` sentence.
+//! the window. DynamoDB serves `PutItem`, `GetItem`, `Query` and `Scan` on a
+//! `DELETING` table for the first seconds of the window, then answers
+//! `ResourceNotFoundException` while `DescribeTable` still reads `DELETING`
+//! (measured 2026-10-25 and 2026-11-27). ExtendDB serves them for the whole
+//! window and answers `ResourceNotFoundException` once the data table is
+//! gone. Two `DeleteTable` calls on one `ACTIVE` table get one `200` and one
+//! `ResourceInUseException` with the `Table is being deleted` sentence.
 
 #[path = "deleting_window/data_plane.rs"]
 mod data_plane;
@@ -34,8 +36,9 @@ mod data_plane;
 use std::sync::Arc;
 
 use extenddb_core::types::{
-    AttributeDefinition, BillingMode, CreateTableInput, DeleteTableInput, KeySchemaElement,
-    KeyType, ScalarAttributeType, TableStatus, UpdateTableInput,
+    AttributeDefinition, BillingMode, CreateTableInput, DeleteTableInput, GsiInput,
+    KeySchemaElement, KeyType, Projection, ProjectionType, ScalarAttributeType, TableStatus,
+    UpdateTableInput,
 };
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
@@ -71,9 +74,9 @@ impl Scratch {
         } = self;
         drop(engine);
         catalog.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -134,10 +137,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
 
     let url = format!("{base}/{db_name}");
     let catalog = PgPoolOptions::new()
@@ -146,7 +151,7 @@ async fn scratch() -> Scratch {
         .await
         .expect("connect to the scratch database");
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&catalog)
             .await
             .expect("apply a shipped migration");
@@ -250,6 +255,42 @@ async fn create_table_named(s: &Scratch, table: &str) {
         status_of(&s.catalog, table).await.as_deref(),
         Some("ACTIVE")
     );
+}
+
+/// Create `TABLE` with a string hash key `pk` and a GSI `gsi1` on the string
+/// `gk`, completing inline (delay 0).
+async fn create_table_with_gsi(s: &Scratch) {
+    let s_attr = |name: &str| AttributeDefinition {
+        attribute_name: name.to_owned(),
+        attribute_type: ScalarAttributeType::S,
+    };
+    let hash = |name: &str| KeySchemaElement {
+        attribute_name: name.to_owned(),
+        key_type: KeyType::Hash,
+    };
+    s.engine
+        .create_table(
+            ACCOUNT,
+            CreateTableInput {
+                table_name: TABLE.to_owned(),
+                key_schema: vec![hash("pk")],
+                attribute_definitions: vec![s_attr("pk"), s_attr("gk")],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                global_secondary_indexes: Some(vec![GsiInput {
+                    index_name: "gsi1".to_owned(),
+                    key_schema: vec![hash("gk")],
+                    projection: Projection {
+                        projection_type: ProjectionType::All,
+                        non_key_attributes: None,
+                    },
+                    provisioned_throughput: None,
+                    warm_throughput: None,
+                }]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create the table with gsi1");
 }
 
 /// Delete `TABLE` with a delay long enough that the row stays `DELETING` for
@@ -465,10 +506,12 @@ async fn an_abandoned_restore_target_being_removed_is_not_found() {
     .await
     .expect("make the table a restore target");
 
+    register_restore(&s, &table_id, "RUNNING").await;
+
     let mut holder = s.catalog.begin().await.expect("the holder's transaction");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE \"_ddb_{table_id}\" IN ACCESS SHARE MODE"
-    ))
+    )))
     .execute(&mut *holder)
     .await
     .expect("hold the data table");
@@ -502,5 +545,71 @@ async fn an_abandoned_restore_target_being_removed_is_not_found() {
         "the removal dropped the row"
     );
 
+    s.cleanup().await;
+}
+
+/// The job record a restore writes beside its target, with `status`.
+async fn register_restore(s: &Scratch, table_id: &str, status: &str) {
+    sqlx::query(
+        "INSERT INTO table_restores (table_id, source_backup_arn, source_table_arn, \
+         restore_date_time, status, kind, owner_generation, heartbeat_at) \
+         VALUES ($1, 'arn:aws:dynamodb:us-east-1:123456789012:table/src/backup/01', \
+         'arn:aws:dynamodb:us-east-1:123456789012:table/src', NOW(), $2, 'legacy', 0, NOW())",
+    )
+    .bind(table_id)
+    .bind(status)
+    .execute(&s.catalog)
+    .await
+    .expect("register the restore");
+}
+
+/// A `DELETING` row with a restore record, as `abort_restore` of v1.0.0 and
+/// v1.1.0 leaves its claim (transition time `NOW()`): a row that outlives an
+/// upgrade when its drop failed, or that a server of those releases writes
+/// into a shared catalog. The data plane reads it, and `index_info`, by its
+/// restore record: `RUNNING` and `FAILED` are a restore target under removal,
+/// not found; `DONE` is a restored table that `DeleteTable` marked, served.
+#[tokio::test]
+async fn a_restore_target_claimed_by_an_earlier_release_is_not_found() {
+    if base_conn().is_none() {
+        return skip("a_restore_target_claimed_by_an_earlier_release_is_not_found");
+    }
+    let s = scratch().await;
+    for (table, restore) in [
+        ("t_running", "RUNNING"),
+        ("t_failed", "FAILED"),
+        ("t_done", "DONE"),
+    ] {
+        create_table_named(&s, table).await;
+        let table_id: String = sqlx::query_scalar(
+            "UPDATE tables SET table_status = 'DELETING', status_transition_at = NOW() \
+             WHERE account_id = $1 AND table_name = $2 RETURNING table_id",
+        )
+        .bind(ACCOUNT)
+        .bind(table)
+        .fetch_one(&s.catalog)
+        .await
+        .expect("claim the table as an earlier release does");
+        register_restore(&s, &table_id, restore).await;
+
+        let key_info = s.engine.table_key_info(ACCOUNT, table).await.map(|_| ());
+        let index = s
+            .engine
+            .index_info(ACCOUNT, table, "gsi1")
+            .await
+            .map(|_| ());
+        let gone = || Err(StorageError::TableNotFound(table.to_owned()));
+        let (want_key_info, want_index) = if restore == "DONE" {
+            (Ok(()), Err(StorageError::IndexNotFound("gsi1".to_owned())))
+        } else {
+            (gone(), gone())
+        };
+        assert_eq!(
+            format!("{key_info:?}"),
+            format!("{want_key_info:?}"),
+            "{restore}"
+        );
+        assert_eq!(format!("{index:?}"), format!("{want_index:?}"), "{restore}");
+    }
     s.cleanup().await;
 }
