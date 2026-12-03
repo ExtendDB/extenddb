@@ -315,8 +315,10 @@ type Change = (Value, [bool; 2]);
 /// table before, then each change in order. While UPDATING covers the
 /// UpdateTable response and a DescribeTable right after. Measured in
 /// us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19. The service sent none
-/// after CreateTable, and none in the DeleteTable response.
-fn last_increase_rows() -> [(Value, Vec<Change>); 5] {
+/// after CreateTable, and none in the DeleteTable response. The last row, a
+/// raise and then a lowering, is not measured: ExtendDB sends no member after
+/// the lowering.
+fn last_increase_rows() -> [(Value, Vec<Change>); 6] {
     [
         (
             provisioned(5, 7),
@@ -326,6 +328,10 @@ fn last_increase_rows() -> [(Value, Vec<Change>); 5] {
         (provisioned(5, 7), vec![(units(9, 6), [true, true])]),
         (provisioned(5, 7), vec![(units(4, 6), [false, false])]),
         (on_demand(), vec![(provisioned(5, 7), [true, false])]),
+        (
+            provisioned(5, 7),
+            vec![(units(9, 11), [true, true]), (units(4, 6), [false, false])],
+        ),
     ]
 }
 

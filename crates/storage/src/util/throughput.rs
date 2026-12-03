@@ -47,10 +47,9 @@ impl TableThroughputRecord {
     /// after it carries one. After a switch from `PAY_PER_REQUEST`, whose
     /// units read as zero, the member is sent only while the table is
     /// `UPDATING` (measured in us-east-1 on 2026-11-14, 2026-11-16 and
-    /// 2026-11-19). A request that lowers both units leaves the member as it
-    /// was: the DynamoDB API reference of `ProvisionedThroughputDescription`
-    /// defines it as "the date and time of the last provisioned throughput
-    /// increase for this table".
+    /// 2026-11-19). No recorded measurement lowers a table that was raised,
+    /// so after a request that lowers a unit and raises none the member is
+    /// left out. A request with the stored units keeps the record.
     #[must_use]
     pub fn for_update(
         stored: Option<Self>,
@@ -63,8 +62,13 @@ impl TableThroughputRecord {
             || requested.write_capacity_units > before.write_capacity_units;
         let now = epoch_seconds_now();
         let stamp = Some((now * 1000.0).round() / 1000.0);
+        let unchanged = (
+            requested.read_capacity_units,
+            requested.write_capacity_units,
+        ) == (before.read_capacity_units, before.write_capacity_units);
         let (last_increase_date_time, reported_until) = match (raises, was_provisioned) {
-            (false, _) => (before.last_increase_date_time, before.reported_until),
+            (false, _) if unchanged => (before.last_increase_date_time, before.reported_until),
+            (false, _) => (None, None),
             (true, true) => (stamp, None),
             (true, false) => (stamp, Some(updating_until.unwrap_or(now))),
         };
@@ -127,26 +131,32 @@ mod tests {
         );
     }
 
-    /// A request that lowers both units keeps the instant of the last raise.
+    /// After a raise to 9/11: a request that lowers a unit and raises none
+    /// leaves the instant out, and the stored units keep the record.
     #[test]
-    fn a_lowering_keeps_the_instant_of_the_last_raise() {
+    fn a_lowering_after_a_raise_leaves_the_instant_out() {
         let raised = TableThroughputRecord {
             read_capacity_units: 9,
             write_capacity_units: 11,
             last_increase_date_time: Some(1_794_674_043.024),
             reported_until: None,
         };
-        let lowered = ProvisionedThroughput {
-            read_capacity_units: 4,
-            write_capacity_units: 6,
-        };
-        assert_eq!(
-            TableThroughputRecord::for_update(Some(raised), true, &lowered, None),
-            TableThroughputRecord {
-                read_capacity_units: 4,
-                write_capacity_units: 6,
-                ..raised
-            }
-        );
+        for (units, kept) in [((4, 6), false), ((9, 6), false), ((9, 11), true)] {
+            let requested = ProvisionedThroughput {
+                read_capacity_units: units.0,
+                write_capacity_units: units.1,
+            };
+            let instant = kept.then_some(1_794_674_043.024);
+            assert_eq!(
+                TableThroughputRecord::for_update(Some(raised), true, &requested, None),
+                TableThroughputRecord {
+                    read_capacity_units: units.0,
+                    write_capacity_units: units.1,
+                    last_increase_date_time: instant,
+                    reported_until: None,
+                },
+                "{units:?}"
+            );
+        }
     }
 }
