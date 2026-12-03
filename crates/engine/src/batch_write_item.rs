@@ -14,8 +14,10 @@ use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::params::check_parameter_types;
 use extenddb_core::types::{
     BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    TableKeyInfo, WriteRequest, extract_key, is_base64_refusal, item_size_bytes,
+    TableKeyInfo, WriteRequest, extract_key, first_duplicates_as_sent, is_base64_refusal,
+    is_listed_duplicates, item_size_bytes,
 };
+use extenddb_core::validation::number::NUMBER_SET_DUPLICATES;
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
     validate_batch_key_only, validate_index_keys, validate_item_nesting_depth, validate_item_size,
@@ -54,8 +56,27 @@ pub async fn handle_batch_write_item(
     if let Some(text) = padding_refusal(&body["RequestItems"]) {
         return Err(crate::serialization_exception(text));
     }
+    // A set that holds a member twice lists its members as sent here, and a
+    // number set's text has no `One or more parameter values were invalid: `
+    // and no period (measured 2026-11-22). The deserializer lists them
+    // sorted, so its text is replaced with that of the first such set in the
+    // items and keys, the set it refused: a set in a member that the
+    // deserializer skips is not read (measured 2026-12-02). A number set's
+    // text names no member, so the walk skips number sets and the
+    // deserializer's text for one is replaced with that constant.
+    let as_sent = written_values(&body["RequestItems"]).find_map(first_duplicates_as_sent);
     let input: BatchWriteItemInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
+        serde_json::from_value(body).map_err(|e| match crate::deserialize_error(e) {
+            DynamoDbError::ValidationException(message) if is_listed_duplicates(&message) => {
+                let number_set = message.ends_with(&format!("{NUMBER_SET_DUPLICATES}."));
+                DynamoDbError::ValidationException(if number_set {
+                    NUMBER_SET_DUPLICATES.to_owned()
+                } else {
+                    as_sent.unwrap_or(message)
+                })
+            }
+            other => other,
+        })?;
 
     // Validate the table and request counts: RequestItems not empty, at most
     // 25 tables, at most 25 requests per table and in total, at least one
@@ -632,6 +653,8 @@ fn collect_icm_if_needed(
 mod padding_tests;
 #[cfg(test)]
 mod scripted;
+#[cfg(test)]
+mod set_duplicates_tests;
 #[cfg(test)]
 mod write_batch_deferral_tests;
 #[cfg(test)]
