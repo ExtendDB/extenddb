@@ -31,6 +31,9 @@ use extenddb_core::validation::{
     validate_item_size, validate_key_sizes,
 };
 
+mod creation_parameters;
+use creation_parameters::validate_table_creation_parameters;
+
 /// The `ImportTable` work after the enabled check: create the table from
 /// `TableCreationParameters`, then read the items from the local file named by
 /// `FileSource` and insert them.
@@ -42,6 +45,12 @@ pub(super) async fn import_table(
 
     let start_time = epoch_seconds();
     let tcp = &input.table_creation_parameters;
+    let create_input = create_table_input_from_params(tcp);
+
+    // The service refuses parameters CreateTable would refuse before it reads
+    // the source: a bad name with an S3 bucket that does not exist is the
+    // name's refusal (measured 2026-11-02 and 2026-12-04).
+    validate_table_creation_parameters(&create_input, &ctx.limits)?;
 
     // Validate and canonicalize the source path before creating anything. Files
     // are namespaced per account, so a caller can only read beneath its own
@@ -68,8 +77,6 @@ pub(super) async fn import_table(
             ctx.limits.max_import_file_bytes
         )));
     }
-
-    let create_input = create_table_input_from_params(tcp);
 
     let table_desc = ctx
         .storage
@@ -417,9 +424,8 @@ fn create_table_input_from_params(tcp: &TableCreationParameters) -> CreateTableI
         table_throughput_mode: None,
         provisioned_throughput: tcp.provisioned_throughput.clone(),
         // TableCreationParameters has no table-level WarmThroughput, and an
-        // imported index's is cleared the same way: ImportTable does not run
-        // CreateTable's validation, so a value kept here would be stored
-        // unchecked. Imported tables and indexes report the defaults.
+        // imported index's is cleared the same way. Imported tables and
+        // indexes report the defaults.
         global_secondary_indexes: tcp.global_secondary_indexes.clone().map(|gsis| {
             gsis.into_iter()
                 .map(|gsi| extenddb_core::types::GsiInput {
@@ -475,7 +481,7 @@ fn epoch_seconds() -> f64 {
 }
 
 #[cfg(test)]
-mod import_warm_throughput_tests {
+mod import_table_tests {
     use super::*;
 
     /// An imported index's WarmThroughput is not stored, as the table's is

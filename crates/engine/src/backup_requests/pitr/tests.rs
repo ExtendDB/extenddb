@@ -7,7 +7,7 @@ use super::{
     pitr_restore_unavailable_error, pitr_unsupported_error, point_in_time_recovery_enabled,
     refuse_before_authorization, restore_source_table_name, table_name_member,
 };
-use super::{check_source_table_name, check_table_name};
+use super::{check_length_first_table_name, check_table_name};
 use extenddb_core::error::DynamoDbError;
 use serde_json::json;
 
@@ -288,7 +288,11 @@ fn the_restore_source_name_is_checked_for_length_then_pattern() {
     let length = "TableName must be at least 3 characters long and at most 255 characters long";
     for name in [String::new(), "ab".to_owned(), "x".repeat(256)] {
         assert_eq!(
-            validation_message(check_source_table_name(&name, BOUNDS)),
+            validation_message(check_length_first_table_name(
+                &name,
+                "sourceTableName",
+                BOUNDS
+            )),
             length,
             "{name:?}"
         );
@@ -302,7 +306,11 @@ fn the_restore_source_name_is_checked_for_length_then_pattern() {
         );
     }
     assert_eq!(
-        validation_message(check_source_table_name("ab", (5, 10))),
+        validation_message(check_length_first_table_name(
+            "ab",
+            "sourceTableName",
+            (5, 10)
+        )),
         "TableName must be at least 5 characters long and at most 10 characters long"
     );
     let arn = format!("{P}Music");

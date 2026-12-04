@@ -87,21 +87,37 @@ fn check_table_name(name: &str, bounds: (usize, usize)) -> Result<(), DynamoDbEr
     super::validate_name_member(name, "tableName", bounds)
 }
 
-/// `SourceTableName` on the restore, checked before the source table is
-/// looked up. A length outside the bounds is the service's "TableName must
-/// be at least <min> characters long and at most <max> characters long"
-/// (measured with an empty name, where the bounds are the model's 3 and
+/// A table name member that the service checks for length before its
+/// pattern: `SourceTableName` on the restore, checked before the source
+/// table is looked up, and `TableCreationParameters.TableName` on
+/// `ImportTable`. A length outside the bounds is the service's "TableName
+/// must be at least <min> characters long and at most <max> characters
+/// long" (measured on the restore with an empty name, and on the import with
+/// names of 0, 2 and 256 characters, where the bounds are the model's 3 and
 /// 255; here they are the deployment's), and a name that fails the pattern
-/// is the model's constraint text at `sourceTableName` (measured with a
-/// table ARN as the name).
-fn check_source_table_name(name: &str, (min, max): (usize, usize)) -> Result<(), DynamoDbError> {
+/// is the model's constraint text at `location` (measured on the restore
+/// with a table ARN as the name).
+pub(crate) fn check_length_first_table_name(
+    name: &str,
+    location: &str,
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    check_table_name_length(name, bounds)?;
+    super::validate_name_member(name, location, bounds)
+}
+
+/// The length half of [`check_length_first_table_name`].
+pub(crate) fn check_table_name_length(
+    name: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
     let length = name.chars().count();
     if length < min || length > max {
         return Err(DynamoDbError::ValidationException(format!(
             "TableName must be at least {min} characters long and at most {max} characters long"
         )));
     }
-    super::validate_name_member(name, "sourceTableName", (min, max))
+    Ok(())
 }
 
 /// The service's refusal for a missing member, by its model path.
@@ -218,7 +234,7 @@ fn point_in_time_recovery_enabled(body: &Value) -> Result<bool, DynamoDbError> {
 }
 
 /// The restore's source table name, from `SourceTableName`, checked against
-/// `bounds` ([`check_source_table_name`]), or from `SourceTableArn`, which
+/// `bounds` ([`check_length_first_table_name`]), or from `SourceTableArn`, which
 /// must name a table: an index, stream or backup ARN is refused with the
 /// service's text. Exactly one of the two members may be given.
 fn restore_source_table_name(
@@ -229,7 +245,7 @@ fn restore_source_table_name(
     let arn = body.get("SourceTableArn").and_then(Value::as_str);
     match (name, arn) {
         (Some(name), None) => {
-            check_source_table_name(name, bounds)?;
+            check_length_first_table_name(name, "sourceTableName", bounds)?;
             Ok(name.to_owned())
         }
         (None, Some(arn)) => crate::import_export::extract_table_name_from_arn(arn),
