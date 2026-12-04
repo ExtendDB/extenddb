@@ -797,15 +797,9 @@ mod gate_tests;
 
 #[cfg(test)]
 mod exclusive_start_key_tests {
-    use extenddb_core::error::DynamoDbError;
-    use extenddb_core::types::{
-        EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput, ScanInput,
-    };
+    use extenddb_core::error::{DynamoDbError, INVALID_START_KEY};
+    use extenddb_core::types::{MULTI_ATTRIBUTE_VALUE, QueryInput, ScanInput};
     use serde_json::json;
-
-    fn prefixed(text: &str) -> String {
-        format!("The provided starting key is invalid: {text}")
-    }
 
     // The production deserialize path (serde_json::from_value + deserialize_error),
     // exactly as query.rs and scan.rs run it.
@@ -825,60 +819,27 @@ mod exclusive_start_key_tests {
             .unwrap_err()
     }
 
+    /// The engine maps the descriptor count refusals and an empty `NS` to a
+    /// `ValidationException`, on Query and Scan. The core table pins the full
+    /// set of shapes.
     #[test]
-    fn empty_value_is_prefixed_validation_exception() {
-        for err in [query_err(json!({"pk": {}})), scan_err(json!({"pk": {}}))] {
-            match err {
-                DynamoDbError::ValidationException(m) => {
-                    assert_eq!(m, prefixed(EMPTY_ATTRIBUTE_VALUE))
-                }
-                other => panic!("expected ValidationException, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn unknown_descriptor_is_prefixed_validation_exception() {
-        let esk = json!({"pk": {"X": "1"}});
-        for err in [query_err(esk.clone()), scan_err(esk)] {
-            match err {
-                DynamoDbError::ValidationException(m) => {
-                    assert_eq!(m, prefixed(EMPTY_ATTRIBUTE_VALUE))
-                }
-                other => panic!("expected ValidationException, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn empty_number_set_keeps_its_own_message_unprefixed() {
-        const NS_EMPTY: &str =
-            "One or more parameter values were invalid: An number set  may not be empty";
-        for err in [
-            query_err(json!({"pk": {"NS": []}})),
-            scan_err(json!({"pk": {"NS": []}})),
-        ] {
-            match err {
-                DynamoDbError::ValidationException(m) => assert_eq!(m, NS_EMPTY),
-                other => panic!("expected ValidationException, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn nested_and_multi_member_values_are_prefixed_validation_exceptions() {
+    fn start_key_refusals_are_validation_exceptions() {
+        let multi = format!("{INVALID_START_KEY}: {MULTI_ATTRIBUTE_VALUE}");
         for (esk, text) in [
-            (json!({"pk": {"L": [{"X": "1"}]}}), EMPTY_ATTRIBUTE_VALUE),
-            (json!({"pk": {"M": {"a": {}}}}), EMPTY_ATTRIBUTE_VALUE),
-            (json!({"pk": {"S": "a", "N": "1"}}), MULTI_ATTRIBUTE_VALUE),
             (
-                json!({"pk": {"L": [{"S": "a", "N": "1"}]}}),
-                MULTI_ATTRIBUTE_VALUE,
+                json!({"pk": {"L": [{"X": "1"}]}}),
+                "The provided starting key is invalid: Supplied AttributeValue is empty, \
+                 must contain exactly one of the supported datatypes",
+            ),
+            (json!({"pk": {"S": "a", "N": "1"}}), multi.as_str()),
+            (
+                json!({"pk": {"NS": []}}),
+                "One or more parameter values were invalid: An number set  may not be empty",
             ),
         ] {
             for err in [query_err(esk.clone()), scan_err(esk.clone())] {
                 match err {
-                    DynamoDbError::ValidationException(m) => assert_eq!(m, prefixed(text), "{esk}"),
+                    DynamoDbError::ValidationException(m) => assert_eq!(m, text, "{esk}"),
                     other => panic!("expected ValidationException for {esk}, got {other:?}"),
                 }
             }

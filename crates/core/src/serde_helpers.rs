@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use serde::de::{self, Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::error::INVALID_START_KEY;
 use crate::types::{AttributeValue, EMPTY_ATTRIBUTE_VALUE, Item, MULTI_ATTRIBUTE_VALUE};
 
 /// Maximum placeholder key length in bytes, including the `#` / `:` prefix.
@@ -155,19 +156,17 @@ where
 /// The `AttributeValue` type descriptors ExtendDB recognizes.
 const KNOWN_DESCRIPTORS: &[&str] = &["S", "N", "B", "SS", "NS", "BS", "M", "L", "BOOL", "NULL"];
 
-/// The sentence DynamoDB puts ahead of a refusal of an `ExclusiveStartKey`
-/// value's shape.
-const INVALID_START_KEY: &str = "The provided starting key is invalid";
-
 /// Read one `ExclusiveStartKey` value, and each value nested in its `L` or
-/// `M`, as DynamoDB does (measured 2026-12-01, us-east-1). Members that are
-/// not descriptors, and descriptors whose payload is null, are ignored. A
-/// value with no other descriptor is "empty" and one with several is "more
-/// than one datatypes set". These two
-/// refusals carry the starting-key sentence. An empty `NS`, an `SS` with
-/// duplicates and a `NULL` of false keep their own text with no prefix.
-/// Elements of an `L` are read in order, so the first bad element decides the
-/// answer.
+/// `M`, as DynamoDB does when each payload is valid (measured 2026-12-01,
+/// us-east-1). Members that are not descriptors, and descriptors whose
+/// payload is null, are ignored. A value with no other descriptor is "empty"
+/// and one with several is "more than one datatypes set". These two refusals
+/// carry the starting-key sentence. When the one descriptor is an empty `NS`,
+/// an `SS` with duplicates or a `NULL` of false, its own text is kept with no
+/// prefix. Elements of an `L` are read in order, and the first element that
+/// this reader refuses decides the answer. The service reads each payload
+/// before it counts the descriptors, so a payload fault such as a bad number
+/// decides first there; this reader counts first (#720).
 fn start_key_value(value: Value) -> Result<AttributeValue, String> {
     let Value::Object(object) = value else {
         return serde_json::from_value(value).map_err(|e| e.to_string());
@@ -290,6 +289,10 @@ mod tests {
             (r#"{"M":{"a":{"X":"1"}}}"#, empty),
             (r#"{"L":[{"S":"a","N":"1"}]}"#, multi),
             (r#"{"NS":[]}"#, NS_EMPTY),
+            (
+                r#"{"NULL":false}"#,
+                "One or more parameter values were invalid: Null attribute value types must have the value of true",
+            ),
             (r#"{"NS":[],"X":"1"}"#, NS_EMPTY),
             (r#"{"L":[{"NS":[]}]}"#, NS_EMPTY),
             (r#"{"L":[{"NS":[]},{}]}"#, NS_EMPTY),
