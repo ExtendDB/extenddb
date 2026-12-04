@@ -460,8 +460,30 @@ pub fn load(config_path: &str) -> anyhow::Result<AppConfig> {
     let config = config::Config::builder()
         .add_source(config::File::with_name(config_path).required(false))
         .add_source(environment(None))
-        .build()?;
+        .build()
+        .map_err(file_error)?;
     validated(config.try_deserialize()?)
+}
+
+/// A config file that does not parse, described without the text of the line:
+/// the `config` crate's message quotes it, and the line may hold a password or
+/// a connection string.
+fn file_error(error: config::ConfigError) -> anyhow::Error {
+    let config::ConfigError::FileParse { uri, cause } = &error else {
+        return error.into();
+    };
+    let content = uri
+        .as_deref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let detail = match cause.downcast_ref::<toml::de::Error>() {
+        Some(toml_error) => extenddb_storage::config::redact::toml_error_text(&content, toml_error),
+        None => "the file does not parse (the line is not shown)".to_owned(),
+    };
+    match uri {
+        Some(path) => anyhow::anyhow!("{detail} in {path}"),
+        None => anyhow::anyhow!("{detail}"),
+    }
 }
 
 /// The `EXTENDDB__*` variables as a configuration source, `__` between

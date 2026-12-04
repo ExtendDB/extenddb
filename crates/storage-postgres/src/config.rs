@@ -5,10 +5,13 @@
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresStorageConfig {
-    #[serde(default = "default_connection_string")]
+    #[serde(
+        default = "default_connection_string",
+        deserialize_with = "extenddb_storage::config::redact::secret_string::string"
+    )]
     pub connection_string: String,
     // string_coerce: environment-variable overrides
     // (EXTENDDB__STORAGE__POSTGRES__POOL_SIZE=10) arrive as strings; accept
@@ -25,6 +28,17 @@ pub struct PostgresStorageConfig {
         deserialize_with = "extenddb_storage::config::string_coerce::opt_u32"
     )]
     pub catalog_pool_size: Option<u32>,
+}
+
+/// The connection string carries the password, so it is not printed.
+impl std::fmt::Debug for PostgresStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresStorageConfig")
+            .field("connection_string", &"<redacted>")
+            .field("pool_size", &self.pool_size)
+            .field("catalog_pool_size", &self.catalog_pool_size)
+            .finish()
+    }
 }
 
 impl Default for PostgresStorageConfig {

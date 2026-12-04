@@ -39,8 +39,7 @@ impl MongoBootstrapper {
             StorageError::Internal(format!("Cannot read config file '{config_path}': {e}"))
         })?;
 
-        let config: toml::Value = config_content
-            .parse()
+        let config = extenddb_storage::config::redact::parse_toml(&config_content)
             .map_err(|e| StorageError::Internal(format!("Cannot parse config: {e}")))?;
 
         let connection_string = config
@@ -382,8 +381,9 @@ impl Bootstrapper for MongoBootstrapper {
         self.catalog.clone()
     }
 
+    /// Shown by `destroy`, so the password is left out.
     fn endpoint_info(&self) -> String {
-        self.connection_string.clone()
+        redact_connection_string(&self.connection_string)
     }
 
     fn catalog_connection_url(&self) -> String {
