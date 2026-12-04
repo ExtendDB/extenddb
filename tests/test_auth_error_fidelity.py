@@ -16,9 +16,11 @@ REQ-TEST-001, REQ-AUTH-001
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -257,6 +259,14 @@ def _env_credentials() -> tuple[str, str, str | None]:
     return frozen.access_key, frozen.secret_key, frozen.token
 
 
+# The documentation's example key and a zero signature.
+_CRED = "Credential=AKIAIOSFODNN7EXAMPLE/20261120/us-east-1/dynamodb/aws4_request"
+_SH = "SignedHeaders=host;x-amz-target"
+_SIG = "Signature=" + "0" * 64
+# The same key with a scope date of the send day, filled in by the test.
+_CRED_TODAY = "Credential=AKIAIOSFODNN7EXAMPLE/{today}/us-east-1/dynamodb/aws4_request"
+
+
 class TestRequestChecks:
     """Checks on the signed request other than the signature itself.
 
@@ -463,6 +473,74 @@ class TestRequestChecks:
         assert connection == "close", connection
         if self.endpoint_url is not None:
             assert text == "400 Bad Request", text[:200]
+
+    @pytest.mark.parametrize(
+        "operation,pairs,answer",
+        [
+            ("DescribeTable", "garbage", "equal-sign"),
+            ("DescribeTable", f"garbage, {_CRED}, {_SH}, {_SIG}", "equal-sign"),
+            ("DescribeTable", f"{_CRED}, {_SH}, {_SIG}, garbage", "equal-sign"),
+            ("DescribeTable", f"{_CRED}, garbage, {_SIG}", "equal-sign"),
+            ("DescribeTable", "Credential", "equal-sign"),
+            ("DescribeTable", "=x", "other"),
+            ("DescribeTable", "Foo=bar", "other"),
+            ("PutItem", "garbage", "equal-sign"),
+            ("PutItem", f"{_CRED}, garbage", "equal-sign"),
+            ("PutItem", f"{_CRED}, {_SH}, garbage", "equal-sign"),
+            ("PutItem", f"garbage, {_CRED}, other", "equal-sign"),
+            ("PutItem", f"garbage, {_CRED}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f"{_CRED}, garbage, {_SH}, {_SIG}", "other"),
+            ("PutItem", f"{_CRED}, garbage, {_SH}, other", "other"),
+            ("PutItem", f"{_CRED_TODAY}, {_SH}, {_SIG}, garbage", "unknown-key"),
+        ],
+        ids=[
+            "alone", "first", "last", "middle", "key-only", "no-key", "unknown-key",
+            "item-alone", "item-second", "item-third", "item-first-and-last", "item-first", "item-second-of-four",
+            "item-last-of-four", "item-after-signature",
+        ],
+    )
+    def test_authorization_part_without_equal_sign(self, operation, pairs, answer):
+        # Measured against the service on 2026-11-20 (DescribeTable), and on
+        # 2026-12-02 and 2026-12-03 (PutItem). On DescribeTable a part with no
+        # '=' gets this text wherever it sits, before any missing parameter is
+        # named. On PutItem with a valid body, as here, the parts are read by
+        # position, and the third part is the rest of the value: the text
+        # answers only when a parameter is missing and the last of the three
+        # parts has no '=', and a part after the signature is part of the
+        # signature. With a body that is not a valid request, DynamoDB reads
+        # the parts by key (measured 2026-12-03), which ExtendDB does not do.
+        header = f"AWS4-HMAC-SHA256 {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
+        u = urlparse(self.url)
+        headers = [
+            ("Host", u.netloc),
+            ("X-Amz-Target", f"DynamoDB_20120810.{operation}"),
+            ("Content-Type", "application/x-amz-json-1.0"),
+            ("Authorization", header),
+        ]
+        if operation == "PutItem":
+            headers.append(("X-Amz-Date", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())))
+        body = {"TableName": "no-such-table"}
+        if operation == "PutItem":
+            body["Item"] = {"pk": {"S": "x"}}
+        status, text, _ = self._raw_request("POST", "/", headers, body=json.dumps(body).encode())
+        assert status == 400, (status, text[:300])
+        payload = json.loads(text)
+        if answer == "unknown-key":
+            assert payload["__type"].endswith("#UnrecognizedClientException"), text
+            assert payload["message"] == "The security token included in the request is invalid.", text
+            return
+        assert payload["__type"].endswith("#IncompleteSignatureException"), text
+        if answer == "other":
+            # A parameter is named as missing, or every part holds '=', and
+            # the service and extenddb answer with different texts, so only
+            # the type is checked.
+            assert not payload["message"].startswith("Invalid key=value pair (missing equal-sign)"), text
+            return
+        digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
+        assert payload["message"] == (
+            "Invalid key=value pair (missing equal-sign) in Authorization header "
+            f"(hashed with SHA-256 and encoded with Base64): '{digest}'."
+        ), text
 
     def test_session_token_with_a_long_term_key_is_rejected(self):
         _, _, env_token = _env_credentials()
