@@ -398,8 +398,8 @@ second holds the most buckets, 1,742, which is 111,488 bytes (109 KiB). An
 operation the account sends once a day holds two buckets. With its keys and
 map entries that is 286 to 429 bytes when the account sends 3 to 40
 operations. The cost steps up each time the account's map of operations grows.
-It is 475 bytes with 2 operations, and 810 bytes when the account sends only
-that operation. These figures come from a release build with a counting
+It is about 475 bytes with 2 operations, and about 810 bytes when the account
+sends only that operation. These figures come from a release build with a counting
 allocator and 1,000 accounts, on 24 November 2026. With the 40
 operations the server dispatches, an account that sends every operation every
 second holds about 4.46 MB (4.25 MiB) of buckets. An account that sends each
@@ -414,13 +414,23 @@ stay at the high-water mark the allocator reached. So the segments grow with
 the number of accounts that sent a request in the last day. They also grow with
 the seconds and minutes in which each of those accounts was active. Below one
 request a second per operation, they grow with the request rate. Above it, and
-with the table count or uptime, they do not grow. With
-`throttling_enabled = true` the throttle manager keeps a read and a write token
-bucket for each distinct value of the first attribute in the `Key` or `Item`
-of a GetItem, PutItem, UpdateItem or DeleteItem. That attribute comes first in
-name order, or in the request's order on a build with the MongoDB backend. So
-it can be the sort key. It never drops a bucket. Resident memory then grows
-with the number of distinct values those requests carry.
+with the table count or uptime, they do not grow.
+
+With `throttling_enabled = true` the throttle manager keeps a read and a write
+token bucket for each account, table name and first value. The first value is
+the value of the first attribute in the `Key` or `Item` of a GetItem, PutItem,
+UpdateItem or DeleteItem. That attribute comes first in name order, or in the
+request's order on a build with the MongoDB backend. So it can be the sort
+key, and on a PutItem it can be any attribute of the `Item`. The pair keeps
+the text of the value and drops its type, so `{"N": "5"}` and `{"S": "5"}`
+share a pair. A first value that is a map, a list, a set, a BOOL or a NULL
+keys its buckets on the empty string. An `S` of `""` keys them there too.
+
+The table name is the `TableName` string as the request sends it. So a table
+ARN and the bare name of the same table key two pairs. The throttle manager
+adds a pair before dispatch, so a request that the engine then refuses still
+adds one. It never drops a bucket. Resident memory then grows with the number
+of accounts, table names and values those requests carry.
 
 Every release through 1.0.0 kept one latency segment record per request that
 reaches dispatch in memory for 24 hours. The upgrade manual's
