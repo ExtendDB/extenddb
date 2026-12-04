@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::partiql::test_context::context;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one row per measured request
 async fn only_the_size_check_and_the_tokenizer_answer_ahead_of_the_table_lookup() {
     let ctx = context(None).await;
     let refused = |message| ("ValidationException", message);
