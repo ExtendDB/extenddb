@@ -259,15 +259,17 @@ pub(crate) async fn handle_update_item_with(
         extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
     }
 
-    // The service checks the paths ahead of the key attributes. It also
-    // checks them ahead of the table and of unused names and values, which
-    // this handler checks first.
-    extenddb_core::expression::validate_update_paths(&actions, &maps).map_err(|e| match e {
-        DynamoDbError::ValidationException(m) => {
-            DynamoDbError::ValidationException(format!("1 validation error detected: {m}"))
-        }
-        other => other,
-    })?;
+    // The service checks the references and then the paths ahead of the key
+    // attributes. It also checks them ahead of the table and of unused names
+    // and values, which this handler checks first.
+    extenddb_core::expression::validate_update_refs(condition.as_ref(), &actions, &maps)
+        .and_then(|()| extenddb_core::expression::validate_update_paths(&actions, &maps))
+        .map_err(|e| match e {
+            DynamoDbError::ValidationException(m) => DynamoDbError::ValidationException(
+                extenddb_core::error::validation_errors_detected(&[m]),
+            ),
+            other => other,
+        })?;
 
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;

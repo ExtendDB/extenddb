@@ -13,7 +13,7 @@ ahead of the text; TransactWriteItems does not.
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
 assertions. Every expected value was measured on the service in us-east-1 on
-2026-11-25, each request sent twice. Tables use the
+2026-11-25 or 2026-12-01, each request sent twice. Tables use the
 ``extenddb-measure-uep-`` prefix and are deleted at the end.
 """
 
@@ -122,3 +122,40 @@ def test_siblings_are_applied(dynamodb_client, table):
                                 ExpressionAttributeValues=VALUES)
     assert _stored(dynamodb_client, table, key)["a"] == {
         "M": {"b": {"N": "1"}, "c": {"N": "2"}}}
+
+
+UNDEFINED_VALUE = ("Invalid UpdateExpression: An expression attribute value used in expression "
+                   "is not defined; attribute value: :q")
+UNDEFINED_CONDITION_NAME = ("Invalid ConditionExpression: An expression attribute name used in "
+                            "the document path is not defined; attribute name: #q")
+UNDEFINED_PATH_NAME = ("Invalid UpdateExpression: An expression attribute name used in the "
+                       "document path is not defined; attribute name: #u")
+
+
+@pytest.mark.parametrize(
+    ("expr", "condition", "text"),
+    [
+        ("SET a.b = :q, a[0] = :z", None, UNDEFINED_VALUE),
+        ("SET a.b = :b, a[0] = :z", "attribute_exists(#q)", UNDEFINED_CONDITION_NAME),
+        ("SET a = :b, a.b = :z", "attribute_exists(#q)", UNDEFINED_CONDITION_NAME),
+        ("SET a.#u = :b", None, UNDEFINED_PATH_NAME),
+    ],
+    ids=["value-before-conflict", "condition-before-conflict", "condition-before-overlap",
+         "name-after-the-first-step"],
+)
+def test_an_undefined_reference_is_refused_before_the_paths(
+    dynamodb_client, table, expr, condition, text
+):
+    key = _key(dynamodb_client, table, ITEM)
+    values = {k: v for k, v in VALUES.items() if k in expr}
+    update = {"TableName": table, "Key": key, "UpdateExpression": expr,
+              "ExpressionAttributeValues": values}
+    if condition:
+        update["ConditionExpression"] = condition
+    # UpdateItem checks a name in an update path earlier, without the envelope
+    # and the prefix, as 1.1.0 does, so only TransactWriteItems pins the last row.
+    if expr != "SET a.#u = :b":
+        assert _refusal(lambda: dynamodb_client.update_item(**update)) == (
+            "ValidationException", PREFIX + text)
+    assert _refusal(lambda: dynamodb_client.transact_write_items(
+        TransactItems=[{"Update": update}])) == ("ValidationException", text)

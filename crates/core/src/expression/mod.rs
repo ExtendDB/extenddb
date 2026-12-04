@@ -37,12 +37,15 @@ pub use key_condition::{
 };
 pub use kind::{ExpressionKind, check_expression_size};
 pub use parser::{parse_condition, parse_condition_with_depth_limit};
-pub use projection::{Projection, parse_projection};
+pub use projection::{
+    Projection, ResolvedElement, parse_projection, paths_meet_message, paths_meeting, render_path,
+};
 pub use reserved_words::validate_no_reserved_words;
 pub use resolver::{
     ExpressionMaps, collect_key_condition_refs, collect_value_placeholders, resolve_element_name,
     resolve_name_ref, resolve_path, validate_begins_with_operands, validate_expression_param_usage,
     validate_ordering_operand_types, validate_unused_attributes, validate_update_paths,
+    validate_update_refs,
 };
 pub use search_condition::{
     MAX_INLINE_FILTER_CONDITIONS, MAX_PARTITION_KEY_CONDITIONS, MAX_SEARCH_CONDITIONS,

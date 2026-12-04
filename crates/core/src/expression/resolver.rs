@@ -354,13 +354,16 @@ pub fn validate_unused_attributes(
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the `Invalid
-/// UpdateExpression:` prefix.
+/// UpdateExpression:` prefix for two paths that meet. Returns the errors of
+/// `resolve_paths` unchanged, without that prefix: an undefined `#name`, and a
+/// path that starts with an index. [`validate_update_refs`] refuses an undefined
+/// `#name` ahead of this check.
 pub fn validate_update_paths(
     actions: &[super::ast::UpdateAction],
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     use super::ast::UpdateAction;
-    use super::projection::{ResolvedElement, render_path, resolve_paths};
+    use super::projection::{paths_meet_message, paths_meeting, resolve_paths};
     let paths: Vec<Vec<PathElement>> = actions
         .iter()
         .map(|action| match action {
@@ -371,30 +374,122 @@ pub fn validate_update_paths(
         })
         .collect();
     let resolved = resolve_paths(&paths, maps)?;
-    // `Some(true)` when the paths conflict, `Some(false)` when they overlap.
-    let meet = |a: &[ResolvedElement], b: &[ResolvedElement]| {
-        for (x, y) in a.iter().zip(b) {
-            if x != y {
-                return match (x, y) {
-                    (ResolvedElement::Attr(_), ResolvedElement::Index(_))
-                    | (ResolvedElement::Index(_), ResolvedElement::Attr(_)) => Some(true),
-                    _ => None,
-                };
-            }
-        }
-        Some(false)
-    };
     for one in (0..resolved.len()).rev() {
         for two in one + 1..resolved.len() {
-            if let Some(conflict) = meet(&resolved[one], &resolved[two]) {
+            if let Some(meeting) = paths_meeting(&resolved[one], &resolved[two]) {
                 return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid UpdateExpression: Two document paths {} with each other; must \
-                     remove or rewrite one of these paths; path one: {}, path two: {}",
-                    if conflict { "conflict" } else { "overlap" },
-                    render_path(&resolved[one]),
-                    render_path(&resolved[two]),
+                    "Invalid UpdateExpression: {}",
+                    paths_meet_message(meeting, &resolved[one], &resolved[two])
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A `#name` or `:value` reference, without its sigil.
+enum Ref<'a> {
+    Name(&'a str),
+    Value(&'a str),
+}
+
+/// The references of `expr` in expression order, left to right.
+fn refs_in_order<'a>(expr: &'a super::ast::Expr, out: &mut Vec<Ref<'a>>) {
+    use super::ast::Expr;
+    match expr {
+        Expr::Path(elements) => path_refs_in_order(elements, out),
+        Expr::Placeholder(name) => out.push(Ref::Value(name)),
+        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            refs_in_order(left, out);
+            refs_in_order(right, out);
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            refs_in_order(l, out);
+            refs_in_order(r, out);
+        }
+        Expr::Not(inner) => refs_in_order(inner, out),
+        Expr::Function { args, .. } => args.iter().for_each(|a| refs_in_order(a, out)),
+        Expr::Between { operand, low, high } => {
+            refs_in_order(operand, out);
+            refs_in_order(low, out);
+            refs_in_order(high, out);
+        }
+        Expr::In { operand, list } => {
+            refs_in_order(operand, out);
+            list.iter().for_each(|item| refs_in_order(item, out));
+        }
+    }
+}
+
+fn path_refs_in_order<'a>(elements: &'a [PathElement], out: &mut Vec<Ref<'a>>) {
+    for el in elements {
+        if let PathElement::Attribute(name) = el
+            && let Some(name) = name.strip_prefix('#')
+        {
+            out.push(Ref::Name(name));
+        }
+    }
+}
+
+/// Refuse the first `#name` or `:value` that the request does not define, as
+/// DynamoDB does ahead of the update path check (measured 2026-12-01,
+/// us-east-1, on `UpdateItem` and `TransactWriteItems`). The service reads
+/// the `ConditionExpression` first, then each update action in order, its
+/// path and then its value, and reports the first undefined reference in that
+/// order, names and values alike. The handlers check the `#name`s of the
+/// update paths earlier, so a name there is refused before this runs, except a
+/// name after the first step of a path on `TransactWriteItems`.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the `Invalid
+/// ConditionExpression:` or `Invalid UpdateExpression:` prefix.
+pub fn validate_update_refs(
+    condition: Option<&super::ast::Expr>,
+    actions: &[super::ast::UpdateAction],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    use super::ast::UpdateAction;
+    let mut refs = Vec::new();
+    if let Some(condition) = condition {
+        refs_in_order(condition, &mut refs);
+    }
+    first_undefined(&refs, maps, "ConditionExpression")?;
+    refs.clear();
+    for action in actions {
+        match action {
+            UpdateAction::Set { path, value }
+            | UpdateAction::Add { path, value }
+            | UpdateAction::Delete { path, value } => {
+                path_refs_in_order(path, &mut refs);
+                refs_in_order(value, &mut refs);
+            }
+            UpdateAction::Remove { path } => path_refs_in_order(path, &mut refs),
+        }
+    }
+    first_undefined(&refs, maps, "UpdateExpression")
+}
+
+fn first_undefined(
+    refs: &[Ref<'_>],
+    maps: &ExpressionMaps,
+    kind: &str,
+) -> Result<(), DynamoDbError> {
+    for r in refs {
+        match r {
+            Ref::Name(name) if !maps.names.contains_key(*name) => {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "Invalid {kind}: An expression attribute name used in the document path is \
+                     not defined; attribute name: #{name}"
+                )));
+            }
+            Ref::Value(value) if !maps.values.contains_key(*value) => {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "Invalid {kind}: An expression attribute value used in expression is not \
+                     defined; attribute value: :{value}"
+                )));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1060,14 +1155,68 @@ mod tests {
         let values: HashMap<String, AttributeValue> = [("b", "1"), ("z", "2")]
             .map(|(k, v)| (k.to_owned(), AttributeValue::N(v.to_owned())))
             .into();
-        let maps = ExpressionMaps::new(HashMap::new(), values);
+        let names: HashMap<String, String> = [("d".to_owned(), "a.b".to_owned())].into();
+        let maps = ExpressionMaps::new(names, values);
+        // The last two the service accepts (us-east-1, 2026-12-01): a name
+        // that holds a dot is one attribute, and a path on the right side of
+        // SET is not compared.
         for expr in [
             "SET a.b = :b, a.c = :z",
             "SET a[0] = :b, a[1] = :z",
             "SET a = :b, b = :z",
+            "SET #d = :b, a.b = :z",
+            "SET a = :b, b = a",
         ] {
             let actions = crate::expression::parse_update(&tokenize(expr).unwrap()).unwrap();
             assert!(validate_update_paths(&actions, &maps).is_ok(), "{expr}");
+        }
+    }
+
+    /// The first undefined reference DynamoDB names (us-east-1, 2026-12-01,
+    /// each request sent twice): the condition first, then each action's path
+    /// and value in order, names and values alike.
+    #[test]
+    fn update_refs_name_the_first_undefined_reference() {
+        let names: HashMap<String, String> = [("a".to_owned(), "a".to_owned())].into();
+        let values: HashMap<String, AttributeValue> =
+            [("b".to_owned(), AttributeValue::N("1".to_owned()))].into();
+        let maps = ExpressionMaps::new(names, values);
+        let name = |kind: &str, n: &str| {
+            format!(
+                "Invalid {kind}: An expression attribute name used in the document path is not \
+                 defined; attribute name: #{n}"
+            )
+        };
+        let value = |kind: &str, v: &str| {
+            format!(
+                "Invalid {kind}: An expression attribute value used in expression is not \
+                 defined; attribute value: :{v}"
+            )
+        };
+        let cond = "ConditionExpression";
+        let upd = "UpdateExpression";
+        for (update, condition, expected) in [
+            ("SET a.b = :q, a[0] = :b", None, value(upd, "q")),
+            (
+                "SET a.b = :b, a[0] = :b",
+                Some("attribute_exists(#q)"),
+                name(cond, "q"),
+            ),
+            ("SET x = :b", Some("#b = :b AND #a = :b"), name(cond, "b")),
+            ("SET x = :b", Some(":q = #a"), value(cond, "q")),
+            ("SET #u = :q", Some("x = :r"), value(cond, "r")),
+            ("SET #u = :b, y = :q", None, name(upd, "u")),
+            ("SET #u = #z", None, name(upd, "u")),
+            ("SET x = :q + #z", None, value(upd, "q")),
+        ] {
+            let actions = crate::expression::parse_update(&tokenize(update).unwrap()).unwrap();
+            let condition = condition.map(|c| parse_condition(&tokenize(c).unwrap()).unwrap());
+            match validate_update_refs(condition.as_ref(), &actions, &maps) {
+                Err(DynamoDbError::ValidationException(m)) => {
+                    assert_eq!(m, expected, "{update} / {condition:?}");
+                }
+                other => panic!("{update}: expected a refusal, got {other:?}"),
+            }
         }
     }
 }

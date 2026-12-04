@@ -392,6 +392,43 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: an UpdateExpression whose document paths overlap or conflict is refused
+
+**What changed** (#811). `UpdateItem` and a `TransactWriteItems` `Update`
+refuse an `UpdateExpression` whose document paths meet, before the item is
+read, as Amazon DynamoDB does. Two paths overlap when one is the other or leads
+into it, as in `SET a = :b, a.b = :z`, `REMOVE a.b, a.b` or `ADD s :ss DELETE
+s :ss`. They conflict when they part at one element that one names as a map
+member and the other as a list element, as in `SET a.b = :b, a[0] = :z`. The
+answer is `ValidationException` with `Invalid UpdateExpression: Two document
+paths overlap with each other; ...` or `... conflict with each other; ...`,
+naming the two paths. `UpdateItem` puts `1 validation error detected: ` ahead
+of the text. 1.1.0 applied an overlap or a conflict whose actions all fit the
+stored value, such as `REMOVE a.b, a.b` or `REMOVE a.b, a[0]` on an item whose
+`a` is a map. It answered any other with `The document path provided in the
+update expression is invalid for update` from the action that did not fit.
+
+An undefined `#name` or `:value` of the `ConditionExpression`, and an
+undefined `:value` or right side `#name` of an update action, is refused ahead
+of the path check. The first undefined reference is named, reading the
+`ConditionExpression` first and then each action, its path and then its value.
+The text starts with `Invalid ConditionExpression: ` or `Invalid
+UpdateExpression: `, and on `UpdateItem` with `1 validation error detected: `.
+1.1.0 answered these on `UpdateItem` without `1 validation error detected: `,
+and for the `ConditionExpression` and a right side `#name` also without the
+prefix. An undefined
+`#name` in the path of an update action is still refused by an earlier check,
+with the 1.1.0 text. The exception is a name after the first step of a path in
+a `TransactWriteItems` `Update`, which now carries `Invalid UpdateExpression: `.
+
+**Who is affected.** Clients that send an expression whose paths meet, or
+that has an undefined `#name` or `:value`. On
+`TransactWriteItems` the error code changes: 1.1.0 answered those it did not
+apply, and an undefined `#name` or `:value` in an `Update`, with
+`TransactionCanceledException` and a `ValidationError` reason. This release
+answers `ValidationException` and runs no item of the transaction. No catalog
+migration is required.
+
 ### v1.2.0: on Cassandra, a contended UpdateItem retries over a window that grows to 256 ms
 
 **What changed** (#878). On Cassandra, an UpdateItem that loses its version check to another writer on the same item, or finds the item held by another owner, sleeps a random time and tries again, up to 20 times. In 1.1.0 the sleeps were below a window that grew from 2 ms to 16 ms, 286 ms in all if every window were used. They are now below the window that PutItem and DeleteItem use, 4 ms doubling to 256 ms, 3,836 ms in all. PartiQL `UPDATE` and a TTL table take the same retries. The number of attempts, 21, does not change, and PutItem and DeleteItem, which make 9 attempts, behave as before. Two things change:

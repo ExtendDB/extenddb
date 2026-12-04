@@ -578,7 +578,13 @@ async fn prepare_write_op(
                 },
             )?;
         }
-        extenddb_core::expression::validate_update_paths(&actions, &maps)?;
+        extenddb_core::expression::validate_update_refs(condition.as_ref(), &actions, &maps)?;
+        extenddb_core::expression::validate_update_paths(&actions, &maps).map_err(|e| {
+            crate::expression_helpers::prefix_expression_error(
+                e,
+                extenddb_core::expression::ExpressionKind::Update,
+            )
+        })?;
         {
             let exprs: Vec<&extenddb_core::expression::Expr> = condition.iter().collect();
             extenddb_core::expression::validate_unused_attributes(
