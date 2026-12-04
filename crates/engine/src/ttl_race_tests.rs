@@ -131,3 +131,21 @@ async fn concurrent_disables_apply_once() {
     assert_eq!(refusal(loser), "TimeToLive is already disabled");
     assert_eq!(stored(&ctx).await["TimeToLiveStatus"], "DISABLED");
 }
+
+/// A disable that names another attribute than the one TTL is on is refused
+/// with the different-attribute answer, and TTL stays on.
+#[tokio::test]
+async fn a_disable_naming_another_attribute_is_refused() {
+    let ctx = context().await;
+    call(&ctx, "UpdateTimeToLive", spec(true, "ttl"))
+        .await
+        .expect("enable");
+    let r = call(&ctx, "UpdateTimeToLive", spec(false, "other")).await;
+    assert_eq!(
+        refusal(&r),
+        "TimeToLive is active on a different AttributeName: current AttributeName is ttl"
+    );
+    let d = stored(&ctx).await;
+    assert_eq!(d["TimeToLiveStatus"], "ENABLED", "{d}");
+    assert_eq!(d["AttributeName"], "ttl", "{d}");
+}

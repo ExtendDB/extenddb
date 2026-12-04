@@ -87,3 +87,30 @@ async fn a_second_disable_is_refused() {
     assert_eq!(stored(&s).await, (TimeToLiveStatus::Disabled, None));
     s.cleanup().await;
 }
+
+/// A disable that read "enabled on a" reaches `update_ttl` after TTL was
+/// disabled and enabled on "b": it is refused and "b" stays in force.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_disable_does_not_turn_off_another_attribute() {
+    if base_conn().is_none() {
+        return skip("a_stale_disable_does_not_turn_off_another_attribute");
+    }
+    let s = scratch().await;
+    table(&s).await;
+    for (name, enabled) in [("a", true), ("a", false), ("b", true)] {
+        s.engine
+            .update_ttl(ACCOUNT, TABLE, name, enabled)
+            .await
+            .expect("update");
+    }
+    let stale = s.engine.update_ttl(ACCOUNT, TABLE, "a", false).await;
+    assert!(
+        matches!(stale, Err(StorageError::ConditionFailed(_))),
+        "{stale:?}"
+    );
+    assert_eq!(
+        stored(&s).await,
+        (TimeToLiveStatus::Enabled, Some("b".to_owned()))
+    );
+    s.cleanup().await;
+}

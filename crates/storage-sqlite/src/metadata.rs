@@ -95,16 +95,18 @@ impl MetadataEngine for SqliteEngine {
             let ttl_val: Option<&str> = if enabled { Some(&attribute_name) } else { None };
             // The write applies only to the state the engine checked the
             // request against: an enable to a table with TTL off, a disable
-            // to a table with TTL on.
+            // to a table with TTL on for this same attribute. `IS` matches a
+            // bound NULL (TTL off) as well as a name.
+            let expected: Option<&str> = if enabled { None } else { Some(&attribute_name) };
             let result = sqlx::query(
                 "UPDATE tables SET ttl_attribute = ?, ttl_index_ready = 0 \
                  WHERE account_id = ? AND table_name = ? AND table_status = 'ACTIVE' \
-                 AND (ttl_attribute IS NULL) = ?",
+                 AND ttl_attribute IS ?",
             )
             .bind(ttl_val)
             .bind(&account_id)
             .bind(&table_name)
-            .bind(enabled)
+            .bind(expected)
             .execute(&self.pool)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;

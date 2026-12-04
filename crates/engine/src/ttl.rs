@@ -6,7 +6,7 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeTimeToLiveInput, DescribeTimeToLiveOutput, TimeToLiveSpecificationOutput,
-    TimeToLiveStatus, UpdateTimeToLiveInput, UpdateTimeToLiveOutput,
+    TimeToLiveDescription, TimeToLiveStatus, UpdateTimeToLiveInput, UpdateTimeToLiveOutput,
 };
 use extenddb_core::validation::validate_table_name;
 use extenddb_storage::error::StorageError;
@@ -83,6 +83,31 @@ fn check_ttl_transition(
     }
 }
 
+/// Refuse a disable that names another attribute than the one TTL is on.
+///
+/// The storage write on a disable applies only while TTL is on for the
+/// attribute the engine read, so a disable naming a different attribute could
+/// never match. Answering it here gives the client the answer a request
+/// naming another attribute gets (see #1324), not a retry hint.
+fn check_disable_attribute(
+    current: &TimeToLiveDescription,
+    requested_enabled: bool,
+    requested_attribute: &str,
+) -> Result<(), DynamoDbError> {
+    if requested_enabled || current.time_to_live_status != TimeToLiveStatus::Enabled {
+        return Ok(());
+    }
+    match current.attribute_name.as_deref() {
+        Some(stored) if stored != requested_attribute => {
+            Err(DynamoDbError::ValidationException(format!(
+                "TimeToLive is active on a different AttributeName: current AttributeName is \
+                 {stored}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn handle_update_time_to_live(
     body: Value,
     ctx: &OperationContext,
@@ -105,6 +130,11 @@ pub async fn handle_update_time_to_live(
         current.time_to_live_status,
         input.time_to_live_specification.enabled,
     )?;
+    check_disable_attribute(
+        &current,
+        input.time_to_live_specification.enabled,
+        &input.time_to_live_specification.attribute_name,
+    )?;
 
     // Resolve the old attribute before committing the disable. If the catalog
     // is inconsistent, fail without leaving a partially applied request.
@@ -116,12 +146,17 @@ pub async fn handle_update_time_to_live(
         None
     };
 
+    // A disable names the attribute it read, so the write applies only while
+    // TTL is still on for that attribute.
+    let write_attribute = ttl_attribute_to_drop
+        .as_deref()
+        .unwrap_or(&input.time_to_live_specification.attribute_name);
     match ctx
         .storage
         .update_ttl(
             &ctx.account_id,
             &input.table_name,
-            &input.time_to_live_specification.attribute_name,
+            write_attribute,
             input.time_to_live_specification.enabled,
         )
         .await
@@ -138,6 +173,11 @@ pub async fn handle_update_time_to_live(
             check_ttl_transition(
                 now.time_to_live_status,
                 input.time_to_live_specification.enabled,
+            )?;
+            check_disable_attribute(
+                &now,
+                input.time_to_live_specification.enabled,
+                &input.time_to_live_specification.attribute_name,
             )?;
             return Err(DynamoDbError::ValidationException(
                 "Time to live is being updated for this table. Retry the request once the \

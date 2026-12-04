@@ -98,3 +98,26 @@ async fn enable_disable_enable_and_a_missing_table() {
         "{missing:?}"
     );
 }
+
+/// A disable that read "enabled on a" reaches `update_ttl` after TTL was
+/// disabled and enabled on "b": it is refused and "b" stays in force.
+#[tokio::test]
+async fn a_stale_disable_does_not_turn_off_another_attribute() {
+    let engine = engine().await;
+    table(&engine).await;
+    for (name, enabled) in [("a", true), ("a", false), ("b", true)] {
+        engine
+            .update_ttl(ACCOUNT, TABLE, name, enabled)
+            .await
+            .expect("update");
+    }
+    let stale = engine.update_ttl(ACCOUNT, TABLE, "a", false).await;
+    assert!(
+        matches!(stale, Err(StorageError::ConditionFailed(_))),
+        "{stale:?}"
+    );
+    assert_eq!(
+        stored(&engine).await,
+        (TimeToLiveStatus::Enabled, Some("b".to_owned()))
+    );
+}

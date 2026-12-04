@@ -130,7 +130,7 @@ inside the storage transaction to prevent TOCTOU races. Stream records are
 written atomically with data writes when `stream` is `Some`.
 
 **MetadataEngine** (TTL, tags, table statistics):
-- `describe_ttl`, `update_ttl`
+- `describe_ttl`, `update_ttl` (writes only to the TTL state the caller checked: an enable while TTL is off, a disable while TTL is on for the named attribute; otherwise returns `ConditionFailed` on an `ACTIVE` table and the caller reads the state again. The MongoDB backend has no such check)
 - `tag_resource`, `untag_resource`, `list_tags`
 - `refresh_table_size` — updates cached table size and item count
 - `create_ttl_index`, `find_expired_items_indexed` — TTL cleanup support
