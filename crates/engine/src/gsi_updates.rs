@@ -231,6 +231,7 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
                         .to_owned(),
                 ));
             }
+            extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
             let attr_defs = input.attribute_definitions.as_deref().unwrap_or(&[]);
             for ks in &create.key_schema {
                 if !attr_defs
@@ -523,6 +524,47 @@ mod tests {
             message(validate_gsi_updates(&input(json!([c]))))
                 .contains("Some index key attributes are not defined")
         );
+    }
+
+    #[test]
+    fn a_key_schema_naming_one_attribute_twice_is_refused_before_the_definitions_are_read() {
+        // Rows of #1509, measured in us-east-1 on 2026-11-25.
+        let key =
+            |name: &str, key_type: &str| json!({ "AttributeName": name, "KeyType": key_type });
+        let rows = [
+            (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "y"]),
+            (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "x"]),
+            // Not in the issue: the reversed pair is refused here with the
+            // same sentence, as UpdateTable runs no shape check of its own.
+            (vec![key("a", "RANGE"), key("a", "HASH")], vec!["a"]),
+            (
+                vec![key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")],
+                vec!["a", "b"],
+            ),
+            (
+                vec![key("g", "HASH"), key("h", "HASH"), key("g", "RANGE")],
+                vec!["x", "y", "z"],
+            ),
+        ];
+        for (keys, definitions) in rows {
+            let mut c = create("gix");
+            c["Create"]["KeySchema"] = json!(keys);
+            let defined: Vec<Value> = definitions
+                .iter()
+                .map(|n| json!({ "AttributeName": n, "AttributeType": "S" }))
+                .collect();
+            let request: UpdateTableInput = serde_json::from_value(json!({
+                "TableName": "t",
+                "AttributeDefinitions": defined,
+                "GlobalSecondaryIndexUpdates": [c],
+            }))
+            .unwrap();
+            assert_eq!(
+                message(validate_gsi_updates(&request)),
+                extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE,
+                "{keys:?} {definitions:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,11 +1,13 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
+mod key_attribute_names;
 mod key_size;
 pub mod number;
 pub mod restorable_item;
 pub mod vector_item;
 pub mod warm_throughput;
 
+pub use key_attribute_names::{DUPLICATE_KEY_ATTRIBUTE, validate_distinct_key_attributes};
 pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
@@ -154,10 +156,46 @@ pub fn validate_create_table(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
+    validate_create_table_with(input, limits, true)
+}
+
+/// Validate the `CreateTable` input a restore builds from a recorded table.
+/// It applies the rules of [`validate_create_table`] except the one that
+/// refuses a key schema naming an attribute twice: an earlier UpdateTable
+/// accepted such a global secondary index, and its backup must restore.
+///
+/// # Errors
+///
+/// As [`validate_create_table`].
+pub fn validate_recorded_table(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    validate_create_table_with(input, limits, false)
+}
+
+fn validate_create_table_with(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
-    validate_key_schema(input, limits.allow_multipart_table_keys)?;
+    // The repeated-name rule of the table's key schema runs inside
+    // `validate_key_schema`, after the length checks and before the
+    // second-element check. Each GSI's runs here, after every shape check
+    // and before the definition checks.
+    validate_key_schema(
+        input,
+        limits.allow_multipart_table_keys,
+        refuse_repeated_key_attribute,
+    )?;
     validate_gsi_key_schemas(input)?;
     validate_lsi_key_schemas(input)?;
+    if refuse_repeated_key_attribute {
+        for gsi in input.global_secondary_indexes.iter().flatten() {
+            validate_distinct_key_attributes(&gsi.key_schema)?;
+        }
+    }
     validate_attribute_definitions(input)?;
     validate_provisioned_throughput(input)?;
     validate_gsi_provisioned_throughput(input)?;
@@ -767,6 +805,7 @@ const MAX_MULTIPART_KEY_ELEMENTS: usize = 4;
 fn validate_key_schema(
     input: &CreateTableInput,
     allow_multipart: bool,
+    refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     if input.key_schema.is_empty() {
         return Err(DynamoDbError::ValidationException(error_message(
@@ -783,6 +822,9 @@ fn validate_key_schema(
 
     if allow_multipart {
         validate_multipart_key_schema(&input.key_schema, "table")?;
+        if refuse_repeated_key_attribute {
+            validate_distinct_key_attributes(&input.key_schema)?;
+        }
     } else {
         // Standard DynamoDB: 1 HASH + optional 1 RANGE
         if input.key_schema.len() > 2 {
@@ -791,6 +833,9 @@ fn validate_key_schema(
                 "1 validation error detected: Value '{ks_repr}' at 'keySchema' failed to satisfy constraint: \
                  Member must have length less than or equal to 2"
             )));
+        }
+        if refuse_repeated_key_attribute {
+            validate_distinct_key_attributes(&input.key_schema)?;
         }
         if input.key_schema.len() == 2 {
             if input.key_schema[1].key_type != KeyType::Range {
