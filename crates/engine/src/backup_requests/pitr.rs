@@ -100,6 +100,15 @@ fn check_table_name(name: &str, bounds: (usize, usize)) -> Result<(), DynamoDbEr
 pub(crate) fn check_length_first_table_name(
     name: &str,
     location: &str,
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    check_table_name_length(name, bounds)?;
+    super::validate_name_member(name, location, bounds)
+}
+
+/// The length half of [`check_length_first_table_name`].
+pub(crate) fn check_table_name_length(
+    name: &str,
     (min, max): (usize, usize),
 ) -> Result<(), DynamoDbError> {
     let length = name.chars().count();
@@ -108,7 +117,7 @@ pub(crate) fn check_length_first_table_name(
             "TableName must be at least {min} characters long and at most {max} characters long"
         )));
     }
-    super::validate_name_member(name, location, (min, max))
+    Ok(())
 }
 
 /// The service's refusal for a missing member, by its model path.

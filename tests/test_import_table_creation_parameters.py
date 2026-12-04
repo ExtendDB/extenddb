@@ -12,10 +12,13 @@ reach.
 from __future__ import annotations
 
 import json
+import os
 import uuid
 
 import pytest
 
+from management_helpers import ManagementClient
+from raw_signed_request import signed_post
 from test_import_export import discard, extenddb_request, import_source
 
 PK_DEF = [{"AttributeName": "pk", "AttributeType": "S"}]
@@ -51,6 +54,7 @@ MEASURED = [
     ("name-of-2", "ab", {}, LENGTH),
     ("empty-name", "", {}, LENGTH),
     ("name-of-256", "a" * 256, {}, LENGTH),
+    # The table name check before authorization answers this on main too.
     (
         "name-with-a-space",
         "bad name",
@@ -83,6 +87,15 @@ MEASURED = [
         "failed to satisfy constraint: Member must have length greater than or equal to 3",
     ),
     (
+        "index-name-holding-at",
+        None,
+        {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [gsi("x' at 'y")]},
+        "1 validation error detected: Value 'x' at 'y' at "
+        "'tableCreationParameters.globalSecondaryIndexes.1.member.indexName' "
+        "failed to satisfy constraint: Member must satisfy regular expression pattern: "
+        "[a-zA-Z0-9_.-]+",
+    ),
+    (
         "duplicate-index-name",
         None,
         {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [gsi(), gsi()]},
@@ -113,7 +126,7 @@ MEASURED = [
 
 # The service refuses these with ValidationException and creates nothing.
 # CreateTable words these refusals differently from the service, and
-# ImportTable shares CreateTable's wording, so only the error type is checked.
+# ImportTable gives CreateTable's answer, so the two are compared.
 REFUSED = [
     ("table-read-units-0", {"BillingMode": "PROVISIONED",
                             "ProvisionedThroughput": {"ReadCapacityUnits": 0,
@@ -139,21 +152,25 @@ def fresh_name() -> str:
     return f"extenddb-iv-test-{uuid.uuid4().hex[:8]}"
 
 
+def answer(operation: str, body: dict) -> str:
+    with pytest.raises(RuntimeError) as err:
+        extenddb_request(operation, body)
+    error_type, _, rest = str(err.value).partition(": ")
+    return f"{error_type.rpartition('#')[2]}: {rest}"
+
+
 def refusal(params: dict, path: str | None = None) -> str:
     """The ImportTable refusal of `params`, a source file or `path` given."""
     source = path or import_source(json.dumps({"Item": {"pk": {"S": "a"}}}) + "\n")
     try:
-        with pytest.raises(RuntimeError) as err:
-            extenddb_request("ImportTable", {
-                "FileSource": {"Path": source},
-                "InputFormat": "DYNAMODB_JSON",
-                "TableCreationParameters": params,
-            })
+        return answer("ImportTable", {
+            "FileSource": {"Path": source},
+            "InputFormat": "DYNAMODB_JSON",
+            "TableCreationParameters": params,
+        })
     finally:
         if path is None:
             discard(source)
-    error_type, _, rest = str(err.value).partition(": ")
-    return f"{error_type.rpartition('#')[2]}: {rest}"
 
 
 def assert_no_table(dynamodb_client, name: str) -> None:
@@ -177,8 +194,78 @@ def test_import_refuses_what_create_table_refuses(dynamodb_client, name, members
 @pytest.mark.parametrize("members", [row[1] for row in REFUSED], ids=[row[0] for row in REFUSED])
 def test_import_refuses_with_create_tables_wording(dynamodb_client, members):
     name = fresh_name()
-    assert refusal(parameters(name, **members)).startswith("ValidationException: ")
+    import_answer = refusal(parameters(name, **members))
+    assert import_answer.startswith("ValidationException: ")
+    assert import_answer == answer("CreateTable", parameters(name, **members))
     assert_no_table(dynamodb_client, name)
+
+
+def test_the_key_schema_length_clause_keeps_a_bare_location():
+    """The service names `keySchema` here without `tableCreationParameters.`;
+    the value it renders is its own object dump, so only the end is compared."""
+    defs = [{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "b", "c")]
+    keys = PK_HASH + [{"AttributeName": n, "KeyType": "RANGE"} for n in ("b", "c")]
+    message = refusal(parameters(fresh_name(), AttributeDefinitions=defs, KeySchema=keys))
+    assert message.startswith("ValidationException: 1 validation error detected: Value '[")
+    assert message.endswith(
+        "]' at 'keySchema' failed to satisfy constraint: "
+        "Member must have length less than or equal to 2 (HTTP 400)"
+    )
+
+
+@pytest.mark.parametrize("length", [3, 255])
+def test_names_at_the_length_bounds_are_imported(dynamodb_client, length):
+    name = (f"{uuid.uuid4().hex}" * 8)[:length]
+    source = import_source(json.dumps({"Item": {"pk": {"S": "a"}}}) + "\n")
+    try:
+        result = extenddb_request("ImportTable", {
+            "FileSource": {"Path": source},
+            "InputFormat": "DYNAMODB_JSON",
+            "TableCreationParameters": parameters(name),
+        })
+        assert result["ImportTableDescription"]["ImportStatus"] == "COMPLETED"
+    finally:
+        discard(source)
+        dynamodb_client.delete_table(TableName=name)
+
+
+def test_the_name_length_is_checked_before_authorization():
+    """A caller with no ImportTable permission gets the length sentence, and
+    the authorization refusal for a name of a good length, an `arn:` one too."""
+    endpoint = os.environ["EXTENDDB_TEST_ENDPOINT"]
+    region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    mgmt = ManagementClient(
+        endpoint, os.environ["EXTENDDB_ADMIN_USER"], os.environ["EXTENDDB_ADMIN_PASSWORD"]
+    )
+    account = f"{uuid.uuid4().int % 10**12:012d}"
+    assert mgmt.create_account(account, f"import-{account}").status_code == 201
+    try:
+        user = f"u{uuid.uuid4().hex[:10]}"
+        assert mgmt.create_user(account, user, "TestPass123!").status_code == 201
+        policy = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": "dynamodb:DescribeTable", "Resource": "*"}]}
+        assert mgmt.put_user_policy(account, user, "p", policy).status_code == 204
+        key = mgmt.create_access_key(account, user).json()
+        body = {
+            "FileSource": {"Path": "/nonexistent/path/data.json"},
+            "InputFormat": "DYNAMODB_JSON",
+        }
+        cases = [
+            ("ab", "ValidationException"),
+            (fresh_name(), "AccessDenied"),
+            ("arn:abc", "AccessDenied"),
+        ]
+        for name, expected in cases:
+            resp = signed_post(
+                endpoint, key["access_key_id"], key["secret_access_key"], region,
+                "ImportTable", {**body, "TableCreationParameters": parameters(name)},
+            )
+            assert resp.status_code == 400, resp.text
+            assert expected in resp.json()["__type"], resp.text
+            if name == "ab":
+                assert resp.json()["message"] == LENGTH
+    finally:
+        mgmt.delete_account(account)
 
 
 def test_the_parameters_are_checked_before_the_source():
