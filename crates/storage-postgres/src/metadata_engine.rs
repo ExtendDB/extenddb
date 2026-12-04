@@ -261,7 +261,9 @@ impl MetadataEngine for PostgresEngine {
 
                 return match exists {
                     None => Err(StorageError::TableNotFound(table_name)),
-                    Some((status,)) if status == "ACTIVE" => Err(StorageError::ConditionFailed(None)),
+                    Some((status,)) if status == "ACTIVE" => {
+                        Err(StorageError::ConditionFailed(None))
+                    }
                     Some(_) => Err(StorageError::TableNotActive(table_name)),
                 };
             }

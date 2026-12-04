@@ -119,7 +119,9 @@ impl MetadataEngine for SqliteEngine {
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
                 return match exists {
                     None => Err(StorageError::TableNotFound(table_name)),
-                    Some((status,)) if status == "ACTIVE" => Err(StorageError::ConditionFailed(None)),
+                    Some((status,)) if status == "ACTIVE" => {
+                        Err(StorageError::ConditionFailed(None))
+                    }
                     Some(_) => Err(StorageError::TableNotActive(table_name)),
                 };
             }

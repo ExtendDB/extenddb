@@ -188,9 +188,9 @@ mod restore_engine;
 mod restore_job_tests;
 #[cfg(test)]
 mod scan_segment_tests;
+mod schema;
 #[cfg(test)]
 mod ttl_update_tests;
-mod schema;
 // wasm32 calls only `database_file`; the module compiles its lock-taking
 // items off wasm32.
 mod serve_lock;
