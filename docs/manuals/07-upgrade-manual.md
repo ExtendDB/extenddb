@@ -442,6 +442,17 @@ In that time the table serves item operations, Query, Scan, TTL, tags and backup
 
 **Who is affected.** A client that pages a parallel Scan of a SQLite deployment across the upgrade. The start keys that 1.1.0 returned follow the old rule. ExtendDB can refuse such a key as a key from another segment. When ExtendDB accepts it, the later pages follow the new rule, so the client can miss items or get items twice. Start such a Scan again after the upgrade. A Scan that pages across a rollback to 1.1.0 can get the same answers. PostgreSQL, MongoDB and Cassandra are not affected. No catalog migration or configuration change is required.
 
+### v1.2.0: `Query` reads a null `ExpressionAttributeNames` value as an empty name
+
+**What changed** (#1520, part of it; Scan is not changed). `Query` reads a JSON null as an `ExpressionAttributeNames` value as an empty name, as DynamoDB does (measured 2026-11-25). Two answers change on every backend:
+
+- A null name alone answers `ValidationException` `ExpressionAttributeNames contains invalid value: Empty attribute name for key #a`, where 1.1.0 answered `SerializationException`. The check runs after the numbers and the `Select` check, so any fault those checks find answers first.
+- A null name beside a malformed number, such as `{"N": "bob"}` under `:n`, answers `ExpressionAttributeValues contains invalid value: The parameter cannot be converted to a numeric value: bob for key :n`, where 1.1.0 answered the bare numeric text.
+
+Two bodies that the issue did not name also change: a null name beside `Limit` `"x"` answers the `Limit` type text, and a null name beside `ConsistentRead` `"true"` answers the empty name text. Both answered `SerializationException` in 1.1.0. Scan, GetItem, UpdateItem and BatchGetItem still answer `SerializationException` for a null name.
+
+**Who is affected.** A client that sends a null as an `ExpressionAttributeNames` value in a Query and matches the earlier text. No catalog migration is required.
+
 ### v1.1.0: latency `segments` are summed into time buckets
 
 **What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:

@@ -564,7 +564,7 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 /// `ExpressionAttributeValues contains invalid value` wrapper only for a value
 /// it cannot read as one type, beside a `Limit` above 2147483647 (measured
 /// 2026-11-12) or beside a null name in `ExpressionAttributeNames`, which
-/// `wrapped` says (measured 2026-11-24). The placeholders are visited in sorted
+/// `wrapped` says (measured 2026-11-25). The placeholders are visited in sorted
 /// order and each value on its own, so a value of the wrong JSON shape does
 /// not stop the check of another (the service picks among several invalid
 /// values by an order of its own: measured 2026-11-11, `:a` and `:b` with

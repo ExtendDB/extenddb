@@ -99,7 +99,7 @@ fn a_null_name_is_an_empty_name_reported_after_the_other_checks() {
     // The service reads a null name as an empty one and reports it after the
     // enum checks and the numbers, and it words a number fault in the
     // `ExpressionAttributeValues contains invalid value` form beside it.
-    // Measured 2026-11-24, each body twice: a null name alone, beside `Select:
+    // Measured 2026-11-25, each body twice: a null name alone, beside `Select:
     // "NOPE"` or `ReturnConsumedCapacity: "NOPE"`, and beside `{"N": "bob"}`.
     let empty_name =
         "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";

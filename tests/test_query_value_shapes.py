@@ -7,7 +7,7 @@ ExpressionAttributeValues value the service cannot read as one type, and an
 ExpressionAttributeNames map the service refuses, in both member orders. boto3
 refuses or reshapes these bodies, so they go out as written. Every expected
 answer below was measured against the service on 2026-10-25 (11:31 UTC),
-2026-11-11, 2026-11-19, 2026-11-23 and 2026-11-24.
+2026-11-11, 2026-11-19, 2026-11-23, 2026-11-24 and 2026-11-25.
 
 Dual-target: runs against the service and against extenddb with the same
 assertions.
