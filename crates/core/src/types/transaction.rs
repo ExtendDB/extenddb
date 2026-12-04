@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use super::capacity::{
@@ -20,6 +21,10 @@ pub struct TransactGetItemsInput {
     /// Ordered array of up to 100 `TransactGetItem` objects.
     #[serde(rename = "TransactItems")]
     pub transact_items: Vec<TransactGetItem>,
+    /// A top-level `TableName` that the service ignores; any JSON value is
+    /// accepted and dropped.
+    #[serde(rename = "TableName", default)]
+    pub ignored_table_name: IgnoredAny,
     /// Controls whether consumed capacity information is returned.
     #[serde(rename = "ReturnConsumedCapacity", default)]
     pub return_consumed_capacity: ReturnConsumedCapacity,
@@ -84,6 +89,10 @@ pub struct TransactWriteItemsInput {
     /// Ordered array of up to 100 write operations.
     #[serde(rename = "TransactItems")]
     pub transact_items: Vec<TransactWriteItem>,
+    /// A top-level `TableName` that the service ignores; any JSON value is
+    /// accepted and dropped.
+    #[serde(rename = "TableName", default)]
+    pub ignored_table_name: IgnoredAny,
     /// Idempotency token (valid for 10 minutes).
     #[serde(rename = "ClientRequestToken")]
     pub client_request_token: Option<String>,
@@ -400,6 +409,37 @@ const INDEX_KEY_EMPTY_ABORT_CODE: &str = "ExtendDbIndexKeyEmptyAbort";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_top_level_table_name_of_any_type_is_ignored() {
+        for value in [
+            serde_json::json!("t"),
+            serde_json::json!("a*"),
+            serde_json::json!(""),
+            serde_json::json!(5),
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!({"a": 1}),
+            serde_json::json!(["a"]),
+        ] {
+            let body = serde_json::json!({ "TransactItems": [], "TableName": value });
+            assert!(
+                serde_json::from_value::<TransactGetItemsInput>(body.clone()).is_ok(),
+                "TransactGetItems refused {value}"
+            );
+            assert!(
+                serde_json::from_value::<TransactWriteItemsInput>(body).is_ok(),
+                "TransactWriteItems refused {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_unknown_top_level_member_is_still_refused() {
+        let body = serde_json::json!({ "TransactItems": [], "Nope": 1 });
+        assert!(serde_json::from_value::<TransactGetItemsInput>(body.clone()).is_err());
+        assert!(serde_json::from_value::<TransactWriteItemsInput>(body).is_err());
+    }
 
     #[test]
     fn item_response_missing_serializes_as_empty_object() {
