@@ -43,6 +43,10 @@ pub fn validation_errors_detected(clauses: &[String]) -> String {
 /// authorization; the `GetShardIterator` handler checks the presence.
 pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
 
+/// The sentence that starts, or is, the service's refusal of a Query or Scan
+/// `ExclusiveStartKey`.
+pub const INVALID_START_KEY: &str = "The provided starting key is invalid";
+
 /// Keys for error message templates. Compile-time checked — no stringly-typed lookups.
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorMessageKey {

@@ -794,3 +794,82 @@ mod begins_with_tests;
 #[cfg(test)]
 #[path = "query_gate_tests.rs"]
 mod gate_tests;
+
+#[cfg(test)]
+mod exclusive_start_key_tests {
+    use extenddb_core::error::{DynamoDbError, INVALID_START_KEY};
+    use extenddb_core::types::{MULTI_ATTRIBUTE_VALUE, QueryInput, ScanInput};
+    use serde_json::json;
+
+    // The production deserialize path (serde_json::from_value + deserialize_error),
+    // exactly as query.rs and scan.rs run it.
+    fn query_err(esk: serde_json::Value) -> DynamoDbError {
+        serde_json::from_value::<QueryInput>(json!({
+            "TableName": "T",
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "p0"}},
+            "ExclusiveStartKey": esk,
+        }))
+        .map_err(crate::deserialize_error)
+        .unwrap_err()
+    }
+    fn scan_err(esk: serde_json::Value) -> DynamoDbError {
+        serde_json::from_value::<ScanInput>(json!({ "TableName": "T", "ExclusiveStartKey": esk }))
+            .map_err(crate::deserialize_error)
+            .unwrap_err()
+    }
+
+    /// The engine maps the descriptor count refusals and an empty `NS` to a
+    /// `ValidationException`, on Query and Scan. The core table pins the full
+    /// set of shapes.
+    #[test]
+    fn start_key_refusals_are_validation_exceptions() {
+        let multi = format!("{INVALID_START_KEY}: {MULTI_ATTRIBUTE_VALUE}");
+        for (esk, text) in [
+            (
+                json!({"pk": {"L": [{"X": "1"}]}}),
+                "The provided starting key is invalid: Supplied AttributeValue is empty, \
+                 must contain exactly one of the supported datatypes",
+            ),
+            (json!({"pk": {"S": "a", "N": "1"}}), multi.as_str()),
+            (
+                json!({"pk": {"NS": []}}),
+                "One or more parameter values were invalid: An number set  may not be empty",
+            ),
+        ] {
+            for err in [query_err(esk.clone()), scan_err(esk.clone())] {
+                match err {
+                    DynamoDbError::ValidationException(m) => assert_eq!(m, text, "{esk}"),
+                    other => panic!("expected ValidationException for {esk}, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_and_absent_start_keys_deserialize() {
+        use extenddb_core::types::AttributeValue;
+        let q: QueryInput = serde_json::from_value(json!({
+            "TableName": "T",
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "p0"}},
+            "ExclusiveStartKey": {"pk": {"S": "k"}},
+        }))
+        .unwrap();
+        assert_eq!(
+            q.exclusive_start_key.unwrap().get("pk"),
+            Some(&AttributeValue::S("k".to_owned()))
+        );
+        // Absent and explicit null both deserialize to None, for Query and Scan.
+        let q2: QueryInput = serde_json::from_value(json!({
+            "TableName": "T",
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "p0"}},
+        }))
+        .unwrap();
+        assert!(q2.exclusive_start_key.is_none());
+        let s: ScanInput =
+            serde_json::from_value(json!({ "TableName": "T", "ExclusiveStartKey": null })).unwrap();
+        assert!(s.exclusive_start_key.is_none());
+    }
+}

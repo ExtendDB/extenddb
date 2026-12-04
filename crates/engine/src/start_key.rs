@@ -3,7 +3,7 @@
 
 //! `ExclusiveStartKey` validation for `Query` and `Scan`.
 
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, INVALID_START_KEY};
 use extenddb_core::expression::{
     CompareOp, Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
     evaluate_condition,
@@ -55,11 +55,10 @@ pub fn validate_query_exclusive_start_key(
         start_key,
         &required,
         &key_info.attribute_definitions,
-        QUERY_INVALID_START_KEY_MSG,
+        INVALID_START_KEY,
     )
 }
 
-const QUERY_INVALID_START_KEY_MSG: &str = "The provided starting key is invalid";
 const QUERY_START_KEY_OUTSIDE_BOUNDARIES_MSG: &str =
     "The provided starting key is outside query boundaries based on provided conditions";
 const QUERY_EXCLUSIVE_START_KEY_INVALID_MSG: &str = "The provided exclusive start key is invalid";
@@ -394,11 +393,10 @@ fn condition_attribute_name<'a>(
 
 const SCAN_INVALID_START_KEY_MSG_BASE: &str = "The provided starting key is invalid: \
      The provided key element does not match the schema";
-const SCAN_INVALID_START_KEY_MSG_INDEX: &str = "The provided starting key is invalid";
 
 fn scan_invalid_start_key_message(index_info: Option<&IndexInfo>) -> &'static str {
     if index_info.is_some() {
-        SCAN_INVALID_START_KEY_MSG_INDEX
+        INVALID_START_KEY
     } else {
         SCAN_INVALID_START_KEY_MSG_BASE
     }
