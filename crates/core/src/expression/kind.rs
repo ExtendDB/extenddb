@@ -61,7 +61,7 @@ impl fmt::Display for ExpressionKind {
 
 /// Reject an expression over the byte-size limit, measured on the raw text
 /// before `#name` / `:value` substitution (Amazon `DynamoDB`: 4096). The error
-/// carries the per-parameter prefix and, for Filter/Condition, the byte length.
+/// carries the per-parameter prefix and, for Condition, the byte length.
 ///
 /// # Errors
 ///
