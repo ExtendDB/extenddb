@@ -113,3 +113,24 @@ def test_inline_policy_named_a_dot_segment_is_refused(env, kind: str, name: str)
     page = console.get(f"/accounts/{account_id}/{kind}s/{holder}")
     assert page.status_code == 200
     assert f"/policies/{name}/delete" not in page.text
+
+
+@pytest.mark.parametrize("kind", ["user", "group", "role"])
+def test_policy_delete_form_confirms_with_data_confirm(env, kind: str) -> None:
+    # The console's CSP does not run inline handlers: an `onsubmit` confirm
+    # would let the Delete button delete with one click.
+    mgmt, console, account_id = env
+    holder = f"confirm-{uuid.uuid4().hex[:8]}"
+    assert _create(mgmt, account_id, kind, holder).status_code == 201
+    doc = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": "*"}]}
+    console.post(
+        f"/accounts/{account_id}/{kind}s/{holder}/policies/new",
+        {"policy_name": "pol", "policy_document": json.dumps(doc)},
+    )
+    page = console.get(f"/accounts/{account_id}/{kind}s/{holder}")
+    assert page.status_code == 200
+    start = page.text.index(f"/{kind}s/{holder}/policies/pol/delete")
+    form = page.text[start : page.text.index("</form>", start)]
+    assert 'data-confirm="Delete policy pol?"' in form, form
+    assert "onsubmit" not in form, form

@@ -63,7 +63,7 @@ fn policy_delete_form(kind: &str, eid: &str, en: &str, policy: &str) -> String {
     }
     format!(
         r#"<form class="inline" method="post" action="/console/accounts/{eid}/{kind}s/{en}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
+                      data-confirm="Delete policy {ep}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete</button>
 </form>"#
     )
