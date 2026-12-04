@@ -488,6 +488,17 @@ pub(crate) async fn authorize_request(
     if targets.len() == 1 {
         // Single-resource operations carry the request params the policy engine
         // reads for item-level condition keys.
+        let member = |name: &str| {
+            input
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+        };
+        // On a SearchVectors the service sets no `dynamodb:Select` or
+        // `dynamodb:ReturnValues`, even for a request that carries the member,
+        // and sets `dynamodb:ReturnConsumedCapacity` to `NONE` when the
+        // request omits it (measured 2026-12-04).
+        let search = operation == "SearchVectors";
         let params = extenddb_auth::policy::context::RequestParams {
             leading_keys: crate::leading_keys::single_table_leading_keys(
                 input,
@@ -504,19 +515,11 @@ pub(crate) async fn authorize_request(
             // The service sets no `dynamodb:Attributes` value on a
             // SearchVectors, so a bare negated operator over the key matches
             // as it does in IAM (see `request_attributes`).
-            attributes_absent_on_service: operation == "SearchVectors",
-            select: input
-                .get("Select")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            return_values: input
-                .get("ReturnValues")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            return_consumed_capacity: input
-                .get("ReturnConsumedCapacity")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
+            attributes_absent_on_service: search,
+            select: member("Select").filter(|_| !search),
+            return_values: member("ReturnValues").filter(|_| !search),
+            return_consumed_capacity: member("ReturnConsumedCapacity")
+                .or_else(|| search.then(|| "NONE".to_owned())),
             ..base_params(request_tags, request_tag_keys)
         };
         authorization::check_authorization(
