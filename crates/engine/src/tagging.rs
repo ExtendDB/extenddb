@@ -96,6 +96,7 @@ fn extract_table_name_from_arn(arn: &str) -> Option<&str> {
 /// | Table ARN naming a backup, export, or import | `ValidationException` (not a `DynamoDB` resource arn) |
 /// | Table ARN naming an index or other sub-resource | `ValidationException` (only table or stream is accepted) |
 /// | Account differs from the caller's | `AccessDeniedException` |
+/// | `request_checks` fails (a tag key or value with U+0000) | its error; ahead of the existence check, and for a table ARN also ahead of the scope check |
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
@@ -105,7 +106,16 @@ fn extract_table_name_from_arn(arn: &str) -> Option<&str> {
 /// fields are valid. For a table ARN, a no-permissions principal is denied by
 /// authorization before this runs; the partition, service, region, and
 /// existence errors therefore surface only for an authorized principal.
-async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), DynamoDbError> {
+///
+/// `request_checks` runs after the account check and before the existence
+/// check, where the service checks the tags (measured 2026-12-01,
+/// us-east-1). For a table ARN it also runs before the partition, service and
+/// region checks; a stream ARN gets those checks first.
+async fn validate_resource_arn(
+    arn: &str,
+    ctx: &OperationContext,
+    request_checks: impl FnOnce() -> Result<(), DynamoDbError>,
+) -> Result<(), DynamoDbError> {
     if !arn.starts_with("arn:") {
         return Err(DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: ARNs must start with 'arn:': {arn}"
@@ -159,8 +169,19 @@ async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), 
         ));
     }
 
-    if let Some(err) = deployment_scope_error(&fields, arn, &ctx.region) {
-        return Err(err);
+    // A stream ARN outside this deployment is refused before the tags, a
+    // table ARN after them.
+    let scope_error = deployment_scope_error(&fields, arn, &ctx.region);
+    if tag_subresource_is_stream(resource) {
+        if let Some(err) = scope_error {
+            return Err(err);
+        }
+        request_checks()?;
+    } else {
+        request_checks()?;
+        if let Some(err) = scope_error {
+            return Err(err);
+        }
     }
 
     let table_name = extract_table_name_from_arn(arn).ok_or_else(|| {
@@ -186,12 +207,39 @@ async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), 
     Ok(())
 }
 
+/// Reject a tag key that contains U+0000, with the service's message
+/// (measured 2026-11-24 on DynamoDB; the raw character is echoed). PostgreSQL
+/// cannot bind U+0000 in a TEXT parameter, so without this check TagResource
+/// and UntagResource answer 500 there; SQLite accepted it. The service answers
+/// ValidationException to both operations, ahead of the existence check, and
+/// for a table ARN ahead of the partition, service and region checks (see
+/// [`validate_resource_arn`]).
+fn reject_nul_tag_key(key: &str) -> Result<(), DynamoDbError> {
+    if key.contains('\0') {
+        return Err(DynamoDbError::ValidationException(format!(
+            "The Tag Key provided is invalid, Key: {key}"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a tag value that contains U+0000. See [`reject_nul_tag_key`].
+fn reject_nul_tag_value(value: &str) -> Result<(), DynamoDbError> {
+    if value.contains('\0') {
+        return Err(DynamoDbError::ValidationException(format!(
+            "The Tag Value provided is invalid, Value: {value}"
+        )));
+    }
+    Ok(())
+}
+
 /// Handle `TagResource` — add or overwrite tags on a resource.
 ///
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
-/// Returns `ValidationException` if the resource ARN is empty.
+/// Returns `ValidationException` if the resource ARN is empty, or a tag key or
+/// value contains U+0000.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
     body: Value,
@@ -205,7 +253,13 @@ pub async fn handle_tag_resource(
         ));
     }
 
-    validate_resource_arn(&input.resource_arn, ctx).await?;
+    validate_resource_arn(&input.resource_arn, ctx, || {
+        input.tags.iter().try_for_each(|tag| {
+            reject_nul_tag_key(&tag.key)?;
+            reject_nul_tag_value(&tag.value)
+        })
+    })
+    .await?;
 
     ctx.storage
         .tag_resource(&input.resource_arn, &input.tags)
@@ -227,7 +281,8 @@ pub async fn handle_tag_resource(
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
-/// Returns `ValidationException` if the resource ARN is empty.
+/// Returns `ValidationException` if the resource ARN is empty, or a tag key
+/// contains U+0000.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_untag_resource(
     body: Value,
@@ -242,7 +297,13 @@ pub async fn handle_untag_resource(
         ));
     }
 
-    validate_resource_arn(&input.resource_arn, ctx).await?;
+    validate_resource_arn(&input.resource_arn, ctx, || {
+        input
+            .tag_keys
+            .iter()
+            .try_for_each(|key| reject_nul_tag_key(key))
+    })
+    .await?;
 
     ctx.storage
         .untag_resource(&input.resource_arn, &input.tag_keys)
@@ -277,7 +338,7 @@ pub async fn handle_list_tags_of_resource(
         ));
     }
 
-    validate_resource_arn(&input.resource_arn, ctx).await?;
+    validate_resource_arn(&input.resource_arn, ctx, || Ok(())).await?;
 
     let tags = ctx
         .storage
@@ -295,10 +356,36 @@ pub async fn handle_list_tags_of_resource(
 #[cfg(test)]
 mod tests {
     use super::{
-        deployment_scope_error, tag_subresource_not_dynamodb_resource,
-        tag_subresource_not_table_or_stream,
+        deployment_scope_error, reject_nul_tag_key, reject_nul_tag_value,
+        tag_subresource_not_dynamodb_resource, tag_subresource_not_table_or_stream,
     };
     use extenddb_core::error::DynamoDbError;
+
+    #[test]
+    fn nul_tag_key_is_rejected_with_the_service_message() {
+        match reject_nul_tag_key("k\u{0}") {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert_eq!(m, "The Tag Key provided is invalid, Key: k\u{0}");
+            }
+            other => panic!("expected ValidationException, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nul_tag_value_is_rejected_with_the_service_message() {
+        match reject_nul_tag_value("v\u{0}") {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert_eq!(m, "The Tag Value provided is invalid, Value: v\u{0}");
+            }
+            other => panic!("expected ValidationException, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tag_key_and_value_without_nul_are_accepted() {
+        assert!(reject_nul_tag_key("Environment").is_ok());
+        assert!(reject_nul_tag_value("production").is_ok());
+    }
 
     /// The tag handler refuses exactly the ARNs the shared predicate puts
     /// outside this deployment, the predicate the server's StreamArn scope
