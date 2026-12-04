@@ -108,10 +108,7 @@ fn a_null_name_is_an_empty_name_reported_after_the_other_checks() {
         (json!({}), empty_name.to_owned()),
         (json!({":n": {"N": "bob"}}), wrapped),
         (json!({"Select": "bad"}), one_error(SELECT_BAD)),
-        (
-            json!({"ReturnConsumedCapacity": "bad"}),
-            one_error(RCC_BAD),
-        ),
+        (json!({"ReturnConsumedCapacity": "bad"}), one_error(RCC_BAD)),
     ];
     for (members, expected) in rows {
         let mut body = body_with(json!({":p": {"S": "x"}}), json!({}));
