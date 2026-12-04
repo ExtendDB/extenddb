@@ -39,6 +39,7 @@ use futures::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 
@@ -3255,7 +3256,7 @@ impl RestoreEngine for Fake {
             pass(gate.as_deref()).await;
             // Take one error from the budget, if any is left: a
             // compare-exchange loop, since `fetch_update` is deprecated on
-            // current stable and its replacement is unstable on 1.91.1.
+            // current stable and its replacement is unstable on 1.94.0.
             let mut left = self.count_errors.load(std::sync::atomic::Ordering::Acquire);
             while let Some(next) = left.checked_sub(1) {
                 match self.count_errors.compare_exchange(
@@ -6955,7 +6956,7 @@ async fn describe_backup_survives_a_definition_that_does_not_read() {
         let fake = fake_with_backup("AVAILABLE", source(Some(definition("PROVISIONED"))));
         *fake.source_error.lock().unwrap() = Some(err);
         // The backup operations' mapping reports both as a 500
-        // (`storage_err_to_dynamo` in backup.rs), which SDKs retry.
+        // (`storage_err_to_dynamo` in backup_requests.rs), which SDKs retry.
         match describe_backup(&*fake, ACCOUNT, REGION, &own(&arn_text)).await {
             Err(DynamoDbError::InternalServerError(_)) => {}
             other => panic!("{what} must reach the client as an error: {other:?}"),
@@ -11993,7 +11994,7 @@ fn music_table() -> TableDescription {
         ],
         attribute_definitions: vec![attr("Artist"), attr("SongTitle"), attr("Genre")],
         table_status: TableStatus::Active,
-        creation_date_time: 1_757_400_000.0,
+        creation_date_time: Some(1_757_400_000.0),
         table_size_bytes: 123_456,
         item_count: 100_000,
         table_arn: source_arn(),

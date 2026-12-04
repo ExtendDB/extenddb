@@ -272,7 +272,7 @@ impl CassandraEngine {
             key_schema,
             attribute_definitions: attr_defs,
             table_status,
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes,
             item_count,
             table_arn,
