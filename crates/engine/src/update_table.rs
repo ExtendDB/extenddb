@@ -21,7 +21,8 @@ use crate::serialize_output;
 /// Returns `ValidationException` if no fields are specified, or if switching to
 /// `PROVISIONED` without providing throughput values.
 /// Returns `ResourceNotFoundException` if the table does not exist.
-/// Returns `ResourceInUseException` if the table is not ACTIVE.
+/// Returns `ResourceInUseException` if the table is not ACTIVE, or if the
+/// request changes its capacity while it is `UPDATING`.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_table(
     body: Value,
@@ -414,3 +415,7 @@ fn update_table_err_to_dynamo(
 #[cfg(test)]
 #[path = "update_table_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "update_table_status_tests.rs"]
+mod status_tests;

@@ -184,7 +184,7 @@ pub async fn group_detail(
         let _ = write!(
             content,
             r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/delete"
-                onsubmit="return confirm('Delete group {egn}?')">
+                data-confirm="Delete group {egn}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete Group</button>
 </form>"#
         );
