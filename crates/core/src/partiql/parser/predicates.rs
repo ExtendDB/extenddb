@@ -58,7 +58,8 @@ impl Parser {
     /// service gives for `contains` and for search filters, without a
     /// prefix. Not measured, so not refused: other comparison operators,
     /// `NOT IN` and `NOT BETWEEN`, a nested path, and a repeat of a name
-    /// that is not the first operand.
+    /// that is not the first operand. Only an ExecuteStatement SELECT with no
+    /// index is refused (see [`Findings::distinct_operand`]).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
         let (operator, first, rest): (&str, &Operand, Vec<&Operand>) = match expr {
             WhereExpr::Compare(first, CompareOp::Eq, other) => ("=", first, vec![other]),
@@ -71,11 +72,12 @@ impl Parser {
         let repeated = rest
             .into_iter()
             .any(|o| matches!(o, Operand::Path(p) if p.as_simple() == Some(name)));
-        if repeated {
-            self.defer(&format!(
+        if repeated && self.refuse_exists && self.in_where {
+            let refusal = format!(
                 "The first operand must be distinct from the remaining operands for this \
                  operator or function; operator: {operator}, first operand: [{name}]"
-            ));
+            );
+            self.found.keep_distinct_operand(refusal);
         }
     }
 

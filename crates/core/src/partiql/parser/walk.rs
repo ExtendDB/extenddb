@@ -116,8 +116,25 @@ pub(super) struct Findings {
     /// breaks an item number rule. The engine reports that number once the
     /// statement parses.
     value_rule_number: bool,
+    /// The first refusal of a repeated first operand in the WHERE condition
+    /// of an ExecuteStatement. It is reported only for a SELECT that names no
+    /// index, once every other check made while the statement is parsed has
+    /// passed, and ahead of the table lookup. Every other statement keeps the
+    /// answer it had (measured on this branch: a DELETE keyed `pk = pk`, a
+    /// number overflow, a missing parameter, a missing index and a batch
+    /// SELECT each keep their own refusal).
+    distinct_operand: Option<String>,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,
+}
+
+impl Findings {
+    /// Keep the first refusal of a repeated first operand.
+    pub(super) fn keep_distinct_operand(&mut self, message: String) {
+        if self.distinct_operand.is_none() {
+            self.distinct_operand = Some(message);
+        }
+    }
 }
 
 /// The parts of a statement, in the order their refusals are reported.
@@ -349,6 +366,14 @@ impl Parser {
         }
         if reached >= Part::AfterWhere {
             refusal = refusal.or(found.after_where);
+        }
+        // A repeated first operand comes last of the checks made at parse
+        // time, and only for the SELECT forms the service was measured on.
+        if let Ok(Statement::Select(select)) = &result
+            && select.from.index.is_none()
+            && condition
+        {
+            refusal = refusal.or(found.distinct_operand);
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {

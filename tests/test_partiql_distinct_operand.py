@@ -85,3 +85,75 @@ def test_distinct_operands_still_run(dynamodb_client, table):
         Statement=f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND a IN <<b>>"
     )
     assert response["Items"] == []
+
+
+def _error_of(dynamodb_client, statement):
+    with pytest.raises(ClientError) as excinfo:
+        dynamodb_client.execute_statement(Statement=statement)
+    error = excinfo.value.response["Error"]
+    return error["Code"], error["Message"]
+
+
+# A statement that has its own refusal keeps it when its first operand is also
+# repeated. ExtendDB reports the repeat last among the checks made on a SELECT
+# in ExecuteStatement; UPDATE, DELETE, an index and batch keep their answers.
+# Not measured on DynamoDB: the order of the refusals, and the statements
+# that are left unrefused here.
+
+
+def test_a_delete_keeps_the_key_equality_refusal(dynamodb_client, table):
+    code, message = _error_of(
+        dynamodb_client, f'DELETE FROM "{table}" WHERE pk = pk'
+    )
+    assert code == "ValidationException"
+    assert message == (
+        "Where clause does not contain a mandatory equality on all key attributes"
+    )
+
+
+def test_a_number_overflow_keeps_its_refusal(dynamodb_client, table):
+    repeated = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND a = @a AND x = 1e999",
+    )
+    plain = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND a = b AND x = 1e999",
+    )
+    assert repeated == plain
+    assert not repeated[1].startswith("The first operand must be distinct")
+
+
+def test_a_missing_parameter_keeps_its_refusal(dynamodb_client, table):
+    code, message = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND a = @a AND x = ?",
+    )
+    assert code == "ValidationException"
+    assert message == "Number of parameters in request and statement don't match."
+
+
+def test_a_missing_index_keeps_its_refusal(dynamodb_client, table):
+    repeated = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\".\"nope\" WHERE gk = 'a' AND a = @a",
+    )
+    plain = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\".\"nope\" WHERE gk = 'a' AND a = b",
+    )
+    assert repeated == plain
+    assert "does not have the specified index" in repeated[1]
+
+
+def test_a_batch_select_keeps_the_batch_key_refusal(dynamodb_client, table):
+    def batch_error(where):
+        response = dynamodb_client.batch_execute_statement(
+            Statements=[{"Statement": f'SELECT pk FROM "{table}" WHERE {where}'}]
+        )
+        return response["Responses"][0]["Error"]
+
+    repeated = batch_error("pk = 'a' AND a = @a")
+    plain = batch_error("pk = 'a' AND a = b")
+    assert repeated == plain
+    assert not repeated["Message"].startswith("The first operand must be distinct")

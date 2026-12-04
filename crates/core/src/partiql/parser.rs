@@ -219,7 +219,9 @@ struct Parser {
     /// How many parameters the request gives, when the statement is parsed
     /// for a request.
     parameters: Option<usize>,
-    /// Whether an `EXISTS(SELECT ...)` statement is refused (ExecuteStatement).
+    /// Whether the parse is for an ExecuteStatement request: an
+    /// `EXISTS(SELECT ...)` statement is refused, and a SELECT whose WHERE
+    /// repeats its first operand is refused (see `Findings::distinct_operand`).
     refuse_exists: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
