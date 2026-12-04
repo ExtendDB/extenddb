@@ -44,7 +44,7 @@ pub async fn connect(db: &PgPool) -> (PgConnection, i32) {
 /// ran `BYPASS_GATE`. Passing takes the gate shared and releases it, so an
 /// insert parks while a session holds the gate exclusively.
 pub async fn install_gate(db: &PgPool, table: &str) {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION pass_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
            IF current_setting('test.bypass_gate', true) = 'on' THEN RETURN NEW; END IF; \
            PERFORM pg_advisory_lock_shared({GATE}); \
@@ -53,7 +53,7 @@ pub async fn install_gate(db: &PgPool, table: &str) {
          END $$; \
          CREATE TRIGGER pass_gate BEFORE INSERT ON {table} \
            FOR EACH ROW EXECUTE FUNCTION pass_gate();"
-    ))
+    )))
     .execute(db)
     .await
     .expect("install the gate trigger");

@@ -201,9 +201,9 @@ async fn ids(db: &PgPool) -> (String, String, String) {
 /// columns and the projected item, so a row with the right key but a stale
 /// projection shows up as a difference.
 async fn index_rows(db: &PgPool, index_id: &str) -> BTreeSet<(String, String, String, String)> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT base_pk, base_sk_n::text, pk, item_data::text FROM \"_ddb_{index_id}\""
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the index table");
@@ -213,10 +213,10 @@ async fn index_rows(db: &PgPool, index_id: &str) -> BTreeSet<(String, String, St
 /// `(pk, sk, g, item_data)` for every base item carrying `g`; the GSIs in this
 /// file project ALL, so the index row's item is the base item.
 async fn expected_rows(db: &PgPool, table_id: &str) -> BTreeSet<(String, String, String, String)> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT pk, sk_n::text, item_data->'g'->>'S', item_data::text FROM \"_ddb_{table_id}\" \
          WHERE item_data ? 'g'"
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the base table");
@@ -511,7 +511,7 @@ async fn lose_to_a_deleted_winner(
     } else {
         format!("INSERT INTO {data} (pk, item_data) VALUES ($1, $2)")
     };
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(RACE_PK)
         .bind(serde_json::to_value(keyed(range, RACE_PK, v)).expect("serialize the winner"))
         .execute(&mut *tx)
@@ -525,7 +525,7 @@ async fn lose_to_a_deleted_winner(
         .await
         .expect("begin the locker");
     let lock_sql = format!("LOCK TABLE {data} IN ACCESS EXCLUSIVE MODE");
-    let lock = sqlx::query(&lock_sql).execute(&mut locker);
+    let lock = sqlx::query(sqlx::AssertSqlSafe(lock_sql)).execute(&mut locker);
     let open = async {
         // The locker queues behind the parked insert; then the gate opens.
         wait_until_waiting(&s.db, locker_pid, "relation").await?;
@@ -542,7 +542,7 @@ async fn lose_to_a_deleted_winner(
     } else {
         format!("DELETE FROM {data} WHERE pk = $1")
     };
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(RACE_PK)
         .execute(&mut locker)
         .await
@@ -691,9 +691,9 @@ async fn the_switch_sends_a_create_only_put_back_to_the_transaction_path() {
         .execute(&mut locker)
         .await
         .expect("begin the locker");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT item_data FROM {data} WHERE pk = 'p1' AND sk_n = 1 FOR UPDATE"
-    ))
+    )))
     .execute(&mut locker)
     .await
     .expect("lock the item");

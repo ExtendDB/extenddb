@@ -126,8 +126,12 @@ impl PostgresEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let mut old: Option<(serde_json::Value,)> =
-                    bind_sk_fetch_optional!(&select_sql, pk_text.as_str(), &sk, &mut *tx)?;
+                let mut old: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                    sqlx::AssertSqlSafe(select_sql.as_str()),
+                    pk_text.as_str(),
+                    &sk,
+                    &mut *tx
+                )?;
 
                 let mut attempt: u32 = 0;
                 loop {
@@ -144,7 +148,13 @@ impl PostgresEngine {
                         let update_sql = format!(
                             "UPDATE {ddb_table} SET item_data = $3 WHERE pk = $1 AND {sk_col} = $2"
                         );
-                        bind_sk_execute!(&update_sql, pk_text.as_str(), &sk, &item_json, &mut *tx)?;
+                        bind_sk_execute!(
+                            sqlx::AssertSqlSafe(update_sql),
+                            pk_text.as_str(),
+                            &sk,
+                            &item_json,
+                            &mut *tx
+                        )?;
                         break;
                     }
                     // No existing item: the condition checks against an empty item
@@ -157,8 +167,13 @@ impl PostgresEngine {
                         Err(e) => return Err(e),
                     }
                     let insert_sql = insert_if_absent_sql(&ddb_table, Some(sk_col));
-                    let result =
-                        bind_sk_execute!(&insert_sql, pk_text.as_str(), &sk, &item_json, &mut *tx)?;
+                    let result = bind_sk_execute!(
+                        sqlx::AssertSqlSafe(insert_sql),
+                        pk_text.as_str(),
+                        &sk,
+                        &item_json,
+                        &mut *tx
+                    )?;
                     if result.rows_affected() == 1 {
                         break;
                     }
@@ -171,7 +186,12 @@ impl PostgresEngine {
                     if attempt >= MAX_CREATE_RACE_ATTEMPTS {
                         return Err(create_race_exhausted(attempt));
                     }
-                    old = bind_sk_fetch_optional!(&select_sql, pk_text.as_str(), &sk, &mut *tx)?;
+                    old = bind_sk_fetch_optional!(
+                        sqlx::AssertSqlSafe(select_sql.as_str()),
+                        pk_text.as_str(),
+                        &sk,
+                        &mut *tx
+                    )?;
                 }
 
                 // Sync GSI/LSI update within transaction (D-4).
@@ -276,7 +296,7 @@ impl PostgresEngine {
                 );
                 super::gsi_build::pause_before_autocommit_statement().await;
                 bind_sk_execute!(
-                    &upsert_sql,
+                    sqlx::AssertSqlSafe(upsert_sql),
                     pk_text.as_str(),
                     &sk,
                     &item_json,
@@ -298,11 +318,13 @@ impl PostgresEngine {
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
                 let fetch_old = async |tx: &mut sqlx::PgConnection| {
-                    sqlx::query_as::<_, (serde_json::Value,)>(&select_sql)
-                        .bind(pk_text.as_str())
-                        .fetch_optional(tx)
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))
+                    sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(
+                        select_sql.as_str(),
+                    ))
+                    .bind(pk_text.as_str())
+                    .fetch_optional(tx)
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))
                 };
                 let mut old: Option<(serde_json::Value,)> = fetch_old(&mut tx).await?;
 
@@ -320,7 +342,7 @@ impl PostgresEngine {
                         // Row exists, condition passed: update in place.
                         let update_sql =
                             format!("UPDATE {ddb_table} SET item_data = $2 WHERE pk = $1");
-                        sqlx::query(&update_sql)
+                        sqlx::query(sqlx::AssertSqlSafe(update_sql))
                             .bind(pk_text.as_str())
                             .bind(&item_json)
                             .execute(&mut *tx)
@@ -337,7 +359,7 @@ impl PostgresEngine {
                         Err(e) => return Err(e),
                     }
                     let insert_sql = insert_if_absent_sql(&ddb_table, None);
-                    let result = sqlx::query(&insert_sql)
+                    let result = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
                         .bind(pk_text.as_str())
                         .bind(&item_json)
                         .execute(&mut *tx)
@@ -455,7 +477,7 @@ impl PostgresEngine {
                      ON CONFLICT (pk) DO UPDATE SET item_data = EXCLUDED.item_data"
                 );
                 super::gsi_build::pause_before_autocommit_statement().await;
-                sqlx::query(&upsert_sql)
+                sqlx::query(sqlx::AssertSqlSafe(upsert_sql))
                     .bind(pk_text.as_str())
                     .bind(&item_json)
                     .execute(&self.data_pool)
@@ -490,12 +512,16 @@ impl PostgresEngine {
             let sk = parse_sk(sk_value, sk_type)?;
             let sk_col = sk_column(sk_type);
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2");
-            let row: Option<(serde_json::Value,)> =
-                bind_sk_fetch_optional!(&sql, pk_text.as_ref(), &sk, &self.data_pool)?;
+            let row: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                sqlx::AssertSqlSafe(sql),
+                pk_text.as_ref(),
+                &sk,
+                &self.data_pool
+            )?;
             row.map(|(v,)| v)
         } else {
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1");
-            let row: Option<(serde_json::Value,)> = sqlx::query_as(&sql)
+            let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(pk_text.as_ref())
                 .fetch_optional(&self.data_pool)
                 .await
@@ -539,8 +565,14 @@ impl PostgresEngine {
         loop {
             super::gsi_build::pause_before_autocommit_statement().await;
             let inserted = match sk {
-                Some((_, sk)) => bind_sk_execute!(&insert_sql, pk, sk, item_json, &self.data_pool)?,
-                None => sqlx::query(&insert_sql)
+                Some((_, sk)) => bind_sk_execute!(
+                    sqlx::AssertSqlSafe(insert_sql.as_str()),
+                    pk,
+                    sk,
+                    item_json,
+                    &self.data_pool
+                )?,
+                None => sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()))
                     .bind(pk)
                     .bind(item_json)
                     .execute(&self.data_pool)
@@ -551,8 +583,13 @@ impl PostgresEngine {
                 return Ok(());
             }
             let existing: Option<(serde_json::Value,)> = match sk {
-                Some((_, sk)) => bind_sk_fetch_optional!(&select_sql, pk, sk, &self.data_pool)?,
-                None => sqlx::query_as(&select_sql)
+                Some((_, sk)) => bind_sk_fetch_optional!(
+                    sqlx::AssertSqlSafe(select_sql.as_str()),
+                    pk,
+                    sk,
+                    &self.data_pool
+                )?,
+                None => sqlx::query_as(sqlx::AssertSqlSafe(select_sql.as_str()))
                     .bind(pk)
                     .fetch_optional(&self.data_pool)
                     .await
