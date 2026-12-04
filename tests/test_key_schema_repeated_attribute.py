@@ -7,11 +7,13 @@ DynamoDB answers ``ValidationException`` ``The KeySchema contains multiple
 key attributes with the same name``, with no ``One or more parameter values
 were invalid:`` prefix, on CreateTable (table and GSI key schemas) and on an
 UpdateTable GSI ``Create``. Rows measured twice each in us-east-1 on
-2026-11-25, with the attribute definitions each row below sends. The table
-row sends an unused second definition: with ``[pk HASH, pk HASH]`` and only
-``pk`` defined the service answers the missing-definition sentence, where
-ExtendDB answers the sentence above (a reviewer measured both on
-2026-12-04).
+2026-11-25. Two rows send an extra definition, measured by a reviewer on
+2026-12-04. The CreateTable ``table`` row sends an unused ``x``: with
+``[pk HASH, pk HASH]`` and only ``pk`` defined the service answers the
+missing-definition sentence. The UpdateTable ``hash_range_on_one_of_three``
+row sends ``pk``: with only ``a`` and ``b`` defined the service answers the
+missing-definition sentence. In both cases ExtendDB answers the sentence
+above.
 """
 
 from __future__ import annotations
@@ -89,7 +91,9 @@ def test_create_table_refuses_a_key_schema_naming_an_attribute_twice(
 UPDATE_TABLE = [
     ("g_twice_other_definitions", [hash_("g"), hash_("g")], ["x", "y"]),
     ("g_twice_same_definitions", [hash_("g"), hash_("g")], ["x", "x"]),
-    ("hash_range_on_one_of_three", [hash_("a"), hash_("b"), range_("a")], ["a", "b"]),
+    # "pk" is defined too: with only "a" and "b" the service answers the
+    # missing-definition sentence (measured by a reviewer on 2026-12-04).
+    ("hash_range_on_one_of_three", [hash_("a"), hash_("b"), range_("a")], ["pk", "a", "b"]),
     ("three_definitions", [hash_("g"), hash_("h"), range_("g")], ["x", "y", "z"]),
 ]
 
