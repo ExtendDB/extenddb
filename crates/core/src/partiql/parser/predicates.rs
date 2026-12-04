@@ -51,6 +51,34 @@ impl Parser {
         self.after_predicate(WhereExpr::Not(Box::new(predicate)))
     }
 
+    /// Keep the refusal of a `=`, `IN` or `BETWEEN` whose first operand is a
+    /// name that is repeated among the other operands (measured 2026-12-01:
+    /// `a = @a`, `@pk = @pk`, `a IN <<a>>`, `pk IN [@pk]`, `a IN (@a, 2)` and
+    /// `a BETWEEN @a AND 2`; `@` reads as the name). The text is the one the
+    /// service gives for `contains` and for search filters, without a
+    /// prefix. Not measured, so not refused: other comparison operators,
+    /// `NOT IN` and `NOT BETWEEN`, a nested path, and a repeat of a name
+    /// that is not the first operand.
+    pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
+        let (operator, first, rest): (&str, &Operand, Vec<&Operand>) = match expr {
+            WhereExpr::Compare(first, CompareOp::Eq, other) => ("=", first, vec![other]),
+            WhereExpr::In(first, items) => ("IN", first, items.iter().collect()),
+            WhereExpr::Between(first, low, high) => ("BETWEEN", first, vec![low, high]),
+            _ => return,
+        };
+        let Operand::Path(path) = first else { return };
+        let Some(name) = path.as_simple() else { return };
+        let repeated = rest
+            .into_iter()
+            .any(|o| matches!(o, Operand::Path(p) if p.as_simple() == Some(name)));
+        if repeated {
+            self.defer(&format!(
+                "The first operand must be distinct from the remaining operands for this \
+                 operator or function; operator: {operator}, first operand: [{name}]"
+            ));
+        }
+    }
+
     /// The rest of `<operand> BETWEEN <low> AND <high>` after BETWEEN
     /// (measured 2026-11-02: nothing after BETWEEN, after its low bound and
     /// after its AND each have their own message, with and without NOT).

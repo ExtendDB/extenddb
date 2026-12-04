@@ -247,6 +247,7 @@ impl Parser {
         }
         if self.eat_keyword("BETWEEN") {
             let between = self.between(left)?;
+            self.refuse_repeated_first_operand(&between);
             return self.after_predicate(between);
         }
         if self.eat_keyword("LIKE") {
@@ -255,6 +256,7 @@ impl Parser {
         }
         if self.eat_keyword("IN") {
             let in_list = self.in_list(left)?;
+            self.refuse_repeated_first_operand(&in_list);
             return self.after_predicate(in_list);
         }
         if !self.at_comparison() {
@@ -306,6 +308,7 @@ impl Parser {
             return Ok(WhereExpr::Function(BARE_OPERAND.to_owned(), vec![left]));
         }
         let comparison = self.finish_comparison(left)?;
+        self.refuse_repeated_first_operand(&comparison);
         self.after_predicate(comparison)
     }
 
