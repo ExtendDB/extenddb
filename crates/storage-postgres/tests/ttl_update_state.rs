@@ -108,9 +108,10 @@ async fn a_stale_disable_does_not_turn_off_another_attribute() {
         matches!(stale, Err(StorageError::ConditionFailed(_))),
         "{stale:?}"
     );
-    assert_eq!(
-        stored(&s).await,
-        (TimeToLiveStatus::Enabled, Some("b".to_owned()))
-    );
+    // PostgreSQL reports ENABLING until the index is ready; either way TTL
+    // stays on for "b".
+    let (status, name) = stored(&s).await;
+    assert_ne!(status, TimeToLiveStatus::Disabled);
+    assert_eq!(name.as_deref(), Some("b"));
     s.cleanup().await;
 }
