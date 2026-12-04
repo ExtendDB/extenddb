@@ -442,6 +442,32 @@ In that time the table serves item operations, Query, Scan, TTL, tags and backup
 
 **Who is affected.** A client that pages a parallel Scan of a SQLite deployment across the upgrade. The start keys that 1.1.0 returned follow the old rule. ExtendDB can refuse such a key as a key from another segment. When ExtendDB accepts it, the later pages follow the new rule, so the client can miss items or get items twice. Start such a Scan again after the upgrade. A Scan that pages across a rollback to 1.1.0 can get the same answers. PostgreSQL, MongoDB and Cassandra are not affected. No catalog migration or configuration change is required.
 
+### v1.2.0: a capacity figure below 1 is refused with the member and the value
+
+**What changed.** On a `PROVISIONED` table, a `ReadCapacityUnits` or
+`WriteCapacityUnits` below 1 is refused with Amazon DynamoDB's text, which
+names each member below 1 and its value, as in `1 validation error detected:
+Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy
+constraint: Member must have value greater than or equal to 1`. This covers
+`CreateTable` with a table `ProvisionedThroughput`, the table throughput of
+`UpdateTable`, and the `ProvisionedThroughputOverride` of
+`RestoreTableFromBackup`, which names
+`provisionedThroughputOverride.<member>`. `CreateTable` names the members of
+the table and of its global secondary indexes in one message, the indexes in
+position order first, as
+`globalSecondaryIndexes.<n>.member.provisionedThroughput.<member>`, and names
+at most 10. 1.1.0 answered `One or more parameter values were invalid:
+ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to
+1 for table` (`for index: <name>` for an index), and `UpdateTable` answered
+`...must each be at least 1` (#1147). A `GlobalSecondaryIndexOverride` below 1
+on a restore whose table is `PROVISIONED` now gets the `CreateTable` text for
+the restored definition, where 1.1.0 answered `for index: <name>`.
+`UpdateTable`'s index `Create` keeps the 1.1.0 text.
+
+**Who is affected.** Clients that read the text of this `ValidationException`.
+The error type and the HTTP status do not change. No catalog migration is
+required.
+
 ### v1.1.0: latency `segments` are summed into time buckets
 
 **What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:
