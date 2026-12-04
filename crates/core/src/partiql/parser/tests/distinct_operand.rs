@@ -25,7 +25,9 @@ fn a_repeated_first_operand_is_refused_in_each_measured_form() {
         ("a BETWEEN @a AND 2", "BETWEEN", "a"),
     ] {
         assert_eq!(
-            err(&format!("SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}")),
+            err(&format!(
+                "SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}"
+            )),
             refusal(operator, name),
             "{condition}"
         );
@@ -38,7 +40,10 @@ fn the_refusal_is_given_for_a_write_condition_too() {
         "UPDATE \"t\" SET x = 1 WHERE pk = 'a' AND a = a",
         "DELETE FROM \"t\" WHERE pk = 'a' AND a IN <<a>>",
     ] {
-        assert!(err(sql).starts_with("The first operand must be distinct"), "{sql}");
+        assert!(
+            err(sql).starts_with("The first operand must be distinct"),
+            "{sql}"
+        );
     }
 }
 
@@ -56,7 +61,10 @@ fn operands_that_differ_are_not_refused() {
         "a.b = a.b",
     ] {
         assert!(
-            parse(&format!("SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}")).is_ok(),
+            parse(&format!(
+                "SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}"
+            ))
+            .is_ok(),
             "{condition}"
         );
     }
