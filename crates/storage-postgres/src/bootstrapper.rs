@@ -653,9 +653,10 @@ mod tests {
             data_db: "data".to_owned(),
         };
         let shown = format!("{:?}", super::admin_connect_options(&config));
+        // The Debug text holds the password, so the message must not print it.
         assert!(
             shown.contains("statements_level: Off, slow_statements_level: Off"),
-            "{shown}"
+            "the admin connection still logs statements"
         );
     }
 
