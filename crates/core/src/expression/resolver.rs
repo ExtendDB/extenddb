@@ -342,7 +342,7 @@ pub fn validate_unused_attributes(
 }
 
 /// Refuse an `UpdateExpression` whose document paths overlap or conflict, as
-/// DynamoDB does before it reads the item (measured 2026-11-25, us-east-1, on
+/// `DynamoDB` does before it reads the item (measured 2026-11-25, us-east-1, on
 /// `UpdateItem` and `TransactWriteItems`).
 ///
 /// Two paths, compared after `#name` resolution, meet when they share every
@@ -408,7 +408,11 @@ fn refs_in_order<'a>(expr: &'a super::ast::Expr, out: &mut Vec<Ref<'a>>) {
             refs_in_order(r, out);
         }
         Expr::Not(inner) => refs_in_order(inner, out),
-        Expr::Function { args, .. } => args.iter().for_each(|a| refs_in_order(a, out)),
+        Expr::Function { args, .. } => {
+            for arg in args {
+                refs_in_order(arg, out);
+            }
+        }
         Expr::Between { operand, low, high } => {
             refs_in_order(operand, out);
             refs_in_order(low, out);
@@ -416,7 +420,9 @@ fn refs_in_order<'a>(expr: &'a super::ast::Expr, out: &mut Vec<Ref<'a>>) {
         }
         Expr::In { operand, list } => {
             refs_in_order(operand, out);
-            list.iter().for_each(|item| refs_in_order(item, out));
+            for item in list {
+                refs_in_order(item, out);
+            }
         }
     }
 }
@@ -431,8 +437,23 @@ fn path_refs_in_order<'a>(elements: &'a [PathElement], out: &mut Vec<Ref<'a>>) {
     }
 }
 
+/// The references of `action` in the order the service reads them: the path,
+/// then the value.
+fn action_refs_in_order<'a>(action: &'a super::ast::UpdateAction, out: &mut Vec<Ref<'a>>) {
+    use super::ast::UpdateAction;
+    match action {
+        UpdateAction::Set { path, value }
+        | UpdateAction::Add { path, value }
+        | UpdateAction::Delete { path, value } => {
+            path_refs_in_order(path, out);
+            refs_in_order(value, out);
+        }
+        UpdateAction::Remove { path } => path_refs_in_order(path, out),
+    }
+}
+
 /// Refuse the first `#name` or `:value` that the request does not define, as
-/// DynamoDB does ahead of the update path check (measured 2026-12-01,
+/// `DynamoDB` does ahead of the update path check (measured 2026-12-01,
 /// us-east-1, on `UpdateItem` and `TransactWriteItems`). The service reads
 /// the `ConditionExpression` first, then each update action in order, its
 /// path and then its value, and reports the first undefined reference in that
@@ -449,7 +470,6 @@ pub fn validate_update_refs(
     actions: &[super::ast::UpdateAction],
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    use super::ast::UpdateAction;
     let mut refs = Vec::new();
     if let Some(condition) = condition {
         refs_in_order(condition, &mut refs);
@@ -457,15 +477,7 @@ pub fn validate_update_refs(
     first_undefined(&refs, maps, "ConditionExpression")?;
     refs.clear();
     for action in actions {
-        match action {
-            UpdateAction::Set { path, value }
-            | UpdateAction::Add { path, value }
-            | UpdateAction::Delete { path, value } => {
-                path_refs_in_order(path, &mut refs);
-                refs_in_order(value, &mut refs);
-            }
-            UpdateAction::Remove { path } => path_refs_in_order(path, &mut refs),
-        }
+        action_refs_in_order(action, &mut refs);
     }
     first_undefined(&refs, maps, "UpdateExpression")
 }
@@ -477,19 +489,14 @@ fn first_undefined(
 ) -> Result<(), DynamoDbError> {
     for r in refs {
         match r {
-            Ref::Name(name) if !maps.names.contains_key(*name) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid {kind}: An expression attribute name used in the document path is \
-                     not defined; attribute name: #{name}"
-                )));
+            Ref::Name(name) => {
+                maps.resolve_name(name).map_err(|e| {
+                    DynamoDbError::ValidationException(format!("Invalid {kind}: {}", e.message()))
+                })?;
             }
-            Ref::Value(value) if !maps.values.contains_key(*value) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid {kind}: An expression attribute value used in expression is not \
-                     defined; attribute value: :{value}"
-                )));
+            Ref::Value(value) => {
+                maps.resolve_value_for(value, kind)?;
             }
-            _ => {}
         }
     }
     Ok(())
@@ -500,37 +507,21 @@ fn collect_expr_refs(
     names: &mut std::collections::HashSet<String>,
     values: &mut std::collections::HashSet<String>,
 ) {
-    use super::ast::Expr;
-    match expr {
-        Expr::Path(elements) => collect_path_refs(elements, names),
-        Expr::Placeholder(name) => {
-            values.insert(name.clone());
-        }
-        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
-            collect_expr_refs(left, names, values);
-            collect_expr_refs(right, names, values);
-        }
-        Expr::And(l, r) | Expr::Or(l, r) => {
-            collect_expr_refs(l, names, values);
-            collect_expr_refs(r, names, values);
-        }
-        Expr::Not(inner) => collect_expr_refs(inner, names, values),
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_expr_refs(arg, names, values);
-            }
-        }
-        Expr::Between { operand, low, high } => {
-            collect_expr_refs(operand, names, values);
-            collect_expr_refs(low, names, values);
-            collect_expr_refs(high, names, values);
-        }
-        Expr::In { operand, list } => {
-            collect_expr_refs(operand, names, values);
-            for item in list {
-                collect_expr_refs(item, names, values);
-            }
-        }
+    let mut refs = Vec::new();
+    refs_in_order(expr, &mut refs);
+    insert_refs(refs, names, values);
+}
+
+fn insert_refs(
+    refs: Vec<Ref<'_>>,
+    names: &mut std::collections::HashSet<String>,
+    values: &mut std::collections::HashSet<String>,
+) {
+    for r in refs {
+        match r {
+            Ref::Name(name) => names.insert(name.to_owned()),
+            Ref::Value(value) => values.insert(value.to_owned()),
+        };
     }
 }
 
@@ -542,36 +533,12 @@ fn collect_expr_refs(
 /// against the `ExpressionMaps` yields the set of attribute values that will
 /// be stored, so their nesting depth must be validated.
 pub fn collect_value_placeholders(expr: &super::ast::Expr, out: &mut Vec<String>) {
-    use super::ast::Expr;
-    match expr {
-        Expr::Placeholder(name) => out.push(name.clone()),
-        Expr::Path(_) => {}
-        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
-            collect_value_placeholders(left, out);
-            collect_value_placeholders(right, out);
-        }
-        Expr::And(l, r) | Expr::Or(l, r) => {
-            collect_value_placeholders(l, out);
-            collect_value_placeholders(r, out);
-        }
-        Expr::Not(inner) => collect_value_placeholders(inner, out),
-        Expr::Function { args, .. } => {
-            for a in args {
-                collect_value_placeholders(a, out);
-            }
-        }
-        Expr::Between { operand, low, high } => {
-            collect_value_placeholders(operand, out);
-            collect_value_placeholders(low, out);
-            collect_value_placeholders(high, out);
-        }
-        Expr::In { operand, list } => {
-            collect_value_placeholders(operand, out);
-            for i in list {
-                collect_value_placeholders(i, out);
-            }
-        }
-    }
+    let mut refs = Vec::new();
+    refs_in_order(expr, &mut refs);
+    out.extend(refs.into_iter().filter_map(|r| match r {
+        Ref::Value(value) => Some(value.to_owned()),
+        Ref::Name(_) => None,
+    }));
 }
 
 fn collect_action_refs(
@@ -579,26 +546,18 @@ fn collect_action_refs(
     names: &mut std::collections::HashSet<String>,
     values: &mut std::collections::HashSet<String>,
 ) {
-    use super::ast::UpdateAction;
-    match action {
-        UpdateAction::Set { path, value }
-        | UpdateAction::Add { path, value }
-        | UpdateAction::Delete { path, value } => {
-            collect_path_refs(path, names);
-            collect_expr_refs(value, names, values);
-        }
-        UpdateAction::Remove { path } => collect_path_refs(path, names),
-    }
+    let mut refs = Vec::new();
+    action_refs_in_order(action, &mut refs);
+    insert_refs(refs, names, values);
 }
 
 fn collect_path_refs(elements: &[PathElement], names: &mut std::collections::HashSet<String>) {
-    for el in elements {
-        if let PathElement::Attribute(name) = el
-            && let Some(ref_name) = name.strip_prefix('#')
-        {
-            names.insert(ref_name.to_owned());
-        }
-    }
+    let mut refs = Vec::new();
+    path_refs_in_order(elements, &mut refs);
+    names.extend(refs.into_iter().filter_map(|r| match r {
+        Ref::Name(name) => Some(name.to_owned()),
+        Ref::Value(_) => None,
+    }));
 }
 
 /// Collect `#name` and `:value` references from a `KeyCondition`.

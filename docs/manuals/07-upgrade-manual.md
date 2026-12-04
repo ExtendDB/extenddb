@@ -420,25 +420,40 @@ stored value, such as `REMOVE a.b, a.b` or `REMOVE a.b, a[0]` on an item whose
 update expression is invalid for update` from the action that did not fit.
 
 An undefined `#name` or `:value` of the `ConditionExpression`, and an
-undefined `:value` or right side `#name` of an update action, is refused ahead
-of the path check. The first undefined reference is named, reading the
-`ConditionExpression` first and then each action, its path and then its value.
-The text starts with `Invalid ConditionExpression: ` or `Invalid
-UpdateExpression: `, and on `UpdateItem` with `1 validation error detected: `.
-1.1.0 answered these on `UpdateItem` without `1 validation error detected: `,
-and for the `ConditionExpression` and a right side `#name` also without the
-prefix. An undefined
-`#name` in the path of an update action is still refused by an earlier check,
+undefined `:value` or right side `#name` of an update action, are refused
+ahead of the path check, and nothing is written. The first undefined reference
+is named, reading the `ConditionExpression` first and then each action, its
+path and then its value. The text starts with `Invalid ConditionExpression: `
+or `Invalid UpdateExpression: `, and on `UpdateItem` with `1 validation error
+detected: `. `UpdateItem` refuses them ahead of a key attribute update, and
+`TransactWriteItems` ahead of an unused name or value, where 1.1.0 answered
+those first. 1.1.0 read these references only when it evaluated them. When
+evaluation did not reach the reference, 1.1.0 applied the request or answered
+`ConditionalCheckFailedException`. It applied `SET x = if_not_exists(y, :q)`
+on an item that has `y`, and `SET x = :b` with the condition
+`attribute_exists(pk) OR #q = :b` on an item that exists. It answered
+`ConditionalCheckFailedException` to the condition `attribute_not_exists(pk)
+AND #q = :b` on an item that exists. When evaluation reached the reference,
+1.1.0 refused the request, on `UpdateItem` without `1 validation error
+detected: `, and for the `ConditionExpression` and a right side `#name` also
+without the prefix. An undefined `#name` in the path of an update action is
+still refused first, ahead of the `ConditionExpression`, by an earlier check
 with the 1.1.0 text. The exception is a name after the first step of a path in
-a `TransactWriteItems` `Update`, which now carries `Invalid UpdateExpression: `.
+a `TransactWriteItems` `Update`, whose text now starts with `Invalid
+UpdateExpression: `.
 
-**Who is affected.** Clients that send an expression whose paths meet, or
-that has an undefined `#name` or `:value`. On
-`TransactWriteItems` the error code changes: 1.1.0 answered those it did not
-apply, and an undefined `#name` or `:value` in an `Update`, with
-`TransactionCanceledException` and a `ValidationError` reason. This release
-answers `ValidationException` and runs no item of the transaction. No catalog
-migration is required.
+**Who is affected.** Clients that send an expression whose paths meet, or an
+expression that has an undefined `#name` or `:value`. A request that 1.1.0
+applied, or answered with `ConditionalCheckFailedException`, because
+evaluation did not reach an undefined reference is now refused, and nothing is
+written. On `TransactWriteItems` the error code changes. 1.1.0 answered
+`TransactionCanceledException` with a `ValidationError` reason for an overlap
+or a conflict that it did not apply, and for an undefined `:value`, a
+condition or right side `#name`, or a `#name` after the first step of a path,
+in an `Update` that evaluation reached. It answered with a
+`ConditionalCheckFailed` reason for a condition that failed before evaluation
+reached the reference. This release answers `ValidationException` and runs no
+item of the transaction. No catalog migration is required.
 
 ### v1.2.0: on Cassandra, a contended UpdateItem retries over a window that grows to 256 ms
 

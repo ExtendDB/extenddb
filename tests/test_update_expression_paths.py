@@ -13,7 +13,7 @@ ahead of the text; TransactWriteItems does not.
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
 assertions. Every expected value was measured on the service in us-east-1 on
-2026-11-25 or 2026-12-01, each request sent twice. Tables use the
+2026-11-25, 2026-12-01 or 2026-12-04, each request sent twice. Tables use the
 ``extenddb-measure-uep-`` prefix and are deleted at the end.
 """
 
@@ -159,3 +159,29 @@ def test_an_undefined_reference_is_refused_before_the_paths(
             "ValidationException", PREFIX + text)
     assert _refusal(lambda: dynamodb_client.transact_write_items(
         TransactItems=[{"Update": update}])) == ("ValidationException", text)
+
+
+@pytest.mark.parametrize(
+    ("expr", "condition", "text"),
+    [
+        ("SET x = if_not_exists(y, :q)", None, UNDEFINED_VALUE),
+        ("SET x = :b", "attribute_exists(pk) OR #q = :b", UNDEFINED_CONDITION_NAME),
+        ("SET x = :b", "attribute_not_exists(pk) AND #q = :b", UNDEFINED_CONDITION_NAME),
+    ],
+    ids=["value-not-evaluated", "condition-name-after-or", "condition-name-after-and"],
+)
+def test_an_undefined_reference_is_refused_where_evaluation_does_not_reach_it(
+    dynamodb_client, table, expr, condition, text
+):
+    key = _key(dynamodb_client, table, {**ITEM, "y": {"N": "1"}})
+    before = _stored(dynamodb_client, table, key)
+    update = {"TableName": table, "Key": key, "UpdateExpression": expr}
+    if ":b" in expr:
+        update["ExpressionAttributeValues"] = {":b": VALUES[":b"]}
+    if condition:
+        update["ConditionExpression"] = condition
+    assert _refusal(lambda: dynamodb_client.update_item(**update)) == (
+        "ValidationException", PREFIX + text)
+    assert _refusal(lambda: dynamodb_client.transact_write_items(
+        TransactItems=[{"Update": update}])) == ("ValidationException", text)
+    assert _stored(dynamodb_client, table, key) == before
