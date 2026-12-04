@@ -134,11 +134,8 @@ impl BuiltinAuthProvider {
         }
     }
 
-    /// Accept a request whose `X-Amz-Date` is any valid date, not only one
-    /// within ±15 minutes of now. The signature is still verified. Only a
-    /// dev-mode server sets this (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`), for test
-    /// suites that freeze or travel time; it lets a captured signed request
-    /// be replayed at any later time.
+    /// Skip the ±15 minute `X-Amz-Date` check; the signature is still verified.
+    /// A captured request can then be replayed at any time: dev-mode only.
     #[must_use]
     pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
         self.ignore_clock_skew = ignore_clock_skew;

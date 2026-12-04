@@ -56,9 +56,7 @@ const ENV_ACCESS_KEY_ID: &str = "EXTENDDB_DEV_ACCESS_KEY_ID";
 const ENV_SECRET_ACCESS_KEY: &str = "EXTENDDB_DEV_SECRET_ACCESS_KEY";
 /// Environment variable that drops the built-in example pair.
 pub const ENV_DISABLE_EXAMPLE: &str = "EXTENDDB_DEV_DISABLE_EXAMPLE_CREDENTIAL";
-/// Environment variable that turns off the ±15 minute `X-Amz-Date` check, for
-/// test suites that freeze or travel time. Read by `extenddb serve` with
-/// [`read_switch`].
+/// Environment variable that turns off the ±15 minute `X-Amz-Date` check.
 pub const ENV_IGNORE_CLOCK_SKEW: &str = "EXTENDDB_DEV_IGNORE_CLOCK_SKEW";
 
 /// A credential the dev server seeds and verifies `SigV4` against.
@@ -123,12 +121,12 @@ fn resolve_with(
     )
 }
 
-/// [`parse_switch`] on a raw env value (`None` when unset). A value that is
-/// not UTF-8 is refused, not read as unset as `std::env::var(..).ok()` would.
+/// Read an on/off switch from a raw env value (`None` when unset). Unlike
+/// `std::env::var(..).ok()`, it refuses a value that is not UTF-8.
 ///
 /// # Errors
 ///
-/// Not UTF-8, or refused by [`parse_switch`].
+/// A value other than `1`, `true`, `0` or `false`, or one that is not UTF-8.
 pub fn read_switch(name: &str, value: Option<std::ffi::OsString>) -> anyhow::Result<bool> {
     let value = value
         .map(|v| {
