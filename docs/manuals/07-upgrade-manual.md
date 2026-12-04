@@ -425,6 +425,12 @@ deployment, even when no catalog migration is required.
 
 **Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
 
+### v1.2.0: SQLite parallel Scan segments follow the partition key
+
+**What changed** (#1087). On SQLite, a parallel Scan puts an item in segment `crc32(partition key text) % TotalSegments`, the rule that the MongoDB backend uses. On a GSI, the rule uses the partition key of the index. 1.1.0 put a row in segment `rowid % TotalSegments`, so the items of one partition key could come back from two or more segments. ExtendDB now refuses a start key from another segment also when the item of the key no longer exists. 1.1.0 accepted such a key.
+
+**Who is affected.** A client that pages a parallel Scan of a SQLite deployment across the upgrade. The start keys that 1.1.0 returned follow the old rule. ExtendDB can refuse such a key as a key from another segment. When ExtendDB accepts it, the later pages follow the new rule, so the client can miss items or get items twice. Start such a Scan again after the upgrade. A Scan that pages across a rollback to 1.1.0 can get the same answers. PostgreSQL, MongoDB and Cassandra are not affected. No catalog migration or configuration change is required.
+
 ### v1.2.0: on Cassandra, a `ClientRequestToken` row expires 10 minutes after its last write
 
 **What changed** (#852). On Cassandra, `TransactWriteItems` writes each token row with a TTL of 600 seconds. So a token stays used for 10 minutes after its last write, as on PostgreSQL, SQLite and MongoDB. 1.1.0 wrote the token rows with no TTL, so the token of a committed request never expired.
