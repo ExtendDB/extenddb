@@ -392,6 +392,17 @@ Catalog upgrades change the schema; behavior changes alter how the running serve
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
 
+### v1.2.0: UpdateTable and DescribeTable answer `UPDATING` while a change applies, and UpdateTable refuses a second capacity change in that time
+
+**What changed** (#1093, closes #1043). Two answers change, as DynamoDB gives them (measured 2026-11-13, 2026-11-14 and 2026-11-17):
+
+- An UpdateTable that changes `ProvisionedThroughput`, `BillingMode`, `TableClass` or `StreamSpecification` answers `TableStatus` `UPDATING`. DescribeTable then reports `UPDATING` for `control_plane_delay_seconds` (the default is 0.25), and `ACTIVE` after it. v1.1.0 answered `ACTIVE` at once. A member equal to the table's stored value changes nothing, and the request answers `ACTIVE` as in v1.1.0. A `DeletionProtectionEnabled`, `OnDemandThroughput` or `WarmThroughput` change alone answers `ACTIVE`.
+- In that time, an UpdateTable that changes `ProvisionedThroughput` or `BillingMode` answers 400 `ResourceInUseException`, `Attempt to change a resource which is still in use: Table IOPS are currently being updated. Table: <name>`. v1.1.0 applied it. Of several such changes sent at one moment, one applies and the others get this 400.
+
+In that time the table serves item operations, Query, Scan, TTL, tags and backups as an `ACTIVE` table does. With a `control_plane_delay_seconds` of 0, the table stays `ACTIVE` and UpdateTable refuses no change.
+
+**Who is affected.** A client or script that sends a second capacity change right after the first one must wait until DescribeTable reports `ACTIVE`, as on DynamoDB. A deployment that sets `control_plane_delay_seconds` to 0 keeps the v1.1.0 answers. A tool that expects `ACTIVE` in the UpdateTable answer finds `UPDATING`. No catalog migration is required. Storage keeps the table `ACTIVE` and writes the end of the time to `status_transition_at`, so a rollback to v1.1.0 reads the same rows as `ACTIVE`.
+
 ### v1.2.0: an UpdateExpression whose document paths overlap or conflict is refused
 
 **What changed** (#811). `UpdateItem` and a `TransactWriteItems` `Update`
@@ -467,6 +478,32 @@ migration is required.
 **What changed** (#1087). On SQLite, a parallel Scan puts an item in segment `crc32(partition key text) % TotalSegments`, the rule that the MongoDB backend uses. On a GSI, the rule uses the partition key of the index. 1.1.0 put a row in segment `rowid % TotalSegments`, so the items of one partition key could come back from two or more segments. ExtendDB now refuses a start key from another segment also when the item of the key no longer exists. 1.1.0 accepted such a key.
 
 **Who is affected.** A client that pages a parallel Scan of a SQLite deployment across the upgrade. The start keys that 1.1.0 returned follow the old rule. ExtendDB can refuse such a key as a key from another segment. When ExtendDB accepts it, the later pages follow the new rule, so the client can miss items or get items twice. Start such a Scan again after the upgrade. A Scan that pages across a rollback to 1.1.0 can get the same answers. PostgreSQL, MongoDB and Cassandra are not affected. No catalog migration or configuration change is required.
+
+### v1.2.0: a capacity figure below 1 is refused with the member and the value
+
+**What changed.** On a `PROVISIONED` table, a `ReadCapacityUnits` or
+`WriteCapacityUnits` below 1 is refused with Amazon DynamoDB's text, which
+names each member below 1 and its value, as in `1 validation error detected:
+Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy
+constraint: Member must have value greater than or equal to 1`. This covers
+`CreateTable` with a table `ProvisionedThroughput`, the table throughput of
+`UpdateTable`, and the `ProvisionedThroughputOverride` of
+`RestoreTableFromBackup`, which names
+`provisionedThroughputOverride.<member>`. `CreateTable` names the members of
+the table and of its global secondary indexes in one message, the indexes in
+position order first, as
+`globalSecondaryIndexes.<n>.member.provisionedThroughput.<member>`, and names
+at most 10. 1.1.0 answered `One or more parameter values were invalid:
+ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to
+1 for table` (`for index: <name>` for an index), and `UpdateTable` answered
+`...must each be at least 1` (#1147). A `GlobalSecondaryIndexOverride` below 1
+on a restore whose table is `PROVISIONED` now gets the `CreateTable` text for
+the restored definition, where 1.1.0 answered `for index: <name>`.
+`UpdateTable`'s index `Create` keeps the 1.1.0 text.
+
+**Who is affected.** Clients that read the text of this `ValidationException`.
+The error type and the HTTP status do not change. No catalog migration is
+required.
 
 ### v1.1.0: latency `segments` are summed into time buckets
 
