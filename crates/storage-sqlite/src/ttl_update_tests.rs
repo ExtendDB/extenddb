@@ -6,8 +6,8 @@
 //! second request that passed the same check must not overwrite the first.
 
 use extenddb_core::types::TimeToLiveStatus;
-use extenddb_storage::error::StorageError;
 use extenddb_storage::MetadataEngine;
+use extenddb_storage::error::StorageError;
 use serde_json::json;
 
 use crate::restore_job_tests::{ACCOUNT, engine};
