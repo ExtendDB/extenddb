@@ -56,6 +56,8 @@ const ENV_ACCESS_KEY_ID: &str = "EXTENDDB_DEV_ACCESS_KEY_ID";
 const ENV_SECRET_ACCESS_KEY: &str = "EXTENDDB_DEV_SECRET_ACCESS_KEY";
 /// Environment variable that drops the built-in example pair.
 pub const ENV_DISABLE_EXAMPLE: &str = "EXTENDDB_DEV_DISABLE_EXAMPLE_CREDENTIAL";
+/// Environment variable that turns off the ±15 minute `X-Amz-Date` check.
+pub const ENV_IGNORE_CLOCK_SKEW: &str = "EXTENDDB_DEV_IGNORE_CLOCK_SKEW";
 
 /// A credential the dev server seeds and verifies `SigV4` against.
 pub struct DevCredential {
@@ -112,23 +114,28 @@ fn resolve_with(
             .and_then(|v| v.into_string().ok())
             .filter(|s| !s.is_empty())
     };
-    // Read as-is, not through `non_empty`: an empty value is refused rather
-    // than read as unset (see `parse_switch`), and so is a value that is not
-    // UTF-8, which `std::env::var(..).ok()` would also have read as unset,
-    // leaving the example pair active with nothing printed.
-    let switch = match env(ENV_DISABLE_EXAMPLE) {
-        None => None,
-        Some(value) => Some(value.into_string().map_err(|_| {
-            anyhow::anyhow!(
-                "{ENV_DISABLE_EXAMPLE} is not valid UTF-8; set it to 1, true, 0 or false."
-            )
-        })?),
-    };
     resolve_from(
         non_empty(ENV_ACCESS_KEY_ID),
         non_empty(ENV_SECRET_ACCESS_KEY),
-        parse_switch(ENV_DISABLE_EXAMPLE, switch)?,
+        read_switch(ENV_DISABLE_EXAMPLE, env(ENV_DISABLE_EXAMPLE))?,
     )
+}
+
+/// Read an on/off switch from a raw env value (`None` when unset). Unlike
+/// `std::env::var(..).ok()`, it refuses a value that is not UTF-8.
+///
+/// # Errors
+///
+/// A value other than `1`, `true`, `0` or `false`, or one that is not UTF-8.
+pub fn read_switch(name: &str, value: Option<std::ffi::OsString>) -> anyhow::Result<bool> {
+    let value = value
+        .map(|v| {
+            v.into_string().map_err(|_| {
+                anyhow::anyhow!("{name} is not valid UTF-8; set it to 1, true, 0 or false.")
+            })
+        })
+        .transpose()?;
+    parse_switch(name, value)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -136,11 +143,11 @@ fn non_empty_env(name: &str) -> Option<String> {
 }
 
 /// Parse an on/off switch. Unset is off. An unrecognised value is an error
-/// rather than "off": this switch removes a public credential, so a typo such
-/// as `yes` must not leave the server quietly accepting it. An empty value is
-/// refused for the same reason: `-e NAME=$VAR` with `VAR` unset sets it empty,
-/// and reading that as "off" would leave the public credential active when
-/// the operator asked to remove it.
+/// rather than "off": a switch such as [`ENV_DISABLE_EXAMPLE`] removes a public
+/// credential, so a typo such as `yes` must not leave the server quietly
+/// accepting it. An empty value is refused for the same reason: `-e NAME=$VAR`
+/// with `VAR` unset sets it empty, and reading that as "off" would ignore what
+/// the operator asked for.
 fn parse_switch(name: &str, value: Option<String>) -> anyhow::Result<bool> {
     let Some(value) = value else {
         return Ok(false);
@@ -149,8 +156,8 @@ fn parse_switch(name: &str, value: Option<String>) -> anyhow::Result<bool> {
         "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
         "" => anyhow::bail!(
-            "{name} is set but empty; set it to 1 or true to remove the example \
-             credential, 0 or false to keep it, or unset it."
+            "{name} is set but empty; set it to 1 or true to turn it on, 0 or false \
+             to turn it off, or unset it."
         ),
         other => anyhow::bail!("{name} must be 1, true, 0 or false (got '{other}')."),
     }
