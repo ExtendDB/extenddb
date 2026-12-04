@@ -211,8 +211,9 @@ async fn validate_resource_arn(
 /// (measured 2026-11-24 on DynamoDB; the raw character is echoed). PostgreSQL
 /// cannot bind U+0000 in a TEXT parameter, so without this check TagResource
 /// and UntagResource answer 500 there; SQLite accepted it. The service answers
-/// ValidationException on both, ahead of the region and existence checks of
-/// the resource ARN (see [`validate_resource_arn`]).
+/// ValidationException to both operations, ahead of the existence check, and
+/// for a table ARN ahead of the partition, service and region checks (see
+/// [`validate_resource_arn`]).
 fn reject_nul_tag_key(key: &str) -> Result<(), DynamoDbError> {
     if key.contains('\0') {
         return Err(DynamoDbError::ValidationException(format!(

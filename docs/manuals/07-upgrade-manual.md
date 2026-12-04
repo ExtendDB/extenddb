@@ -468,6 +468,26 @@ the restored definition, where 1.1.0 answered `for index: <name>`.
 The error type and the HTTP status do not change. No catalog migration is
 required.
 
+### v1.2.0: TagResource and UntagResource refuse a U+0000 in a tag key or value
+
+**What changed** (#903, measured 2026-11-24 and 2026-12-01). `TagResource`
+refuses a tag key or value that holds U+0000, and `UntagResource` refuses a
+tag key that holds it, with DynamoDB's texts: `The Tag Key provided is
+invalid, Key: <key>` and `The Tag Value provided is invalid, Value: <value>`,
+the raw character echoed. The check runs ahead of the existence check, and for
+a table ARN ahead of the partition, service and region checks. So a U+0000 tag
+aimed at a table of the caller's account that does not exist, or at a table
+ARN in another region, gets this `ValidationException`, where 1.1.0 answered
+`ResourceNotFoundException` or `Invalid TableArn`. For a table that exists,
+1.1.0 answered 200 on SQLite, where `TagResource` stored the tag, and
+`InternalServerError` on PostgreSQL.
+
+**Who is affected.** Clients that send U+0000 in a tag key or value. A tag key
+with U+0000 that an earlier release stored, or that `CreateTable` stores,
+because this release does not check the `Tags` of `CreateTable`, can no longer
+be removed with `UntagResource`. No catalog migration or configuration change
+is required.
+
 ### v1.1.0: latency `segments` are summed into time buckets
 
 **What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:
