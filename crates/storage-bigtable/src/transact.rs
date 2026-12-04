@@ -605,10 +605,12 @@ impl<'a> TxnCoordinator<'a> {
     /// Atomically transition `(t:state == "PENDING" && t:started_at == started_at_micros)`
     /// to `"COMMITTED"`.
     ///
-    /// Returns `Ok(Some(commit_ts_micros))` if committed, or `Ok(None)` if the
-    /// coordinator incarnation was not committed by this call: it was aborted
-    /// or swept, or (after an earlier attempt of this call was applied and its
-    /// answer lost) it is already `CLEANED`. A caller tells these apart with
+    /// Returns `Ok(Some(commit_ts_micros))` if this incarnation committed
+    /// (including when a retried attempt finds the row already `COMMITTED` or
+    /// `CLEANED` for the same `started_at`), or `Ok(None)` if the incarnation
+    /// was definitely not committed (already `ABORTED`, or gone/replaced on the
+    /// first attempt). When this call returns `Err`, a caller tells an applied
+    /// commit from an aborted or unknown outcome with
     /// [`Self::abort_pending_or_observe`].
     ///
     /// # Errors
@@ -713,12 +715,18 @@ impl<'a> TxnCoordinator<'a> {
     ) -> Result<(), StorageError> {
         self.write_committed_side_effects_guarded(txn_id, None, mutations, ttl_mutations)
             .await
+            .map(|_| ())
     }
 
     /// Persist a `COMMITTED` post-commit side-effect recovery record carrying an
     /// optional base-row `(participant, base_version)` guard so `roll_forward`
     /// skips stale shadow puts and TTL additions if the base row has moved past
     /// `base_version`.
+    ///
+    /// Returns the millisecond-aligned cell timestamp (`ts_micros`) stamped on
+    /// the written entry (`0` when both mutation slices are empty and nothing
+    /// was written), so callers can pass it to
+    /// [`Self::confirm_staged_side_effects`].
     ///
     /// # Errors
     ///
@@ -729,9 +737,9 @@ impl<'a> TxnCoordinator<'a> {
         base_guard: Option<&SideEffectBaseGuard>,
         mutations: &[ParticipantMutation],
         ttl_mutations: &[TxnTtlMutation],
-    ) -> Result<(), StorageError> {
+    ) -> Result<i64, StorageError> {
         if mutations.is_empty() && ttl_mutations.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let ts_micros = monotonic_timestamp_micros();
         let empty_parts = serde_json::to_vec(&Vec::<ParticipantRow>::new())
@@ -782,13 +790,16 @@ impl<'a> TxnCoordinator<'a> {
         data.mutate_row(req)
             .await
             .map_err(|e| map_bigtable_err("txn write_committed_side_effects", e))?;
-        Ok(())
+        Ok(ts_micros)
     }
 
     /// Record on a staged side-effect entry that the writer's base-row CAS
-    /// applied (`guard.staged == false`), so the entry is processed at once
-    /// instead of after the in-flight grace. Never recreates an entry that a
-    /// concurrent roll-forward already applied and dropped.
+    /// applied (`guard.staged == false`) at a timestamp strictly greater than
+    /// `after_ts_micros` (`monotonic_timestamp_after_micros`), so the entry is
+    /// processed at once instead of after the in-flight grace even on
+    /// same-millisecond confirmation or backward wall-clock steps. Never
+    /// recreates an entry that a concurrent roll-forward already applied and
+    /// dropped.
     ///
     /// # Errors
     ///
@@ -797,9 +808,11 @@ impl<'a> TxnCoordinator<'a> {
         &self,
         txn_id: &str,
         guard: &SideEffectBaseGuard,
+        after_ts_micros: i64,
     ) -> Result<(), StorageError> {
         let serialized_guard = serde_json::to_vec(guard)
             .map_err(|e| StorageError::Internal(format!("serialize base_guard: {e}")))?;
+        let ts_micros = monotonic_timestamp_after_micros(after_ts_micros);
         let mut data = self.client.data();
         let req = CheckAndMutateRowRequest {
             table_name: self.client.full_table_name(TXN_LOG_TABLE),
@@ -810,7 +823,7 @@ impl<'a> TxnCoordinator<'a> {
                 TXN_FAMILY,
                 b"base_guard",
                 serialized_guard,
-                monotonic_timestamp_micros(),
+                ts_micros,
             )],
             false_mutations: vec![],
             ..CheckAndMutateRowRequest::default()

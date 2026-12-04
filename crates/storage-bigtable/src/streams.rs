@@ -505,17 +505,26 @@ async fn advance_past_record(
     created_at_ms: i64,
 ) -> Result<bool, StorageError> {
     let minute = created_at_ms.div_euclid(MILLIS_PER_MINUTE);
+    let mut created_checkpoint_key: Option<String> = None;
     let checkpoint = if meta.last_checkpoint_minute.is_none_or(|last| minute > last) {
-        cat.put_if_absent(
-            &keys::stream_minute(&meta.shard_id, minute),
-            &json!({ "slot": slot }),
-        )
-        .await?;
+        let ckpt_key = keys::stream_minute(&meta.shard_id, minute);
+        if cat
+            .put_if_absent(&ckpt_key, &json!({ "slot": slot }))
+            .await?
+        {
+            created_checkpoint_key = Some(ckpt_key);
+        }
         Some((minute, slot))
     } else {
         None
     };
-    advance_shard_cursor_if_open(cat, &meta.shard_id, slot.saturating_add(1), seq, checkpoint).await
+    let advanced =
+        advance_shard_cursor_if_open(cat, &meta.shard_id, slot.saturating_add(1), seq, checkpoint)
+            .await?;
+    if !advanced && let Some(ckpt_key) = created_checkpoint_key {
+        let _ = cat.delete(&ckpt_key).await;
+    }
+    Ok(advanced)
 }
 
 /// Ensure `ShardMeta.next_seq_num` is strictly past a `stream_record:<shard_id>:<seq>`
@@ -614,6 +623,19 @@ async fn persist_dedup_marker(cat: &Catalog<'_>, rk: &str, seq: &str, created_at
         .await;
 }
 
+async fn delete_unexposed_record_and_dedups(
+    cat: &Catalog<'_>,
+    shard_id: &str,
+    seq: &str,
+    event_dedup_rk: Option<&str>,
+    extra_dedup_rk: Option<&str>,
+) {
+    let _ = cat.delete(&keys::stream_record(shard_id, seq)).await;
+    for clean_drk in [event_dedup_rk, extra_dedup_rk].into_iter().flatten() {
+        let _ = cat.delete(clean_drk).await;
+    }
+}
+
 /// Append a stream record into the next contiguous per-shard log slot with
 /// exact-once cross-node deduplication and an optional explicit millisecond
 /// creation timestamp.
@@ -672,26 +694,79 @@ pub async fn write_record_ordered_at(
             .flatten()
         {
             if let Some(existing_seq) = read_dedup_seq(cat, drk).await? {
-                if let Some(slot) = parse_slot_from_sequence(&existing_seq)
-                    && !advance_past_record(
+                let sealed_below = |m: &ShardMeta| {
+                    m.ending_sequence_number
+                        .as_deref()
+                        .is_some_and(|end_seq| existing_seq.as_str() > end_seq)
+                };
+                if sealed_below(&meta) {
+                    delete_unexposed_record_and_dedups(
                         cat,
-                        &meta,
-                        slot,
+                        shard_id,
                         &existing_seq,
-                        effective_created_at_ms,
+                        event_dedup_rk.as_deref(),
+                        extra_dedup_rk.as_deref(),
                     )
-                    .await?
-                {
-                    let _ = cat
-                        .delete(&keys::stream_record(shard_id, &existing_seq))
-                        .await;
-                    for clean_drk in [event_dedup_rk.as_deref(), extra_dedup_rk.as_deref()]
-                        .into_iter()
-                        .flatten()
-                    {
-                        let _ = cat.delete(clean_drk).await;
-                    }
+                    .await;
                     return Ok(None);
+                }
+                let Some(slot) = parse_slot_from_sequence(&existing_seq) else {
+                    return Ok(Some(existing_seq));
+                };
+                // Cursor already passed this slot: no checkpoint write or CAS needed.
+                if slot < meta.next_seq_num {
+                    return Ok(Some(existing_seq));
+                }
+                // `advance_past_record` requires `ShardMeta` from the slot
+                // immediately before `slot` so its `last_checkpoint_minute`
+                // covers every earlier slot. Re-read `ShardMeta` when another
+                // writer may have advanced the shard since Step 1.
+                let active_meta = if slot > meta.next_seq_num.max(1) {
+                    let Some(fresh_val) = cat.get(&shard_rk).await? else {
+                        return Err(StorageError::Internal(format!(
+                            "stream shard '{shard_id}' metadata row is missing"
+                        )));
+                    };
+                    let fresh_meta: ShardMeta = serde_json::from_value(fresh_val).map_err(|e| {
+                        StorageError::Internal(format!("decode shard meta {shard_id}: {e}"))
+                    })?;
+                    if sealed_below(&fresh_meta) {
+                        delete_unexposed_record_and_dedups(
+                            cat,
+                            shard_id,
+                            &existing_seq,
+                            event_dedup_rk.as_deref(),
+                            extra_dedup_rk.as_deref(),
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                    if slot < fresh_meta.next_seq_num {
+                        return Ok(Some(existing_seq));
+                    }
+                    fresh_meta
+                } else {
+                    meta
+                };
+                if slot == active_meta.next_seq_num.max(1) {
+                    let stored_ms = cat
+                        .get(&keys::stream_record(shard_id, &existing_seq))
+                        .await?
+                        .and_then(decode_stored_record)
+                        .map_or(effective_created_at_ms, |(_, ms)| ms);
+                    if !advance_past_record(cat, &active_meta, slot, &existing_seq, stored_ms)
+                        .await?
+                    {
+                        delete_unexposed_record_and_dedups(
+                            cat,
+                            shard_id,
+                            &existing_seq,
+                            event_dedup_rk.as_deref(),
+                            extra_dedup_rk.as_deref(),
+                        )
+                        .await;
+                        return Ok(None);
+                    }
                 }
                 return Ok(Some(existing_seq));
             }
@@ -735,13 +810,14 @@ pub async fn write_record_ordered_at(
             if !advance_past_record(cat, &meta, cand_slot, &cand_seq, effective_created_at_ms)
                 .await?
             {
-                let _ = cat.delete(&rec_rk).await;
-                for drk in [event_dedup_rk.as_deref(), extra_dedup_rk.as_deref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    let _ = cat.delete(drk).await;
-                }
+                delete_unexposed_record_and_dedups(
+                    cat,
+                    shard_id,
+                    &cand_seq,
+                    event_dedup_rk.as_deref(),
+                    extra_dedup_rk.as_deref(),
+                )
+                .await;
                 return Ok(None);
             }
             return Ok(Some(cand_seq));
@@ -1029,20 +1105,20 @@ pub async fn first_sequence_number_at_or_after_paged(
         // No record the cursor has passed was created in this minute or later.
         return Ok(None);
     }
-    // The first checkpoint of this minute or a later one. Its slot is at or
-    // before every record created at or after `at_ms`.
-    let minute_prefix = keys::stream_minute_shard_prefix(shard_id);
-    let checkpoint = cat
-        .scan_str_range(
-            &keys::stream_minute(shard_id, minute),
-            true,
-            &format!("{minute_prefix};"),
-            1,
-        )
-        .await?
-        .into_iter()
-        .next()
-        .and_then(|(_, v)| v.get("slot").and_then(serde_json::Value::as_u64));
+    // The first checkpoint of this minute or a later one up to `last_minute`.
+    // Bounding the scan at `last_minute` ignores any orphaned checkpoint left
+    // past the cursor by an uncommitted or post-seal writer.
+    let checkpoint_start = keys::stream_minute(shard_id, minute);
+    let checkpoint_end = format!("{}\x00", keys::stream_minute(shard_id, last_minute));
+    let checkpoint = if checkpoint_start < checkpoint_end {
+        cat.scan_str_range(&checkpoint_start, true, &checkpoint_end, 1)
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|(_, v)| v.get("slot").and_then(serde_json::Value::as_u64))
+    } else {
+        None
+    };
     let start_key = match checkpoint {
         Some(slot) => format!("{prefix}{}", slot_sequence_number(shard_id, slot)),
         // The checkpoint was pruned with its records: scan what is left.
@@ -1062,6 +1138,9 @@ async fn scan_first_at_or_after(
     at_ms: i64,
     page_limit: i64,
 ) -> Result<Option<String>, StorageError> {
+    if start_key.as_str() >= end_open {
+        return Ok(None);
+    }
     let mut inclusive = true;
 
     loop {

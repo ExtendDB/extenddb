@@ -369,8 +369,28 @@ impl<'c> Catalog<'c> {
         &self,
         row_key: &str,
         map_err: M,
-        mut mutator: F,
+        mutator: F,
     ) -> Result<T, E>
+    where
+        M: Fn(StorageError) -> E,
+        F: FnMut(Option<serde_json::Value>) -> Result<(CatalogJsonAction, T), E>,
+    {
+        self.mutate_json_cas_reporting_write_err(row_key, map_err, mutator)
+            .await
+            .map_err(|(e, _)| e)
+    }
+
+    /// Variant of [`Self::mutate_json_cas`] that also reports whether an error
+    /// came from a write CAS RPC (`put_if_absent`, `compare_and_swap_raw_after`,
+    /// or `compare_and_delete_raw`) whose server-side outcome is unknown (`true`),
+    /// versus a confirmed non-writing failure (read error, mutator error, or
+    /// `MAX_CAS_ATTEMPTS` after definite `Ok(false)` conflicts, `false`).
+    pub(crate) async fn mutate_json_cas_reporting_write_err<T, E, M, F>(
+        &self,
+        row_key: &str,
+        map_err: M,
+        mut mutator: F,
+    ) -> Result<T, (E, bool)>
     where
         M: Fn(StorageError) -> E,
         F: FnMut(Option<serde_json::Value>) -> Result<(CatalogJsonAction, T), E>,
@@ -380,17 +400,21 @@ impl<'c> Catalog<'c> {
             let current = self
                 .get_raw_cell_bytes_with_ts(row_key)
                 .await
-                .map_err(&map_err)?;
+                .map_err(|e| (map_err(e), false))?;
             let parsed_opt = current
                 .as_ref()
                 .and_then(|(raw, _)| serde_json::from_slice(raw).ok());
-            let (action, out) = mutator(parsed_opt)?;
+            let (action, out) = mutator(parsed_opt).map_err(|e| (e, false))?;
             match (current, action) {
                 (_, CatalogJsonAction::NoOp) | (None, CatalogJsonAction::Delete) => {
                     return Ok(out);
                 }
                 (None, CatalogJsonAction::Put(next)) => {
-                    if self.put_if_absent(row_key, &next).await.map_err(&map_err)? {
+                    if self
+                        .put_if_absent(row_key, &next)
+                        .await
+                        .map_err(|e| (map_err(e), true))?
+                    {
                         return Ok(out);
                     }
                 }
@@ -398,7 +422,7 @@ impl<'c> Catalog<'c> {
                     if self
                         .compare_and_swap_raw_after(row_key, &raw, cur_ts, &next)
                         .await
-                        .map_err(&map_err)?
+                        .map_err(|e| (map_err(e), true))?
                     {
                         return Ok(out);
                     }
@@ -407,7 +431,7 @@ impl<'c> Catalog<'c> {
                     if self
                         .compare_and_delete_raw(row_key, &raw)
                         .await
-                        .map_err(&map_err)?
+                        .map_err(|e| (map_err(e), true))?
                     {
                         return Ok(out);
                     }
@@ -417,9 +441,12 @@ impl<'c> Catalog<'c> {
             let jitter_ms = rand::random_range(0..=base_ms);
             tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter_ms)).await;
         }
-        Err(map_err(StorageError::Transient(format!(
-            "catalog CAS contention limit exceeded on {row_key}"
-        ))))
+        Err((
+            map_err(StorageError::Transient(format!(
+                "catalog CAS contention limit exceeded on {row_key}"
+            ))),
+            false,
+        ))
     }
 
     /// Read a single catalog record. Returns `None` if the row is absent or

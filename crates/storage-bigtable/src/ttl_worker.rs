@@ -20,7 +20,7 @@
 //!   - `DISABLED`: deletes the entry. A later enable does not need it: its
 //!     backfill indexes every item that has a TTL value.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -141,39 +141,89 @@ async fn sweep_once_with_token(
     Ok(())
 }
 
+/// Cached per-pass catalog state for one `(account_id, table_name)`.
+struct PassTableEntry {
+    table: Option<TtlWorkerTable>,
+    read_started_at: std::time::Instant,
+    /// `entry_table_id` values already confirmed absent or superseded by a
+    /// catalog read started after an entry carrying that id was observed.
+    /// Because `table_id` is a unique UUID, a confirmed orphan id never refers
+    /// to a table created later, while an unseen `entry_table_id` (or `None`
+    /// when the table was cached as absent) forces a fresh catalog read so a
+    /// table recreated within [`METADATA_CACHE_TTL`] is observed immediately.
+    known_orphan_ids: HashSet<String>,
+}
+
 /// The tables that the due entries of one pass belong to, each with the TTL
-/// status that the pass read for it (`None`: the table does not exist) and the
-/// instant its catalog read started.
-type PassTables = HashMap<(String, String), (Option<TtlWorkerTable>, std::time::Instant)>;
+/// status that the pass read for it (`None`: the table does not exist), the
+/// instant its catalog read started, and confirmed orphan `table_id`s.
+type PassTables = HashMap<(String, String), PassTableEntry>;
+
+enum PassTableLookup<'a> {
+    Present(&'a TtlWorkerTable),
+    Absent { read_started_at: std::time::Instant },
+}
 
 /// The pass's snapshot of a table, read from the catalog on first use.
 ///
-/// One read serves every entry of the table in the pass. Only when the pass
-/// has spent longer than [`METADATA_CACHE_TTL`] on the table is the status
-/// read again, so that a pass over a long backlog neither keeps expiring items
-/// of a table whose TTL was turned off, nor deletes entries of a table whose
-/// TTL was turned on, more than a second after the change.
+/// One read serves every entry of the table (and already-confirmed orphan
+/// `table_id`s) in the pass. The status is read again when the snapshot is
+/// older than [`METADATA_CACHE_TTL`], or immediately when an entry carries an
+/// unseen `entry_table_id` that does not match the cached snapshot (or has no
+/// `entry_table_id` while the table is cached as absent), preventing a stale
+/// absent or old-generation cache entry from deleting entries of a table
+/// recreated under the same name.
 async fn pass_table<'a>(
     engine: &BigtableEngine,
     tables: &'a mut PassTables,
     account_id: &str,
     table_name: &str,
+    entry_table_id: Option<&str>,
     force_refresh: bool,
-) -> Result<Option<&'a TtlWorkerTable>, StorageError> {
+) -> Result<PassTableLookup<'a>, StorageError> {
     let key = (account_id.to_owned(), table_name.to_owned());
     let fresh_enough = !force_refresh
-        && tables
-            .get(&key)
-            .is_some_and(|(_, read_started_at)| read_started_at.elapsed() < METADATA_CACHE_TTL);
+        && tables.get(&key).is_some_and(|cached| {
+            if cached.read_started_at.elapsed() >= METADATA_CACHE_TTL {
+                return false;
+            }
+            match (&cached.table, entry_table_id) {
+                (Some(t), Some(tid)) => {
+                    tid == t.key_info.table_id || cached.known_orphan_ids.contains(tid)
+                }
+                (Some(_), None) => true,
+                (None, Some(tid)) => cached.known_orphan_ids.contains(tid),
+                (None, None) => false,
+            }
+        });
     if !fresh_enough {
         let read_started_at = std::time::Instant::now();
         let snapshot = engine.ttl_worker_table(account_id, table_name).await?;
         let recorded_at = snapshot
             .as_ref()
             .map_or(read_started_at, |t| t.read_started_at);
-        tables.insert(key.clone(), (snapshot, recorded_at));
+        let cached = tables.entry(key.clone()).or_insert_with(|| PassTableEntry {
+            table: None,
+            read_started_at: recorded_at,
+            known_orphan_ids: HashSet::new(),
+        });
+        if let Some(tid) = entry_table_id
+            && snapshot.as_ref().is_none_or(|t| t.key_info.table_id != tid)
+        {
+            cached.known_orphan_ids.insert(tid.to_owned());
+        }
+        cached.table = snapshot;
+        cached.read_started_at = recorded_at;
     }
-    Ok(tables.get(&key).and_then(|(table, _)| table.as_ref()))
+    let cached = tables
+        .get(&key)
+        .ok_or_else(|| StorageError::Internal("pass_table entry missing after insert".into()))?;
+    Ok(match cached.table.as_ref() {
+        Some(table) => PassTableLookup::Present(table),
+        None => PassTableLookup::Absent {
+            read_started_at: cached.read_started_at,
+        },
+    })
 }
 
 /// One due row of `__extenddb_ttl_index__`.
@@ -182,18 +232,21 @@ struct DueEntry<'a> {
     /// Newest cell timestamp of the row as this pass read it.
     idx_ts_micros: i64,
     base_row_key: &'a [u8],
+    table_id: Option<&'a str>,
 }
 
-/// Delete a due index entry of a table whose TTL is `DISABLED`.
+/// Delete a due index entry of a table whose TTL is `DISABLED`, that no longer
+/// exists, or whose `table_id` was superseded.
 ///
-/// The delete must not remove an entry that the backfill of a later enable
-/// wrote: for an unchanged item the backfill writes the very cell that was
-/// there before. An enable publishes `ENABLING` and starts its backfill only
-/// after the schema visibility fence, so a delete that finishes within
-/// [`SCHEMA_STALENESS_BUDGET`] of the status read lands before any backfill
-/// write. A delete that took longer is followed by a fresh status read, and
-/// when the table turned `ENABLING` or `ENABLED` meanwhile the entry of the
-/// live item is written again.
+/// The delete must not remove an entry that the backfill of a later enable (or
+/// a table recreated with TTL enabled) wrote: for an unchanged item the
+/// backfill writes the very cell that was there before. An enable publishes
+/// `ENABLING` and starts its backfill only after the schema visibility fence,
+/// so a delete that finishes within [`SCHEMA_STALENESS_BUDGET`] of the status
+/// read lands before any backfill write. A delete that took longer—whether it
+/// answered `Ok` or failed slowly after Bigtable may have applied it—is
+/// followed by a fresh status read, and when the table is now `ENABLING` or
+/// `ENABLED` the entry of the live item is written again.
 async fn delete_entry_of_disabled_table(
     engine: &BigtableEngine,
     tables: &mut PassTables,
@@ -203,14 +256,15 @@ async fn delete_entry_of_disabled_table(
     entry: &DueEntry<'_>,
 ) {
     let base_row_key = entry.base_row_key;
-    if delete_ttl_index_entry_up_to(engine, entry.raw_key, entry.idx_ts_micros)
-        .await
-        .is_err()
-        || status_read_at.elapsed() < SCHEMA_STALENESS_BUDGET
-    {
+    if let Err(e) = delete_ttl_index_entry_up_to(engine, entry.raw_key, entry.idx_ts_micros).await {
+        tracing::warn!("TTL delete of stale index entry for {account_id}/{table_name} failed: {e}");
+    }
+    if status_read_at.elapsed() < SCHEMA_STALENESS_BUDGET {
         return;
     }
-    let Ok(Some(fresh)) = pass_table(engine, tables, account_id, table_name, true).await else {
+    let Ok(PassTableLookup::Present(fresh)) =
+        pass_table(engine, tables, account_id, table_name, entry.table_id, true).await
+    else {
         return;
     };
     let (TimeToLiveStatus::Enabling | TimeToLiveStatus::Enabled, Some(ttl_attr)) =
@@ -328,11 +382,35 @@ async fn sweep_shard(
                 continue;
             }
 
-            let table = match pass_table(engine, tables, account_id, table_name, false).await {
-                Ok(Some(table)) => table,
-                // The table is gone: its entries are orphans.
-                Ok(None) => {
-                    let _ = delete_ttl_index_entry_up_to(engine, &raw_key, idx_ts_micros).await;
+            let table = match pass_table(
+                engine,
+                tables,
+                account_id,
+                table_name,
+                entry_table_id,
+                false,
+            )
+            .await
+            {
+                Ok(PassTableLookup::Present(table)) => table,
+                // The table is gone: its entries are orphans. If deleting the
+                // entry takes past `SCHEMA_STALENESS_BUDGET`, re-check in case
+                // the table was recreated with TTL enabled meanwhile.
+                Ok(PassTableLookup::Absent { read_started_at }) => {
+                    delete_entry_of_disabled_table(
+                        engine,
+                        tables,
+                        account_id,
+                        table_name,
+                        read_started_at,
+                        &DueEntry {
+                            raw_key: &raw_key,
+                            idx_ts_micros,
+                            base_row_key,
+                            table_id: entry_table_id,
+                        },
+                    )
+                    .await;
                     continue;
                 }
                 Err(e) => {
@@ -344,7 +422,21 @@ async fn sweep_shard(
             };
 
             if entry_table_id.is_some_and(|tid| tid != table.key_info.table_id) {
-                let _ = delete_ttl_index_entry_up_to(engine, &raw_key, idx_ts_micros).await;
+                let status_read_at = table.read_started_at;
+                delete_entry_of_disabled_table(
+                    engine,
+                    tables,
+                    account_id,
+                    table_name,
+                    status_read_at,
+                    &DueEntry {
+                        raw_key: &raw_key,
+                        idx_ts_micros,
+                        base_row_key,
+                        table_id: entry_table_id,
+                    },
+                )
+                .await;
                 continue;
             }
 
@@ -370,6 +462,7 @@ async fn sweep_shard(
                             raw_key: &raw_key,
                             idx_ts_micros,
                             base_row_key,
+                            table_id: entry_table_id,
                         },
                     )
                     .await;

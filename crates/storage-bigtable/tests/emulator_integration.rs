@@ -8607,10 +8607,48 @@ struct FaultInjectionProxy {
     table_meta_requests: Arc<std::sync::atomic::AtomicUsize>,
     /// Number of catalog requests referencing `stream_record:`.
     stream_record_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// One-shot delay of a catalog request referencing `stream_dedup:`.
+    stream_dedup_delay_ms: Arc<std::sync::atomic::AtomicUsize>,
+    /// Notified right when `stream_dedup_delay_ms` intercepts a request.
+    stream_dedup_hit: Arc<tokio::sync::Notify>,
+    /// One-shot gate on a `delete_ttl_index_entry_up_to` request carrying
+    /// [`TTL_DELETE_HOOK_MARKER`]: notifies `ttl_delete_hook_hit`, waits for
+    /// `ttl_delete_hook_release`, then forwards normally.
+    ttl_delete_hook_pause_budget: Arc<std::sync::atomic::AtomicUsize>,
+    /// One-shot gate on a `delete_ttl_index_entry_up_to` request carrying
+    /// [`TTL_DELETE_HOOK_MARKER`]: notifies `ttl_delete_hook_hit`, waits for
+    /// `ttl_delete_hook_release`, forwards to emulator, then sends GOAWAY.
+    ttl_delete_hook_goaway_budget: Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of subsequent `delete_ttl_index_entry_up_to` retries carrying
+    /// [`TTL_DELETE_HOOK_MARKER`] to drop immediately before forwarding.
+    ttl_delete_hook_drop_budget: Arc<std::sync::atomic::AtomicUsize>,
+    /// Notified when a `ttl_delete_hook_*` gate intercepts the delete.
+    ttl_delete_hook_hit: Arc<tokio::sync::Notify>,
+    /// Released by the test once concurrent table recreation or TTL backfill finishes.
+    ttl_delete_hook_release: Arc<tokio::sync::Notify>,
+    /// When true, firing `goaway_after_txn_commit_budget` also sets
+    /// `txn_log_drop_all` so subsequent commit retries and abort probes fail.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    txn_log_drop_after_commit_goaway: Arc<std::sync::atomic::AtomicBool>,
+    /// While true, every request touching `__extenddb_txn_log__` is dropped.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    txn_log_drop_all: Arc<std::sync::atomic::AtomicBool>,
+    /// One-shot gate on a catalog `UpdateTable` stream-enable CAS carrying
+    /// [`STREAM_CAS_GOAWAY_MARKER`]: forwards the CAS to the emulator, notifies
+    /// `stream_cas_hit`, waits for `stream_cas_release`, then sends GOAWAY.
+    stream_cas_goaway_budget: Arc<std::sync::atomic::AtomicUsize>,
+    stream_cas_hit: Arc<tokio::sync::Notify>,
+    stream_cas_release: Arc<tokio::sync::Notify>,
 }
 
 /// Attribute value that arms `goaway_after_apply_budget` for the write carrying it.
 const GOAWAY_AFTER_APPLY_MARKER: &[u8] = b"goaway-after-apply";
+
+/// Substring in a table name that arms `ttl_delete_hook_*` on TTL index deletes.
+const TTL_DELETE_HOOK_MARKER: &[u8] = b"ttldelhook";
+
+/// Substring in a table name that arms `stream_cas_goaway_budget` on stream-enable CAS.
+const STREAM_CAS_GOAWAY_MARKER: &[u8] = b"streamcasgoaway";
 
 /// HTTP/2 `GOAWAY` frame with last stream id 0 and error code
 /// `ENHANCE_YOUR_CALM` (0xb): every open stream of the connection fails with
@@ -8648,6 +8686,18 @@ impl FaultInjectionProxy {
         let table_meta_pass_before_delay = Arc::new(AtomicUsize::new(0));
         let table_meta_requests = Arc::new(AtomicUsize::new(0));
         let stream_record_requests = Arc::new(AtomicUsize::new(0));
+        let stream_dedup_delay_ms = Arc::new(AtomicUsize::new(0));
+        let stream_dedup_hit = Arc::new(tokio::sync::Notify::new());
+        let ttl_delete_hook_pause_budget = Arc::new(AtomicUsize::new(0));
+        let ttl_delete_hook_goaway_budget = Arc::new(AtomicUsize::new(0));
+        let ttl_delete_hook_drop_budget = Arc::new(AtomicUsize::new(0));
+        let ttl_delete_hook_hit = Arc::new(tokio::sync::Notify::new());
+        let ttl_delete_hook_release = Arc::new(tokio::sync::Notify::new());
+        let txn_log_drop_after_commit_goaway = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let txn_log_drop_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_cas_goaway_budget = Arc::new(AtomicUsize::new(0));
+        let stream_cas_hit = Arc::new(tokio::sync::Notify::new());
+        let stream_cas_release = Arc::new(tokio::sync::Notify::new());
 
         let sd = shadow_delay_ms.clone();
         let sdrop = shadow_drop_budget.clone();
@@ -8663,6 +8713,18 @@ impl FaultInjectionProxy {
         let tm_pass = table_meta_pass_before_delay.clone();
         let tm_count = table_meta_requests.clone();
         let sr_count = stream_record_requests.clone();
+        let sdedup_delay = stream_dedup_delay_ms.clone();
+        let sdedup_hit = stream_dedup_hit.clone();
+        let ttl_del_pause = ttl_delete_hook_pause_budget.clone();
+        let ttl_del_goaway = ttl_delete_hook_goaway_budget.clone();
+        let ttl_del_drop = ttl_delete_hook_drop_budget.clone();
+        let ttl_del_hit = ttl_delete_hook_hit.clone();
+        let ttl_del_rel = ttl_delete_hook_release.clone();
+        let tl_drop_after = txn_log_drop_after_commit_goaway.clone();
+        let tl_drop_all = txn_log_drop_all.clone();
+        let scas_budget = stream_cas_goaway_budget.clone();
+        let scas_hit = stream_cas_hit.clone();
+        let scas_rel = stream_cas_release.clone();
 
         tokio::spawn(async move {
             while let Ok((client_sock, _)) = listener.accept().await {
@@ -8681,6 +8743,18 @@ impl FaultInjectionProxy {
                 let tm_pass = tm_pass.clone();
                 let tm_count = tm_count.clone();
                 let sr_count = sr_count.clone();
+                let sdedup_delay = sdedup_delay.clone();
+                let sdedup_hit = sdedup_hit.clone();
+                let ttl_del_pause = ttl_del_pause.clone();
+                let ttl_del_goaway = ttl_del_goaway.clone();
+                let ttl_del_drop = ttl_del_drop.clone();
+                let ttl_del_hit = ttl_del_hit.clone();
+                let ttl_del_rel = ttl_del_rel.clone();
+                let tl_drop_after = tl_drop_after.clone();
+                let tl_drop_all = tl_drop_all.clone();
+                let scas_budget = scas_budget.clone();
+                let scas_hit = scas_hit.clone();
+                let scas_rel = scas_rel.clone();
                 // Per-connection switches for the GOAWAY-after-apply fault.
                 let discard_responses = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let send_goaway = Arc::new(tokio::sync::Notify::new());
@@ -8749,6 +8823,16 @@ impl FaultInjectionProxy {
 
                             if contains(b"__extenddb_txn_log__") {
                                 txn_log_count.fetch_add(1, Ordering::SeqCst);
+                                if tl_drop_all.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                            }
+                            if contains(b"__extenddb_catalog__") && contains(b"stream_dedup:") {
+                                let d = sdedup_delay.swap(0, Ordering::SeqCst);
+                                if d > 0 {
+                                    sdedup_hit.notify_waiters();
+                                    tokio::time::sleep(Duration::from_millis(d as u64)).await;
+                                }
                             }
                             if contains(b"__extenddb_catalog__") && contains(b"stream_record:") {
                                 sr_count.fetch_add(1, Ordering::SeqCst);
@@ -8774,15 +8858,43 @@ impl FaultInjectionProxy {
                                     })
                                     .is_ok()
                             };
-                            let goaway_after_apply = if contains(GOAWAY_AFTER_APPLY_MARKER) {
+                            let mut goaway_after_apply = if contains(GOAWAY_AFTER_APPLY_MARKER) {
                                 if contains(b"__extenddb_txn_log__") {
-                                    contains(b"COMMITTED") && take_one(&goaway_commit_budget)
+                                    let fired =
+                                        contains(b"COMMITTED") && take_one(&goaway_commit_budget);
+                                    if fired && tl_drop_after.swap(false, Ordering::SeqCst) {
+                                        tl_drop_all.store(true, Ordering::SeqCst);
+                                    }
+                                    fired
                                 } else {
                                     !contains(b"__extenddb_") && take_one(&goaway_budget)
                                 }
                             } else {
                                 false
                             };
+                            if contains(b"__extenddb_ttl_index__")
+                                && contains(TTL_DELETE_HOOK_MARKER)
+                                && !contains(b"tv1:")
+                            {
+                                if take_one(&ttl_del_pause) {
+                                    ttl_del_hit.notify_waiters();
+                                    ttl_del_rel.notified().await;
+                                } else if take_one(&ttl_del_goaway) {
+                                    ttl_del_hit.notify_waiters();
+                                    ttl_del_rel.notified().await;
+                                    goaway_after_apply = true;
+                                } else if take_one(&ttl_del_drop) {
+                                    break;
+                                }
+                            }
+                            let stream_cas_goaway = contains(b"__extenddb_catalog__")
+                                && contains(STREAM_CAS_GOAWAY_MARKER)
+                                && contains(b"LatestStreamLabel")
+                                && contains(b"NEW_IMAGE")
+                                && take_one(&scas_budget);
+                            if stream_cas_goaway {
+                                goaway_after_apply = true;
+                            }
                             if goaway_after_apply {
                                 // Hide the emulator's answer from the client from now on.
                                 discard_c2s.store(true, Ordering::SeqCst);
@@ -8792,7 +8904,15 @@ impl FaultInjectionProxy {
                                 break;
                             }
 
-                            if goaway_after_apply {
+                            if stream_cas_goaway {
+                                // Wait for the emulator to apply the stream-enable CAS,
+                                // notify the test to disable L1 and enable L2 > L1,
+                                // then close the connection with GOAWAY.
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                scas_hit.notify_waiters();
+                                scas_rel.notified().await;
+                                send_goaway_c2s.notify_one();
+                            } else if goaway_after_apply {
                                 // Give the emulator time to apply the mutation, then
                                 // close the client's connection the way an HTTP/2
                                 // peer does when it asks the sender to slow down.
@@ -8851,6 +8971,18 @@ impl FaultInjectionProxy {
             table_meta_pass_before_delay,
             table_meta_requests,
             stream_record_requests,
+            stream_dedup_delay_ms,
+            stream_dedup_hit,
+            ttl_delete_hook_pause_budget,
+            ttl_delete_hook_goaway_budget,
+            ttl_delete_hook_drop_budget,
+            ttl_delete_hook_hit,
+            ttl_delete_hook_release,
+            txn_log_drop_after_commit_goaway,
+            txn_log_drop_all,
+            stream_cas_goaway_budget,
+            stream_cas_hit,
+            stream_cas_release,
         }
     }
 }
@@ -12576,7 +12708,9 @@ async fn gsi_idx_matches(
 async fn test_staged_side_effect_entry_covers_a_stop_at_any_point_of_a_single_item_write() {
     use extenddb_storage_bigtable::sweeper;
 
-    // intent_timeout_secs = 2, so the in-flight grace of a staged entry is 2 s.
+    // Staged entries use the fixed `PREWRITTEN_RECORD_GRACE`
+    // (`CHECK_AND_MUTATE_MAX_DURATION + 60 s`), so step 2 advances past it via
+    // `sweep_with_cutoff_override`.
     let Some((client, engine, _engine_proxy, _proxy, acct)) = setup_fault_proxy_context(2).await
     else {
         eprintln!("Skipping Bigtable test: emulator unavailable");
@@ -13307,6 +13441,7 @@ async fn test_precreated_shard_rows_are_deleted_only_when_their_label_is_not_pub
             &published_label,
             StreamViewType::NewImage,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -13374,6 +13509,7 @@ async fn test_precreated_shard_rows_are_deleted_only_when_their_label_is_not_pub
             unpublished_label,
             StreamViewType::NewImage,
             Some("owner-b"),
+            false,
         )
         .await
         .unwrap();
@@ -13390,6 +13526,7 @@ async fn test_precreated_shard_rows_are_deleted_only_when_their_label_is_not_pub
             unpublished_label,
             StreamViewType::NewImage,
             Some("owner-a"),
+            false,
         )
         .await
         .unwrap();
@@ -13736,8 +13873,8 @@ async fn test_update_table_answers_creating_when_the_build_lease_is_held_elsewhe
 async fn test_open_shard_reads_stop_at_the_cursor_of_the_shard_row() {
     use extenddb_storage_bigtable::catalog::{Catalog, keys};
     use extenddb_storage_bigtable::streams::{
-        ShardMeta, first_sequence_number_at_or_after, latest_sequence_for_shard,
-        slot_sequence_number,
+        ShardMeta, decode_stored_record, first_sequence_number_at_or_after,
+        latest_sequence_for_shard, slot_sequence_number,
     };
 
     let Some(ctx) = setup_emulator_context().await else {
@@ -13816,21 +13953,62 @@ async fn test_open_shard_reads_stop_at_the_cursor_of_the_shard_row() {
     }
     let shard_id = shard_id.expect("the shard that holds both records");
 
-    // A writer claims the next slot with its record and has not advanced the cursor yet.
+    // Ensure `max_committed_ms + 1` falls in the same minute as
+    // `meta.last_checkpoint_minute` (if the last write landed on `:59.999`,
+    // wait briefly and write one more record).
     let cat = Catalog::new(ctx.engine.catalog_client_ref());
-    let meta: ShardMeta = serde_json::from_value(
-        cat.get(&keys::stream_shard(&shard_id))
+    let mut committed_count: u64 = 2;
+    let (meta, claimed_ms) = loop {
+        let meta: ShardMeta = serde_json::from_value(
+            cat.get(&keys::stream_shard(&shard_id))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut max_ms = i64::MIN;
+        for slot in 1..=committed_count {
+            let seq = slot_sequence_number(&shard_id, slot);
+            let stored = cat
+                .get(&keys::stream_record(&shard_id, &seq))
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, ms) = decode_stored_record(stored).unwrap();
+            max_ms = max_ms.max(ms);
+        }
+        let candidate_ms = max_ms + 1;
+        if meta.last_checkpoint_minute == Some(candidate_ms.div_euclid(60_000)) {
+            break (meta, candidate_ms);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        ctx.engine
+            .put_item(
+                &ki,
+                s_item(&[("pk", "same"), ("val", "boundary")]),
+                false,
+                None,
+                &ExpressionMaps::default(),
+                Some(&cap),
+            )
             .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(meta.next_seq_num, 3);
+            .unwrap();
+        committed_count += 1;
+    };
+
+    // A writer claims the next slot with its record and has not advanced the cursor yet.
+    assert_eq!(meta.next_seq_num, committed_count + 1);
+    let cursor_seq = slot_sequence_number(&shard_id, committed_count);
     assert_eq!(
         meta.readable_upper_sequence().as_deref(),
-        Some(slot_sequence_number(&shard_id, 2).as_str())
+        Some(cursor_seq.as_str())
     );
-    let claimed_seq = slot_sequence_number(&shard_id, 3);
+    assert_eq!(
+        claimed_ms.div_euclid(60_000),
+        meta.last_checkpoint_minute.unwrap(),
+        "claimed timestamp must stay in `last_checkpoint_minute` so AT_TIMESTAMP exercises readable_upper_sequence()"
+    );
+    let claimed_seq = slot_sequence_number(&shard_id, committed_count + 1);
     let mut claimed = extenddb_storage_bigtable::streams::build_record(
         Some(&StreamSpecification {
             stream_enabled: true,
@@ -13845,13 +14023,16 @@ async fn test_open_shard_reads_stop_at_the_cursor_of_the_shard_row() {
     )
     .unwrap();
     claimed.dynamodb.sequence_number.clone_from(&claimed_seq);
+    claimed.dynamodb.approximate_creation_date_time = claimed_ms.div_euclid(1_000);
+    let mut claimed_body = serde_json::to_value(&claimed).unwrap();
+    claimed_body.as_object_mut().unwrap().insert(
+        "created_at_ms".to_owned(),
+        serde_json::Value::from(claimed_ms),
+    );
     assert!(
-        cat.put_if_absent(
-            &keys::stream_record(&shard_id, &claimed_seq),
-            &serde_json::to_value(&claimed).unwrap()
-        )
-        .await
-        .unwrap()
+        cat.put_if_absent(&keys::stream_record(&shard_id, &claimed_seq), &claimed_body)
+            .await
+            .unwrap()
     );
 
     let (visible, next_after) = ctx
@@ -13861,44 +14042,31 @@ async fn test_open_shard_reads_stop_at_the_cursor_of_the_shard_row() {
         .unwrap();
     assert_eq!(
         visible.len(),
-        2,
+        usize::try_from(committed_count).unwrap(),
         "the claimed slot is above the cursor and must not be returned"
     );
-    assert_eq!(
-        next_after.as_deref(),
-        Some(slot_sequence_number(&shard_id, 2).as_str())
-    );
+    assert_eq!(next_after.as_deref(), Some(cursor_seq.as_str()));
     let (after_cursor, _) = ctx
         .engine
-        .get_stream_records(
-            &ctx.account_id,
-            &arn,
-            &shard_id,
-            Some(&slot_sequence_number(&shard_id, 2)),
-            100,
-        )
+        .get_stream_records(&ctx.account_id, &arn, &shard_id, Some(&cursor_seq), 100)
         .await
         .unwrap();
     assert!(after_cursor.is_empty());
-    // The AT_TIMESTAMP scan stops at the cursor too: only the claimed record
-    // is at or after a time later than the two committed ones.
-    let later_ms = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
-        + 3_600_000;
+
+    // The AT_TIMESTAMP scan queries in the same minute as `last_checkpoint_minute`
+    // (bypassing the `minute > last_minute` early return) at `claimed_ms`
+    // (strictly after all committed records): cursor clamping via
+    // `readable_upper_sequence()` must hide the uncommitted slot and return None.
     assert_eq!(
-        first_sequence_number_at_or_after(&cat, &shard_id, later_ms)
+        first_sequence_number_at_or_after(&cat, &shard_id, claimed_ms)
             .await
             .unwrap(),
-        None
+        None,
+        "AT_TIMESTAMP must stop at readable_upper_sequence() and hide the uncommitted slot"
     );
 
     // Once the cursor covers the slot (here through the tail probe that a
-    // LATEST iterator runs), the record is part of the stream.
+    // LATEST iterator runs), both GetRecords and AT_TIMESTAMP return it.
     assert_eq!(
         latest_sequence_for_shard(&cat, &shard_id)
             .await
@@ -13906,13 +14074,26 @@ async fn test_open_shard_reads_stop_at_the_cursor_of_the_shard_row() {
             .as_deref(),
         Some(claimed_seq.as_str())
     );
+    assert_eq!(
+        first_sequence_number_at_or_after(&cat, &shard_id, claimed_ms)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(claimed_seq.as_str()),
+        "AT_TIMESTAMP must return the claimed slot once the cursor advances past it"
+    );
     let (visible, _) = ctx
         .engine
         .get_stream_records(&ctx.account_id, &arn, &shard_id, None, 100)
         .await
         .unwrap();
-    assert_eq!(visible.len(), 3);
-    assert_eq!(visible[2].dynamodb.sequence_number, claimed_seq);
+    assert_eq!(visible.len(), usize::try_from(committed_count + 1).unwrap());
+    assert_eq!(
+        visible[usize::try_from(committed_count).unwrap()]
+            .dynamodb
+            .sequence_number,
+        claimed_seq
+    );
 }
 
 /// An LSI read rolls the transaction log forward only for a table with
@@ -14726,5 +14907,1514 @@ async fn test_at_timestamp_starts_at_the_minute_checkpoint() {
     assert!(
         surviving.is_empty(),
         "DeleteTable must remove all minute checkpoints of the shard"
+    );
+}
+
+/// Step 2 of `write_record_ordered_at` must guard by `ending_sequence_number`,
+/// return early when the cursor is already past `slot`, re-read `ShardMeta`
+/// when `slot > meta.next_seq_num.max(1)`, and call `advance_past_record` only
+/// when `slot == active_meta.next_seq_num.max(1)` so a stale `meta` from Step 1
+/// never writes a `stream_minute` checkpoint pointing past an earlier qualifying slot.
+#[tokio::test]
+async fn test_stream_dedup_fast_path_guards_stale_meta_closed_shard_and_past_slot() {
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+    use extenddb_storage_bigtable::streams::{
+        ShardMeta, UNASSIGNED_SEQUENCE_NUMBER, build_record, first_sequence_number_at_or_after,
+        put_shard, slot_sequence_number, write_record_ordered_at,
+    };
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, _engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_dedup_ckpt");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::KeysOnly),
+    });
+    engine_clean.create_table(&acct, create).await.unwrap();
+    let shard = engine_clean.assign_shard(&acct, &tbl, "k").await.unwrap();
+    let clean_cat = Catalog::new(clean_client.as_ref());
+    let proxied_client = Arc::new(
+        BigtableClient::connect(&BigtableStorageConfig {
+            project_id: clean_client.project_id.clone(),
+            instance_id: clean_client.instance_id.clone(),
+            emulator_host: Some(proxy.listen_addr.clone()),
+            pool_size: 1,
+            ..BigtableStorageConfig::default()
+        })
+        .await
+        .unwrap(),
+    );
+    let proxied_cat = Catalog::new(proxied_client.as_ref());
+
+    let make_rec = |event_id: &str, ms: i64| {
+        let mut rec = build_record(
+            None,
+            Some(&StreamCapture {
+                view_type: StreamViewType::KeysOnly,
+                user_identity: None,
+                region: Arc::from("us-east-1"),
+            }),
+            &[KeySchemaElement {
+                attribute_name: "pk".into(),
+                key_type: KeyType::Hash,
+            }],
+            None,
+            Some(&s_item(&[("pk", "k")])),
+            UNASSIGNED_SEQUENCE_NUMBER,
+            "us-east-1",
+        )
+        .unwrap();
+        rec.event_id = event_id.to_owned();
+        rec.dynamodb.approximate_creation_date_time = ms.div_euclid(1_000);
+        rec
+    };
+
+    let base_minute: i64 = 30_000_000;
+    let minute_ms = |delta: i64| (base_minute + delta) * 60_000;
+
+    // 1. Commit slot 1 at `base_minute + 0` (`next_seq_num = 2`).
+    let rec1 = make_rec("evt-1", minute_ms(0));
+    let seq1 = write_record_ordered_at(&clean_cat, &shard, &rec1, Some(minute_ms(0)), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq1, slot_sequence_number(&shard, 1));
+
+    // 2. Dedup replay for an already-passed slot (`slot 1 < next_seq_num = 2`)
+    //    must return early without writing a checkpoint or mutating `ShardMeta`.
+    let rec1_late = make_rec("evt-1", minute_ms(20));
+    let replayed =
+        write_record_ordered_at(&clean_cat, &shard, &rec1_late, Some(minute_ms(20)), None)
+            .await
+            .unwrap();
+    assert_eq!(replayed.as_deref(), Some(seq1.as_str()));
+    assert!(
+        clean_cat
+            .get(&keys::stream_minute(&shard, base_minute + 20))
+            .await
+            .unwrap()
+            .is_none(),
+        "replaying an already-passed slot must not write a new minute checkpoint"
+    );
+
+    // 3. Stale-meta race: Writer B reads `ShardMeta` (`next_seq_num = 2`,
+    //    `last_checkpoint_minute = base_minute`), pauses before Step 2's
+    //    `stream_dedup` read while a peer commits slot 2 at `base_minute + 10`
+    //    and claims slot 3 at `base_minute + 5` with `evt-3`'s dedup marker.
+    let seq2 = slot_sequence_number(&shard, 2);
+    let seq3 = slot_sequence_number(&shard, 3);
+    let rec3 = make_rec("evt-3", minute_ms(5));
+    proxy.stream_dedup_delay_ms.store(300, Ordering::SeqCst);
+    let hit = proxy.stream_dedup_hit.clone();
+    let writer_b = write_record_ordered_at(&proxied_cat, &shard, &rec3, Some(minute_ms(5)), None);
+    let peer = async {
+        hit.notified().await;
+        // Peer commits slot 2 at `base_minute + 10`.
+        let mut rec2 = make_rec("evt-2", minute_ms(10));
+        rec2.dynamodb.sequence_number.clone_from(&seq2);
+        let mut body2 = serde_json::to_value(&rec2).unwrap();
+        body2
+            .as_object_mut()
+            .unwrap()
+            .insert("created_at_ms".to_owned(), serde_json::json!(minute_ms(10)));
+        clean_cat
+            .put(&keys::stream_record(&shard, &seq2), &body2)
+            .await
+            .unwrap();
+        clean_cat
+            .put(
+                &keys::stream_minute(&shard, base_minute + 10),
+                &serde_json::json!({ "slot": 2 }),
+            )
+            .await
+            .unwrap();
+        let mut meta: ShardMeta = serde_json::from_value(
+            clean_cat
+                .get(&keys::stream_shard(&shard))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        meta.next_seq_num = 3;
+        meta.last_sequence_number = Some(seq2.clone());
+        meta.last_checkpoint_minute = Some(base_minute + 10);
+        put_shard(&clean_cat, &meta).await.unwrap();
+
+        // Peer claims slot 3 at `base_minute + 5` and writes `stream_dedup`
+        // before advancing `ShardMeta.next_seq_num`.
+        let mut rec3_stored = rec3.clone();
+        rec3_stored.dynamodb.sequence_number.clone_from(&seq3);
+        let mut body3 = serde_json::to_value(&rec3_stored).unwrap();
+        body3
+            .as_object_mut()
+            .unwrap()
+            .insert("created_at_ms".to_owned(), serde_json::json!(minute_ms(5)));
+        clean_cat
+            .put(&keys::stream_record(&shard, &seq3), &body3)
+            .await
+            .unwrap();
+        clean_cat
+            .put(
+                &keys::stream_dedup(&shard, "evt-3"),
+                &serde_json::json!({
+                    "sequence_number": seq3,
+                    "created_at": minute_ms(5).div_euclid(1_000),
+                }),
+            )
+            .await
+            .unwrap();
+    };
+    let (writer_b_res, ()) = tokio::join!(writer_b, peer);
+    assert_eq!(
+        proxy.stream_dedup_delay_ms.load(Ordering::SeqCst),
+        0,
+        "proxy must have intercepted Writer B's stream_dedup read"
+    );
+    assert_eq!(writer_b_res.unwrap().as_deref(), Some(seq3.as_str()));
+    assert!(
+        clean_cat
+            .get(&keys::stream_minute(&shard, base_minute + 5))
+            .await
+            .unwrap()
+            .is_none(),
+        "stale meta must not write a checkpoint at slot 3 that skips slot 2"
+    );
+    assert_eq!(
+        first_sequence_number_at_or_after(&clean_cat, &shard, minute_ms(5))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(seq2.as_str()),
+        "AT_TIMESTAMP at base_minute + 5 must return slot 2 (created at +10), not slot 3"
+    );
+    let meta_after: ShardMeta = serde_json::from_value(
+        clean_cat
+            .get(&keys::stream_shard(&shard))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta_after.next_seq_num, 4);
+
+    // 4. Even if `slot > fresh_meta.next_seq_num.max(1)` after re-read, never
+    //    call `advance_past_record` with a `ShardMeta` that has not passed earlier slots.
+    let mut regressed = meta_after.clone();
+    regressed.next_seq_num = 1;
+    regressed.last_checkpoint_minute = None;
+    put_shard(&clean_cat, &regressed).await.unwrap();
+    assert_eq!(
+        write_record_ordered_at(&clean_cat, &shard, &rec3, Some(minute_ms(5)), None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(seq3.as_str())
+    );
+    assert!(
+        clean_cat
+            .get(&keys::stream_minute(&shard, base_minute + 5))
+            .await
+            .unwrap()
+            .is_none(),
+        "slot > fresh_meta.next_seq_num must not write a checkpoint skipping earlier slots"
+    );
+    put_shard(&clean_cat, &meta_after).await.unwrap();
+
+    // 5. Sealed shard strictly below `existing_seq`: Step 2 cleans up the
+    //    unexposed record + dedup marker, returns `Ok(None)`, and writes no
+    //    `stream_minute` checkpoint.
+    let mut sealed_meta = meta_after;
+    sealed_meta.ending_sequence_number = Some(seq3);
+    put_shard(&clean_cat, &sealed_meta).await.unwrap();
+    let seq4 = slot_sequence_number(&shard, 4);
+    let mut rec4 = make_rec("evt-4", minute_ms(30));
+    rec4.dynamodb.sequence_number.clone_from(&seq4);
+    clean_cat
+        .put(
+            &keys::stream_record(&shard, &seq4),
+            &serde_json::to_value(&rec4).unwrap(),
+        )
+        .await
+        .unwrap();
+    clean_cat
+        .put(
+            &keys::stream_dedup(&shard, "evt-4"),
+            &serde_json::json!({
+                "sequence_number": seq4,
+                "created_at": minute_ms(30).div_euclid(1_000),
+            }),
+        )
+        .await
+        .unwrap();
+    let sealed_res = write_record_ordered_at(&clean_cat, &shard, &rec4, Some(minute_ms(30)), None)
+        .await
+        .unwrap();
+    assert_eq!(sealed_res, None);
+    assert!(
+        clean_cat
+            .get(&keys::stream_record(&shard, &seq4))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        clean_cat
+            .get(&keys::stream_dedup(&shard, "evt-4"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        clean_cat
+            .get(&keys::stream_minute(&shard, base_minute + 30))
+            .await
+            .unwrap()
+            .is_none(),
+        "dedup cleanup on a sealed shard must not leave an orphaned minute checkpoint"
+    );
+}
+
+/// `first_sequence_number_at_or_after_paged` ignores orphaned `stream_minute`
+/// checkpoints past `last_checkpoint_minute` and never sends an inverted
+/// `start_key >= end_open` range to Bigtable.
+#[tokio::test]
+async fn test_at_timestamp_ignores_orphaned_minute_checkpoints_past_last_checkpoint_minute() {
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+    use extenddb_storage_bigtable::streams::{
+        UNASSIGNED_SEQUENCE_NUMBER, build_record, first_sequence_number_at_or_after,
+        slot_sequence_number, write_record_ordered_at,
+    };
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_orphan_ckpt");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::KeysOnly),
+    });
+    ctx.engine
+        .create_table(&ctx.account_id, create)
+        .await
+        .unwrap();
+    let shard = ctx
+        .engine
+        .assign_shard(&ctx.account_id, &tbl, "k")
+        .await
+        .unwrap();
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+
+    let base_minute: i64 = 30_000_100;
+    let t1 = base_minute * 60_000 + 1_000;
+    let t2 = base_minute * 60_000 + 20_000;
+    let make_rec = |ms: i64| {
+        let mut r = build_record(
+            None,
+            Some(&StreamCapture {
+                view_type: StreamViewType::KeysOnly,
+                user_identity: None,
+                region: Arc::from("us-east-1"),
+            }),
+            &[KeySchemaElement {
+                attribute_name: "pk".into(),
+                key_type: KeyType::Hash,
+            }],
+            None,
+            Some(&s_item(&[("pk", "k")])),
+            UNASSIGNED_SEQUENCE_NUMBER,
+            "us-east-1",
+        )
+        .unwrap();
+        r.dynamodb.approximate_creation_date_time = ms.div_euclid(1_000);
+        r
+    };
+    let _seq1 = write_record_ordered_at(&cat, &shard, &make_rec(t1), Some(t1), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let seq2 = write_record_ordered_at(&cat, &shard, &make_rec(t2), Some(t2), None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Remove `base_minute`'s checkpoint and plant an orphaned checkpoint at
+    //    `base_minute + 5` pointing to slot 5 (> readable upper sequence = slot 2).
+    cat.delete(&keys::stream_minute(&shard, base_minute))
+        .await
+        .unwrap();
+    cat.put(
+        &keys::stream_minute(&shard, base_minute + 5),
+        &serde_json::json!({ "slot": 5 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first_sequence_number_at_or_after(&cat, &shard, base_minute * 60_000 + 15_000)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(seq2.as_str()),
+        "orphaned checkpoint past last_checkpoint_minute must be ignored"
+    );
+
+    // 2. Plant a checkpoint AT `base_minute` pointing past `readable_upper_sequence`
+    //    (slot 5 > slot 2) to exercise `start_key >= end_open` in `scan_first_at_or_after`.
+    cat.put(
+        &keys::stream_minute(&shard, base_minute),
+        &serde_json::json!({ "slot": 5 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first_sequence_number_at_or_after(&cat, &shard, base_minute * 60_000 + 15_000)
+            .await
+            .unwrap(),
+        None,
+        "checkpoint past readable_upper_sequence must return Ok(None), not an inverted-range error"
+    );
+    assert_eq!(seq2, slot_sequence_number(&shard, 2));
+}
+
+/// 1. When a deleted table is recreated with TTL enabled within the 1 s
+///    `PassTables` cache window (from either cached `Absent` or cached
+///    `Present(T1)`), the TTL worker observes the unseen `entry_table_id` and
+///    preserves its due entries instead of deleting them as orphans.
+/// 2. When deleting a due entry of a `DISABLED` table fails slowly
+///    (`>= SCHEMA_STALENESS_BUDGET`) after Bigtable applied the delete and TTL
+///    was re-enabled meanwhile, the worker still re-checks `table_meta` and
+///    restores the live item's TTL index entry so the next pass expires it.
+#[tokio::test]
+async fn test_ttl_pass_observes_recreated_table_within_cache_window_and_repairs_slow_delete_error()
+{
+    use extenddb_storage_bigtable::data::encoding::row_key::encode_key;
+    use extenddb_storage_bigtable::data::encoding::ttl_key::{TTL_INDEX_TABLE, encode_ttl_key};
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let ks = vec![KeySchemaElement {
+        attribute_name: "pk".into(),
+        key_type: KeyType::Hash,
+    }];
+    let find_key_in_shard = |table_name: &str, target_shard: u8| -> String {
+        for i in 0..10_000u32 {
+            let pk = format!("k-{target_shard}-{i}");
+            let rk = encode_key(&s_item(&[("pk", &pk)]), &ks).unwrap();
+            let ttl_k = encode_ttl_key(&acct, table_name, &rk, 1_000);
+            if ttl_k[0] == target_shard {
+                return pk;
+            }
+        }
+        panic!("could not find key hashing to shard {target_shard}");
+    };
+    let ttl_entry_exists = |table_name: &str, pk: &str, expiry: i64| {
+        let client = clean_client.clone();
+        let acct = acct.clone();
+        let ks = ks.clone();
+        let table_name = table_name.to_owned();
+        let pk = pk.to_owned();
+        async move {
+            let rk = encode_key(&s_item(&[("pk", &pk)]), &ks).unwrap();
+            let tk = encode_ttl_key(&acct, &table_name, &rk, expiry);
+            !client
+                .data()
+                .read_rows(ReadRowsRequest {
+                    table_name: client.full_table_name(TTL_INDEX_TABLE),
+                    rows: Some(RowSet {
+                        row_keys: vec![tk],
+                        row_ranges: vec![],
+                    }),
+                    ..ReadRowsRequest::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        }
+    };
+
+    // Part 1a: Deleted table recreated + TTL enabled within < 1 s while
+    // `PassTables` holds `Absent` for the deleted incarnation's `table_id`.
+    let tbl_recreate = unique_name("tbl_ttldelhook_recreate");
+    engine_clean
+        .create_table(&acct, hash_only_table(&tbl_recreate))
+        .await
+        .unwrap();
+    let ki1 = engine_clean
+        .table_key_info(&acct, &tbl_recreate)
+        .await
+        .unwrap();
+    engine_clean
+        .update_ttl(&acct, &tbl_recreate, "exp", true)
+        .await
+        .unwrap();
+    engine_clean
+        .create_ttl_index(&acct, &tbl_recreate, "exp")
+        .await
+        .unwrap();
+
+    let pk_early = find_key_in_shard(&tbl_recreate, 0);
+    let pk_late = find_key_in_shard(&tbl_recreate, 15);
+    let mut old_item = s_item(&[("pk", &pk_early)]);
+    old_item.insert("exp".into(), AttributeValue::N("1000".into()));
+    engine_clean
+        .put_item(
+            &ki1,
+            old_item,
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    engine_clean
+        .delete_table(
+            &acct,
+            extenddb_core::types::DeleteTableInput {
+                table_name: tbl_recreate.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    proxy
+        .ttl_delete_hook_pause_budget
+        .store(1, Ordering::SeqCst);
+    let hit = proxy.ttl_delete_hook_hit.clone();
+    let rel = proxy.ttl_delete_hook_release.clone();
+    let pass_started = std::time::Instant::now();
+    let sweep_fut = sweep_once(&engine_proxy);
+    let recreate_fut = async {
+        hit.notified().await;
+        engine_clean
+            .create_table(&acct, hash_only_table(&tbl_recreate))
+            .await
+            .unwrap();
+        let ki2 = engine_clean
+            .table_key_info(&acct, &tbl_recreate)
+            .await
+            .unwrap();
+        assert_ne!(ki1.table_id, ki2.table_id);
+        engine_clean
+            .update_ttl(&acct, &tbl_recreate, "exp", true)
+            .await
+            .unwrap();
+        let mut new_item = s_item(&[("pk", &pk_late)]);
+        new_item.insert("exp".into(), AttributeValue::N("1000".into()));
+        engine_clean
+            .put_item(
+                &ki2,
+                new_item,
+                false,
+                None,
+                &ExpressionMaps::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        rel.notify_waiters();
+    };
+    let (sweep_res, ()) = tokio::join!(sweep_fut, recreate_fut);
+    sweep_res.unwrap();
+    assert_eq!(
+        proxy.ttl_delete_hook_pause_budget.load(Ordering::SeqCst),
+        0,
+        "proxy must have intercepted the shard-0 orphan delete"
+    );
+    assert!(
+        pass_started.elapsed() < Duration::from_secs(1),
+        "recreation pass must complete inside METADATA_CACHE_TTL (1 s) to exercise the Absent cache"
+    );
+    assert!(
+        !ttl_entry_exists(&tbl_recreate, &pk_early, 1_000).await,
+        "deleted T1's shard-0 orphan entry must be removed"
+    );
+    assert!(
+        ttl_entry_exists(&tbl_recreate, &pk_late, 1_000).await,
+        "recreated table's TTL entry must survive when PassTables previously cached Absent"
+    );
+    engine_clean
+        .delete_table(
+            &acct,
+            extenddb_core::types::DeleteTableInput {
+                table_name: tbl_recreate.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    sweep_once(&engine_clean).await.unwrap();
+
+    // Part 1b: Existing `DISABLED` table (`Present(T1)`) deleted and recreated
+    // as `T2` (`ENABLING`) within < 1 s; shard 15's unseen `T2` entry must
+    // trigger a refresh instead of being deleted as a `table_id` mismatch.
+    let tbl_present_rec = unique_name("tbl_ttldelhook_present");
+    engine_clean
+        .create_table(&acct, hash_only_table(&tbl_present_rec))
+        .await
+        .unwrap();
+    let ki_p1 = engine_clean
+        .table_key_info(&acct, &tbl_present_rec)
+        .await
+        .unwrap();
+    engine_clean
+        .update_ttl(&acct, &tbl_present_rec, "exp", true)
+        .await
+        .unwrap();
+    engine_clean
+        .create_ttl_index(&acct, &tbl_present_rec, "exp")
+        .await
+        .unwrap();
+    let pk_p0 = find_key_in_shard(&tbl_present_rec, 0);
+    let pk_p15 = find_key_in_shard(&tbl_present_rec, 15);
+    let mut item_p0 = s_item(&[("pk", &pk_p0)]);
+    item_p0.insert("exp".into(), AttributeValue::N("1000".into()));
+    engine_clean
+        .put_item(
+            &ki_p1,
+            item_p0,
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    engine_clean
+        .update_ttl(&acct, &tbl_present_rec, "exp", false)
+        .await
+        .unwrap();
+
+    proxy
+        .ttl_delete_hook_pause_budget
+        .store(1, Ordering::SeqCst);
+    let hit_p = proxy.ttl_delete_hook_hit.clone();
+    let rel_p = proxy.ttl_delete_hook_release.clone();
+    let present_started = std::time::Instant::now();
+    let sweep_p = sweep_once(&engine_proxy);
+    let recreate_p = async {
+        hit_p.notified().await;
+        engine_clean
+            .delete_table(
+                &acct,
+                extenddb_core::types::DeleteTableInput {
+                    table_name: tbl_present_rec.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        engine_clean
+            .create_table(&acct, hash_only_table(&tbl_present_rec))
+            .await
+            .unwrap();
+        let ki_p2 = engine_clean
+            .table_key_info(&acct, &tbl_present_rec)
+            .await
+            .unwrap();
+        assert_ne!(ki_p1.table_id, ki_p2.table_id);
+        engine_clean
+            .update_ttl(&acct, &tbl_present_rec, "exp", true)
+            .await
+            .unwrap();
+        let mut item_p15 = s_item(&[("pk", &pk_p15)]);
+        item_p15.insert("exp".into(), AttributeValue::N("1000".into()));
+        engine_clean
+            .put_item(
+                &ki_p2,
+                item_p15,
+                false,
+                None,
+                &ExpressionMaps::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        rel_p.notify_waiters();
+    };
+    let (sweep_p_res, ()) = tokio::join!(sweep_p, recreate_p);
+    sweep_p_res.unwrap();
+    assert_eq!(
+        proxy.ttl_delete_hook_pause_budget.load(Ordering::SeqCst),
+        0,
+        "proxy must have intercepted disabled T1's shard-0 delete"
+    );
+    assert!(
+        present_started.elapsed() < Duration::from_secs(1),
+        "recreation from Present(T1) must complete inside METADATA_CACHE_TTL (1 s)"
+    );
+    assert!(
+        !ttl_entry_exists(&tbl_present_rec, &pk_p0, 1_000).await,
+        "disabled T1's shard-0 entry must be removed"
+    );
+    assert!(
+        ttl_entry_exists(&tbl_present_rec, &pk_p15, 1_000).await,
+        "recreated T2's ENABLING entry in shard 15 must survive cached Present(T1)"
+    );
+    engine_clean
+        .delete_table(
+            &acct,
+            extenddb_core::types::DeleteTableInput {
+                table_name: tbl_present_rec.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    sweep_once(&engine_clean).await.unwrap();
+
+    // Part 2: Slow error (>= SCHEMA_STALENESS_BUDGET) on `delete_ttl_index_entry_up_to`
+    // where Bigtable applied the delete after TTL was re-enabled and backfilled.
+    let tbl_slow = unique_name("tbl_ttldelhook_slow");
+    engine_clean
+        .create_table(&acct, hash_only_table(&tbl_slow))
+        .await
+        .unwrap();
+    let ki_slow = engine_clean.table_key_info(&acct, &tbl_slow).await.unwrap();
+    engine_clean
+        .update_ttl(&acct, &tbl_slow, "exp", true)
+        .await
+        .unwrap();
+    engine_clean
+        .create_ttl_index(&acct, &tbl_slow, "exp")
+        .await
+        .unwrap();
+    let mut item_slow = s_item(&[("pk", "slow-k")]);
+    item_slow.insert("exp".into(), AttributeValue::N("1000".into()));
+    engine_clean
+        .put_item(
+            &ki_slow,
+            item_slow,
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    engine_clean
+        .update_ttl(&acct, &tbl_slow, "exp", false)
+        .await
+        .unwrap();
+
+    // Attempt 1 waits until re-enable + `create_ttl_index` (> 1.35 s > 1.25 s)
+    // finishes, then forwards the stale delete to the emulator (wiping the
+    // backfilled cell) and fails with GOAWAY; attempts 2..6 drop immediately so
+    // `delete_ttl_index_entry_up_to` returns `Err`.
+    proxy
+        .ttl_delete_hook_goaway_budget
+        .store(1, Ordering::SeqCst);
+    proxy.ttl_delete_hook_drop_budget.store(5, Ordering::SeqCst);
+    let hit2 = proxy.ttl_delete_hook_hit.clone();
+    let rel2 = proxy.ttl_delete_hook_release.clone();
+    let sweep_slow = sweep_once(&engine_proxy);
+    let reenable_fut = async {
+        hit2.notified().await;
+        engine_clean
+            .update_ttl(&acct, &tbl_slow, "exp", true)
+            .await
+            .unwrap();
+        engine_clean
+            .create_ttl_index(&acct, &tbl_slow, "exp")
+            .await
+            .unwrap();
+        rel2.notify_waiters();
+    };
+    let (sweep_slow_res, ()) = tokio::join!(sweep_slow, reenable_fut);
+    sweep_slow_res.unwrap();
+    assert_eq!(
+        proxy.ttl_delete_hook_goaway_budget.load(Ordering::SeqCst),
+        0,
+        "attempt 1 must have applied the delete and lost its answer"
+    );
+    assert_eq!(
+        proxy.ttl_delete_hook_drop_budget.load(Ordering::SeqCst),
+        0,
+        "all 5 retries must have been dropped so delete_ttl_index_entry_up_to returned Err"
+    );
+    assert!(
+        ttl_entry_exists(&tbl_slow, "slow-k", 1_000).await,
+        "slow-error delete repair must have restored the TTL index entry"
+    );
+
+    // Next sweep expires the item using the restored TTL index entry.
+    sweep_once(&engine_clean).await.unwrap();
+    assert!(
+        engine_clean
+            .get_item(&ki_slow, &s_item(&[("pk", "slow-k")]))
+            .await
+            .unwrap()
+            .is_none(),
+        "live item must expire after slow-error delete repair restored its TTL index entry"
+    );
+}
+
+/// On an unknown-outcome CAS exit (`cas_outcome_unknown = true`), cleaning up
+/// pre-created shards must keep `L1`'s closed shard rows when `L1` committed,
+/// was disabled, and a newer `L2 > L1` was enabled; while confirmed
+/// non-publishing exits (`cas_outcome_unknown = false`) still delete
+/// unpublished shards closed by a concurrent winner.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_discard_precreated_shards_preserves_superseded_stream_on_unknown_cas_outcome() {
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+    use extenddb_storage_bigtable::streams::{ShardMeta, close_shards_by_id, put_shard_if_absent};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_discard_unknown");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+
+    // Enable stream L1, write a record, disable L1 (closing its shards), then
+    // enable L2 > L1.
+    let d1 = ctx
+        .engine
+        .update_table(&ctx.account_id, enable_stream_input(&tbl, "NEW_IMAGE"))
+        .await
+        .unwrap();
+    let label1 = d1.latest_stream_label.clone().unwrap();
+    let arn1 = d1.latest_stream_arn.clone().unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    ctx.engine
+        .put_item(
+            &ki,
+            s_item(&[("pk", "p1")]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            Some(&StreamCapture {
+                view_type: StreamViewType::NewImage,
+                user_identity: None,
+                region: Arc::from("us-east-1"),
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut disable_in = enable_stream_input(&tbl, "NEW_IMAGE");
+    disable_in.stream_specification = Some(StreamSpecification {
+        stream_enabled: false,
+        stream_view_type: None,
+    });
+    ctx.engine
+        .update_table(&ctx.account_id, disable_in)
+        .await
+        .unwrap();
+    let d2 = ctx
+        .engine
+        .update_table(&ctx.account_id, enable_stream_input(&tbl, "NEW_IMAGE"))
+        .await
+        .unwrap();
+    let label2 = d2.latest_stream_label.clone().unwrap();
+    assert!(label2 > label1);
+
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    let sids_of = |label: &str| -> Vec<String> {
+        (0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM)
+            .map(|idx| {
+                extenddb_storage::stream_lineage::shard_id(
+                    &d1.table_id,
+                    label,
+                    StreamViewType::NewImage,
+                    idx,
+                )
+                .unwrap()
+            })
+            .collect()
+    };
+    let l1_sids = sids_of(&label1);
+    let l1_meta: ShardMeta = serde_json::from_value(
+        cat.get(&keys::stream_shard(&l1_sids[0]))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let l1_creator = l1_meta
+        .creator
+        .clone()
+        .expect("UpdateTable stamps creator on L1 shards");
+
+    // 1. Unknown-outcome cleanup for L1 (with L1's own creator token) must keep
+    //    L1's closed shards because `latest_stream_label (L2) >= L1`.
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            &label1,
+            StreamViewType::NewImage,
+            Some(&l1_creator),
+            true,
+        )
+        .await
+        .unwrap();
+    for sid in &l1_sids {
+        assert!(
+            cat.get(&keys::stream_shard(sid)).await.unwrap().is_some(),
+            "L1 closed shard {sid} must survive unknown-outcome cleanup"
+        );
+    }
+    let sdesc1 = ctx
+        .engine
+        .describe_stream(
+            &ctx.account_id,
+            &DescribeStreamInput {
+                stream_arn: arn1.clone(),
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sdesc1.shards.len(), 4);
+    assert_eq!(
+        read_all_stream_records(&ctx.engine, &ctx.account_id, &arn1, &sdesc1)
+            .await
+            .len(),
+        1
+    );
+
+    // 2. Confirmed non-publishing exit (`cas_outcome_unknown = false`) still
+    //    deletes unpublished shards (< L2) even after a concurrent winner closed them.
+    let unpub_older = "2000-01-01T00:00:00.000";
+    assert!(unpub_older < label2.as_str());
+    let unpub_sids = sids_of(unpub_older);
+    for sid in &unpub_sids {
+        let mut meta = ShardMeta::new_open(d1.table_id.clone(), sid.clone(), None);
+        meta.creator = Some("loser-call".to_owned());
+        assert!(put_shard_if_absent(&cat, &meta).await.unwrap());
+    }
+    close_shards_by_id(&cat, &unpub_sids).await.unwrap();
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            unpub_older,
+            StreamViewType::NewImage,
+            Some("loser-call"),
+            false,
+        )
+        .await
+        .unwrap();
+    for sid in &unpub_sids {
+        assert!(
+            cat.get(&keys::stream_shard(sid)).await.unwrap().is_none(),
+            "unpublished closed shard {sid} must be deleted when CAS did not publish"
+        );
+    }
+
+    // 3. Unknown-outcome cleanup for a future label strictly > L2 still deletes
+    //    its shards because `latest_stream_label` never regresses.
+    let future_label = "2099-01-01T00:00:00.000";
+    let future_sids = sids_of(future_label);
+    for sid in &future_sids {
+        let mut meta = ShardMeta::new_open(d1.table_id.clone(), sid.clone(), None);
+        meta.creator = Some("future-call".to_owned());
+        assert!(put_shard_if_absent(&cat, &meta).await.unwrap());
+    }
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            future_label,
+            StreamViewType::NewImage,
+            Some("future-call"),
+            true,
+        )
+        .await
+        .unwrap();
+    for sid in &future_sids {
+        assert!(
+            cat.get(&keys::stream_shard(sid)).await.unwrap().is_none(),
+            "future unpublished shard {sid} (> L2) must be deleted even on unknown CAS outcome"
+        );
+    }
+}
+
+/// On `AbortOutcome::Unknown` after a commit CAS error in both
+/// `commit_fenced_single_item_write` and `transact_write_items`, the engine
+/// marks participating tables as having deferred index work so the next LSI
+/// read rolls the transaction log forward.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_unknown_commit_outcome_marks_deferred_index_table_for_lsi_reads() {
+    use extenddb_core::types::LsiInput;
+    use std::sync::atomic::Ordering;
+
+    let Some((_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_lsi_unknown_commit");
+    engine_clean
+        .create_table(
+            &acct,
+            CreateTableInput {
+                table_name: tbl.clone(),
+                key_schema: vec![
+                    KeySchemaElement {
+                        attribute_name: "pk".into(),
+                        key_type: KeyType::Hash,
+                    },
+                    KeySchemaElement {
+                        attribute_name: "sk".into(),
+                        key_type: KeyType::Range,
+                    },
+                ],
+                attribute_definitions: vec![
+                    AttributeDefinition {
+                        attribute_name: "pk".into(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "sk".into(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "lsi_sk".into(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                ],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                provisioned_throughput: None,
+                global_secondary_indexes: None,
+                local_secondary_indexes: Some(vec![LsiInput {
+                    index_name: "lsi_idx".into(),
+                    key_schema: vec![
+                        KeySchemaElement {
+                            attribute_name: "pk".into(),
+                            key_type: KeyType::Hash,
+                        },
+                        KeySchemaElement {
+                            attribute_name: "lsi_sk".into(),
+                            key_type: KeyType::Range,
+                        },
+                    ],
+                    projection: Projection {
+                        projection_type: ProjectionType::All,
+                        non_key_attributes: None,
+                    },
+                }]),
+                stream_specification: Some(StreamSpecification {
+                    stream_enabled: true,
+                    stream_view_type: Some(StreamViewType::NewImage),
+                }),
+                ..CreateTableInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ki = engine_proxy.table_key_info(&acct, &tbl).await.unwrap();
+    let data_table = engine_proxy.data_table_for(&ki).await.unwrap();
+
+    let query_lsi = |pk: &str| {
+        let engine = engine_proxy.clone();
+        let ki = ki.clone();
+        let pk = pk.to_owned();
+        async move {
+            let kc = parse_kc("pk = :p");
+            let mut maps = ExpressionMaps::default();
+            maps.values.insert("p".into(), AttributeValue::S(pk));
+            let (rows, _) = engine
+                .query(&ki, &kc, &maps, true, None, None, Some("lsi_idx"))
+                .await
+                .unwrap();
+            rows
+        }
+    };
+
+    // Initial LSI query marks the table verified on `engine_proxy`.
+    assert!(query_lsi("p1").await.is_empty());
+    assert!(!engine_proxy.debug_lsi_roll_forward_needed(&data_table));
+
+    let marker = String::from_utf8(GOAWAY_AFTER_APPLY_MARKER.to_vec()).unwrap();
+    let cap = StreamCapture {
+        view_type: StreamViewType::NewImage,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+
+    // 1. Fenced single-item write: commit CAS applies on emulator, answer lost,
+    //    subsequent txn-log RPCs dropped -> `AbortOutcome::Unknown`.
+    proxy
+        .txn_log_drop_after_commit_goaway
+        .store(true, Ordering::SeqCst);
+    proxy
+        .goaway_after_txn_commit_budget
+        .store(1, Ordering::SeqCst);
+    let res1 = engine_proxy
+        .put_item(
+            &ki,
+            s_item(&[
+                ("pk", "p1"),
+                ("sk", "s1"),
+                ("lsi_sk", "l1"),
+                ("tag", &marker),
+            ]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            Some(&cap),
+        )
+        .await;
+    proxy.txn_log_drop_all.store(false, Ordering::SeqCst);
+    proxy
+        .txn_log_drop_after_commit_goaway
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        proxy.goaway_after_txn_commit_budget.load(Ordering::SeqCst),
+        0,
+        "proxy must have fired GOAWAY on single-item commit CAS"
+    );
+    assert!(res1.is_err(), "lost commit with dropped abort must error");
+    assert!(
+        engine_proxy.debug_lsi_roll_forward_needed(&data_table),
+        "AbortOutcome::Unknown in single-item fenced write must mark deferred index table"
+    );
+    assert_eq!(
+        query_lsi("p1").await.len(),
+        1,
+        "LSI read rolls forward the committed single-item write"
+    );
+    assert!(!engine_proxy.debug_lsi_roll_forward_needed(&data_table));
+
+    // 2. `TransactWriteItems`: same lost commit + `AbortOutcome::Unknown`.
+    proxy
+        .txn_log_drop_after_commit_goaway
+        .store(true, Ordering::SeqCst);
+    proxy
+        .goaway_after_txn_commit_budget
+        .store(1, Ordering::SeqCst);
+    let txn_item = s_item(&[
+        ("pk", "p2"),
+        ("sk", "s2"),
+        ("lsi_sk", "l2"),
+        ("tag", &marker),
+    ]);
+    let empty_maps = ExpressionMaps::default();
+    let res2 = engine_proxy
+        .transact_write_items(
+            &[TransactWriteOp::Put {
+                key_info: &ki,
+                item: &txn_item,
+                condition: None,
+                maps: &empty_maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            }],
+            None,
+        )
+        .await;
+    proxy.txn_log_drop_all.store(false, Ordering::SeqCst);
+    proxy
+        .txn_log_drop_after_commit_goaway
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        proxy.goaway_after_txn_commit_budget.load(Ordering::SeqCst),
+        0,
+        "proxy must have fired GOAWAY on TransactWriteItems commit CAS"
+    );
+    assert!(
+        res2.is_err(),
+        "lost txn commit with dropped abort must error"
+    );
+    assert!(
+        engine_proxy.debug_lsi_roll_forward_needed(&data_table),
+        "AbortOutcome::Unknown in transact_write_items must mark deferred index table"
+    );
+    assert_eq!(
+        query_lsi("p2").await.len(),
+        1,
+        "LSI read rolls forward the committed transaction"
+    );
+}
+
+/// `confirm_staged_side_effects` must stamp `t:base_guard` (`staged: false`)
+/// strictly after `staged_ts_micros` (`monotonic_timestamp_after_micros`) so
+/// same-millisecond confirmation or backward wall-clock skew never leaves
+/// `staged: true` newer under `CellsPerColumnLimitFilter(1)`.
+#[tokio::test]
+async fn test_confirm_staged_side_effects_stamps_strictly_newer_timestamp() {
+    use extenddb_storage_bigtable::transact::{
+        ParticipantMutation, ParticipantRow, SideEffectBaseGuard, TXN_LOG_TABLE, TxnCoordinator,
+        TxnOpPayload,
+    };
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let coord = TxnCoordinator::new(ctx.engine.client_ref(), Duration::from_mins(1));
+    let txn_id = format!("pre-ts-{}", Uuid::new_v4().simple());
+    let part = ParticipantRow {
+        data_table: "t0000000000000000".to_owned(),
+        row_key: b"rk".to_vec(),
+    };
+    let staged_guard = SideEffectBaseGuard {
+        participant: part.clone(),
+        base_version: 42,
+        staged: true,
+        base_item_digest: None,
+    };
+    let mutations = [ParticipantMutation {
+        participant: part,
+        payload: TxnOpPayload::Delete,
+        expected_version: None,
+        row_existed: true,
+        new_version: Some(42),
+    }];
+
+    // 1. Immediate back-to-back stage + confirm (often within the same millisecond).
+    let staged_ts = coord
+        .write_committed_side_effects_guarded(&txn_id, Some(&staged_guard), &mutations, &[])
+        .await
+        .unwrap();
+    assert!(staged_ts > 0);
+
+    let confirmed_guard = SideEffectBaseGuard {
+        staged: false,
+        ..staged_guard.clone()
+    };
+    coord
+        .confirm_staged_side_effects(&txn_id, &confirmed_guard, staged_ts)
+        .await
+        .unwrap();
+
+    let state = coord.get_state(&txn_id).await.unwrap().unwrap();
+    assert_eq!(state.base_guard.as_ref().map(|g| g.staged), Some(false));
+
+    let read_guard_ts = || {
+        let client = ctx.engine.client_ref();
+        let row_key = format!("txn:{txn_id}").into_bytes();
+        async move {
+            let rows = client
+                .data()
+                .read_rows(ReadRowsRequest {
+                    table_name: client.full_table_name(TXN_LOG_TABLE),
+                    rows: Some(RowSet {
+                        row_keys: vec![row_key],
+                        row_ranges: vec![],
+                    }),
+                    ..ReadRowsRequest::default()
+                })
+                .await
+                .unwrap();
+            rows[0]
+                .1
+                .iter()
+                .filter(|c| c.family_name == "t" && c.qualifier == b"base_guard")
+                .map(|c| c.timestamp_micros)
+                .max()
+                .expect("base_guard cell")
+        }
+    };
+    let guard_ts = read_guard_ts().await;
+    assert!(
+        guard_ts > staged_ts,
+        "confirmed base_guard timestamp ({guard_ts}) must exceed staged timestamp ({staged_ts})"
+    );
+
+    // 2. Simulate backward wall-clock skew by stamping a staged `base_guard`
+    //    cell 60 seconds in the future and confirming after that timestamp.
+    let future_ts = staged_ts + 60_000_000;
+    let future_guard_bytes = serde_json::to_vec(&staged_guard).unwrap();
+    ctx.engine
+        .client_ref()
+        .data()
+        .mutate_row(
+            googleapis_tonic_google_bigtable_v2::google::bigtable::v2::MutateRowRequest {
+                table_name: ctx.engine.client_ref().full_table_name(TXN_LOG_TABLE),
+                row_key: format!("txn:{txn_id}").into_bytes(),
+                mutations: vec![
+                    googleapis_tonic_google_bigtable_v2::google::bigtable::v2::Mutation {
+                        mutation: Some(
+                            googleapis_tonic_google_bigtable_v2::google::bigtable::v2::mutation::Mutation::SetCell(
+                                googleapis_tonic_google_bigtable_v2::google::bigtable::v2::mutation::SetCell {
+                                    family_name: "t".to_owned(),
+                                    column_qualifier: b"base_guard".to_vec(),
+                                    timestamp_micros: future_ts,
+                                    value: future_guard_bytes,
+                                },
+                            ),
+                        ),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        coord
+            .get_state(&txn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .base_guard
+            .map(|g| g.staged),
+        Some(true)
+    );
+    coord
+        .confirm_staged_side_effects(&txn_id, &confirmed_guard, future_ts)
+        .await
+        .unwrap();
+    let state_after_skew = coord.get_state(&txn_id).await.unwrap().unwrap();
+    assert_eq!(
+        state_after_skew.base_guard.as_ref().map(|g| g.staged),
+        Some(false),
+        "confirm_staged_side_effects must supersede a future-skewed staged cell"
+    );
+    let skew_guard_ts = read_guard_ts().await;
+    assert!(
+        skew_guard_ts > future_ts,
+        "confirmed base_guard timestamp ({skew_guard_ts}) must exceed future-skewed timestamp ({future_ts})"
+    );
+    coord.drop(&txn_id).await.unwrap();
+}
+
+/// Losing the GSI build lease mid-backfill releases the lock best-effort and
+/// returns the `CREATING` table description (rather than HTTP 503), leaving the
+/// committed index for `gsi_worker` to finish.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_update_table_returns_creating_when_gsi_build_lease_is_lost_mid_backfill() {
+    use extenddb_core::types::{CreateGsiAction, GlobalSecondaryIndexUpdate, UpdateTableInput};
+    use extenddb_storage_bigtable::catalog::Catalog;
+    use extenddb_storage_bigtable::gsi_worker;
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_gsi_lost_lease");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    for i in 0..3 {
+        ctx.engine
+            .put_item(
+                &ki,
+                s_item(&[("pk", &format!("k{i}")), ("gsi_pk", "grp")]),
+                false,
+                None,
+                &ExpressionMaps::default(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    ctx.engine.debug_lose_next_gsi_build_lease();
+    let desc = ctx
+        .engine
+        .update_table(
+            &ctx.account_id,
+            UpdateTableInput {
+                table_name: tbl.clone(),
+                billing_mode: None,
+                table_throughput_mode: None,
+                provisioned_throughput: None,
+                deletion_protection_enabled: None,
+                global_secondary_index_updates: Some(vec![GlobalSecondaryIndexUpdate {
+                    create: Some(CreateGsiAction {
+                        index_name: "gsi_idx".to_string(),
+                        key_schema: vec![KeySchemaElement {
+                            attribute_name: "gsi_pk".to_string(),
+                            key_type: KeyType::Hash,
+                        }],
+                        projection: Projection {
+                            projection_type: ProjectionType::All,
+                            non_key_attributes: None,
+                        },
+                        provisioned_throughput: None,
+                        warm_throughput: None,
+                    }),
+                    update: None,
+                    delete: None,
+                }]),
+                attribute_definitions: Some(vec![AttributeDefinition {
+                    attribute_name: "gsi_pk".to_string(),
+                    attribute_type: ScalarAttributeType::S,
+                }]),
+                stream_specification: None,
+                table_class: None,
+                on_demand_throughput: None,
+                vector_index_updates: None,
+                warm_throughput: None,
+                sse_specification: None,
+            },
+        )
+        .await
+        .expect("mid-build lease loss must answer the committed CREATING description");
+    let status = |d: &extenddb_core::types::TableDescription| {
+        d.global_secondary_indexes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|g| g.index_name == "gsi_idx")
+            .map(|g| g.index_status.clone())
+    };
+    assert_eq!(status(&desc).as_deref(), Some("CREATING"));
+
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    let lock_name = gsi_worker::gsi_build_lock_name(&ki.table_id, "gsi_idx");
+    assert!(
+        cat.get(&format!("lock:{lock_name}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "mid-build lease loss must release the build lock best-effort"
+    );
+
+    gsi_worker::sweep_once(&ctx.engine).await.unwrap();
+    let built = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&built).as_deref(), Some("ACTIVE"));
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    assert_eq!(gsi_idx_matches(&ctx.engine, &ki, "grp").await, 3);
+}
+
+/// End-to-end live fault-injection test for lost-answer `UpdateTable` stream
+/// enable CAS: `L1` commits on Bigtable, its CAS answer is lost via HTTP/2
+/// `GOAWAY`, `L1` is disabled and superseded by `L2 > L1`, and `L1`'s error
+/// cleanup (`cas_outcome_unknown == true`) must keep `L1`'s closed shard rows.
+#[tokio::test]
+async fn test_update_table_lost_answer_stream_enable_cas_preserves_superseded_shards() {
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+    let tbl = unique_name("tbl_streamcasgoaway");
+    let created = engine_clean
+        .create_table(&acct, hash_only_table(&tbl))
+        .await
+        .unwrap();
+
+    proxy.stream_cas_goaway_budget.store(1, Ordering::SeqCst);
+    let hit = proxy.stream_cas_hit.clone();
+    let rel = proxy.stream_cas_release.clone();
+
+    let enable_l1_fut = engine_proxy.update_table(&acct, enable_stream_input(&tbl, "NEW_IMAGE"));
+    let supersede_fut = async {
+        tokio::time::timeout(Duration::from_secs(10), hit.notified())
+            .await
+            .expect("proxy must intercept L1's stream-enable CAS within 10 s");
+        // `L1` has committed on the emulator; disable `L1` (closing its shards)
+        // and enable `L2 > L1` before releasing `L1`'s `GOAWAY` error path.
+        let desc_l1 = engine_clean
+            .describe_table(
+                &acct,
+                DescribeTableInput {
+                    table_name: tbl.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let label1 = desc_l1
+            .latest_stream_label
+            .clone()
+            .expect("L1 CAS must have committed on the emulator");
+        let arn1 = desc_l1.latest_stream_arn.clone().unwrap();
+
+        let mut disable_in = enable_stream_input(&tbl, "NEW_IMAGE");
+        disable_in.stream_specification = Some(StreamSpecification {
+            stream_enabled: false,
+            stream_view_type: None,
+        });
+        engine_clean.update_table(&acct, disable_in).await.unwrap();
+        let desc_l2 = engine_clean
+            .update_table(&acct, enable_stream_input(&tbl, "NEW_IMAGE"))
+            .await
+            .unwrap();
+        let label2 = desc_l2.latest_stream_label.clone().unwrap();
+        assert!(label2 > label1);
+        rel.notify_waiters();
+        (label1, arn1)
+    };
+    let (l1_res, (label1, arn1)) = tokio::join!(enable_l1_fut, supersede_fut);
+    assert_eq!(
+        proxy.stream_cas_goaway_budget.load(Ordering::SeqCst),
+        0,
+        "proxy must have intercepted L1's stream-enable CAS"
+    );
+    assert!(
+        l1_res.is_err(),
+        "L1 UpdateTable must see the GOAWAY transport error, got {l1_res:?}"
+    );
+
+    let cat = Catalog::new(clean_client.as_ref());
+    for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
+        let sid = extenddb_storage::stream_lineage::shard_id(
+            &created.table_id,
+            &label1,
+            StreamViewType::NewImage,
+            idx,
+        )
+        .unwrap();
+        assert!(
+            cat.get(&keys::stream_shard(&sid)).await.unwrap().is_some(),
+            "lost-answer UpdateTable CAS cleanup must keep closed shard {sid} of superseded L1"
+        );
+    }
+    let sdesc1 = engine_clean
+        .describe_stream(
+            &acct,
+            &DescribeStreamInput {
+                stream_arn: arn1,
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sdesc1.shards.len(),
+        4,
+        "L1 must remain describable with all 4 closed shards"
     );
 }
