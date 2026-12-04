@@ -59,6 +59,13 @@ pub enum ErrorMessageKey {
     /// `UpdateTable` during the window, and 2026-11-30 for a second
     /// `DeleteTable`.
     TableBeingDeleted,
+    /// `DescribeTimeToLive` refused because the table is in the state
+    /// `args[0]`, `DELETING` or `CREATING`. Measured on the service for
+    /// `DELETING` on 2026-10-25 on three tables, every call inside the window,
+    /// and for `CREATING` on 2026-10-26, five calls, each while `DescribeTable`
+    /// read `CREATING`. `UpdateTimeToLive` has no such refusal: it runs its
+    /// ordinary rules.
+    DescribeTtlInState,
     MissingKeySchema,
     KeySchemaTooMany,
     KeySchemaFirstNotHash,
@@ -104,6 +111,13 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
         ErrorMessageKey::TableBeingDeleted => {
             format!(
                 "Attempt to change a resource which is still in use: Table is being deleted: {}",
+                args[0]
+            )
+        }
+        ErrorMessageKey::DescribeTtlInState => {
+            format!(
+                "Cannot describe time to live while table is in {0} state: \
+                 Current table state is {0}",
                 args[0]
             )
         }
