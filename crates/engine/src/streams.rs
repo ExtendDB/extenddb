@@ -125,7 +125,8 @@ pub async fn handle_get_shard_iterator(
     let at_timestamp_ms = iterator_params::validate_iterator_parameters(&input)?;
 
     // Validate the stream and shard exist before issuing an iterator.
-    ctx.storage
+    let ending = ctx
+        .storage
         .validate_shard(&ctx.account_id, &input.stream_arn, &input.shard_id)
         .await
         .map_err(|e| shard_lookup_error(shard_len, e))?;
@@ -145,7 +146,7 @@ pub async fn handle_get_shard_iterator(
         }
         ShardIteratorType::AtSequenceNumber => {
             let raw = input.sequence_number.as_deref().unwrap_or_default();
-            iterator_params::at_sequence_to_after(raw, width)?
+            resolve_at_sequence(ctx.storage.as_ref(), &input.shard_id, raw, width, ending).await?
         }
         ShardIteratorType::AfterSequenceNumber => input.sequence_number.clone().unwrap_or_default(),
         ShardIteratorType::AtTimestamp => {
@@ -242,6 +243,28 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
     ))
 }
 
+/// Position for AT_SEQUENCE_NUMBER `raw`. On a closed shard (`ending` is
+/// `Some`) the number is capped at the shard's last record; a write that raced
+/// the close can hold a record past the stored ending, so the cap is the latest
+/// stored number.
+pub(crate) async fn resolve_at_sequence(
+    storage: &dyn extenddb_storage::StreamEngine,
+    shard_id: &str,
+    raw: &str,
+    width: usize,
+    ending: Option<String>,
+) -> Result<String, DynamoDbError> {
+    let last = match ending {
+        Some(_) => storage
+            .latest_sequence_number(shard_id)
+            .await
+            .map_err(storage_to_dynamo)?
+            .or(ending),
+        None => None,
+    };
+    iterator_params::at_sequence_to_after(raw, width, last.as_deref())
+}
+
 /// The AFTER position for an `AT_TIMESTAMP` request: at the first record
 /// created at or after `at_ms`, or after the newest record when none
 /// qualifies (the service's tip-plus-one resolution).
@@ -264,7 +287,7 @@ pub(crate) async fn resolve_at_timestamp(
         .await
         .map_err(storage_to_dynamo)?;
     match first {
-        Some(first) => iterator_params::at_sequence_to_after(&first, width),
+        Some(first) => iterator_params::at_sequence_to_after(&first, width, None),
         None => Ok(tip.unwrap_or_default()),
     }
 }

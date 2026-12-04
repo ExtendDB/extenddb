@@ -710,14 +710,15 @@ pub trait StreamEngine: Send + Sync {
 
     /// Validate that a shard exists for the given stream ARN.
     ///
-    /// Returns `Ok(())` if the shard exists and belongs to the stream.
+    /// Returns the shard's `EndingSequenceNumber` if the shard exists and
+    /// belongs to the stream: `None` while it is open.
     /// Returns `Err(StorageError::TableNotFound)` if the stream or shard does not exist.
     fn validate_shard(
         &self,
         account_id: &str,
         stream_arn: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>>;
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>>;
 
     /// Return the latest sequence number in a shard, or `None` if the shard is empty.
     ///
