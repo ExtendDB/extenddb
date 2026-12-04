@@ -1255,6 +1255,22 @@
       ]
     },
     {
+      "name": "Scan Page with Segment 0 of 3 counts k0 and k2, the keys whose CRC32 modulo 3 is 0",
+      "op": "Scan",
+      "body": {
+        "TableName": "Page",
+        "Segment": 0,
+        "TotalSegments": 3
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/Count",
+          "equals": 2
+        }
+      ]
+    },
+    {
       "name": "TransactWriteItems writes two items atomically",
       "op": "TransactWriteItems",
       "body": {
@@ -4404,7 +4420,7 @@
       ]
     },
     {
-      "name": "table ARNs: ListBackups with an empty table segment answers the length clause",
+      "name": "table ARNs: ListBackups with an empty table segment answers the length and pattern clauses",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/"
@@ -4413,7 +4429,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "1 validation error detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3"
+          "equals": "2 validation errors detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value '' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
