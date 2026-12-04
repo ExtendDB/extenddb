@@ -7,7 +7,9 @@
 //! request handling: classifying operations, extracting throughput from
 //! responses, and managing bucket lifecycle.
 
+use crate::leading_keys::{NumberForm, extract_typed_value};
 use extenddb_core::throttle::ThrottleManager;
+use extenddb_core::types::{KeyType, ScalarAttributeType, TableKeyInfo};
 use serde_json::Value;
 
 /// Convert a `TableDescription` to a `TableThroughput` for throttle registration.
@@ -42,6 +44,9 @@ pub(crate) fn classify_data_operation(operation: &str) -> (bool, bool) {
         _ => (false, false),
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Update throttle buckets after a successful table lifecycle operation.
 ///
@@ -101,18 +106,46 @@ fn extract_throughput_from_response(
 /// Extract the partition key value from a request body for per-partition throttling.
 ///
 /// For item-level operations (`GetItem`, `PutItem`, `DeleteItem`, `UpdateItem`),
-/// extracts the first attribute value from `Key` or `Item` as a string.
-/// Returns `None` for batch, transact, query, scan, and control-plane operations.
-pub(crate) fn extract_partition_value(input: &Value, operation: &str) -> Option<String> {
+/// reads the attribute that `key_info` names as the partition key from `Key`
+/// or `Item`, in the form `dynamodb:LeadingKeys` uses, so `10`, `10.0` and
+/// `1E1` name one partition. Returns `None` for batch, transact, query, scan,
+/// and control-plane operations, when the table or the value is unknown, and
+/// when the key attributes do not match the key schema's names and types, so
+/// the engine's ValidationException answers that request, not a throttle.
+pub(crate) fn extract_partition_value(
+    input: &Value,
+    operation: &str,
+    key_info: Option<&TableKeyInfo>,
+) -> Option<String> {
     let map = match operation {
         "GetItem" | "DeleteItem" | "UpdateItem" => input.get("Key")?,
         "PutItem" => input.get("Item")?,
         _ => return None,
     };
-    // The first key in the map is the partition key (DynamoDB key maps are ordered).
-    let obj = map.as_object()?;
-    let (_, type_val) = obj.iter().next()?;
-    let type_obj = type_val.as_object()?;
-    let (_, val) = type_obj.iter().next()?;
-    Some(val.as_str().unwrap_or_default().to_owned())
+    let key_info = key_info?;
+    let members = map.as_object()?;
+    let schema_matches = key_info.key_schema.iter().all(|e| {
+        let declared = key_info
+            .attribute_definitions
+            .iter()
+            .find(|d| d.attribute_name == e.attribute_name);
+        let tag = match declared.map(|d| d.attribute_type) {
+            Some(ScalarAttributeType::S) => "S",
+            Some(ScalarAttributeType::N) => "N",
+            Some(ScalarAttributeType::B) => "B",
+            None => return false,
+        };
+        members
+            .get(&e.attribute_name)
+            .and_then(Value::as_object)
+            .is_some_and(|v| v.len() == 1 && v.contains_key(tag))
+    });
+    if !schema_matches || (operation != "PutItem" && members.len() != key_info.key_schema.len()) {
+        return None;
+    }
+    let pk = key_info
+        .key_schema
+        .iter()
+        .find(|e| e.key_type == KeyType::Hash)?;
+    extract_typed_value(members.get(&pk.attribute_name)?, NumberForm::Normalized)
 }
