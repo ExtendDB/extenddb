@@ -21,14 +21,15 @@ use crate::import_export_io::{
 use crate::private_fs::{create_private_dir_all, private_new_file_options};
 use crate::serialize_output;
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     CreateTableInput, ExportFormat, ImportStatus, ImportTableDescription, ImportTableInput,
     ImportTableOutput, Item, TableCreationParameters,
 };
 use extenddb_core::validation::number::operations::{ImportRowFault, import_row};
 use extenddb_core::validation::{
-    validate_attribute_name_sizes, validate_item_keys, validate_item_nesting_depth,
-    validate_item_size, validate_key_sizes,
+    validate_attribute_name_sizes, validate_create_table, validate_item_keys,
+    validate_item_nesting_depth, validate_item_size, validate_key_sizes,
 };
 
 /// The `ImportTable` work after the enabled check: create the table from
@@ -42,6 +43,12 @@ pub(super) async fn import_table(
 
     let start_time = epoch_seconds();
     let tcp = &input.table_creation_parameters;
+    let create_input = create_table_input_from_params(tcp);
+
+    // The service refuses parameters CreateTable would refuse before it reads
+    // the source: a bad name with an S3 bucket that does not exist is the
+    // name's refusal (measured 2026-11-02 and 2026-12-04).
+    validate_table_creation_parameters(&create_input, &ctx.limits)?;
 
     // Validate and canonicalize the source path before creating anything. Files
     // are namespaced per account, so a caller can only read beneath its own
@@ -68,8 +75,6 @@ pub(super) async fn import_table(
             ctx.limits.max_import_file_bytes
         )));
     }
-
-    let create_input = create_table_input_from_params(tcp);
 
     let table_desc = ctx
         .storage
@@ -417,9 +422,8 @@ fn create_table_input_from_params(tcp: &TableCreationParameters) -> CreateTableI
         table_throughput_mode: None,
         provisioned_throughput: tcp.provisioned_throughput.clone(),
         // TableCreationParameters has no table-level WarmThroughput, and an
-        // imported index's is cleared the same way: ImportTable does not run
-        // CreateTable's validation, so a value kept here would be stored
-        // unchecked. Imported tables and indexes report the defaults.
+        // imported index's is cleared the same way. Imported tables and
+        // indexes report the defaults.
         global_secondary_indexes: tcp.global_secondary_indexes.clone().map(|gsis| {
             gsis.into_iter()
                 .map(|gsi| extenddb_core::types::GsiInput {
@@ -438,6 +442,31 @@ fn create_table_input_from_params(tcp: &TableCreationParameters) -> CreateTableI
         on_demand_throughput: None,
         warm_throughput: None,
     }
+}
+
+/// CreateTable's checks on the table an import creates, with the answers
+/// ImportTable gives (measured 2026-12-04): a table name of the wrong length
+/// has its own sentence, a member constraint names the member under
+/// `tableCreationParameters`, and the other refusals are CreateTable's.
+fn validate_table_creation_parameters(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    crate::backup_requests::check_length_first_table_name(
+        &input.table_name,
+        "tableCreationParameters.tableName",
+        (limits.min_table_name_length, limits.max_table_name_length),
+    )?;
+    validate_create_table(input, limits).map_err(|e| match e {
+        // shortcut: prefixes every "' at '", one inside a refused value too;
+        // revisit if such a value needs its exact text.
+        DynamoDbError::ValidationException(m) if m.contains(" detected: Value '") => {
+            DynamoDbError::ValidationException(
+                m.replace("' at '", "' at 'tableCreationParameters."),
+            )
+        }
+        other => other,
+    })
 }
 
 async fn wait_for_table_active(
@@ -475,7 +504,7 @@ fn epoch_seconds() -> f64 {
 }
 
 #[cfg(test)]
-mod import_warm_throughput_tests {
+mod import_table_tests {
     use super::*;
 
     /// An imported index's WarmThroughput is not stored, as the table's is
@@ -507,5 +536,66 @@ mod import_warm_throughput_tests {
         assert_eq!(gsis[0].index_name, "gsi");
         assert_eq!(gsis[0].warm_throughput, None);
         assert!(gsis[0].provisioned_throughput.is_some());
+    }
+
+    fn checked(tcp: serde_json::Value) -> Result<(), DynamoDbError> {
+        let tcp: TableCreationParameters = serde_json::from_value(tcp).expect("parameters");
+        validate_table_creation_parameters(
+            &create_table_input_from_params(&tcp),
+            &LimitsConfig::default(),
+        )
+    }
+
+    fn refusal(tcp: serde_json::Value) -> String {
+        match checked(tcp) {
+            Err(DynamoDbError::ValidationException(m)) => m,
+            other => panic!("expected ValidationException, got {other:?}"),
+        }
+    }
+
+    /// The answers of ImportTable, measured on 2026-12-04.
+    #[test]
+    fn the_creation_parameters_get_create_tables_checks_in_import_words() {
+        let on_demand = |name: &str, gsis: serde_json::Value| {
+            serde_json::json!({
+                "TableName": name,
+                "AttributeDefinitions": [
+                    { "AttributeName": "pk", "AttributeType": "S" },
+                    { "AttributeName": "g", "AttributeType": "S" }
+                ],
+                "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+                "BillingMode": "PAY_PER_REQUEST",
+                "GlobalSecondaryIndexes": gsis
+            })
+        };
+        let index = |name: &str| {
+            serde_json::json!({
+                "IndexName": name,
+                "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+                "Projection": { "ProjectionType": "ALL" }
+            })
+        };
+        let length = "TableName must be at least 3 characters long and at most 255 \
+                      characters long";
+        for name in [String::new(), "ab".to_owned(), "a".repeat(256)] {
+            assert_eq!(
+                refusal(on_demand(&name, serde_json::json!([index("gsi1")]))),
+                length
+            );
+        }
+        assert_eq!(
+            refusal(on_demand("ok-table", serde_json::json!([index("ab")]))),
+            "1 validation error detected: Value 'ab' at \
+             'tableCreationParameters.globalSecondaryIndexes.1.member.indexName' failed to \
+             satisfy constraint: Member must have length greater than or equal to 3"
+        );
+        assert_eq!(
+            refusal(on_demand(
+                "ok-table",
+                serde_json::json!([index("gsi1"), index("gsi1")])
+            )),
+            "One or more parameter values were invalid: Duplicate index name: gsi1"
+        );
+        assert!(checked(on_demand("ok-table", serde_json::json!([index("gsi1")]))).is_ok());
     }
 }
