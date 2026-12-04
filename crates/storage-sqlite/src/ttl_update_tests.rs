@@ -7,7 +7,7 @@
 
 use extenddb_core::types::TimeToLiveStatus;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{MetadataEngine, TableEngine};
+use extenddb_storage::MetadataEngine;
 use serde_json::json;
 
 use crate::restore_job_tests::{ACCOUNT, engine};
