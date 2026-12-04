@@ -1068,10 +1068,22 @@ impl MetadataEngine for CassandraEngine {
                     "update_ttl_recheck",
                 )
                 .await?;
-                return if row.is_some() {
-                    Err(StorageError::TableNotActive(table_name))
-                } else {
-                    Err(StorageError::TableNotFound(table_name))
+                // An ACTIVE table that refused the write has a TTL state the
+                // request was not checked against: the engine checks it again.
+                return match row {
+                    None => Err(StorageError::TableNotFound(table_name)),
+                    Some(row) => {
+                        let status: String = crate::cassandra_util::get_column(
+                            &row,
+                            "table_status",
+                            "update_ttl_recheck",
+                        )?;
+                        if status == "ACTIVE" {
+                            Err(StorageError::ConditionFailed(None))
+                        } else {
+                            Err(StorageError::TableNotActive(table_name))
+                        }
+                    }
                 };
             }
             // The lifecycle change is durable; the issuing host must not keep

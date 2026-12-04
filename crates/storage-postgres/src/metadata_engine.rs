@@ -237,12 +237,14 @@ impl MetadataEngine for PostgresEngine {
 
             let result = sqlx::query(
                 "UPDATE tables SET ttl_attribute = $1, ttl_index_ready = $4 \
-                 WHERE account_id = $2 AND table_name = $3 AND table_status = 'ACTIVE'",
+                 WHERE account_id = $2 AND table_name = $3 AND table_status = 'ACTIVE' \
+                 AND (ttl_attribute IS NULL) = $5",
             )
             .bind(ttl_val)
             .bind(&account_id)
             .bind(&table_name)
             .bind(index_ready)
+            .bind(enabled)
             .execute(&self.pool)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -259,6 +261,7 @@ impl MetadataEngine for PostgresEngine {
 
                 return match exists {
                     None => Err(StorageError::TableNotFound(table_name)),
+                    Some((status,)) if status == "ACTIVE" => Err(StorageError::ConditionFailed(None)),
                     Some(_) => Err(StorageError::TableNotActive(table_name)),
                 };
             }

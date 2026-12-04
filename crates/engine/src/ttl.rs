@@ -116,7 +116,8 @@ pub async fn handle_update_time_to_live(
         None
     };
 
-    ctx.storage
+    match ctx
+        .storage
         .update_ttl(
             &ctx.account_id,
             &input.table_name,
@@ -124,7 +125,28 @@ pub async fn handle_update_time_to_live(
             input.time_to_live_specification.enabled,
         )
         .await
-        .map_err(storage_to_dynamo)?;
+    {
+        Ok(()) => {}
+        // Another request changed the TTL state after the check above. Answer
+        // as if this request had arrived second.
+        Err(StorageError::ConditionFailed(_)) => {
+            let now = ctx
+                .storage
+                .describe_ttl(&ctx.account_id, &input.table_name)
+                .await
+                .map_err(storage_to_dynamo)?;
+            check_ttl_transition(
+                now.time_to_live_status,
+                input.time_to_live_specification.enabled,
+            )?;
+            return Err(DynamoDbError::ValidationException(
+                "Time to live is being updated for this table. Retry the request once the \
+                 current change completes."
+                    .to_owned(),
+            ));
+        }
+        Err(e) => return Err(storage_to_dynamo(e)),
+    }
 
     if input.time_to_live_specification.enabled {
         // Backends that report ENABLING (Cassandra, PostgreSQL) get the
