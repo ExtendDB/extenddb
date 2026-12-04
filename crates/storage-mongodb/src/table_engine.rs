@@ -712,15 +712,27 @@ impl MongoEngine {
             )));
         }
 
-        // Mark as DELETING
+        // Mark as DELETING. Matched by table_id too: if another DeleteTable
+        // removed the table read above and a CreateTable reused the name, this
+        // call must not mark (and so strand) the new table. The table it read
+        // is already gone, so it answers as the concurrent deletes do.
         let tables_coll = self.catalog_db.collection::<Document>("tables");
-        tables_coll
+        let marked = tables_coll
             .update_one(
-                doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
+                doc! {
+                    "_id": { "account_id": account_id, "table_name": &input.table_name },
+                    "table_id": &desc.table_id,
+                },
                 doc! { "$set": { "table_status": "DELETING" } },
             )
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if marked.matched_count == 0 {
+            return Ok(TableDescription {
+                table_status: TableStatus::Deleting,
+                ..desc
+            });
+        }
 
         // Drop the data collection
         let coll_name = data_collection_name(&desc.table_id);
@@ -736,15 +748,6 @@ impl MongoEngine {
         self.drop_index_collections_for_table(&desc.table_id)
             .await?;
 
-        // Tags are keyed by the table ARN rather than table_id. Remove them
-        // before deleting the table metadata so a table recreated with the
-        // same name cannot inherit the previous table's tags.
-        self.catalog_db
-            .collection::<Document>("tags")
-            .delete_many(doc! { "resource_arn": &desc.table_arn })
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
         self.gsi_cache_invalidate(&desc.table_id);
 
         // Delete stream_shards, stream_records, and their sequence counters
@@ -753,18 +756,97 @@ impl MongoEngine {
         // table's stream history. RFC-0003 §8.2 (table-name reuse).
         self.cleanup_stream_state_for_table(&desc.table_id).await?;
 
-        // Delete the table metadata
-        tables_coll
-            .delete_one(
-                doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
-            )
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // Tags are keyed by the table ARN rather than table_id, so a table
+        // recreated with the same name would inherit any left behind. They
+        // go in one transaction with the table metadata, so authorization's
+        // `aws:ResourceTag` reads still see them while the table reads
+        // DELETING (#604). ListTagsOfResource is unaffected: its existence
+        // check refuses a table that is not ACTIVE. Nothing on MongoDB
+        // finishes a DeleteTable that stops before this step: the document,
+        // the tags and any collection not yet dropped stay until a client
+        // sends DeleteTable again, and until then a CreateTable into the
+        // name hits the document's `_id` and answers ResourceInUseException.
+        self.delete_tags_and_table_doc(
+            account_id,
+            &input.table_name,
+            &desc.table_id,
+            &desc.table_arn,
+        )
+        .await?;
 
         Ok(TableDescription {
             table_status: TableStatus::Deleting,
             ..desc
         })
+    }
+
+    /// DeleteTable's last step: the table's tags and its catalog document,
+    /// removed in one session transaction. A transaction that lost a write
+    /// conflict is re-run. The document is matched by this table's id and
+    /// DELETING status, not by name alone: a re-run that lands after another
+    /// DeleteTable finished and a CreateTable reused the name must not delete
+    /// the new table or its tags, which share the ARN. When no document
+    /// matches, another DeleteTable already removed it and its tags.
+    async fn delete_tags_and_table_doc(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+        table_arn: &str,
+    ) -> Result<(), StorageError> {
+        use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
+        let internal = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
+        let tags = self.catalog_db.collection::<Document>("tags");
+        let tables = self.catalog_db.collection::<Document>("tables");
+        let mut session = self.client.start_session().await.map_err(internal)?;
+        let tx_options = self.write_transaction_options();
+        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+            session
+                .start_transaction()
+                .with_options(tx_options.clone())
+                .await
+                .map_err(internal)?;
+            let body: Result<bool, TxErr> = async {
+                let removed = tables
+                    .delete_one(doc! {
+                        "_id": { "account_id": account_id, "table_name": table_name },
+                        "table_id": table_id,
+                        "table_status": "DELETING",
+                    })
+                    .session(&mut session)
+                    .await?;
+                if removed.deleted_count == 0 {
+                    return Ok(false);
+                }
+                tags.delete_many(doc! { "resource_arn": table_arn })
+                    .session(&mut session)
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            match body {
+                Ok(false) => {
+                    let _ = session.abort_transaction().await;
+                    return Ok(());
+                }
+                Ok(true) => match self.commit_write_transaction(&mut session, None).await? {
+                    CommitOutcome::Committed => return Ok(()),
+                    CommitOutcome::RerunBody(_) => backoff_sleep(attempt).await,
+                },
+                Err(TxErr::Transient(_)) => {
+                    let _ = session.abort_transaction().await;
+                    backoff_sleep(attempt).await;
+                }
+                Err(TxErr::Fatal(e)) => {
+                    let _ = session.abort_transaction().await;
+                    return Err(e);
+                }
+            }
+        }
+        Err(StorageError::Internal(format!(
+            "DeleteTable of {table_name} did not commit after {TRANSIENT_RETRY_ATTEMPTS} \
+             conflicting attempts"
+        )))
     }
 
     pub(crate) async fn describe_table_impl(
