@@ -26,6 +26,7 @@ use extenddb_core::types::{
     ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails, SseDescription,
     StreamSpecification, TableDescription, TableStatus,
 };
+use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::{
     BackupKey, BackupRow, BackupStatus, DeleteStart, is_backup_not_found,
 };
@@ -50,7 +51,7 @@ pub use store_identity::{STORE_IDENTITY_KEY, StoreIdentityFile, StoreProblem};
 
 use crate::backup_requests::{
     canonical_backup_arn, check_backup_arn, create_backup_table_name, required_str,
-    storage_err_to_dynamo, validate_name_member,
+    storage_err_to_dynamo,
 };
 use crate::{OperationContext, serialize_output};
 
@@ -323,7 +324,7 @@ where
         + 'static,
 {
     let desc = match probe {
-        Ok(desc) if desc.table_status == TableStatus::Active => desc,
+        Ok(desc) if desc.table_status.serves() => desc,
         Ok(_) => {
             return Err(create_backup_storage_err_to_dynamo(
                 StorageError::TableNotActive(table_name.to_owned()),
@@ -1055,26 +1056,14 @@ fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), Dyna
         return Err(overrides::throughput_required(None, overrides.billing_mode));
     }
 
-    if let Some(throughput) = &overrides.provisioned_throughput {
-        let prefix = "provisionedThroughputOverride";
-        let below_one: Vec<(String, String)> = [
-            (throughput.write_capacity_units, "writeCapacityUnits"),
-            (throughput.read_capacity_units, "readCapacityUnits"),
-        ]
-        .into_iter()
-        .filter(|&(units, _)| units < 1)
-        .map(|(units, member)| (units.to_string(), format!("{prefix}.{member}")))
-        .collect();
-        if !below_one.is_empty() {
-            let constraint = "Member must have value greater than or equal to 1";
-            let faults: Vec<_> = below_one
-                .iter()
-                .map(|(value, path)| (value.as_str(), path.as_str(), constraint))
-                .collect();
-            return Err(DynamoDbError::ValidationException(
-                extenddb_core::error::validation_errors(&faults),
-            ));
-        }
+    if let Some(throughput) = &overrides.provisioned_throughput
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            throughput.read_capacity_units,
+            throughput.write_capacity_units,
+            "provisionedThroughputOverride",
+        )
+    {
+        return Err(e);
     }
     Ok(())
 }

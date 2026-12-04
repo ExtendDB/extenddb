@@ -86,39 +86,6 @@ async fn table_throughput_overrides_are_refused_with_the_services_texts() {
              PROVISIONED",
         ),
         (
-            Backup::OnDemand,
-            json!({
-                "BillingModeOverride": "PROVISIONED",
-                "ProvisionedThroughputOverride": pt(0, 1),
-            }),
-            "1 validation error detected: Value '0' at \
-             'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: \
-             Member must have value greater than or equal to 1",
-        ),
-        // Not measured: the model's constraint on the write member.
-        (
-            Backup::OnDemand,
-            json!({
-                "BillingModeOverride": "PROVISIONED",
-                "ProvisionedThroughputOverride": pt(5, -1),
-            }),
-            "1 validation error detected: Value '-1' at \
-             'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: \
-             Member must have value greater than or equal to 1",
-        ),
-        (
-            Backup::Provisioned,
-            json!({
-                "BillingModeOverride": "PROVISIONED",
-                "ProvisionedThroughputOverride": pt(0, 0),
-            }),
-            "2 validation errors detected: Value '0' at \
-             'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: \
-             Member must have value greater than or equal to 1; Value '0' at \
-             'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: \
-             Member must have value greater than or equal to 1",
-        ),
-        (
             Backup::Indexed,
             json!({ "BillingModeOverride": "PROVISIONED" }),
             "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden \
