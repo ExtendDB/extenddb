@@ -1,10 +1,12 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
+mod key_size;
 pub mod number;
 pub mod restorable_item;
 pub mod vector_item;
 pub mod warm_throughput;
 
+pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
@@ -75,33 +77,73 @@ pub fn validate_table_name_chars(name: &str) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
-/// Validate an index name per `DynamoDB` rules: 3–255 chars, `[a-zA-Z0-9_.-]+`.
+/// The service model's constraints on a name member, `min` to `max`
+/// characters of the table-name alphabet, with the service's texts, the
+/// length clause first. DynamoDB lists the two clauses of an index name in
+/// either order.
 ///
-/// Same character rules as table names. Defense-in-depth: prevents SQL injection
-/// via index names that are interpolated into DDL identifiers in storage-postgres.
+/// The length is counted in characters (Unicode scalar values). DynamoDB
+/// counts an index name this way: it refuses two U+1F600 as shorter than 3
+/// and accepts the length of 128 of them (measured in us-east-1 on
+/// 2026-11-14).
+///
+/// An empty value is outside the pattern, which needs one character.
+/// DynamoDB answers an empty index name, `BackupName` or `TableName` with
+/// the length clause and the pattern clause (measured in us-east-1 on
+/// 2026-11-18 and 2026-11-20).
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` if the name is too short, too long, or contains
-/// invalid characters.
-pub fn validate_index_name(name: &str) -> Result<(), DynamoDbError> {
-    if name.len() < 3 || name.len() > 255 {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{name}' at 'indexName' failed to satisfy constraint: \
-             Member must have length greater than or equal to 3 and less than or equal to 255"
-        )));
+/// `ValidationException` with one clause per failed constraint.
+pub fn validate_name_member(
+    value: &str,
+    path: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
+    let length = value.chars().count();
+    let too_short = format!("Member must have length greater than or equal to {min}");
+    let too_long = format!("Member must have length less than or equal to {max}");
+    let mut failed = Vec::new();
+    if length < min {
+        failed.push((value, path, too_short.as_str()));
+    } else if length > max {
+        failed.push((value, path, too_long.as_str()));
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
-    {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{name}' at 'indexName' failed to satisfy constraint: \
-             Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
-        )));
+    if value.is_empty() || validate_table_name_chars(value).is_err() {
+        failed.push((
+            value,
+            path,
+            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ));
     }
-    Ok(())
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        crate::error::validation_errors(&failed),
+    ))
 }
+
+/// Validate an index name: 3 to 255 characters of `[a-zA-Z0-9_.-]`. Each
+/// failed constraint is reported at `location`, the member path of the name
+/// (`globalSecondaryIndexes.<n>.member.indexName`, 1-based), as DynamoDB
+/// reports it for the GSI, LSI and vector index members of CreateTable and
+/// UpdateTable (measured in us-east-1 on 2026-11-06, 2026-11-14 and
+/// 2026-11-18).
+///
+/// Defense-in-depth: prevents SQL injection via index names that are
+/// interpolated into DDL identifiers in storage-postgres. A name that passes
+/// is ASCII, so its length in bytes is its length in characters.
+///
+/// # Errors
+///
+/// `ValidationException` from [`validate_name_member`].
+pub fn validate_index_name(name: &str, location: &str) -> Result<(), DynamoDbError> {
+    validate_name_member(name, location, (3, 255))
+}
+
+#[cfg(test)]
+mod index_name_tests;
 
 /// Validate a `CreateTable` request.
 ///
@@ -119,7 +161,6 @@ pub fn validate_create_table(
     validate_attribute_definitions(input)?;
     validate_provisioned_throughput(input)?;
     validate_gsi_provisioned_throughput(input)?;
-    validate_gsi_throughput_minimum(input)?;
     validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
@@ -180,10 +221,74 @@ pub fn validate_projected_attribute_total(projected: usize) -> Result<(), Dynamo
     Ok(())
 }
 
-/// Refuse a GSI throughput below 1 read or write unit, when one is given.
-/// Used by CreateTable for a PROVISIONED table and by UpdateTable's GSI
-/// creation. A PROVISIONED GSI given no throughput is accepted here, as
-/// before; the service's exact text for this case was not captured.
+/// The constraint the service names for a capacity figure below 1.
+const AT_LEAST_ONE: &str = "Member must have value greater than or equal to 1";
+
+/// Add a `(value, member path)` fault for each capacity figure below 1,
+/// `writeCapacityUnits` first, as the service lists them. `prefix` is the
+/// request path to the `ProvisionedThroughput`.
+fn below_minimum_faults(
+    read_capacity_units: i64,
+    write_capacity_units: i64,
+    prefix: &str,
+    faults: &mut Vec<(String, String)>,
+) {
+    for (value, unit) in [
+        (write_capacity_units, "writeCapacityUnits"),
+        (read_capacity_units, "readCapacityUnits"),
+    ] {
+        if value < 1 {
+            faults.push((value.to_string(), format!("{prefix}.{unit}")));
+        }
+    }
+}
+
+/// One `ValidationException` naming the faults, or `None` when there is
+/// none. The service names and counts the first 10 only (measured 2026-12-02
+/// with 20 and 21 indexes below 1).
+fn below_minimum_error(faults: &[(String, String)]) -> Option<DynamoDbError> {
+    if faults.is_empty() {
+        return None;
+    }
+    let clauses: Vec<(&str, &str, &str)> = faults
+        .iter()
+        .take(10)
+        .map(|(value, path)| (value.as_str(), path.as_str(), AT_LEAST_ONE))
+        .collect();
+    Some(DynamoDbError::ValidationException(
+        crate::error::validation_errors(&clauses),
+    ))
+}
+
+/// DynamoDB's `ValidationException` for a `ReadCapacityUnits` or
+/// `WriteCapacityUnits` below 1, or `None` when both are at least 1.
+///
+/// `prefix` is the request path to the `ProvisionedThroughput`, such as
+/// `"provisionedThroughput"` for UpdateTable or
+/// `"provisionedThroughputOverride"` for RestoreTableFromBackup. The service
+/// writes one constraint clause per member below 1, `writeCapacityUnits`
+/// first, and counts them in the lead sentence.
+pub fn provisioned_below_minimum_error(
+    read_capacity_units: i64,
+    write_capacity_units: i64,
+    prefix: &str,
+) -> Option<DynamoDbError> {
+    let mut faults = Vec::new();
+    below_minimum_faults(
+        read_capacity_units,
+        write_capacity_units,
+        prefix,
+        &mut faults,
+    );
+    below_minimum_error(&faults)
+}
+
+/// Refuse an `UpdateTable` GSI `Create` throughput below 1 read or write
+/// unit, naming the index. This keeps ExtendDB's older text; the service
+/// names `globalSecondaryIndexUpdates.<n>.member.create.provisionedThroughput`
+/// members. `CreateTable` names each index member in
+/// [`validate_provisioned_throughput`]. A GSI given no throughput is accepted,
+/// as before.
 ///
 /// # Errors
 ///
@@ -202,19 +307,6 @@ pub fn validate_index_throughput_minimum(
         }
         _ => Ok(()),
     }
-}
-
-/// [`validate_index_throughput_minimum`] for every GSI of a PROVISIONED
-/// table. A PAY_PER_REQUEST table's GSIs may carry no throughput at all,
-/// which [`validate_gsi_provisioned_throughput`] checks.
-fn validate_gsi_throughput_minimum(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    if input.billing_mode.unwrap_or(BillingMode::Provisioned) == BillingMode::PayPerRequest {
-        return Ok(());
-    }
-    for gsi in input.global_secondary_indexes.iter().flatten() {
-        validate_index_throughput_minimum(&gsi.index_name, gsi.provisioned_throughput.as_ref())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -441,7 +533,7 @@ fn validate_one_vector_index(
              Member must not be null"
         )));
     }
-    validate_index_name(&vi.index_name)?;
+    validate_index_name(&vi.index_name, &format!("{member_path}.indexName"))?;
     validate_search_schema_shape(vi.search_schema.as_deref())?;
     // The two bounds are reported by DIFFERENT layers with different messages.
     // Dimensions below 1 never reaches the semantic check on the service: the
@@ -581,7 +673,13 @@ pub fn validate_vector_index_updates(
             validate_vector_index_attribute_definitions(create, attribute_definitions)?;
         }
         if let Some(delete) = update.delete.as_ref() {
-            validate_index_name(&delete.index_name)?;
+            validate_index_name(
+                &delete.index_name,
+                &format!(
+                    "vectorIndexUpdates.{}.member.delete.indexName",
+                    position + 1
+                ),
+            )?;
         }
     }
     // One online index action per call, enforced with the online-index
@@ -816,8 +914,11 @@ fn validate_gsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbErro
     let Some(gsis) = &input.global_secondary_indexes else {
         return Ok(());
     };
-    for gsi in gsis {
-        validate_index_name(&gsi.index_name)?;
+    for (position, gsi) in gsis.iter().enumerate() {
+        validate_index_name(
+            &gsi.index_name,
+            &format!("globalSecondaryIndexes.{}.member.indexName", position + 1),
+        )?;
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: No defined key schema for index: {}",
@@ -842,8 +943,11 @@ fn validate_lsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbErro
         return Ok(());
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
-    for lsi in lsis {
-        validate_index_name(&lsi.index_name)?;
+    for (position, lsi) in lsis.iter().enumerate() {
+        validate_index_name(
+            &lsi.index_name,
+            &format!("localSecondaryIndexes.{}.member.indexName", position + 1),
+        )?;
         match lsi.key_schema.as_slice() {
             [hash, range] => {
                 if hash.key_type != KeyType::Hash {
@@ -994,7 +1098,9 @@ fn format_attr_defs(defs: &[AttributeDefinition]) -> String {
         .join(", ")
 }
 
-/// Validate table-level throughput against the effective billing mode.
+/// Validate table-level throughput against the effective billing mode. On a
+/// PROVISIONED table that has a `ProvisionedThroughput`, also refuse a figure
+/// below 1 of any GSI.
 ///
 /// # Errors
 ///
@@ -1010,10 +1116,31 @@ pub fn validate_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
                     "No provisioned throughput specified for the table".to_owned(),
                 ));
             };
-            if pt.read_capacity_units < 1 || pt.write_capacity_units < 1 {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to 1 for table".to_owned(),
-                ));
+            // The service names the capacity figures below 1 in one message:
+            // the GSIs in position order, then the table (measured 2026-12-02,
+            // us-east-1).
+            let mut faults = Vec::new();
+            for (i, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
+                if let Some(t) = &gsi.provisioned_throughput {
+                    below_minimum_faults(
+                        t.read_capacity_units,
+                        t.write_capacity_units,
+                        &format!(
+                            "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                            i + 1
+                        ),
+                        &mut faults,
+                    );
+                }
+            }
+            below_minimum_faults(
+                pt.read_capacity_units,
+                pt.write_capacity_units,
+                "provisionedThroughput",
+                &mut faults,
+            );
+            if let Some(e) = below_minimum_error(&faults) {
+                return Err(e);
             }
         }
         BillingMode::PayPerRequest => {
@@ -2160,39 +2287,18 @@ fn check_key_size(
     value: &AttributeValue,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let size = key_value_byte_size(value);
+    let size = key_size::key_value_byte_size(value);
     let max_size = match ks.key_type {
         KeyType::Hash => limits.max_partition_key_size_bytes,
         KeyType::Range => limits.max_sort_key_size_bytes,
     };
     if size > max_size {
-        let msg = match ks.key_type {
-            KeyType::Hash => format!(
-                "One or more parameter values were invalid: \
-                 Size of hashkey has exceeded the maximum size limit of{max_size} bytes"
-            ),
-            KeyType::Range => format!(
-                "One or more parameter values were invalid: \
-                 Aggregated size of all range keys has exceeded the size limit of {max_size} bytes"
-            ),
-        };
-        return Err(DynamoDbError::ValidationException(msg));
+        return Err(match ks.key_type {
+            KeyType::Hash => key_size::hash_key_too_large(max_size),
+            KeyType::Range => key_size::range_keys_too_large(max_size),
+        });
     }
     Ok(())
-}
-
-/// Get the byte size of a key attribute value.
-///
-/// For `N` keys this uses the digit-string length. Amazon DynamoDB caps a
-/// number at 38 significant digits, so the string length is always far below
-/// the key-size limit and the proxy is exact for the rejection decision.
-fn key_value_byte_size(value: &AttributeValue) -> usize {
-    match value {
-        AttributeValue::S(s) => s.len(),
-        AttributeValue::N(n) => n.len(),
-        AttributeValue::B(b) => b.len(),
-        _ => 0,
-    }
 }
 
 /// Validate that an item does not exceed the maximum allowed size.
@@ -3313,13 +3419,236 @@ mod tests {
     #[test]
     fn gsi_throughput_below_one_is_rejected_on_provisioned() {
         let limits = LimitsConfig::default();
-        for pt in [(0, 0), (0, 5), (5, 0), (-1, 5), (5, -1)] {
-            let err = validate_create_table(&provisioned_with_gsi(Some(pt)), &limits).unwrap_err();
+        // Literal oracle strings (not rebuilt by the production algorithm), so
+        // a wrong order, noun, prefix or value echo would fail here.
+        let both = "2 validation errors detected: Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1; Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let read0 = "1 validation error detected: Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let write0 = "1 validation error detected: Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let read_neg = "1 validation error detected: Value '-1' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let write_neg = "1 validation error detected: Value '-1' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        for ((read, write), expected) in [
+            ((0, 0), both),
+            ((0, 5), read0),
+            ((5, 0), write0),
+            ((-1, 5), read_neg),
+            ((5, -1), write_neg),
+        ] {
+            let err = validate_create_table(&provisioned_with_gsi(Some((read, write))), &limits)
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected, "{:?}", (read, write));
+        }
+    }
+
+    #[test]
+    fn table_throughput_below_one_is_rejected_on_provisioned() {
+        let limits = LimitsConfig::default();
+        let provisioned = |read: i64, write: i64| {
+            let mut input = base_input(
+                vec![make_ks("pk", KeyType::Hash)],
+                vec![make_ad("pk", ScalarAttributeType::S)],
+            );
+            input.billing_mode = Some(BillingMode::Provisioned);
+            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+                read_capacity_units: read,
+                write_capacity_units: write,
+            });
+            input
+        };
+        // Both members below 1: two clauses, writeCapacityUnits first.
+        assert_eq!(
+            validate_create_table(&provisioned(0, 0), &limits)
+                .unwrap_err()
+                .to_string(),
+            "2 validation errors detected: Value '0' at \
+             'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1; Value '0' at \
+             'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        );
+        assert_eq!(
+            validate_create_table(&provisioned(0, 5), &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '0' at 'provisionedThroughput.readCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert_eq!(
+            validate_create_table(&provisioned(5, 0), &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '0' at 'provisionedThroughput.writeCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert_eq!(
+            validate_create_table(&provisioned(-1, 5), &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '-1' at 'provisionedThroughput.readCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert!(validate_create_table(&provisioned(1, 1), &limits).is_ok());
+    }
+
+    #[test]
+    fn gsi_throughput_below_one_names_the_offending_index_position() {
+        let limits = LimitsConfig::default();
+        // First GSI valid, second below 1: the error names index 2.
+        let mut input = provisioned_with_gsi(Some((3, 4)));
+        let good = input.global_secondary_indexes.as_ref().unwrap()[0].clone();
+        let mut bad = good.clone();
+        bad.index_name = "second-gsi".to_owned();
+        bad.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+            read_capacity_units: 5,
+            write_capacity_units: 0,
+        });
+        input.global_secondary_indexes = Some(vec![good, bad]);
+        assert_eq!(
+            validate_create_table(&input, &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '0' at \
+             'globalSecondaryIndexes.2.member.provisionedThroughput.writeCapacityUnits' failed to \
+             satisfy constraint: Member must have value greater than or equal to 1"
+        );
+    }
+
+    /// The table's throughput and each GSI's, and DynamoDB's answer to the
+    /// CreateTable (us-east-1, 2026-12-02, each request sent twice; one
+    /// request id each): every figure below 1 in one message, the GSIs in
+    /// position order, then the table.
+    #[test]
+    fn every_throughput_below_one_is_named_in_one_message() {
+        let limits = LimitsConfig::default();
+        type Figures<'a> = ((i64, i64), &'a [(i64, i64)], &'a str);
+        let cases: [Figures; 6] = [
+            // 8LST1QDV5DUS7669HMA9TVQ3TRVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 5),
+                &[(5, 0)],
+                "2 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // C84JLKS4M0I79F6DQOE84TTU0NVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                &[(0, 5), (5, 0)],
+                "2 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // FUGVSA9J2LHIGPA6NTJH3MB20FVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                &[(0, 0), (0, 7)],
+                "3 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // ECJ6QNC017E7A6PSFNQPGG814VVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 1),
+                &[(1, 1), (0, 7)],
+                "2 validation errors detected: Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // DV6G086VOTKH19S6S1F2008EM3VV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 0),
+                &[(0, 0)],
+                "4 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // NOB1NS2I4DAS9SJAFI756Q7V47VV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                &[(1, 1), (1, 1), (0, -1)],
+                "2 validation errors detected: Value '-1' at 'globalSecondaryIndexes.3.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+        ];
+        for ((read, write), gsis, expected) in cases {
+            let mut input = provisioned_with_gsi(None);
+            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+                read_capacity_units: read,
+                write_capacity_units: write,
+            });
+            let template = input.global_secondary_indexes.take().unwrap().remove(0);
+            input.global_secondary_indexes = Some(
+                gsis.iter()
+                    .enumerate()
+                    .map(|(i, &(r, w))| GsiInput {
+                        index_name: format!("gsi{}", i + 1),
+                        provisioned_throughput: Some(crate::types::ProvisionedThroughput {
+                            read_capacity_units: r,
+                            write_capacity_units: w,
+                        }),
+                        ..template.clone()
+                    })
+                    .collect(),
+            );
             assert_eq!(
-                err.to_string(),
-                "One or more parameter values were invalid: ReadCapacityUnits and \
-                 WriteCapacityUnits must both be greater than or equal to 1 for index: my-gsi",
-                "{pt:?}"
+                validate_create_table(&input, &limits)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "table {:?}, GSIs {gsis:?}",
+                (read, write)
+            );
+        }
+    }
+
+    /// With more than 10 figures below 1 the service names and counts the
+    /// first 10 (us-east-1, 2026-12-02, each request sent twice; one request
+    /// id each).
+    #[test]
+    fn at_most_ten_throughput_faults_are_named() {
+        let limits = LimitsConfig::default();
+        type Case<'a> = ((i64, i64), (i64, i64), usize, &'a str);
+        let cases: [Case; 2] = [
+            // 304SUTC21FJ84B055SFDRQ81F3VV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                (0, 0),
+                20,
+                "10 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.4.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.4.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.5.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.5.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // 1JER8L1TAQBLBJ6NP2AP6HOAEVVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 1),
+                (0, 1),
+                21,
+                "10 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.4.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.5.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.6.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.7.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.8.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.9.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.10.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+        ];
+        for ((read, write), (gsi_read, gsi_write), count, expected) in cases {
+            let mut input = provisioned_with_gsi(None);
+            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+                read_capacity_units: read,
+                write_capacity_units: write,
+            });
+            let template = input.global_secondary_indexes.take().unwrap().remove(0);
+            input.global_secondary_indexes = Some(
+                (1..=count)
+                    .map(|i| GsiInput {
+                        index_name: format!("gsi{i}"),
+                        provisioned_throughput: Some(crate::types::ProvisionedThroughput {
+                            read_capacity_units: gsi_read,
+                            write_capacity_units: gsi_write,
+                        }),
+                        ..template.clone()
+                    })
+                    .collect(),
+            );
+            assert_eq!(
+                validate_create_table(&input, &limits)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "{count} GSIs"
             );
         }
     }
@@ -3331,6 +3660,47 @@ mod tests {
         // Accepted as before; RestoreTableFromBackup gives such an index the
         // table's throughput.
         assert!(validate_create_table(&provisioned_with_gsi(None), &limits).is_ok());
+    }
+
+    #[test]
+    fn provisioned_below_minimum_error_matches_the_service() {
+        // One member below 1: a single clause naming that member.
+        assert_eq!(
+            provisioned_below_minimum_error(5, 0, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "1 validation error detected: Value '0' at 'provisionedThroughput.writeCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert_eq!(
+            provisioned_below_minimum_error(-1, 5, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "1 validation error detected: Value '-1' at 'provisionedThroughput.readCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        // Both below 1: two clauses, writeCapacityUnits first, plural lead.
+        assert_eq!(
+            provisioned_below_minimum_error(0, 0, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "2 validation errors detected: Value '0' at \
+             'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1; Value '0' at \
+             'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        );
+        // Both at least 1: no error.
+        assert!(provisioned_below_minimum_error(1, 1, "provisionedThroughput").is_none());
+        // Extreme i64 echoes verbatim (Long member), not a float.
+        assert_eq!(
+            provisioned_below_minimum_error(i64::MIN, 5, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "1 validation error detected: Value '-9223372036854775808' at \
+             'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        );
     }
 
     #[test]

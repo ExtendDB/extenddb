@@ -49,6 +49,12 @@ const GATE: i64 = 0x5374_4f72;
 /// A page size larger than any test writes.
 const PAGE: i64 = 1_000;
 
+/// The least time a read waits for another transaction's numbering of its
+/// shard before it reads the shard: `NUMBER_WAIT` (1 s) less `NUMBER_PAUSE`
+/// (16 ms), both in `src/stream_engine.rs`. The read stops once its next
+/// pause would pass the deadline. Change this with those constants.
+const READ_GIVES_UP: Duration = Duration::from_millis(1_000 - 16);
+
 struct Scratch {
     engine: PostgresEngine,
     db: PgPool,
@@ -771,6 +777,17 @@ async fn the_worker_numbers_unread_shards_and_skips_a_locked_one() {
 /// another transaction numbers must succeed and return what that numbering
 /// commits. The read waits for the numbering with no connection held, and its
 /// own numbering transaction is READ COMMITTED whatever the default.
+///
+/// The read waits for the numbering for a bounded time, [`READ_GIVES_UP`] at
+/// least. A read may return no record only when it waited that long and the
+/// numbering finished after that wait ran out, and then the next read returns
+/// the numbered record. The test does not control how long the server takes
+/// to commit the numbering once the gate opens.
+///
+/// "Finished" is when this client saw the commit acknowledged, not when the
+/// server committed, so a stall between the two can hide a read that ignored
+/// the commit. A commit in the last pause before the engine gives up also
+/// counts as late. Both gaps make the test more lenient, never stricter.
 #[tokio::test]
 async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
     let test = "a_read_during_a_numbering_succeeds_under_repeatable_read";
@@ -790,7 +807,10 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
     s.put(&key_info, "p", "1", "held").await;
     let (mut gate, gate_pid) = close_gate(&s).await;
 
-    let numbering = s.engine.number_pending_stream_records_for_tests();
+    let numbering = async {
+        let numbered = s.engine.number_pending_stream_records_for_tests().await;
+        (numbered, std::time::Instant::now())
+    };
     let read = async {
         wait_until_blocked_by(&s.db, gate_pid, "advisory").await?;
         let started = std::time::Instant::now();
@@ -798,7 +818,7 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
             .engine
             .get_stream_records(ACCOUNT, &arn, &shard, None, PAGE)
             .await;
-        Ok::<_, String>((read, started.elapsed()))
+        Ok::<_, String>((read, started, started.elapsed()))
     };
     let release = async {
         let parked = wait_until_blocked_by(&s.db, gate_pid, "advisory").await;
@@ -807,22 +827,46 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
         open_gate(&mut gate).await;
         parked
     };
-    let (numbered, read, parked) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(numbering, read, release)
-    })
-    .await
-    .expect("the numbering and the read finished");
-    let (read, waited) = read.unwrap_or_else(|e| panic!("{e}"));
+    let ((numbered, numbered_at), read, parked) =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(numbering, read, release)
+        })
+        .await
+        .expect("the numbering and the read finished");
+    let (read, read_started, waited) = read.unwrap_or_else(|e| panic!("{e}"));
     if let Err(e) = parked {
         panic!("{e}; the read returned {read:?}");
     }
     assert_eq!(numbered.expect("the first numbering commits"), 1);
     let (records, _) = read.expect("the read during the numbering succeeds");
-    assert_eq!(values(&records), ["held"]);
-    assert!(
-        waited >= Duration::from_millis(150),
-        "the read returned after {waited:?}, before the numbering committed"
-    );
+    if records.is_empty() {
+        // A read gives up on the numbering only after its wait ran out.
+        assert!(
+            waited >= READ_GIVES_UP,
+            "the read returned no record after {waited:?}, before its wait of \
+             {READ_GIVES_UP:?} ran out"
+        );
+        // It reads the shard after that wait, so it misses the record only
+        // when the numbering finished later still.
+        let committed_after = numbered_at.saturating_duration_since(read_started);
+        assert!(
+            committed_after >= READ_GIVES_UP,
+            "the read returned no record, though the numbering finished {committed_after:?} \
+             after the read started, before the read's wait of {READ_GIVES_UP:?} ran out"
+        );
+        let (next, _) = s.read(&arn, &shard, None).await;
+        assert_eq!(
+            values(&next),
+            ["held"],
+            "the next read returns the numbered record"
+        );
+    } else {
+        assert_eq!(values(&records), ["held"]);
+        assert!(
+            waited >= Duration::from_millis(150),
+            "the read returned after {waited:?}, before the numbering committed"
+        );
+    }
 
     drop(gate);
     s.cleanup().await;
