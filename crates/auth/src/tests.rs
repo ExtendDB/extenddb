@@ -138,8 +138,7 @@ pub(super) fn signed_headers(
     sign(headers, access_key, region, token, body, SECRET)
 }
 
-/// Re-sign `headers`, which carry everything but the `Authorization` header
-/// the signature goes in, with `secret`.
+/// Add an `Authorization` header signed with `secret`.
 fn sign(
     mut headers: HeaderMap,
     access_key: &str,
