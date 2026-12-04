@@ -7,7 +7,11 @@ DynamoDB answers ``ValidationException`` ``The KeySchema contains multiple
 key attributes with the same name``, with no ``One or more parameter values
 were invalid:`` prefix, on CreateTable (table and GSI key schemas) and on an
 UpdateTable GSI ``Create``. Rows measured twice each in us-east-1 on
-2026-11-25.
+2026-11-25, with the attribute definitions each row below sends. The table
+row sends an unused second definition: with ``[pk HASH, pk HASH]`` and only
+``pk`` defined the service answers the missing-definition sentence, where
+ExtendDB answers the sentence above (a reviewer measured both on
+2026-12-04).
 """
 
 from __future__ import annotations
@@ -47,7 +51,10 @@ def refused(call):
 
 
 CREATE_TABLE = [
-    ("table", [hash_("pk"), hash_("pk")], None, ["pk"]),
+    # The unused definition "x" matters: with only "pk" defined the service
+    # answers "Invalid KeySchema: Some index key attribute have no
+    # definition" instead (measured by a reviewer on 2026-12-04).
+    ("table", [hash_("pk"), hash_("pk")], None, ["pk", "x"]),
     ("gsi_same", [hash_("pk")], [hash_("g"), hash_("g")], ["pk", "g"]),
     (
         "gsi_hash_twice_then_range",

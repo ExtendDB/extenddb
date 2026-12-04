@@ -244,8 +244,7 @@ mod tests {
                 Some(throughput());
             assert!(
                 answer(&billing).contains("ProvisionedThroughput should not be specified"),
-                "{}",
-                answer(&billing)
+                "a GSI throughput on PAY_PER_REQUEST did not get the billing sentence"
             );
             // The same fault beside a shape fault: the shape sentence first.
             let mut shape = table(
@@ -275,8 +274,7 @@ mod tests {
             table_billing.provisioned_throughput = Some(throughput());
             assert!(
                 answer(&table_billing).contains("Neither ReadCapacityUnits"),
-                "{}",
-                answer(&table_billing)
+                "a table throughput on PAY_PER_REQUEST did not get the billing sentence"
             );
         }
 
