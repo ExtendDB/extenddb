@@ -38,15 +38,18 @@ impl ExpressionKind {
         }
     }
 
-    /// Whether the size-limit error appends `; expression size: N`. Amazon
-    /// `DynamoDB` appends it for `Filter` and `Condition` only.
+    /// Whether the size-limit error appends `; expression size: N`. It does for
+    /// `Condition`, and so for a filter that `parse_condition_expr` reads: that
+    /// size error is built as `Condition`, then relabelled by
+    /// `prefix_expression_error`. Amazon `DynamoDB` sent no suffix for either
+    /// on a table that does not exist (#1421).
     ///
-    /// `Condition` MUST stay in this set: `Filter` size errors are built as
-    /// `Condition` then relabelled by `prefix_expression_error`, inheriting the
-    /// suffix.
+    /// `Filter` is not in this set: `handle_query` checks the filter of a
+    /// Query on a table that does not exist as `Filter`, and the service sent
+    /// no suffix there (measured 2026-12-04).
     #[must_use]
     pub fn size_error_includes_length(self) -> bool {
-        matches!(self, Self::Filter | Self::Condition)
+        matches!(self, Self::Condition)
     }
 }
 

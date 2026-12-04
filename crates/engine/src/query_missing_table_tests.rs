@@ -1,15 +1,17 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Query of a table that does not exist. Only the key condition size check
-//! and the tokenizer run ahead of the table lookup: `_g`, an empty key
-//! condition and a key condition over 4096 bytes get Amazon `DynamoDB`'s
-//! answers (measured 2026-11-18 and 2026-11-25), and so do a filter and a
-//! projection that the tokenizer refuses, in the service's order: the filter,
-//! then the key condition, then the projection (measured 2026-12-03). The
-//! service reads `size` as a name, so `size = :v` gets the missing-table
-//! answer. The service also refuses a reserved word such as `status` ahead of
-//! the lookup (measured 2026-11-19), and the tokenizer does not check for it.
+//! Query of a table that does not exist. Only the size checks and the
+//! tokenizer run ahead of the table lookup: `_g`, an empty key condition and
+//! a key condition over 4096 bytes get Amazon `DynamoDB`'s answers (measured
+//! 2026-11-18 and 2026-11-25), and so do a filter and a projection that the
+//! tokenizer refuses, in the service's order: the filter, then the key
+//! condition, then the projection (measured 2026-12-03). A filter or a
+//! projection over 4096 bytes gets the size error ahead of its syntax error,
+//! in the same order (measured 2026-12-04). The service reads `size` as a
+//! name, so `size = :v` gets the missing-table answer. The service also
+//! refuses a reserved word such as `status` ahead of the lookup (measured
+//! 2026-11-19), and the tokenizer does not check for it.
 
 use serde_json::json;
 
@@ -31,6 +33,12 @@ async fn only_the_size_check_and_the_tokenizer_answer_ahead_of_the_table_lookup(
     let long_name = format!("{} = :v", "a".repeat(4100));
     let key_g = refused("Invalid KeyConditionExpression: Syntax error; token: \"_\", near: \"_g\"");
     let filter_x = refused("Invalid FilterExpression: Syntax error; token: \"_\", near: \"_x\"");
+    let filter_too_big =
+        refused("Invalid FilterExpression: Expression size has exceeded the maximum allowed size;");
+    let projection_too_big = refused(
+        "Invalid ProjectionExpression: Expression size has exceeded the maximum allowed size;",
+    );
+    let padded = |expr: &str| format!("{expr}{}", " ".repeat(4100));
     let rows = [
         (
             json!({"IndexName": "g-keys", "KeyConditionExpression": "_g = :v",
@@ -96,6 +104,26 @@ async fn only_the_size_check_and_the_tokenizer_answer_ahead_of_the_table_lookup(
             json!({"KeyConditionExpression": format!("pk = :v{}", " ".repeat(4100)),
                    "FilterExpression": "_x = :v", "ExpressionAttributeValues": v}),
             filter_x,
+        ),
+        (
+            json!({"KeyConditionExpression": "pk = :v", "FilterExpression": padded("_x = :v"),
+                   "ExpressionAttributeValues": v}),
+            filter_too_big,
+        ),
+        (
+            json!({"KeyConditionExpression": "pk = :v", "ProjectionExpression": padded("_x"),
+                   "ExpressionAttributeValues": v}),
+            projection_too_big,
+        ),
+        (
+            json!({"KeyConditionExpression": "_g = :v", "FilterExpression": padded("a = :v"),
+                   "ExpressionAttributeValues": v}),
+            filter_too_big,
+        ),
+        (
+            json!({"KeyConditionExpression": "_g = :v", "ProjectionExpression": padded("a"),
+                   "ExpressionAttributeValues": v}),
+            key_g,
         ),
     ];
     for (mut body, expected) in rows {

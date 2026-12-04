@@ -12,7 +12,8 @@ before the table lookup. The same name through ExpressionAttributeNames is
 served, and so are `a_b`, `#_x`, `:_v` and a PartiQL statement that names
 `_x`. Measured in us-east-1 on 2026-11-14 and 2026-11-18, and on 2026-12-03
 for the Query filter and projection on a table that does not exist, each
-request twice.
+request twice. On 2026-12-04 the size limit of that filter and projection
+came ahead of the `_`, and the key condition's `_` ahead of the projection's.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -28,6 +29,7 @@ from conftest import scoped_table
 
 COUNT = "1 validation error detected: "
 MISSING = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
+SIZE = "Expression size has exceeded the maximum allowed size;"
 
 
 def _syntax(member: str, near: str) -> str:
@@ -147,6 +149,20 @@ REFUSED = [
         "TableName": MISSING, "KeyConditionExpression": "_g = :v", "FilterExpression": "_x = :v",
         "ExpressionAttributeValues": {":v": {"S": "x"}}}),
      _syntax("FilterExpression", "_x")),
+    ("query-key-condition-ahead-of-projection-missing-table", ("query", {
+        "TableName": MISSING, "KeyConditionExpression": "_g = :v", "ProjectionExpression": "_x",
+        "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+     _syntax("KeyConditionExpression", "_g")),
+    ("query-filter-size-missing-table", ("query", {
+        "TableName": MISSING, "KeyConditionExpression": "pk = :v",
+        "FilterExpression": "_x = :v" + " " * 4100,
+        "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+     f"Invalid FilterExpression: {SIZE}"),
+    ("query-projection-size-missing-table", ("query", {
+        "TableName": MISSING, "KeyConditionExpression": "pk = :v",
+        "ProjectionExpression": "_x" + " " * 4100,
+        "ExpressionAttributeValues": {":v": {"S": "x"}}}),
+     f"Invalid ProjectionExpression: {SIZE}"),
     ("update-missing-table", ("update_item", {"TableName": MISSING, "Key": _key("upd"),
                                               "UpdateExpression": "SET _x = :v", **_v()}),
      COUNT + _syntax("UpdateExpression", "SET _x")),

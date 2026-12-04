@@ -64,27 +64,27 @@ pub async fn handle_query(
     // 2026-11-18 and 2026-11-25). A filter and a projection that the
     // tokenizer refuses get their errors there too, the filter's ahead of
     // the key condition's and the projection's after them (measured
-    // 2026-12-03). Only the key condition size check and the tokenizer run
-    // here, and only when the lookup fails, so every check below keeps its
-    // order on a table that exists.
+    // 2026-12-03). A filter or a projection over the size limit gets the size
+    // error there, ahead of its syntax error (measured 2026-12-04). Only the
+    // size checks and the tokenizer run here, and only when the lookup fails,
+    // so every check below keeps its order on a table that exists.
     let key_info = match ctx.table_key_info(&input.table_name).await {
         Ok(key_info) => key_info,
         Err(err) => {
-            let tokenize = |expr: Option<&str>, kind: ExpressionKind| match expr {
-                Some(expr) => tokenize_for(expr, ctx.limits.max_expression_tokens, kind)
-                    .map(drop)
-                    .map_err(|e| prefix_expression_error(e, kind)),
+            let check = |expr: Option<&str>, kind: ExpressionKind| match expr {
+                Some(expr) => check_expression_size(expr, kind, &ctx.limits).and_then(|()| {
+                    tokenize_for(expr, ctx.limits.max_expression_tokens, kind)
+                        .map(drop)
+                        .map_err(|e| prefix_expression_error(e, kind))
+                }),
                 None => Ok(()),
             };
-            tokenize(input.filter_expression.as_deref(), ExpressionKind::Filter)?;
-            if let Some(kce) = input.key_condition_expression.as_deref() {
-                check_expression_size(kce, ExpressionKind::KeyCondition, &ctx.limits)?;
-            }
-            tokenize(
+            check(input.filter_expression.as_deref(), ExpressionKind::Filter)?;
+            check(
                 input.key_condition_expression.as_deref(),
                 ExpressionKind::KeyCondition,
             )?;
-            tokenize(
+            check(
                 input.projection_expression.as_deref(),
                 ExpressionKind::Projection,
             )?;
