@@ -1,0 +1,133 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Two `UpdateTimeToLive` requests polled together on one task, against the
+//! SQLite backend in process. Both read the TTL state before either writes,
+//! so each passes the state check; the write must still apply only once.
+
+use std::sync::Arc;
+
+use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
+use extenddb_storage::server_components::ServerComponentsOptions;
+use serde_json::{Value, json};
+
+use crate::{AuthorizedKeyInfo, BackupRuntime, OperationContext, dispatch};
+
+const TABLE: &str = "ttl-race";
+const SERVER: &str = "127.0.0.1:8000";
+
+async fn context() -> OperationContext {
+    let config = extenddb_storage_sqlite::SqliteConfig {
+        path: ":memory:".to_owned(),
+        pool_size: 1,
+    };
+    let components = (extenddb_storage_sqlite::backend().server_components)(
+        &config,
+        "us-east-1",
+        ServerComponentsOptions::default(),
+    )
+    .await
+    .expect("an in-memory catalog opens");
+    let settings = components.catalog_store;
+    settings
+        .set_setting("control_plane_delay_seconds", "0")
+        .await
+        .expect("the delay is set");
+    let account_id = settings
+        .default_account_id()
+        .await
+        .expect("the default account is read")
+        .expect("the catalog has a default account");
+    let ctx = OperationContext {
+        storage: components.engine,
+        backup: Arc::new(BackupRuntime::new(1)),
+        limits: Arc::new(LimitsConfig::default()),
+        region: Arc::from("us-east-1"),
+        account_id: Arc::from(account_id),
+        import_paths: Arc::from(Vec::new()),
+        export_paths: Arc::from(Vec::new()),
+        authorized_key_info: AuthorizedKeyInfo::new(),
+        auth_cache: extenddb_auth::AuthCacheRegistry::default(),
+        table_key_info_lookup: None,
+        item_authorizer: None,
+    };
+    call(
+        &ctx,
+        "CreateTable",
+        json!({
+            "TableName": TABLE,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .await
+    .expect("CreateTable");
+    ctx
+}
+
+async fn call(ctx: &OperationContext, op: &str, body: Value) -> Result<Value, DynamoDbError> {
+    dispatch(op, body, ctx, SERVER).await.map(|r| r.body)
+}
+
+fn spec(enabled: bool, name: &str) -> Value {
+    json!({"TableName": TABLE,
+        "TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": name}})
+}
+
+async fn stored(ctx: &OperationContext) -> Value {
+    call(ctx, "DescribeTimeToLive", json!({"TableName": TABLE}))
+        .await
+        .expect("DescribeTimeToLive")["TimeToLiveDescription"]
+        .clone()
+}
+
+fn refusal(r: &Result<Value, DynamoDbError>) -> String {
+    match r {
+        Err(DynamoDbError::ValidationException(m)) => m.clone(),
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
+
+/// Two enables naming different attributes on a table with TTL off: one gets
+/// 200 and its name is in force; the other gets the answer of a request that
+/// arrives second.
+#[tokio::test]
+async fn concurrent_enables_on_different_attributes_apply_once() {
+    let ctx = context().await;
+    let (a, b) = tokio::join!(
+        call(&ctx, "UpdateTimeToLive", spec(true, "ttl")),
+        call(&ctx, "UpdateTimeToLive", spec(true, "expires")),
+    );
+    let d = stored(&ctx).await;
+    assert_eq!(d["TimeToLiveStatus"], "ENABLED", "{d}");
+    let (winner, loser) = match (&a, &b) {
+        (Ok(_), Err(_)) => ("ttl", &b),
+        (Err(_), Ok(_)) => ("expires", &a),
+        _ => panic!("exactly one enable succeeds: {a:?} {b:?}"),
+    };
+    assert_eq!(d["AttributeName"], winner, "{d}");
+    assert_eq!(refusal(loser), "TimeToLive is already enabled");
+}
+
+/// Two disables on a table with TTL on: one gets 200, the other the answer of
+/// a disable on a table with TTL off.
+#[tokio::test]
+async fn concurrent_disables_apply_once() {
+    let ctx = context().await;
+    call(&ctx, "UpdateTimeToLive", spec(true, "ttl"))
+        .await
+        .expect("enable");
+    let (a, b) = tokio::join!(
+        call(&ctx, "UpdateTimeToLive", spec(false, "ttl")),
+        call(&ctx, "UpdateTimeToLive", spec(false, "ttl")),
+    );
+    let loser = match (&a, &b) {
+        (Ok(_), Err(_)) => &b,
+        (Err(_), Ok(_)) => &a,
+        _ => panic!("exactly one disable succeeds: {a:?} {b:?}"),
+    };
+    assert_eq!(refusal(loser), "TimeToLive is already disabled");
+    assert_eq!(stored(&ctx).await["TimeToLiveStatus"], "DISABLED");
+}
