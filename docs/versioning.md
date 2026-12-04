@@ -51,11 +51,11 @@ A backup in a backup store carries a format version. A release reads each format
 
 ## Support
 
-Fixes ship in patch releases. A fix for an earlier minor release gets a patch release of its own, and the `latest` image tag stays on the newest release.
+Fixes ship in the next release from `main`. That is a minor release unless a `Release-As:` footer asks for a patch version, which [packaging/README.md](../packaging/README.md#the-release-pr) allows only when nothing merged since the last release needs a minor release. A fix for an earlier minor release needs a patch release from a release branch, which [#1550](https://github.com/ExtendDB/extenddb/issues/1550) tracks; until release branches exist, such a fix ships in the next release from `main`. The `latest` image tag stays on the newest release.
 
-- The newest minor release gets bug fixes and security fixes.
-- The minor release before it gets security fixes for 3 months after the newest one ships.
-- After 2.0 ships, the last 1.x minor release gets security fixes for 12 months.
+- Bug fixes and security fixes for the newest minor release ship in the next release from `main`.
+- The minor release before it gets security fixes for 3 months after the newest one ships, once release branches exist ([#1550](https://github.com/ExtendDB/extenddb/issues/1550)). Until then, those fixes ship in the next release from `main`.
+- After 2.0 ships, the last 1.x minor release gets security fixes for 12 months, from a release branch.
 - The 0.1.x releases get no more fixes; the 3-month rule above starts with the 1.x releases.
 
 Support covers the stable and beta backends. An experimental backend gets fixes in the newest minor release only. To report a security issue, follow [SECURITY.md](../SECURITY.md).

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+"""The rule for a release version and the highest release tag on a branch.
+
+    devtools/release-tags check-version X.Y.Z
+    devtools/release-tags check-tag vX.Y.Z
+    devtools/release-tags highest [REF]
+
+A release version is MAJOR.MINOR.PATCH in decimal with no leading zeros, and
+its tag is the version with a leading `v`. check-version and check-tag exit
+0 when the argument has that shape and 1 otherwise, with the reason on
+stderr.
+
+highest prints the highest release tag whose commit is an ancestor of REF
+(default origin/main), or nothing when there is none. Anyone with write
+access can create a v* tag on any commit, so a tag off REF does not count,
+and neither does a tag of another shape, such as v1.02.0.
+
+release.yml uses this script for the version of the release PR and the
+highest release before it.
+"""
+
+import re
+import subprocess
+import sys
+
+VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+def parse_version(version):
+    """The (major, minor, patch) of a release version, or None."""
+    m = VERSION_RE.fullmatch(version)
+    return tuple(int(part) for part in m.groups()) if m else None
+
+
+def parse_tag(tag):
+    """The (major, minor, patch) of a release tag, or None."""
+    return parse_version(tag[1:]) if tag.startswith("v") else None
+
+
+def git(*args, check=True):
+    return subprocess.run(["git", *args], check=check, capture_output=True, text=True)
+
+
+def highest(ref):
+    """The highest release tag whose commit is an ancestor of ref, or None."""
+    tags = [t for t in git("tag", "-l", "v*").stdout.split("\n") if parse_tag(t)]
+    for tag in sorted(tags, key=parse_tag, reverse=True):
+        # check=False: exit 1 means "not an ancestor"; anything else is an error.
+        result = git("merge-base", "--is-ancestor", f"refs/tags/{tag}^{{commit}}", ref, check=False)
+        if result.returncode == 0:
+            return tag
+        if result.returncode != 1:
+            raise RuntimeError(f"git merge-base failed for {tag}: {result.stderr.strip()}")
+    return None
+
+
+def main(argv):
+    if len(argv) == 3 and argv[1] == "check-version":
+        if parse_version(argv[2]):
+            return 0
+        print(f"'{argv[2]}' is not MAJOR.MINOR.PATCH without leading zeros", file=sys.stderr)
+        return 1
+    if len(argv) == 3 and argv[1] == "check-tag":
+        if parse_tag(argv[2]):
+            return 0
+        print(f"'{argv[2]}' is not vMAJOR.MINOR.PATCH without leading zeros", file=sys.stderr)
+        return 1
+    if len(argv) in (2, 3) and argv[1] == "highest":
+        ref = argv[2] if len(argv) == 3 else "origin/main"
+        try:
+            git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+            tag = highest(ref)
+        except (subprocess.CalledProcessError, RuntimeError) as e:
+            print(f"cannot read the release tags on {ref}: {getattr(e, 'stderr', '') or e}", file=sys.stderr)
+            return 1
+        if tag:
+            print(tag)
+        return 0
+    print(__doc__.split("\n\n")[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
