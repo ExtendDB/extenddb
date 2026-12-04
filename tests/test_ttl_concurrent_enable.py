@@ -10,6 +10,7 @@ be told that its attribute is enabled.
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +22,7 @@ from botocore.exceptions import ClientError
 
 from conftest import wait_for_active, wait_for_deleted
 
-ROUNDS = 20
+ROUNDS = 30
 NAMES = ("ttl", "expires")
 
 
@@ -76,8 +77,13 @@ def test_concurrent_enables_naming_different_attributes_do_not_both_succeed(
 ):
     # One client per thread, retries off, so a refused request is not replayed.
     clients = [_client(endpoint_url) for _ in NAMES]
+    # Open each client's connection first, so the two enables start together.
+    for c in clients:
+        c.describe_time_to_live(TableName=table)
+    barrier = threading.Barrier(len(NAMES))
 
     def enable(i):
+        barrier.wait()
         try:
             clients[i].update_time_to_live(
                 TableName=table,
@@ -89,6 +95,7 @@ def test_concurrent_enables_naming_different_attributes_do_not_both_succeed(
 
     both_ok = 0
     for _ in range(ROUNDS):
+        barrier.reset()
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(enable, range(2)))
         d = _wait_until(dynamodb_client, table, lambda s: s != "ENABLING")
