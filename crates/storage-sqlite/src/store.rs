@@ -192,9 +192,10 @@ impl SqliteEngine {
         crate::file_mode::prepare(path_or_url).map_err(StorageError::Connection)?;
         let pool = opts
             .after_connect(|conn, _| {
-                Box::pin(
-                    async move { crate::sqlite_util::set_connection_pragmas(conn, true).await },
-                )
+                Box::pin(async move {
+                    crate::sqlite_util::set_connection_pragmas(conn, true).await?;
+                    crate::sqlite_util::register_scan_segment(conn).await
+                })
             })
             .connect_with(connect)
             .await
