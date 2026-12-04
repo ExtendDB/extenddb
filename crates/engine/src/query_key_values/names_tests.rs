@@ -93,3 +93,40 @@ fn the_names_checks_take_the_service_order() {
         );
     }
 }
+
+#[test]
+fn a_null_name_is_an_empty_name_reported_after_the_other_checks() {
+    // The service reads a null name as an empty one and reports it after the
+    // enum checks and the numbers, and it words a number fault in the
+    // `ExpressionAttributeValues contains invalid value` form beside it.
+    // Measured 2026-11-24, each body twice: a null name alone, beside `Select:
+    // "NOPE"` or `ReturnConsumedCapacity: "NOPE"`, and beside `{"N": "bob"}`.
+    let empty_name =
+        "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
+    let wrapped = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :n");
+    let rows = [
+        (json!({}), empty_name.to_owned()),
+        (json!({":n": {"N": "bob"}}), wrapped),
+        (json!({"Select": "bad"}), one_error(SELECT_BAD)),
+        (
+            json!({"ReturnConsumedCapacity": "bad"}),
+            one_error(RCC_BAD),
+        ),
+    ];
+    for (members, expected) in rows {
+        let mut body = body_with(json!({":p": {"S": "x"}}), json!({}));
+        body["ExpressionAttributeNames"] = json!({"#a": null});
+        for (member, value) in members.as_object().into_iter().flatten() {
+            if member.starts_with(':') {
+                body["ExpressionAttributeValues"][member] = value.clone();
+            } else {
+                body[member] = value.clone();
+            }
+        }
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            Some(expected.as_str()),
+            "{body}"
+        );
+    }
+}
