@@ -11,7 +11,7 @@ request holds two conflicts, the answer gives the order: an on-demand maximum
 is refused ahead of the provisioned throughput beside it, and ahead of a
 missing index throughput unless BillingModeOverride is PROVISIONED. A refused
 restore creates no table. An on-demand maximum that sets no member is
-accepted on a PROVISIONED restore.
+accepted on a PROVISIONED backup restored without BillingModeOverride.
 
 Requests are signed by hand, so that a throughput below 1 reaches the server
 and every SDK version sends the on-demand members.

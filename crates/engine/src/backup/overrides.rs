@@ -38,16 +38,22 @@
 //! given, the attribute definitions only the dropped indexes used go with
 //! them, as CreateTable refuses unused definitions.
 //!
+//! An index listed twice and a changed `KeySchema` are refused with
+//! ExtendDB's own texts naming the index. The service's texts differ
+//! (measured on DynamoDB on 17 Nov 2026): `Invalid Request: Cannot have two
+//! or more indexes with name <name>` for an index listed twice, and the
+//! `index_mismatch` text for a changed `KeySchema`.
+//!
 //! ExtendDB's own choices, where the service's reply was not measured or
-//! ExtendDB cannot carry the member: an index listed twice and a changed
-//! `KeySchema` are refused with texts naming the index. A GSI entry's
-//! `OnDemandThroughput` on an on-demand restore is accepted and not recorded
-//! (ExtendDB keeps no per-index on-demand maximum). A member of an entry
-//! outside the service model's is refused, since ExtendDB cannot apply it. A
-//! GSI entry's `WarmThroughput` is refused with the service's own sentence
-//! (measured 2026-10-23, row S6d). A restored table and its indexes report the
-//! on-demand warm throughput defaults, as the service's restore does (row
-//! S6c); the backup records no warm throughput (row S6b). An
+//! ExtendDB cannot carry the member: an empty on-demand maximum is refused
+//! with `BillingModeOverride` `PROVISIONED`. That holds for the table and for
+//! a GSI entry. A GSI entry's `OnDemandThroughput` on an on-demand restore is
+//! accepted and not recorded (ExtendDB keeps no per-index on-demand maximum).
+//! A member of an entry outside the service model's is refused, since ExtendDB
+//! cannot apply it. A GSI entry's `WarmThroughput` is refused with the
+//! service's own sentence (measured 2026-10-23, row S6d). A restored table and
+//! its indexes report the on-demand warm throughput defaults, as the service's
+//! restore does (row S6c); the backup records no warm throughput (row S6b). An
 //! `OnDemandThroughputOverride` replaces the backup's on-demand
 //! throughput as a whole: a member it leaves out means no maximum, as on
 //! `CreateTable`.
@@ -192,6 +198,19 @@ fn check_throughput(
                 &format!("Cannot override {member} for OnDemandThroughput {reason}"),
                 index,
             ));
+        }
+        // A maximum that sets no member with `BillingModeOverride`
+        // `PROVISIONED`: ExtendDB's own refusal, as the service's answer was
+        // not measured.
+        if member.is_none() && billing_override == Some(BillingMode::Provisioned) {
+            let what = index.map_or_else(
+                || ON_DEMAND_FIELD.to_owned(),
+                |name| format!("index {name}: OnDemandThroughput"),
+            );
+            return Err(invalid(format!(
+                "{what} can only be specified when the restored table's BillingMode is \
+                 PAY_PER_REQUEST"
+            )));
         }
     }
     if throughput_given && !provisioned {
