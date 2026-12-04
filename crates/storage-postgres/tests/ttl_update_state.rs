@@ -35,7 +35,11 @@ async fn table(s: &Scratch) {
 }
 
 async fn stored(s: &Scratch) -> (TimeToLiveStatus, Option<String>) {
-    let d = s.engine.describe_ttl(ACCOUNT, TABLE).await.expect("describe");
+    let d = s
+        .engine
+        .describe_ttl(ACCOUNT, TABLE)
+        .await
+        .expect("describe");
     (d.time_to_live_status, d.attribute_name)
 }
 
