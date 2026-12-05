@@ -77,8 +77,7 @@ async fn create_table_is_applied_on_every_node_when_it_returns() {
             );
             assert_eq!(
                 first, second,
-                "{name}: the two nodes list different tables of {account} when CreateTable \
-                 returns"
+                "{name}: the two nodes list different tables when CreateTable returns"
             );
         }
     }
