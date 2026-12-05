@@ -604,6 +604,8 @@ mod tests {
         let mut bucket = TokenBucket::new(100.0);
         assert_eq!(bucket.max_tokens, 100.0 * BURST_SECONDS);
         bucket.update_rate(200.0);
+        // One second of the old rate becomes one second of the new rate.
+        assert_eq!(bucket.tokens, 200.0);
         assert_eq!(bucket.max_tokens, 200.0 * BURST_SECONDS);
         assert_eq!(bucket.refill_rate, 200.0);
     }
