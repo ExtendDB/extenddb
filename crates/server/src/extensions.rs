@@ -121,7 +121,9 @@ pub struct RequestRecord {
     /// on an abandoned request (status 0).
     pub account_id: Option<String>,
     /// The HTTP status the client received, or 0 when no response was built
-    /// because the client went away while the request was in flight.
+    /// because the client went away while the request was in flight. A server
+    /// stop also gives 0, for a request still in flight when the connection
+    /// drain of `CONNECTION_DRAIN_TIMEOUT` ends.
     pub status: u16,
     /// The `__type` of the error the client received, without its namespace,
     /// or `None` on success.
