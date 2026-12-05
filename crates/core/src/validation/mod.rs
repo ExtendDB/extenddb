@@ -180,10 +180,12 @@ fn validate_create_table_with(
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
-    // The repeated-name rule of the table's key schema runs inside
-    // `validate_key_schema`, after the length checks and before the
-    // second-element check. Each GSI's runs here, after every shape check
-    // and before the definition checks.
+    // Order measured by the service (us-east-1, 2026-12-05): a billing fault
+    // answers before a repeated key name, before a key with no definition
+    // and before an unused definition. The repeated-name rule of the table's
+    // key schema runs inside `validate_key_schema`, after the length checks
+    // and before the second-element check. Each GSI's runs after the billing
+    // checks and before the definition checks.
     validate_key_schema(
         input,
         limits.allow_multipart_table_keys,
@@ -191,14 +193,14 @@ fn validate_create_table_with(
     )?;
     validate_gsi_key_schemas(input)?;
     validate_lsi_key_schemas(input)?;
+    validate_provisioned_throughput(input)?;
+    validate_gsi_provisioned_throughput(input)?;
     if refuse_repeated_key_attribute {
         for gsi in input.global_secondary_indexes.iter().flatten() {
             validate_distinct_key_attributes(&gsi.key_schema)?;
         }
     }
     validate_attribute_definitions(input)?;
-    validate_provisioned_throughput(input)?;
-    validate_gsi_provisioned_throughput(input)?;
     validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;

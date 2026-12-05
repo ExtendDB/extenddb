@@ -14,8 +14,10 @@ pub const DUPLICATE_KEY_ATTRIBUTE: &str =
 
 /// Refuse a key schema that names one attribute in two elements.
 ///
-/// A schema of exactly one HASH and one RANGE element on the same name is
-/// left to the separate rule for that case, which has its own sentence.
+/// A schema of exactly two elements with different key types, in either
+/// order, on the same name is left to the separate rule for that case, which
+/// has its own sentence. The service answers that sentence for
+/// `[a HASH, a RANGE]` and for `[a RANGE, a HASH]`.
 ///
 /// # Errors
 ///
@@ -23,9 +25,8 @@ pub const DUPLICATE_KEY_ATTRIBUTE: &str =
 pub fn validate_distinct_key_attributes(
     key_schema: &[KeySchemaElement],
 ) -> Result<(), DynamoDbError> {
-    if let [hash, range] = key_schema
-        && hash.key_type == KeyType::Hash
-        && range.key_type == KeyType::Range
+    if let [first, second] = key_schema
+        && first.key_type != second.key_type
     {
         return Ok(());
     }
@@ -77,18 +78,18 @@ mod tests {
     }
 
     #[test]
-    fn a_reversed_hash_range_pair_and_a_three_element_schema_are_refused() {
+    fn a_three_element_schema_is_refused() {
         use KeyType::{Hash, Range};
-        assert!(refused(&[("a", Range), ("a", Hash)]));
         assert!(refused(&[("a", Hash), ("b", Range), ("a", Range)]));
     }
 
     #[test]
-    fn distinct_names_and_the_hash_range_pair_pass() {
+    fn distinct_names_and_a_two_element_pair_of_different_key_types_pass() {
         use KeyType::{Hash, Range};
         assert!(validate_distinct_key_attributes(&schema(&[("a", Hash), ("b", Range)])).is_ok());
         assert!(validate_distinct_key_attributes(&schema(&[("a", Hash)])).is_ok());
         assert!(validate_distinct_key_attributes(&schema(&[("a", Hash), ("a", Range)])).is_ok());
+        assert!(validate_distinct_key_attributes(&schema(&[("a", Range), ("a", Hash)])).is_ok());
         assert!(validate_distinct_key_attributes(&[]).is_ok());
     }
 
@@ -178,10 +179,9 @@ mod tests {
         }
 
         // The checks below pin where the new rule runs among the checks
-        // that were already there. The issue measures only that the rule
-        // comes before the key definition sentence and the second-element
-        // sentence; every other order here is the order of main, and none
-        // of it is measured against the service.
+        // that were already there. The length, first-element and index name
+        // orders are main's and are not measured against the service. The
+        // billing order is measured (see the test for it).
 
         #[test]
         fn the_table_length_rule_and_the_first_element_rule_run_before_the_new_rule() {
@@ -227,55 +227,58 @@ mod tests {
             );
         }
 
+        // Measured in us-east-1 on 2026-12-05 (2 of 2 each): a billing fault
+        // answers before the repeated-name rule, before a key with no
+        // definition and before an unused definition.
         #[test]
-        fn the_billing_checks_keep_their_place_after_the_key_schema_checks() {
+        fn a_billing_fault_is_answered_before_the_new_rule_and_the_definition_checks() {
             let throughput = || crate::types::ProvisionedThroughput {
                 read_capacity_units: 1,
                 write_capacity_units: 1,
             };
-            // A GSI throughput on a PAY_PER_REQUEST table, valid keys: the
-            // billing sentence, as on main.
-            let mut billing = table(
-                json!([key("pk", "HASH")]),
-                json!([key("g", "HASH")]),
-                &["pk", "g"],
-            );
-            billing.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
-                Some(throughput());
-            assert!(
-                answer(&billing).contains("ProvisionedThroughput should not be specified"),
-                "a GSI throughput on PAY_PER_REQUEST did not get the billing sentence"
-            );
-            // The same fault beside a shape fault: the shape sentence first.
-            let mut shape = table(
-                json!([key("pk", "HASH")]),
-                json!([key("g", "RANGE")]),
-                &["pk", "g"],
-            );
-            shape.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
-                Some(throughput());
-            assert!(
-                answer(&shape).contains("first KeySchemaElement is not a HASH type"),
-                "{}",
-                answer(&shape)
-            );
-            // Beside a repeated name the new rule answers first, because it
-            // runs before the definition checks that precede billing.
-            let mut repeated = table(
-                json!([key("pk", "HASH")]),
+            let gsi_billing = |gsi_keys: Value, definitions: &[&str]| {
+                let mut input = table(json!([key("pk", "HASH")]), gsi_keys, definitions);
+                input.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
+                    Some(throughput());
+                input
+            };
+            let gsi_sentence = "ProvisionedThroughput should not be specified for index: \
+                                gsi1509 when BillingMode is PAY_PER_REQUEST";
+            // Valid keys.
+            let valid = gsi_billing(json!([key("g", "HASH")]), &["pk", "g"]);
+            assert!(answer(&valid).contains(gsi_sentence), "{}", answer(&valid));
+            // Beside a repeated name.
+            let repeated = gsi_billing(
                 json!([key("g", "HASH"), key("g", "HASH")]),
                 &["pk", "g"],
             );
-            repeated.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
-                Some(throughput());
-            assert_eq!(answer(&repeated), DUPLICATE_KEY_ATTRIBUTE);
-            // A table throughput on a PAY_PER_REQUEST table, valid keys.
-            let mut table_billing = table(hash_range(["pk", "sk"]), Value::Null, &["pk", "sk"]);
-            table_billing.provisioned_throughput = Some(throughput());
             assert!(
-                answer(&table_billing).contains("Neither ReadCapacityUnits"),
-                "a table throughput on PAY_PER_REQUEST did not get the billing sentence"
+                answer(&repeated).contains(gsi_sentence),
+                "{}",
+                answer(&repeated)
             );
+            // Beside a key with no definition.
+            let undefined = gsi_billing(json!([key("g", "HASH")]), &["pk"]);
+            assert!(
+                answer(&undefined).contains(gsi_sentence),
+                "{}",
+                answer(&undefined)
+            );
+            // Beside an unused definition.
+            let unused = gsi_billing(json!([key("g", "HASH")]), &["pk", "g", "extra"]);
+            assert!(answer(&unused).contains(gsi_sentence), "{}", answer(&unused));
+            // A table throughput on a PAY_PER_REQUEST table: valid keys, a
+            // key with no definition, an unused definition.
+            let table_sentence = "Neither ReadCapacityUnits";
+            for definitions in [&["pk", "sk"][..], &["pk"], &["pk", "sk", "extra"]] {
+                let mut input = table(hash_range(["pk", "sk"]), Value::Null, definitions);
+                input.provisioned_throughput = Some(throughput());
+                assert!(
+                    answer(&input).contains(table_sentence),
+                    "{definitions:?}: {}",
+                    answer(&input)
+                );
+            }
         }
 
         #[test]
