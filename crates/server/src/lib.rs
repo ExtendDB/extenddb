@@ -176,9 +176,9 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// `extension_routers` are a thin binary's HTTP routers (see
 /// [`Extensions::http`]). Each is mounted after the built-in routes and before
 /// the response security layer, so an extension response carries the security
-/// headers too. A prefix that is not absolute, is `/`, or collides with a
-/// built-in route or an earlier extension is an error and the server does not
-/// start.
+/// headers too. A prefix that is not absolute, is `/`, has a segment that
+/// [`Extensions::http`] refuses, or collides with a built-in route or an
+/// earlier extension is an error and the server does not start.
 ///
 /// It stops on SIGINT or SIGTERM, or when `state`'s admission asks for a
 /// stop after the serving registration was lost; both drain the listener

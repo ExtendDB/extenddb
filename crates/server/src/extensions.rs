@@ -25,10 +25,12 @@ use axum::Router;
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Extensions {
-    /// Routers to mount, each under an absolute prefix of literal segments
-    /// that is not `/`, is not at or under a built-in route, and is not at,
-    /// under or above another extension's prefix. A violation is a startup
-    /// error. The server applies its response security headers to these
+    /// Routers to mount, each under an absolute prefix that is not `/`, is not
+    /// at or under a built-in route, and is not at, under or above another
+    /// extension's prefix. Each segment of the prefix is a literal segment
+    /// that clients send as written: not empty, not `.` or `..`, not starting
+    /// with `:`, and only letters, digits and `-._~!$&'()+,;=:@%`. A violation
+    /// is a startup error. The server applies its response security headers to these
     /// routes, and the layers in front of every route: a `ServiceUnavailable`
     /// answer while the serving registration is lost, the refusal of a
     /// repeated `host` or `authorization` header, and the request body
@@ -140,13 +142,24 @@ pub enum ExtensionMountError {
     NotAbsolute(String),
     /// The prefix is `/`, which would shadow the request handler.
     Root,
-    /// The prefix ends with `/`, has an empty segment (`//`), has a parameter
-    /// or wildcard segment (`{`, `}`, `*`), or has a byte no request path can
-    /// carry (`?`, `#`, a space, a control byte). `Router::nest` refuses or
-    /// misroutes the first group, an extension at `/{id}` would take every
-    /// top-level path the server does not register, and a router under the
-    /// last group mounts but no request can reach it.
-    BadShape(String),
+    /// A segment of the prefix is not a literal segment that clients send as
+    /// written: it is empty (the prefix ends with `/` or has `//`), it is `.`
+    /// or `..`, it starts with `:`, or it has a character other than letters,
+    /// digits and `-._~!$&'()+,;=:@%`. `Router::nest` panics on a segment
+    /// that starts with `:` or `*`, and an extension at `/{id}` would take
+    /// every top-level path the server does not register. hyper refuses a
+    /// request path with `<`, `>`, a backtick, a space or a control byte.
+    /// Clients send `"`, `\`, `^`, `|`, `[`, `]` and bytes at or above 0x80
+    /// percent-encoded, and remove dot segments, so a router under such a
+    /// prefix mounts but clients do not reach it.
+    BadShape {
+        /// The prefix that was refused.
+        prefix: String,
+        /// Its first segment that breaks the rule.
+        segment: String,
+        /// Why that segment is refused.
+        reason: &'static str,
+    },
     /// The prefix is a reserved prefix, is at or under one, or is at, under
     /// or above an earlier extension's prefix.
     Collision {
@@ -168,11 +181,13 @@ impl std::fmt::Display for ExtensionMountError {
                 "extension router prefix '/' is not allowed: it would shadow the \
                  request handler at the root path"
             ),
-            Self::BadShape(prefix) => write!(
+            Self::BadShape {
+                prefix,
+                segment,
+                reason,
+            } => write!(
                 f,
-                "extension router prefix '{prefix}' must be one or more non-empty \
-                 literal path segments with no trailing '/', no parameter or wildcard, \
-                 and no '?', '#', space or control byte"
+                "extension router prefix '{prefix}' is refused: its segment '{segment}' {reason}"
             ),
             Self::Collision {
                 prefix,
@@ -192,6 +207,35 @@ fn at_or_under(a: &str, b: &str) -> bool {
     a == b || (a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/')
 }
 
+/// Why one segment of an extension prefix is refused, or `None` for a
+/// literal segment that clients send as written. The characters allowed are
+/// RFC 3986's unreserved and sub-delims, `:`, `@` and `%`, less `*`, which
+/// axum's router reads as a wildcard.
+fn bad_segment(segment: &str) -> Option<&'static str> {
+    if segment.is_empty() {
+        return Some("is empty: the prefix ends with '/' or has '//'");
+    }
+    if segment == "." || segment == ".." {
+        return Some("is a dot segment, which clients remove from a path before they send it");
+    }
+    if segment.starts_with(':') {
+        return Some("starts with ':', which axum's Router::nest refuses with a panic");
+    }
+    if segment.contains(['{', '}', '*']) {
+        return Some("has '{', '}' or '*', which axum's router reads as a parameter or wildcard");
+    }
+    if !segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()+,;=:@%".contains(&b))
+    {
+        return Some(
+            "has a character other than letters, digits and -._~!$&'()+,;=:@%, which \
+             clients send percent-encoded or hyper refuses in a request path",
+        );
+    }
+    None
+}
+
 /// Check one prefix against the rules and the prefixes already taken.
 pub(crate) fn validate_extension_prefix(
     prefix: &str,
@@ -203,13 +247,15 @@ pub(crate) fn validate_extension_prefix(
     if prefix == "/" {
         return Err(ExtensionMountError::Root);
     }
-    if prefix.ends_with('/')
-        || prefix.contains("//")
-        || prefix
-            .bytes()
-            .any(|b| matches!(b, b'{' | b'}' | b'*' | b'?' | b'#' | b' ') || b.is_ascii_control())
+    if let Some((segment, reason)) = prefix[1..]
+        .split('/')
+        .find_map(|segment| bad_segment(segment).map(|reason| (segment, reason)))
     {
-        return Err(ExtensionMountError::BadShape(prefix.to_owned()));
+        return Err(ExtensionMountError::BadShape {
+            prefix: prefix.to_owned(),
+            segment: segment.to_owned(),
+            reason,
+        });
     }
     if let Some(reserved) = RESERVED_PREFIXES.iter().find(|r| at_or_under(prefix, r)) {
         return Err(ExtensionMountError::Collision {
