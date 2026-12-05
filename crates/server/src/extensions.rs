@@ -93,6 +93,11 @@ pub trait RequestObserver: Send + Sync {
 
 /// What the server reports about one request.
 ///
+/// Three fields hold text the client sent: `table_name`, `sdk_invocation_id`
+/// and `sdk_request`. The server keeps each only when it passes a shape
+/// check, and does not check that it is true: a request that authentication
+/// refuses carries them too.
+///
 /// Built through the server only; the struct may gain fields in a minor
 /// release.
 #[derive(Debug, Clone)]
@@ -102,12 +107,13 @@ pub struct RequestRecord {
     pub request_id: String,
     /// The operation name from `X-Amz-Target`.
     pub operation: String,
-    /// The table the request acts on, from its top-level `TableName`: the
-    /// name, or the table name a table ARN carries. `None` when that name
-    /// fails the table name rules (3 to 255 characters of `[a-zA-Z0-9_.-]`
-    /// under the default limits), for `ListBackups` and `ListStreams`, whose
-    /// `TableName` is a filter, and for the batch, transaction, PartiQL and
-    /// stream operations, whose tables are inside the request body.
+    /// The table the request acts on, from the client's top-level
+    /// `TableName`: the name, or the table name a table ARN carries. `None`
+    /// when that name fails the table name rules (3 to 255 characters of
+    /// `[a-zA-Z0-9_.-]` under the default limits), for `ListBackups` and
+    /// `ListStreams`, whose `TableName` is a filter, and for the batch,
+    /// transaction, PartiQL and stream operations, whose tables are inside
+    /// the request body.
     pub table_name: Option<String>,
     /// The authenticated account: `Some` on every recorded request that got a
     /// response after authentication, `None` on an authentication refusal and
@@ -128,9 +134,11 @@ pub struct RequestRecord {
     /// process, so a holder of records cannot hash a guessed body to compare.
     /// Compare values within one process only.
     pub body_hash: u64,
-    /// `amz-sdk-invocation-id` when the client sent it.
+    /// `amz-sdk-invocation-id` as the client sent it, when it is at most 256
+    /// characters of printable ASCII or tab.
     pub sdk_invocation_id: Option<String>,
-    /// `amz-sdk-request` when the client sent it.
+    /// `amz-sdk-request` as the client sent it, when it is at most 256
+    /// characters of printable ASCII or tab.
     pub sdk_request: Option<String>,
 }
 
