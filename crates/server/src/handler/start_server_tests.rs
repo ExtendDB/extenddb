@@ -401,3 +401,49 @@ async fn a_panicking_observer_does_not_make_the_client_repeat_an_applied_write()
 
     task.abort();
 }
+
+/// The layer that answers `ServiceUnavailable` while the serving registration
+/// is lost covers an extension route, as it covers the built-in routes.
+#[tokio::test]
+async fn an_extension_route_answers_service_unavailable_while_the_registration_is_lost() {
+    let state = fixture(None, 0).await;
+    let admission = state.admission.clone();
+    let (addr, task) = start(state, vec![("/_probe".to_owned(), probe_router())], |_| {}).await;
+    assert_eq!(raw(addr, &get_req("/_probe")).await.status, 200);
+
+    admission.refuse();
+    let refused = raw(addr, &get_req("/_probe")).await;
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    assert_eq!(raw(addr, &get_req("/health")).await.status, 503);
+
+    task.abort();
+}
+
+/// A request body that stops arriving on an extension route is answered when
+/// the request body timeout passes, as on the built-in routes.
+#[tokio::test]
+async fn a_stalled_body_on_an_extension_route_ends_at_the_body_timeout() {
+    let state = fixture(None, 0).await;
+    let (addr, task) = start(state, vec![("/_probe".to_owned(), probe_router())], |s| {
+        s.request_timeout = std::time::Duration::from_millis(300);
+    })
+    .await;
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    s.write_all(
+        b"POST /_probe/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 10\r\n\r\nabc",
+    )
+    .await
+    .expect("write");
+    let mut buf = Vec::new();
+    let read =
+        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+    assert!(
+        read.is_ok(),
+        "no answer 5 s into a stalled body, with a 300 ms timeout"
+    );
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+    assert!(text.contains("Failed to buffer the request body"), "{text}");
+
+    task.abort();
+}

@@ -284,6 +284,42 @@ async fn the_record_names_the_table_only_when_the_name_passes_the_rules() {
     }
 }
 
+/// The refusals after authentication record the account it produced: an
+/// authorization refusal (a table ARN of another account) and the
+/// point-in-time recovery refusal.
+#[tokio::test]
+async fn authorization_and_point_in_time_recovery_refusals_are_recorded_with_the_account() {
+    let (state, account_id, observer) = observed_state(false).await;
+    let rows = [
+        (
+            "GetItem",
+            json!({"TableName": "arn:aws:dynamodb:us-east-1:111122223333:table/t01", "Key": {"pk": {"S": "1"}}}),
+            Some("AccessDeniedException"),
+        ),
+        (
+            "UpdateContinuousBackups",
+            json!({"TableName": "t01", "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}}),
+            None,
+        ),
+    ];
+    for (i, (operation, body, error_type)) in rows.iter().enumerate() {
+        let (status, _) = fire(&state, operation, body).await;
+        assert_eq!(status, 400, "{operation}");
+        let records = observer.records();
+        assert_eq!(records.len(), i + 1, "{operation}");
+        let r = &records[i];
+        assert!(r.error_type.is_some(), "{operation} is a refusal");
+        if let Some(error_type) = error_type {
+            assert_eq!(r.error_type.as_deref(), Some(*error_type));
+        }
+        assert_eq!(
+            r.account_id.as_deref(),
+            Some(account_id.as_str()),
+            "{operation}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_request_refused_before_authentication_is_not_recorded() {
     let (state, _, observer) = observed_state(false).await;

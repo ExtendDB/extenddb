@@ -697,4 +697,28 @@ mod tests {
         assert!(rendered.contains("Writes remain atomic and durable"));
         assert!(rendered.contains("restore full DynamoDB transaction semantics"));
     }
+
+    /// A refused extension prefix stops `serve` before it reads the config
+    /// file, binds the port, forks or connects the backend: with no config
+    /// file at the path, the error is still the prefix refusal.
+    #[test]
+    fn a_refused_extension_prefix_stops_serve_before_it_reads_the_config() {
+        let args = ServeArgs {
+            config: "/nonexistent/extenddb.toml".to_owned(),
+            ..ServeArgs::default()
+        };
+        let build = extenddb_server::BuildInfo {
+            version: "test",
+            git_hash: "test",
+            build_time: "test",
+            test_hooks_enabled: false,
+        };
+        let extensions = extenddb_server::Extensions::default()
+            .with_router("/:id", extenddb_server::axum::Router::new());
+        let err = super::run(&args, build, extensions).expect_err("the prefix is refused");
+        assert!(
+            err.to_string().contains("extension router prefix '/:id'"),
+            "{err}"
+        );
+    }
 }
