@@ -19,7 +19,7 @@ use extenddb_storage::management_store::{OpError, OpResult};
 
 use extenddb_storage::migrations::{AdminRole, HeldLock, Target};
 
-use crate::config::CassandraStorageConfig;
+use crate::config::{CassandraStorageConfig, CassandraTlsConfig};
 use crate::engine::CassandraEngine;
 
 mod guards;
@@ -44,8 +44,9 @@ pub struct CassandraBootstrapper {
     engine: CassandraEngine,
     config: BootstrapConfig,
     keyspace_prefix: String,
-    /// The connection string of the admin session, without credentials;
-    /// [`Bootstrapper::init_target`] adds the admin role.
+    /// The connection string of the admin session, without credentials and
+    /// with its `[storage.cassandra.tls]`; [`Bootstrapper::init_target`] adds
+    /// the admin role.
     engine_connection_string: String,
     /// The lease of the migration lock `init` holds while the bootstrap rows
     /// are written, set by [`Bootstrapper::hold`].
@@ -54,6 +55,9 @@ pub struct CassandraBootstrapper {
     /// config so `serve` creates later account keyspaces the same way.
     replication_factor: u32,
     datacenter: String,
+    /// `[storage.cassandra.tls]` of the config file `init` read, written
+    /// back into the config it generates.
+    tls: Option<CassandraTlsConfig>,
 }
 
 /// The replication factor and datacenter `init` uses: `--replication-factor`
@@ -119,14 +123,11 @@ impl CassandraBootstrapper {
             engine,
             config: bootstrap_config,
             keyspace_prefix: cassandra_config.keyspace_prefix.clone(),
-            engine_connection_string: format!(
-                "{}/{}",
-                cassandra_config.contact_points.join(","),
-                cassandra_config.keyspace_prefix
-            ),
+            engine_connection_string: cassandra_config.connection_string_without_credentials(),
             held: HeldLease::default(),
             replication_factor: cassandra_config.replication_factor,
             datacenter: cassandra_config.datacenter.clone(),
+            tls: cassandra_config.tls.clone(),
         })
     }
 
@@ -180,7 +181,9 @@ impl CassandraBootstrapper {
         let extenddb_user = extract_arg(cli_args, "--extenddb-user");
         let extenddb_pass = extract_arg(cli_args, "--extenddb-pass");
 
-        // Load config file if it exists
+        // Load config file if it exists; its `[storage.cassandra.tls]` is the
+        // admin session's too.
+        let mut tls = None;
         let (contact_points, user, password, prefix, replication_in_file) = if std::path::Path::new(
             config_path,
         )
@@ -250,6 +253,7 @@ impl CassandraBootstrapper {
                 )));
             }
 
+            tls = config.tls;
             (
                 config.contact_points,
                 config.username.unwrap_or_else(|| "extenddb".to_string()),
@@ -331,6 +335,7 @@ impl CassandraBootstrapper {
             replication_factor: resolved_replication_factor,
             datacenter: resolved_datacenter,
             max_connections: 10,
+            tls,
             cached_connection_string: None,
             instance_id: None,
         };
@@ -1006,6 +1011,7 @@ impl Bootstrapper for CassandraBootstrapper {
             &self.config.app_password,
             self.replication_factor,
             &self.datacenter,
+            self.tls.as_ref(),
         )
     }
 }
@@ -1021,6 +1027,10 @@ impl CassandraBootstrapper {
     ///
     /// Writes the replication factor and datacenter `init` created its
     /// keyspaces with, so the account keyspaces `serve` creates later match.
+    ///
+    /// Writes `tls`, the `[storage.cassandra.tls]` of the config file `init`
+    /// read: `enabled = false` when it is false and each key that is set,
+    /// TOML-quoted, so `serve` and the commands connect as `init` did.
     fn backend_config_section(
         contact_point: &str,
         keyspace_prefix: &str,
@@ -1028,11 +1038,12 @@ impl CassandraBootstrapper {
         app_password: &str,
         replication_factor: u32,
         datacenter: &str,
+        tls: Option<&CassandraTlsConfig>,
     ) -> String {
         let user = toml::Value::String(app_user.to_owned());
         let password = toml::Value::String(app_password.to_owned());
         let datacenter = toml::Value::String(datacenter.to_owned());
-        format!(
+        let mut section = format!(
             r#"[storage.cassandra]
 contact_points = ["{contact_point}"]
 username = {user}               # Application role
@@ -1041,7 +1052,20 @@ keyspace_prefix = "{keyspace_prefix}"
 replication_factor = {replication_factor}           # Use 3 or more for a multi-node cluster
 datacenter = {datacenter}
 max_connections = 10"#
-        )
+        );
+        if let Some(tls) = tls {
+            section.push_str("\n\n[storage.cassandra.tls]");
+            if !tls.enabled {
+                section.push_str("\nenabled = false");
+            }
+            for (key, value) in tls.set_keys() {
+                section.push_str(&format!(
+                    "\n{key} = {}",
+                    toml::Value::String(value.to_owned())
+                ));
+            }
+        }
+        section
     }
 }
 
@@ -1147,8 +1171,8 @@ fn drop_summary(dropped: usize, left_alone: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CassandraBootstrapper, drop_summary, finish_destroy, fold_prefix_flag, left_alone_line,
-        split_keyspaces,
+        CassandraBootstrapper, CassandraStorageConfig, CassandraTlsConfig, drop_summary,
+        finish_destroy, fold_prefix_flag, left_alone_line, split_keyspaces,
     };
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -1303,6 +1327,7 @@ mod tests {
             "pw",
             1,
             "datacenter1",
+            None,
         );
         assert!(
             section.contains("keyspace_prefix = \"mycompany\""),
@@ -1319,10 +1344,23 @@ mod tests {
     /// connected without credentials and a `PasswordAuthenticator` node
     /// refused it. The section must parse into the config `serve` reads,
     /// carrying the application role, including a password with TOML-special
-    /// characters (a pre-existing role's password is not validated).
+    /// characters (a pre-existing role's password is not validated), and the
+    /// `[storage.cassandra.tls]` of the file `init` read (issue #472).
     #[test]
     fn backend_config_section_carries_the_application_role() {
-        for password in ["extenddb-local-dev", r#"a"b\c 'd' #e"#, ""] {
+        let tls = CassandraTlsConfig {
+            enabled: false,
+            ca_path: Some(r#"/etc/extenddb/ca "a"\b 'c' #d.pem"#.to_owned()),
+            server_name: Some("cassandra.internal".to_owned()),
+            client_cert_path: Some("/etc/extenddb/client.pem".to_owned()),
+            client_key_path: Some("/etc/extenddb/client-key.pem".to_owned()),
+        };
+        for (password, tls) in [
+            ("extenddb-local-dev", None),
+            (r#"a"b\c 'd' #e"#, None),
+            ("", None),
+            ("pw", Some(tls)),
+        ] {
             let section = CassandraBootstrapper::backend_config_section(
                 "127.0.0.1:9042",
                 "pfx",
@@ -1330,15 +1368,20 @@ mod tests {
                 password,
                 1,
                 "datacenter1",
+                tls.as_ref(),
             );
-            let doc: toml::Value = toml::from_str(&section).expect("section parses");
-            let config: crate::config::CassandraStorageConfig = doc
+            let doc: toml::Table = toml::from_str(&section).expect("section parses");
+            let table = doc
                 .get("storage")
                 .and_then(|s| s.get("cassandra"))
-                .expect("storage.cassandra")
-                .clone()
-                .try_into()
+                .and_then(toml::Value::as_table)
+                .expect("storage.cassandra");
+            let boxed = crate::config::deserialize_config(table)
                 .expect("section is a CassandraStorageConfig");
+            let config = boxed
+                .as_any()
+                .downcast_ref::<CassandraStorageConfig>()
+                .expect("cassandra config");
             // No message: the section holds the password.
             assert_eq!(config.username.as_deref(), Some("app_role"));
             assert!(
@@ -1346,6 +1389,7 @@ mod tests {
                 "password not carried"
             );
             assert_eq!(config.keyspace_prefix, "pfx");
+            assert_eq!(config.tls, tls);
         }
     }
 
@@ -1361,6 +1405,7 @@ mod tests {
             "pw",
             3,
             "dc-east.1",
+            None,
         );
         let doc: toml::Value = toml::from_str(&section).expect("section parses");
         let config: crate::config::CassandraStorageConfig = doc

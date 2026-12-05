@@ -49,6 +49,7 @@ pub mod table_engine;
 mod table_helpers;
 #[doc(hidden)]
 pub mod test_hooks;
+mod tls;
 pub mod ttl_worker;
 mod update_table;
 mod warm_throughput;

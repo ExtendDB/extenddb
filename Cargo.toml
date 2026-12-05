@@ -104,7 +104,9 @@ moka = { version = "0.12", features = ["future"] }
 # release), and extenddb-storage-cassandra converts bigdecimal's num-bigint 0.4
 # value into that type. The pins keep a fresh resolution, such as
 # `cargo install` without `--locked`, on versions that build.
-cdrs-tokio = { version = "~9.1.0", features = ["derive"] }
+# `rust-tls` is the driver's TLS transport (`[storage.cassandra.tls]`,
+# issue #472); it uses the rustls below.
+cdrs-tokio = { version = "~9.1.0", features = ["derive", "rust-tls"] }
 cassandra-protocol = "~4.1.0"
 # The BigInt of cassandra-protocol 4.1 (see above).
 num-bigint = "0.5"
@@ -203,6 +205,9 @@ web-time = "1"
 # TLS
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
+# The platform's root certificates, for a `[storage.cassandra.tls]` section
+# with no `ca_path`.
+rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 
 # Process management
