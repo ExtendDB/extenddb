@@ -98,13 +98,16 @@ urlencoding = { version = "2.1" }
 moka = { version = "0.12", features = ["future"] }
 
 # Database
-# cdrs-tokio stays on 9.0.x and cassandra-protocol on 4.0.x. cassandra-protocol
-# 4.1.0 moved its public BigInt to num-bigint 0.5, while bigdecimal 0.4 uses
-# num-bigint 0.4. extenddb-storage-cassandra then fails to compile. The pins
-# keep a fresh resolution, such as `cargo install` without `--locked`, on
-# versions that build.
-cdrs-tokio = { version = "~9.0.2", features = ["derive"] }
-cassandra-protocol = "~4.0.1"
+# cdrs-tokio stays on 9.1.x: 10.0.0 moves to cassandra-protocol 5 and makes
+# many of the driver's types non-exhaustive. cassandra-protocol stays on 4.1.x:
+# its public BigInt is num-bigint 0.5 (4.1.0 moved it from 0.4 in a minor
+# release), and extenddb-storage-cassandra converts bigdecimal's num-bigint 0.4
+# value into that type. The pins keep a fresh resolution, such as
+# `cargo install` without `--locked`, on versions that build.
+cdrs-tokio = { version = "~9.1.0", features = ["derive"] }
+cassandra-protocol = "~4.1.0"
+# The BigInt of cassandra-protocol 4.1 (see above).
+num-bigint = "0.5"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "json", "time", "uuid", "bigdecimal", "derive"] }
 # SQLite's C API, for the online backup API that sqlx does not expose. The
 # crate declares `links = "sqlite3"`, so one build holds one version of it:

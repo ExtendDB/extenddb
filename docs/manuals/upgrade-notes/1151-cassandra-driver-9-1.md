@@ -1,0 +1,5 @@
+### on Cassandra, the server reconnects after a node restart, and a start with no reachable node fails at once
+
+**What changed** (#1151). The Cassandra backend moves from cdrs-tokio 9.0.2 to 9.1.0. After the node it uses restarts, a server now reconnects and serves on. On a single node, in three runs of a `docker restart` while a client sent requests, a server with cdrs-tokio 9.0.2 (the driver of 1.1.0) never reconnected and stopped 57 to 84 s after the restart, and a server with 9.1.0 served again 2.0 to 7.9 s after the node accepted CQL. `serve`, `init` and `migrate` stop at once, in under 1 s, when no contact point accepts a connection or the password is wrong. 1.1.0 stopped after 10 s. The error still asks you to check that Cassandra is running and to verify the username and password.
+
+**Who is affected.** Cassandra deployments. A server started before its node accepts connections exits at once, where 1.1.0 waited up to 10 s for the node. Run it under a supervisor that starts it again, such as systemd or a container restart policy, as the Cassandra setup guide says. No catalog migration or configuration change is required.
