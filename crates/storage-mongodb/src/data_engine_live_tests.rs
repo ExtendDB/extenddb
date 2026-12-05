@@ -44,6 +44,9 @@ mod repair_pass;
 #[path = "data_engine_live_tests_delete_table.rs"]
 mod delete_table;
 
+#[path = "data_engine_live_tests_update_window.rs"]
+mod update_window;
+
 fn uri() -> String {
     std::env::var("EXTENDDB_TEST_MONGODB_URI").expect(
         "set EXTENDDB_TEST_MONGODB_URI to a MongoDB replica set, e.g. \
