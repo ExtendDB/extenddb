@@ -29,15 +29,15 @@ pub struct Extensions {
     /// at or under a built-in route, and is not at, under or above another
     /// extension's prefix. Each segment of the prefix is a literal segment
     /// that clients send as written: not empty, not `.` or `..`, not starting
-    /// with `:`, and only letters, digits and `-._~!$&'()+,;=:@%`. A violation
-    /// is a startup error. The server applies its response security headers to these
-    /// routes, and the layers in front of every route: a `ServiceUnavailable`
-    /// answer while the serving registration is lost, the refusal of a
-    /// repeated `host` or `authorization` header, and the request body
-    /// timeout. Nothing else applies: no authentication, no request rate
-    /// limit, and axum's default 2 MB body limit for the limited extractors
-    /// (none for a raw `Body`). A route that changes state or reads data
-    /// authenticates in its own handler or layer.
+    /// with `:`, and only letters, digits and `-._~!$&'()+,;=:@`. A violation
+    /// is a startup error. The server applies its response security headers
+    /// to these routes, and the layers in front of every route: a
+    /// `ServiceUnavailable` answer while the serving registration is lost,
+    /// the refusal of a repeated `host` or `authorization` header, and the
+    /// request body timeout. Nothing else applies: no authentication, no
+    /// request rate limit, and axum's default 2 MB body limit for the limited
+    /// extractors (none for a raw `Body`). A route that changes state or reads
+    /// data authenticates in its own handler or layer.
     pub http: Vec<(String, Router)>,
     /// Receives one record per request that reached authentication.
     pub request_observer: Option<Arc<dyn RequestObserver>>,
@@ -166,13 +166,14 @@ pub enum ExtensionMountError {
     /// A segment of the prefix is not a literal segment that clients send as
     /// written: it is empty (the prefix ends with `/` or has `//`), it is `.`
     /// or `..`, it starts with `:`, or it has a character other than letters,
-    /// digits and `-._~!$&'()+,;=:@%`. `Router::nest` panics on a segment
+    /// digits and `-._~!$&'()+,;=:@`. `Router::nest` panics on a segment
     /// that starts with `:` or `*`, and an extension at `/{id}` would take
     /// every top-level path the server does not register. hyper refuses a
     /// request path with `<`, `>`, a backtick, a space or a control byte.
-    /// Clients send `"`, `\`, `^`, `|`, `[`, `]` and bytes at or above 0x80
-    /// percent-encoded, and remove dot segments, so a router under such a
-    /// prefix mounts but clients do not reach it.
+    /// Some clients send `"`, `\`, `^`, `|`, `[`, `]` and bytes at or above
+    /// 0x80 percent-encoded, and some rewrite a `%` escape (Python's requests
+    /// sends `%41` as `A`). Clients remove dot segments. A router under such
+    /// a prefix mounts, but those clients do not reach it.
     BadShape {
         /// The prefix that was refused.
         prefix: String,
@@ -230,8 +231,8 @@ fn at_or_under(a: &str, b: &str) -> bool {
 
 /// Why one segment of an extension prefix is refused, or `None` for a
 /// literal segment that clients send as written. The characters allowed are
-/// RFC 3986's unreserved and sub-delims, `:`, `@` and `%`, less `*`, which
-/// axum's router reads as a wildcard.
+/// RFC 3986's unreserved and sub-delims with `:` and `@`, less `*`, which is
+/// part of axum's route syntax.
 fn bad_segment(segment: &str) -> Option<&'static str> {
     if segment.is_empty() {
         return Some("is empty: the prefix ends with '/' or has '//'");
@@ -242,16 +243,13 @@ fn bad_segment(segment: &str) -> Option<&'static str> {
     if segment.starts_with(':') {
         return Some("starts with ':', which axum's Router::nest refuses with a panic");
     }
-    if segment.contains(['{', '}', '*']) {
-        return Some("has '{', '}' or '*', which axum's router reads as a parameter or wildcard");
-    }
     if !segment
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()+,;=:@%".contains(&b))
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()+,;=:@".contains(&b))
     {
         return Some(
-            "has a character other than letters, digits and -._~!$&'()+,;=:@%, which \
-             clients send percent-encoded or hyper refuses in a request path",
+            "has a character other than letters, digits and -._~!$&'()+,;=:@, which some \
+             clients rewrite, hyper refuses in a request path or axum's route syntax uses",
         );
     }
     None

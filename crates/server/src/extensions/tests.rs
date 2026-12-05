@@ -177,7 +177,8 @@ fn a_prefix_at_under_or_above_an_earlier_extension_is_refused_naming_it() {
 /// Each refused prefix with the segment the refusal names: an empty segment;
 /// a parameter or wildcard in the axum 0.7 and 0.8 forms (`Router::nest`
 /// panics on a segment that starts with `:` or `*`); the bytes hyper refuses
-/// in a request path; characters clients send percent-encoded; dot segments.
+/// in a request path; characters some clients send percent-encoded; `%`
+/// escapes, which some clients rewrite; dot segments.
 #[test]
 fn a_prefix_segment_that_clients_do_not_send_as_written_is_refused_by_name() {
     let rows = [
@@ -200,6 +201,8 @@ fn a_prefix_segment_that_clients_do_not_send_as_written_is_refused_by_name() {
         ("/_x/a^b", "a^b"),
         ("/_x/a\\b", "a\\b"),
         ("/_x/[]", "[]"),
+        ("/_x/%41", "%41"),
+        ("/_x/%2E%2E", "%2E%2E"),
         ("/..", ".."),
         ("/.", "."),
         ("/_x/../y", ".."),
@@ -225,14 +228,13 @@ fn a_prefix_segment_that_clients_do_not_send_as_written_is_refused_by_name() {
     }
 }
 
-/// Every prefix the check accepts mounts, and a request to it as written is
-/// answered by the extension.
+/// Accepted prefixes that hold every allowed character between them mount,
+/// and a request to each as written is answered by the extension.
 #[tokio::test]
 async fn an_accepted_prefix_mounts_and_answers() {
     for prefix in [
         "/_x/y-z_1.v2",
         "/_x/a:b",
-        "/_x/%41",
         "/_x/~a!$&'()+,;=@",
         "/_x/...",
         "/_x/.well",
