@@ -842,7 +842,7 @@ checksum = "4d6867f1565b3aad85681f1015055b087fcfd840d6aeee6eee7f2da317603695"
 dependencies = [
  "autocfg",
  "libm",
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-integer",
  "num-traits",
  "serde",
@@ -994,9 +994,9 @@ dependencies = [
 
 [[package]]
 name = "cassandra-protocol"
-version = "4.0.1"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2b9432628147943eb265642273714eb5a5451bb61f652c1f06001c0ef3e099b"
+checksum = "d349ae221bb71a123e1bdee0f5559f19c724d42862c6681818ced176fc421957"
 dependencies = [
  "arc-swap",
  "bitflags",
@@ -1005,11 +1005,9 @@ dependencies = [
  "crc32fast",
  "derivative",
  "derive_more",
- "float_eq",
- "integer-encoding",
- "itertools 0.14.0",
+ "itertools",
  "lz4_flex",
- "num-bigint",
+ "num-bigint 0.5.1",
  "snap",
  "thiserror",
  "time",
@@ -1036,9 +1034,9 @@ dependencies = [
 
 [[package]]
 name = "cdrs-tokio"
-version = "9.0.2"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a209ff3bbfc3db4e1699cb0aff12dfd7a7361e3820736cba5d24eecb6ee224e8"
+checksum = "b26042d558bdfe1887f81ec3b8835283c4efcd48778e35966360ebd4776f20b3"
 dependencies = [
  "arc-swap",
  "atomic",
@@ -1049,7 +1047,7 @@ dependencies = [
  "derive_more",
  "futures",
  "fxhash",
- "itertools 0.14.0",
+ "itertools",
  "rand 0.10.2",
  "serde_json",
  "thiserror",
@@ -1060,14 +1058,14 @@ dependencies = [
 
 [[package]]
 name = "cdrs-tokio-helpers-derive"
-version = "5.0.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61cefbb7648a59bd7de42b0d8bdb5a39e029f429305190dec4e5ed56f98859cf"
+checksum = "2719147ac8cc92b7e97ae86531c17a2dea383f0b6ce56bec413ed0cb096b638f"
 dependencies = [
- "itertools 0.11.0",
+ "itertools",
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -1505,7 +1503,7 @@ dependencies = [
  "asn1-rs",
  "displaydoc",
  "nom",
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-traits",
  "rusticata-macros",
 ]
@@ -1967,6 +1965,7 @@ dependencies = [
  "extenddb-storage",
  "extenddb-storage-cassandra",
  "futures",
+ "num-bigint 0.5.1",
  "rand 0.9.4",
  "serde",
  "serde_json",
@@ -2115,12 +2114,6 @@ dependencies = [
  "crc32fast",
  "miniz_oxide",
 ]
-
-[[package]]
-name = "float_eq"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28a80e3145d8ad11ba0995949bbcf48b9df2be62772b3d351ef017dff6ecb853"
 
 [[package]]
 name = "flume"
@@ -2832,12 +2825,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "integer-encoding"
-version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14c00403deb17c3221a1fe4fb571b9ed0370b3dcd116553c77fa294a3d918699"
-
-[[package]]
 name = "ipconfig"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2867,18 +2854,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "itertools"
-version = "0.11.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1c173a5686ce8bfa551b3563d0c2170bf24ca44da99c7ca4bfdab5418c3fe57"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
@@ -3052,9 +3030,9 @@ dependencies = [
 
 [[package]]
 name = "lz4_flex"
-version = "0.13.1"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ef0d4ed8669f8f8826eb00dc878084aa8f253506c4fd5e8f58f5bce72ddb97e"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 dependencies = [
  "twox-hash",
 ]
@@ -3327,6 +3305,16 @@ name = "num-bigint"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -4417,7 +4405,7 @@ dependencies = [
  "log",
  "md-5 0.11.0",
  "memchr",
- "num-bigint",
+ "num-bigint 0.4.6",
  "rand 0.10.2",
  "serde",
  "serde_json",
