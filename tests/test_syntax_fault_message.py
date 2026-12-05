@@ -108,10 +108,9 @@ UNAUTHENTICATED_ROWS = {
 }
 
 # The authentication error for each signing: the start of its type after the
-# "#", and its message. For a missing signature, ExtendDB's type is
-# MissingAuthenticationToken and its message differs from the service's
-# (#1075). So the type is compared by its start, and that message is not
-# compared.
+# "#", and its message. For a missing signature, the service's answer to these
+# bodies is not measured, so the type is compared by its start and the message
+# is not compared.
 AUTHENTICATION_ERRORS = {
     "unsigned": ("MissingAuthenticationToken", None),
     "unknown-key": (
