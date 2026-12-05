@@ -397,9 +397,12 @@ pub struct DispatchMetrics {
     /// GSI/LSI name when the operation targets a secondary index.
     /// Used to attribute metrics to the specific index.
     pub index_name: Option<String>,
-    /// The requests or keys a backend throttled in a batch that answered 200,
-    /// counted per table by its catalog name. The server records each count
-    /// as read or write throttle events: its own bucket never saw them.
+    /// The throttle events of each table, by its catalog name, of a batch
+    /// that answered 200 with entries a backend throttled: one per throttled
+    /// request of a `BatchWriteItem`, and for a `BatchGetItem` one per started
+    /// 16 throttled keys of the table (`batch_get_item`'s
+    /// `read_throttle_events`). The server records each count as read or
+    /// write throttle events: its own bucket never saw them.
     pub throttled_tables: std::collections::BTreeMap<String, u32>,
 }
 
@@ -541,17 +544,42 @@ impl OperationContext {
 /// Dispatch an operation by name.
 ///
 /// Returns the JSON response body and sideband metrics for the metrics collector.
+pub async fn dispatch(
+    operation: &str,
+    body: serde_json::Value,
+    ctx: &OperationContext,
+    server_addr: &str,
+) -> Result<DispatchResult, DynamoDbError> {
+    dispatch_with_throttle_events(
+        operation,
+        body,
+        ctx,
+        server_addr,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .await
+}
+
+/// [`dispatch`], keeping the throttle events of a `BatchGetItem` or
+/// `BatchWriteItem` whose every entry a backend throttled in
+/// `throttled_tables`. Such a batch answers the throttle error alone; its
+/// events are those `DispatchMetrics::throttled_tables` carries on a 200.
 ///
 /// The server calls this inside the request scope
 /// (`extenddb_storage::request_scope`), so everything reached from here on the
 /// same task, including the storage backend and the error mappers, can read
 /// the request id and operation. The trace event at entry, under the target
 /// `extenddb_engine::dispatch`, is written inside that scope too.
-pub async fn dispatch(
+///
+/// # Errors
+///
+/// The error of the operation's handler.
+pub async fn dispatch_with_throttle_events(
     operation: &str,
     body: serde_json::Value,
     ctx: &OperationContext,
     server_addr: &str,
+    throttled_tables: &mut std::collections::BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
     tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
     match operation {
@@ -581,8 +609,8 @@ pub async fn dispatch(
         "Query" => handle_query(body, ctx).await,
         "Scan" => handle_scan(body, ctx).await,
         "SearchVectors" => handle_search_vectors(body, ctx).await,
-        "BatchGetItem" => handle_batch_get_item(body, ctx).await,
-        "BatchWriteItem" => handle_batch_write_item(body, ctx).await,
+        "BatchGetItem" => batch_get_item::batch_get_item(body, ctx, throttled_tables).await,
+        "BatchWriteItem" => batch_write_item::batch_write_item(body, ctx, throttled_tables).await,
         "TransactGetItems" => handle_transact_get_items(body, ctx).await,
         "TransactWriteItems" => handle_transact_write_items(body, ctx).await,
         "DescribeTimeToLive" => handle_describe_time_to_live(body, ctx)

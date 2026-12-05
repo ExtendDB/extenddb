@@ -45,6 +45,18 @@ pub async fn handle_batch_write_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    batch_write_item(body, ctx, &mut BTreeMap::new()).await
+}
+
+/// [`handle_batch_write_item`], adding the throttled requests of each table,
+/// by catalog name, to `throttled_tables`. A 200 moves them to
+/// `DispatchMetrics::throttled_tables`; a batch whose every request was
+/// throttled answers the throttle error and leaves them there.
+pub(crate) async fn batch_write_item(
+    body: Value,
+    ctx: &OperationContext,
+    throttled_tables: &mut BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
     let input: BatchWriteItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -113,6 +125,7 @@ pub async fn handle_batch_write_item(
         &input,
         &tables,
         lookups,
+        throttled_tables,
     )
     .await
 }
@@ -144,6 +157,7 @@ async fn write_batch(
     input: &BatchWriteItemInput,
     tables: &[(&str, &[WriteRequest])],
     lookups: Vec<Result<TableKeyInfo, StorageError>>,
+    throttled_tables: &mut BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
     let key_infos = check_batch(tables, lookups, limits)?;
 
@@ -216,7 +230,6 @@ async fn write_batch(
     let mut last_error = String::new();
     // The first throttle error; `throttled_tables` counts the throttled requests.
     let mut first_throttle: Option<DynamoDbError> = None;
-    let mut throttled_tables: BTreeMap<String, u32> = BTreeMap::new();
 
     'tables: for (table_index, ((table_name, reqs), key_info)) in
         tables.iter().zip(&key_infos).enumerate()
@@ -422,7 +435,7 @@ async fn write_batch(
         body,
         metrics: DispatchMetrics {
             write_capacity_units: wcu,
-            throttled_tables,
+            throttled_tables: std::mem::take(throttled_tables),
             ..Default::default()
         },
     })

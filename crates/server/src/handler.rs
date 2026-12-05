@@ -19,9 +19,8 @@ use crate::request_helpers::{
 };
 use crate::response::{error_response, record_error_metrics, success_response};
 use crate::throttle_helpers::{
-    batch_entry_counts, classify_data_operation, extract_partition_value,
-    record_partial_batch_throttle, table_description_to_throughput, throttle_error,
-    update_throttle_buckets,
+    classify_data_operation, extract_partition_value, record_partial_batch_throttle,
+    table_description_to_throughput, throttle_error, update_throttle_buckets,
 };
 
 /// Main Virtual `DynamoDB` request handler.
@@ -106,7 +105,7 @@ pub(crate) async fn handle_request(
         table_name,
         metric_table,
         partition_value,
-        batch_entries,
+        batch_throttle_events,
         dispatch_result,
         auth_us,
         authz_us,
@@ -206,22 +205,36 @@ pub(crate) async fn handle_request(
             success_response(&result.body, &request_id)
         }
         Err(e) => {
+            // A batch whose every entry was throttled counts in
+            // `ThrottledRequests` under its table when it names one table,
+            // and under the operation alone when it names more (measured
+            // 2026-12-05 on BatchGetItem in every minute that had one).
+            let throttled_table = match (e.is_throttle(), batch_throttle_events.len()) {
+                (true, 1) => batch_throttle_events.keys().next().map(String::as_str),
+                _ => metric_table.as_deref(),
+            };
             record_error_metrics(
                 &state.metrics,
                 &e,
                 &account_id,
-                metric_table.as_deref(),
+                throttled_table,
                 &operation,
             );
             // A throttle error from a batch is the engine's answer to a batch
-            // whose every entry a backend throttled: each entry is a throttle
-            // event, as on a 200. A throttle the backend reports on the catalog
-            // read also comes out as the batch's throttle error and counts every
-            // entry; the service has no such failure.
-            if e.is_throttle()
-                && let Some(entries) = &batch_entries
-            {
-                record_partial_batch_throttle(&state.metrics, &account_id, &operation, entries);
+            // whose every entry a backend throttled: its entries are throttle
+            // events, as on a 200. A throttle that the backend reports on a
+            // table lookup also comes out as the batch's throttle error. That
+            // batch records the events of the keys throttled before the
+            // lookup, and its `ThrottledRequests` point names a table only
+            // when those keys are in one table, which need not be the table
+            // whose lookup failed. The service has no such failure.
+            if e.is_throttle() {
+                record_partial_batch_throttle(
+                    &state.metrics,
+                    &account_id,
+                    &operation,
+                    &batch_throttle_events,
+                );
             }
             error_response(&e, &request_id)
         }
@@ -277,9 +290,9 @@ struct Served {
     table_name: Option<String>,
     metric_table: Option<String>,
     partition_value: Option<String>,
-    /// The entries of a batch by table, for the throttle events of a batch
-    /// whose every entry a backend throttled; `None` for any other request.
-    batch_entries: Option<std::collections::BTreeMap<String, u32>>,
+    /// The throttle events the engine kept for a batch whose every entry a
+    /// backend throttled; empty for any other request.
+    batch_throttle_events: std::collections::BTreeMap<String, u32>,
     dispatch_result: Result<extenddb_engine::DispatchResult, DynamoDbError>,
     auth_us: f64,
     authz_us: f64,
@@ -368,7 +381,7 @@ async fn serve_request(
                     metric_table: metric_table_name(operation, &input, &state.limits),
                     account_id,
                     partition_value: None,
-                    batch_entries: None,
+                    batch_throttle_events: std::collections::BTreeMap::new(),
                     dispatch_result: Err(e),
                     auth_us,
                     authz_us: 0.0,
@@ -519,14 +532,23 @@ async fn serve_request(
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
     // --- Dispatch segment ---
-    // The entries of a batch, for the throttle events of a batch whose every
-    // entry a backend throttled: the engine answers that one with the error
-    // alone (`input` moves into the dispatch).
-    let batch_entries = batch_entry_counts(operation, &input);
+    // The throttle events of a batch whose every entry a backend throttled:
+    // the engine answers that one with the error alone and keeps its events
+    // here.
+    let mut batch_throttle_events = std::collections::BTreeMap::new();
     let dispatch_start = std::time::Instant::now();
     let dispatch_result = match checked_search {
         Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
-        None => extenddb_engine::dispatch(operation, input, &ctx, &state.server_addr).await,
+        None => {
+            extenddb_engine::dispatch_with_throttle_events(
+                operation,
+                input,
+                &ctx,
+                &state.server_addr,
+                &mut batch_throttle_events,
+            )
+            .await
+        }
     };
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
@@ -560,7 +582,7 @@ async fn serve_request(
         table_name,
         metric_table,
         partition_value,
-        batch_entries,
+        batch_throttle_events,
         dispatch_result,
         auth_us,
         authz_us,

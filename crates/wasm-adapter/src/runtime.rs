@@ -11,8 +11,11 @@
 //! is the backup runtime, which it holds and passes to the engine natively
 //! only, as the engine's backup subsystem does not build for `wasm32`. It
 //! contains no `wasm-bindgen` and no network code: the "transport" is a direct
-//! function call into [`extenddb_engine::dispatch`], the call the HTTP server
-//! makes after its own checks of a request.
+//! function call into [`extenddb_engine::dispatch`]. After its own checks of a
+//! request, the HTTP server calls
+//! [`extenddb_engine::dispatch_with_throttle_events`], which answers as
+//! `dispatch` does and also keeps the throttle events of a batch whose every
+//! entry a backend throttled.
 //!
 //! # Operations the browser build cannot serve
 //!

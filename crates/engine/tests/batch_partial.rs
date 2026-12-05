@@ -76,7 +76,7 @@ fn pks(list: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The throttled entry count per table the engine hands the server.
+/// The throttle events per table the engine hands the server.
 fn counts(rows: &[(&str, u32)]) -> BTreeMap<String, u32> {
     rows.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect()
 }
@@ -168,13 +168,15 @@ async fn batch_get_partial_echoes_request_fields_and_charges_served_only() {
         );
         assert_eq!(result.metrics.read_capacity_units, 3.0);
         assert_eq!(result.metrics.returned_item_count, 3);
-        assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+        // Two keys refused for the table's capacity: one read throttle event.
+        assert_eq!(result.metrics.throttled_tables, counts(&[("T", 1)]));
     }
 }
 
 /// Two tables: one throttled on every key, the other fully served. The
-/// throttled table lists all its keys under `UnprocessedKeys`; the served
-/// table is absent from it.
+/// throttled table lists all its keys under `UnprocessedKeys` and is absent
+/// from `Responses` and `ConsumedCapacity`; the served table is absent from
+/// `UnprocessedKeys`.
 #[tokio::test]
 async fn batch_get_one_table_throttled_beside_a_served_table() {
     let store = Arc::new(
@@ -198,19 +200,18 @@ async fn batch_get_one_table_throttled_beside_a_served_table() {
     assert_eq!(unprocessed.len(), 1);
     assert_eq!(pks(&unprocessed["T"]["Keys"]), ["t1", "t2"]);
     assert!(unprocessed["T"].get("ConsistentRead").is_none());
-    // The fully throttled table keeps an empty list under Responses; the
-    // service left it out in 29 of 29 measured responses (2026-11-24).
+    // The fully throttled table is left out of Responses (measured
+    // 2026-12-05, 30 of 30 answers).
     let responses = result.body["Responses"].as_object().expect("map");
-    assert_eq!(responses.len(), 2);
-    assert_eq!(responses["T"], json!([]));
-    assert_eq!(pks(&result.body["Responses"]["U"]), ["u1", "u2"]);
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(pks(&responses["U"]), ["u1", "u2"]);
     // Eventually consistent reads under 4 KB: 0.5 each; nothing for T.
     assert_eq!(
         result.body["ConsumedCapacity"],
         json!([{"TableName": "U", "CapacityUnits": 1.0}])
     );
     assert_eq!(result.metrics.read_capacity_units, 1.0);
-    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 1)]));
 }
 
 /// A request that names its table by ARN is answered under the ARN, and the
