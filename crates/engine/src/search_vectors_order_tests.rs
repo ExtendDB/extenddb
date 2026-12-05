@@ -198,15 +198,32 @@ async fn the_size_counts_a_name_at_each_use_before_a_missing_table() {
     );
 }
 
-/// A body without `TopK` answers a ValidationException that names the member,
-/// ahead of a missing table. The service answers it so, with the position in
-/// the body after the member name (measured on 2026-11-24 in us-east-1).
+/// A body that lacks a required member answers a ValidationException that
+/// names the member, ahead of a missing table. The service answers it so, with
+/// the position of the body's closing brace after the member name (measured on
+/// 2026-11-24 and 2026-12-05 in us-east-1). With two members missing, it names
+/// the one that `SearchVectorsInput` declares first.
 #[tokio::test]
-async fn a_body_without_top_k_answers_validation_before_a_missing_table() {
+async fn a_body_without_a_required_member_answers_validation_before_a_missing_table() {
     let dir = TempDir::new().unwrap();
     let ctx = context(&dir).await;
-    let mut body = request("missing", 4, us(), None);
-    body.as_object_mut().unwrap().remove("TopK");
-    let refused = answer(&ctx, body).await;
-    assert!(validation("missing field `TopK`")(&refused), "{refused:?}");
+    let rows: [(&[&str], &str); 6] = [
+        (&["TopK"], "TopK"),
+        (&["TableName"], "TableName"),
+        (&["IndexName"], "IndexName"),
+        (&["SearchVector"], "SearchVector"),
+        (&["TableName", "TopK"], "TableName"),
+        (&["SearchVector", "TopK"], "SearchVector"),
+    ];
+    for (removed, named) in rows {
+        let mut body = request("missing", 4, us(), None);
+        for member in removed {
+            body.as_object_mut().unwrap().remove(*member);
+        }
+        let refused = answer(&ctx, body).await;
+        assert!(
+            validation(&format!("missing field `{named}`"))(&refused),
+            "without {removed:?}: {refused:?}"
+        );
+    }
 }

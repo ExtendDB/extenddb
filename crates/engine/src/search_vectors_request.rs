@@ -125,16 +125,25 @@ pub(super) async fn check(
     })
 }
 
+/// The members that `SearchVectorsInput` requires, in the order it declares
+/// them. serde names the first one that is missing.
+const REQUIRED: [&str; 4] = ["TableName", "IndexName", "SearchVector", "TopK"];
+
 /// The error of a body that does not read as a [`SearchVectorsInput`].
 ///
-/// The service answers a body without `TopK` with a `ValidationException`
-/// that reads `missing field `TopK``, followed by the position in the body
-/// (measured on 2026-11-24 in us-east-1). The body reaches this check parsed,
-/// so the position is not known here and the message ends at the member name.
-/// Every other read failure keeps [`crate::deserialize_error`]'s answer.
+/// The service answers a body that lacks one of the required members with a
+/// `ValidationException` that reads ``missing field `<member>` ``, followed by
+/// the position of the body's closing brace (measured on 2026-11-24 and
+/// 2026-12-05 in us-east-1). The body reaches this check parsed, so the
+/// position is not known here and the message ends at the member name. Every
+/// other read failure keeps [`crate::deserialize_error`]'s answer.
 fn read_error(e: serde_json::Error) -> DynamoDbError {
-    if e.to_string() == "missing field `TopK`" {
-        return DynamoDbError::ValidationException(e.to_string());
+    let msg = e.to_string();
+    if REQUIRED
+        .iter()
+        .any(|member| msg == format!("missing field `{member}`"))
+    {
+        return DynamoDbError::ValidationException(msg);
     }
     crate::deserialize_error(e)
 }
