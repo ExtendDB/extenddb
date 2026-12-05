@@ -391,62 +391,8 @@ The first release, so all 0.0.2 deployments were fresh installs.
 Catalog upgrades change the schema; behavior changes alter how the running server
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
-
-### v1.2.0: UpdateTable and DescribeTable answer `UPDATING` while a change applies, and UpdateTable refuses a second capacity change in that time
-
-**What changed** (#1093, closes #1043). Two answers change, as DynamoDB gives them (measured 2026-11-13, 2026-11-14 and 2026-11-17):
-
-- An UpdateTable that changes `ProvisionedThroughput`, `BillingMode`, `TableClass` or `StreamSpecification` answers `TableStatus` `UPDATING`. DescribeTable then reports `UPDATING` for `control_plane_delay_seconds` (the default is 0.25), and `ACTIVE` after it. v1.1.0 answered `ACTIVE` at once. A member equal to the table's stored value changes nothing, and the request answers `ACTIVE` as in v1.1.0. A `DeletionProtectionEnabled`, `OnDemandThroughput` or `WarmThroughput` change alone answers `ACTIVE`.
-- In that time, an UpdateTable that changes `ProvisionedThroughput` or `BillingMode` answers 400 `ResourceInUseException`, `Attempt to change a resource which is still in use: Table IOPS are currently being updated. Table: <name>`. v1.1.0 applied it. Of several such changes sent at one moment, one applies and the others get this 400.
-
-In that time the table serves item operations, Query, Scan, TTL, tags and backups as an `ACTIVE` table does. With a `control_plane_delay_seconds` of 0, the table stays `ACTIVE` and UpdateTable refuses no change.
-
-**Who is affected.** A client or script that sends a second capacity change right after the first one must wait until DescribeTable reports `ACTIVE`, as on DynamoDB. A deployment that sets `control_plane_delay_seconds` to 0 keeps the v1.1.0 answers. A tool that expects `ACTIVE` in the UpdateTable answer finds `UPDATING`. No catalog migration is required. Storage keeps the table `ACTIVE` and writes the end of the time to `status_transition_at`, so a rollback to v1.1.0 reads the same rows as `ACTIVE`.
-
-### v1.2.0: on Cassandra, a contended UpdateItem retries over a window that grows to 256 ms
-
-**What changed** (#878). On Cassandra, an UpdateItem that loses its version check to another writer on the same item, or finds the item held by another owner, sleeps a random time and tries again, up to 20 times. In 1.1.0 the sleeps were below a window that grew from 2 ms to 16 ms, 286 ms in all if every window were used. They are now below the window that PutItem and DeleteItem use, 4 ms doubling to 256 ms, 3,836 ms in all. PartiQL `UPDATE` and a TTL table take the same retries. The number of attempts, 21, does not change, and PutItem and DeleteItem, which make 9 attempts, behave as before. Two things change:
-
-- On a contended item one UpdateItem can now spend up to about 3.8 s asleep in the retries, plus the time of its 21 reads and writes. Under 1.1.0 the sleeps stopped at 286 ms. Fewer calls run out of attempts: in a test of 50 threads sending `ADD` to one item on a busy node, 144 of 100,000 calls used every attempt on 1.1.0 and none did here.
-- A call that still runs out of attempts answers 400 `TransactionConflictException`, and in one reviewer's runs it did so after 2.87 to 4.52 s. botocore does not retry that answer.
-
-**Who is affected.** Clients that send many UpdateItem calls to one item on Cassandra. A client with a request timeout near 2 s can time out on a contended call that 1.1.0 answered sooner. No catalog migration or configuration change is required.
-
-### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
-
-**What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.
-
-**Who is affected.** MongoDB deployments whose policies allow or deny on `aws:ResourceTag` for tables being deleted. No catalog migration or configuration change is required. PostgreSQL and SQLite already removed the tags and the catalog row together.
-
-### v1.2.0: `DeleteTable` refuses a table that is already DELETING, and a DELETING table is described without seven members
-
-**What changed** (#1411, fixes #602). Two answers change, as DynamoDB gives them (measured 2026-11-23 and 2026-11-30):
-
-- On PostgreSQL and SQLite, a `DeleteTable` on a table that is already `DELETING` answers 400 `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being deleted: <name>`. v1.1.0 answered 200 with the table's description. When several `DeleteTable` calls on one table run at once, one answers 200. With a `control_plane_delay_seconds` below 1 (the default is 0.25), SQLite, and PostgreSQL with one shared database when no reader holds the table, remove the table in that first call, and the others answer `ResourceNotFoundException`. Otherwise (a delay of 1 or more, a separate PostgreSQL data database, or a PostgreSQL drop deferred by a reader) the table is `DELETING`, and the others answer this 400. MongoDB and Cassandra do not change: a MongoDB table is `DELETING` only while a `DeleteTable` runs or after one that stopped part-way, and the next `DeleteTable` finishes it and answers 200. A Cassandra table is `DELETING` only when it is a restore target whose restore failed, while the restore reconciler removes it, and a `DeleteTable` then removes it and answers 200.
-- `DeleteTable`'s answer on every backend, and `DescribeTable` while a table is `DELETING`, no longer carry `KeySchema`, `AttributeDefinitions`, `CreationDateTime`, `WarmThroughput`, `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` and `VectorIndexes`. v1.1.0 sent them. The other members stay, and `TableStatus` is `DELETING` in `DeleteTable`'s answer on every backend (Cassandra answered `ACTIVE` in v1.1.0). A table that is not `DELETING` is described as before.
-
-**Who is affected.** A client or tool that reads `KeySchema`, `AttributeDefinitions` or `CreationDateTime` from the answer to `DeleteTable` or from a `DescribeTable` while the table is `DELETING` finds the member absent. A retry loop that treats a second 200 from `DeleteTable` as the sign that the delete is under way gets `ResourceInUseException`, and must treat it as the same sign or poll `DescribeTable` or `ListTables` until the table is gone. No catalog migration or configuration change is required.
-
-### v1.2.0: on PostgreSQL, a TTL disable bounds its index drop's lock wait
-
-**What changed** (#606). `UpdateTimeToLive` with `Enabled: false` drops the table's TTL index. The drop needs `ACCESS EXCLUSIVE`, and in 1.1.0 it waited with no timeout: behind a long reader, such as a table snapshot or an in-catalog backup, every later request on the table queued behind it until the reader finished. The drop now waits at most 1 s per attempt and retries for up to 5 s, so a reader stalls the table's other requests for at most 1 s at a time. The disable's answer changes in two ways:
-
-- The call can take up to about 5 s longer while a reader holds the table. An `UpdateTimeToLive` that enables TTL on the same table during that wait waits for it.
-- When the 5 s run out, the disable still answers 200 and logs `TTL index drop failed`. The index stays until the TTL worker's next pass (every 60 s) drops it, or an enable on another attribute replaces it. Until then, writes still evaluate the index's cast of the old attribute.
-
-**Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
-
-### v1.2.0: SQLite parallel Scan segments follow the partition key
-
-**What changed** (#1087). On SQLite, a parallel Scan puts an item in segment `crc32(partition key text) % TotalSegments`, the rule that the MongoDB backend uses. On a GSI, the rule uses the partition key of the index. 1.1.0 put a row in segment `rowid % TotalSegments`, so the items of one partition key could come back from two or more segments. ExtendDB now refuses a start key from another segment also when the item of the key no longer exists. 1.1.0 accepted such a key.
-
-**Who is affected.** A client that pages a parallel Scan of a SQLite deployment across the upgrade. The start keys that 1.1.0 returned follow the old rule. ExtendDB can refuse such a key as a key from another segment. When ExtendDB accepts it, the later pages follow the new rule, so the client can miss items or get items twice. Start such a Scan again after the upgrade. A Scan that pages across a rollback to 1.1.0 can get the same answers. PostgreSQL, MongoDB and Cassandra are not affected. No catalog migration or configuration change is required.
-
-### v1.2.0: on Cassandra, a `ClientRequestToken` row expires 10 minutes after its last write
-
-**What changed** (#852). On Cassandra, `TransactWriteItems` writes each token row with a TTL of 600 seconds. So a token stays used for 10 minutes after its last write, as on PostgreSQL, SQLite and MongoDB. 1.1.0 wrote the token rows with no TTL, so the token of a committed request never expired.
-
-**Who is affected.** Cassandra deployments whose clients send a `ClientRequestToken`. The same request sent again more than 10 minutes after its commit runs again, where 1.1.0 answered it as a replay. The token rows that 1.1.0 or an earlier release wrote keep no TTL after the upgrade, and they do not expire. So a later retry with such a token gets the answers of the [v1.1.0 token entry](#v110-a-clientrequesttoken-retry-compares-returnconsumedcapacity-and-returnitemcollectionmetrics) at any time. After a downgrade to 1.1.0, the token rows that 1.2.0 wrote expire 10 minutes after their last write. No catalog migration or configuration change is required.
+The notes for the next release are in `docs/manuals/upgrade-notes/` and move
+into this section when the release is made.
 
 ### v1.1.0: latency `segments` are summed into time buckets
 
