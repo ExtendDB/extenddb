@@ -90,7 +90,7 @@ fn throttling_reason_serializes_with_the_measured_field_names() {
 /// The error document of each throttle class: the namespace, the reasons
 /// field and its casing (`ThrottlingReasons` on the provisioned class and
 /// `RequestLimitExceeded`, `throttlingReasons` on `ThrottlingException`), the
-/// list omitted when empty, and the message. The three measured messages are
+/// list omitted when empty, and the message. The two measured messages are
 /// written out here, so a change to a message constant fails this test.
 #[test]
 fn throttle_error_documents_match_the_service() {
@@ -101,8 +101,6 @@ fn throttle_error_documents_match_the_service() {
     let request_limit = "com.amazonaws.dynamodb.v20120810#RequestLimitExceeded";
     let measured_provisioned = "The level of configured provisioned throughput for the table was exceeded. Consider increasing your provisioning level with the UpdateTable API.";
     let measured_hot_key = "Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html";
-    let measured_caps =
-        "Throughput exceeds the maximum OnDemandThroughput configured on table or index";
     let cases = [
         (
             DynamoDbError::provisioned_throughput_exceeded(
@@ -124,17 +122,6 @@ fn throttle_error_documents_match_the_service() {
                 "__type": throttling,
                 "message": measured_hot_key,
                 "throttlingReasons": listed("TableWriteKeyRangeThroughputExceeded"),
-            }),
-        ),
-        (
-            DynamoDbError::throttling(
-                MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-                one("TableReadMaxOnDemandThroughputExceeded"),
-            ),
-            serde_json::json!({
-                "__type": throttling,
-                "message": measured_caps,
-                "throttlingReasons": listed("TableReadMaxOnDemandThroughputExceeded"),
             }),
         ),
         (

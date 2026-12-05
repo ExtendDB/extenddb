@@ -20,16 +20,7 @@ pub(crate) fn table_description_to_throughput(
         .as_ref()
         .is_some_and(|bms| bms.billing_mode == extenddb_core::types::BillingMode::PayPerRequest);
     if is_on_demand {
-        // A table whose OnDemandThroughput caps are set is sized by them; the
-        // service names that limit on a throttle (MaxOnDemandThroughputExceeded,
-        // measured 2026-10-24), so the manager must know which case it is.
-        match desc.on_demand_throughput.as_ref() {
-            Some(caps) => extenddb_core::throttle::TableThroughput::on_demand_capped(
-                caps.max_read_request_units,
-                caps.max_write_request_units,
-            ),
-            None => extenddb_core::throttle::TableThroughput::on_demand(),
-        }
+        extenddb_core::throttle::TableThroughput::on_demand()
     } else {
         extenddb_core::throttle::TableThroughput::provisioned(
             desc.provisioned_throughput.read_capacity_units,
@@ -97,14 +88,7 @@ fn extract_throughput_from_response(
         .is_some_and(|bm| bm == "PAY_PER_REQUEST");
 
     if is_on_demand {
-        // Caps set on the table size its buckets; see table_description_to_throughput.
-        return Some(match desc.get("OnDemandThroughput") {
-            Some(caps) => extenddb_core::throttle::TableThroughput::on_demand_capped(
-                caps.get("MaxReadRequestUnits").and_then(Value::as_i64),
-                caps.get("MaxWriteRequestUnits").and_then(Value::as_i64),
-            ),
-            None => extenddb_core::throttle::TableThroughput::on_demand(),
-        });
+        return Some(extenddb_core::throttle::TableThroughput::on_demand());
     }
 
     let pt = desc.get("ProvisionedThroughput")?;
@@ -145,10 +129,10 @@ pub(crate) fn extract_partition_value(input: &Value, operation: &str) -> Option<
 /// on a write and on a `GetItem`, `BatchGetItem` or `TransactGetItems` read
 /// (the reads measured 2026-12-05), and no reasons list on a `Query`. A
 /// `Query` or `Scan` names no key, so the server never checks one against a
-/// key's bucket and never sends it this body; an on-demand table at its
-/// `OnDemandThroughput` caps gives `ThrottlingException` with the caps
-/// message and `Table{Read|Write}MaxOnDemandThroughputExceeded`. A hot key on a
-/// provisioned table was captured once on 2026-10-20 (a `BatchWriteItem`):
+/// key's bucket and never sends it this body. The `OnDemandThroughput` caps
+/// are not enforced (a capped table has the default ceilings), so the caps
+/// body the service sends is not produced here. A hot key on a provisioned
+/// table was captured once on 2026-10-20 (a `BatchWriteItem`):
 /// the provisioned class, the table message and
 /// `TableWriteKeyRangeThroughputExceeded`; the read form follows the
 /// documented grammar. Documented in the API Reference (ThrottlingReason,
@@ -162,8 +146,8 @@ pub(crate) fn throttle_error(
     table_arn: &str,
 ) -> DynamoDbError {
     use extenddb_core::error::{
-        MAX_ON_DEMAND_THROUGHPUT_MESSAGE, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-        REQUEST_LIMIT_EXCEEDED_MESSAGE, THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
+        PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
     };
     use extenddb_core::throttle::ThrottleCause;
     let op = if read { "Read" } else { "Write" };
@@ -174,12 +158,12 @@ pub(crate) fn throttle_error(
         }]
     };
     match cause {
-        ThrottleCause::Table {
-            on_demand: false, ..
-        } => DynamoDbError::provisioned_throughput_exceeded(
-            PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-            reason("ProvisionedThroughputExceeded"),
-        ),
+        ThrottleCause::Table { on_demand: false } => {
+            DynamoDbError::provisioned_throughput_exceeded(
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                reason("ProvisionedThroughputExceeded"),
+            )
+        }
         ThrottleCause::Partition { on_demand: false } => {
             DynamoDbError::provisioned_throughput_exceeded(
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
@@ -190,19 +174,7 @@ pub(crate) fn throttle_error(
             THROTTLING_EXCEPTION_MESSAGE,
             reason("KeyRangeThroughputExceeded"),
         ),
-        // `capped` is the refusing direction's own cap, so a table capped in
-        // one direction sends the default-ceiling body for the other.
-        ThrottleCause::Table {
-            on_demand: true,
-            capped: true,
-        } => DynamoDbError::throttling(
-            MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-            reason("MaxOnDemandThroughputExceeded"),
-        ),
-        ThrottleCause::Table {
-            on_demand: true,
-            capped: false,
-        } => {
+        ThrottleCause::Table { on_demand: true } => {
             DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, reason("AccountLimitExceeded"))
         }
         ThrottleCause::Account => DynamoDbError::request_limit_exceeded(
@@ -213,93 +185,10 @@ pub(crate) fn throttle_error(
 }
 
 #[cfg(test)]
-mod extract_throughput_tests {
-    use extenddb_core::types::{
-        BillingMode, BillingModeSummary, OnDemandThroughput, TableDescription,
-    };
-    use serde_json::json;
-
-    use super::{extract_throughput_from_response, table_description_to_throughput};
-
-    fn on_demand_description(caps: Option<OnDemandThroughput>) -> TableDescription {
-        TableDescription {
-            billing_mode_summary: Some(BillingModeSummary {
-                billing_mode: BillingMode::PayPerRequest,
-                last_update_to_pay_per_request_date_time: None,
-            }),
-            on_demand_throughput: caps,
-            ..TableDescription::default()
-        }
-    }
-
-    // The typed path registers a table lazily after a restart; it reads the
-    // caps the same way the response-body path does.
-    #[test]
-    fn typed_on_demand_description_with_caps_is_sized_by_them() {
-        let t = table_description_to_throughput(&on_demand_description(Some(OnDemandThroughput {
-            max_read_request_units: Some(1),
-            max_write_request_units: Some(2),
-        })));
-        assert_eq!((t.rcu, t.wcu, t.on_demand), (1.0, 2.0, true));
-        assert!(t.read_capped && t.write_capped);
-    }
-
-    #[test]
-    fn typed_on_demand_description_without_caps_or_with_removed_caps_keeps_the_defaults() {
-        let defaults = extenddb_core::throttle::TableThroughput::on_demand();
-        for caps in [
-            None,
-            Some(OnDemandThroughput {
-                max_read_request_units: Some(-1),
-                max_write_request_units: None,
-            }),
-        ] {
-            let t = table_description_to_throughput(&on_demand_description(caps));
-            assert!(t.on_demand && !t.read_capped && !t.write_capped);
-            assert_eq!((t.rcu, t.wcu), (defaults.rcu, defaults.wcu));
-        }
-    }
-
-    #[test]
-    fn provisioned_description_gives_its_units() {
-        let t = extract_throughput_from_response(&json!({
-            "TableDescription": {"ProvisionedThroughput": {"ReadCapacityUnits": 7, "WriteCapacityUnits": 3}}
-        }))
-        .expect("throughput");
-        assert_eq!((t.rcu, t.wcu, t.on_demand), (7.0, 3.0, false));
-        assert!(!t.read_capped && !t.write_capped);
-    }
-
-    #[test]
-    fn on_demand_description_without_caps_gives_the_default_ceilings() {
-        let t = extract_throughput_from_response(&json!({
-            "Table": {"BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}}
-        }))
-        .expect("throughput");
-        assert!(t.on_demand && !t.read_capped && !t.write_capped);
-        let defaults = extenddb_core::throttle::TableThroughput::on_demand();
-        assert_eq!((t.rcu, t.wcu), (defaults.rcu, defaults.wcu));
-    }
-
-    #[test]
-    fn on_demand_description_with_caps_is_sized_by_them() {
-        let t = extract_throughput_from_response(&json!({
-            "Table": {
-                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
-                "OnDemandThroughput": {"MaxReadRequestUnits": 1, "MaxWriteRequestUnits": 2}
-            }
-        }))
-        .expect("throughput");
-        assert_eq!((t.rcu, t.wcu, t.on_demand), (1.0, 2.0, true));
-        assert!(t.read_capped && t.write_capped);
-    }
-}
-
-#[cfg(test)]
 mod throttle_error_tests {
     use extenddb_core::error::{
-        DynamoDbError, MAX_ON_DEMAND_THROUGHPUT_MESSAGE, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-        REQUEST_LIMIT_EXCEEDED_MESSAGE, THROTTLING_EXCEPTION_MESSAGE,
+        DynamoDbError, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE,
     };
     use extenddb_core::throttle::ThrottleCause;
 
@@ -327,7 +216,7 @@ mod throttle_error_tests {
     /// message, the reason and the resource.
     #[test]
     fn maps_every_cause_and_direction() {
-        let table = |on_demand, capped| ThrottleCause::Table { on_demand, capped };
+        let table = |on_demand| ThrottleCause::Table { on_demand };
         let one = |limit: &str| vec![(limit.to_owned(), ARN.to_owned())];
         // (cause, read, class, message, reasons)
         type Case = (
@@ -339,14 +228,14 @@ mod throttle_error_tests {
         );
         let cases: Vec<Case> = vec![
             (
-                table(false, false),
+                table(false),
                 true,
                 "provisioned",
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
                 one("TableReadProvisionedThroughputExceeded"),
             ),
             (
-                table(false, false),
+                table(false),
                 false,
                 "provisioned",
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
@@ -381,28 +270,14 @@ mod throttle_error_tests {
                 one("TableWriteKeyRangeThroughputExceeded"),
             ),
             (
-                table(true, true),
-                true,
-                "throttling",
-                MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-                one("TableReadMaxOnDemandThroughputExceeded"),
-            ),
-            (
-                table(true, true),
-                false,
-                "throttling",
-                MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-                one("TableWriteMaxOnDemandThroughputExceeded"),
-            ),
-            (
-                table(true, false),
+                table(true),
                 true,
                 "throttling",
                 THROTTLING_EXCEPTION_MESSAGE,
                 one("TableReadAccountLimitExceeded"),
             ),
             (
-                table(true, false),
+                table(true),
                 false,
                 "throttling",
                 THROTTLING_EXCEPTION_MESSAGE,

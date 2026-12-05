@@ -1,6 +1,6 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! The cause a refusal carries and the OnDemandThroughput caps sizing.
+//! The cause a refusal carries and a bucket's rate changes.
 
 use super::*;
 
@@ -25,109 +25,31 @@ fn partition_throttle_carries_the_billing_mode() {
     }
 }
 
-/// An on-demand table with `OnDemandThroughput` caps is sized by the caps
-/// and refuses with the capped cause; an absent or non-positive cap keeps
-/// the default ceiling for its direction.
-#[test]
-fn on_demand_caps_size_the_table_bucket() {
-    let capped = TableThroughput::on_demand_capped(Some(1), Some(1));
-    assert!(capped.on_demand && capped.read_capped && capped.write_capped);
-    assert_eq!((capped.rcu, capped.wcu), (1.0, 1.0));
-
-    let half = TableThroughput::on_demand_capped(None, Some(5));
-    assert!(!half.read_capped && half.write_capped);
-    assert_eq!((half.rcu, half.wcu), (ON_DEMAND_DEFAULT_RCU, 5.0));
-
-    let removed = TableThroughput::on_demand_capped(Some(-1), Some(-1));
-    assert!(!removed.read_capped && !removed.write_capped);
-    assert_eq!(
-        (removed.rcu, removed.wcu),
-        (ON_DEMAND_DEFAULT_RCU, ON_DEMAND_DEFAULT_WCU)
-    );
-
-    let mgr = ThrottleManager::new(1_000_000, 1_000_000, true);
-    mgr.register_table("acct", "tbl", capped);
-    mgr.consume("acct", "tbl", 0.0, 1.0e9);
-    assert_eq!(
-        mgr.check_capacity("acct", "tbl", false, true),
-        ThrottleResult::ThrottledWrite(ThrottleCause::Table {
-            on_demand: true,
-            capped: true,
-        })
-    );
-    assert_eq!(
-        mgr.check_capacity("acct", "tbl", false, true).cause(),
-        Some(ThrottleCause::Table {
-            on_demand: true,
-            capped: true,
-        })
-    );
-    assert_eq!(ThrottleResult::Allowed.cause(), None);
-}
-
-/// A table capped in one direction reports the caps limit only for a
-/// refusal in that direction; the other direction is the default ceiling.
-#[test]
-fn half_capped_table_reports_the_cap_for_its_direction_only() {
-    let mgr = ThrottleManager::new(1_000_000, 1_000_000, true);
-    mgr.register_table(
-        "acct",
-        "tbl",
-        TableThroughput::on_demand_capped(None, Some(1)),
-    );
-    // Drain both buckets: the write cap of 1 and the default read ceiling.
-    mgr.consume("acct", "tbl", 1.0e9, 1.0e9);
-    assert_eq!(
-        mgr.check_capacity("acct", "tbl", false, true),
-        ThrottleResult::ThrottledWrite(ThrottleCause::Table {
-            on_demand: true,
-            capped: true,
-        })
-    );
-    assert_eq!(
-        mgr.check_capacity("acct", "tbl", true, false),
-        ThrottleResult::ThrottledRead(ThrottleCause::Table {
-            on_demand: true,
-            capped: false,
-        })
-    );
-}
-
-/// Re-registering a table (UpdateTable) moves its billing mode and caps.
+/// Re-registering a table (UpdateTable) moves its billing mode, and the
+/// cause a refusal carries follows it.
 #[test]
 fn register_table_updates_the_billing_mode() {
     let mgr = ThrottleManager::new(1_000_000, 1_000_000, true);
     mgr.register_table("acct", "tbl", TableThroughput::provisioned(1, 1));
-    mgr.register_table(
-        "acct",
-        "tbl",
-        TableThroughput::on_demand_capped(Some(1), Some(1)),
-    );
+    mgr.register_table("acct", "tbl", TableThroughput::on_demand());
     mgr.consume("acct", "tbl", 1.0e9, 0.0);
     assert_eq!(
-        mgr.check_capacity("acct", "tbl", true, false),
-        ThrottleResult::ThrottledRead(ThrottleCause::Table {
-            on_demand: true,
-            capped: true,
-        })
+        mgr.check_capacity("acct", "tbl", true, false).cause(),
+        Some(ThrottleCause::Table { on_demand: true })
     );
+    assert_eq!(ThrottleResult::Allowed.cause(), None);
 }
 
-/// Moving from the default on-demand ceilings to a cap keeps the same
-/// fraction of the burst window: a fresh default bucket holds one second
-/// of 4,000 WCU, which becomes one second of the 1 WRU cap (one token,
-/// not the 4,000 the table held a moment before), so a write is allowed
-/// and a write of more than one unit leaves the bucket refusing with the
-/// capped cause.
+/// Moving from the default on-demand ceilings to a lower rate keeps the same
+/// fraction of the burst window: a fresh default bucket holds one second of
+/// 4,000 WCU, which becomes one second of 1 WCU (one token, not the 4,000
+/// the table held a moment before), so a write is allowed and a write of
+/// more than one unit leaves the bucket refusing.
 #[test]
-fn register_table_scales_tokens_to_the_new_cap() {
+fn register_table_scales_a_positive_balance_to_the_new_rate() {
     let mgr = ThrottleManager::new(1_000_000, 1_000_000, true);
     mgr.register_table("acct", "tbl", TableThroughput::on_demand());
-    mgr.register_table(
-        "acct",
-        "tbl",
-        TableThroughput::on_demand_capped(Some(1), Some(1)),
-    );
+    mgr.register_table("acct", "tbl", TableThroughput::provisioned(1, 1));
     assert_eq!(
         mgr.check_capacity("acct", "tbl", false, true),
         ThrottleResult::Allowed
@@ -135,10 +57,7 @@ fn register_table_scales_tokens_to_the_new_cap() {
     mgr.consume("acct", "tbl", 0.0, 1.5);
     assert_eq!(
         mgr.check_capacity("acct", "tbl", false, true),
-        ThrottleResult::ThrottledWrite(ThrottleCause::Table {
-            on_demand: true,
-            capped: true,
-        })
+        ThrottleResult::ThrottledWrite(ThrottleCause::Table { on_demand: false })
     );
 }
 

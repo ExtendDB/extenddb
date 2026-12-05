@@ -40,13 +40,6 @@ pub const PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE: &str = "The level of configur
 /// (7,070 of 7,070, two Regions). No trailing period.
 pub const THROTTLING_EXCEPTION_MESSAGE: &str = "Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html";
 
-/// The `ThrottlingException` message the service sends when an on-demand
-/// table reaches the `OnDemandThroughput` caps set on it. Measured
-/// 2026-10-24 (100 of 100: 52 `Query` reads, 48 `BatchWriteItem` writes). No
-/// trailing period.
-pub const MAX_ON_DEMAND_THROUGHPUT_MESSAGE: &str =
-    "Throughput exceeds the maximum OnDemandThroughput configured on table or index";
-
 /// `RequestLimitExceeded` wording. The API Reference (PutItem Errors, read
 /// 2026-10-20) describes the error as throughput exceeding the account's
 /// quota and points at Support for an increase; the wire `message` field has
@@ -226,7 +219,7 @@ pub enum DynamoDbError {
     #[error("{message}")]
     ThrottlingException {
         /// Human-readable message; [`THROTTLING_EXCEPTION_MESSAGE`] for a hot
-        /// key, [`MAX_ON_DEMAND_THROUGHPUT_MESSAGE`] at the table's caps.
+        /// key.
         message: String,
         /// One entry per throttled resource.
         reasons: Vec<ThrottlingReason>,
