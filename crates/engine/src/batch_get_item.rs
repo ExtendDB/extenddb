@@ -232,6 +232,10 @@ pub async fn handle_batch_get_item(
                 table_items.push(item);
             }
         }
+        // A table whose every key was throttled is left out of `Responses`
+        // and, having no served read, of `ConsumedCapacity` (measured
+        // 2026-12-05: 30 of 30 answers beside a served table).
+        let served = table_unprocessed.len() < ka.keys.len();
         if !table_unprocessed.is_empty() {
             // The request's KeysAndAttributes with Keys reduced to the
             // unprocessed ones, in request order (the service's order is not
@@ -250,17 +254,18 @@ pub async fn handle_batch_get_item(
                 },
             );
         }
-        responses.insert(table_name.clone(), table_items);
+        if served {
+            responses.insert(table_name.clone(), table_items);
+        }
     }
 
     // No key of any table could be read: the call fails with the first
     // throttle error (API Reference; measured 2026-11-24, 24 of 24
-    // all-throttled batches answered 400). "First" is the request map's
-    // iteration order, so with tables of different billing modes either error
-    // class can come out; the service's choice for that case is not measured
-    // (one table per request in the sample). A table whose every key was
-    // throttled beside a served table keeps an empty `Responses` list; the
-    // service left it out in 29 of 29 measured responses.
+    // all-throttled batches answered 400, and 2026-12-05, 30 of 30 with one
+    // table). "First" is the request map's iteration order, so with tables of
+    // different billing modes either error class can come out. The service
+    // answered such a batch once (2026-12-05) with the provisioned class and
+    // one reason per table.
     if let Some(e) = first_throttle
         && throttled_tables.values().sum::<u32>() as usize == total_keys
     {
