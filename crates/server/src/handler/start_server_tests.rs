@@ -19,23 +19,29 @@ use extenddb_core::error::DynamoDbError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::throttle_wire_tests::build_state_with;
+use serde_json::{Value, json};
+
+use super::throttle_wire_tests::{build_state_with, create_table};
+use crate::AppState;
 use crate::extensions::{RequestObserver, RequestRecord};
 
 /// Records every call. With `panic_on_abandon` it then panics on the record
-/// of an abandoned request (status 0), which the server reports from a drop.
+/// of an abandoned request (status 0), which the server reports from a drop,
+/// and with `panic_on_operation` on every record of that operation.
 #[derive(Default)]
 struct Recording {
     records: Mutex<Vec<RequestRecord>>,
     panic_on_abandon: bool,
+    panic_on_operation: Option<&'static str>,
 }
 
 impl RequestObserver for Recording {
     fn on_response(&self, record: RequestRecord) {
         let abandoned = record.status == 0;
+        let named = self.panic_on_operation == Some(record.operation.as_str());
         self.records.lock().unwrap().push(record);
-        if abandoned && self.panic_on_abandon {
-            panic!("observer panic on an abandoned request");
+        if (abandoned && self.panic_on_abandon) || named {
+            panic!("observer panic");
         }
     }
 }
@@ -81,10 +87,18 @@ impl Reply {
 
 /// One HTTP/1.1 exchange over a fresh connection with `Connection: close`.
 async fn raw(addr: SocketAddr, request: &[u8]) -> Reply {
+    try_raw(addr, request).await.expect("a response")
+}
+
+/// As [`raw`], or `None` when the server closes the connection without a
+/// response.
+async fn try_raw(addr: SocketAddr, request: &[u8]) -> Option<Reply> {
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(request).await.expect("write");
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.expect("read");
+    if s.read_to_end(&mut buf).await.is_err() || buf.is_empty() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&buf).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").expect("head and body");
     let mut lines = head.lines();
@@ -120,11 +134,11 @@ async fn raw(addr: SocketAddr, request: &[u8]) -> Reply {
     } else {
         body.to_owned()
     };
-    Reply {
+    Some(Reply {
         status,
         headers,
         body,
-    }
+    })
 }
 
 fn get_req(path: &str) -> Vec<u8> {
@@ -141,14 +155,18 @@ fn post_req(path: &str, extra: &str, body: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Bind `127.0.0.1:0`, build the fixture state and spawn `start_server` with
-/// the given extension routers. `start_server` runs until a signal, so the
-/// caller aborts the returned task.
+/// Build the fixture state and spawn `start_server` with the given extension
+/// routers, as [`start`] does.
 async fn serve(
     extensions: Vec<(String, Router)>,
     observer: Option<Arc<Recording>>,
     auth_delay_ms: u64,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    start(fixture(observer, auth_delay_ms).await, extensions, |_| {}).await
+}
+
+/// The fixture state with the stub authentication and `observer`.
+async fn fixture(observer: Option<Arc<Recording>>, auth_delay_ms: u64) -> Arc<AppState> {
     let installed = observer.map(|o| o as Arc<dyn RequestObserver>);
     let (state, _) = build_state_with(
         None,
@@ -161,9 +179,21 @@ async fn serve(
         installed,
     )
     .await;
-    let state = Arc::try_unwrap(state)
+    state
+}
+
+/// Bind `127.0.0.1:0` and spawn `start_server` with `state`, changed by
+/// `tune`, and the given extension routers. `start_server` runs until a
+/// signal, so the caller aborts the returned task.
+async fn start(
+    state: Arc<AppState>,
+    extensions: Vec<(String, Router)>,
+    tune: impl FnOnce(&mut AppState),
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let mut state = Arc::try_unwrap(state)
         .ok()
         .expect("the fixture holds the only reference");
+    tune(&mut state);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let task = tokio::spawn(async move {
@@ -324,4 +354,50 @@ async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero()
 
         task.abort();
     }
+}
+
+/// A panicking observer does not close the connection of a request that
+/// applied a write. The client gets 200, so it does not send the write again.
+/// The client here retries on a connection closed without a response, as an
+/// SDK does: boto3 with `max_attempts=3` sends up to four attempts.
+#[tokio::test]
+async fn a_panicking_observer_does_not_make_the_client_repeat_an_applied_write() {
+    let observer = Arc::new(Recording {
+        panic_on_operation: Some("UpdateItem"),
+        ..Recording::default()
+    });
+    let state = fixture(Some(observer.clone()), 0).await;
+    create_table(&state, "counter", json!({"BillingMode": "PAY_PER_REQUEST"})).await;
+    let (addr, task) = start(state, Vec::new(), |_| {}).await;
+
+    let add = post_req(
+        "/",
+        "X-Amz-Target: DynamoDB_20120810.UpdateItem\r\n",
+        br#"{"TableName":"counter","Key":{"pk":{"S":"c"}},"UpdateExpression":"ADD c :one","ExpressionAttributeValues":{":one":{"N":"1"}}}"#,
+    );
+    let mut attempts = 0;
+    let mut reply = None;
+    while reply.is_none() && attempts < 4 {
+        attempts += 1;
+        reply = try_raw(addr, &add).await;
+    }
+    let get = post_req(
+        "/",
+        "X-Amz-Target: DynamoDB_20120810.GetItem\r\n",
+        br#"{"TableName":"counter","Key":{"pk":{"S":"c"}}}"#,
+    );
+    let item: Value = serde_json::from_str(&raw(addr, &get).await.body).expect("json body");
+    assert_eq!(item["Item"]["c"]["N"], "1", "after {attempts} attempts");
+    let reply = reply.expect("the UpdateItem got a response");
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let updates = observer
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.operation == "UpdateItem")
+        .count();
+    assert_eq!((attempts, updates), (1, 1));
+
+    task.abort();
 }

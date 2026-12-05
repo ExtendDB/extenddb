@@ -174,7 +174,7 @@ pub(crate) async fn handle_request(
                 record.status = response.status().as_u16();
                 record.error_type = Some(refused.error.error_type().to_owned());
                 record.latency_us = elapsed_us(handler_start);
-                observer.on_response(record);
+                observe(observer.as_ref(), record);
             }
             return response;
         }
@@ -328,7 +328,7 @@ pub(crate) async fn handle_request(
         record.status = response.status().as_u16();
         record.error_type = record_error_type;
         record.latency_us = elapsed_us(handler_start);
-        observer.on_response(record);
+        observe(observer.as_ref(), record);
     }
 
     response
@@ -339,6 +339,24 @@ fn elapsed_us(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Hand one record to the observer. A panic in `on_response` is caught and
+/// logged with the request id, and the response is sent as usual: the
+/// request may have applied a write, and a connection closed without a
+/// response makes an SDK send that write again.
+fn observe(
+    observer: &dyn crate::extensions::RequestObserver,
+    record: crate::extensions::RequestRecord,
+) {
+    let request_id = record.request_id.clone();
+    let call = std::panic::AssertUnwindSafe(|| observer.on_response(record));
+    if std::panic::catch_unwind(call).is_err() {
+        tracing::error!(
+            request_id = %request_id,
+            "the request observer panicked; the response is sent as usual"
+        );
+    }
+}
+
 /// Holds the one record of an observed request while `serve_request` runs.
 /// If the handler future is dropped before its normal exit (the client went
 /// away while the request was in flight), `Drop` reports the record with
@@ -346,10 +364,8 @@ fn elapsed_us(start: std::time::Instant) -> u64 {
 /// on. On the normal path `disarm` hands the record back for the exit to
 /// complete and report. A handler that panics drops the guard during
 /// unwinding; the observer is not called then, since a panic in the observer
-/// at that point would abort the process. A panic in the observer from this
-/// `Drop` when no panic is unwinding propagates out of the drop to the task
-/// that runs the connection (HTTP/1.1) or the stream (HTTP/2), where tokio
-/// catches it.
+/// at that point would abort the process. When no panic is unwinding,
+/// `observe` catches a panic in the observer here as on the other exits.
 struct AbandonGuard {
     observer: Arc<dyn crate::extensions::RequestObserver>,
     record: Option<crate::extensions::RequestRecord>,
@@ -369,7 +385,7 @@ impl Drop for AbandonGuard {
         }
         if let Some(mut record) = self.record.take() {
             record.latency_us = elapsed_us(self.started);
-            self.observer.on_response(record);
+            observe(self.observer.as_ref(), record);
         }
     }
 }
