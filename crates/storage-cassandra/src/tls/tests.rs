@@ -76,8 +76,8 @@ fn an_owner_only_client_key_is_accepted() {
     assert!(config.client_auth_cert_resolver.has_certs());
 }
 
-/// The refusals, each with the setting named: a client key other users can
-/// read, a missing file, a file with no certificate, a client certificate
+/// The refusals, each with the setting named: a client key the KEK file's
+/// rule refuses (its group can read it), a missing file, a file with no certificate, a client certificate
 /// without its key, and a server name that is neither a DNS name nor an IP
 /// address.
 #[cfg(unix)]
@@ -97,8 +97,7 @@ fn a_bad_section_is_refused_with_the_setting_named() {
                 client_key_path: Some(key.clone()),
                 ..section()
             },
-            "has permissions 0640, which let other users read it. Make it readable by its owner \
-             only: `chmod 600` on the file.",
+            "group access is accepted only on a file that root owns; remove it with `chmod g-rwx`",
         ),
         (
             CassandraTlsConfig {

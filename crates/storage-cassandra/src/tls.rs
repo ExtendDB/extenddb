@@ -49,9 +49,9 @@ impl CassandraTlsConfig {
     ///
     /// # Errors
     ///
-    /// A file cannot be read or holds no usable PEM object, the client key is
-    /// readable by other users, or only one of the client certificate and key
-    /// is set.
+    /// A file cannot be read or holds no usable PEM object, the secret file
+    /// rule refuses the client key, or only one of the client certificate and
+    /// key is set.
     pub(crate) fn client_config(&self) -> Result<Arc<ClientConfig>, StorageError> {
         let mut roots = RootCertStore::empty();
         match &self.ca_path {
@@ -88,14 +88,12 @@ impl CassandraTlsConfig {
         .with_root_certificates(roots);
 
         let config = match (&self.client_cert_path, &self.client_key_path) {
-            (Some(cert_path), Some(key_path)) => {
-                owner_only(key_path)?;
-                let key = PrivateKeyDer::from_pem_file(key_path)
-                    .map_err(|e| failed("read", "client_key_path", key_path, &e))?;
-                builder
-                    .with_client_auth_cert(certificates("client_cert_path", cert_path)?, key)
-                    .map_err(|e| failed("use", "client_key_path", key_path, &e))?
-            }
+            (Some(cert_path), Some(key_path)) => builder
+                .with_client_auth_cert(
+                    certificates("client_cert_path", cert_path)?,
+                    client_key(key_path)?,
+                )
+                .map_err(|e| failed("use", "client_key_path", key_path, &e))?,
             (None, None) => builder.with_no_client_auth(),
             _ => {
                 return Err(StorageError::Connection(format!(
@@ -121,30 +119,26 @@ fn certificates(key: &str, path: &str) -> Result<Vec<CertificateDer<'static>>, S
     Ok(certs)
 }
 
-/// The client key must be readable by its owner only, like the server's own
-/// key: a key other users can read is refused, and the message gives the fix.
-fn owner_only(key_path: &str) -> Result<(), StorageError> {
+/// The client key, read through the rule the KEK file is read through
+/// (`extenddb_auth::secret_file`): root or the server's user owns it, others
+/// have no access, and its group has access only when root owns it and the
+/// group is the server's (a Kubernetes Secret volume with `fsGroup`). The
+/// path resolves first, so a symlink is judged by its target, and the key is
+/// read from the descriptor the rule judged.
+fn client_key(key_path: &str) -> Result<PrivateKeyDer<'static>, StorageError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mode = std::fs::metadata(key_path)
-            .map_err(|e| failed("read", "client_key_path", key_path, &e))?
-            .permissions()
-            .mode()
-            & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(StorageError::Connection(format!(
-                "{SECTION}: client_key_path {key_path:?} has permissions {mode:04o}, which let \
-                 other users read it. Make it readable by its owner only: `chmod 600` on the file."
-            )));
-        }
+        let canonical = std::fs::canonicalize(key_path)
+            .map_err(|e| failed("read", "client_key_path", key_path, &e))?;
+        let file = extenddb_auth::secret_file::open_checked(&canonical).map_err(|reason| {
+            StorageError::Connection(format!("{SECTION}: client_key_path {key_path:?} {reason}"))
+        })?;
+        PrivateKeyDer::from_pem_reader(file)
+            .map_err(|e| failed("read", "client_key_path", key_path, &e))
     }
     #[cfg(not(unix))]
-    {
-        let _ = key_path;
-    }
-    Ok(())
+    PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| failed("read", "client_key_path", key_path, &e))
 }
 
 fn failed(verb: &str, key: &str, path: &str, error: &dyn std::fmt::Display) -> StorageError {

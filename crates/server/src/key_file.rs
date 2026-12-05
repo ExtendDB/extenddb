@@ -26,7 +26,7 @@
 //!    cannot see the group's other members. Other platforms check the owner
 //!    and the mode only ([`ACL_NOT_READ`]).
 //!
-//! Checks 3 and 4 are `extenddb_auth::secret_file`'s rule.
+//! `extenddb_auth::secret_file::open_checked` runs checks 3 and 4.
 //!
 //! The file's format is the key ring's ([`parse_kek_file`]): the 32-byte key
 //! in standard base64 with padding, 44 characters, and at most one trailing
@@ -37,7 +37,7 @@
 use std::path::Path;
 
 #[cfg(unix)]
-use extenddb_auth::secret_file::{FileFacts, effective_ids, judge, read_acl};
+use extenddb_auth::secret_file::open_checked;
 use extenddb_storage::key_ring::{Kek, parse_kek_file};
 use extenddb_storage::secret_cipher::KEY_LEN;
 use zeroize::Zeroizing;
@@ -207,33 +207,7 @@ pub fn same_file_system(a: &Path, b: &Path) -> bool {
 /// reason starts with a verb, after the file's name.
 #[cfg(unix)]
 fn read_checked(canonical: &Path) -> Result<Kek, String> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-    // `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer and
-    // `O_NOCTTY` keeps a terminal from becoming the daemon's; check 3 then
-    // refuses both as not a regular file.
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(canonical)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                "was replaced by a symlink after its path was resolved".to_owned()
-            } else {
-                format!("cannot be opened: {e}")
-            }
-        })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot be read: {e}"))?;
-    let facts = FileFacts {
-        regular: meta.file_type().is_file(),
-        uid: meta.uid(),
-        gid: meta.gid(),
-        mode: meta.mode() & 0o7777,
-    };
-    let acl = read_acl(&file)?;
-    judge(&facts, acl.as_deref(), effective_ids())?;
+    let mut file = open_checked(canonical)?;
 
     // A KEK file holds at most 45 bytes; this many more lets the parser say
     // how long a wrong file is, up to its size.

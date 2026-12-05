@@ -16,15 +16,61 @@
 //!   on a file that root owns, and only for the effective group: the rule
 //!   cannot see the group's other members. Other platforms check the owner
 //!   and the mode only.
+//!
+//! [`open_checked`] opens the file and judges it on the descriptor it reads
+//! from, so the file cannot be swapped between the check and the read. The
+//! KEK file and the Cassandra client key
+//! (`[storage.cassandra.tls] client_key_path`) are read through it.
+
+use std::path::Path;
+
+/// Open the file at `canonical`, a path with no symlink in it, and judge it
+/// by the rule on the descriptor. The reason starts with a verb, after the
+/// file's name.
+///
+/// # Errors
+///
+/// The file cannot be opened or read, or the rule refuses it.
+#[cfg(unix)]
+pub fn open_checked(canonical: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer and
+    // `O_NOCTTY` keeps a terminal from becoming the daemon's; check 3 then
+    // refuses both as not a regular file.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(canonical)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                "was replaced by a symlink after its path was resolved".to_owned()
+            } else {
+                format!("cannot be opened: {e}")
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot be read: {e}"))?;
+    let facts = FileFacts {
+        regular: meta.file_type().is_file(),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        mode: meta.mode() & 0o7777,
+    };
+    let acl = read_acl(&file)?;
+    judge(&facts, acl.as_deref(), effective_ids())?;
+    Ok(file)
+}
 
 /// What checks 3 and 4 read of the descriptor's `fstat`.
 #[derive(Debug, Clone, Copy)]
-pub struct FileFacts {
-    pub regular: bool,
-    pub uid: u32,
-    pub gid: u32,
+struct FileFacts {
+    regular: bool,
+    uid: u32,
+    gid: u32,
     /// The permission bits, with setuid, setgid and sticky.
-    pub mode: u32,
+    mode: u32,
 }
 
 /// The effective user and group of this process.
@@ -134,7 +180,7 @@ pub fn read_acl(_file: &std::fs::File) -> Result<Option<Vec<AclEntry>>, String> 
 /// Checks 3 and 4 on what the descriptor gave, with `acl` read before the
 /// group bits are judged. The reason starts with a verb, after the file's
 /// name.
-pub fn judge(facts: &FileFacts, acl: Option<&[AclEntry]>, ids: Ids) -> Result<(), String> {
+fn judge(facts: &FileFacts, acl: Option<&[AclEntry]>, ids: Ids) -> Result<(), String> {
     let mode = facts.mode;
     if !facts.regular {
         return Err("is not a regular file".to_owned());

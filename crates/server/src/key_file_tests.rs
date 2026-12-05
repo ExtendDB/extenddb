@@ -8,7 +8,7 @@
 #[cfg(target_os = "linux")]
 use extenddb_auth::secret_file::{
     ACL_GROUP, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER, ACL_USER_OBJ, ACL_XATTR_VERSION,
-    AclEntry,
+    AclEntry, effective_ids, read_acl,
 };
 
 use super::*;

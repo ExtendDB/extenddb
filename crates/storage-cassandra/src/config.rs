@@ -99,8 +99,9 @@ pub struct CassandraTlsConfig {
     /// nodes), with `client_key_path`.
     pub client_cert_path: Option<String>,
 
-    /// PEM private key of `client_cert_path`. The file must be readable by
-    /// its owner only.
+    /// PEM private key of `client_cert_path`, read through the KEK file's
+    /// rule: owned by root or the server's user, no access for others, and
+    /// group access only on a file root owns whose group is the server's.
     pub client_key_path: Option<String>,
 }
 
