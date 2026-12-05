@@ -83,7 +83,8 @@ const IS_LEFT_SIDE: &str =
     "The left hand side argument to IS must be a Variable Reference, Literal, or Path";
 
 /// The refusal of a condition check outside an ExecuteTransaction: a bare
-/// expression statement, and `EXISTS(SELECT ...)` in ExecuteStatement.
+/// expression statement, and `EXISTS(SELECT ...)` in ExecuteStatement and
+/// BatchExecuteStatement.
 pub const EXISTS_OUTSIDE_TRANSACTION: &str =
     "EXISTS can only be used in ExecuteTransaction write requests.";
 
@@ -121,7 +122,7 @@ const NO_COMPARISON: &str = "Expected a comparison operator";
 /// Returns a [`ParseError`] whose `message` is the service's
 /// `ValidationException` text for the failure.
 pub fn parse(input: &str) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, None, false, inline))
+    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, None, false, false, inline))
 }
 
 /// [`parse`] for a request that gives `parameters` values for the statement's
@@ -133,26 +134,38 @@ pub fn parse(input: &str) -> PResult<Statement> {
 ///
 /// As [`parse`].
 pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), false, inline))
+    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), false, false, inline))
 }
 
-/// [`parse_for_request`] for an ExecuteStatement request, which refuses an
-/// `EXISTS(SELECT ...)` statement ahead of the table name rule and of the
-/// walk of its condition (measured 2026-11-02 with a table name of two
-/// characters and a `+` in the condition).
+/// [`parse_for_request`] for an ExecuteStatement request and for each
+/// statement of a BatchExecuteStatement request. Both refuse an
+/// `EXISTS(SELECT ...)` statement with no syntax error ahead of its other
+/// refusals. [`walk`] gives the order and its measurements.
 ///
 /// # Errors
 ///
 /// As [`parse`].
 pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, inline))
+    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, false, inline))
+}
+
+/// [`parse_for_execute_statement`] for an ExecuteStatement request alone. A
+/// SELECT with no index whose WHERE repeats its first operand is also refused,
+/// after the other refusals of the statement (see
+/// `Findings::distinct_operand`). A batch statement keeps the answers it had.
+///
+/// # Errors
+///
+/// As [`parse`].
+pub fn parse_for_single_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
+    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, true, inline))
 }
 
 /// [`parse`] with the full caps on the calling thread, for the tests that
 /// measure the stack a deep statement needs.
 #[cfg(test)]
 pub(crate) fn parse_with_full_caps(input: &str) -> PResult<Statement> {
-    parse_attempt(input, None, false, false).expect("only an inline parse runs out of budget")
+    parse_attempt(input, None, false, false, false).expect("only an inline parse runs out of budget")
 }
 
 /// One parse of `input`, for a request with `parameters` values when that is
@@ -163,6 +176,7 @@ fn parse_attempt(
     input: &str,
     parameters: Option<usize>,
     refuse_exists: bool,
+    refuse_distinct: bool,
     inline: bool,
 ) -> Option<PResult<Statement>> {
     // A lexing failure carries nothing after the prefix (see the lexer).
@@ -174,7 +188,8 @@ fn parse_attempt(
         pos: 0,
         next_param: 0,
         parameters,
-        refuse_exists,
+        refuse_exists: false,
+        refuse_distinct,
         found: Findings::default(),
         select_list_call: None,
         table: None,
@@ -189,6 +204,7 @@ fn parse_attempt(
         brackets: Brackets::Refused,
         bracket_groups: None,
     };
+    p.refuse_exists = refuse_exists && p.at_exists_statement();
 
     // A number literal that cannot be converted fails the whole statement
     // before parsing starts.
@@ -219,10 +235,13 @@ struct Parser {
     /// How many parameters the request gives, when the statement is parsed
     /// for a request.
     parameters: Option<usize>,
-    /// Whether the parse is for an ExecuteStatement request: an
-    /// `EXISTS(SELECT ...)` statement is refused, and a SELECT whose WHERE
-    /// repeats its first operand is refused (see `Findings::distinct_operand`).
+    /// Whether the statement is an `EXISTS(SELECT ...)` that the request
+    /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,
+    /// Whether the parse is for an ExecuteStatement request, which refuses a
+    /// SELECT whose WHERE repeats its first operand (see
+    /// `Findings::distinct_operand`). BatchExecuteStatement does not.
+    refuse_distinct: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
     /// parses; see [`walk`].

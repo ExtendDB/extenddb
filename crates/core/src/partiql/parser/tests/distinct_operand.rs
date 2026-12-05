@@ -15,7 +15,7 @@ fn refusal(operator: &str, name: &str) -> String {
 }
 
 fn request(sql: &str) -> PResult<Statement> {
-    parse_for_execute_statement(sql, 0)
+    parse_for_single_execute_statement(sql, 0)
 }
 
 fn request_err(sql: &str) -> String {
@@ -50,13 +50,18 @@ fn only_an_execute_statement_select_is_refused() {
         "DELETE FROM \"tbl\" WHERE pk = 'a' AND a IN <<a>>",
         "DELETE FROM \"tbl\" WHERE pk = pk",
         "SELECT pk FROM \"tbl\".\"idx\" WHERE gk = gk",
+        "SELECT pk FROM \"tbl\".\"nope\" WHERE gk = 'a' AND a = a",
     ] {
         assert!(request(sql).is_ok(), "{sql}");
     }
     // The same SELECT through a batch or transaction parse is not refused.
     assert!(
-        parse_for_request("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND a = a", 0).is_ok(),
+        parse_for_execute_statement("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND a = a", 0).is_ok(),
         "batch"
+    );
+    assert!(
+        parse_for_request("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND a = a", 0).is_ok(),
+        "transaction"
     );
     assert!(parse("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND a = a").is_ok());
 }
@@ -77,11 +82,11 @@ fn the_other_refusals_of_the_statement_come_first() {
             PARAMETER_COUNT_MISMATCH,
         ),
     ] {
-        let message = parse_for_execute_statement(sql, parameters)
+        let message = parse_for_single_execute_statement(sql, parameters)
             .unwrap_err()
             .message;
         assert!(message.starts_with(expected), "{sql}: {message}");
-        let main = parse_for_execute_statement(&sql.replace("a = a", "a = b"), parameters)
+        let main = parse_for_single_execute_statement(&sql.replace("a = a", "a = b"), parameters)
             .unwrap_err()
             .message;
         assert_eq!(message, main, "{sql}");

@@ -72,7 +72,7 @@ impl Parser {
         let repeated = rest
             .into_iter()
             .any(|o| matches!(o, Operand::Path(p) if p.as_simple() == Some(name)));
-        if repeated && self.refuse_exists && self.in_where {
+        if repeated && self.refuse_distinct && self.in_where {
             let refusal = format!(
                 "The first operand must be distinct from the remaining operands for this \
                  operator or function; operator: {operator}, first operand: [{name}]"
