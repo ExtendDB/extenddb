@@ -266,7 +266,7 @@ pub async fn pinned_session(contact_point: &str) -> Arc<CassandraSession> {
     .await
     .unwrap_or_else(|_| panic!("no session to {contact_point} within 10 s"))
     .unwrap_or_else(|e| panic!("connect to {contact_point}: {e}"));
-    Arc::new(session)
+    Arc::new(CassandraSession::Tcp(session))
 }
 
 impl Drop for SilencingProxy {

@@ -57,6 +57,19 @@ impl CassandraSession {
         on_session!(self, session => session.query(query).await)
     }
 
+    /// The driver's `query_with_values`: `query` with `values` and the
+    /// default parameters.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the statement fails.
+    pub async fn query_with_values<Q: ToString, V: Into<QueryValues>>(
+        &self,
+        query: Q,
+        values: V,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.query_with_values(query, values).await)
+    }
+
     /// The driver's `query_with_params`.
     ///
     /// # Errors
@@ -67,6 +80,12 @@ impl CassandraSession {
         parameters: cdrs_tokio::statement::StatementParams,
     ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
         on_session!(self, session => session.query_with_params(query, parameters).await)
+    }
+
+    /// The driver's `current_keyspace`: the keyspace the session has `USE`d.
+    #[must_use]
+    pub fn current_keyspace(&self) -> Option<Arc<String>> {
+        on_session!(self, session => session.current_keyspace())
     }
 
     /// The driver's `batch`.
