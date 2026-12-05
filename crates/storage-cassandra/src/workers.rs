@@ -900,6 +900,10 @@ async fn recover_stale_backfills(
             tracing::warn!("gsi_recovery: drop data table for {index_name}: {e}");
             continue;
         }
+        // The CREATE TABLE fails on a node that still has the table.
+        if !schema_agreed(engine, &index_name, shutdown).await {
+            continue;
+        }
         if let Err(e) = engine
             .create_index_data_table(
                 account_ks,
@@ -926,6 +930,11 @@ async fn recover_stale_backfills(
         .await
         {
             tracing::warn!("gsi_recovery: take hold for {index_name}: {e}");
+            continue;
+        }
+
+        // The backfill writes into the table at once.
+        if !schema_agreed(engine, &index_name, shutdown).await {
             continue;
         }
 
@@ -1005,6 +1014,33 @@ async fn recover_stale_backfills(
     }
 
     Ok(())
+}
+
+/// Whether every live node agrees on the schema within the agreement
+/// timeout, so the next statement on the index table of `index_name` finds
+/// the last schema change on whichever node it reaches (#1610). False once
+/// `shutdown` fires, and false with a warning when the nodes do not agree:
+/// the index then stays CREATING, and a later pass drops and creates its
+/// table again.
+async fn schema_agreed(
+    engine: &CassandraEngine,
+    index_name: &str,
+    shutdown: &CancellationToken,
+) -> bool {
+    match shutdown
+        .run_until_cancelled(crate::migrations::wait_for_agreement(
+            &engine.session,
+            crate::migrations::AGREEMENT_TIMEOUT,
+        ))
+        .await
+    {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            tracing::warn!("gsi_recovery: index {index_name}: {e}");
+            false
+        }
+        None => false,
+    }
 }
 
 /// Returns true if the error indicates the index table no longer exists.
