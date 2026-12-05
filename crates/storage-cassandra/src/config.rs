@@ -109,6 +109,21 @@ fn default_tls_enabled() -> bool {
     true
 }
 
+/// A section with every key at its default: TLS on, against the platform's
+/// roots and the host of the first contact point, with no client
+/// certificate.
+impl Default for CassandraTlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_tls_enabled(),
+            ca_path: None,
+            server_name: None,
+            client_cert_path: None,
+            client_key_path: None,
+        }
+    }
+}
+
 fn default_keyspace_prefix() -> String {
     "extenddb".to_string()
 }
@@ -155,6 +170,8 @@ pub struct ConnectionParts {
     pub keyspace_prefix: String,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// `[storage.cassandra.tls]`, from the string's `?tls=` query.
+    pub tls: Option<CassandraTlsConfig>,
 }
 
 impl std::fmt::Debug for ConnectionParts {
@@ -164,8 +181,30 @@ impl std::fmt::Debug for ConnectionParts {
             .field("keyspace_prefix", &self.keyspace_prefix)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("tls", &self.tls)
             .finish()
     }
+}
+
+/// The section a connection string's query carries, as
+/// [`CassandraStorageConfig::connection_string_without_credentials`] writes
+/// it. A `tls` value other than `false` connects over TLS, so a damaged
+/// query does not fall back to plaintext.
+fn tls_from_query(query: &str) -> CassandraTlsConfig {
+    let mut tls = CassandraTlsConfig::default();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(value);
+        match key {
+            "tls" => tls.enabled = value != "false",
+            "ca_path" => tls.ca_path = Some(value),
+            "server_name" => tls.server_name = Some(value),
+            "client_cert_path" => tls.client_cert_path = Some(value),
+            "client_key_path" => tls.client_key_path = Some(value),
+            _ => {}
+        }
+    }
+    tls
 }
 
 /// Every byte outside ASCII letters, digits and `-._~` as `%XX`, so a role or
@@ -208,15 +247,16 @@ fn percent_decode(s: &str) -> String {
 }
 
 impl CassandraStorageConfig {
-    /// Build the connection string: `[user[:password]@]host1,host2/keyspace_prefix`.
+    /// Build the connection string:
+    /// `[user[:password]@]host1,host2/keyspace_prefix[?tls=...]`.
     ///
     /// The role and password are the config's, percent-encoded, so a command
     /// that receives only the connection string (`verify`, `settings`,
-    /// `migrate`) connects with the role the server uses.
+    /// `migrate`) connects with the role the server uses, and over TLS when
+    /// the server does ([`Self::connection_string_without_credentials`]).
     /// [`Self::redact_connection_string`] hides the password wherever the
     /// string is shown.
     fn build_connection_string(&self) -> String {
-        let hosts = self.contact_points.join(",");
         let userinfo = match (&self.username, &self.password) {
             (Some(user), Some(password)) => {
                 format!("{}:{}@", percent_encode(user), percent_encode(password))
@@ -224,7 +264,31 @@ impl CassandraStorageConfig {
             (Some(user), None) => format!("{}@", percent_encode(user)),
             (None, _) => String::new(),
         };
-        format!("{userinfo}{hosts}/{}", self.keyspace_prefix)
+        format!("{userinfo}{}", self.connection_string_without_credentials())
+    }
+
+    /// `host1,host2/keyspace_prefix`, then `[storage.cassandra.tls]` as a
+    /// query when the config has the section: `?tls=<enabled>` and each key
+    /// that is set, percent-encoded (`&ca_path=%2Fetc%2Fca.pem`). Every
+    /// session built from a connection string ([`Self::connection_parts`])
+    /// then connects as the config says.
+    pub(crate) fn connection_string_without_credentials(&self) -> String {
+        let hosts = self.contact_points.join(",");
+        let mut location = format!("{hosts}/{}", self.keyspace_prefix);
+        if let Some(tls) = &self.tls {
+            location.push_str(&format!("?tls={}", tls.enabled));
+            for (key, value) in [
+                ("ca_path", &tls.ca_path),
+                ("server_name", &tls.server_name),
+                ("client_cert_path", &tls.client_cert_path),
+                ("client_key_path", &tls.client_key_path),
+            ] {
+                if let Some(value) = value {
+                    location.push_str(&format!("&{key}={}", percent_encode(value)));
+                }
+            }
+        }
+        location
     }
 
     /// Ensure the cached connection string is populated.
@@ -251,12 +315,16 @@ impl CassandraStorageConfig {
     }
 
     /// Every part of a connection string [`Self::build_connection_string`]
-    /// wrote, the role and password decoded.
+    /// wrote, the role, the password and the TLS keys decoded.
     #[must_use]
     pub fn connection_parts(conn_str: &str) -> ConnectionParts {
         let (userinfo, rest) = match conn_str.rsplit_once('@') {
             Some((userinfo, rest)) => (Some(userinfo), rest),
             None => (None, conn_str),
+        };
+        let (rest, tls) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, Some(tls_from_query(query))),
+            None => (rest, None),
         };
         let (username, password) = match userinfo {
             Some(info) => match info.split_once(':') {
@@ -276,6 +344,7 @@ impl CassandraStorageConfig {
             keyspace_prefix,
             username,
             password,
+            tls,
         }
     }
 

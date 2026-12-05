@@ -61,9 +61,8 @@ pub struct Deployment {
     /// The role the config names, which the server serves as: `username`
     /// unless the command connects as an admin role (`--cassandra-user`).
     pub app_role: Option<String>,
-    /// `[storage.cassandra.tls]`, when the deployment comes from a config. A
-    /// connection string carries none, so a command given one connects in
-    /// plaintext.
+    /// `[storage.cassandra.tls]`, from the config or from the connection
+    /// string's `?tls=` query, which the config's connection string carries.
     pub tls: Option<CassandraTlsConfig>,
 }
 
@@ -119,7 +118,7 @@ impl Deployment {
             username,
             password,
             app_role: parts.username,
-            tls: None,
+            tls: parts.tls,
         })
     }
 

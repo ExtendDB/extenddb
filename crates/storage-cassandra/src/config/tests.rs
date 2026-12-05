@@ -378,3 +378,66 @@ fn the_tls_section_parses_with_its_defaults() {
         })
     );
 }
+
+/// Issue #472: the connection string carries `[storage.cassandra.tls]`, so a
+/// session built from it alone (`init`'s migration lock, `migrate`,
+/// `settings`, `verify`, `encryption-key`) connects as the config says. Each
+/// key round-trips, a path with `@`, `?`, `&`, `=` and `%` in it included,
+/// and the deployment built from the string carries the section the config
+/// gives `serve`'s. Without the section the string is the one before it
+/// existed.
+#[test]
+fn the_connection_string_carries_the_tls_section() {
+    use crate::migrations::Deployment;
+    use extenddb_storage::migrations::Target;
+
+    let every_key = CassandraTlsConfig {
+        enabled: true,
+        ca_path: Some("/etc/extenddb/ca @?&=%.pem".to_owned()),
+        server_name: Some("cassandra.internal".to_owned()),
+        client_cert_path: Some("/etc/extenddb/client.pem".to_owned()),
+        client_key_path: Some("/etc/extenddb/client-key.pem".to_owned()),
+    };
+    let keys = "ca_path=%2Fetc%2Fextenddb%2Fca%20%40%3F%26%3D%25.pem\
+                &server_name=cassandra.internal\
+                &client_cert_path=%2Fetc%2Fextenddb%2Fclient.pem\
+                &client_key_path=%2Fetc%2Fextenddb%2Fclient-key.pem";
+    let rows = [
+        (None, String::new()),
+        (Some(CassandraTlsConfig::default()), "?tls=true".to_owned()),
+        (Some(every_key.clone()), format!("?tls=true&{keys}")),
+        (
+            Some(CassandraTlsConfig {
+                enabled: false,
+                ..every_key
+            }),
+            format!("?tls=false&{keys}"),
+        ),
+    ];
+    for (tls, query) in rows {
+        let mut config =
+            CassandraStorageConfig::new(vec!["h1:9042".to_owned(), "h2:9042".to_owned()]);
+        config.username = Some("app".to_owned());
+        config.password = Some("p@ss".to_owned());
+        config.keyspace_prefix = "acme".to_owned();
+        config.tls.clone_from(&tls);
+        config.rebuild_cached_connection_string();
+        let conn = config.connection_config();
+        assert_eq!(conn, format!("app:p%40ss@h1:9042,h2:9042/acme{query}"));
+        assert_eq!(
+            CassandraStorageConfig::redact_connection_string(conn),
+            format!("app:***@h1:9042,h2:9042/acme{query}")
+        );
+        let parts = CassandraStorageConfig::connection_parts(conn);
+        assert_eq!(parts.contact_points, ["h1:9042", "h2:9042"], "{conn}");
+        assert_eq!(parts.keyspace_prefix, "acme", "{conn}");
+        assert_eq!(parts.password.as_deref(), Some("p@ss"), "{conn}");
+        assert_eq!(parts.tls, tls, "{conn}");
+        let deployment = Deployment::from_target(&Target::at(conn)).expect("a deployment");
+        assert_eq!(
+            deployment.tls,
+            Deployment::from_config(&config).tls,
+            "{conn}"
+        );
+    }
+}

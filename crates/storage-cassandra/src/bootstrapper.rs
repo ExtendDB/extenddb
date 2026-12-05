@@ -44,8 +44,9 @@ pub struct CassandraBootstrapper {
     engine: CassandraEngine,
     config: BootstrapConfig,
     keyspace_prefix: String,
-    /// The connection string of the admin session, without credentials;
-    /// [`Bootstrapper::init_target`] adds the admin role.
+    /// The connection string of the admin session, without credentials and
+    /// with its `[storage.cassandra.tls]`; [`Bootstrapper::init_target`] adds
+    /// the admin role.
     engine_connection_string: String,
     /// The lease of the migration lock `init` holds while the bootstrap rows
     /// are written, set by [`Bootstrapper::hold`].
@@ -119,11 +120,7 @@ impl CassandraBootstrapper {
             engine,
             config: bootstrap_config,
             keyspace_prefix: cassandra_config.keyspace_prefix.clone(),
-            engine_connection_string: format!(
-                "{}/{}",
-                cassandra_config.contact_points.join(","),
-                cassandra_config.keyspace_prefix
-            ),
+            engine_connection_string: cassandra_config.connection_string_without_credentials(),
             held: HeldLease::default(),
             replication_factor: cassandra_config.replication_factor,
             datacenter: cassandra_config.datacenter.clone(),

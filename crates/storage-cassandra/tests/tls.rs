@@ -18,9 +18,15 @@
 //! Both nodes use `PasswordAuthenticator` with `cassandra`/`cassandra`, as
 //! the plaintext test node does.
 
+use std::time::Duration;
+
+use extenddb_storage::bootstrapper::Bootstrapper as _;
+use extenddb_storage::config::StorageConfig as _;
 use extenddb_storage::error::StorageError;
-use extenddb_storage_cassandra::CassandraEngine;
+use extenddb_storage::migrations::{CatalogMigrations as _, Target};
 use extenddb_storage_cassandra::config::{CassandraStorageConfig, CassandraTlsConfig};
+use extenddb_storage_cassandra::migrations::{CassandraCatalogMigrations, Deployment};
+use extenddb_storage_cassandra::{CassandraBootstrapper, CassandraEngine};
 
 /// What a session build with one section against one node must do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,17 +37,6 @@ enum Expect {
     Refused,
 }
 
-/// A section with the file settings unset.
-fn section() -> CassandraTlsConfig {
-    CassandraTlsConfig {
-        enabled: true,
-        ca_path: None,
-        server_name: None,
-        client_cert_path: None,
-        client_key_path: None,
-    }
-}
-
 /// The test config for `contact_point`, with `tls`.
 fn config(contact_point: &str, tls: Option<CassandraTlsConfig>) -> CassandraStorageConfig {
     let mut config = CassandraStorageConfig::new(vec![contact_point.to_owned()]);
@@ -49,6 +44,7 @@ fn config(contact_point: &str, tls: Option<CassandraTlsConfig>) -> CassandraStor
     config.password = Some("cassandra".to_owned());
     config.max_connections = 2;
     config.tls = tls;
+    config.rebuild_cached_connection_string();
     config
 }
 
@@ -85,7 +81,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 contact_point: point.clone(),
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("ca.pem"),
-                    ..section()
+                    ..Default::default()
                 }),
                 expect: Expect::Connects,
             },
@@ -94,7 +90,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 contact_point: by_ip,
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("ca.pem"),
-                    ..section()
+                    ..Default::default()
                 }),
                 expect: Expect::Connects,
             },
@@ -103,7 +99,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 contact_point: point.clone(),
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("other-ca.pem"),
-                    ..section()
+                    ..Default::default()
                 }),
                 expect: Expect::Refused,
             },
@@ -113,7 +109,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("ca.pem"),
                     server_name: Some("cassandra.example".to_owned()),
-                    ..section()
+                    ..Default::default()
                 }),
                 expect: Expect::Refused,
             },
@@ -123,7 +119,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 tls: Some(CassandraTlsConfig {
                     enabled: false,
                     ca_path: file("ca.pem"),
-                    ..section()
+                    ..Default::default()
                 }),
                 expect: Expect::Refused,
             },
@@ -138,13 +134,13 @@ async fn tls_sections_against_nodes_that_require_tls() {
     if let Ok(point) = std::env::var("EXTENDDB_TEST_CASSANDRA_MTLS_CONTACT_POINT") {
         rows.extend([
             Row {
-                name: "the client certificate a node that requires one",
+                name: "the client certificate for a node that requires one",
                 contact_point: point.clone(),
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("ca.pem"),
                     client_cert_path: file("client.pem"),
                     client_key_path: file("client-key.pem"),
-                    ..section()
+                    ..Default::default()
                 }),
                 expect: Expect::Connects,
             },
@@ -153,7 +149,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 contact_point: point,
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("ca.pem"),
-                    ..section()
+                    ..Default::default()
                 }),
                 expect: Expect::Refused,
             },
@@ -188,9 +184,82 @@ async fn tls_sections_against_nodes_that_require_tls() {
                     !message.contains("Connection timeout"),
                     "{name}: refused by the 10 s bound, not by the handshake: {message}"
                 );
+                // The node or the handshake refused it, not a setting the
+                // section names before any connection.
+                assert!(
+                    message.contains("Failed to build session"),
+                    "{name}: refused before a connection: {message}"
+                );
                 eprintln!("{name}: refused: {message}");
             }
             (Expect::Refused, Err(e)) => panic!("{name}: refused with another error: {e}"),
         }
     }
+}
+
+/// `init` and the commands that get only the config's connection string
+/// (`migrate`, `settings`, `verify`, `encryption-key`) against a node that
+/// requires TLS. `init` reads the section from its config file, creates the
+/// catalog keyspace over its admin session and takes the migration lock on
+/// its `init_target()`; a deployment built from the connection string
+/// connects and runs a statement. The keyspace `extenddb_tls_init_catalog`
+/// stays on the node, and a second run reuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn init_and_the_connection_string_commands_connect_over_tls() {
+    let (Ok(dir), Ok(point)) = (
+        std::env::var("EXTENDDB_TEST_CASSANDRA_TLS_DIR"),
+        std::env::var("EXTENDDB_TEST_CASSANDRA_TLS_CONTACT_POINT"),
+    ) else {
+        eprintln!("skipping: the TLS directory or the TLS contact point is not set");
+        return;
+    };
+    let files = tempfile::tempdir().expect("a temporary directory");
+    let file = files.path().join("extenddb.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[storage.cassandra]\ncontact_points = [\"{point}\"]\nusername = \"cassandra\"\n\
+             password = \"cassandra\"\nkeyspace_prefix = \"extenddb_tls_init\"\n\
+             replication_factor = 1\n\n[storage.cassandra.tls]\nca_path = \"{dir}/ca.pem\"\n"
+        ),
+    )
+    .expect("write the config file");
+    let args = [
+        "--cassandra-user",
+        "cassandra",
+        "--cassandra-pass",
+        "cassandra",
+    ]
+    .map(String::from);
+    let bootstrapper = CassandraBootstrapper::from_config(file.to_str().expect("utf-8"), &args)
+        .await
+        .expect("init's admin session");
+    bootstrapper
+        .create_catalog_db()
+        .await
+        .expect("the catalog keyspace");
+    let lock = CassandraCatalogMigrations
+        .lock(&bootstrapper.init_target(), Duration::from_secs(30))
+        .await
+        .expect("init's migration lock");
+    CassandraCatalogMigrations.release(lock).await;
+    eprintln!("init: took and released the migration lock");
+
+    let config = config(
+        &point,
+        Some(CassandraTlsConfig {
+            ca_path: Some(format!("{dir}/ca.pem")),
+            ..Default::default()
+        }),
+    );
+    let session = Deployment::from_target(&Target::at(config.connection_config()))
+        .expect("a deployment")
+        .connect()
+        .await
+        .expect("a session from the connection string");
+    session
+        .query("SELECT release_version FROM system.local")
+        .await
+        .expect("a statement");
+    eprintln!("the connection string: connected and ran a statement");
 }
