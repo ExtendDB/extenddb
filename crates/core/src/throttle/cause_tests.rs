@@ -142,37 +142,32 @@ fn register_table_scales_tokens_to_the_new_cap() {
     );
 }
 
-/// A table in debt has its write cap raised, or removed. One write of 293
-/// units on a cap of 1 leaves a debt of 292 units, which the new rate repays
-/// in 29 ms (10,000 units a second) or 73 ms (the 4,000 default), so a write
-/// 150 ms after the change is allowed. Scaled with the rates, the debt kept
-/// its length of 292 seconds.
+/// A bucket in debt changes its rate. A rise keeps the debt's token count, so
+/// the new rate repays it sooner: 292 units at 10,000 a second (a raised
+/// rate) or at the 4,000 on-demand default take 29 ms or 73 ms, where scaled
+/// with the rate they took 292 s. A fall scales the debt with the rate, so it
+/// is repaid in the time the old rate needed: 193 units at 100 a second take
+/// 1.93 s at 1 a second as well, where the kept count took 193 s. A change to
+/// the same rate (a DescribeTable registers the table again) keeps the debt.
 #[test]
-fn raising_or_removing_a_cap_repays_a_debt_at_the_new_rate() {
-    for after in [
-        TableThroughput::on_demand_capped(None, Some(10_000)),
-        TableThroughput::on_demand_capped(None, Some(-1)),
+fn a_debt_keeps_its_count_when_the_rate_rises_and_its_time_when_it_falls() {
+    // (old rate, debt, new rate, seconds the new rate takes to repay it)
+    for (old, debt, new, seconds) in [
+        (1.0, 292.0, 10_000.0, 0.0292),
+        (1.0, 292.0, ON_DEMAND_DEFAULT_WCU, 0.073),
+        (100.0, 193.0, 1.0, 1.93),
+        (ON_DEMAND_DEFAULT_WCU, 293.0, 1.0, 0.073_25),
+        (100.0, 193.0, 100.0, 1.93),
     ] {
-        let mgr = ThrottleManager::new(1_000_000, 1_000_000, true);
-        mgr.register_table(
-            "acct",
-            "tbl",
-            TableThroughput::on_demand_capped(None, Some(1)),
-        );
-        mgr.consume("acct", "tbl", 0.0, 293.0);
+        let mut bucket = TokenBucket::new(old);
+        // A fresh bucket holds one second of its rate.
+        bucket.consume(old + debt, Instant::now());
+        assert_eq!(bucket.tokens, -debt);
+        bucket.update_rate(new);
+        let repaid_in = -bucket.tokens / new;
         assert!(
-            matches!(
-                mgr.check_capacity("acct", "tbl", false, true),
-                ThrottleResult::ThrottledWrite(_)
-            ),
-            "{after:?}"
-        );
-        mgr.register_table("acct", "tbl", after);
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert_eq!(
-            mgr.check_capacity("acct", "tbl", false, true),
-            ThrottleResult::Allowed,
-            "{after:?}"
+            (repaid_in - seconds).abs() < 1e-9,
+            "{old} to {new}: repaid in {repaid_in} s, expected {seconds} s"
         );
     }
 }
