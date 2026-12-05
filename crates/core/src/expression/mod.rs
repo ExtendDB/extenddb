@@ -23,6 +23,9 @@ mod projection;
 mod reserved_words;
 mod resolver;
 mod search_condition;
+#[cfg(feature = "search-inequality-filters")]
+pub mod search_filter;
+pub mod search_params;
 mod syntax_error;
 #[cfg(test)]
 mod test_timeout;
@@ -36,7 +39,7 @@ pub use key_condition::{
     KeyClauseOperand, KeyCondition, SortKeyCondition, key_condition_clause_operands,
     parse_key_condition, parse_key_condition_from,
 };
-pub use kind::ExpressionKind;
+pub use kind::{ExpressionKind, check_expression_size};
 pub use operand_check::validate_placeholders_and_operands;
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
@@ -52,7 +55,7 @@ pub use resolver::{
 };
 pub use search_condition::{
     MAX_INLINE_FILTER_CONDITIONS, MAX_PARTITION_KEY_CONDITIONS, MAX_SEARCH_CONDITIONS,
-    SearchCondition, validate_conditions_against_search_schema,
+    SearchCondition, search_condition_name_refs, validate_conditions_against_search_schema,
     validate_search_condition_expression,
 };
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};

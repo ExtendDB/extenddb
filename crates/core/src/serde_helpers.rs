@@ -20,7 +20,7 @@ const MAX_PLACEHOLDER_KEY_BYTES: usize = 255;
 
 /// A placeholder identifier (the text after the `#` / `:`) is one or more of
 /// `[A-Za-z0-9_]`.
-fn is_placeholder_ident(rest: &str) -> bool {
+pub(crate) fn is_placeholder_ident(rest: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -29,7 +29,11 @@ fn is_placeholder_ident(rest: &str) -> bool {
 /// The too-long message carries `; size of key: N` for both maps: measured
 /// 2026-10-25 (us-east-1) on PutItem, Scan and Query for
 /// `ExpressionAttributeValues` as well as `ExpressionAttributeNames`.
-fn validate_placeholder_key(key: &str, prefix: char, field_name: &str) -> Result<(), String> {
+pub(crate) fn validate_placeholder_key(
+    key: &str,
+    prefix: char,
+    field_name: &str,
+) -> Result<(), String> {
     if key.len() > MAX_PLACEHOLDER_KEY_BYTES {
         return Err(format!(
             "{field_name} contains invalid key: The expression attribute map \

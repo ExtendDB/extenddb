@@ -6,7 +6,7 @@ Thank you for your interest in contributing to ExtendDB!
 
 ### Prerequisites
 
-- Rust 1.91.1+ (stable)
+- Rust 1.94.0+ (stable)
 - PostgreSQL 14+
 - Python 3.10+ (for integration tests)
 
@@ -32,8 +32,17 @@ We suggest following the workflow below for proposing and contributing improveme
 1. Make, build, test and self-review your changes on a feature branch on your fork.
 1. Make your changes with clear, focused commits.
 1. Ensure all tests pass and code is properly formatted.
+1. If users must know about the change before they upgrade, add a note file to
+ [`docs/manuals/upgrade-notes/`](docs/manuals/upgrade-notes/README.md), not an entry in the upgrade
+ manual. The README there gives the format.
 1. Submit your changes as a pull request, linked to the issue and (if applicable) RFC that your
  work addresses.
+1. Title the pull request as a [conventional commit](https://www.conventionalcommits.org/) subject,
+ `type(scope): summary`, for example `fix(storage-postgres): retry a serialization failure`. Squash
+ is the only merge method, and the repository settings make the PR title the commit subject and the
+ PR description the commit message. The PR title check (`devtools/check-pr-title`) relies on these
+ settings and lists the accepted types. To revert a change, title the PR
+ `revert: <the reverted title>`; GitHub's default `Revert "..."` title fails the check.
 
 ### Build
 
@@ -68,6 +77,11 @@ for its MongoDB and Cassandra cells) and runs nightly from
 `.github/workflows/matrix-nightly.yml`. The developer test guide
 (`docs/manuals/06-developer-test-guide.md`, "Test Runner Script") has a
 paragraph on each.
+
+The WebAssembly workflow (`.github/workflows/wasm.yml`) builds, lints and
+tests the code for `wasm32-unknown-unknown`. `devtools/run-wasm-step <step>`
+runs one of its steps locally, as the script's header describes. The README's
+"Experimental: WebAssembly build" says what that build is.
 
 ### Code Style
 
@@ -196,7 +210,12 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    transaction. Put it in its own module, `src/migrations/mNNNN_<name>.rs` in
    the backend's crate, and declare the module with `#[rustfmt::skip]` and
    `#[allow(clippy::all, deprecated)]`, so that neither tool can require an
-   edit to a released body. The module defines:
+   edit to a released body. That allow also switches off, for the body, the
+   lists in `devtools/wasm-clippy/clippy.toml` of what the WebAssembly clippy
+   step refuses (the file's header says what that step does not see).
+   The WebAssembly build opens only in-memory databases, and each runs every
+   migration when it opens, so in a crate of that build, review checks that a
+   body calls none of the methods or types listed there. The module defines:
 
    - `SOURCE`, the module's own text through `include_str!`, followed by the
      text of any SQL file the body executes. The checksum test pins its
@@ -350,14 +369,24 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    raises `RELEASED_THROUGH` to the last id pastes the lines the test
    prints; the release workflows' gate jobs run
    `devtools/check-released-through` on the tagged commit and refuse a tag
-   whose bound is below the last id:
+   whose bound is below the last id. `devtools/freeze-migrations` makes both
+   edits. It runs the four tests below, takes the lines for the migrations
+   above the bound, raises the bound, inserts the lines, formats the four
+   crates and runs the four tests again. With `--release-version X.Y.Z` it
+   refuses to freeze a breaking migration in a patch release from 1.0 on.
+   The four tests are:
 
    ```bash
-   cargo test -p extenddb-storage-sqlite --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-postgres --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-mongodb --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-cassandra --lib the_released_bodies -- --nocapture
+   cargo test --locked -p extenddb-storage-sqlite --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-postgres --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-mongodb --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-cassandra --lib the_released_bodies_match_their_checksums -- --nocapture
    ```
+
+   To check the script on the real crates, remove the last migration's
+   entries from the four `RELEASED` tables, lower `RELEASED_THROUGH` by one,
+   run `devtools/freeze-migrations` and run `git diff`, which must show
+   nothing. This holds while the last migration has no `rebless` entry.
 
    A released body does not change. If one has to, for example because a
    dependency upgrade changes a code body's source, add a second `RELEASED`
