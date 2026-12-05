@@ -237,27 +237,19 @@ impl CassandraEngine {
             )))
             .build();
 
+        let check = format!(
+            "Check that Cassandra is running and accessible at {:?}. \
+             If authentication is enabled, verify username/password are correct.",
+            config.contact_points
+        );
+        let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));
         let session = tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
             .await
-            .map_err(|_| StorageError::Connection(
-                format!(
-                    "Connection timeout after {:?}. Check that Cassandra is running and accessible at {:?}. \
-                     If authentication is enabled, verify username/password are correct.",
-                    CONNECTION_TIMEOUT,
-                    config.contact_points
-                )
-            ))?
-            .map_err(|e| {
-                // Enhance error message for common authentication failures
-                let err_str = e.to_string();
-                if err_str.contains("authentication") || err_str.contains("Authentication") {
-                    StorageError::Connection(format!(
-                        "Authentication failed: {e}. Verify username/password in config."
-                    ))
-                } else {
-                    StorageError::Connection(format!("Failed to build session: {e}"))
-                }
-            })?;
+            .map_err(|_| fail(format!("Connection timeout after {CONNECTION_TIMEOUT:?}")))?
+            // The driver fails the build at once when no contact point
+            // accepts a connection, a refused password included, and its
+            // error names neither cause.
+            .map_err(|e| fail(format!("Failed to build session: {e}")))?;
 
         Ok(session)
     }
