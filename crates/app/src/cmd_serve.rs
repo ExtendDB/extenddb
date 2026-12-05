@@ -14,7 +14,7 @@ use crate::serve_helpers::verify_daemon_started;
 use crate::serve_helpers::{check_config_permissions, narrow_served_tls_key};
 use extenddb_config as config;
 use extenddb_config::pid_file_path;
-use extenddb_server::{BuildInfo, LogTarget, ServeParams};
+use extenddb_server::{BuildInfo, Extensions, LogTarget, ServeParams};
 
 #[derive(Args, Default)]
 pub struct ServeArgs {
@@ -51,7 +51,11 @@ pub struct ServeArgs {
 /// Bind the listening socket, daemonize, then start the tokio runtime.
 /// Binding before forking ensures port conflicts are reported to stderr
 /// before the parent process exits (D-4).
-pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
+pub fn run(args: &ServeArgs, build: BuildInfo, extensions: Extensions) -> anyhow::Result<()> {
+    // A refused extension prefix is a startup error; checking it here, before
+    // the backend connects or the daemon forks, puts the message on stderr.
+    extenddb_server::validate_extension_prefixes(&extensions.http)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Load config early so bind address is known before fork. A dev-mode
     // build serves with built-in defaults when no config file exists
     // (zero-config local/CI use: loopback, in-memory storage, seeded dev
@@ -280,7 +284,8 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         } else {
             LogTarget::Syslog
         })
-        .with_dev_mode(cfg!(feature = "dev-mode"));
+        .with_dev_mode(cfg!(feature = "dev-mode"))
+        .with_extensions(extensions);
     if config_exists {
         params = params.with_config_path(&args.config);
     }
@@ -691,5 +696,29 @@ mod tests {
         assert!(rendered.contains("below DynamoDB isolation"));
         assert!(rendered.contains("Writes remain atomic and durable"));
         assert!(rendered.contains("restore full DynamoDB transaction semantics"));
+    }
+
+    /// A refused extension prefix stops `serve` before it reads the config
+    /// file, binds the port, forks or connects the backend: with no config
+    /// file at the path, the error is still the prefix refusal.
+    #[test]
+    fn a_refused_extension_prefix_stops_serve_before_it_reads_the_config() {
+        let args = ServeArgs {
+            config: "/nonexistent/extenddb.toml".to_owned(),
+            ..ServeArgs::default()
+        };
+        let build = extenddb_server::BuildInfo {
+            version: "test",
+            git_hash: "test",
+            build_time: "test",
+            test_hooks_enabled: false,
+        };
+        let extensions = extenddb_server::Extensions::default()
+            .with_router("/:id", extenddb_server::axum::Router::new());
+        let err = super::run(&args, build, extensions).expect_err("the prefix is refused");
+        assert!(
+            err.to_string().contains("extension router prefix '/:id'"),
+            "{err}"
+        );
     }
 }

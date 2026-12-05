@@ -92,7 +92,7 @@ impl Admission {
         self.inner.refusing.load(Ordering::Acquire)
     }
 
-    fn refuse(&self) {
+    pub(crate) fn refuse(&self) {
         self.inner.refusing.store(true, Ordering::Release);
     }
 
