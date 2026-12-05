@@ -4,6 +4,7 @@
 //! Stream utilities: Hybrid Logical Clock sequence number generation and
 //! stream record batch statement construction.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -29,6 +30,9 @@ pub struct HybridClock {
     last_timestamp_ms: i64,
     logical_counter: u32,
     node_id: u16,
+    /// By shard, the numbers taken for stream records that are not stored
+    /// yet ([`take_sequence`]).
+    unstored: HashMap<String, BTreeSet<String>>,
 }
 
 impl HybridClock {
@@ -39,6 +43,7 @@ impl HybridClock {
             last_timestamp_ms: 0,
             logical_counter: 0,
             node_id,
+            unstored: HashMap::new(),
         }
     }
 
@@ -130,6 +135,77 @@ pub fn new_shared_hlc(instance_id: &str) -> SharedHlc {
     Arc::new(Mutex::new(HybridClock::new(node_id)))
 }
 
+/// A sequence number taken for a stream record of one shard that is not
+/// stored yet. Until it is dropped, [`read_limit`] keeps `get_stream_records`
+/// below it on that shard. A write keeps it until the batch that stores the
+/// record returns.
+#[must_use]
+pub struct UnstoredSequence {
+    hlc: SharedHlc,
+    shard_id: String,
+    sequence_number: String,
+}
+
+impl Drop for UnstoredSequence {
+    fn drop(&mut self) {
+        let mut clock = self
+            .hlc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(numbers) = clock.unstored.get_mut(&self.shard_id) {
+            numbers.remove(&self.sequence_number);
+            if numbers.is_empty() {
+                clock.unstored.remove(&self.shard_id);
+            }
+        }
+    }
+}
+
+/// Take the next sequence number for a record of `shard_id`, with a new event
+/// id. The number counts as unstored until the returned value is dropped.
+pub fn take_sequence(hlc: &SharedHlc, shard_id: &str) -> (StreamRecordIdentity, UnstoredSequence) {
+    let mut clock = hlc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (sequence_number, created_at_ms) = clock.generate_with_created_at();
+    clock
+        .unstored
+        .entry(shard_id.to_owned())
+        .or_default()
+        .insert(sequence_number.clone());
+    drop(clock);
+    let identity = StreamRecordIdentity {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        sequence_number: sequence_number.clone(),
+        created_at_ms,
+    };
+    let unstored = UnstoredSequence {
+        hlc: Arc::clone(hlc),
+        shard_id: shard_id.to_owned(),
+        sequence_number,
+    };
+    (identity, unstored)
+}
+
+/// The lowest sequence number of `shard_id` that `get_stream_records` does not
+/// return yet: the lowest unstored number this server took for the shard, or,
+/// when there is none, a new number, above every number taken so far.
+///
+/// A write takes its number before the batch that stores its record, so a
+/// write with a higher number can store its record first. A reader that
+/// returned that record would move past the lower number and never see its
+/// record. Below the limit, every number this server took is stored, or its
+/// write stopped and stores nothing.
+pub fn read_limit(hlc: &SharedHlc, shard_id: &str) -> String {
+    let mut clock = hlc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lowest) = clock.unstored.get(shard_id).and_then(BTreeSet::first) {
+        return lowest.clone();
+    }
+    clock.generate()
+}
+
 /// Compute the shard ID for a given partition key and table ID.
 ///
 /// Uses CRC32 hash modulo shard count, matching the PostgreSQL reference
@@ -157,6 +233,9 @@ pub struct StreamRecordIdentity {
 /// Returns `None` if no record should be written (both old and new items are absent,
 /// i.e. a delete of a non-existent item).
 ///
+/// The statement comes with its [`UnstoredSequence`]. The caller keeps it until
+/// the batch that runs the statement returns.
+///
 /// The returned string uses string-interpolated values (not `?` placeholders) because
 /// cdrs-tokio's `BatchQueryBuilder` requires all statements in a batch to share the
 /// same bind parameter count. All values are server-generated or sanitized — there is
@@ -179,19 +258,12 @@ pub fn stream_record_statement(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
     capture: &StreamCapture,
-    hlc: &Arc<Mutex<HybridClock>>,
+    hlc: &SharedHlc,
     retention_seconds: u32,
-) -> Option<String> {
-    let (sequence_number, created_at_ms) = hlc
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .generate_with_created_at();
-    let identity = StreamRecordIdentity {
-        event_id: uuid::Uuid::new_v4().to_string(),
-        sequence_number,
-        created_at_ms,
-    };
-    stream_record_statement_with_identity(
+) -> Option<(String, UnstoredSequence)> {
+    let source = new_item.or(old_item)?;
+    let (identity, unstored) = take_sequence(hlc, &record_shard_id(table_id, key_info, source));
+    let statement = stream_record_statement_with_identity(
         account_keyspace,
         table_id,
         key_info,
@@ -200,7 +272,24 @@ pub fn stream_record_statement(
         capture,
         &identity,
         retention_seconds,
-    )
+    )?;
+    Some((statement, unstored))
+}
+
+/// The shard a stream record of `item` goes to, from its partition key.
+#[must_use]
+pub fn record_shard_id(table_id: &str, key_info: &TableKeyInfo, item: &Item) -> String {
+    let pk_name = &key_info.key_schema[0].attribute_name;
+    let pk_str = item
+        .get(pk_name)
+        .map(|v| match v {
+            AttributeValue::S(s) => s.clone(),
+            AttributeValue::N(n) => n.clone(),
+            AttributeValue::B(b) => BASE64.encode(b),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    assign_shard_id(&pk_str, table_id)
 }
 
 /// Build a stream record statement with a caller-supplied event identity.
@@ -249,18 +338,7 @@ pub fn stream_record_statement_with_identity(
 
     let size = i64::try_from(item_size_bytes(source)).unwrap_or(i64::MAX);
 
-    let pk_name = &key_info.key_schema[0].attribute_name;
-    let pk_str = source
-        .get(pk_name)
-        .map(|v| match v {
-            AttributeValue::S(s) => s.clone(),
-            AttributeValue::N(n) => n.clone(),
-            AttributeValue::B(b) => BASE64.encode(b),
-            _ => String::new(),
-        })
-        .unwrap_or_default();
-
-    let shard_id = assign_shard_id(&pk_str, table_id);
+    let shard_id = record_shard_id(table_id, key_info, source);
 
     let record = StreamRecord {
         event_id: identity.event_id.clone(),
@@ -447,6 +525,23 @@ mod tests {
             now_ms + 5_001,
             "the prefix moves to the last prefix plus one: {seq}"
         );
+    }
+
+    /// The lowest unstored number of a shard is its read limit until it is
+    /// dropped. A shard with none gets a new number, above every number taken.
+    #[test]
+    fn the_lowest_unstored_number_is_the_read_limit_of_its_shard() {
+        let hlc: SharedHlc = Arc::new(Mutex::new(HybridClock::new(1)));
+        let (first, first_unstored) = take_sequence(&hlc, "a");
+        let (second, second_unstored) = take_sequence(&hlc, "a");
+        assert_eq!(read_limit(&hlc, "a"), first.sequence_number);
+        let other_shard = read_limit(&hlc, "b");
+        assert!(other_shard > second.sequence_number, "{other_shard}");
+        drop(first_unstored);
+        assert_eq!(read_limit(&hlc, "a"), second.sequence_number);
+        drop(second_unstored);
+        let none_unstored = read_limit(&hlc, "a");
+        assert!(none_unstored > other_shard, "{none_unstored}");
     }
 
     #[test]

@@ -777,3 +777,96 @@ async fn test_stream_record_created_at_matches_the_record_and_sequence() {
         );
     }
 }
+
+/// A reader that follows the iterator gets every record of a shard, in
+/// sequence order (#660). The first `PutItem` takes its sequence number and
+/// holds before the batch that stores its record. A second `PutItem`, on
+/// another item of the same shard, takes a higher number and stores its
+/// record. One `GetRecords` call from the shard's start runs during the hold.
+/// The next call, from the position the first call returned, runs after the
+/// held record is stored.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use extenddb_storage::StreamEngine;
+
+    let engine = setup_engine().await;
+    let (key_info, stream_label) = setup_stream_table(&engine, "StreamUnstoredNumber").await;
+    let account_id = key_info.account_id.clone();
+    let arn = extenddb_storage::util::stream_arn(
+        "us-east-1",
+        &account_id,
+        &key_info.table_name,
+        &stream_label,
+    );
+    let held_pk = "held-0".to_string();
+    let other_pk = (1..)
+        .map(|i| format!("held-{i}"))
+        .find(|pk| shard_for(pk, &key_info.table_id) == shard_for(&held_pk, &key_info.table_id))
+        .unwrap();
+    let shard_id = stream_shard_for(
+        &held_pk,
+        &key_info.table_id,
+        &stream_label,
+        StreamViewType::NewAndOldImages,
+    );
+    let item = |pk: &str| BTreeMap::from([("id".to_string(), AttributeValue::S(pk.to_string()))]);
+    let view = capture(StreamViewType::NewAndOldImages);
+    let maps = extenddb_core::expression::ExpressionMaps::default();
+    let read_keys = |records: &[extenddb_core::types::StreamRecord]| -> Vec<(String, String)> {
+        records
+            .iter()
+            .map(|r| match &r.dynamodb.keys["id"] {
+                AttributeValue::S(pk) => (pk.clone(), r.dynamodb.sequence_number.clone()),
+                other => panic!("unexpected key {other:?}"),
+            })
+            .collect()
+    };
+
+    let pause =
+        extenddb_storage_cassandra::test_hooks::pause_before_stream_record_batch(&account_id);
+    let held_put = engine.put_item(&key_info, item(&held_pk), false, None, &maps, Some(&view));
+    let during_hold = async {
+        pause.reached().await;
+        engine
+            .put_item(&key_info, item(&other_pk), false, None, &maps, Some(&view))
+            .await
+            .unwrap();
+        let page = engine
+            .get_stream_records(&account_id, &arn, &shard_id, None, 100)
+            .await
+            .unwrap();
+        pause.release();
+        page
+    };
+    let (held, (first_page, position)) = tokio::join!(held_put, during_hold);
+    held.unwrap();
+    let (second_page, _) = engine
+        .get_stream_records(&account_id, &arn, &shard_id, position.as_deref(), 100)
+        .await
+        .unwrap();
+
+    let (stored, _) = engine
+        .get_stream_records(&account_id, &arn, &shard_id, None, 100)
+        .await
+        .unwrap();
+    let stored = read_keys(&stored);
+    let stored_pks: Vec<&str> = stored.iter().map(|(pk, _)| pk.as_str()).collect();
+    assert_eq!(
+        stored_pks,
+        [held_pk.as_str(), other_pk.as_str()],
+        "the held write took the lower number: {stored:?}"
+    );
+    let mut read = read_keys(&first_page);
+    read.extend(read_keys(&second_page));
+    assert_eq!(
+        read,
+        stored,
+        "the reader skipped a record: first page {:?}, second page {:?}",
+        read_keys(&first_page),
+        read_keys(&second_page)
+    );
+}

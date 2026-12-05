@@ -403,20 +403,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, _stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -689,20 +692,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, _stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -1667,18 +1673,21 @@ impl CassandraEngine {
             .await?;
         }
 
-        if let Some(cap) = stream
-            && let Some(stmt) = crate::stream_util::stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                old_item,
-                None,
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        {
+        let (stream_stmt, _stream_unstored) = stream
+            .and_then(|cap| {
+                crate::stream_util::stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    old_item,
+                    None,
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
+        if let Some(stmt) = stream_stmt {
             batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
         }
 

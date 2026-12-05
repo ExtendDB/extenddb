@@ -168,6 +168,8 @@ fn generate_sequence_number(clock: &mut HybridClock) -> String {
 - **No coordination:** Each node maintains independent in-memory state
 - **Future-ready:** HLC pattern supports PITR and replication use cases
 
+Update (#660): a write takes its number before the batch that stores its record, so a write with a higher number can store first. Each server keeps, per shard, the numbers it took whose batches have not returned. GetRecords on that server returns no record at or above the lowest of them. When the shard has none, it returns no record at or above a number taken when the call starts. A later call returns those records in sequence order. The state is in memory and per server, like the clock itself, so it covers the server's own writes and not another server's.
+
 ### Shard Assignment
 
 **Fixed 4 shards per stream** (matches PostgreSQL and DynamoDB behavior):
