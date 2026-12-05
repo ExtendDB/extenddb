@@ -13,8 +13,8 @@
 //! headers. The record is built only when an observer is installed; with none,
 //! the request path hashes no body and builds no record.
 
-use std::hash::{DefaultHasher, Hasher};
-use std::sync::Arc;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 
@@ -124,8 +124,9 @@ pub struct RequestRecord {
     pub latency_us: u64,
     /// A 64-bit hash of the raw request body, so an observer can tell retries
     /// of one request from distinct requests without holding the body. The
-    /// standard library's default hasher: compare values within one process
-    /// only, not across builds.
+    /// hash is keyed with a random key that is fixed for the life of the
+    /// process, so a holder of records cannot hash a guessed body to compare.
+    /// Compare values within one process only.
     pub body_hash: u64,
     /// `amz-sdk-invocation-id` when the client sent it.
     pub sdk_invocation_id: Option<String>,
@@ -133,9 +134,11 @@ pub struct RequestRecord {
     pub sdk_request: Option<String>,
 }
 
-/// Hash of the raw request body for [`RequestRecord::body_hash`].
+/// Hash of the raw request body for [`RequestRecord::body_hash`], with the
+/// key of one `RandomState` the process makes on the first call.
 pub(crate) fn body_hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let mut hasher = KEY.get_or_init(RandomState::new).build_hasher();
     hasher.write(bytes);
     hasher.finish()
 }

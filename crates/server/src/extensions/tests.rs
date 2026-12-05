@@ -139,12 +139,19 @@ async fn a_refused_prefix_stops_the_mount_at_that_router() {
     assert!(err.to_string().contains("/console/x"));
 }
 
+/// Two calls in one process agree, and the value is not the unkeyed
+/// `DefaultHasher` value that every process gives for the same body.
 #[test]
-fn body_hash_tells_bodies_apart_and_is_stable() {
-    let a = body_hash(br#"{"TableName":"t","Key":{"pk":{"S":"1"}}}"#);
+fn body_hash_tells_bodies_apart_and_is_keyed_once_per_process() {
+    use std::hash::Hasher;
+    let body = br#"{"TableName":"t","Key":{"pk":{"S":"1"}}}"#;
+    let a = body_hash(body);
     let b = body_hash(br#"{"TableName":"t","Key":{"pk":{"S":"2"}}}"#);
     assert_ne!(a, b);
-    assert_eq!(a, body_hash(br#"{"TableName":"t","Key":{"pk":{"S":"1"}}}"#));
+    assert_eq!(a, body_hash(body));
+    let mut unkeyed = std::hash::DefaultHasher::new();
+    unkeyed.write(body);
+    assert_ne!(a, unkeyed.finish());
 }
 
 #[test]
