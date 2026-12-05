@@ -569,7 +569,10 @@ pub async fn dispatch(
 /// (`extenddb_storage::request_scope`), so everything reached from here on the
 /// same task, including the storage backend and the error mappers, can read
 /// the request id and operation. The trace event at entry, under the target
-/// `extenddb_engine::dispatch`, is written inside that scope too.
+/// `extenddb_engine::dispatch`, is written inside that scope too. The engine
+/// writes it once for each request that reaches dispatch, here or in
+/// [`handle_checked_search_vectors`]. A request refused before dispatch
+/// writes none.
 ///
 /// # Errors
 ///

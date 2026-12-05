@@ -296,8 +296,9 @@ struct Served {
 
 /// Authenticate, authorize, throttle and dispatch one request. Every storage
 /// read the request makes happens here, so `handle_request` runs this whole
-/// future inside the request scope. A refusal before dispatch returns `Err`;
-/// a dispatch error is inside `Served::dispatch_result`, because the response
+/// future inside the request scope. A refusal before dispatch returns `Err`,
+/// apart from a failed `SearchVectors` check. That check's error, like a
+/// dispatch error, is inside `Served::dispatch_result`, because the response
 /// segment accounts for it differently.
 #[allow(clippy::too_many_lines)] // sequential request pipeline
 async fn serve_request(
