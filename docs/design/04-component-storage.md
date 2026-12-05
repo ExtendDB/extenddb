@@ -655,15 +655,24 @@ mode (delay=0) is available for applications that need it.
 ### 6.1 Table Status Enforcement
 
 All data plane operations (PutItem, GetItem, Query, etc.) must check `table_status` before proceeding. If the table is
-not `ACTIVE`, return `StorageError::TableNotActive` (mapped to `ResourceInUseException`). Control plane operations that
-modify the table (`UpdateTable`, `DeleteTable`) must:
+not `ACTIVE`, return `StorageError::TableNotActive` (mapped to `ResourceInUseException`). `DeleteTable` must:
 
-1. Atomically set `table_status` to `UPDATING` or `DELETING` (using `UPDATE ... WHERE table_status = 'ACTIVE'` — if
- zero rows affected, the table is already being modified, return `ResourceInUseException`)
+1. Atomically set `table_status` to `DELETING` (using `UPDATE ... WHERE table_status = 'ACTIVE'`. If zero rows are
+ affected, another operation is already changing the table: return `ResourceInUseException`)
 2. Perform the operation
-3. Set `table_status` back to `ACTIVE` (or remove the row for `DeleteTable`)
+3. Remove the row (see 6.1.1)
 
 This prevents concurrent DDL operations on the same table.
+
+`UpdateTable` keeps `table_status` `ACTIVE`. A `ProvisionedThroughput`, `BillingMode`, `TableClass` or
+`StreamSpecification` change writes now plus `control_plane_delay_seconds` to `status_transition_at`, and
+`reported_status` (`crates/storage/src/util/mod.rs`) reports `UPDATING` until that instant. A member equal to the
+stored value is no change and writes nothing there (`enters_updating`). In that time the backend refuses another
+change of the units or the billing mode (`changes_capacity`) with `capacity_change_in_window`, which the engine answers
+as `ResourceInUseException`. The backend decides this in the write that would open the window: under the row lock on
+PostgreSQL, in the write transaction on SQLite, and on Cassandra and MongoDB with a condition on the
+`status_transition_at` value that the request read. So of such changes sent at the same moment, one applies. The table
+serves every other request as an `ACTIVE` table does.
 
 ### 6.1.1 Async Control Plane Transitions (Phase 1c)
 
@@ -673,7 +682,8 @@ transitions to `ACTIVE` asynchronously. extenddb emulates this behavior.
 **Implementation:**
 
 - A `status_transition_at TIMESTAMPTZ` column on the `tables` table records when a pending transition should fire.
-When `NULL`, no transition is pending.
+When `NULL`, no transition is pending. On an `ACTIVE` row it holds the end of the `UPDATING` time of an `UpdateTable`
+change (6.1), and the value stays in the row after that instant.
 - `CreateTable` inserts with `table_status = 'CREATING'` and sets `status_transition_at` to
 `NOW() + control_plane_delay_seconds`. The delay is read from the settings table via a subquery in the same INSERT
 (no extra round-trip).
@@ -794,7 +804,7 @@ The plans here are for the statements shown, which carry no sort key
 condition. With an equality on the index sort key, PostgreSQL planned a Sort
 over a Bitmap Index Scan on every GSI page. A `BETWEEN` kept the Index Scan.
 On an LSI with 50 items per sort key value, both plans of each page with an
-equality were an Index Scan at Limit 10. At Limit 101, the custom plan of the
+equality were an Index Scan at Query Limit 10. At Query Limit 100, the custom plan of the
 first page was a Sort over a Bitmap Heap Scan. SQLite seeks on the condition's
 terms and applies the cursor as a filter.
 
@@ -964,6 +974,12 @@ The token is scoped to `account_id`: a `ClientRequestToken` is unique per
 account in DynamoDB, so the same token value from two accounts never collides.
 If a request arrives with the same `(account_id, token)` but a different
 fingerprint, return `IdempotentParameterMismatchException`.
+
+The `token` the engine gives a backend (`IdempotencyKey::token`) is the
+stored form of the `ClientRequestToken`: each `\` doubled and each U+0000
+written `\0`, because a PostgreSQL `text` column holds no U+0000. Two tokens
+never share a stored form, and a token of `[a-zA-Z0-9-]` is stored as sent.
+The fingerprint uses the token as sent.
 
 The fingerprint (`compute_fingerprint` in
 `crates/engine/src/transact_write_helpers.rs`) is an HMAC-SHA256 keyed by the
