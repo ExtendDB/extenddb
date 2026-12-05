@@ -120,8 +120,8 @@ fn extract_throughput_from_response(
 /// A backend throttle that leaves requests or keys unprocessed returns a 200
 /// that the server's own bucket never saw. CloudWatch counts the throttled
 /// entries of a batch as read or write throttle events (one per request of a
-/// `BatchWriteItem`; for a `BatchGetItem`, one per started 16 keys of each
-/// key range), and counts the batch in `ThrottledRequests` only when every
+/// `BatchWriteItem`; for a `BatchGetItem`, one per started 16 throttled keys
+/// of a table), and counts the batch in `ThrottledRequests` only when every
 /// entry was throttled, which answers the throttle error
 /// (`record_error_metrics` counts that one). So this records one data point
 /// per table in `throttled_tables` (`DispatchMetrics::throttled_tables` on a

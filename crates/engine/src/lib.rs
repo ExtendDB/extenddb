@@ -396,7 +396,7 @@ pub struct DispatchMetrics {
     /// The throttle events of each table, by its catalog name, of a batch
     /// that answered 200 with entries a backend throttled: one per throttled
     /// request of a `BatchWriteItem`, and for a `BatchGetItem` one per started
-    /// 16 throttled keys of each key range (`batch_get_item`'s
+    /// 16 throttled keys of the table (`batch_get_item`'s
     /// `read_throttle_events`). The server records each count as read or
     /// write throttle events: its own bucket never saw them.
     pub throttled_tables: std::collections::BTreeMap<String, u32>,

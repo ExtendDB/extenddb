@@ -497,15 +497,15 @@ mod failing_store;
 /// The metrics of a batch a backend throttled, read from the collector after
 /// `handle_request`. On a 200, the batch's throttle events in one data point
 /// per table, and no `ThrottledRequests`: one write event per throttled
-/// request, and on a read one event per started 16 keys of each key range
-/// (the engine's `read_throttle_events`), where a key range throttle counts
-/// each partition key value and any other throttle the whole table. When
-/// every entry was throttled, the same events, `ThrottledRequests` and no
-/// `UserErrors`; the `ThrottledRequests` point carries the table when the
-/// batch names one table, and no table when it names two (measured
-/// 2026-12-05). Each row: the operation, the reason the backend's throttle
-/// names, the request, the status, and the (sum, data points) expected for
-/// each metric, `ThrottledRequests` both for every table and for table T.
+/// request, and on a read one event per started 16 throttled keys of the
+/// table (the engine's `read_throttle_events`), whatever reason the throttle
+/// names. When every entry was throttled, the same events,
+/// `ThrottledRequests` and no `UserErrors`; the `ThrottledRequests` point
+/// carries the table when the batch names one table, and no table when it
+/// names two (measured 2026-12-05). Each row: the operation, the reason the
+/// backend's throttle names, the request, the status, and the (sum, data
+/// points) expected for each metric, `ThrottledRequests` both for every table
+/// and for table T.
 #[tokio::test]
 async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
     use extenddb_core::metrics::MetricName;
@@ -530,7 +530,7 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             key_range,
             json!({"RequestItems": {"T": {"Keys": keys(&["k1", "k2", "k3"])}}}),
             200,
-            [(2.0, 1), (0.0, 0), (0.0, 0), (0.0, 0), (0.0, 0)],
+            [(1.0, 1), (0.0, 0), (0.0, 0), (0.0, 0), (0.0, 0)],
         ),
         (
             "BatchWriteItem",
@@ -551,7 +551,7 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             key_range,
             json!({"RequestItems": {"T": {"Keys": keys(&["k2", "k3"])}}}),
             400,
-            [(2.0, 1), (0.0, 0), (1.0, 1), (1.0, 1), (0.0, 0)],
+            [(1.0, 1), (0.0, 0), (1.0, 1), (1.0, 1), (0.0, 0)],
         ),
         (
             "BatchGetItem",

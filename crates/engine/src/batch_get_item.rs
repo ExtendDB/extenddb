@@ -10,8 +10,7 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::Projection;
 use extenddb_core::types::{
-    BatchGetItemInput, BatchGetItemOutput, Item, KeySchemaElement, KeysAndAttributes,
-    hash_key_elements, item_size_bytes,
+    BatchGetItemInput, BatchGetItemOutput, Item, KeysAndAttributes, item_size_bytes,
 };
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 use extenddb_storage::error::StorageError;
@@ -208,7 +207,6 @@ pub(crate) async fn batch_get_item(
 
         let mut table_items: Vec<Item> = Vec::new();
         let mut table_unprocessed: Vec<Item> = Vec::new();
-        let mut table_ranges: Vec<Option<String>> = Vec::new();
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
@@ -219,8 +217,6 @@ pub(crate) async fn batch_get_item(
                 // back unprocessed and the loop continues. Every other storage
                 // error still fails the request.
                 Err(StorageError::Service(e)) if e.is_throttle() => {
-                    table_ranges
-                        .push(names_key_range(&e).then(|| key_range(&key_info.key_schema, key)));
                     table_unprocessed.push(key.clone());
                     throttled_keys += 1;
                     if first_throttle.is_none() {
@@ -250,12 +246,10 @@ pub(crate) async fn batch_get_item(
         // and, having no served read, of `ConsumedCapacity` (measured
         // 2026-12-05: 30 of 30 answers beside a served table).
         let served = table_unprocessed.len() < ka.keys.len();
-        if !table_ranges.is_empty() {
+        if !table_unprocessed.is_empty() {
             *throttled_tables
                 .entry(key_info.table_name.clone())
-                .or_default() += read_throttle_events(table_ranges);
-        }
-        if !table_unprocessed.is_empty() {
+                .or_default() += read_throttle_events(table_unprocessed.len());
             // The request's KeysAndAttributes with Keys reduced to the
             // unprocessed ones, in request order (the service's order is not
             // measured: its served and unprocessed lists came back in neither
@@ -321,114 +315,58 @@ fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
 }
 
-/// The `ReadThrottleEvents` the service records for the throttled keys of one
-/// table of a `BatchGetItem`, from the key range of each key: one event per
-/// started 16 keys of each range. The keys whose throttle named no key range
-/// (`None`) count as one range, the whole table.
+/// The `ReadThrottleEvents` the service records for `keys` throttled keys of
+/// one table of a `BatchGetItem`: one event per started 16 keys.
 ///
 /// Measured on 2026-12-05 in us-east-1 from CloudWatch per-minute sums. On a
 /// provisioned table refused for its capacity, a batch of k keys recorded
 /// ceil(k / 16) events in 35 of 35 minutes: 1 for 1 to 16 keys, 2 for 17 to
-/// 32, 3 for 33, 4 for 50 and 7 for 100. On an on-demand table, a batch of
-/// two keys in two hot key ranges recorded 2, and two keys in one range
-/// recorded 1. The CloudWatch metrics page says that a batch of 10 keys is
+/// 32, 3 for 33, 4 for 50 and 7 for 100. On an on-demand table, a batch with
+/// two keys in one hot key range recorded 1 (274 batches). The service counts
+/// each key range of a table apart: two keys in two hot key ranges recorded 2
+/// (12 refusals). ExtendDB has no key ranges, so it counts the throttled keys
+/// of a table as one range, and keys that the service holds in two ranges
+/// count as one. The CloudWatch metrics page says that a batch of 10 keys is
 /// processed as 10 `GetItem` events; the service recorded fewer.
-fn read_throttle_events<R: Ord>(ranges: impl IntoIterator<Item = Option<R>>) -> u32 {
-    let mut keys: BTreeMap<Option<R>, u32> = BTreeMap::new();
-    for range in ranges {
-        *keys.entry(range).or_default() += 1;
-    }
-    keys.values().map(|n| n.div_ceil(16)).sum()
-}
-
-/// Whether a throttle error names a key range (a hot key): a reason with the
-/// `KeyRangeThroughputExceeded` limit. Any other throttle (the table's
-/// capacity, an on-demand cap, an account limit, or no reasons list) is a
-/// throttle of the whole table.
-fn names_key_range(error: &DynamoDbError) -> bool {
-    error.throttling_reasons().is_some_and(|reasons| {
-        reasons
-            .iter()
-            .any(|r| r.reason.ends_with("KeyRangeThroughputExceeded"))
-    })
-}
-
-/// The key range of `key`, a key of a table with `key_schema`: its partition
-/// key value, as JSON text. ExtendDB has no key ranges of its own; the
-/// partition key value is the unit of the server's per-partition throttle
-/// bucket.
-fn key_range(key_schema: &[KeySchemaElement], key: &Item) -> String {
-    let values: Vec<_> = hash_key_elements(key_schema)
-        .iter()
-        .map(|e| key.get(&e.attribute_name))
-        .collect();
-    serde_json::to_string(&values).unwrap_or_default()
+fn read_throttle_events(keys: usize) -> u32 {
+    u32::try_from(keys.div_ceil(16)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
 mod tests {
-    use extenddb_core::types::{AttributeValue, Item, KeySchemaElement, KeyType};
-
-    use super::{key_range, read_throttle_events};
-
-    /// Keys with one partition key value share a key range, whatever their
-    /// sort key.
-    #[test]
-    fn a_key_range_is_the_partition_key_value() {
-        let schema = [("pk", KeyType::Hash), ("sk", KeyType::Range)].map(|(name, key_type)| {
-            KeySchemaElement {
-                attribute_name: name.to_owned(),
-                key_type,
-            }
-        });
-        let key = |pk: &str, sk: &str| {
-            Item::from([
-                ("pk".to_owned(), AttributeValue::S(pk.to_owned())),
-                ("sk".to_owned(), AttributeValue::S(sk.to_owned())),
-            ])
-        };
-        let range = |pk, sk| key_range(&schema, &key(pk, sk));
-        assert_eq!(range("a", "1"), range("a", "2"));
-        assert_ne!(range("a", "1"), range("b", "1"));
-    }
+    use super::read_throttle_events;
 
     /// `read_throttle_events` against the `ReadThrottleEvents` the service
-    /// recorded for one `BatchGetItem` per minute on 2026-12-05 (CloudWatch
-    /// sums). Each row: the throttled keys as (key range, keys in it), `None`
-    /// for a throttle of the whole table, and the events the service recorded.
+    /// recorded for one `BatchGetItem` on 2026-12-05 (CloudWatch per-minute
+    /// sums). Each row: the throttled keys of one table and the events.
     #[test]
     fn read_throttle_events_follow_the_service() {
-        type Row = (&'static [(Option<&'static str>, usize)], u32);
-        let rows: [Row; 21] = [
+        let rows: [(usize, u32); 20] = [
             // A provisioned table refused for its capacity (35 minutes).
-            (&[(None, 1)], 1),
-            (&[(None, 2)], 1),
-            (&[(None, 3)], 1),
-            (&[(None, 4)], 1),
-            (&[(None, 5)], 1),
-            (&[(None, 6)], 1),
-            (&[(None, 7)], 1),
-            (&[(None, 8)], 1),
-            (&[(None, 10)], 1),
-            (&[(None, 12)], 1),
-            (&[(None, 16)], 1),
-            (&[(None, 17)], 2),
-            (&[(None, 20)], 2),
-            (&[(None, 24)], 2),
-            (&[(None, 25)], 2),
-            (&[(None, 32)], 2),
-            (&[(None, 33)], 3),
-            (&[(None, 50)], 4),
-            (&[(None, 100)], 7),
-            // An on-demand table: two hot key ranges, and two keys of one range.
-            (&[(Some("hot"), 1), (Some("other"), 1)], 2),
-            (&[(Some("hot"), 2)], 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (8, 1),
+            (10, 1),
+            (12, 1),
+            (16, 1),
+            (17, 2),
+            (20, 2),
+            (24, 2),
+            (25, 2),
+            (32, 2),
+            (33, 3),
+            (50, 4),
+            (100, 7),
+            // An on-demand table: two keys in one hot key range (274 batches).
+            (2, 1),
         ];
-        for (ranges, events) in rows {
-            let keys = ranges
-                .iter()
-                .flat_map(|(range, n)| std::iter::repeat_n(*range, *n));
-            assert_eq!(read_throttle_events(keys), events, "{ranges:?}");
+        for (keys, events) in rows {
+            assert_eq!(read_throttle_events(keys), events, "{keys} keys");
         }
     }
 }
