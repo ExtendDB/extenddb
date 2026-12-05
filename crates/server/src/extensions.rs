@@ -81,9 +81,12 @@ pub struct RequestRecord {
     pub request_id: String,
     /// The operation name from `X-Amz-Target`.
     pub operation: String,
-    /// The request's top-level `TableName`, when it has one: `None` for the
-    /// batch, transaction, PartiQL and stream operations, whose tables are
-    /// inside the request body.
+    /// The table the request acts on, from its top-level `TableName`: the
+    /// name, or the table name a table ARN carries. `None` when that name
+    /// fails the table name rules (3 to 255 characters of `[a-zA-Z0-9_.-]`
+    /// under the default limits), for `ListBackups` and `ListStreams`, whose
+    /// `TableName` is a filter, and for the batch, transaction, PartiQL and
+    /// stream operations, whose tables are inside the request body.
     pub table_name: Option<String>,
     /// The authenticated account: `Some` on every recorded request that got a
     /// response after authentication, `None` on an authentication refusal and

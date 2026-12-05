@@ -122,7 +122,7 @@ pub(crate) async fn handle_request(
             record: Some(crate::extensions::RequestRecord {
                 request_id: request_id.clone(),
                 operation: operation.clone(),
-                table_name: extract_table_name(request.body()),
+                table_name: metric_table_name(&operation, request.body(), &state.limits),
                 account_id: None,
                 status: 0,
                 error_type: None,

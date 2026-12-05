@@ -200,7 +200,7 @@ async fn an_authentication_refusal_is_recorded_with_the_table_and_no_account() {
     let (status, request_id) = fire(
         &state,
         "PutItem",
-        &json!({"TableName": "t1", "Item": {"pk": {"S": "1"}}}),
+        &json!({"TableName": "t01", "Item": {"pk": {"S": "1"}}}),
     )
     .await;
     assert_eq!(status, 400);
@@ -209,12 +209,63 @@ async fn an_authentication_refusal_is_recorded_with_the_table_and_no_account() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].request_id, request_id);
     assert_eq!(records[0].operation, "PutItem");
-    assert_eq!(records[0].table_name.as_deref(), Some("t1"));
+    assert_eq!(records[0].table_name.as_deref(), Some("t01"));
     assert_eq!(records[0].account_id, None);
     assert_eq!(
         records[0].error_type.as_deref(),
         Some("UnrecognizedClientException")
     );
+}
+
+/// The record names a table only when the request's `TableName` passes the
+/// table name rules: a name of 255 characters (the default limit) is kept,
+/// longer names and a name outside the pattern give `None`, a table ARN gives
+/// its table name, and the `TableName` filter of `ListBackups` gives `None`.
+#[tokio::test]
+async fn the_record_names_the_table_only_when_the_name_passes_the_rules() {
+    let (state, account_id, observer) = observed_state(false).await;
+    let at_limit = "a".repeat(255);
+    let arn = format!("arn:aws:dynamodb:us-east-1:{account_id}:table/observed");
+    let key = json!({"pk": {"S": "1"}});
+    let rows = [
+        (
+            "GetItem",
+            json!({"TableName": at_limit, "Key": key}),
+            Some(at_limit.as_str()),
+        ),
+        (
+            "GetItem",
+            json!({"TableName": "a".repeat(256), "Key": key}),
+            None,
+        ),
+        (
+            "GetItem",
+            json!({"TableName": "a".repeat(1_000_000), "Key": key}),
+            None,
+        ),
+        (
+            "GetItem",
+            json!({"TableName": "bad\u{1}name", "Key": key}),
+            None,
+        ),
+        (
+            "GetItem",
+            json!({"TableName": arn, "Key": key}),
+            Some("observed"),
+        ),
+        ("ListBackups", json!({"TableName": "observed"}), None),
+    ];
+    for (i, (operation, body, expected)) in rows.iter().enumerate() {
+        fire(&state, operation, body).await;
+        let records = observer.records();
+        assert_eq!(records.len(), i + 1, "row {i}: one record per request");
+        assert_eq!(
+            records[i].table_name.as_deref(),
+            *expected,
+            "row {i}: {operation} with a TableName of {} characters",
+            body["TableName"].as_str().map_or(0, str::len)
+        );
+    }
 }
 
 #[tokio::test]

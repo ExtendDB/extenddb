@@ -95,7 +95,8 @@ const TABLE_NAME_OPERATIONS: &[&str] = &[
 /// (`validate_table_name`); a request that fails validation can carry any
 /// string, control characters included, and every reader of the metrics would
 /// get it as a dimension value (issue #728). Otherwise the result is `None`,
-/// and the request's metrics carry no table.
+/// and the request's metrics carry no table. The request observer's
+/// `RequestRecord::table_name` is this value too.
 pub(crate) fn metric_table_name(
     operation: &str,
     input: &Value,
