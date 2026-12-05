@@ -220,6 +220,15 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
         .unwrap_or(check)
 }
 
+/// The boolean the service reads `text` as (see [`BOOLEAN_TEXTS`]), or
+/// `None` for a string it refuses.
+pub(crate) fn boolean_text(text: &str) -> Option<bool> {
+    let at = BOOLEAN_TEXTS
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case(text))?;
+    Some(at < 5)
+}
+
 /// The strings the service reads as a boolean, in any ASCII case: the first
 /// five as true, the others as false. It refuses every other string with
 /// `SerializationException`. Measured 2026-11-10 for each of them in

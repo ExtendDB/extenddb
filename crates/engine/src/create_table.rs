@@ -13,6 +13,9 @@ pub async fn handle_create_table(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // The service answers a TableClass outside its set ahead of the
+    // BillingMode fault, which is checked here before the read.
+    let table_class = crate::nested_enums::table_class_fault(&body);
     crate::validate_enum_fields(
         &body,
         &[
@@ -27,7 +30,8 @@ pub async fn handle_create_table(
                 clause: crate::EnumClause::Named("tableThroughputMode"),
             },
         ],
-    )?;
+    )
+    .map_err(|e| table_class.clone().unwrap_or(e))?;
 
     crate::require_stream_enabled_member(&body)?;
     let enum_faults = crate::nested_enums::EnumFaults::create_table(&mut body)?;
@@ -50,10 +54,18 @@ pub async fn handle_create_table(
             ))
         }
     })?;
+    read_sse_enabled(input.sse_specification.as_mut())?;
+    // The service reads the body and checks the table name length before it
+    // answers the table class fault.
+    if let Some(fault) = table_class {
+        extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
+        return Err(fault);
+    }
     enum_faults.check()?;
     input.resolve_table_throughput_mode();
 
     validate_create_table(&input, &ctx.limits)?;
+    check_sse_specification(input.sse_specification.as_ref())?;
 
     // An empty SearchSchema means the same as an absent one, so it is collapsed
     // here, once, rather than in each backend. Storing the empty list would make
@@ -111,6 +123,53 @@ pub async fn handle_create_table(
         table_description: table_desc,
     };
     serialize_output(&output)
+}
+
+/// The service's refusals of an `SSESpecification` whose members do not go
+/// together, once [`read_sse_enabled`] has read its `Enabled`. They come
+/// after the member faults. An `Enabled` that is not a boolean is not
+/// checked.
+fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    let sse_type = spec.get("SSEType").and_then(Value::as_str);
+    let key = spec.get("KMSMasterKeyId").is_some_and(|k| !k.is_null());
+    let reason = match spec.get("Enabled").and_then(Value::as_bool) {
+        Some(false) if sse_type.is_some() => "SSEType can not be specified if Enabled is false",
+        Some(false) if key => "KMSMasterKeyId can not be specified if Enabled is false",
+        Some(true) if sse_type == Some("AES256") => "SSEType AES256 is not supported",
+        Some(true) if key && sse_type != Some("KMS") => {
+            "SSEType KMS is required if KMSMasterKeyId is specified"
+        }
+        _ => return Ok(()),
+    };
+    Err(DynamoDbError::ValidationException(format!(
+        "One or more parameter values were invalid: {reason}"
+    )))
+}
+
+/// Writes an `Enabled` given as a string back as the boolean the service
+/// reads it as, so that the checks and the backends read the same value: a
+/// string of [`crate::query_key_values::boolean_text`], in any ASCII case.
+/// The service refuses any other string while it reads the body. Measured on
+/// UpdateTable on 2026-12-02, each body twice: `"FALSE"`, `"False"`, `"no"`,
+/// `"f"`, `"0"` and `"N"` read as false, `"TRUE"`, `"true"`, `"t"` and `"1"`
+/// as true, and `""`, `"on"` and `"maybe"` answer `Unexpected token received
+/// from parser`.
+fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
+    let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
+        return Ok(());
+    };
+    if let Some(text) = enabled.as_str() {
+        let read = crate::query_key_values::boolean_text(text).ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+        *enabled = Value::Bool(read);
+    }
+    Ok(())
 }
 
 /// Map a storage-layer error to its `DynamoDB` wire error.
