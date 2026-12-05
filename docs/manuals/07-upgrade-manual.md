@@ -391,64 +391,8 @@ The first release, so all 0.0.2 deployments were fresh installs.
 Catalog upgrades change the schema; behavior changes alter how the running server
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
-
-### v1.2.0: on Cassandra, a contended UpdateItem retries over a window that grows to 256 ms
-
-**What changed** (#878). On Cassandra, an UpdateItem that loses its version check to another writer on the same item, or finds the item held by another owner, sleeps a random time and tries again, up to 20 times. In 1.1.0 the sleeps were below a window that grew from 2 ms to 16 ms, 286 ms in all if every window were used. They are now below the window that PutItem and DeleteItem use, 4 ms doubling to 256 ms, 3,836 ms in all. PartiQL `UPDATE` and a TTL table take the same retries. The number of attempts, 21, does not change, and PutItem and DeleteItem, which make 9 attempts, behave as before. Two things change:
-
-- On a contended item one UpdateItem can now spend up to about 3.8 s asleep in the retries, plus the time of its 21 reads and writes. Under 1.1.0 the sleeps stopped at 286 ms. Fewer calls run out of attempts: in a test of 50 threads sending `ADD` to one item on a busy node, 144 of 100,000 calls used every attempt on 1.1.0 and none did here.
-- A call that still runs out of attempts answers 400 `TransactionConflictException`, and in one reviewer's runs it did so after 2.87 to 4.52 s. botocore does not retry that answer.
-
-**Who is affected.** Clients that send many UpdateItem calls to one item on Cassandra. A client with a request timeout near 2 s can time out on a contended call that 1.1.0 answered sooner. No catalog migration or configuration change is required.
-
-### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
-
-**What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.
-
-**Who is affected.** MongoDB deployments whose policies allow or deny on `aws:ResourceTag` for tables being deleted. No catalog migration or configuration change is required. PostgreSQL and SQLite already removed the tags and the catalog row together.
-
-### v1.2.0: `DeleteTable` refuses a table that is already DELETING, and a DELETING table is described without seven members
-
-**What changed** (#1411, fixes #602). Two answers change, as DynamoDB gives them (measured 2026-11-23 and 2026-11-30):
-
-- On PostgreSQL and SQLite, a `DeleteTable` on a table that is already `DELETING` answers 400 `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being deleted: <name>`. v1.1.0 answered 200 with the table's description. When several `DeleteTable` calls on one table run at once, one answers 200. With a `control_plane_delay_seconds` below 1 (the default is 0.25), SQLite, and PostgreSQL with one shared database when no reader holds the table, remove the table in that first call, and the others answer `ResourceNotFoundException`. Otherwise (a delay of 1 or more, a separate PostgreSQL data database, or a PostgreSQL drop deferred by a reader) the table is `DELETING`, and the others answer this 400. MongoDB and Cassandra do not change: a MongoDB table is `DELETING` only while a `DeleteTable` runs or after one that stopped part-way, and the next `DeleteTable` finishes it and answers 200. A Cassandra table is `DELETING` only when it is a restore target whose restore failed, while the restore reconciler removes it, and a `DeleteTable` then removes it and answers 200.
-- `DeleteTable`'s answer on every backend, and `DescribeTable` while a table is `DELETING`, no longer carry `KeySchema`, `AttributeDefinitions`, `CreationDateTime`, `WarmThroughput`, `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` and `VectorIndexes`. v1.1.0 sent them. The other members stay, and `TableStatus` is `DELETING` in `DeleteTable`'s answer on every backend (Cassandra answered `ACTIVE` in v1.1.0). A table that is not `DELETING` is described as before.
-
-**Who is affected.** A client or tool that reads `KeySchema`, `AttributeDefinitions` or `CreationDateTime` from the answer to `DeleteTable` or from a `DescribeTable` while the table is `DELETING` finds the member absent. A retry loop that treats a second 200 from `DeleteTable` as the sign that the delete is under way gets `ResourceInUseException`, and must treat it as the same sign or poll `DescribeTable` or `ListTables` until the table is gone. No catalog migration or configuration change is required.
-
-### v1.2.0: on PostgreSQL, a TTL disable bounds its index drop's lock wait
-
-**What changed** (#606). `UpdateTimeToLive` with `Enabled: false` drops the table's TTL index. The drop needs `ACCESS EXCLUSIVE`, and in 1.1.0 it waited with no timeout: behind a long reader, such as a table snapshot or an in-catalog backup, every later request on the table queued behind it until the reader finished. The drop now waits at most 1 s per attempt and retries for up to 5 s, so a reader stalls the table's other requests for at most 1 s at a time. The disable's answer changes in two ways:
-
-- The call can take up to about 5 s longer while a reader holds the table. An `UpdateTimeToLive` that enables TTL on the same table during that wait waits for it.
-- When the 5 s run out, the disable still answers 200 and logs `TTL index drop failed`. The index stays until the TTL worker's next pass (every 60 s) drops it, or an enable on another attribute replaces it. Until then, writes still evaluate the index's cast of the old attribute.
-
-**Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
-
-### v1.2.0: SQLite parallel Scan segments follow the partition key
-
-**What changed** (#1087). On SQLite, a parallel Scan puts an item in segment `crc32(partition key text) % TotalSegments`, the rule that the MongoDB backend uses. On a GSI, the rule uses the partition key of the index. 1.1.0 put a row in segment `rowid % TotalSegments`, so the items of one partition key could come back from two or more segments. ExtendDB now refuses a start key from another segment also when the item of the key no longer exists. 1.1.0 accepted such a key.
-
-**Who is affected.** A client that pages a parallel Scan of a SQLite deployment across the upgrade. The start keys that 1.1.0 returned follow the old rule. ExtendDB can refuse such a key as a key from another segment. When ExtendDB accepts it, the later pages follow the new rule, so the client can miss items or get items twice. Start such a Scan again after the upgrade. A Scan that pages across a rollback to 1.1.0 can get the same answers. PostgreSQL, MongoDB and Cassandra are not affected. No catalog migration or configuration change is required.
-
-### v1.2.0: `Scan` checks its values against the number rules, before the table lookup and the IAM decision
-
-**What changed** (#562, fixes #545). `Scan` checks the values of `ExpressionAttributeValues` before it looks the table up, as `Query` does from 1.1.0. On every backend:
-
-- An `N` value that is not a number answers 400 `ValidationException` `The parameter cannot be converted to a numeric value: <value>`, or the overflow, underflow or 38-digit text. The check reads every value of the map, `NS` members and values inside `L` and `M` included. It also reads a value that the `FilterExpression` does not read, and the values of a request with no expression. DynamoDB gives the same texts (measured in us-east-1 on 2026-10-24, 2026-11-23 and 2026-12-03, each request twice). 1.1.0 did not check these values: `a = :n` with `:n` set to `{"N": "bob"}` matched no item and answered 200 with `Count: 0`. The same request on a table that does not exist answered `ResourceNotFoundException`. 1.1.0 answered a value that the `FilterExpression` does not read with `Value provided in ExpressionAttributeValues unused in expressions: keys: {:n}`, and a request with no expression with `ExpressionAttributeValues can only be specified when using expressions`. The [v1.1.0 `Query` entry](#v110-query-checks-its-values-against-the-number-rules-and-the-key-schema) says that Scan inputs are not checked. In 1.2.0, Scan still does not check the numbers in a legacy `ScanFilter` or in `ExclusiveStartKey` (#564).
-- These checks run before the table lookup, in the order that DynamoDB uses for a request whose values it can read (measured 2026-11-19 and 2026-11-23):
-  1. the `Limit`, `Segment` and `TotalSegments` ranges
-  2. `ReturnConsumedCapacity`
-  3. the mix of expression and non-expression parameters
-  4. `ExpressionAttributeNames`
-  5. the numbers
-  6. an empty set or a set with a duplicate member
-  7. `Select`
-
-  So a Scan with more than one fault can get another `ValidationException` than in 1.1.0. 1.1.0 checked the ranges after the table lookup. `Limit` 0 now answers `1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1`, the text that `Query` and DynamoDB give. 1.1.0 answered the same text with `Value '0' at 'limit'` in place of `Value at 'Limit'`, or `ResourceNotFoundException` on a table that does not exist. The `Segment` and `TotalSegments` texts do not change, and they differ from DynamoDB's (#563).
-- The server runs the same checks before the IAM decision, as for `Query`. A request that fails one of the checks gets its answer also when the caller may not Scan the table. That answer is the check's `ValidationException`, or the `SerializationException` of a member of the wrong JSON type. 1.1.0 answered such a caller with `AccessDeniedException`. DynamoDB made the checks ahead of the IAM decision for a role allowed only `dynamodb:DescribeTable` (measured 2026-11-19).
-
-**Who is affected.** A client, a test or an alarm that matches the 1.1.0 status codes or texts of these Scan requests. A client that relied on 1.1.0 to serve a Scan with a malformed number. No catalog migration or configuration change is required. After a rollback to 1.1.0, these requests get the 1.1.0 answers again.
+The notes for the next release are in `docs/manuals/upgrade-notes/` and move
+into this section when the release is made.
 
 ### v1.1.0: latency `segments` are summed into time buckets
 
