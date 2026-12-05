@@ -346,7 +346,10 @@ fn elapsed_us(start: std::time::Instant) -> u64 {
 /// on. On the normal path `disarm` hands the record back for the exit to
 /// complete and report. A handler that panics drops the guard during
 /// unwinding; the observer is not called then, since a panic in the observer
-/// at that point would abort the process.
+/// at that point would abort the process. A panic in the observer from this
+/// `Drop` when no panic is unwinding propagates out of the drop to the task
+/// that runs the connection (HTTP/1.1) or the stream (HTTP/2), where tokio
+/// catches it.
 struct AbandonGuard {
     observer: Arc<dyn crate::extensions::RequestObserver>,
     record: Option<crate::extensions::RequestRecord>,

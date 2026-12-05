@@ -4,7 +4,8 @@
 //! mounted behind the security layer by the server's own wiring, the built-in
 //! routes answer the same with an extension mounted, the extension body limit
 //! is axum's default, and a request the client abandons mid-flight reaches the
-//! observer once with status 0.
+//! observer once with status 0, with the server still serving when the
+//! observer panics in that call.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -21,12 +22,21 @@ use tokio::net::{TcpListener, TcpStream};
 use super::throttle_wire_tests::build_state_with;
 use crate::extensions::{RequestObserver, RequestRecord};
 
+/// Records every call. With `panic_on_abandon` it then panics on the record
+/// of an abandoned request (status 0), which the server reports from a drop.
 #[derive(Default)]
-struct Recording(Mutex<Vec<RequestRecord>>);
+struct Recording {
+    records: Mutex<Vec<RequestRecord>>,
+    panic_on_abandon: bool,
+}
 
 impl RequestObserver for Recording {
     fn on_response(&self, record: RequestRecord) {
-        self.0.lock().unwrap().push(record);
+        let abandoned = record.status == 0;
+        self.records.lock().unwrap().push(record);
+        if abandoned && self.panic_on_abandon {
+            panic!("observer panic on an abandoned request");
+        }
     }
 }
 
@@ -281,24 +291,37 @@ async fn built_in_routes_answer_the_same_with_an_extension_mounted() {
     ext.abort();
 }
 
+/// A client that goes away mid-request is recorded once with status 0, and
+/// the server answers the next request. In the second row the observer
+/// panics on that record, inside the guard's `Drop`: the panic ends only the
+/// abandoned connection's task.
 #[tokio::test]
 async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero() {
-    let observer = Arc::new(Recording::default());
-    let (addr, task) = serve(Vec::new(), Some(observer.clone()), 400).await;
+    for panic_on_abandon in [false, true] {
+        let observer = Arc::new(Recording {
+            panic_on_abandon,
+            ..Recording::default()
+        });
+        let (addr, task) = serve(Vec::new(), Some(observer.clone()), 400).await;
 
-    let list = post_req("/", "X-Amz-Target: DynamoDB_20120810.ListTables\r\n", b"{}");
-    let mut s = TcpStream::connect(addr).await.expect("connect");
-    s.write_all(&list).await.expect("write");
-    // hyper has read the request and the handler is inside authentication.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    drop(s);
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let list = post_req("/", "X-Amz-Target: DynamoDB_20120810.ListTables\r\n", b"{}");
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(&list).await.expect("write");
+        // hyper has read the request and the handler is inside authentication.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
 
-    let records = observer.0.lock().unwrap().clone();
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0].status, 0);
-    assert_eq!(records[0].operation, "ListTables");
-    assert_eq!(records[0].account_id, None);
+        let records = observer.records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].status, 0);
+        assert_eq!(records[0].operation, "ListTables");
+        assert_eq!(records[0].account_id, None);
 
-    task.abort();
+        let next = raw(addr, &list).await;
+        assert_eq!(next.status, 200, "panic_on_abandon {panic_on_abandon}");
+        assert_eq!(observer.records.lock().unwrap().len(), 2);
+
+        task.abort();
+    }
 }

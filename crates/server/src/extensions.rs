@@ -65,6 +65,17 @@ impl Extensions {
 /// task. Calls for different requests arrive concurrently from the connection
 /// tasks, in no defined order. The method must not panic: a panic there fails
 /// the request and closes its connection.
+///
+/// For an abandoned request (status 0) the call comes from a destructor: the
+/// server reports the record when hyper drops the request's future before it
+/// completes, as it does when the client goes away. A panic there propagates
+/// out of that drop and ends the task of the request's connection (HTTP/1.1)
+/// or stream (HTTP/2), which was ending anyway. The server goes on serving
+/// other connections, and the panic hook reports the panic. The server does
+/// not call the observer while the thread unwinds from another panic, where a
+/// second panic would abort the process, so a request whose handler panics
+/// gets no record. This holds under the default `panic = "unwind"`. Under
+/// `panic = "abort"`, any panic ends the process.
 pub trait RequestObserver: Send + Sync {
     /// One request's outcome.
     fn on_response(&self, record: RequestRecord);

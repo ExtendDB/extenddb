@@ -6,8 +6,9 @@
 //! carried, the table and account, the body hash and the SDK headers; a
 //! refusal before dispatch (authentication, the throttle) is recorded with its
 //! error type; a request the client abandons mid-flight is recorded with
-//! status 0; a request refused before authentication is not recorded; without
-//! an observer the handler builds no record.
+//! status 0; a request refused before authentication, or whose handler
+//! panics, is not recorded; the table is named only when it passes the table
+//! name rules; without an observer the handler builds no record.
 
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +60,21 @@ impl AuthProvider for SwitchAuth {
             account_id: self.account_id.clone(),
             user_name: "dev".to_owned(),
         })
+    }
+}
+
+/// Authentication that panics, standing in for a panic anywhere in the
+/// handler while the guard holds the record.
+struct PanickingAuth;
+
+#[async_trait::async_trait]
+impl AuthProvider for PanickingAuth {
+    async fn authenticate(
+        &self,
+        _headers: &HeaderMap,
+        _body: &[u8],
+    ) -> Result<AuthIdentity, DynamoDbError> {
+        panic!("authentication panic");
     }
 }
 
@@ -334,6 +350,19 @@ async fn an_abandoned_request_is_recorded_with_status_zero() {
     assert_eq!(records[0].status, 0);
     assert_eq!(records[0].operation, "ListTables");
     assert_eq!(records[0].error_type, None);
+}
+
+/// A request whose handler panics gets no record: the guard does not call the
+/// observer while the thread unwinds, where a panic in the observer would
+/// abort the process.
+#[tokio::test]
+async fn a_request_whose_handler_panics_is_not_recorded() {
+    let observer = Arc::new(Recording::default());
+    let installed: Arc<dyn RequestObserver> = Arc::clone(&observer) as Arc<dyn RequestObserver>;
+    let (state, _) = build_state_with(None, |_| Arc::new(PanickingAuth), Some(installed)).await;
+    let served = tokio::spawn(async move { fire(&state, "ListTables", &json!({})).await }).await;
+    assert!(served.expect_err("the handler panicked").is_panic());
+    assert!(observer.records().is_empty(), "{:?}", observer.records());
 }
 
 #[tokio::test]
