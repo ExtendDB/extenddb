@@ -18,7 +18,7 @@ use cdrs_tokio::types::rows::Row;
 use extenddb_storage::migrations::{MigrationError, Target};
 
 use crate::cassandra_util::CassandraSession;
-use crate::config::CassandraStorageConfig;
+use crate::config::{CassandraStorageConfig, CassandraTlsConfig};
 use crate::engine::CassandraEngine;
 
 /// The bound on every request the runner, the lock and the registration
@@ -61,6 +61,10 @@ pub struct Deployment {
     /// The role the config names, which the server serves as: `username`
     /// unless the command connects as an admin role (`--cassandra-user`).
     pub app_role: Option<String>,
+    /// `[storage.cassandra.tls]`, when the deployment comes from a config. A
+    /// connection string carries none, so a command given one connects in
+    /// plaintext.
+    pub tls: Option<CassandraTlsConfig>,
 }
 
 impl std::fmt::Debug for Deployment {
@@ -71,6 +75,7 @@ impl std::fmt::Debug for Deployment {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("app_role", &self.app_role)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -85,6 +90,7 @@ impl Deployment {
             username: config.username.clone(),
             password: config.password.clone(),
             app_role: config.username.clone(),
+            tls: config.tls.clone(),
         }
     }
 
@@ -113,6 +119,7 @@ impl Deployment {
             username,
             password,
             app_role: parts.username,
+            tls: None,
         })
     }
 
@@ -149,6 +156,7 @@ impl Deployment {
         config.keyspace_prefix.clone_from(&self.keyspace_prefix);
         config.username.clone_from(&self.username);
         config.password.clone_from(&self.password);
+        config.tls.clone_from(&self.tls);
         CassandraEngine::create_session(&config)
             .await
             .map(Arc::new)

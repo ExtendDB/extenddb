@@ -53,6 +53,11 @@ pub struct CassandraStorageConfig {
     )]
     pub max_connections: u32,
 
+    /// TLS to the nodes (`[storage.cassandra.tls]`, issue #472). Absent:
+    /// plaintext, as before the section existed.
+    #[serde(default)]
+    pub tls: Option<CassandraTlsConfig>,
+
     /// Cached connection string (JDBC-style: `host1,host2/keyspace_prefix`)
     /// This is computed after deserialization and cached for `connection_config()`
     #[serde(skip)]
@@ -62,6 +67,45 @@ pub struct CassandraStorageConfig {
     /// constructing the engine. Used to derive the HLC node ID.
     #[serde(skip)]
     pub instance_id: Option<String>,
+}
+
+/// `[storage.cassandra.tls]`: TLS between the server and the Cassandra nodes
+/// (issue #472). The node certificate is always checked, against `ca_path`
+/// or the platform's roots, and always for the server name; the lowest
+/// version is TLS 1.2, rustls's own floor. There is no key that turns a
+/// check off. The environment forms are
+/// `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CassandraTlsConfig {
+    /// Connect over TLS (default: true when the section is present). `false`
+    /// keeps the section and connects in plaintext.
+    #[serde(
+        default = "default_tls_enabled",
+        deserialize_with = "extenddb_storage::config::string_coerce::bool"
+    )]
+    pub enabled: bool,
+
+    /// PEM bundle of the certificate authorities that signed the node
+    /// certificates. Absent: the platform's root certificates.
+    pub ca_path: Option<String>,
+
+    /// The name the node certificates are checked against, a DNS name or an
+    /// IP address, for every node of the cluster. Absent: the host of the
+    /// first contact point.
+    pub server_name: Option<String>,
+
+    /// PEM client certificate for mutual TLS (`require_client_auth` on the
+    /// nodes), with `client_key_path`.
+    pub client_cert_path: Option<String>,
+
+    /// PEM private key of `client_cert_path`. The file must be readable by
+    /// its owner only.
+    pub client_key_path: Option<String>,
+}
+
+fn default_tls_enabled() -> bool {
+    true
 }
 
 fn default_keyspace_prefix() -> String {
@@ -257,6 +301,7 @@ impl CassandraStorageConfig {
             replication_factor: default_replication_factor(),
             datacenter: default_datacenter(),
             max_connections: default_max_connections(),
+            tls: None,
             cached_connection_string: None,
             instance_id: None,
         };

@@ -181,94 +181,93 @@ impl CassandraBootstrapper {
         let extenddb_pass = extract_arg(cli_args, "--extenddb-pass");
 
         // Load config file if it exists
-        let (contact_points, user, password, prefix, replication_in_file) = if std::path::Path::new(
-            config_path,
-        )
-        .exists()
-        {
-            println!("--- Loading defaults from {config_path}");
+        let (contact_points, user, password, prefix, replication_in_file, tls) =
+            if std::path::Path::new(config_path).exists() {
+                println!("--- Loading defaults from {config_path}");
 
-            // Parse Cassandra config from file
-            let config_content = std::fs::read_to_string(config_path)
-                .map_err(|e| StorageError::Internal(format!("Failed to read config: {e}")))?;
-            let app_config: toml::Value = toml::from_str(&config_content)
-                .map_err(|e| StorageError::Internal(format!("Failed to parse config: {e}")))?;
+                // Parse Cassandra config from file
+                let config_content = std::fs::read_to_string(config_path)
+                    .map_err(|e| StorageError::Internal(format!("Failed to read config: {e}")))?;
+                let app_config: toml::Value = toml::from_str(&config_content)
+                    .map_err(|e| StorageError::Internal(format!("Failed to parse config: {e}")))?;
 
-            let cassandra_config = app_config
-                .get("storage")
-                .and_then(|s| s.get("cassandra"))
-                .ok_or_else(|| {
+                let cassandra_config = app_config
+                    .get("storage")
+                    .and_then(|s| s.get("cassandra"))
+                    .ok_or_else(|| {
                     StorageError::Internal("Missing storage.cassandra section".into())
                 })?;
 
-            let config: CassandraStorageConfig =
-                cassandra_config
-                    .clone()
-                    .try_into()
-                    .map_err(|e: toml::de::Error| {
-                        StorageError::Internal(format!("Invalid Cassandra config: {e}"))
-                    })?;
+                let config: CassandraStorageConfig =
+                    cassandra_config
+                        .clone()
+                        .try_into()
+                        .map_err(|e: toml::de::Error| {
+                            StorageError::Internal(format!("Invalid Cassandra config: {e}"))
+                        })?;
 
-            // Check for conflicts between CLI args and config values
-            if let Some(ref cli_cp) = cassandra_contact_points {
-                let cli_list: Vec<&str> = cli_cp.split(',').collect();
-                let config_list: Vec<&str> = config
-                    .contact_points
-                    .iter()
-                    .map(std::string::String::as_str)
-                    .collect();
-                if cli_list != config_list {
+                // Check for conflicts between CLI args and config values
+                if let Some(ref cli_cp) = cassandra_contact_points {
+                    let cli_list: Vec<&str> = cli_cp.split(',').collect();
+                    let config_list: Vec<&str> = config
+                        .contact_points
+                        .iter()
+                        .map(std::string::String::as_str)
+                        .collect();
+                    if cli_list != config_list {
+                        return Err(StorageError::Internal(format!(
+                            "--cassandra-contact-points '{}' conflicts with config file contact points '{}'",
+                            cli_cp,
+                            config.contact_points.join(",")
+                        )));
+                    }
+                }
+
+                check_conflict(
+                    extenddb_user.as_ref(),
+                    config.username.as_ref().unwrap_or(&"extenddb".to_string()),
+                    "--extenddb-user",
+                )?;
+                check_conflict(
+                    extenddb_pass.as_ref(),
+                    config
+                        .password
+                        .as_ref()
+                        .unwrap_or(&"extenddb-local-dev".to_string()),
+                    "--extenddb-pass",
+                )?;
+
+                if let Some(ref cli_prefix) = keyspace_prefix
+                    && cli_prefix != &config.keyspace_prefix
+                {
                     return Err(StorageError::Internal(format!(
-                        "--cassandra-contact-points '{}' conflicts with config file contact points '{}'",
-                        cli_cp,
-                        config.contact_points.join(",")
+                        "--keyspace-prefix '{}' conflicts with config file keyspace prefix '{}'",
+                        keyspace_prefix_flag.as_deref().unwrap_or(cli_prefix),
+                        config.keyspace_prefix
                     )));
                 }
-            }
 
-            check_conflict(
-                extenddb_user.as_ref(),
-                config.username.as_ref().unwrap_or(&"extenddb".to_string()),
-                "--extenddb-user",
-            )?;
-            check_conflict(
-                extenddb_pass.as_ref(),
-                config
-                    .password
-                    .as_ref()
-                    .unwrap_or(&"extenddb-local-dev".to_string()),
-                "--extenddb-pass",
-            )?;
-
-            if let Some(ref cli_prefix) = keyspace_prefix
-                && cli_prefix != &config.keyspace_prefix
-            {
-                return Err(StorageError::Internal(format!(
-                    "--keyspace-prefix '{}' conflicts with config file keyspace prefix '{}'",
-                    keyspace_prefix_flag.as_deref().unwrap_or(cli_prefix),
-                    config.keyspace_prefix
-                )));
-            }
-
-            (
-                config.contact_points,
-                config.username.unwrap_or_else(|| "extenddb".to_string()),
-                config
-                    .password
-                    .unwrap_or_else(|| "extenddb-local-dev".to_string()),
-                config.keyspace_prefix,
-                Some((config.replication_factor, config.datacenter)),
-            )
-        } else {
-            // No config file - use defaults (single-node dev environment)
-            (
-                vec!["localhost:9042".to_string()],
-                "extenddb".to_string(),
-                "extenddb-local-dev".to_string(),
-                "extenddb".to_string(),
-                None,
-            )
-        };
+                (
+                    config.contact_points,
+                    config.username.unwrap_or_else(|| "extenddb".to_string()),
+                    config
+                        .password
+                        .unwrap_or_else(|| "extenddb-local-dev".to_string()),
+                    config.keyspace_prefix,
+                    Some((config.replication_factor, config.datacenter)),
+                    config.tls,
+                )
+            } else {
+                // No config file - use defaults (single-node dev environment)
+                (
+                    vec!["localhost:9042".to_string()],
+                    "extenddb".to_string(),
+                    "extenddb-local-dev".to_string(),
+                    "extenddb".to_string(),
+                    None,
+                    None,
+                )
+            };
         let (resolved_replication_factor, resolved_datacenter) = resolve_replication(
             replication_factor.as_deref(),
             datacenter.as_deref(),
@@ -331,6 +330,7 @@ impl CassandraBootstrapper {
             replication_factor: resolved_replication_factor,
             datacenter: resolved_datacenter,
             max_connections: 10,
+            tls,
             cached_connection_string: None,
             instance_id: None,
         };

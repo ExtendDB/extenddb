@@ -7,24 +7,24 @@ use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use std::sync::Arc;
 
-use cdrs_tokio::authenticators::{NoneAuthenticatorProvider, StaticPasswordAuthenticatorProvider};
+use cdrs_tokio::authenticators::{
+    NoneAuthenticatorProvider, SaslAuthenticatorProvider, StaticPasswordAuthenticatorProvider,
+};
+use cdrs_tokio::cluster::ConnectionManager;
 use cdrs_tokio::cluster::connection_pool::ConnectionPoolConfigBuilder;
-use cdrs_tokio::cluster::session::{Session, SessionBuilder, TcpSessionBuilder};
-use cdrs_tokio::cluster::{NodeTcpConfigBuilder, TcpConnectionManager};
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
+use cdrs_tokio::cluster::session::{
+    RustlsSessionBuilder, Session, SessionBuilder, TcpSessionBuilder,
+};
+use cdrs_tokio::cluster::{NodeRustlsConfigBuilder, NodeTcpConfigBuilder};
+use cdrs_tokio::load_balancing::{LoadBalancingStrategy, RoundRobinLoadBalancingStrategy};
 use cdrs_tokio::query_values;
 use cdrs_tokio::retry::ExponentialReconnectionPolicy;
-use cdrs_tokio::transport::TransportTcp;
+use cdrs_tokio::transport::CdrsTransport;
 
 use extenddb_storage::error::StorageError;
 
+pub use crate::cassandra_util::CassandraSession;
 use crate::config::CassandraStorageConfig;
-
-pub type CassandraSession = Session<
-    TransportTcp,
-    TcpConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
->;
 
 /// Cassandra storage engine.
 ///
@@ -176,7 +176,9 @@ impl CassandraEngine {
         })
     }
 
-    /// Create a Cassandra session with connection pool.
+    /// Create a Cassandra session with connection pool, over TLS when
+    /// `[storage.cassandra.tls]` is set and enabled, and over plain TCP
+    /// otherwise.
     pub async fn create_session(
         config: &CassandraStorageConfig,
     ) -> Result<CassandraSession, StorageError> {
@@ -186,72 +188,51 @@ impl CassandraEngine {
             ));
         }
 
-        // Build node config with contact points
-        let mut node_builder = NodeTcpConfigBuilder::new();
-        for contact_point in &config.contact_points {
-            node_builder = node_builder.with_contact_point(contact_point.clone().into());
-        }
-
         // Add authentication if configured
-        let node_builder =
+        let authenticator: Arc<dyn SaslAuthenticatorProvider + Send + Sync> =
             if let (Some(username), Some(password)) = (&config.username, &config.password) {
-                let auth_provider =
-                    Arc::new(StaticPasswordAuthenticatorProvider::new(username, password));
-                node_builder.with_authenticator_provider(auth_provider)
+                Arc::new(StaticPasswordAuthenticatorProvider::new(username, password))
             } else {
-                node_builder.with_authenticator_provider(Arc::new(NoneAuthenticatorProvider))
+                Arc::new(NoneAuthenticatorProvider)
             };
+        let build_failed =
+            |e| StorageError::Connection(format!("Failed to build cluster config: {e}"));
 
-        // Build cluster config
-        let cluster_config = node_builder.build().await.map_err(|e| {
-            StorageError::Connection(format!("Failed to build cluster config: {e}"))
-        })?;
-
-        // Create session with round-robin load balancing.
-        //
-        // Pool size: cdrs-tokio defaults to ONE connection per node
-        // (ConnectionPoolConfig::default is local_size=1, remote_size=1). One
-        // connection serializes the whole CQL stream-id space onto a single
-        // socket and gives no headroom if that socket drops, so we size the pool
-        // from `max_connections` (default 10) and scatter requests across it.
-        // This also eases the cdrs-tokio stream-id reuse hazard (issue #403):
-        // more connections divide the id space. A single-node
-        // deployment is "local", so local_size is the one that matters; we set
-        // remote_size the same for multi-node clusters.
-        let pool_size = pool_size_for(config.max_connections);
-        let pool_config = ConnectionPoolConfigBuilder::new()
-            .with_local_size(pool_size)
-            .with_remote_size(pool_size)
-            .build();
-        // Wrap in timeout to prevent indefinite hangs on connection/auth failures
-        const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-        let lb = RoundRobinLoadBalancingStrategy::new();
-        let session_future = TcpSessionBuilder::new(lb, cluster_config)
-            .with_connection_pool_config(pool_config)
-            // Cap the reconnection delay at 5s instead of the driver's default
-            // 60s (issue #403). See the RECONNECT_* constants.
-            .with_reconnection_policy(std::sync::Arc::new(ExponentialReconnectionPolicy::new(
-                RECONNECT_BASE_DELAY,
-                RECONNECT_MAX_DELAY,
-                RECONNECT_MAX_ATTEMPTS,
-            )))
-            .build();
-
-        let check = format!(
-            "Check that Cassandra is running and accessible at {:?}. \
-             If authentication is enabled, verify username/password are correct.",
-            config.contact_points
-        );
-        let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));
-        let session = tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
-            .await
-            .map_err(|_| fail(format!("Connection timeout after {CONNECTION_TIMEOUT:?}")))?
-            // The driver fails the build at once when no contact point
-            // accepts a connection, a refused password included, and its
-            // error names neither cause.
-            .map_err(|e| fail(format!("Failed to build session: {e}")))?;
-
-        Ok(session)
+        // Round-robin load balancing on both transports; the rest of the
+        // session settings are the same too (`build_session`).
+        match config.tls.as_ref().filter(|tls| tls.enabled) {
+            None => {
+                let mut node_builder =
+                    NodeTcpConfigBuilder::new().with_authenticator_provider(authenticator);
+                for contact_point in &config.contact_points {
+                    node_builder = node_builder.with_contact_point(contact_point.clone().into());
+                }
+                let cluster_config = node_builder.build().await.map_err(build_failed)?;
+                let builder =
+                    TcpSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster_config);
+                build_session(builder, config)
+                    .await
+                    .map(CassandraSession::Tcp)
+            }
+            Some(tls) => {
+                let mut node_builder = NodeRustlsConfigBuilder::new(
+                    tls.server_name(&config.contact_points)?,
+                    tls.client_config()?,
+                )
+                .with_authenticator_provider(authenticator);
+                for contact_point in &config.contact_points {
+                    node_builder = node_builder.with_contact_point(contact_point.clone().into());
+                }
+                let cluster_config = node_builder.build().await.map_err(build_failed)?;
+                let builder = RustlsSessionBuilder::new(
+                    RoundRobinLoadBalancingStrategy::new(),
+                    cluster_config,
+                );
+                build_session(builder, config)
+                    .await
+                    .map(CassandraSession::Tls)
+            }
+        }
     }
 
     /// Get a reference to the Cassandra session.
@@ -445,6 +426,60 @@ impl CassandraEngine {
         }
         Ok(())
     }
+}
+
+/// The session `builder` gives with the engine's pool size, reconnection
+/// policy and 10 s connect bound, on either transport.
+async fn build_session<T, CM, LB, B>(
+    builder: B,
+    config: &CassandraStorageConfig,
+) -> Result<Session<T, CM, LB>, StorageError>
+where
+    T: CdrsTransport + 'static,
+    CM: ConnectionManager<T> + Send + Sync + 'static,
+    LB: LoadBalancingStrategy<T, CM> + Send + Sync + 'static,
+    B: SessionBuilder<T, CM, LB>,
+{
+    // Pool size: cdrs-tokio defaults to ONE connection per node
+    // (ConnectionPoolConfig::default is local_size=1, remote_size=1). One
+    // connection serializes the whole CQL stream-id space onto a single
+    // socket and gives no headroom if that socket drops, so we size the pool
+    // from `max_connections` (default 10) and scatter requests across it.
+    // This also eases the cdrs-tokio stream-id reuse hazard (issue #403):
+    // more connections divide the id space. A single-node
+    // deployment is "local", so local_size is the one that matters; we set
+    // remote_size the same for multi-node clusters.
+    let pool_size = pool_size_for(config.max_connections);
+    let pool_config = ConnectionPoolConfigBuilder::new()
+        .with_local_size(pool_size)
+        .with_remote_size(pool_size)
+        .build();
+    // Wrap in timeout to prevent indefinite hangs on connection/auth failures
+    const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let session_future = builder
+        .with_connection_pool_config(pool_config)
+        // Cap the reconnection delay at 5s instead of the driver's default
+        // 60s (issue #403). See the RECONNECT_* constants.
+        .with_reconnection_policy(std::sync::Arc::new(ExponentialReconnectionPolicy::new(
+            RECONNECT_BASE_DELAY,
+            RECONNECT_MAX_DELAY,
+            RECONNECT_MAX_ATTEMPTS,
+        )))
+        .build();
+
+    let check = format!(
+        "Check that Cassandra is running and accessible at {:?}. \
+         If authentication is enabled, verify username/password are correct.",
+        config.contact_points
+    );
+    let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));
+    tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
+        .await
+        .map_err(|_| fail(format!("Connection timeout after {CONNECTION_TIMEOUT:?}")))?
+        // The driver fails the build at once when no contact point
+        // accepts a connection, a refused password included, and its
+        // error names neither cause.
+        .map_err(|e| fail(format!("Failed to build session: {e}")))
 }
 
 /// Map the configured `max_connections` to the per-node pool size we request

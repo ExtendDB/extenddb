@@ -146,7 +146,8 @@ fn table(toml_str: &str) -> toml::Table {
 #[test]
 fn deserialize_refuses_with_the_key_named() {
     const KNOWN: &str = "expected one of `contact_points`, `username`, `password`, \
-                         `keyspace_prefix`, `replication_factor`, `datacenter`, `max_connections`";
+                         `keyspace_prefix`, `replication_factor`, `datacenter`, `max_connections`, \
+                         `tls`";
     let rows = [
         (
             "replication_factr = 3",
@@ -166,6 +167,18 @@ fn deserialize_refuses_with_the_key_named() {
             "password = 12345",
             "Failed to parse cassandra config: password: invalid type: integer `12345`, expected a \
              string"
+                .to_owned(),
+        ),
+        (
+            "[tls]\nverify = false",
+            "Failed to parse cassandra config: unknown field `verify`, expected one of `enabled`, \
+             `ca_path`, `server_name`, `client_cert_path`, `client_key_path`"
+                .to_owned(),
+        ),
+        (
+            "[tls]\nenabled = \"yes\"",
+            "Failed to parse cassandra config: tls.enabled: invalid bool value \"yes\": provided \
+             string was not `true` or `false`"
                 .to_owned(),
         ),
     ];
@@ -320,4 +333,48 @@ fn test_roundtrip_connection_string() {
     assert_eq!(contact_points[0], "host1:9042");
     assert_eq!(contact_points[1], "host2:9042");
     assert_eq!(keyspace, "test_ks");
+}
+
+/// `[storage.cassandra.tls]` (issue #472): absent, the config has no TLS
+/// section and the session is plaintext. Present, `enabled` defaults to true
+/// and every file setting to unset, and `enabled` takes its string form
+/// (`EXTENDDB__STORAGE__CASSANDRA__TLS__ENABLED=false`).
+#[test]
+fn the_tls_section_parses_with_its_defaults() {
+    let tls = |doc: &str| {
+        deserialize_config(&table(&format!(
+            "contact_points = [\"localhost:9042\"]\n{doc}"
+        )))
+        .expect("the section parses")
+        .as_any()
+        .downcast_ref::<CassandraStorageConfig>()
+        .expect("cassandra config")
+        .tls
+        .clone()
+    };
+    assert_eq!(tls(""), None);
+    assert_eq!(
+        tls("[tls]\nca_path = \"/etc/extenddb/cassandra-ca.pem\""),
+        Some(CassandraTlsConfig {
+            enabled: true,
+            ca_path: Some("/etc/extenddb/cassandra-ca.pem".to_owned()),
+            server_name: None,
+            client_cert_path: None,
+            client_key_path: None,
+        })
+    );
+    assert_eq!(
+        tls(
+            "[tls]\nenabled = \"false\"\nserver_name = \"cassandra.internal\"\n\
+             client_cert_path = \"/etc/extenddb/client.pem\"\n\
+             client_key_path = \"/etc/extenddb/client-key.pem\""
+        ),
+        Some(CassandraTlsConfig {
+            enabled: false,
+            ca_path: None,
+            server_name: Some("cassandra.internal".to_owned()),
+            client_cert_path: Some("/etc/extenddb/client.pem".to_owned()),
+            client_key_path: Some("/etc/extenddb/client-key.pem".to_owned()),
+        })
+    );
 }

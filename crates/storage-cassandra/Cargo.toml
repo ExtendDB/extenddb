@@ -30,6 +30,8 @@ bigdecimal = { workspace = true }
 crc32fast = { workspace = true }
 zeroize = { workspace = true }
 cdrs-tokio = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 # Not used in the code. It holds cdrs-tokio's protocol crate on 4.1.x. The
 # root Cargo.toml gives the reason.
 cassandra-protocol = { workspace = true }
@@ -54,4 +56,6 @@ extenddb-storage-cassandra = { path = ".", features = ["test-util"] }
 extenddb-engine = { path = "../engine" }
 extenddb-backup-store = { path = "../backup-store" }
 tempfile = "3"
+# The TLS settings tests write a certificate and key to parse.
+rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

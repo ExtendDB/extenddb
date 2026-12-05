@@ -82,7 +82,7 @@ mod tests {
             .build()
             .await
             .expect("session");
-        Arc::new(session)
+        Arc::new(CassandraSession::Tcp(session))
     }
 
     /// A test keyspace with one table `t (pk text PRIMARY KEY, v int)`, and

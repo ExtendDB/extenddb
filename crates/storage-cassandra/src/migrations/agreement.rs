@@ -21,14 +21,17 @@
 
 use std::time::{Duration, Instant};
 
+use cdrs_tokio::cluster::ConnectionManager;
+use cdrs_tokio::cluster::session::Session;
 use cdrs_tokio::cluster::topology::NodeState;
 use cdrs_tokio::consistency::Consistency;
 use cdrs_tokio::frame::{Envelope, Flags, Version};
+use cdrs_tokio::load_balancing::LoadBalancingStrategy;
 use cdrs_tokio::transport::CdrsTransport;
 use extenddb_storage::migrations::MigrationError;
 
 use super::connect::{REQUEST_TIMEOUT, column};
-use crate::cassandra_util::CassandraSession;
+use crate::cassandra_util::{CassandraSession, on_session};
 
 /// How long the runner waits for agreement before it fails the step.
 pub const AGREEMENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -147,6 +150,16 @@ pub(crate) fn agree(versions: &[NodeVersion]) -> bool {
 /// node that cannot be reached, or does not answer, within the request
 /// timeout.
 async fn live_versions(session: &CassandraSession) -> Vec<NodeVersion> {
+    on_session!(session, session => live_versions_of(session).await)
+}
+
+/// [`live_versions`] on the driver session of either transport.
+async fn live_versions_of<T, CM, LB>(session: &Session<T, CM, LB>) -> Vec<NodeVersion>
+where
+    T: CdrsTransport + 'static,
+    CM: ConnectionManager<T> + Send + Sync + 'static,
+    LB: LoadBalancingStrategy<T, CM> + Send + Sync + 'static,
+{
     let metadata = session.cluster_metadata();
     let mut versions = Vec::new();
     for node in metadata.nodes().values() {
