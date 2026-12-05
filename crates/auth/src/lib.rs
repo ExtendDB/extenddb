@@ -5,12 +5,14 @@
 //!
 //! Defines the `AuthProvider` trait for pluggable auth backends. Ships with
 //! `BuiltinAuthProvider` (full `SigV4` verification over the signing-key
-//! cache of a local credential store) and the locked key store (`secmem`).
+//! cache of a local credential store), the locked key store (`secmem`) and
+//! the rule for a file that holds a secret (`secret_file`).
 
 pub mod cache_registry;
 pub mod credential_cache;
 pub mod policy;
 pub mod secmem;
+pub mod secret_file;
 pub mod sigv4;
 
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
