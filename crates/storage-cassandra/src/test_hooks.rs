@@ -47,6 +47,9 @@
 //! * a pause in a store-backed `bulk_load` between a batch's claim check and
 //!   its writes, so a test can let a successor write and delete in that gap
 //!   and see the stalled batch's timestamp lose to the successor's state;
+//! * a lead added to this host's clock reading for a store-backed
+//!   `bulk_load`'s write timestamp, so a test can restore as a host whose
+//!   clock leads the Cassandra nodes' and see the later writes kept;
 //! * a fault on the lightweight transaction of `insert_backup_row`, and an
 //!   error on the logged batch that writes its index entries, so a test can
 //!   see the serial re-read settle a lost answer and an insert complete the
@@ -152,6 +155,7 @@ mod armed {
         pub(super) restore_batch_size: HashMap<String, usize>,
         pub(super) progress_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) after_restore_claim_check: HashMap<String, Arc<Pause>>,
+        pub(super) restore_clock_lead: HashMap<String, Duration>,
         pub(super) insert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) index_entry_batch_errors: HashMap<String, usize>,
         pub(super) forget_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
@@ -398,6 +402,28 @@ pub(crate) async fn after_restore_claim_check(table_id: &str) {
         pause.hold().await;
     }
     let _ = table_id;
+}
+
+/// Make the store-backed `bulk_load` of jobs of `account_id` read this host's
+/// clock `lead` ahead when it takes each batch's write timestamp, as a host
+/// whose clock leads the Cassandra nodes' reads it.
+#[cfg(feature = "test-hooks")]
+pub fn set_restore_clock_lead(account_id: &str, lead: Duration) {
+    armed::with_hooks(|hooks| {
+        hooks.restore_clock_lead.insert(account_id.to_owned(), lead);
+    });
+}
+
+/// The lead in microseconds a test set for the store-backed `bulk_load` of
+/// jobs of `account_id` with [`set_restore_clock_lead`]; 0 otherwise.
+pub(crate) fn restore_clock_lead_micros(account_id: &str) -> i64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(lead) = armed::with_hooks(|hooks| hooks.restore_clock_lead.get(account_id).copied())
+    {
+        return i64::try_from(lead.as_micros()).unwrap_or(i64::MAX);
+    }
+    let _ = account_id;
+    0
 }
 
 /// Make the next progress lightweight transactions of the store-backed
