@@ -138,13 +138,9 @@ def _values(values: dict[str, str]) -> dict:
 
 
 def _query(client, table: str, kce: str, values: dict[str, str], **kwargs) -> dict:
-    return client.query(
-        TableName=table,
-        IndexName=INDEX,
-        KeyConditionExpression=kce,
-        ExpressionAttributeValues=_values(values),
-        **kwargs,
-    )
+    kwargs.setdefault("IndexName", INDEX)
+    kwargs.setdefault("ExpressionAttributeValues", _values(values))
+    return client.query(TableName=table, KeyConditionExpression=kce, **kwargs)
 
 
 def _query_all(client, table: str, kce: str, values: dict[str, str], **kwargs) -> list[str]:
@@ -662,3 +658,55 @@ class TestFirstRangeOnlyBackends:
         # The first RANGE attribute alone is served.
         resp = _query(dynamodb_client, multi_range_table, "h = :h AND a = :a", {":h": "o1", ":a": "T"})
         assert resp["Count"] == 4
+
+
+# PK -> r of the items in the two-HASH index, all at h1 = "1" and h2 = "2".
+TWO_HASH_ITEMS = {"q1": "1", "q2": "2", "q3": "3", "q4": "3", "q5": "3"}
+TWO_HASH_QUERY = dict(
+    IndexName=TWO_HASH_INDEX,
+    ExpressionAttributeValues={":x": {"S": "1"}, ":y": {"S": "2"}},
+)
+
+
+@pytest.fixture(scope="module")
+def two_hash_items(dynamodb_client, multi_range_table) -> str:
+    """The table with the items of ``TWO_HASH_ITEMS`` in the two-HASH index."""
+    for pk, r in TWO_HASH_ITEMS.items():
+        dynamodb_client.put_item(
+            TableName=multi_range_table,
+            Item={"PK": {"S": pk}, "h1": {"S": "1"}, "h2": {"S": "2"}, "r": {"N": r}},
+        )
+    indexed = wait_for_gsi_items(
+        lambda: _query_all(dynamodb_client, multi_range_table, "h1 = :x AND h2 = :y", {}, **TWO_HASH_QUERY),
+        len(TWO_HASH_ITEMS),
+    )
+    assert len(indexed) == len(TWO_HASH_ITEMS), indexed
+    return multi_range_table
+
+
+# The key conditions of #673's table: the condition, the values it adds to
+# those of TWO_HASH_QUERY, and the r values of the items it selects.
+TWO_HASH_CONDITIONS = [
+    pytest.param("h1 = :x AND h2 = :y", {}, {1, 2, 3}, id="hash-only"),
+    pytest.param("h1 = :x AND h2 = :y AND r > :z", {":z": {"N": "0"}}, {1, 2, 3}, id="range-gt"),
+    pytest.param("h1 = :x AND h2 = :y AND r = :z", {":z": {"N": "3"}}, {3}, id="range-eq"),
+]
+
+
+class TestTwoHashIndexPaging:
+    """Pages of a Query on an index with two HASH attributes follow the order
+    of the Query without a Limit, so every item is returned once (#673)."""
+
+    @pytest.mark.parametrize("kce, values, rs", TWO_HASH_CONDITIONS)
+    @pytest.mark.parametrize("limit", [1, 2])
+    def test_pages_follow_the_unlimited_order(self, dynamodb_client, two_hash_items, kce, values, rs, limit):
+        query = dict(
+            TWO_HASH_QUERY,
+            ExpressionAttributeValues={**TWO_HASH_QUERY["ExpressionAttributeValues"], **values},
+        )
+        unlimited = _query_all(dynamodb_client, two_hash_items, kce, {}, **query)
+        assert sorted(unlimited) == sorted(pk for pk, r in TWO_HASH_ITEMS.items() if int(r) in rs)
+        order = [int(TWO_HASH_ITEMS[pk]) for pk in unlimited]
+        assert order == sorted(order)
+        paged = _query_all(dynamodb_client, two_hash_items, kce, {}, Limit=limit, **query)
+        assert paged == unlimited
