@@ -67,6 +67,15 @@ impl Extensions {
 /// task. Calls for different requests arrive concurrently from the connection
 /// tasks, in no defined order.
 ///
+/// `main` builds the observer before `extenddb_app::run_with` starts the
+/// server, and in daemon mode the server forks after that. The daemon keeps
+/// only the thread that called `fork`, so a thread or runtime that `main`
+/// started is not in the daemon, and records sent to it are lost. An observer
+/// that hands records to a task of its own starts that task on its first
+/// call: `on_response` runs inside the server's tokio runtime, so it can call
+/// `tokio::spawn` there, or keep the `tokio::runtime::Handle::current()` it
+/// reads there.
+///
 /// The server catches a panic in `on_response`, logs it at error level with
 /// the request id, and sends the response as usual: the request may have
 /// applied a write, and a connection closed without a response makes an SDK
