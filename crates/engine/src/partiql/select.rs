@@ -143,13 +143,20 @@ pub(super) async fn run(
                 (info.key_schema.clone(), Some(info))
             }
             // A projected call (`COUNT(*)`) is refused ahead of the index
-            // lookup (measured 2026-11-02, with and without a WHERE).
-            Err(StorageError::IndexNotFound(_)) => {
-                return Err(DynamoDbError::ValidationException(
-                    stmt.projection_error.clone().unwrap_or_else(|| {
-                        "The table does not have the specified index".to_owned()
-                    }),
-                ));
+            // lookup (measured 2026-11-02, with and without a WHERE), and
+            // ahead of a missing table.
+            Err(err @ StorageError::IndexNotFound(_)) => {
+                if let Some(message) = &stmt.projection_error {
+                    return Err(DynamoDbError::ValidationException(message.clone()));
+                }
+                return Err(
+                    match crate::index_helpers::unresolved_index_error(ctx, &key_info, err).await {
+                        StorageError::IndexNotFound(_) => DynamoDbError::ValidationException(
+                            "The table does not have the specified index".to_owned(),
+                        ),
+                        e => storage_err_to_dynamo(e),
+                    },
+                );
             }
             Err(e) => return Err(storage_err_to_dynamo(e)),
         }

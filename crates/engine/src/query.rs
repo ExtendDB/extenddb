@@ -21,7 +21,7 @@ use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
-    unresolved_index_error, validate_query_select_index_support,
+    index_read_result, unresolved_index_error, validate_query_select_index_support,
 };
 use crate::legacy_filter::{
     desugar_filter, desugar_key_conditions, reject_empty_key_values, reject_query_filter_on_key,
@@ -262,7 +262,9 @@ pub async fn handle_query(
                 Err(err @ StorageError::IndexNotFound(_)) => {
                     match classify_unresolved_index_read(ctx, &key_info, idx_name).await? {
                         VectorIndexReadRefusal::NotFound => {
-                            return Err(unresolved_index_error(ctx, &key_info, err).await);
+                            return Err(storage_err_to_dynamo(
+                                unresolved_index_error(ctx, &key_info, err).await,
+                            ));
                         }
                         // Query refuses a backfilling vector index with the same
                         // message as an active one (measured 2026-08-20; Scan
@@ -554,7 +556,7 @@ pub async fn handle_query(
         input.exclusive_start_key.as_ref(),
         &post,
         |cursor, count| {
-            ctx.storage.query(
+            let read = ctx.storage.query(
                 &query_key_info,
                 &key_condition,
                 &combined_maps,
@@ -562,7 +564,9 @@ pub async fn handle_query(
                 Some(count),
                 cursor,
                 input.index_name.as_deref(),
-            )
+            );
+            let key_info = &key_info;
+            Box::pin(async move { index_read_result(ctx, key_info, read.await).await })
         },
     )
     .await?;
