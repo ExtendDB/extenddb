@@ -21,7 +21,8 @@ use crate::serialize_output;
 /// Returns `ValidationException` if no fields are specified, or if switching to
 /// `PROVISIONED` without providing throughput values.
 /// Returns `ResourceNotFoundException` if the table does not exist.
-/// Returns `ResourceInUseException` if the table is not ACTIVE.
+/// Returns `ResourceInUseException` if the table is not ACTIVE, or if the
+/// request changes its capacity while it is `UPDATING`.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_table(
     body: Value,
@@ -144,13 +145,15 @@ pub async fn handle_update_table(
         ));
     }
 
-    // Validate throughput values (must be > 0).
+    // Validate throughput values (must be >= 1).
     if let Some(ref tp) = input.provisioned_throughput
-        && (tp.read_capacity_units < 1 || tp.write_capacity_units < 1)
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            tp.read_capacity_units,
+            tp.write_capacity_units,
+            "provisionedThroughput",
+        )
     {
-        return Err(DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must each be at least 1".to_owned(),
-            ));
+        return Err(e);
     }
 
     // A table-level WarmThroughput stands alone in its request, with the
@@ -462,3 +465,7 @@ fn update_table_err_to_dynamo(
 #[cfg(test)]
 #[path = "update_table_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "update_table_status_tests.rs"]
+mod status_tests;
