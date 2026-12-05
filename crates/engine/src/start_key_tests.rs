@@ -335,7 +335,7 @@ enum Read {
 /// to the string `a`.
 #[derive(Clone, Copy)]
 enum Edit {
-    /// The attribute is sent as this type: `S` or `SS`.
+    /// The attribute is sent as this type: `S`, `SS`, `N` or `B`.
     Set(&'static str, &'static str),
     /// The key is left out.
     Omit(&'static str),
@@ -382,6 +382,8 @@ fn sent_as(type_tag: &str) -> AttributeValue {
     match type_tag {
         "S" => s("a"),
         "SS" => AttributeValue::SS(["a".to_owned()].into()),
+        "N" => n("1"),
+        "B" => AttributeValue::B(b"a".to_vec()),
         other => panic!("no value for type {other}"),
     }
 }
@@ -404,9 +406,12 @@ fn index_start_key_faults_answer_as_dynamodb_does() {
         // A key left out and an attribute beside every key.
         (Scan, gsi2, &[Omit("lsi2sk")], Invalid),
         (Scan, gsi2, &[Set("extra", "S")], Invalid),
-        // Measured on 2026-11-19: a table key, and a key of the wrong type
-        // beside a key left out or an extra attribute.
+        // Measured on 2026-11-19: a table key, a key sent as a scalar of
+        // another type, and a key of the wrong type beside a key left out or
+        // an extra attribute.
         (Scan, gsi2, &[Set("sk", "SS")], Names("sk", "SS")),
+        (Scan, lsi1, &[Set("lsi1sk", "N")], Names("lsi1sk", "N")),
+        (Scan, lsi1, &[Set("lsi1sk", "B")], Names("lsi1sk", "B")),
         (
             Scan,
             gsi2,
