@@ -393,9 +393,12 @@ pub struct DispatchMetrics {
     /// GSI/LSI name when the operation targets a secondary index.
     /// Used to attribute metrics to the specific index.
     pub index_name: Option<String>,
-    /// The requests or keys a backend throttled in a batch that answered 200,
-    /// counted per table by its catalog name. The server records each count
-    /// as read or write throttle events: its own bucket never saw them.
+    /// The throttle events of each table, by its catalog name, of a batch
+    /// that answered 200 with entries a backend throttled: one per throttled
+    /// request of a `BatchWriteItem`, and for a `BatchGetItem` one per started
+    /// 16 throttled keys of each key range (`batch_get_item`'s
+    /// `read_throttle_events`). The server records each count as read or
+    /// write throttle events: its own bucket never saw them.
     pub throttled_tables: std::collections::BTreeMap<String, u32>,
 }
 
@@ -665,6 +668,28 @@ pub async fn dispatch(
             ),
         )),
         _ => Err(DynamoDbError::UnknownOperationException(String::new())),
+    }
+}
+
+/// [`dispatch`], keeping the throttle events of a `BatchGetItem` or
+/// `BatchWriteItem` whose every entry a backend throttled in
+/// `throttled_tables`. Such a batch answers the throttle error alone; its
+/// events are those `DispatchMetrics::throttled_tables` carries on a 200.
+///
+/// # Errors
+///
+/// The errors of [`dispatch`].
+pub async fn dispatch_with_throttle_events(
+    operation: &str,
+    body: serde_json::Value,
+    ctx: &OperationContext,
+    server_addr: &str,
+    throttled_tables: &mut std::collections::BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
+    match operation {
+        "BatchGetItem" => batch_get_item::batch_get_item(body, ctx, throttled_tables).await,
+        "BatchWriteItem" => batch_write_item::batch_write_item(body, ctx, throttled_tables).await,
+        _ => dispatch(operation, body, ctx, server_addr).await,
     }
 }
 

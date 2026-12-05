@@ -76,7 +76,7 @@ fn pks(list: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The throttled entry count per table the engine hands the server.
+/// The throttle events per table the engine hands the server.
 fn counts(rows: &[(&str, u32)]) -> BTreeMap<String, u32> {
     rows.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect()
 }
@@ -168,7 +168,8 @@ async fn batch_get_partial_echoes_request_fields_and_charges_served_only() {
         );
         assert_eq!(result.metrics.read_capacity_units, 3.0);
         assert_eq!(result.metrics.returned_item_count, 3);
-        assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+        // Two keys refused for the table's capacity: one read throttle event.
+        assert_eq!(result.metrics.throttled_tables, counts(&[("T", 1)]));
     }
 }
 
@@ -210,7 +211,7 @@ async fn batch_get_one_table_throttled_beside_a_served_table() {
         json!([{"TableName": "U", "CapacityUnits": 1.0}])
     );
     assert_eq!(result.metrics.read_capacity_units, 1.0);
-    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 2)]));
+    assert_eq!(result.metrics.throttled_tables, counts(&[("T", 1)]));
 }
 
 /// A request that names its table by ARN is answered under the ARN, and the

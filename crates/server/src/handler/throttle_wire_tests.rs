@@ -495,11 +495,15 @@ async fn requests_with_capacity_are_served() {
 mod failing_store;
 
 /// The metrics of a batch a backend throttled, read from the collector after
-/// `handle_request`. On a 200, one read or write throttle event per throttled
-/// entry, one data point per table, and no `ThrottledRequests`. When every
-/// entry was throttled, the same events, `ThrottledRequests` and no
-/// `UserErrors`. Each row: the operation, the request, the status, and the
-/// (sum, data points) expected for each metric.
+/// `handle_request`. On a 200, the batch's throttle events in one data point
+/// per table, and no `ThrottledRequests`: one write event per throttled
+/// request, and on a read one event per started 16 keys of each key range
+/// (`extenddb_engine::read_throttle_events`), where a key range throttle
+/// counts each partition key value and any other throttle the whole table.
+/// When every entry was throttled, the same events, `ThrottledRequests` and
+/// no `UserErrors`. Each row: the operation, the reason the backend's
+/// throttle names, the request, the status, and the (sum, data points)
+/// expected for each metric.
 #[tokio::test]
 async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
     use extenddb_core::metrics::MetricName;
@@ -509,28 +513,47 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             .collect()
     };
     let keys = |pks: &[&str]| -> Value { pks.iter().map(|pk| json!({"pk": {"S": pk}})).collect() };
+    let table = "TableReadProvisionedThroughputExceeded";
+    let key_range = "TableReadKeyRangeThroughputExceeded";
     let rows = [
         (
             "BatchGetItem",
+            table,
+            json!({"RequestItems": {"T": {"Keys": keys(&["k1", "k2", "k3"])}}}),
+            200,
+            [(1.0, 1), (0.0, 0), (0.0, 0), (0.0, 0)],
+        ),
+        (
+            "BatchGetItem",
+            key_range,
             json!({"RequestItems": {"T": {"Keys": keys(&["k1", "k2", "k3"])}}}),
             200,
             [(2.0, 1), (0.0, 0), (0.0, 0), (0.0, 0)],
         ),
         (
             "BatchWriteItem",
+            table,
             json!({"RequestItems": {"T": puts(&["p1", "k2"])}}),
             200,
             [(0.0, 0), (1.0, 1), (0.0, 0), (0.0, 0)],
         ),
         (
             "BatchGetItem",
+            table,
+            json!({"RequestItems": {"T": {"Keys": keys(&["k2", "k3"])}}}),
+            400,
+            [(1.0, 1), (0.0, 0), (1.0, 1), (0.0, 0)],
+        ),
+        (
+            "BatchGetItem",
+            key_range,
             json!({"RequestItems": {"T": {"Keys": keys(&["k2", "k3"])}}}),
             400,
             [(2.0, 1), (0.0, 0), (1.0, 1), (0.0, 0)],
         ),
     ];
-    for (operation, request, status, expected) in rows {
-        let store = failing_store::FailingStore::throttling()
+    for (operation, reason, request, status, expected) in rows {
+        let store = failing_store::FailingStore::new(failing_store::throttle_error(reason))
             .with_items(&["k1", "k2", "k3"])
             .failing_on(&["k2", "k3"]);
         let (state, account_id) = build_state_on(Some(Arc::new(store))).await;
@@ -546,7 +569,7 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
         .zip(expected)
         {
             let got = crate::throttle_helpers::points(&state.metrics, &account_id, metric, None);
-            assert_eq!(got, want, "{operation} {status}: {metric:?}");
+            assert_eq!(got, want, "{operation} {reason} {status}: {metric:?}");
         }
     }
 }
