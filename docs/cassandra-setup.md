@@ -195,7 +195,8 @@ replication_factor = 1           # From --replication-factor (default 1)
 datacenter = "datacenter1"       # From --datacenter (default datacenter1)
 max_connections = 10
 
-# Optional. Without this section the server connects in plaintext.
+# Optional. Without this section the server connects in plaintext. init
+# writes it when the file that --config <file> --overwrite names has it.
 [storage.cassandra.tls]
 ca_path = "/etc/extenddb/cassandra-ca.pem"
 ```
@@ -438,7 +439,9 @@ nothing, since that authorizer grants everything.
 Without `[storage.cassandra.tls]` the server connects over plain TCP, and the
 role's password and item data travel in clear text. With the section, `serve`,
 `init` and the other commands that connect to the nodes (`migrate`,
-`settings`, `verify`, `encryption-key`) connect over TLS:
+`settings`, `verify`, `encryption-key`) connect over TLS. `init` takes the
+section from the file that `--config <file> --overwrite` names, and writes it
+back into the file it generates:
 
 ```toml
 [storage.cassandra.tls]
@@ -464,9 +467,10 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
   `server_name` to it when it is not the first contact point's host.
 - `client_cert_path` and `client_key_path` are a PEM client certificate and its
   PEM private key (PKCS#8, PKCS#1 or SEC1), for nodes with
-  `require_client_auth: true`. Set both or neither. The server reads the key
-  file under the rule it applies to the KEK file. Root or the server's user owns
-  the file, and other users have no access. Its group has access only when root
+  `require_client_auth: true`. Set both or neither. The server applies the
+  owner, mode and ACL checks of the KEK file's rule to the key file, not its
+  check of the parent directories. Root or the server's user owns the file, and
+  other users have no access. Its group has access only when root
   owns the file and the group is the server's effective group: a Kubernetes
   Secret volume with `fsGroup` gives the file that owner and group, as the
   deployment guide's [Containerized](manuals/11-deployment-guide.md#containerized)

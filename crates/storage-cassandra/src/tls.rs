@@ -119,12 +119,12 @@ fn certificates(key: &str, path: &str) -> Result<Vec<CertificateDer<'static>>, S
     Ok(certs)
 }
 
-/// The client key, read through the rule the KEK file is read through
-/// (`extenddb_auth::secret_file`): root or the server's user owns it, others
-/// have no access, and its group has access only when root owns it and the
-/// group is the server's (a Kubernetes Secret volume with `fsGroup`). The
-/// path resolves first, so a symlink is judged by its target, and the key is
-/// read from the descriptor the rule judged.
+/// The client key, read under the owner, mode and ACL checks of the KEK
+/// file's rule (`extenddb_auth::secret_file`): root or the server's user owns
+/// it, others have no access, and its group has access only when root owns it
+/// and the group is the server's (a Kubernetes Secret volume with `fsGroup`).
+/// The path resolves first, so a symlink is judged by its target, and the key
+/// is read from the descriptor the rule judged.
 fn client_key(key_path: &str) -> Result<PrivateKeyDer<'static>, StorageError> {
     #[cfg(unix)]
     {

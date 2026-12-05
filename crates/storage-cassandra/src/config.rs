@@ -99,9 +99,10 @@ pub struct CassandraTlsConfig {
     /// nodes), with `client_key_path`.
     pub client_cert_path: Option<String>,
 
-    /// PEM private key of `client_cert_path`, read through the KEK file's
-    /// rule: owned by root or the server's user, no access for others, and
-    /// group access only on a file root owns whose group is the server's.
+    /// PEM private key of `client_cert_path`, read under the owner, mode and
+    /// ACL checks of the KEK file's rule: owned by root or the server's user,
+    /// no access for others, and group access only on a file root owns whose
+    /// group is the server's.
     pub client_key_path: Option<String>,
 }
 
