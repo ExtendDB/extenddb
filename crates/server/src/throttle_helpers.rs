@@ -99,6 +99,45 @@ fn extract_throughput_from_response(
     ))
 }
 
+/// Record the throttle events of a batch whose entries a backend throttled.
+///
+/// A backend throttle that leaves requests or keys unprocessed returns a 200
+/// that the server's own bucket never saw. CloudWatch counts the throttled
+/// entries of a batch as read or write throttle events (one per request of a
+/// `BatchWriteItem`; for a `BatchGetItem`, one per started 16 throttled keys
+/// of a table), and counts the batch in `ThrottledRequests` only when every
+/// entry was throttled, which answers the throttle error
+/// (`record_error_metrics` counts that one). So this records one data point
+/// per table in `throttled_tables` (`DispatchMetrics::throttled_tables` on a
+/// 200, what `extenddb_engine::dispatch_with_throttle_events` kept for the
+/// error), with the table's events as its value, and the account and the
+/// table as the dimensions the bucket's own records carry. The response's
+/// `UnprocessedItems` is no throttle count: it also holds requests deferred
+/// for a transient, conflict or connection failure.
+pub(crate) fn record_partial_batch_throttle(
+    metrics: &extenddb_core::metrics::MetricsCollector,
+    account_id: &str,
+    operation: &str,
+    throttled_tables: &std::collections::BTreeMap<String, u32>,
+) {
+    use extenddb_core::metrics::MetricName;
+    let event = match operation {
+        "BatchGetItem" => MetricName::ReadThrottleEvents,
+        "BatchWriteItem" => MetricName::WriteThrottleEvents,
+        _ => return,
+    };
+    for (table, entries) in throttled_tables {
+        metrics.record(
+            event,
+            f64::from(*entries),
+            Some(account_id),
+            Some(table),
+            None,
+            Some(operation),
+        );
+    }
+}
+
 /// Extract the partition key value from a request body for per-partition throttling.
 ///
 /// For item-level operations (`GetItem`, `PutItem`, `DeleteItem`, `UpdateItem`),
@@ -305,6 +344,89 @@ mod throttle_error_tests {
                 "{cause:?} read={read}"
             );
             assert_eq!(err.status_code(), 400);
+        }
+    }
+}
+
+/// The sum and the number of data points of `metric` for `account_id` and
+/// `table`, or for every table of the account with `None`.
+#[cfg(test)]
+pub(crate) fn points(
+    c: &extenddb_core::metrics::MetricsCollector,
+    account_id: &str,
+    metric: extenddb_core::metrics::MetricName,
+    table: Option<&str>,
+) -> (f64, u64) {
+    c.query(&extenddb_core::metrics::MetricsQuery {
+        account_id: Some(account_id.to_owned()),
+        table_name: table.map(str::to_owned),
+        metric: Some(metric),
+        window: Some(extenddb_core::metrics::TimeWindow::AllTime),
+        ..Default::default()
+    })
+    .iter()
+    .fold((0.0, 0), |(sum, count), s| (sum + s.sum, count + s.count))
+}
+
+#[cfg(test)]
+mod partial_batch_throttle_tests {
+    use std::collections::BTreeMap;
+
+    use extenddb_core::metrics::{MetricName, MetricsCollector};
+
+    use super::{points, record_partial_batch_throttle};
+
+    const ACCOUNT: &str = "111111111111";
+
+    /// A batch's throttle events are recorded as read or write throttle
+    /// events, and a partly served batch is left out of `ThrottledRequests`.
+    /// Each row: the operation, the throttle events per table, and the read
+    /// and write events expected per table as (sum, data points), one point
+    /// per table carrying its events.
+    #[test]
+    fn a_partial_batch_records_one_throttle_event_point_per_table() {
+        type Events<'a> = &'a [(&'a str, (f64, u64))];
+        type Row<'a> = (&'a str, &'a [(&'a str, u32)], Events<'a>, Events<'a>);
+        let rows: [Row; 4] = [
+            (
+                "BatchGetItem",
+                &[("T", 3), ("U", 1)],
+                &[("T", (3.0, 1)), ("U", (1.0, 1))],
+                &[],
+            ),
+            ("BatchWriteItem", &[("T", 25)], &[], &[("T", (25.0, 1))]),
+            ("BatchGetItem", &[], &[], &[]),
+            ("GetItem", &[("T", 1)], &[], &[]),
+        ];
+        for (operation, throttled, reads, writes) in rows {
+            let c = MetricsCollector::new();
+            let throttled: BTreeMap<String, u32> = throttled
+                .iter()
+                .map(|(t, n)| ((*t).to_owned(), *n))
+                .collect();
+            record_partial_batch_throttle(&c, ACCOUNT, operation, &throttled);
+            let row = format!("{operation} {throttled:?}");
+            assert_eq!(
+                points(&c, ACCOUNT, MetricName::ThrottledRequests, None),
+                (0.0, 0),
+                "{row}"
+            );
+            for (metric, expected) in [
+                (MetricName::ReadThrottleEvents, reads),
+                (MetricName::WriteThrottleEvents, writes),
+            ] {
+                let total = expected
+                    .iter()
+                    .fold((0.0, 0), |(sum, count), (_, (s, n))| (sum + s, count + n));
+                assert_eq!(points(&c, ACCOUNT, metric, None), total, "{row} {metric:?}");
+                for (table, sum_and_points) in expected {
+                    assert_eq!(
+                        points(&c, ACCOUNT, metric, Some(table)),
+                        *sum_and_points,
+                        "{row} {metric:?} {table}"
+                    );
+                }
+            }
         }
     }
 }
