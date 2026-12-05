@@ -21,12 +21,9 @@
 
 use std::time::{Duration, Instant};
 
-use cdrs_tokio::cluster::ConnectionManager;
-use cdrs_tokio::cluster::session::Session;
 use cdrs_tokio::cluster::topology::NodeState;
 use cdrs_tokio::consistency::Consistency;
 use cdrs_tokio::frame::{Envelope, Flags, Version};
-use cdrs_tokio::load_balancing::LoadBalancingStrategy;
 use cdrs_tokio::transport::CdrsTransport;
 use extenddb_storage::migrations::MigrationError;
 
@@ -150,58 +147,49 @@ pub(crate) fn agree(versions: &[NodeVersion]) -> bool {
 /// node that cannot be reached, or does not answer, within the request
 /// timeout.
 async fn live_versions(session: &CassandraSession) -> Vec<NodeVersion> {
-    on_session!(session, session => live_versions_of(session).await)
-}
-
-/// [`live_versions`] on the driver session of either transport.
-async fn live_versions_of<T, CM, LB>(session: &Session<T, CM, LB>) -> Vec<NodeVersion>
-where
-    T: CdrsTransport + 'static,
-    CM: ConnectionManager<T> + Send + Sync + 'static,
-    LB: LoadBalancingStrategy<T, CM> + Send + Sync + 'static,
-{
-    let metadata = session.cluster_metadata();
     let mut versions = Vec::new();
-    for node in metadata.nodes().values() {
-        if node.state() == NodeState::Down {
-            continue;
+    on_session!(session, session => {
+        for node in session.cluster_metadata().nodes().values() {
+            if node.state() == NodeState::Down {
+                continue;
+            }
+            let address = node.broadcast_rpc_address().to_string();
+            let read = async {
+                let connection = node.persistent_connection().await.ok()?;
+                let envelope = Envelope::new_req_query(
+                    "SELECT schema_version FROM system.local".to_owned(),
+                    Consistency::One,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Flags::empty(),
+                    Version::V4,
+                );
+                let answer = connection.write_envelope(&envelope, false).await.ok()?;
+                let row = answer
+                    .response_body()
+                    .ok()?
+                    .into_rows()?
+                    .into_iter()
+                    .next()?;
+                let version: uuid::Uuid = column(&row, "schema_version", "read schema_version").ok()?;
+                Some(version.to_string())
+            };
+            let version = tokio::time::timeout(REQUEST_TIMEOUT, read)
+                .await
+                .ok()
+                .flatten();
+            versions.push(NodeVersion {
+                node: address,
+                version,
+            });
         }
-        let address = node.broadcast_rpc_address().to_string();
-        let read = async {
-            let connection = node.persistent_connection().await.ok()?;
-            let envelope = Envelope::new_req_query(
-                "SELECT schema_version FROM system.local".to_owned(),
-                Consistency::One,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Flags::empty(),
-                Version::V4,
-            );
-            let answer = connection.write_envelope(&envelope, false).await.ok()?;
-            let row = answer
-                .response_body()
-                .ok()?
-                .into_rows()?
-                .into_iter()
-                .next()?;
-            let version: uuid::Uuid = column(&row, "schema_version", "read schema_version").ok()?;
-            Some(version.to_string())
-        };
-        let version = tokio::time::timeout(REQUEST_TIMEOUT, read)
-            .await
-            .ok()
-            .flatten();
-        versions.push(NodeVersion {
-            node: address,
-            version,
-        });
-    }
+    });
     versions.sort_by(|a, b| a.node.cmp(&b.node));
     versions
 }
