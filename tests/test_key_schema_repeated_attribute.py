@@ -14,6 +14,10 @@ missing-definition sentence. The UpdateTable ``hash_range_on_one_of_three``
 row sends ``pk``: with only ``a`` and ``b`` defined the service answers the
 missing-definition sentence. In both cases ExtendDB answers the sentence
 above.
+
+A billing fault answers before the repeated-name rule, a key with no
+definition and an unused definition (measured in us-east-1 on 2026-12-05,
+2 of 2 each).
 """
 
 from __future__ import annotations
@@ -111,3 +115,35 @@ def test_update_table_gsi_create_refuses_a_key_schema_naming_an_attribute_twice(
         )
     )
     assert message == SENTENCE
+
+
+BILLING = (
+    "One or more parameter values were invalid: ProvisionedThroughput should "
+    "not be specified for index: gsi1509 when BillingMode is PAY_PER_REQUEST"
+)
+
+BILLING_BESIDE = [
+    ("repeated_name", [hash_("g"), hash_("g")], ["pk", "g"]),
+    ("key_with_no_definition", [hash_("g")], ["pk"]),
+    ("unused_definition", [hash_("g")], ["pk", "g", "extra"]),
+]
+
+
+@pytest.mark.parametrize("label,gsi_keys,names", BILLING_BESIDE, ids=[r[0] for r in BILLING_BESIDE])
+def test_create_table_answers_a_gsi_billing_fault_first(
+    dynamodb_client, unique_table_name, label, gsi_keys, names
+):
+    index = gsi(gsi_keys)
+    index["ProvisionedThroughput"] = {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+    assert (
+        refused(
+            lambda: dynamodb_client.create_table(
+                TableName=unique_table_name,
+                BillingMode="PAY_PER_REQUEST",
+                AttributeDefinitions=defs(*names),
+                KeySchema=[hash_("pk")],
+                GlobalSecondaryIndexes=[index],
+            )
+        )
+        == BILLING
+    )
