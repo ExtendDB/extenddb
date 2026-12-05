@@ -581,7 +581,7 @@ pub async fn dispatch_with_throttle_events(
     server_addr: &str,
     throttled_tables: &mut std::collections::BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
-    tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
+    trace_dispatch_entry(operation);
     match operation {
         "CreateTable" => handle_create_table(body, ctx)
             .await
@@ -705,6 +705,15 @@ pub async fn dispatch_with_throttle_events(
         )),
         _ => Err(DynamoDbError::UnknownOperationException(String::new())),
     }
+}
+
+/// The trace event at dispatch entry, under the target
+/// `extenddb_engine::dispatch`, with the operation. The server reaches an
+/// operation's handler through [`dispatch_with_throttle_events`] or, for a
+/// `SearchVectors` request it checked, [`handle_checked_search_vectors`];
+/// each writes this event once.
+fn trace_dispatch_entry(operation: &str) {
+    tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
 }
 
 #[cfg(test)]

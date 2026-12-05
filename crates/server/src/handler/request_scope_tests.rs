@@ -6,11 +6,12 @@
 //! none after the response, none at the `request complete` event the response
 //! segment writes); one reads the scope current when the auth provider runs,
 //! the first call inside the span; one reads it at the engine's dispatch entry
-//! event, the last segment inside the span, and checks it carries the request
-//! id the response returned in `x-amzn-RequestId`, the operation and both SDK
-//! correlation headers. The remaining tests check `request_scope_for` and
-//! `header_string` on their own. That every `.await` reached inside the span
-//! sees the scope, including the engine's error mappers and the detached
+//! event, the last segment inside the span, for a ListTables and for a
+//! SearchVectors that passed the server's pre-check, and checks it carries the
+//! request id the response returned in `x-amzn-RequestId`, the operation and
+//! both SDK correlation headers. The remaining tests check `request_scope_for`
+//! and `header_string` on their own. That every `.await` reached inside the
+//! span sees the scope, including the engine's error mappers and the detached
 //! restore, is tested in the storage crate (`request_scope`) and the engine
 //! crate (`request_scope_log_tests`).
 
@@ -181,36 +182,53 @@ async fn the_scope_is_current_at_dispatch_entry_and_gone_at_request_complete() {
     // registered subscriber makes `tracing` compute the interest from every
     // registered subscriber, this test's included.
     let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let layer = ScopeAtEvents::default();
-    let at_dispatch = Arc::clone(&layer.at_dispatch);
-    let at_complete = Arc::clone(&layer.at_complete);
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    // ListTables reaches the engine through `dispatch_with_throttle_events`.
+    // A SearchVectors that passes the server's pre-check, which needs no
+    // table, reaches it through `handle_checked_search_vectors`; its table
+    // does not exist, so the engine answers 400.
+    for (operation, body, expected_status) in [
+        ("ListTables", "{}", 200),
+        (
+            "SearchVectors",
+            r#"{"TableName":"missing","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1}"#,
+            400,
+        ),
+    ] {
+        let layer = ScopeAtEvents::default();
+        let at_dispatch = Arc::clone(&layer.at_dispatch);
+        let at_complete = Arc::clone(&layer.at_complete);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
 
-    let (status, request_id) = fire(
-        state,
-        "ListTables",
-        "{}",
-        &[
-            ("amz-sdk-invocation-id", INVOCATION_ID),
-            ("amz-sdk-request", SDK_REQUEST),
-        ],
-    )
-    .await;
-    assert_eq!(status, 200);
+        let (status, request_id) = fire(
+            Arc::clone(&state),
+            operation,
+            body,
+            &[
+                ("amz-sdk-invocation-id", INVOCATION_ID),
+                ("amz-sdk-request", SDK_REQUEST),
+            ],
+        )
+        .await;
+        assert_eq!(status, expected_status, "{operation}");
 
-    let at_dispatch = at_dispatch.lock().unwrap();
-    assert_eq!(at_dispatch.len(), 1, "one dispatch entry event per request");
-    expect_scope(&at_dispatch[0], &request_id, "ListTables");
+        let at_dispatch = at_dispatch.lock().unwrap();
+        assert_eq!(
+            at_dispatch.len(),
+            1,
+            "{operation}: one dispatch entry event per request"
+        );
+        expect_scope(&at_dispatch[0], &request_id, operation);
 
-    // The response segment runs outside the span: the `request complete`
-    // event it writes sees no scope.
-    let at_complete = at_complete.lock().unwrap();
-    assert_eq!(
-        at_complete.as_slice(),
-        &[None],
-        "the scope reached the response segment"
-    );
+        // The response segment runs outside the span: the `request complete`
+        // event it writes sees no scope.
+        let at_complete = at_complete.lock().unwrap();
+        assert_eq!(
+            at_complete.as_slice(),
+            &[None],
+            "{operation}: the scope reached the response segment"
+        );
+    }
 }
 
 #[test]
