@@ -546,6 +546,31 @@ pub async fn dispatch(
     ctx: &OperationContext,
     server_addr: &str,
 ) -> Result<DispatchResult, DynamoDbError> {
+    dispatch_with_throttle_events(
+        operation,
+        body,
+        ctx,
+        server_addr,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .await
+}
+
+/// [`dispatch`], keeping the throttle events of a `BatchGetItem` or
+/// `BatchWriteItem` whose every entry a backend throttled in
+/// `throttled_tables`. Such a batch answers the throttle error alone; its
+/// events are those `DispatchMetrics::throttled_tables` carries on a 200.
+///
+/// # Errors
+///
+/// The error of the operation's handler.
+pub async fn dispatch_with_throttle_events(
+    operation: &str,
+    body: serde_json::Value,
+    ctx: &OperationContext,
+    server_addr: &str,
+    throttled_tables: &mut std::collections::BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
     match operation {
         "CreateTable" => handle_create_table(body, ctx)
             .await
@@ -573,8 +598,8 @@ pub async fn dispatch(
         "Query" => handle_query(body, ctx).await,
         "Scan" => handle_scan(body, ctx).await,
         "SearchVectors" => handle_search_vectors(body, ctx).await,
-        "BatchGetItem" => handle_batch_get_item(body, ctx).await,
-        "BatchWriteItem" => handle_batch_write_item(body, ctx).await,
+        "BatchGetItem" => batch_get_item::batch_get_item(body, ctx, throttled_tables).await,
+        "BatchWriteItem" => batch_write_item::batch_write_item(body, ctx, throttled_tables).await,
         "TransactGetItems" => handle_transact_get_items(body, ctx).await,
         "TransactWriteItems" => handle_transact_write_items(body, ctx).await,
         "DescribeTimeToLive" => handle_describe_time_to_live(body, ctx)
@@ -668,28 +693,6 @@ pub async fn dispatch(
             ),
         )),
         _ => Err(DynamoDbError::UnknownOperationException(String::new())),
-    }
-}
-
-/// [`dispatch`], keeping the throttle events of a `BatchGetItem` or
-/// `BatchWriteItem` whose every entry a backend throttled in
-/// `throttled_tables`. Such a batch answers the throttle error alone; its
-/// events are those `DispatchMetrics::throttled_tables` carries on a 200.
-///
-/// # Errors
-///
-/// The errors of [`dispatch`].
-pub async fn dispatch_with_throttle_events(
-    operation: &str,
-    body: serde_json::Value,
-    ctx: &OperationContext,
-    server_addr: &str,
-    throttled_tables: &mut std::collections::BTreeMap<String, u32>,
-) -> Result<DispatchResult, DynamoDbError> {
-    match operation {
-        "BatchGetItem" => batch_get_item::batch_get_item(body, ctx, throttled_tables).await,
-        "BatchWriteItem" => batch_write_item::batch_write_item(body, ctx, throttled_tables).await,
-        _ => dispatch(operation, body, ctx, server_addr).await,
     }
 }
 
