@@ -372,8 +372,6 @@ async fn serve_request(
         {
             Ok(checked) => checked_search = Some(checked),
             Err(e) => {
-                // The response segment of `handle_request` records the
-                // failure as it records a dispatch error.
                 #[allow(clippy::cast_precision_loss)]
                 let dispatch_us = check_start.elapsed().as_micros() as f64;
                 return Ok(Served {
