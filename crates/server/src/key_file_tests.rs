@@ -13,21 +13,6 @@ use extenddb_auth::secret_file::{
 
 use super::*;
 
-/// An ACL entry with no id, for the owner, owning group, mask and others.
-#[cfg(target_os = "linux")]
-fn base(tag: u16, perm: u16) -> AclEntry {
-    AclEntry {
-        tag,
-        perm,
-        id: u32::MAX,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn named(tag: u16, perm: u16, id: u32) -> AclEntry {
-    AclEntry { tag, perm, id }
-}
-
 /// A store that could not lock refuses startup only while a KEK is in use
 /// and locked memory is required; every other case warns. Both carry the
 /// store's own error, which names the memory needed and the fixes.
@@ -158,13 +143,14 @@ mod files {
         let path = key_file(dir.path(), "kek", 0o600);
         let ids = effective_ids();
         let entries = [
-            base(ACL_USER_OBJ, 6),
-            named(ACL_USER, 4, ids.uid),
-            base(ACL_GROUP_OBJ, 0),
-            named(ACL_GROUP, 0, ids.gid),
-            base(ACL_MASK, 4),
-            base(ACL_OTHER, 0),
-        ];
+            (ACL_USER_OBJ, 6, u32::MAX),
+            (ACL_USER, 4, ids.uid),
+            (ACL_GROUP_OBJ, 0, u32::MAX),
+            (ACL_GROUP, 0, ids.gid),
+            (ACL_MASK, 4, u32::MAX),
+            (ACL_OTHER, 0, u32::MAX),
+        ]
+        .map(|(tag, perm, id)| AclEntry { tag, perm, id });
         let mut value = ACL_XATTR_VERSION.to_le_bytes().to_vec();
         for e in &entries {
             value.extend(e.tag.to_le_bytes());

@@ -12,21 +12,9 @@
 //! 2. Every parent directory of the canonical path passes the backup store's
 //!    ancestor check: owned by root or the effective user, and not writable by
 //!    group or others unless sticky.
-//! 3. The canonical path opens with `O_NOFOLLOW`, and the checks run on the
-//!    descriptor's `fstat`, so the file cannot be swapped between the check
-//!    and the read. It is a regular file that root or the effective user
-//!    owns, and others have no permission bits.
-//! 4. On Linux the POSIX ACL of the descriptor is read before the group bits
-//!    are judged, because with a mask entry the group bits of `st_mode` are
-//!    the mask (acl(5)). Each named user entry names the effective user, each
-//!    named group entry names the effective group, and the entry for others
-//!    grants nothing. Group access (the mode's group bits without a mask, the
-//!    owning group's entry under one, a named group entry) is accepted only
-//!    on a file that root owns, and only for the effective group: the rule
-//!    cannot see the group's other members. Other platforms check the owner
-//!    and the mode only ([`ACL_NOT_READ`]).
-//!
-//! `extenddb_auth::secret_file::open_checked` runs checks 3 and 4.
+//! 3. and 4. `extenddb_auth::secret_file::open_checked`: the owner, mode and
+//!    ACL checks its module doc lists, on the descriptor the key is read
+//!    from (no ACL off Linux, [`ACL_NOT_READ`]).
 //!
 //! The file's format is the key ring's ([`parse_kek_file`]): the 32-byte key
 //! in standard base64 with padding, 44 characters, and at most one trailing
