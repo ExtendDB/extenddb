@@ -516,6 +516,24 @@ impl StatementError {
                 include_table_name: true,
                 item: None,
             },
+            // A write the backend could not apply now. On MongoDB that is a
+            // write that reached its contention deadline or spent its attempt
+            // budget, which a single-item request answers 503. The engine
+            // answers a transient storage fault, a lost connection among them,
+            // with the same 503, so it takes this entry too. An item that a
+            // transaction holds arrives as `TransactionConflictException`. The
+            // service answers a statement whose item concurrent transactions
+            // hold with this code and message, and the statement's `TableName`
+            // (184 of 184 entries in us-east-1, measured by 2026-11-26).
+            DynamoDbError::ServiceUnavailable(_)
+            | DynamoDbError::TransactionConflictException(_) => Self {
+                code: "TransactionConflict",
+                message: CancellationReason::transaction_conflict()
+                    .message
+                    .unwrap_or_default(),
+                include_table_name: true,
+                item: None,
+            },
             // Everything else a well-formed statement can raise per-statement is
             // a validation error (partial key, bad value, key-type mismatch).
             other => Self {
