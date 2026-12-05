@@ -461,11 +461,19 @@ pub(crate) async fn handle_request(
             success_response(&result.body, &request_id)
         }
         Err(e) => {
+            // A batch whose every entry was throttled counts in
+            // `ThrottledRequests` under its table when it names one table,
+            // and under the operation alone when it names more (measured
+            // 2026-12-05 on BatchGetItem in every minute that had one).
+            let throttled_table = match (e.is_throttle(), batch_throttle_events.len()) {
+                (true, 1) => batch_throttle_events.keys().next().map(String::as_str),
+                _ => metric_table.as_deref(),
+            };
             record_error_metrics(
                 &state.metrics,
                 &e,
                 &ctx.account_id,
-                metric_table.as_deref(),
+                throttled_table,
                 &operation,
             );
             // A throttle error from a batch is the engine's answer to a batch

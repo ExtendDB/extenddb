@@ -76,9 +76,9 @@ pub(crate) fn error_response(error: &DynamoDbError, request_id: &str) -> Respons
 /// reported. On `BatchGetItem` and `BatchWriteItem` it answers a batch whose
 /// every entry was throttled, the one batch CloudWatch counts in
 /// `ThrottledRequests`. `table_name` is the name
-/// `request_helpers::metric_table_name` checked, used by the metrics that carry
-/// one. Every metric carries `account_id`, the account the request was
-/// authenticated for.
+/// `request_helpers::metric_table_name` checked, or the one table of such a
+/// batch, used by the metrics that carry one. Every metric carries
+/// `account_id`, the account the request was authenticated for.
 pub(crate) fn record_error_metrics(
     metrics: &extenddb_core::metrics::MetricsCollector,
     error: &DynamoDbError,
