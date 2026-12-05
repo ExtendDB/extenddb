@@ -337,34 +337,69 @@ Implement `Bootstrapper` for database initialization, destruction, migration, an
 
 Implement the `CredentialStore` trait from the `auth` crate for SigV4 credential lookup.
 
-### Step 6: Register Your Backend
+### Step 6: Install Your Backend in a Thin Binary
 
-Backends register at compile time using the `inventory` crate. Implement the `ServerComponentsFactory` trait and use the `inventory::submit!` macro to register your backend:
+A binary is built for exactly one backend. Your crate exposes one function, by convention `backend()`, that returns an `extenddb_storage::Backend`: the backend's name, its factories (bootstrapper, configuration, settings, management, diagnostics and server components) and its catalog migrations. `backend()` in `crates/storage-sqlite/src/server_backend.rs` is an example. The thin binary's `main` installs the backend with `extenddb_storage::set_backend` and hands off to the shared command line with `extenddb_app::run`, as `crates/bin/src/main.rs` does:
 
 ```rust
-use extenddb_storage::{ServerComponentsFactory, ServerComponentsRegistration};
-
-pub struct MyBackendFactory;
-
-impl ServerComponentsFactory for MyBackendFactory {
-    fn name(&self) -> &'static str {
-        "mybackend"
-    }
-    
-    fn create(&self, config: &Config) -> Result<ServerComponents, BackendError> {
-        // Construct your backend's stores
-        // Return ServerComponents with all trait implementations
-    }
-}
-
-inventory::submit! {
-    ServerComponentsRegistration::new(MyBackendFactory)
+fn main() -> anyhow::Result<()> {
+    extenddb_storage::set_backend(my_backend::backend())?;
+    extenddb_app::run(extenddb_app::BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        git_hash: env!("MY_GIT_HASH"),
+        build_time: env!("MY_BUILD_TIME"),
+        test_hooks_enabled: false,
+    })
 }
 ```
 
-The `bin` crate will discover your backend at startup and select it by name from the configuration.
+The backend reads its settings from the `[storage.<name>]` section of the configuration. The `backend` key of `[storage]` is optional, and when it is present it must name the installed backend.
 
-A thin binary that needs HTTP routes of its own (a status page, a control endpoint) or a hook on every request passes an `extenddb_app::Extensions` to `extenddb_app::run_with` in place of `run`. `Extensions::http` is a `Vec<(String, axum::Router)>`, built against the `axum` that `extenddb_app` re-exports; `Extensions::request_observer` is an `Option<Arc<dyn RequestObserver>>`, and the trait has one method, `fn on_response(&self, record: RequestRecord)`, on a `Send + Sync` type. Routers mount under absolute prefixes of literal segments, outside `/health`, `/metrics`, `/management` and `/console`, and not at, under or above another extension's prefix; a refused prefix stops the server before it connects to the backend. Their responses carry the server's security headers, and the layers in front of every route apply to them: a `ServiceUnavailable` answer while the serving registration is lost, the refusal of a repeated `host` or `authorization` header, and the request body timeout. Nothing else of the server's applies to them: no authentication, no request rate limit, and axum's default 2 MB body limit for the limited extractors (none for a raw `Body`). A route that changes state or reads data authenticates in its own handler or layer. A `RequestObserver` receives one `RequestRecord` per request that reached authentication, after the response is built, on the request's task, with no lock held and no ordering across requests; keep `on_response` short or hand the record to a task of your own, since the response is written after it returns, and do not let it panic, since a panic there closes the connection. For an abandoned request (status 0) the server calls `on_response` from a destructor, when hyper drops the request's future. A panic there ends only the task of that request's connection or stream, and a request whose handler panics gets no record. The record's `table_name` is the table the request acts on, from its top-level `TableName` (a table ARN gives the table name it carries), and only when that name passes the table name rules; it is `None` for a longer or malformed name, for the `TableName` filter of `ListBackups` and `ListStreams`, and for the batch, transaction, PartiQL and stream operations. Its two SDK fields are client-supplied text.
+A thin binary that needs HTTP routes of its own (a status page, a control endpoint) or a hook on every request calls `extenddb_app::run_with` with an `extenddb_app::Extensions` value in place of `run`. `run` is the same call with `Extensions::default()`. Build the routers against the `axum` that `extenddb_app` re-exports, so a thin `main` needs no other dependency for them:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use extenddb_app::axum::{Router, routing::get};
+use extenddb_app::{BuildInfo, Extensions, RequestObserver, RequestRecord};
+
+/// Counts the requests that got a 5xx answer.
+#[derive(Default)]
+struct ServerErrors(AtomicU64);
+
+impl RequestObserver for ServerErrors {
+    fn on_response(&self, record: RequestRecord) {
+        if record.status >= 500 {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    extenddb_storage::set_backend(my_backend::backend())?;
+    let status = Router::new().route("/", get(|| async { "ok" }));
+    extenddb_app::run_with(
+        BuildInfo {
+            version: env!("CARGO_PKG_VERSION"),
+            git_hash: env!("MY_GIT_HASH"),
+            build_time: env!("MY_BUILD_TIME"),
+            test_hooks_enabled: false,
+        },
+        Extensions::default()
+            .with_router("/_mybackend/status", status)
+            .with_request_observer(Arc::new(ServerErrors::default())),
+    )
+}
+```
+
+Routers mount under absolute prefixes outside `/health`, `/metrics`, `/management` and `/console`, and not at, under or above another extension's prefix. Each segment of a prefix is a literal segment that clients send as written: it is not empty, `.` or `..`, it does not start with `:`, and it holds only letters, digits and `-._~!$&'()+,;=:@%`. A refused prefix stops the server before it connects to the backend, with a message on stderr that names the segment. Extension responses carry the server's security headers, and the layers in front of every route apply to them: a `ServiceUnavailable` answer while the serving registration is lost, the refusal of a repeated `host` or `authorization` header, and the request body timeout. Nothing else of the server's applies to them: no authentication, no request rate limit, and axum's default 2 MB body limit for the limited extractors (none for a raw `Body`). A route that changes state or reads data authenticates in its own handler or layer.
+
+A `RequestObserver` receives one `RequestRecord` per request that reached authentication, except a request whose handler panics, which gets no record. The server calls `on_response` after it builds the response and before it writes it, on the request's task, with no lock held and no ordering across requests. `on_response` must not block: it runs on a worker thread of the server's tokio runtime, and a blocking call holds that worker from every route. With a 2 s sleep in `on_response`, 4 workers and 8 concurrent requests, `/health` took up to 3.8 s and DynamoDB requests up to 6.0 s. An observer that does more than record hands the record to a task of its own, and starts that task on its first call, with `tokio::spawn` or with the `tokio::runtime::Handle::current()` it reads then. `main` runs before the server forks in daemon mode, and the daemon keeps only the thread that called `fork`, so a thread or runtime that `main` started does not exist there.
+
+The server catches a panic in `on_response`, logs it at error level with the request id, and sends the response as usual, so a client does not send a write again that the request applied. For a request the client abandons in flight, the server calls `on_response` with status 0 from a destructor when hyper drops the request, and catches a panic there the same way.
+
+Three fields of the record hold text the client sent, which the server checks for shape only. `table_name` is the table the request acts on, from its top-level `TableName` (a table ARN gives the table name it carries). The server keeps it only when it passes the table name rules, and it is `None` for the `TableName` filter of `ListBackups` and `ListStreams` and for the batch, transaction, PartiQL and stream operations. The server keeps `sdk_invocation_id` and `sdk_request` only when each is at most 256 characters of printable ASCII or tab.
 
 ### Step 7: Test
 

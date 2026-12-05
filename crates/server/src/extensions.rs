@@ -64,7 +64,9 @@ impl Extensions {
 /// outside the request scope and holding no lock. The call runs before the
 /// response is written to the socket, so a slow observer delays the response;
 /// an observer that does more than record should hand the record to its own
-/// task. Calls for different requests arrive concurrently from the connection
+/// task. The method must not block: it runs on a worker thread of the
+/// server's tokio runtime, and a blocking call holds that worker from every
+/// route. Calls for different requests arrive concurrently from the connection
 /// tasks, in no defined order.
 ///
 /// `main` builds the observer before `extenddb_app::run_with` starts the
