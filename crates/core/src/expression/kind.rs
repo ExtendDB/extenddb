@@ -38,15 +38,18 @@ impl ExpressionKind {
         }
     }
 
-    /// Whether the size-limit error appends `; expression size: N`. Amazon
-    /// `DynamoDB` appends it for `Filter` and `Condition` only.
+    /// Whether the size-limit error of `check_expression_size` appends
+    /// `; expression size: N`. It does for `Condition`, and so for a filter that
+    /// `parse_condition_expr` reads: that size error is built as `Condition`,
+    /// then relabelled by `prefix_expression_error`. Amazon `DynamoDB` left the
+    /// suffix out of the filter and condition errors that #1421 measured.
     ///
-    /// `Condition` MUST stay in this set: `Filter` size errors are built as
-    /// `Condition` then relabelled by `prefix_expression_error`, inheriting the
-    /// suffix.
+    /// `Filter` is not in this set: `handle_query` checks the filter of a
+    /// Query on a table that does not exist as `Filter`, and the service sent
+    /// no suffix there (measured 2026-12-04).
     #[must_use]
     pub fn size_error_includes_length(self) -> bool {
-        matches!(self, Self::Filter | Self::Condition)
+        matches!(self, Self::Condition)
     }
 }
 
@@ -58,7 +61,7 @@ impl fmt::Display for ExpressionKind {
 
 /// Reject an expression over the byte-size limit, measured on the raw text
 /// before `#name` / `:value` substitution (Amazon `DynamoDB`: 4096). The error
-/// carries the per-parameter prefix and, for Filter/Condition, the byte length.
+/// carries the per-parameter prefix and, for Condition, the byte length.
 ///
 /// # Errors
 ///
