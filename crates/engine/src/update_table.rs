@@ -344,22 +344,39 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
     None
 }
 
-/// The two refusals of the backend that the service also answers ahead of
-/// the provisioned-capacity maxima: a table that is not `ACTIVE` (measured
-/// 2026-11-27 on CREATING, DELETING and UPDATING tables), and an index
-/// `Create` naming an index the table holds. The backend makes both checks
-/// again when it applies the change.
+/// The refusals that the service answers ahead of the provisioned-capacity
+/// maxima, with the backend's texts. One is `ResourceInUseException` on a
+/// table that is not `ACTIVE` (measured 2026-11-27 on CREATING, DELETING and
+/// UPDATING tables). The other is an index `Create` naming an index the table
+/// holds. The backend makes its own checks again when it applies the change.
+///
+/// - A CREATING or DELETING table gets `TableNotActive`, the backend's answer
+///   to a stored status other than `ACTIVE`.
+/// - An UPDATING table is inside the window of an earlier change, and storage
+///   keeps it `ACTIVE`. It gets `capacity_change_in_window`, the backend's
+///   answer to a capacity change in the window, whose text the service gave
+///   there (measured 2026-11-13 to 2026-11-17). The service's text over a
+///   maximum is not measured. Here every request that sets a provisioned
+///   throughput gets it, where the backend refuses only a change of the
+///   billing mode or the units. The backend applies an index `Create` in the
+///   window, and the service refuses it with a text that names the index
+///   change (#1091).
 fn refuse_ahead_of_the_maxima(
     input: &UpdateTableInput,
     existing: &extenddb_core::types::TableDescription,
 ) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::TableStatus;
     use extenddb_storage::error::StorageError;
     let table = &input.table_name;
-    if existing.table_status != extenddb_core::types::TableStatus::Active {
-        return Err(update_table_err_to_dynamo(
-            StorageError::TableNotActive(table.clone()),
-            table,
-        ));
+    let refusal = match existing.table_status {
+        TableStatus::Active => None,
+        TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
+        TableStatus::Creating | TableStatus::Deleting => {
+            Some(StorageError::TableNotActive(table.clone()))
+        }
+    };
+    if let Some(refusal) = refusal {
+        return Err(update_table_err_to_dynamo(refusal, table));
     }
     let held = |name: &str| {
         let gsis = existing.global_secondary_indexes.iter().flatten();

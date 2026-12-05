@@ -249,7 +249,11 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
 
 /// A table that is not ACTIVE, and an index `Create` naming an index the
 /// table holds, get the backend's answers ahead of the provisioned-capacity
-/// maxima. The table states were measured on 2026-11-27.
+/// maxima. On 2026-11-27 the service answered `ResourceInUseException` on
+/// CREATING, DELETING and UPDATING tables. An UPDATING table is inside the
+/// window of an earlier change. There the backend refuses a capacity change
+/// with the sentence that the service gave (measured 2026-11-13 to
+/// 2026-11-17).
 #[test]
 fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() {
     use extenddb_core::types::{
@@ -295,26 +299,36 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         }))
         .unwrap()
     };
+    let raising: UpdateTableInput = serde_json::from_value(serde_json::json!({
+        "TableName": "t",
+        "ProvisionedThroughput": { "ReadCapacityUnits": 20, "WriteCapacityUnits": 20 },
+    }))
+    .unwrap();
     let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
+    let iops = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Table IOPS are currently being \
+         updated. Table: t",
+    ));
     let taken = |message| Some(("ValidationException", message));
-    for (status, name, want) in [
-        (TableStatus::Creating, "new", in_use),
-        (TableStatus::Deleting, "new", in_use),
-        (TableStatus::Updating, "new", in_use),
+    for (status, input, want) in [
+        (TableStatus::Creating, creating("new"), in_use),
+        (TableStatus::Deleting, creating("new"), in_use),
+        (TableStatus::Updating, raising, iops),
         (
             TableStatus::Active,
-            "g",
+            creating("g"),
             taken("One or more parameter values were invalid: Index already exists: g"),
         ),
         (
             TableStatus::Active,
-            "l",
+            creating("l"),
             taken("One or more parameter values were invalid: Index already exists: l"),
         ),
-        (TableStatus::Active, "new", None),
+        (TableStatus::Active, creating("new"), None),
     ] {
-        let got = refuse_ahead_of_the_maxima(&creating(name), &existing(status)).err();
+        let got = refuse_ahead_of_the_maxima(&input, &existing(status)).err();
         let got = got.as_ref().map(|e| (e.error_type(), e.message()));
-        assert_eq!(got, want, "{status:?} {name}");
+        assert_eq!(got, want, "{status:?} {input:?}");
     }
 }
