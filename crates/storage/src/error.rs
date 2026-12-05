@@ -28,7 +28,10 @@ pub enum StorageError {
     /// DeleteTable refused while indexes build carries the sentence AWS
     /// documents for that case, and a vector index deleted while its creation
     /// is still allocating resources carries the measured phase-dependent
-    /// refusal (2026-08-19). Maps to `ResourceInUseException` verbatim.
+    /// refusal (2026-08-19). An UpdateTable capacity change inside an
+    /// UPDATING window carries the IOPS sentence
+    /// ([`crate::util::capacity_change_in_window`]). Maps to
+    /// `ResourceInUseException` verbatim.
     #[error("{0}")]
     IndexesInUse(String),
     #[error("Deletion protection enabled: {0}")]

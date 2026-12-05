@@ -56,6 +56,7 @@ decision, write a new ADR.
 | [0027](0027-cassandra-index-row-version-stamps.md) | Cassandra: index rows carry the base-row version as their write timestamp | Accepted |
 | [0028](0028-backend-classified-client-error.md) | A backend-classified client error passes through the engine unchanged | Accepted |
 | [0029](0029-crates-io-packaging.md) | The workspace crates go to crates.io together, at one version with exact pins | Accepted |
+| [0031](0031-search-condition-grammar.md) | SearchVectors serves the extended search condition grammar from its own parser, behind a feature and a setting | Proposed |
 
 ---
 

@@ -9,7 +9,7 @@ This section gets you from zero to a working extenddb instance as fast as possib
 ### Prerequisites
 
 - PostgreSQL 14+ running locally
-- Rust toolchain 1.91.1+
+- Rust toolchain 1.94.0+
 - AWS CLI v2
 
 ### Steps
@@ -129,7 +129,7 @@ Check the version:
 
 ```bash
 ./target/release/extenddb version
-# extenddb 1.0.0
+# extenddb 1.1.0
 # catalog migration 12 (postgres)
 # commit abc1234
 # built 2026-04-17T12:00:00Z
