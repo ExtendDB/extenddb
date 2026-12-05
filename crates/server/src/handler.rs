@@ -478,7 +478,12 @@ pub(crate) async fn handle_request(
             );
             // A throttle error from a batch is the engine's answer to a batch
             // whose every entry a backend throttled: its entries are throttle
-            // events, as on a 200.
+            // events, as on a 200. A throttle that the backend reports on a
+            // table lookup also comes out as the batch's throttle error. That
+            // batch records the events of the keys throttled before the
+            // lookup, and its `ThrottledRequests` point names a table only
+            // when those keys are in one table, which need not be the table
+            // whose lookup failed. The service has no such failure.
             if e.is_throttle() {
                 record_partial_batch_throttle(
                     &state.metrics,

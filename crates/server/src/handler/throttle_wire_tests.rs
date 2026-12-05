@@ -502,10 +502,14 @@ mod failing_store;
 /// names. When every entry was throttled, the same events,
 /// `ThrottledRequests` and no `UserErrors`; the `ThrottledRequests` point
 /// carries the table when the batch names one table, and no table when it
-/// names two (measured 2026-12-05). Each row: the operation, the reason the
-/// backend's throttle names, the request, the status, and the (sum, data
-/// points) expected for each metric, `ThrottledRequests` both for every table
-/// and for table T.
+/// names two (measured 2026-12-05 on BatchGetItem). A batch that answers
+/// another error keeps the dimensions it had: a `BatchWriteItem` with one
+/// throttled and one conflicted request answers 503, counts in
+/// `SystemErrors` with no table and records no throttle point. Each row: the
+/// operation, the reason the backend's throttle names, the request, the
+/// status, and the (sum, data points) expected for each metric,
+/// `ThrottledRequests` and `SystemErrors` both for every table and for
+/// table T.
 #[tokio::test]
 async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
     use extenddb_core::metrics::MetricName;
@@ -517,61 +521,73 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
     let keys = |pks: &[&str]| -> Value { pks.iter().map(|pk| json!({"pk": {"S": pk}})).collect() };
     let table = "TableReadProvisionedThroughputExceeded";
     let key_range = "TableReadKeyRangeThroughputExceeded";
+    let z: (f64, u64) = (0.0, 0);
     let rows = [
         (
             "BatchGetItem",
             table,
             json!({"RequestItems": {"T": {"Keys": keys(&["k1", "k2", "k3"])}}}),
             200,
-            [(1.0, 1), (0.0, 0), (0.0, 0), (0.0, 0), (0.0, 0)],
+            [(1.0, 1), z, z, z, z, z, z],
         ),
         (
             "BatchGetItem",
             key_range,
             json!({"RequestItems": {"T": {"Keys": keys(&["k1", "k2", "k3"])}}}),
             200,
-            [(1.0, 1), (0.0, 0), (0.0, 0), (0.0, 0), (0.0, 0)],
+            [(1.0, 1), z, z, z, z, z, z],
         ),
         (
             "BatchWriteItem",
             table,
             json!({"RequestItems": {"T": puts(&["p1", "k2"])}}),
             200,
-            [(0.0, 0), (1.0, 1), (0.0, 0), (0.0, 0), (0.0, 0)],
+            [z, (1.0, 1), z, z, z, z, z],
         ),
         (
             "BatchGetItem",
             table,
             json!({"RequestItems": {"T": {"Keys": keys(&["k2", "k3"])}}}),
             400,
-            [(1.0, 1), (0.0, 0), (1.0, 1), (1.0, 1), (0.0, 0)],
+            [(1.0, 1), z, (1.0, 1), (1.0, 1), z, z, z],
         ),
         (
             "BatchGetItem",
             key_range,
             json!({"RequestItems": {"T": {"Keys": keys(&["k2", "k3"])}}}),
             400,
-            [(1.0, 1), (0.0, 0), (1.0, 1), (1.0, 1), (0.0, 0)],
+            [(1.0, 1), z, (1.0, 1), (1.0, 1), z, z, z],
         ),
         (
             "BatchGetItem",
             table,
             json!({"RequestItems": {"T": {"Keys": keys(&["k2"])}, "U": {"Keys": keys(&["k3"])}}}),
             400,
-            [(2.0, 2), (0.0, 0), (1.0, 1), (0.0, 0), (0.0, 0)],
+            [(2.0, 2), z, (1.0, 1), z, z, z, z],
         ),
         (
             "BatchWriteItem",
             table,
             json!({"RequestItems": {"T": puts(&["k2", "k3"])}}),
             400,
-            [(0.0, 0), (2.0, 1), (1.0, 1), (1.0, 1), (0.0, 0)],
+            [z, (2.0, 1), (1.0, 1), (1.0, 1), z, z, z],
+        ),
+        (
+            "BatchWriteItem",
+            table,
+            json!({"RequestItems": {"T": puts(&["k2", "c1"])}}),
+            503,
+            [z, z, z, z, z, (1.0, 1), z],
         ),
     ];
     for (operation, reason, request, status, expected) in rows {
         let store = failing_store::FailingStore::new(failing_store::throttle_error(reason))
             .with_items(&["k1", "k2", "k3"])
-            .failing_on(&["k2", "k3"]);
+            .failing_on(&["k2", "k3"])
+            .failing_storage(
+                "c1",
+                extenddb_storage::error::StorageError::TransactionConflict("held".to_owned()),
+            );
         let (state, account_id) = build_state_on(Some(Arc::new(store))).await;
         let (got, body) = call(&state, operation, request).await;
         assert_eq!(got, status, "{operation}: {body}");
@@ -581,6 +597,8 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             (MetricName::ThrottledRequests, None),
             (MetricName::ThrottledRequests, Some("T")),
             (MetricName::UserErrors, None),
+            (MetricName::SystemErrors, None),
+            (MetricName::SystemErrors, Some("T")),
         ]
         .into_iter()
         .zip(expected)

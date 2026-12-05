@@ -1,6 +1,6 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! A storage double whose per-key data calls fail with a chosen service error
+//! A storage double whose per-key data calls fail with a chosen storage error
 //! for a chosen set of partition key values and succeed for every other key,
 //! recording the writes it applied.
 
@@ -47,7 +47,7 @@ pub enum Applied {
     Delete(String),
 }
 
-/// A storage double whose per-key calls fail with a chosen service error for
+/// A storage double whose per-key calls fail with a chosen storage error for
 /// a chosen set of partition key values and succeed for every other key.
 pub struct FailingStore {
     /// Tables the double knows, with whether each has a local secondary index.
@@ -55,7 +55,7 @@ pub struct FailingStore {
     /// Items served by `get_item`, by partition key value.
     items: BTreeMap<String, Item>,
     /// Partition key values whose data calls fail, with the error each gets.
-    failing: HashMap<String, DynamoDbError>,
+    failing: HashMap<String, StorageError>,
     /// The error `failing_on` gives a key.
     error: DynamoDbError,
     /// Writes that reached the backend, in call order.
@@ -96,22 +96,30 @@ impl FailingStore {
 
     pub fn failing_on(mut self, pks: &[&str]) -> Self {
         for pk in pks {
-            self.failing.insert((*pk).to_owned(), self.error.clone());
+            self.failing
+                .insert((*pk).to_owned(), StorageError::Service(self.error.clone()));
         }
         self
     }
 
     /// The data calls for `pk` fail with `error`.
     pub fn failing_with(mut self, pk: &str, error: DynamoDbError) -> Self {
+        self.failing
+            .insert(pk.to_owned(), StorageError::Service(error));
+        self
+    }
+
+    /// The data calls for `pk` fail with the storage error `error`. The
+    /// server's `handle_request` test uses it; the engine's tests do not.
+    #[allow(dead_code)]
+    pub fn failing_storage(mut self, pk: &str, error: StorageError) -> Self {
         self.failing.insert(pk.to_owned(), error);
         self
     }
 
     /// The error the data calls for this key or item fail with, if any.
     fn failure(&self, key_or_item: &Item) -> Option<StorageError> {
-        self.failing
-            .get(&pk_of(key_or_item))
-            .map(|e| StorageError::Service(e.clone()))
+        self.failing.get(&pk_of(key_or_item)).cloned()
     }
 
     pub fn applied(&self) -> Vec<Applied> {
