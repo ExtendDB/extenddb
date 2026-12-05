@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use super::capacity::{
@@ -16,15 +15,10 @@ use super::{AttributeValue, Item};
 
 /// Input for `TransactGetItems`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactGetItemsInput {
     /// Ordered array of up to 100 `TransactGetItem` objects.
     #[serde(rename = "TransactItems")]
     pub transact_items: Vec<TransactGetItem>,
-    /// A top-level `TableName` that the service ignores; any JSON value is
-    /// accepted and dropped.
-    #[serde(rename = "TableName", default)]
-    pub ignored_table_name: IgnoredAny,
     /// Controls whether consumed capacity information is returned.
     #[serde(rename = "ReturnConsumedCapacity", default)]
     pub return_consumed_capacity: ReturnConsumedCapacity,
@@ -84,15 +78,10 @@ pub struct ItemResponse {
 
 /// Input for `TransactWriteItems`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactWriteItemsInput {
     /// Ordered array of up to 100 write operations.
     #[serde(rename = "TransactItems")]
     pub transact_items: Vec<TransactWriteItem>,
-    /// A top-level `TableName` that the service ignores; any JSON value is
-    /// accepted and dropped.
-    #[serde(rename = "TableName", default)]
-    pub ignored_table_name: IgnoredAny,
     /// Idempotency token (valid for 10 minutes).
     #[serde(rename = "ClientRequestToken")]
     pub client_request_token: Option<String>,
@@ -435,10 +424,12 @@ mod tests {
     }
 
     #[test]
-    fn another_unknown_top_level_member_is_still_refused() {
-        let body = serde_json::json!({ "TransactItems": [], "Nope": 1 });
-        assert!(serde_json::from_value::<TransactGetItemsInput>(body.clone()).is_err());
-        assert!(serde_json::from_value::<TransactWriteItemsInput>(body).is_err());
+    fn another_unknown_top_level_member_is_ignored() {
+        // DynamoDB ignores every unknown top-level member of these two
+        // operations (measured 2026-12-05 in us-east-1).
+        let body = serde_json::json!({ "TransactItems": [], "Nope": 1, "tableName": "t" });
+        assert!(serde_json::from_value::<TransactGetItemsInput>(body.clone()).is_ok());
+        assert!(serde_json::from_value::<TransactWriteItemsInput>(body).is_ok());
     }
 
     #[test]
