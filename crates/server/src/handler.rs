@@ -19,7 +19,9 @@ use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
 };
-use crate::response::{error_response, record_error_metrics, success_response};
+use crate::response::{
+    error_response, record_error_metrics, record_refused_request, success_response,
+};
 use crate::throttle_helpers::{
     classify_data_operation, extract_partition_value, table_description_to_throughput,
     update_throttle_buckets,
@@ -125,8 +127,7 @@ pub(crate) async fn handle_request(
                 principal = crate::authz_resource::cross_account::principal_arn(&identity),
                 "Point-in-time recovery refused"
             );
-            record_error_metrics(&state.metrics, &e, &account_id, None, &operation);
-            state.metrics.record_request_count(&account_id, &operation);
+            record_refused_request(&state.metrics, &e, &account_id, &operation);
             return error_response(&e, &request_id);
         }
     };
@@ -224,7 +225,15 @@ pub(crate) async fn handle_request(
         .await
         {
             Ok(ki) => authorized_key_info = ki,
-            Err(e) => return error_response(&e, &request_id),
+            Err(e) => {
+                // A request refused here (a table name or ARN that breaks the
+                // rules, a batch outside its count limits, an IAM denial)
+                // records UserErrors and RequestCount, as a request the engine
+                // refuses does. A storage fault of the key info lookup records
+                // SystemErrors in place of UserErrors.
+                record_refused_request(&state.metrics, &e, &account_id, &operation);
+                return error_response(&e, &request_id);
+            }
         }
         // The engine authorizes each PartiQL statement through it.
         item_authorizer =
