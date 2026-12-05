@@ -1261,9 +1261,14 @@ impl MetadataEngine for CassandraEngine {
         let account_id = account_id.to_owned();
         let table_name = table_name.to_owned();
         Box::pin(async move {
+            // A condition on a null column holds on a row that does not
+            // exist, and an applied UPDATE writes the row (issue #912).
+            // `table_id != null` fails on a missing row; every catalog row
+            // has one.
             let ready_query = format!(
                 "UPDATE {}.tables SET ttl_index_ready = false \
-                 WHERE account_id = ? AND table_name = ? IF ttl_attribute = null",
+                 WHERE account_id = ? AND table_name = ? \
+                 IF ttl_attribute = null AND table_id != null",
                 self.catalog_keyspace()
             );
             let ready_result = crate::cassandra_util::query_lwt(

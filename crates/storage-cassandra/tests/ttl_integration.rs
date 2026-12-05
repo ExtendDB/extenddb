@@ -3735,3 +3735,90 @@ async fn test_backfill_cursor_is_honored() {
         "backfill did not resume from the planted cursor (repaired {repaired}, expected all 10 skipped)"
     );
 }
+
+/// `drop_ttl_index` on a table whose catalog row a DeleteTable removed, as
+/// when the delete lands between a TTL disable's metadata write and its
+/// `drop_ttl_index` call (#912). The update's condition must fail on the
+/// missing row: a lightweight transaction whose conditions all hold on a
+/// missing row applies and creates it, and the created row, with no
+/// `table_id`, is listed by ListTables and refuses a CreateTable of the name.
+#[tokio::test]
+async fn a_ttl_disable_after_a_delete_table_writes_no_catalog_row() {
+    use cdrs_tokio::types::IntoRustByName;
+    use extenddb_core::types::{DeleteTableInput, ListTablesInput};
+    use extenddb_storage::TableEngine;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let table = crate::helpers::TestTable::new(&engine, "TtlDropAfterDelete", false).await;
+    let (account_id, table_name) = (&table.key_info.account_id, &table.key_info.table_name);
+    activate_tables(&engine).await;
+    engine
+        .update_ttl(account_id, table_name, "expires_at", true)
+        .await
+        .expect("enable TTL metadata");
+    engine
+        .create_ttl_index(account_id, table_name, "expires_at")
+        .await
+        .expect("create TTL queue");
+    engine
+        .update_ttl(account_id, table_name, "expires_at", false)
+        .await
+        .expect("disable TTL metadata");
+    engine
+        .delete_table(
+            account_id,
+            DeleteTableInput {
+                table_name: table_name.clone(),
+            },
+        )
+        .await
+        .expect("delete_table");
+
+    engine
+        .drop_ttl_index(account_id, table_name, "expires_at")
+        .await
+        .expect("clear TTL queue of a deleted table");
+
+    let rows = engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "SELECT table_id FROM {}.tables WHERE account_id = ? AND table_name = ?",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id.as_str(), table_name.as_str()),
+        )
+        .await
+        .unwrap()
+        .response_body()
+        .unwrap()
+        .into_rows()
+        .unwrap_or_default();
+    let table_ids: Vec<Option<String>> = rows
+        .iter()
+        .map(|row| row.get_by_name("table_id").ok().flatten())
+        .collect();
+    assert_eq!(
+        table_ids,
+        Vec::<Option<String>>::new(),
+        "a catalog row for the deleted table"
+    );
+    let listed = engine
+        .list_tables(
+            account_id,
+            ListTablesInput {
+                limit: None,
+                exclusive_start_table_name: None,
+            },
+        )
+        .await
+        .expect("list_tables");
+    assert!(
+        !listed.table_names.contains(table_name),
+        "ListTables lists the deleted table: {:?}",
+        listed.table_names
+    );
+}
