@@ -415,12 +415,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {
@@ -525,12 +521,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {

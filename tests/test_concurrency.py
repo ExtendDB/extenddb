@@ -194,6 +194,76 @@ class TestAtomicCounter:
         )
         final_value = int(resp["Item"]["counter"]["N"])
         assert final_value == NUM_THREADS * INCREMENTS_PER_THREAD
+
+
+class TestAtomicCounterTtl:
+    """50 threads x 20 increments on one item, with and without TTL (#1541).
+
+    DynamoDB applies every acknowledged UpdateItem. On a table with TTL
+    enabled the Cassandra backend answered 200 to increments the item never
+    showed, while the same table without TTL lost none, so the two run as one
+    parametrized test on a table of their own.
+    """
+
+    WRITERS = 50
+    INCREMENTS = 20
+
+    @pytest.mark.parametrize("ttl", [True, False], ids=["ttl", "no-ttl"])
+    def test_acknowledged_increments_are_all_applied(self, ttl):
+        client = _make_client()
+        table = f"extenddb-conc-ttl-{uuid.uuid4().hex[:12]}"
+        client.create_table(
+            TableName=table,
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        wait_for_active(client, table)
+        try:
+            if ttl:
+                client.update_time_to_live(
+                    TableName=table,
+                    TimeToLiveSpecification={"Enabled": True, "AttributeName": "expires_at"},
+                )
+                deadline = time.monotonic() + 120
+                while (
+                    client.describe_time_to_live(TableName=table)["TimeToLiveDescription"][
+                        "TimeToLiveStatus"
+                    ]
+                    != "ENABLED"
+                ):
+                    assert time.monotonic() < deadline, "TTL not ENABLED after 120 s"
+                    time.sleep(0.5)
+            client.put_item(TableName=table, Item={"pk": {"S": "hot"}, "c": {"N": "0"}})
+
+            def _increment(_thread_id: int) -> int:
+                c = _make_client()
+                for _ in range(self.INCREMENTS):
+                    _retry_on_internal_error(
+                        lambda: c.update_item(
+                            TableName=table,
+                            Key={"pk": {"S": "hot"}},
+                            UpdateExpression="ADD c :one",
+                            ExpressionAttributeValues={":one": {"N": "1"}},
+                        )
+                    )
+                return self.INCREMENTS
+
+            with ThreadPoolExecutor(max_workers=self.WRITERS) as pool:
+                acknowledged = sum(pool.map(_increment, range(self.WRITERS)))
+
+            resp = client.get_item(
+                TableName=table, Key={"pk": {"S": "hot"}}, ConsistentRead=True
+            )
+            counter = int(resp["Item"]["c"]["N"])
+            assert counter == acknowledged, (
+                f"{acknowledged} increments were acknowledged and the item shows {counter}"
+            )
+        finally:
+            client.delete_table(TableName=table)
+            wait_for_deleted(client, table)
+
+
 class TestConcurrentListAppend:
     """50 threads each append to the same list attribute."""
 
