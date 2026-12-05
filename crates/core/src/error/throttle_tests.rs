@@ -148,8 +148,9 @@ fn throttle_error_documents_match_the_service() {
                 "ThrottlingReasons": listed("TableWriteAccountLimitExceeded"),
             }),
         ),
-        // A hot-key read on an on-demand table: no reasons list under either
-        // spelling, which is what the service sends (5,615 of 5,615).
+        // A hot-key Query on an on-demand table: no reasons list under either
+        // spelling, which is what the service sends (5,615 of 5,615 Query
+        // refusals).
         (
             DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, vec![]),
             serde_json::json!({"__type": throttling, "message": measured_hot_key}),

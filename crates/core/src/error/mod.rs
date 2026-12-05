@@ -221,7 +221,8 @@ pub enum DynamoDbError {
     /// `com.amazon.coral.availability#` and the reasons list is rendered as
     /// `throttlingReasons` (lower t), both measured 2026-10-20 and
     /// 2026-10-24. The list is omitted when empty, which is what the service
-    /// sends for a hot-key read on an on-demand table (5,615 of 5,615).
+    /// sends for a hot-key `Query` on an on-demand table (5,615 of 5,615
+    /// `Query` refusals); a hot-key `GetItem` carries the list.
     #[error("{message}")]
     ThrottlingException {
         /// Human-readable message; [`THROTTLING_EXCEPTION_MESSAGE`] for a hot
@@ -566,8 +567,9 @@ pub fn error_document(error: &DynamoDbError) -> serde_json::Value {
     // differs by error class: `ThrottlingReasons` on
     // ProvisionedThroughputExceededException and RequestLimitExceeded,
     // `throttlingReasons` on ThrottlingException (measured against the service
-    // 2026-10-20 and 2026-10-24). Omitted when the list is empty, which is what
-    // the service sends for a hot-key read on an on-demand table.
+    // 2026-10-20, 2026-10-24 and 2026-12-05). Omitted when the list is empty,
+    // which is what the service sends for a hot-key Query on an on-demand
+    // table.
     if let Some(reasons) = error.throttling_reasons()
         && !reasons.is_empty()
     {

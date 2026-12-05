@@ -141,8 +141,11 @@ pub(crate) fn extract_partition_value(input: &Value, operation: &str) -> Option<
 /// provisioned table's own capacity gives `ProvisionedThroughputExceededException`
 /// with `Table{Read|Write}ProvisionedThroughputExceeded` on every read and
 /// write operation; a hot partition key on an on-demand table gives
-/// `ThrottlingException` with `TableWriteKeyRangeThroughputExceeded` on a
-/// write and no reasons list at all on a read; an on-demand table at its
+/// `ThrottlingException` with `Table{Read|Write}KeyRangeThroughputExceeded`
+/// on a write and on a `GetItem`, `BatchGetItem` or `TransactGetItems` read
+/// (the reads measured 2026-12-05), and no reasons list on a `Query`. A
+/// `Query` or `Scan` names no key, so the server never checks one against a
+/// key's bucket and never sends it this body; an on-demand table at its
 /// `OnDemandThroughput` caps gives `ThrottlingException` with the caps
 /// message and `Table{Read|Write}MaxOnDemandThroughputExceeded`. A hot key on a
 /// provisioned table was captured once on 2026-10-20 (a `BatchWriteItem`):
@@ -182,11 +185,6 @@ pub(crate) fn throttle_error(
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
                 reason("KeyRangeThroughputExceeded"),
             )
-        }
-        // A hot-key read on an on-demand table carries no reasons list
-        // (5,615 of 5,615 captures); the write form names the key range.
-        ThrottleCause::Partition { on_demand: true } if read => {
-            DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, vec![])
         }
         ThrottleCause::Partition { on_demand: true } => DynamoDbError::throttling(
             THROTTLING_EXCEPTION_MESSAGE,
@@ -373,7 +371,7 @@ mod throttle_error_tests {
                 true,
                 "throttling",
                 THROTTLING_EXCEPTION_MESSAGE,
-                vec![],
+                one("TableReadKeyRangeThroughputExceeded"),
             ),
             (
                 ThrottleCause::Partition { on_demand: true },

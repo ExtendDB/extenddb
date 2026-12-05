@@ -254,10 +254,11 @@ async fn provisioned_read_throttle_names_the_read_reason() {
     );
 }
 
-/// A hot key on an on-demand table: the write carries `throttlingReasons`
-/// (lower t) in the availability namespace; the read carries no reasons list.
+/// A hot key on an on-demand table: the write and the read both carry
+/// `throttlingReasons` (lower t) in the availability namespace, naming the
+/// key range, as the service's GetItem refusals do (measured 2026-12-05).
 #[tokio::test]
-async fn on_demand_hot_key_write_names_the_key_range_and_read_carries_no_reasons() {
+async fn on_demand_hot_key_names_the_key_range_on_a_write_and_a_read() {
     let (state, account_id) = build_state().await;
     let table = "hot-key";
     create_table(&state, table, json!({"BillingMode": "PAY_PER_REQUEST"})).await;
@@ -269,38 +270,33 @@ async fn on_demand_hot_key_write_names_the_key_range_and_read_carries_no_reasons
     state
         .throttle
         .consume_with_partition(&account_id, table, 1.0e9, 1.0e9, Some("k"));
-    let (status, body) = call(
-        &state,
-        "PutItem",
-        json!({"TableName": table, "Item": item(16)}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "__type": "com.amazon.coral.availability#ThrottlingException",
-            "message": THROTTLING_EXCEPTION_MESSAGE,
-            "throttlingReasons": [{
-                "reason": "TableWriteKeyRangeThroughputExceeded",
-                "resource": arn(&account_id, table),
-            }],
-        })
-    );
-    let (status, body) = call(
-        &state,
-        "GetItem",
-        json!({"TableName": table, "Key": {"pk": {"S": "k"}}}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "__type": "com.amazon.coral.availability#ThrottlingException",
-            "message": THROTTLING_EXCEPTION_MESSAGE,
-        })
-    );
+    for (operation, request, reason) in [
+        (
+            "PutItem",
+            json!({"TableName": table, "Item": item(16)}),
+            "TableWriteKeyRangeThroughputExceeded",
+        ),
+        (
+            "GetItem",
+            json!({"TableName": table, "Key": {"pk": {"S": "k"}}}),
+            "TableReadKeyRangeThroughputExceeded",
+        ),
+    ] {
+        let (status, body) = call(&state, operation, request).await;
+        assert_eq!(status, 400, "{operation}: {body}");
+        assert_eq!(
+            body,
+            json!({
+                "__type": "com.amazon.coral.availability#ThrottlingException",
+                "message": THROTTLING_EXCEPTION_MESSAGE,
+                "throttlingReasons": [{
+                    "reason": reason,
+                    "resource": arn(&account_id, table),
+                }],
+            }),
+            "{operation}"
+        );
+    }
 }
 
 /// An on-demand table created with `OnDemandThroughput` caps is sized by the
