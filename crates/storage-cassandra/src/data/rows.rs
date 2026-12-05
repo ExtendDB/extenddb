@@ -152,9 +152,9 @@ pub(super) async fn scan_rows(
 }
 
 /// Runs `read` with `*limit` rows. A read Cassandra refuses with a read
-/// failure runs again with half the rows, down to one; `*limit` ends as the
-/// size that was read and `*ceiling` is lowered to it, so the reads after it
-/// do not grow back past it.
+/// failure, or that times out (`ReadTimeout`), runs again with half the
+/// rows, down to one; `*limit` ends as the size that was read and `*ceiling`
+/// is lowered to it, so the reads after it do not grow back past it.
 pub(super) async fn read_halving<F, Fut>(
     limit: &mut usize,
     ceiling: &mut usize,
@@ -168,11 +168,15 @@ where
         match read(*limit).await {
             Ok(rows) => return Ok(rows),
             Err((context, CdrsError::Server { body, .. }))
-                if *limit > 1 && matches!(body.ty, ErrorType::ReadFailure(_)) =>
+                if *limit > 1
+                    && matches!(
+                        body.ty,
+                        ErrorType::ReadFailure(_) | ErrorType::ReadTimeout(_)
+                    ) =>
             {
                 tracing::warn!(
                     rows = *limit,
-                    "{context}: read failure ({}), reading again with half the rows",
+                    "{context}: {}, reading again with half the rows",
                     body.message
                 );
                 *limit /= 2;
