@@ -20,9 +20,11 @@ homepage.workspace = true
 # that each backend's tests run with their own store:
 # `iam_leftovers_conformance` (a deleted principal or account leaves nothing
 # behind), `key_conformance` (the encryption-key commands and startup cases),
-# `metrics_conformance` (the metrics store keeps accounts apart) and
+# `metrics_conformance` (the metrics store keeps accounts apart),
 # `session_data_conformance` (a role session's data is read by its access
-# key). Production code never enables it.
+# key) and `update_window_conformance` (of capacity changes sent at the same
+# moment one applies, and a value equal to the stored one opens no UPDATING
+# window). Production code never enables it.
 test-util = []
 # Compiles the `snapshot_conformance` check that each backend's tests run
 # against a real database. Production builds do not compile it.
