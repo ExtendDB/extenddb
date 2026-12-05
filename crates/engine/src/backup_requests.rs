@@ -21,6 +21,7 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::BackupSummary;
+use extenddb_core::validation::table_name_length::table_name_bounds;
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::TimeBounds;
 use extenddb_storage::error::StorageError;
@@ -85,13 +86,6 @@ pub(crate) fn required_str<'a>(
              failed to satisfy constraint: Member must not be null"
         ))
     })
-}
-
-/// The length bounds for a `TableName` member: the deployment's, which
-/// default to the model's 3 to 255. `CreateTable` takes the same bounds, so a
-/// table the deployment could create can be backed up and listed.
-fn table_name_bounds(limits: &LimitsConfig) -> (usize, usize) {
-    (limits.min_table_name_length, limits.max_table_name_length)
 }
 
 /// The `TableName` of `CreateBackup` and `ListBackups`, which the service
