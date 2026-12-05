@@ -341,7 +341,6 @@ def test_a_complete_deep_body_reaches_authentication(
     # MissingAuthenticationTokenException, and badly signed
     # InvalidSignatureException (2 of 2 sends each, us-east-1, 2026-11-19 for
     # the first four rows, and for the rest the dates LOOSE_LEAVES gives).
-    # ExtendDB's type for the first is MissingAuthenticationToken (#1075).
     body = _raw_put_body(table, "unauthenticated", wrappers, leaf) + tail
     resp = _unauthenticated_put(dynamodb_client, endpoint_url, body, signing)
     assert resp.status_code == 400, resp.text
