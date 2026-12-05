@@ -194,6 +194,10 @@ keyspace_prefix = "extenddb"
 replication_factor = 1           # From --replication-factor (default 1)
 datacenter = "datacenter1"       # From --datacenter (default datacenter1)
 max_connections = 10
+
+# Optional. Without this section the server connects in plaintext.
+[storage.cassandra.tls]
+ca_path = "/etc/extenddb/cassandra-ca.pem"
 ```
 
 Fields:
@@ -222,16 +226,19 @@ Fields:
   with `Unrecognized strategy option {datacenter1} ... for keyspace
   extenddb_catalog` until you pass `--datacenter dc1`.
 - `max_connections` — maximum connections per host.
+- `[storage.cassandra.tls]` — TLS to the nodes; see
+  [Connection encryption](#connection-encryption). Without the section the
+  server connects in plaintext.
 
 Edit these values in `extenddb.toml` after `init`. Unlike the PostgreSQL and
 MongoDB backends, the Cassandra backend has no single connection-string field;
 set `contact_points` and the other fields directly in the config section above.
 
-> **Connections are not encrypted.** The Cassandra backend connects over plain
-> TCP — the driver is built without TLS — so credentials and item data cross the
-> network in clear text. Run ExtendDB and Cassandra on a trusted network (for
-> example a private subnet or an encrypted overlay); do not send Cassandra
-> traffic across an untrusted network.
+> **Connections are plaintext unless `[storage.cassandra.tls]` is set.** Without
+> the section, the role's password and item data cross the network in clear
+> text. On any network that is not private to ExtendDB and Cassandra, configure
+> the nodes for TLS and set the section as
+> [Connection encryption](#connection-encryption) describes.
 
 ## Starting the Server
 
@@ -428,11 +435,65 @@ nothing, since that authorizer grants everything.
 
 ### Connection encryption
 
-The Cassandra backend connects over plain TCP; the driver is compiled without
-TLS, so credentials and item data travel in clear text. There is no config
-option to enable encryption today. Deploy ExtendDB and the Cassandra cluster on
-a trusted, isolated network, and do not route Cassandra traffic over an
-untrusted network.
+Without `[storage.cassandra.tls]` the server connects over plain TCP, and the
+role's password and item data travel in clear text. With the section, `serve`
+and `init` connect over TLS:
+
+```toml
+[storage.cassandra.tls]
+# enabled = true                 # false keeps the section and connects in plaintext
+ca_path = "/etc/extenddb/cassandra-ca.pem"
+# server_name = "cassandra.example.internal"
+# client_cert_path = "/etc/extenddb/cassandra-client.pem"
+# client_key_path = "/etc/extenddb/cassandra-client-key.pem"
+```
+
+- `enabled` is `true` when the section is present. `enabled = false` keeps the
+  section in the file and connects in plaintext.
+- `ca_path` is a PEM bundle of the certificate authorities that signed the node
+  certificates. Without it, the server checks the node certificates against the
+  platform's root certificates, which works when the cluster's CA is installed
+  there.
+- `server_name` is the name every node certificate is checked against, a DNS
+  name or an IP address. Without it, the server uses the host of the first
+  contact point. The driver discovers the other nodes from the cluster and
+  connects to them by their addresses, and checks each of their certificates
+  against the same name, so the node certificates need a name they share:
+  issue them with the cluster's name in their Subject Alternative Names, and set
+  `server_name` to it when it is not the first contact point's host.
+- `client_cert_path` and `client_key_path` are a PEM client certificate and its
+  PKCS#8 private key, for nodes with `require_client_auth: true`. Set both or
+  neither. The key file must be readable by its owner only (`chmod 600`); the
+  server refuses to start when other users can read it.
+
+The server always checks the node certificate and the server name, and
+negotiates TLS 1.2 or 1.3. No setting turns a check off. Each key has an
+environment form, `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`
+([Environment Variable Overrides](manuals/05-admin-guide.md#environment-variable-overrides)
+in the admin guide).
+
+On the nodes, `client_encryption_options` in `cassandra.yaml` turns TLS on. With
+`optional: true` a node accepts both TLS and plaintext connections on its native
+transport port, which is how to move a running deployment: enable TLS on the
+nodes with `optional: true`, set the section on every server, restart them, then
+set `optional: false` on the nodes. Cassandra 4.1 reads PEM key material
+through `org.apache.cassandra.security.PEMBasedSslContextFactory`:
+
+```yaml
+client_encryption_options:
+  enabled: true
+  optional: false
+  keystore: /etc/cassandra/certs/node.pem        # PKCS#8 key, then the certificate chain
+  truststore: /etc/cassandra/certs/ca.pem        # required with require_client_auth
+  require_client_auth: false
+  ssl_context_factory:
+    class_name: org.apache.cassandra.security.PEMBasedSslContextFactory
+```
+
+The commands that connect through the connection string, `migrate`,
+`settings`, `verify` and `encryption-key`, carry no TLS settings and connect in
+plaintext at this release. Run them against a node with `optional: true`, or
+from a host that reaches a node over a private network.
 
 ### Known Limitations
 

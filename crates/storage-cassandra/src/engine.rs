@@ -467,9 +467,23 @@ where
         )))
         .build();
 
+    // The driver's error names neither a refused password nor a failed TLS
+    // handshake (a certificate another CA signed, or one for another name),
+    // so the hint covers both.
+    let tls_hint = match config.tls.as_ref().filter(|tls| tls.enabled) {
+        Some(tls) => format!(
+            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that \
+             ca_path signed their certificates, and that the certificates are for {}.",
+            match &tls.server_name {
+                Some(name) => format!("server_name {name:?}"),
+                None => "the host of the first contact point (server_name is not set)".to_owned(),
+            }
+        ),
+        None => String::new(),
+    };
     let check = format!(
         "Check that Cassandra is running and accessible at {:?}. \
-         If authentication is enabled, verify username/password are correct.",
+         If authentication is enabled, verify username/password are correct.{tls_hint}",
         config.contact_points
     );
     let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));

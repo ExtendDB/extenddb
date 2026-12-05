@@ -30,10 +30,13 @@ verify Cassandra availability after startup; use the orchestrator's readiness
 checks and Cassandra monitoring for that. `serve` exits if it cannot reach
 Cassandra when it starts.
 
-ExtendDB connects to Cassandra over plain TCP: the driver is built without
-TLS, so credentials and item data cross the network in clear text. Run the
-ExtendDB container and the Cassandra cluster on a private network, and do not
-route Cassandra traffic across an untrusted one.
+ExtendDB connects to Cassandra in plaintext unless `[storage.cassandra.tls]`
+is set in `extenddb.toml`, with the CA that signed the node certificates
+mounted into the container
+([Connection encryption](../docs/cassandra-setup.md#connection-encryption) in
+the setup guide). Without the section, the role's password and item data cross
+the network in clear text: run the ExtendDB container and the Cassandra cluster
+on a private network.
 
 ## Build locally
 
