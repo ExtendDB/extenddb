@@ -19,10 +19,12 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    building_refuses, effective_attribute_definitions, warm_throughput_record_for_create,
+    StoredCapacity, answer_status, building_refuses, capacity_change_in_window, changes_capacity,
+    effective_attribute_definitions, enters_updating, warm_throughput_record_for_create,
     warm_throughput_record_json,
 };
 
+use crate::sqlite_util::format_timestamp;
 use crate::store::SqliteEngine;
 
 /// Refuse a GSI Create, or a Delete of a GSI other than the one building, while
@@ -138,8 +140,19 @@ impl SqliteEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode \
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
+             provisioned_throughput, table_class, status_transition_at \
              FROM tables WHERE account_id = ? AND table_name = ?",
         )
         .bind(account_id)
@@ -151,8 +164,16 @@ impl SqliteEngine {
         // `stored_billing_mode` is read once here and threaded through every
         // billing check below, so the several readers of one row cannot
         // disagree. A NULL stored value means PROVISIONED.
-        let (status, table_id, ks_json, ad_json, stored_billing_mode) =
-            row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+        let (
+            status,
+            table_id,
+            ks_json,
+            ad_json,
+            stored_billing_mode,
+            stored_throughput,
+            stored_table_class,
+            stored_transition_at,
+        ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if status != "ACTIVE" {
             return Err(StorageError::TableNotActive(input.table_name.clone()));
         }
@@ -236,52 +257,53 @@ impl SqliteEngine {
             }
         }
 
+        let cur: serde_json::Value = stored_throughput
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let cur_rcu = cur
+            .get("ReadCapacityUnits")
+            .or_else(|| cur.get("read_capacity_units"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let cur_wcu = cur
+            .get("WriteCapacityUnits")
+            .or_else(|| cur.get("write_capacity_units"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+
         // No-op rejection: same PROVISIONED throughput.
         if matches!(input.billing_mode, Some(BillingMode::Provisioned))
             && let Some(ref pt) = input.provisioned_throughput
         {
-            let current: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT provisioned_throughput FROM tables \
-                 WHERE account_id = ? AND table_name = ?",
-            )
-            .bind(account_id)
-            .bind(&input.table_name)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-            if let Some(cur_pt) = current {
-                let is_prov = stored_billing_mode.as_deref() == Some("PROVISIONED")
-                    || stored_billing_mode.is_none();
-                let cur: serde_json::Value = cur_pt
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_else(|| serde_json::json!({}));
-                let cur_rcu = cur
-                    .get("ReadCapacityUnits")
-                    .or_else(|| cur.get("read_capacity_units"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-                let cur_wcu = cur
-                    .get("WriteCapacityUnits")
-                    .or_else(|| cur.get("write_capacity_units"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-                if is_prov
-                    && cur_rcu == pt.read_capacity_units
-                    && cur_wcu == pt.write_capacity_units
-                {
-                    return Err(StorageError::NoOpUpdate(format!(
-                        "The provisioned throughput for the table will not change. \
-                         The requested value equals the current value. \
-                         Current ReadCapacityUnits provisioned for the table: {cur_rcu}. \
-                         Requested ReadCapacityUnits: {}. \
-                         Current WriteCapacityUnits provisioned for the table: {cur_wcu}. \
-                         Requested WriteCapacityUnits: {}.",
-                        pt.read_capacity_units, pt.write_capacity_units
-                    )));
-                }
+            let is_prov = stored_billing_mode.as_deref() == Some("PROVISIONED")
+                || stored_billing_mode.is_none();
+            if is_prov && cur_rcu == pt.read_capacity_units && cur_wcu == pt.write_capacity_units {
+                return Err(StorageError::NoOpUpdate(format!(
+                    "The provisioned throughput for the table will not change. \
+                     The requested value equals the current value. \
+                     Current ReadCapacityUnits provisioned for the table: {cur_rcu}. \
+                     Requested ReadCapacityUnits: {}. \
+                     Current WriteCapacityUnits provisioned for the table: {cur_wcu}. \
+                     Requested WriteCapacityUnits: {}.",
+                    pt.read_capacity_units, pt.write_capacity_units
+                )));
             }
         }
+
+        // Decided under the write lock, so of capacity changes sent at the
+        // same moment the first opens the window and the others are refused.
+        let stored = StoredCapacity {
+            pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            units: (cur_rcu, cur_wcu),
+            table_class: stored_table_class.as_deref(),
+        };
+        let in_window = crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?
+            .is_some_and(|at| at > time::OffsetDateTime::now_utc());
+        if in_window && changes_capacity(&input, &stored) {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        let opens_window = enters_updating(&input, &stored);
 
         // The stream change is decided before any other column is written, so a
         // refused one writes nothing else. A disable of an already disabled
@@ -714,6 +736,23 @@ impl SqliteEngine {
             ));
         }
 
+        if opens_window {
+            let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
+            if delay_secs > 0.0 {
+                let at = format_timestamp(
+                    time::OffsetDateTime::now_utc() + time::Duration::seconds_f64(delay_secs),
+                );
+                update_col(
+                    &mut tx,
+                    account_id,
+                    &input.table_name,
+                    "status_transition_at",
+                    &at,
+                )
+                .await?;
+            }
+        }
+
         tx.commit()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -870,8 +909,11 @@ impl SqliteEngine {
             }
         }
 
-        self.build_table_description(account_id, &input.table_name)
-            .await
+        let mut desc = self
+            .build_table_description(account_id, &input.table_name)
+            .await?;
+        answer_status(&mut desc, opens_window);
+        Ok(desc)
     }
 
     /// Create a vector index's data table and populate it, then mark it ready.
