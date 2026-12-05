@@ -248,10 +248,7 @@ mod tests {
             let valid = gsi_billing(json!([key("g", "HASH")]), &["pk", "g"]);
             assert!(answer(&valid).contains(gsi_sentence), "{}", answer(&valid));
             // Beside a repeated name.
-            let repeated = gsi_billing(
-                json!([key("g", "HASH"), key("g", "HASH")]),
-                &["pk", "g"],
-            );
+            let repeated = gsi_billing(json!([key("g", "HASH"), key("g", "HASH")]), &["pk", "g"]);
             assert!(
                 answer(&repeated).contains(gsi_sentence),
                 "{}",
@@ -266,7 +263,11 @@ mod tests {
             );
             // Beside an unused definition.
             let unused = gsi_billing(json!([key("g", "HASH")]), &["pk", "g", "extra"]);
-            assert!(answer(&unused).contains(gsi_sentence), "{}", answer(&unused));
+            assert!(
+                answer(&unused).contains(gsi_sentence),
+                "{}",
+                answer(&unused)
+            );
             // A table throughput on a PAY_PER_REQUEST table: valid keys, a
             // key with no definition, an unused definition.
             let table_sentence = "Neither ReadCapacityUnits";
