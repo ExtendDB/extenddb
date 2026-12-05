@@ -114,9 +114,20 @@ allocator (Option 2).
   | `INSERT` | glibc malloc | 14,613, 6,616\*, 14,058 | 297, 319\*, 287 |
   | `INSERT` | mimalloc | 14,909, 14,595, 15,134 | 259, 263, 253 |
 
-  Server CPU for each request fell by about 12% for both operations.
-  Throughput rose by about 2% to 4%, which is close to the variation between
-  measurements. With mimalloc, `libc.so.6` took 5% of the server's samples.
+  On this host, server CPU for each request fell by about 12% for both
+  operations. Two reviewers of this change repeated the measurement on other
+  hosts, at 32 requests in flight, and measured a smaller fall for `PutItem`:
+
+  | Host | `PutItem` | `INSERT` |
+  |---|---|---|
+  | This ADR (table above) | 12% | 12% |
+  | Review, 16 CPUs, under other load, the same load generator | 6% | 12% |
+  | Review, another client | 6% to 7% | 9% to 11% |
+
+  So the fall is 6% to 12%, depending on the operation and the host.
+  Throughput on this host rose by about 2% to 4%, which is close to the
+  variation between measurements. With mimalloc, `libc.so.6` took 5% of the
+  server's samples.
 - Resident memory did not go in one direction, so this ADR makes no claim
   about it. `VmHWM` at the end of each measurement, with the number of inserts
   that its eight steps completed, to the nearest thousand:
@@ -131,7 +142,10 @@ allocator (Option 2).
   100.5 MB with glibc malloc and at 121.0 to 126.5 MB with mimalloc. After
   about 500,000 inserts, it ended at 231.2 MB with glibc malloc and at
   221.5 MB with mimalloc. In the two sets of figures, memory with mimalloc was
-  higher in some runs and lower in one.
+  higher in some runs and lower in one. Two later sets from the reviews agree
+  with that. One had higher peak memory with mimalloc in two pairs of runs and
+  lower in one. The other, with another client, had it higher in all three
+  pairs: about 126 to 132 MB against 98 to 101 MB.
 - The `mimalloc` crate (0.1.52, which builds mimalloc v3) compiles its C
   sources with the `cc` crate. The workspace already builds C through `cc` for
   `aws-lc-sys`. The crate's `secure` feature (guard pages, encoded free lists)
@@ -154,11 +168,17 @@ allocator (Option 2).
   turns the feature on by default. That decision needs measurements from more
   workloads (read-heavy, Scan, the other backends), of resident memory in long
   runs, and of a musl build.
+- In runs of a minute or two, peak resident memory was higher with mimalloc
+  more often than not: in all three pairs of this ADR and in most pairs of
+  the reviews, by about 25 to 115 MiB. It was lower in two pairs of the
+  reviews. A deployment that sizes its memory closely should expect the
+  higher figure until it has measured its own workload.
 - `MALLOC_ARENA_MAX` is a setting of glibc malloc. The backup and restore
-  manual and the deployment guide describe it for hosts that run backups and
-  restores, and their memory figures are for the system allocator. In a build
-  with the feature, Rust allocations do not go through glibc malloc, so the
-  variable does not bound them.
+  manual, the deployment guide and the admin guide (the `max_concurrent_jobs`
+  row) describe it for hosts that run backups and restores, and their memory
+  figures are for the system allocator. In a build with the feature, Rust
+  allocations do not go through glibc malloc, so the variable does not bound
+  them.
 - The feature adds a C dependency to builds that turn it on.
 - Reverting is a one-line change to the feature set.
 
