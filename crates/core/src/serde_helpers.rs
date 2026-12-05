@@ -469,9 +469,10 @@ mod tests {
     /// Two faults in one map, the members of `first` written ahead of those
     /// of `second` and after them, and the refusal `ExtendDB` gives for the
     /// member the service named in both orders (measured 2026-11-12 and
-    /// 2026-11-19). The map's own order is name order in this crate's tests,
-    /// and the order written in a build with serde_json's `preserve_order`
-    /// feature.
+    /// 2026-11-19). The map's own order is name order when this crate's tests
+    /// build alone, as in `cargo test -p extenddb-core`, and the order written
+    /// in a build with serde_json's `preserve_order` feature, such as
+    /// `cargo test --workspace`.
     #[test]
     fn two_faults_in_one_map_are_refused_as_the_service_refuses_them() {
         let empty_value = |key: &str| {

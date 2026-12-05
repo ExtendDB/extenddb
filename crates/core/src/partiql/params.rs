@@ -41,8 +41,8 @@
 //! the order the parsed JSON object holds them. That is the request's order
 //! in every build that includes the server, whose crate turns on
 //! serde_json's `preserve_order` feature, and name order in a build without
-//! it, such as this crate's own tests. The second pass visits them in the
-//! order the service checks them, the order a Java `HashMap` of the map
+//! it, such as `cargo test -p extenddb-core`. The second pass visits them in
+//! the order the service checks them, the order a Java `HashMap` of the map
 //! yields them, and the members of one bucket in the order of the first pass
 //! (see [`crate::map_order::hash_map_order`]; measured 2026-11-12 and
 //! 2026-11-19).
