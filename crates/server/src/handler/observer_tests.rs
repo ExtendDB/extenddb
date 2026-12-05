@@ -294,12 +294,12 @@ async fn authorization_and_point_in_time_recovery_refusals_are_recorded_with_the
         (
             "GetItem",
             json!({"TableName": "arn:aws:dynamodb:us-east-1:111122223333:table/t01", "Key": {"pk": {"S": "1"}}}),
-            Some("AccessDeniedException"),
+            "AccessDeniedException",
         ),
         (
             "UpdateContinuousBackups",
             json!({"TableName": "t01", "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}}),
-            None,
+            "ContinuousBackupsUnavailableException",
         ),
     ];
     for (i, (operation, body, error_type)) in rows.iter().enumerate() {
@@ -308,10 +308,7 @@ async fn authorization_and_point_in_time_recovery_refusals_are_recorded_with_the
         let records = observer.records();
         assert_eq!(records.len(), i + 1, "{operation}");
         let r = &records[i];
-        assert!(r.error_type.is_some(), "{operation} is a refusal");
-        if let Some(error_type) = error_type {
-            assert_eq!(r.error_type.as_deref(), Some(*error_type));
-        }
+        assert_eq!(r.error_type.as_deref(), Some(*error_type), "{operation}");
         assert_eq!(
             r.account_id.as_deref(),
             Some(account_id.as_str()),

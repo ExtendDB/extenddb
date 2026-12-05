@@ -25,22 +25,21 @@ use super::throttle_wire_tests::{build_state_with, create_table};
 use crate::AppState;
 use crate::extensions::{RequestObserver, RequestRecord};
 
-/// Records every call. With `panic_on_abandon` it then panics on the record
-/// of an abandoned request (status 0), which the server reports from a drop,
-/// and with `panic_on_operation` on every record of that operation.
+/// Records every call, then panics when `panic_if` holds for the record.
 #[derive(Default)]
 struct Recording {
     records: Mutex<Vec<RequestRecord>>,
-    panic_on_abandon: bool,
-    panic_on_operation: Option<&'static str>,
+    panic_if: Option<PanicIf>,
 }
+
+/// The records a [`Recording`] panics on.
+type PanicIf = fn(&RequestRecord) -> bool;
 
 impl RequestObserver for Recording {
     fn on_response(&self, record: RequestRecord) {
-        let abandoned = record.status == 0;
-        let named = self.panic_on_operation == Some(record.operation.as_str());
+        let panics = self.panic_if.is_some_and(|test| test(&record));
         self.records.lock().unwrap().push(record);
-        if (abandoned && self.panic_on_abandon) || named {
+        if panics {
             panic!("observer panic");
         }
     }
@@ -162,7 +161,7 @@ async fn serve(
     observer: Option<Arc<Recording>>,
     auth_delay_ms: u64,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    start(fixture(observer, auth_delay_ms).await, extensions, |_| {}).await
+    start(fixture(observer, auth_delay_ms).await, extensions).await
 }
 
 /// The fixture state with the stub authentication and `observer`.
@@ -182,18 +181,16 @@ async fn fixture(observer: Option<Arc<Recording>>, auth_delay_ms: u64) -> Arc<Ap
     state
 }
 
-/// Bind `127.0.0.1:0` and spawn `start_server` with `state`, changed by
-/// `tune`, and the given extension routers. `start_server` runs until a
-/// signal, so the caller aborts the returned task.
+/// Bind `127.0.0.1:0` and spawn `start_server` with `state` and the given
+/// extension routers. `start_server` runs until a signal, so the caller
+/// aborts the returned task.
 async fn start(
     state: Arc<AppState>,
     extensions: Vec<(String, Router)>,
-    tune: impl FnOnce(&mut AppState),
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let mut state = Arc::try_unwrap(state)
+    let state = Arc::try_unwrap(state)
         .ok()
         .expect("the fixture holds the only reference");
-    tune(&mut state);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let task = tokio::spawn(async move {
@@ -323,13 +320,14 @@ async fn built_in_routes_answer_the_same_with_an_extension_mounted() {
 
 /// A client that goes away mid-request is recorded once with status 0, and
 /// the server answers the next request. In the second row the observer
-/// panics on that record, inside the guard's `Drop`: the panic ends only the
-/// abandoned connection's task.
+/// panics on that record, which the server reports from the guard's `Drop`,
+/// and the server goes on serving.
 #[tokio::test]
 async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero() {
-    for panic_on_abandon in [false, true] {
+    let rows: [Option<PanicIf>; 2] = [None, Some(|r| r.status == 0)];
+    for panic_if in rows {
         let observer = Arc::new(Recording {
-            panic_on_abandon,
+            panic_if,
             ..Recording::default()
         });
         let (addr, task) = serve(Vec::new(), Some(observer.clone()), 400).await;
@@ -349,7 +347,7 @@ async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero()
         assert_eq!(records[0].account_id, None);
 
         let next = raw(addr, &list).await;
-        assert_eq!(next.status, 200, "panic_on_abandon {panic_on_abandon}");
+        assert_eq!(next.status, 200, "observer panics: {}", panic_if.is_some());
         assert_eq!(observer.records.lock().unwrap().len(), 2);
 
         task.abort();
@@ -363,12 +361,12 @@ async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero()
 #[tokio::test]
 async fn a_panicking_observer_does_not_make_the_client_repeat_an_applied_write() {
     let observer = Arc::new(Recording {
-        panic_on_operation: Some("UpdateItem"),
+        panic_if: Some(|r| r.operation == "UpdateItem"),
         ..Recording::default()
     });
     let state = fixture(Some(observer.clone()), 0).await;
     create_table(&state, "counter", json!({"BillingMode": "PAY_PER_REQUEST"})).await;
-    let (addr, task) = start(state, Vec::new(), |_| {}).await;
+    let (addr, task) = start(state, Vec::new()).await;
 
     let add = post_req(
         "/",
@@ -408,7 +406,7 @@ async fn a_panicking_observer_does_not_make_the_client_repeat_an_applied_write()
 async fn an_extension_route_answers_service_unavailable_while_the_registration_is_lost() {
     let state = fixture(None, 0).await;
     let admission = state.admission.clone();
-    let (addr, task) = start(state, vec![("/_probe".to_owned(), probe_router())], |_| {}).await;
+    let (addr, task) = start(state, vec![("/_probe".to_owned(), probe_router())]).await;
     assert_eq!(raw(addr, &get_req("/_probe")).await.status, 200);
 
     admission.refuse();
@@ -423,11 +421,11 @@ async fn an_extension_route_answers_service_unavailable_while_the_registration_i
 /// the request body timeout passes, as on the built-in routes.
 #[tokio::test]
 async fn a_stalled_body_on_an_extension_route_ends_at_the_body_timeout() {
-    let state = fixture(None, 0).await;
-    let (addr, task) = start(state, vec![("/_probe".to_owned(), probe_router())], |s| {
-        s.request_timeout = std::time::Duration::from_millis(300);
-    })
-    .await;
+    let mut state = fixture(None, 0).await;
+    Arc::get_mut(&mut state)
+        .expect("the fixture holds the only reference")
+        .request_timeout = std::time::Duration::from_millis(300);
+    let (addr, task) = start(state, vec![("/_probe".to_owned(), probe_router())]).await;
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(
         b"POST /_probe/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 10\r\n\r\nabc",
