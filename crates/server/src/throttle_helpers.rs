@@ -127,12 +127,11 @@ pub(crate) fn extract_partition_value(input: &Value, operation: &str) -> Option<
 /// write operation; a hot partition key on an on-demand table gives
 /// `ThrottlingException` with `Table{Read|Write}KeyRangeThroughputExceeded`
 /// on a write and on a `GetItem`, `BatchGetItem` or `TransactGetItems` read
-/// (the reads measured 2026-12-05), and no reasons list on a `Query`. A
-/// `Query` or `Scan` names no key, so the server never checks one against a
-/// key's bucket and never sends it this body. The `OnDemandThroughput` caps
-/// are not enforced (a capped table has the default ceilings), so the caps
-/// body the service sends is not produced here. A hot key on a provisioned
-/// table was captured once on 2026-10-20 (a `BatchWriteItem`):
+/// (the reads measured 2026-12-05), and no reasons list on a `Query`. The
+/// server reads a key only from the `Key` or `Item` of `GetItem`, `PutItem`,
+/// `UpdateItem` and `DeleteItem`. It never checks a `Query` or `Scan` against
+/// a key's bucket, so a hot-key `Query` is not refused here. A hot key on a
+/// provisioned table was captured once on 2026-10-20 (a `BatchWriteItem`):
 /// the provisioned class, the table message and
 /// `TableWriteKeyRangeThroughputExceeded`; the read form follows the
 /// documented grammar. Documented in the API Reference (ThrottlingReason,
