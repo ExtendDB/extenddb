@@ -1,0 +1,275 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A single-item write that lands between a transaction's PREPARE read and
+//! its marker (#578).
+//!
+//! PREPARE reads the item, evaluates the member's condition and computes its
+//! post-image, then plants its marker with a lightweight transaction. The
+//! marker's condition carries the version the read returned, so a
+//! `PutItem` or `DeleteItem` that commits in that gap makes the marker fail:
+//! a Put or Update member reads the item again and evaluates its condition
+//! over what the key holds now, a Delete member cancels the transaction.
+//! Each case holds a one-member transaction in that gap with the
+//! `before_prepare_marker` hook, lands one single-item write on the key, and
+//! compares the transaction's answer and the item afterwards with the
+//! expected ones, on a table without a sort key and on one with a sort key.
+//! A condition is never evaluated over an image a single-item write
+//! replaced, a single-item write is never lost, and a deleted item does not
+//! come back.
+
+use std::collections::HashMap;
+
+use crate::helpers::{TestTable, setup_engine};
+use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::types::{AttributeValue, Item, ReturnValuesOnConditionCheckFailure};
+use extenddb_storage::error::StorageError;
+use extenddb_storage::{DataEngine as _, TransactWriteOp};
+use extenddb_storage_cassandra::CassandraEngine;
+use extenddb_storage_cassandra::test_hooks;
+
+/// The single-item write that lands in the gap. The key holds `v = "a"`
+/// before it.
+#[derive(Clone, Copy, Debug)]
+enum WindowWrite {
+    /// `PutItem` of the item with `v = "b"`.
+    PutB,
+    /// `DeleteItem` of the key.
+    Delete,
+}
+
+/// The transaction's one member. A condition, where there is one, is
+/// `v = "a"`: true over the image the PREPARE read saw, false after the
+/// single-item write.
+#[derive(Clone, Copy, Debug)]
+enum Member {
+    /// `Update` with `SET x = :one`.
+    UpdateSetX { conditional: bool },
+    /// `Put` of the item with `v = "c"`.
+    PutC { conditional: bool },
+    /// `Delete`.
+    Delete { conditional: bool },
+}
+
+/// One interleaving: the transaction's answer (`Err` holds the cancellation
+/// reason code) and what the key holds after both writes.
+struct Case {
+    name: &'static str,
+    window: WindowWrite,
+    member: Member,
+    transaction: Result<(), &'static str>,
+    item_after: Option<&'static [(&'static str, &'static str)]>,
+}
+
+/// The cases. Attribute values are `S` unless the name is `x`, which is `N`.
+const CASES: &[Case] = &[
+    Case {
+        // The update runs over the put's image, not the one the read saw.
+        name: "put in the window, update",
+        window: WindowWrite::PutB,
+        member: Member::UpdateSetX { conditional: false },
+        transaction: Ok(()),
+        item_after: Some(&[("v", "b"), ("x", "1")]),
+    },
+    Case {
+        // The update runs over the absent key, as it does when the delete
+        // precedes the transaction: the item holds its action alone.
+        name: "delete in the window, update",
+        window: WindowWrite::Delete,
+        member: Member::UpdateSetX { conditional: false },
+        transaction: Ok(()),
+        item_after: Some(&[("x", "1")]),
+    },
+    Case {
+        name: "put in the window, conditional update",
+        window: WindowWrite::PutB,
+        member: Member::UpdateSetX { conditional: true },
+        transaction: Err("ConditionalCheckFailed"),
+        item_after: Some(&[("v", "b")]),
+    },
+    Case {
+        name: "put in the window, conditional put",
+        window: WindowWrite::PutB,
+        member: Member::PutC { conditional: true },
+        transaction: Err("ConditionalCheckFailed"),
+        item_after: Some(&[("v", "b")]),
+    },
+    Case {
+        // A Delete member does not read again: its marker fails and the
+        // transaction cancels, so the put is not deleted under a condition
+        // it does not meet.
+        name: "put in the window, conditional delete",
+        window: WindowWrite::PutB,
+        member: Member::Delete { conditional: true },
+        transaction: Err("TransactionConflict"),
+        item_after: Some(&[("v", "b")]),
+    },
+    Case {
+        // The condition is evaluated again over the absent key and fails:
+        // the deleted item does not come back under a condition the
+        // deleted image met.
+        name: "delete in the window, conditional put",
+        window: WindowWrite::Delete,
+        member: Member::PutC { conditional: true },
+        transaction: Err("ConditionalCheckFailed"),
+        item_after: None,
+    },
+    Case {
+        name: "delete in the window, conditional update",
+        window: WindowWrite::Delete,
+        member: Member::UpdateSetX { conditional: true },
+        transaction: Err("ConditionalCheckFailed"),
+        item_after: None,
+    },
+];
+
+/// The item `id` with `attributes`, on a table with a sort key (`sort = "r"`
+/// on every item) when `sort_key` is set.
+fn item(id: &str, sort_key: bool, attributes: &[(&str, &str)]) -> Item {
+    let mut item = crate::helpers::key(id, sort_key.then(|| AttributeValue::S("r".to_string())));
+    for (name, value) in attributes {
+        let value = if *name == "x" {
+            AttributeValue::N((*value).to_string())
+        } else {
+            AttributeValue::S((*value).to_string())
+        };
+        item.insert((*name).to_string(), value);
+    }
+    item
+}
+
+async fn put(engine: &CassandraEngine, table: &TestTable, item: Item) {
+    engine
+        .put_item(
+            &table.key_info,
+            item,
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .expect("put_item");
+}
+
+/// Run `member` on `key` as a one-member transaction.
+async fn transact(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    key: &Item,
+    member: Member,
+) -> Result<(), StorageError> {
+    let mut values = HashMap::new();
+    values.insert(":one".to_string(), AttributeValue::N("1".to_string()));
+    values.insert(":a".to_string(), AttributeValue::S("a".to_string()));
+    let maps = ExpressionMaps::new(HashMap::new(), values);
+    let actions = [UpdateAction::Set {
+        path: vec![PathElement::Attribute("x".to_string())],
+        value: Expr::Placeholder(":one".to_string()),
+    }];
+    let v_is_a = Expr::Compare {
+        left: Box::new(Expr::Path(vec![PathElement::Attribute("v".to_string())])),
+        op: CompareOp::Eq,
+        right: Box::new(Expr::Placeholder(":a".to_string())),
+    };
+    let condition = |conditional: bool| conditional.then_some(&v_is_a);
+    let mut put_item = key.clone();
+    put_item.insert("v".to_string(), AttributeValue::S("c".to_string()));
+    let op = match member {
+        Member::UpdateSetX { conditional } => TransactWriteOp::Update {
+            key_info: &table.key_info,
+            key,
+            actions: &actions,
+            condition: condition(conditional),
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        },
+        Member::PutC { conditional } => TransactWriteOp::Put {
+            key_info: &table.key_info,
+            item: &put_item,
+            condition: condition(conditional),
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        },
+        Member::Delete { conditional } => TransactWriteOp::Delete {
+            key_info: &table.key_info,
+            key,
+            condition: condition(conditional),
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        },
+    };
+    engine.transact_write_items(&[op], None).await
+}
+
+/// Run every case on a table with or without a sort key; the failures, one
+/// line per case.
+async fn run_cases(engine: &CassandraEngine, sort_key: bool) -> Vec<String> {
+    let table = TestTable::new(engine, "PrepareWindow", sort_key).await;
+    let account_id = table.key_info.account_id.clone();
+    let mut failures = Vec::new();
+
+    for (n, case) in CASES.iter().enumerate() {
+        let id = format!("k{n}");
+        let key = item(&id, sort_key, &[]);
+        put(engine, &table, item(&id, sort_key, &[("v", "a")])).await;
+
+        let pause = test_hooks::pause_before_prepare_marker(&account_id);
+        let window = async {
+            pause.reached().await;
+            match case.window {
+                WindowWrite::PutB => put(engine, &table, item(&id, sort_key, &[("v", "b")])).await,
+                WindowWrite::Delete => {
+                    engine
+                        .delete_item(
+                            &table.key_info,
+                            &key,
+                            false,
+                            None,
+                            &ExpressionMaps::default(),
+                            None,
+                        )
+                        .await
+                        .expect("delete_item");
+                }
+            }
+            pause.release();
+        };
+        let (result, ()) = tokio::join!(transact(engine, &table, &key, case.member), window);
+
+        let answer = match &result {
+            Ok(()) => Ok(()),
+            Err(StorageError::TransactionCanceled(reasons)) => Err(reasons[0].code.as_str()),
+            Err(other) => panic!("{}: the transaction answered {other:?}", case.name),
+        };
+        let after = engine
+            .get_item(&table.key_info, &key)
+            .await
+            .expect("get_item");
+        let expected_after = case
+            .item_after
+            .map(|attributes| item(&id, sort_key, attributes));
+        if answer != case.transaction || after != expected_after {
+            failures.push(format!(
+                "{} (sort key: {sort_key}): the transaction answered {answer:?}, expected {:?}; \
+                 the key holds {after:?}, expected {expected_after:?}",
+                case.name, case.transaction
+            ));
+        }
+    }
+    failures
+}
+
+#[tokio::test]
+async fn a_single_item_write_in_the_prepare_window_is_seen_by_the_transaction() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let mut failures = run_cases(&engine, false).await;
+    failures.extend(run_cases(&engine, true).await);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
