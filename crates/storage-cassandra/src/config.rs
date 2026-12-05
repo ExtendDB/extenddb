@@ -124,6 +124,22 @@ impl Default for CassandraTlsConfig {
     }
 }
 
+impl CassandraTlsConfig {
+    /// The keys other than `enabled` that are set, with their values, in
+    /// the order the section declares them: the connection string's query
+    /// and the section `init` writes carry these.
+    pub(crate) fn set_keys(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("ca_path", &self.ca_path),
+            ("server_name", &self.server_name),
+            ("client_cert_path", &self.client_cert_path),
+            ("client_key_path", &self.client_key_path),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
+    }
+}
+
 fn default_keyspace_prefix() -> String {
     "extenddb".to_string()
 }
@@ -277,15 +293,8 @@ impl CassandraStorageConfig {
         let mut location = format!("{hosts}/{}", self.keyspace_prefix);
         if let Some(tls) = &self.tls {
             location.push_str(&format!("?tls={}", tls.enabled));
-            for (key, value) in [
-                ("ca_path", &tls.ca_path),
-                ("server_name", &tls.server_name),
-                ("client_cert_path", &tls.client_cert_path),
-                ("client_key_path", &tls.client_key_path),
-            ] {
-                if let Some(value) = value {
-                    location.push_str(&format!("&{key}={}", percent_encode(value)));
-                }
+            for (key, value) in tls.set_keys() {
+                location.push_str(&format!("&{key}={}", percent_encode(value)));
             }
         }
         location
