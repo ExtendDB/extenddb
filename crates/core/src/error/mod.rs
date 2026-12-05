@@ -40,13 +40,6 @@ pub const PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE: &str = "The level of configur
 /// (7,070 of 7,070, two Regions). No trailing period.
 pub const THROTTLING_EXCEPTION_MESSAGE: &str = "Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html";
 
-/// The `ThrottlingException` message the service sends when an on-demand
-/// table reaches the `OnDemandThroughput` caps set on it. Measured
-/// 2026-10-24 (100 of 100: 52 `Query` reads, 48 `BatchWriteItem` writes). No
-/// trailing period.
-pub const MAX_ON_DEMAND_THROUGHPUT_MESSAGE: &str =
-    "Throughput exceeds the maximum OnDemandThroughput configured on table or index";
-
 /// `RequestLimitExceeded` wording. The API Reference (PutItem Errors, read
 /// 2026-10-20) describes the error as throughput exceeding the account's
 /// quota and points at Support for an increase; the wire `message` field has
@@ -221,11 +214,12 @@ pub enum DynamoDbError {
     /// `com.amazon.coral.availability#` and the reasons list is rendered as
     /// `throttlingReasons` (lower t), both measured 2026-10-20 and
     /// 2026-10-24. The list is omitted when empty, which is what the service
-    /// sends for a hot-key read on an on-demand table (5,615 of 5,615).
+    /// sends for a hot-key `Query` on an on-demand table (5,615 of 5,615
+    /// `Query` refusals); a hot-key `GetItem` carries the list.
     #[error("{message}")]
     ThrottlingException {
         /// Human-readable message; [`THROTTLING_EXCEPTION_MESSAGE`] for a hot
-        /// key, [`MAX_ON_DEMAND_THROUGHPUT_MESSAGE`] at the table's caps.
+        /// key.
         message: String,
         /// One entry per throttled resource.
         reasons: Vec<ThrottlingReason>,
@@ -566,8 +560,9 @@ pub fn error_document(error: &DynamoDbError) -> serde_json::Value {
     // differs by error class: `ThrottlingReasons` on
     // ProvisionedThroughputExceededException and RequestLimitExceeded,
     // `throttlingReasons` on ThrottlingException (measured against the service
-    // 2026-10-20 and 2026-10-24). Omitted when the list is empty, which is what
-    // the service sends for a hot-key read on an on-demand table.
+    // 2026-10-20, 2026-10-24 and 2026-12-05). Omitted when the list is empty,
+    // which is what the service sends for a hot-key Query on an on-demand
+    // table.
     if let Some(reasons) = error.throttling_reasons()
         && !reasons.is_empty()
     {

@@ -13,8 +13,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use extenddb_auth::{AuthIdentity, AuthProvider};
 use extenddb_core::error::{
-    DynamoDbError, MAX_ON_DEMAND_THROUGHPUT_MESSAGE, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-    THROTTLING_EXCEPTION_MESSAGE,
+    DynamoDbError, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, THROTTLING_EXCEPTION_MESSAGE,
 };
 use serde_json::{Value, json};
 
@@ -266,10 +265,11 @@ async fn provisioned_read_throttle_names_the_read_reason() {
     );
 }
 
-/// A hot key on an on-demand table: the write carries `throttlingReasons`
-/// (lower t) in the availability namespace; the read carries no reasons list.
+/// A hot key on an on-demand table: the write and the read both carry
+/// `throttlingReasons` (lower t) in the availability namespace, naming the
+/// key range, as the service's GetItem refusals do (measured 2026-12-05).
 #[tokio::test]
-async fn on_demand_hot_key_write_names_the_key_range_and_read_carries_no_reasons() {
+async fn on_demand_hot_key_names_the_key_range_on_a_write_and_a_read() {
     let (state, account_id) = build_state().await;
     let table = "hot-key";
     create_table(&state, table, json!({"BillingMode": "PAY_PER_REQUEST"})).await;
@@ -281,44 +281,41 @@ async fn on_demand_hot_key_write_names_the_key_range_and_read_carries_no_reasons
     state
         .throttle
         .consume_with_partition(&account_id, table, 1.0e9, 1.0e9, Some("k"));
-    let (status, body) = call(
-        &state,
-        "PutItem",
-        json!({"TableName": table, "Item": item(16)}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "__type": "com.amazon.coral.availability#ThrottlingException",
-            "message": THROTTLING_EXCEPTION_MESSAGE,
-            "throttlingReasons": [{
-                "reason": "TableWriteKeyRangeThroughputExceeded",
-                "resource": arn(&account_id, table),
-            }],
-        })
-    );
-    let (status, body) = call(
-        &state,
-        "GetItem",
-        json!({"TableName": table, "Key": {"pk": {"S": "k"}}}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "__type": "com.amazon.coral.availability#ThrottlingException",
-            "message": THROTTLING_EXCEPTION_MESSAGE,
-        })
-    );
+    for (operation, request, reason) in [
+        (
+            "PutItem",
+            json!({"TableName": table, "Item": item(16)}),
+            "TableWriteKeyRangeThroughputExceeded",
+        ),
+        (
+            "GetItem",
+            json!({"TableName": table, "Key": {"pk": {"S": "k"}}}),
+            "TableReadKeyRangeThroughputExceeded",
+        ),
+    ] {
+        let (status, body) = call(&state, operation, request).await;
+        assert_eq!(status, 400, "{operation}: {body}");
+        assert_eq!(
+            body,
+            json!({
+                "__type": "com.amazon.coral.availability#ThrottlingException",
+                "message": THROTTLING_EXCEPTION_MESSAGE,
+                "throttlingReasons": [{
+                    "reason": reason,
+                    "resource": arn(&account_id, table),
+                }],
+            }),
+            "{operation}"
+        );
+    }
 }
 
-/// An on-demand table created with `OnDemandThroughput` caps is sized by the
-/// caps and refuses with the caps message and limit.
+/// `OnDemandThroughput` caps are stored and described but not enforced, as
+/// on main: a table capped at one read and one write unit serves reads and
+/// writes past its caps on both registration paths (the CreateTable answer,
+/// and DescribeTable after the buckets are gone, as after a restart).
 #[tokio::test]
-async fn on_demand_caps_throttle_names_the_max_on_demand_limit() {
+async fn on_demand_caps_are_not_enforced() {
     let (state, account_id) = build_state().await;
     let table = "capped";
     create_table(
@@ -330,81 +327,25 @@ async fn on_demand_caps_throttle_names_the_max_on_demand_limit() {
         }),
     )
     .await;
-    state.throttle.consume(&account_id, table, 1.0e9, 1.0e9);
-    for (operation, body, reason) in [
-        (
-            "Query",
-            json!({
-                "TableName": table,
-                "KeyConditionExpression": "pk = :p",
-                "ExpressionAttributeValues": {":p": {"S": "k"}},
-            }),
-            "TableReadMaxOnDemandThroughputExceeded",
-        ),
-        (
-            "PutItem",
-            json!({"TableName": table, "Item": item(16)}),
-            "TableWriteMaxOnDemandThroughputExceeded",
-        ),
-    ] {
-        let (status, got) = call(&state, operation, body).await;
-        assert_eq!(status, 400, "{operation}: {got}");
-        assert_eq!(
-            got,
-            json!({
-                "__type": "com.amazon.coral.availability#ThrottlingException",
-                "message": MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-                "throttlingReasons": [{
-                    "reason": reason,
-                    "resource": arn(&account_id, table),
-                }],
-            }),
-            "{operation}"
-        );
+    for lazy in [false, true] {
+        if lazy {
+            state.throttle.remove_table(&account_id, table);
+        }
+        // Each write costs 2 units and each read 1, so caps of one unit
+        // would refuse the second write and the third read.
+        for _ in 0..4 {
+            for (operation, request) in [
+                ("PutItem", json!({"TableName": table, "Item": item(2000)})),
+                (
+                    "GetItem",
+                    json!({"TableName": table, "Key": {"pk": {"S": "k"}}, "ConsistentRead": true}),
+                ),
+            ] {
+                let (status, body) = call(&state, operation, request).await;
+                assert_eq!(status, 200, "{operation} lazy={lazy}: {body}");
+            }
+        }
     }
-}
-
-/// A table capped in one direction reports the caps body only for a refusal
-/// in that direction; the other direction is the default ceiling's body.
-#[tokio::test]
-async fn half_capped_table_reports_the_cap_for_its_direction_only() {
-    let (state, account_id) = build_state().await;
-    let table = "half-capped";
-    create_table(
-        &state,
-        table,
-        json!({
-            "BillingMode": "PAY_PER_REQUEST",
-            "OnDemandThroughput": {"MaxWriteRequestUnits": 1},
-        }),
-    )
-    .await;
-    // Drain the write cap of 1 and the default read ceiling of 12,000.
-    state.throttle.consume(&account_id, table, 1.0e9, 1.0e9);
-    let (status, body) = call(
-        &state,
-        "PutItem",
-        json!({"TableName": table, "Item": item(16)}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(body["message"], MAX_ON_DEMAND_THROUGHPUT_MESSAGE);
-    assert_eq!(
-        body["throttlingReasons"][0]["reason"],
-        "TableWriteMaxOnDemandThroughputExceeded"
-    );
-    let (status, body) = call(
-        &state,
-        "GetItem",
-        json!({"TableName": table, "Key": {"pk": {"S": "k"}}}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(body["message"], THROTTLING_EXCEPTION_MESSAGE);
-    assert_eq!(
-        body["throttlingReasons"][0]["reason"],
-        "TableReadAccountLimitExceeded"
-    );
 }
 
 /// The account bucket can refuse a request whose table the engine has never
