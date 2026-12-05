@@ -487,6 +487,21 @@ pub async fn handle_query(
         )?;
     }
 
+    // Refuse key values over the key size limits (hash 2048 bytes, all range
+    // values together 1024 bytes) before any storage read. Order measured
+    // 2026-10-23 with a 2049-byte hash value plus one other fault: a missing
+    // table, a wrong IndexName, ConsistentRead on a GSI, Limit 0, a key
+    // condition that misses the key schema, a wrong-typed key value (checked
+    // above), a FilterExpression syntax error and an unused expression value
+    // are all reported ahead of the size; an invalid ExclusiveStartKey is
+    // reported after it. KeyConditions is checked like the expression.
+    extenddb_core::validation::validate_query_key_sizes(
+        &key_condition,
+        &query_key_info.key_schema,
+        effective_maps,
+        &ctx.limits,
+    )?;
+
     // Validate ExclusiveStartKey matches the key schema
     if let Some(ref start_key) = input.exclusive_start_key {
         validate_query_exclusive_start_key(start_key, &key_info, index_info.as_ref())?;
@@ -504,8 +519,9 @@ pub async fn handle_query(
 
     // Select=ALL_ATTRIBUTES requires an ALL-projection GSI (shared with Scan).
     // The service reports it after every check above: the key condition,
-    // Select, empty key value, QueryFilter key and ExclusiveStartKey checks
-    // (measured 2026-10-23 and 2026-11-12).
+    // Select, empty key value, QueryFilter key, key size and ExclusiveStartKey
+    // checks (measured 2026-10-23 and 2026-11-12, and on a KEYS_ONLY GSI in
+    // us-east-1 on 2026-11-20).
     validate_query_select_index_support(input.select, index_info.as_ref())?;
 
     // Determine which key schema to use for LastEvaluatedKey extraction.
