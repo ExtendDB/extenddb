@@ -244,12 +244,12 @@ async fn each_disjunct(
 
 /// The key schema of what `stmt` reads or writes: the index's for a read of
 /// an index, the table's otherwise. `None` when the table is missing, when
-/// the index is missing or a vector index, so that the condition keys read
-/// from the key are absent.
+/// the index is missing, a vector index or a GSI whose backfill has started,
+/// so that the condition keys read from the key are absent.
 ///
 /// # Errors
 ///
-/// A failed read of the index other than a missing index.
+/// A failed read of the index other than a missing or backfilling index.
 async fn target_schema(
     ctx: &OperationContext,
     stmt: &Statement,
@@ -279,6 +279,7 @@ async fn target_schema(
     {
         Ok(info) => Ok(Some(info.key_schema)),
         Err(StorageError::IndexNotFound(_)) => Ok(None),
+        Err(e) if extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) => Ok(None),
         Err(e) => Err(storage_err_to_dynamo(e)),
     }
 }

@@ -377,6 +377,11 @@ async fn check_read(
                         "The table does not have the specified index".to_owned(),
                     ));
                 }
+                // A GSI whose backfill has started is refused per statement
+                // too, with the sentence `ExecuteStatement` gets.
+                Err(e) if extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) => {
+                    return untranslated(storage_err_to_dynamo(e));
+                }
                 Err(e) => return Err(storage_err_to_dynamo(e)),
             }
         }

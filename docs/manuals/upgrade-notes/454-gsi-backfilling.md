@@ -1,0 +1,5 @@
+### a GSI that `UpdateTable` adds reports `Backfilling` and refuses reads in both `CREATING` phases
+
+**What changed** (#454). While a GSI that `UpdateTable` added is `CREATING`, `DescribeTable` lists `Backfilling` on it: `false` before its backfill starts and `true` after. On MongoDB and Cassandra, a Query, Scan or PartiQL `SELECT` that names such an index now gets `ValidationException`. 1.1.0 served the part of the index that the build had written. On PostgreSQL and SQLite, the refusal changes once the backfill has started. 1.1.0 answered `The table does not have the specified index: <name>`, and the answer is now `Cannot read from backfilling global secondary index: <name>`. In a `BatchExecuteStatement`, a read of such an index gets the refusal as the error of that statement, and the other statements run.
+
+**Who is affected.** A client that reads a GSI before its `IndexStatus` is `ACTIVE` gets the refusal. Wait for `ACTIVE` before reading the index. A client that compares the description of a `CREATING` GSI member by member finds `Backfilling` added. No catalog migration or configuration change is required.
