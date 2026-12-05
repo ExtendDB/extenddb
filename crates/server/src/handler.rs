@@ -213,13 +213,7 @@ pub(crate) async fn handle_request(
                 (true, 1) => batch_throttle_events.keys().next().map(String::as_str),
                 _ => metric_table.as_deref(),
             };
-            record_error_metrics(
-                &state.metrics,
-                &e,
-                &account_id,
-                throttled_table,
-                &operation,
-            );
+            record_error_metrics(&state.metrics, &e, &account_id, throttled_table, &operation);
             // A throttle error from a batch is the engine's answer to a batch
             // whose every entry a backend throttled: its entries are throttle
             // events, as on a 200. A throttle that the backend reports on a
