@@ -243,8 +243,7 @@ pub(crate) async fn handle_request(
     state.metrics.record_segments(
         &account_id,
         &operation,
-        metric_table.as_deref(),
-        extenddb_core::metrics::LatencySegments {
+        &extenddb_core::metrics::LatencySegments {
             auth_us,
             authz_us,
             throttle_us,
@@ -347,7 +346,7 @@ async fn serve_request(
     // segment.
     let mut checked_search = None;
     if operation == "SearchVectors"
-        && crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id).is_ok()
+        && crate::table_name_gate::check_table_name_chars(operation, &input, &account_id).is_ok()
     {
         let check_start = std::time::Instant::now();
         match extenddb_engine::check_search_vectors_request(
@@ -360,36 +359,22 @@ async fn serve_request(
         {
             Ok(checked) => checked_search = Some(checked),
             Err(e) => {
+                // The response segment of `handle_request` records the
+                // failure as it records a dispatch error.
                 #[allow(clippy::cast_precision_loss)]
                 let dispatch_us = check_start.elapsed().as_micros() as f64;
-                let metric_table = metric_table_name(&operation, &input, &state.limits);
-                record_error_metrics(
-                    &state.metrics,
-                    &e,
-                    &account_id,
-                    metric_table.as_deref(),
-                    &operation,
-                );
-                let response_start = std::time::Instant::now();
-                let response = error_response(&e, &request_id);
-                #[allow(clippy::cast_precision_loss)]
-                let response_us = response_start.elapsed().as_micros() as f64;
-                #[allow(clippy::cast_precision_loss)]
-                let total_us = handler_start.elapsed().as_micros() as f64;
-                state.metrics.record_request_count(&account_id, &operation);
-                state.metrics.record_segments(
-                    &account_id,
-                    &operation,
-                    &extenddb_core::metrics::LatencySegments {
-                        auth_us,
-                        authz_us: 0.0,
-                        throttle_us: 0.0,
-                        dispatch_us,
-                        response_us,
-                        total_us,
-                    },
-                );
-                return response;
+                return Ok(Served {
+                    table_name: extract_table_name(&input),
+                    metric_table: metric_table_name(operation, &input, &state.limits),
+                    account_id,
+                    partition_value: None,
+                    batch_entries: None,
+                    dispatch_result: Err(e),
+                    auth_us,
+                    authz_us: 0.0,
+                    throttle_us: 0.0,
+                    dispatch_us,
+                });
             }
         }
     }
