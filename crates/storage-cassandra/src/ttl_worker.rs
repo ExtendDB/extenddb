@@ -827,6 +827,10 @@ async fn process_ttl_work_row(
     let account_keyspace = storage.account_keyspace(&key_info.account_id);
     let key: extenddb_core::types::Item = serde_json::from_str(&work.entry.key_data)
         .map_err(|error| StorageError::Internal(format!("Parse TTL work key: {error}")))?;
+    // The REMOVE record's number, taken below for pending work, counts as
+    // unstored until this call returns: the effects that store the record run
+    // later in this call.
+    let mut _stream_unstored = None;
 
     if work.state == TtlWorkState::Pending {
         let Some(current) = storage.get_item_quorum(key_info, &key).await? else {
@@ -871,15 +875,19 @@ async fn process_ttl_work_row(
             .and_then(|specification| {
                 if specification.stream_enabled {
                     specification.stream_view_type.map(|view_type| {
-                        let (sequence_number, created_at_ms) = storage
-                            .hlc
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .generate_with_created_at();
+                        let (identity, unstored) = crate::stream_util::take_sequence(
+                            &storage.hlc,
+                            &crate::stream_util::record_shard_id(
+                                &key_info.table_id,
+                                key_info,
+                                &current,
+                            ),
+                        );
+                        _stream_unstored = Some(unstored);
                         TtlStreamPlan {
-                            event_id: uuid::Uuid::new_v4().to_string(),
-                            sequence_number,
-                            created_at_ms,
+                            event_id: identity.event_id,
+                            sequence_number: identity.sequence_number,
+                            created_at_ms: identity.created_at_ms,
                             region: storage.region.clone(),
                             view_type,
                         }

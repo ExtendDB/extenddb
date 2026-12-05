@@ -1708,12 +1708,14 @@ impl CassandraEngine {
                     next_version,
                 )
                 .await?;
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    Some(item),
-                );
+                let (stream_stmt, _stream_unstored) = self
+                    .transact_stream_statement(
+                        key_info,
+                        stream.as_ref(),
+                        old_image.as_ref(),
+                        Some(item),
+                    )
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
@@ -1769,12 +1771,14 @@ impl CassandraEngine {
                     next_version,
                 )
                 .await?;
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    Some(&final_item),
-                );
+                let (stream_stmt, _stream_unstored) = self
+                    .transact_stream_statement(
+                        key_info,
+                        stream.as_ref(),
+                        old_image.as_ref(),
+                        Some(&final_item),
+                    )
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
@@ -1908,12 +1912,9 @@ impl CassandraEngine {
                 // builder then returns no statement and there are no index rows
                 // to remove, so a transacted delete of a missing item writes
                 // nothing more, as the single-item delete does.
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    None,
-                );
+                let (stream_stmt, _stream_unstored) = self
+                    .transact_stream_statement(key_info, stream.as_ref(), old_image.as_ref(), None)
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
@@ -2088,7 +2089,7 @@ impl CassandraEngine {
         stream: Option<&StreamCapture>,
         old_item: Option<&Item>,
         new_item: Option<&Item>,
-    ) -> Option<String> {
+    ) -> Option<(String, crate::stream_util::UnstoredSequence)> {
         let capture = stream?;
         crate::stream_util::stream_record_statement(
             &self.account_keyspace(&key_info.account_id),

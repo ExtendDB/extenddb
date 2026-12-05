@@ -642,18 +642,20 @@ impl CassandraEngine {
 
         // The LWT linearizes the insert. Persist every secondary effect and a
         // durable TTL reconciliation outbox entry in the following LOGGED BATCH.
-        let stream_stmt = stream.and_then(|cap| {
-            stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                None,
-                Some(&item),
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        });
+        let (stream_stmt, _stream_unstored) = stream
+            .and_then(|cap| {
+                stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    None,
+                    Some(&item),
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
         if indexes.is_empty() && stream_stmt.is_none() {
             return Ok(None);
         }

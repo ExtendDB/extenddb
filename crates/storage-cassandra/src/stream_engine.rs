@@ -123,6 +123,9 @@ impl StreamEngine for CassandraEngine {
             };
             let keyspace = self.account_keyspace_for(&account_id);
             let physical = physical_shard_id(&table.table_id, &shard_id);
+            // Taken before the records read starts: a number this server
+            // takes later is above it.
+            let read_limit = crate::stream_util::read_limit(&self.hlc, &physical);
 
             let shard_query = format!(
                 "SELECT table_id, starting_sequence_number, ending_sequence_number \
@@ -220,7 +223,8 @@ impl StreamEngine for CassandraEngine {
             // to the start are an earlier stream's and are skipped, and when no
             // row of the shard follows them the next iterator starts at the
             // shard's start. The rows past a closed shard's end are a later
-            // stream's.
+            // stream's. The rows from the read limit on wait for a later call:
+            // a write of this server can still store a record below them.
             let mut records: Vec<StreamRecord> = Vec::new();
             let mut skipped_to_start = false;
             for row in rows {
@@ -230,6 +234,9 @@ impl StreamEngine for CassandraEngine {
                 if sequence <= range.after {
                     skipped_to_start = true;
                     continue;
+                }
+                if sequence >= read_limit {
+                    break;
                 }
                 if range.until.as_ref().is_some_and(|until| sequence > *until) {
                     break;
