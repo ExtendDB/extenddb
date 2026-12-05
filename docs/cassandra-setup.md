@@ -226,7 +226,7 @@ Fields:
   with `Unrecognized strategy option {datacenter1} ... for keyspace
   extenddb_catalog` until you pass `--datacenter dc1`.
 - `max_connections` — maximum connections per host.
-- `[storage.cassandra.tls]` — TLS to the nodes; see
+- `[storage.cassandra.tls]`: TLS to the nodes; see
   [Connection encryption](#connection-encryption). Without the section the
   server connects in plaintext.
 
@@ -436,8 +436,9 @@ nothing, since that authorizer grants everything.
 ### Connection encryption
 
 Without `[storage.cassandra.tls]` the server connects over plain TCP, and the
-role's password and item data travel in clear text. With the section, `serve`
-and `init` connect over TLS:
+role's password and item data travel in clear text. With the section, `serve`,
+`init` and the other commands that connect to the nodes (`migrate`,
+`settings`, `verify`, `encryption-key`) connect over TLS:
 
 ```toml
 [storage.cassandra.tls]
@@ -462,15 +463,22 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
   issue them with the cluster's name in their Subject Alternative Names, and set
   `server_name` to it when it is not the first contact point's host.
 - `client_cert_path` and `client_key_path` are a PEM client certificate and its
-  PKCS#8 private key, for nodes with `require_client_auth: true`. Set both or
-  neither. The key file must be readable by its owner only (`chmod 600`); the
-  server refuses to start when other users can read it.
+  PEM private key (PKCS#8, PKCS#1 or SEC1), for nodes with
+  `require_client_auth: true`. Set both or neither. The server reads the key
+  file under the rule it applies to the KEK file. Root or the server's user owns
+  the file, and other users have no access. Its group has access only when root
+  owns the file and the group is the server's effective group: a Kubernetes
+  Secret volume with `fsGroup` gives the file that owner and group, as the
+  deployment guide's [Containerized](manuals/11-deployment-guide.md#containerized)
+  section describes for the KEK file. The server refuses to start with any
+  other key file, and the message names the fix.
 
 The server always checks the node certificate and the server name, and
 negotiates TLS 1.2 or 1.3. No setting turns a check off. Each key has an
 environment form, `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`
 ([Environment Variable Overrides](manuals/05-admin-guide.md#environment-variable-overrides)
-in the admin guide).
+in the admin guide). `init` reads its settings from the config file only, so
+the environment forms do not reach `init`.
 
 On the nodes, `client_encryption_options` in `cassandra.yaml` turns TLS on. With
 `optional: true` a node accepts both TLS and plaintext connections on its native
@@ -489,11 +497,6 @@ client_encryption_options:
   ssl_context_factory:
     class_name: org.apache.cassandra.security.PEMBasedSslContextFactory
 ```
-
-The commands that connect through the connection string, `migrate`,
-`settings`, `verify` and `encryption-key`, carry no TLS settings and connect in
-plaintext at this release. Run them against a node with `optional: true`, or
-from a host that reaches a node over a private network.
 
 ### Known Limitations
 

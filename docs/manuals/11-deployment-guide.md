@@ -216,7 +216,7 @@ extenddb init \
 
 - [ ] TLS is enabled by default. Verify it is not disabled in `extenddb.toml`
 - [ ] Replace the self-signed certificate with a CA-signed certificate
-- [ ] Encrypt the connection to the storage backend. For PostgreSQL, use `sslmode=require` or `sslmode=verify-full` in the connection string. The Cassandra backend cannot encrypt its connection — place ExtendDB and the Cassandra cluster on a trusted, isolated network instead
+- [ ] Encrypt the connection to the storage backend. For PostgreSQL, use `sslmode=require` or `sslmode=verify-full` in the connection string. For Cassandra, set `[storage.cassandra.tls]` ([Cassandra Connection Encryption](#cassandra-connection-encryption))
 
 ### Network
 
@@ -367,13 +367,12 @@ TCP. On a network that is not private to the servers and the cluster, turn on
 ca_path = "/etc/extenddb/cassandra-ca.pem"   # the CA that signed the node certificates
 # server_name = "cassandra.example.internal"  # default: the host of the first contact point
 # client_cert_path = "/etc/extenddb/cassandra-client.pem"       # for require_client_auth
-# client_key_path = "/etc/extenddb/cassandra-client-key.pem"    # owner-only mode
+# client_key_path = "/etc/extenddb/cassandra-client-key.pem"    # read under the KEK file's rule
 ```
 
 The node certificate and the server name are always checked, and TLS 1.2 is
 the lowest version. [Connection encryption](../cassandra-setup.md#connection-encryption)
-in the Cassandra setup guide has each key, the node side, and the commands that
-still connect in plaintext.
+in the Cassandra setup guide has each key and the node side.
 
 ### PostgreSQL Tuning
 
