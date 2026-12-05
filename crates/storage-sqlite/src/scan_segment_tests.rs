@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use extenddb_core::types::{AttributeValue, Item, TableKeyInfo, extract_key};
 use extenddb_storage::util::composite_pk_to_text;
-use extenddb_storage::{DataEngine, TableEngine};
+use extenddb_storage::{DataEngine, ReadOptions, TableEngine};
 use serde_json::json;
 
 use crate::restore_job_tests::{ACCOUNT, engine};
@@ -155,6 +155,7 @@ async fn segment_items(
                 Some(segment),
                 Some(total),
                 index,
+                ReadOptions::default(),
             )
             .await
             .expect("scan");

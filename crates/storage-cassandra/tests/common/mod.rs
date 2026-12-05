@@ -8,7 +8,7 @@
 use extenddb_core::types::{
     AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType, TableKeyInfo,
 };
-use extenddb_storage::TableEngine;
+use extenddb_storage::{ReadOptions, TableEngine};
 use extenddb_storage_cassandra::{
     CassandraCatalogStore, CassandraEngine, CassandraSession, CassandraStorageConfig,
 };
@@ -1212,6 +1212,7 @@ pub async fn scan_all(
                 segment.map(|(s, _)| s),
                 segment.map(|(_, t)| t),
                 None,
+                ReadOptions::default(),
             )
             .await
             .expect("scan");

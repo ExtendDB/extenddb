@@ -19,7 +19,7 @@ use extenddb_core::types::{
     ScalarAttributeType,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine as _, MetadataEngine as _};
+use extenddb_storage::{DataEngine as _, MetadataEngine as _, ReadOptions};
 use extenddb_storage_cassandra::test_hooks;
 
 /// The windows of the 20 sleeps of a call that loses all 21 attempts.
@@ -203,7 +203,7 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
     let account_id = account.key_info.account_id.clone();
     let held = isolated
         .engine
-        .get_item(&account.key_info, &key())
+        .get_item(&account.key_info, &key(), ReadOptions::default())
         .await
         .expect("get_item")
         .expect("the item");
