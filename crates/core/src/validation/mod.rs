@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 mod key_size;
 pub mod number;
+pub mod provisioned_limits;
 pub mod restorable_item;
 pub mod vector_item;
 pub mod warm_throughput;

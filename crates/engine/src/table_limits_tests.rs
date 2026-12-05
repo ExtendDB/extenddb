@@ -1,0 +1,356 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `CreateTable` and `UpdateTable` through their handlers, on an account with
+//! a quota of 3 tables, per-table maxima of 100 and account maxima of 150.
+//! The rows run in order, each on the tables that the rows above it created.
+//! `provisioned_limits_tests.rs` pins the sentences against the measured ones.
+
+use std::sync::Arc;
+
+use extenddb_core::limits::LimitsConfig;
+use extenddb_storage_sqlite::SqliteEngine;
+use serde_json::{Value, json};
+
+use crate::OperationContext;
+use crate::create_table::handle_create_table;
+use crate::update_table::handle_update_table;
+
+const GUIDE: &str = "Refer to the Amazon DynamoDB Developer Guide for current limits and how \
+                     to request higher limits.";
+
+/// A request to one of the two handlers.
+enum Op {
+    Create(Value),
+    Update(Value),
+}
+
+fn throughput(read: i64, write: i64) -> Value {
+    json!({ "ReadCapacityUnits": read, "WriteCapacityUnits": write })
+}
+
+/// A `CreateTable` request for a provisioned table keyed on `pk`.
+fn provisioned(name: &str, read: i64, write: i64) -> Value {
+    json!({
+        "TableName": name,
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+        "ProvisionedThroughput": throughput(read, write),
+    })
+}
+
+fn create(name: &str, read: i64, write: i64) -> Op {
+    Op::Create(provisioned(name, read, write))
+}
+
+/// The index `gix` on the attribute `g`, at `read` and 1 write units.
+fn gix(read: i64) -> Value {
+    json!({
+        "IndexName": "gix",
+        "KeySchema": [{ "AttributeName": "g", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" },
+        "ProvisionedThroughput": throughput(read, 1),
+    })
+}
+
+/// A table at `read` and 1 write units with the index [`gix`] at
+/// `index_read`.
+fn create_with_index(name: &str, read: i64, index_read: i64) -> Op {
+    let mut request = provisioned(name, read, 1);
+    let definitions = request["AttributeDefinitions"]
+        .as_array_mut()
+        .expect("a list");
+    definitions.push(json!({ "AttributeName": "g", "AttributeType": "S" }));
+    request["GlobalSecondaryIndexes"] = json!([gix(index_read)]);
+    Op::Create(request)
+}
+
+fn on_demand(name: &str) -> Op {
+    Op::Create(json!({
+        "TableName": name,
+        "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+        "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+        "BillingMode": "PAY_PER_REQUEST",
+    }))
+}
+
+fn update(name: &str, read: i64, write: i64) -> Op {
+    Op::Update(json!({ "TableName": name, "ProvisionedThroughput": throughput(read, write) }))
+}
+
+/// An `UpdateTable` of `name` that creates the index [`gix`] at `read`.
+fn index_create(name: &str, read: i64) -> Op {
+    Op::Update(json!({
+        "TableName": name,
+        "AttributeDefinitions": [{ "AttributeName": "g", "AttributeType": "S" }],
+        "GlobalSecondaryIndexUpdates": [{ "Create": gix(read) }],
+    }))
+}
+
+fn per_table(unit: &str, requested: i64) -> String {
+    format!(
+        "The requested {unit}, {requested}, is above the per table maximum for the account in \
+         us-east-1. Per table maximum: 100. {GUIDE}"
+    )
+}
+
+fn per_index(requested: i64) -> String {
+    format!(
+        "The requested ReadCapacityUnits for index gix, {requested}, is above the per index \
+         maximum for the account in us-east-1. Per table maximum: 100. {GUIDE}"
+    )
+}
+
+/// The account sentence for read units. `table` is what the table and its
+/// indexes hold, on `UpdateTable`.
+fn account(reserved: i64, table: Option<i64>, requested: i64) -> String {
+    let table = table.map_or_else(String::new, |now| {
+        format!(" Current ReadCapacityUnits provisioned for the table and indexes: {now}.")
+    });
+    format!(
+        "This request would have caused the ReadCapacityUnits limit to be exceeded for the \
+         account in us-east-1. Current ReadCapacityUnits reserved by the account: {reserved}. \
+         Limit: 150.{table} Requested: {requested}. {GUIDE}"
+    )
+}
+
+/// A row: its name, the request, and the error type and message it gets, or
+/// `None` when it is accepted.
+type Row = (&'static str, Op, Option<(&'static str, String)>);
+
+fn rows() -> Vec<Row> {
+    let limit = |message| Some(("LimitExceededException", message));
+    let mut undefined_key = provisioned("lim-a", 101, 1);
+    undefined_key["AttributeDefinitions"][0]["AttributeName"] = json!("x");
+    vec![
+        (
+            "an undefined key at 101 RCU",
+            Op::Create(undefined_key),
+            Some((
+                "ValidationException",
+                "One or more parameter values were invalid: Some index key attributes are not \
+                 defined in AttributeDefinitions. Keys: [pk], AttributeDefinitions: [x]"
+                    .to_owned(),
+            )),
+        ),
+        (
+            "101 RCU",
+            create("lim-a", 101, 1),
+            limit(per_table("ReadCapacityUnits", 101)),
+        ),
+        (
+            "101 WCU",
+            create("lim-a", 1, 101),
+            limit(per_table("WriteCapacityUnits", 101)),
+        ),
+        (
+            "a GSI at 101 RCU",
+            create_with_index("lim-a", 1, 101),
+            limit(per_index(101)),
+        ),
+        (
+            "51 RCU with a GSI at 50 RCU",
+            create_with_index("lim-a", 51, 50),
+            None,
+        ),
+        (
+            "50 RCU with 101 reserved",
+            create("lim-b", 50, 1),
+            limit(account(101, None, 50)),
+        ),
+        ("49 RCU", create("lim-b", 49, 1), None),
+        (
+            "UpdateTable to 101 RCU",
+            update("lim-b", 101, 1),
+            limit(per_table("ReadCapacityUnits", 101)),
+        ),
+        (
+            "UpdateTable to 60 RCU",
+            update("lim-b", 60, 1),
+            limit(account(150, Some(49), 60)),
+        ),
+        ("UpdateTable down to 39 RCU", update("lim-b", 39, 1), None),
+        (
+            "UpdateTable with a GSI create of 11 RCU",
+            index_create("lim-b", 11),
+            limit(account(140, Some(39), 50)),
+        ),
+        // Over the account maximum too: 140 - 101 + 51 + 50 + 11 = 151.
+        (
+            "UpdateTable with a GSI create naming an index the table holds",
+            index_create("lim-a", 11),
+            Some((
+                "ValidationException",
+                "One or more parameter values were invalid: Index already exists: gix".to_owned(),
+            )),
+        ),
+        ("a third table, on-demand", on_demand("lim-c"), None),
+        (
+            "a fourth table",
+            on_demand("lim-d"),
+            limit("There is a soft account quota of 3 tables.".to_owned()),
+        ),
+        (
+            "a taken name at the quota",
+            create("lim-a", 1, 1),
+            Some((
+                "ResourceInUseException",
+                "Table already exists: lim-a".to_owned(),
+            )),
+        ),
+    ]
+}
+
+/// A context on an empty in-memory catalog of the account 000000000000, with
+/// `limits`.
+async fn context(limits: LimitsConfig) -> OperationContext {
+    let account = "000000000000";
+    let storage = SqliteEngine::new_in_memory("us-east-1", account, 409_600)
+        .await
+        .expect("an in-memory catalog opens");
+    let mut ctx = crate::test_context::context_on(Arc::new(storage), account);
+    ctx.limits = Arc::new(limits);
+    ctx
+}
+
+/// The limits read every page of the account's tables, 100 names to a page.
+/// With 101 tables of 1 read unit each, the 101st counts toward the reserved
+/// units and toward the quota. The rows run in order.
+#[tokio::test]
+async fn the_limits_read_every_page_of_the_account_tables() {
+    let ctx = context(LimitsConfig {
+        max_tables_per_account: 102,
+        per_account_max_rcu: 102,
+        ..LimitsConfig::default()
+    })
+    .await;
+    for n in 0..101 {
+        let input = serde_json::from_value(provisioned(&format!("page-{n:03}"), 1, 1));
+        ctx.storage
+            .create_table(&ctx.account_id, input.expect("a request"))
+            .await
+            .expect("a table");
+    }
+    let rows = [
+        (
+            create("page-x", 2, 1),
+            Some(format!(
+                "This request would have caused the ReadCapacityUnits limit to be exceeded for \
+                 the account in us-east-1. Current ReadCapacityUnits reserved by the account: \
+                 101. Limit: 102. Requested: 2. {GUIDE}"
+            )),
+        ),
+        (create("page-x", 1, 1), None),
+        (
+            on_demand("page-y"),
+            Some("There is a soft account quota of 102 tables.".to_owned()),
+        ),
+    ];
+    for (op, want) in rows {
+        let want = want.map(|message| (400, "LimitExceededException".to_owned(), message));
+        assert_eq!(send(&ctx, op).await, want);
+    }
+}
+
+/// The status, error type and message `op` gets, or `None` when it succeeds.
+async fn send(ctx: &OperationContext, op: Op) -> Option<(u16, String, String)> {
+    let answer = match op {
+        Op::Create(request) => handle_create_table(request, ctx).await,
+        Op::Update(request) => handle_update_table(request, ctx).await,
+    };
+    answer.err().map(|e| {
+        (
+            e.status_code(),
+            e.error_type().to_owned(),
+            e.message().to_owned(),
+        )
+    })
+}
+
+/// `ImportTable` creates its table under the limits `CreateTable` applies,
+/// before it reads the file: a quota of 1 table and a per-table maximum of
+/// 100 read units. The rows run in order.
+#[tokio::test]
+async fn import_table_applies_the_account_limits() {
+    let dir = tempfile::TempDir::new().expect("a directory");
+    let root = dir.path().canonicalize().expect("a canonical path");
+    std::fs::create_dir_all(root.join("000000000000")).expect("the account's directory");
+    let file = root.join("000000000000").join("items.json");
+    std::fs::write(&file, "").expect("an empty file");
+    let mut ctx = context(LimitsConfig {
+        max_tables_per_account: 1,
+        per_table_max_rcu: 100,
+        ..LimitsConfig::default()
+    })
+    .await;
+    ctx.import_paths = Arc::from(vec![Arc::new(root)]);
+    let rows = [
+        (
+            "imp-a",
+            101,
+            Some((
+                "LimitExceededException",
+                per_table("ReadCapacityUnits", 101),
+            )),
+        ),
+        ("imp-a", 100, None),
+        (
+            "imp-b",
+            1,
+            Some((
+                "LimitExceededException",
+                "There is a soft account quota of 1 tables.".to_owned(),
+            )),
+        ),
+        (
+            "imp-a",
+            1,
+            Some((
+                "ResourceInUseException",
+                "Table already exists: imp-a".to_owned(),
+            )),
+        ),
+    ];
+    for (name, read, want) in rows {
+        let mut request = provisioned(name, read, 1);
+        request["BillingMode"] = json!("PROVISIONED");
+        let body = json!({
+            "FileSource": { "Path": file.display().to_string() },
+            "InputFormat": "DYNAMODB_JSON",
+            "TableCreationParameters": request,
+        });
+        let answer = crate::import_export::handle_import_table(body, &ctx).await;
+        let got = answer
+            .err()
+            .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
+        let want = want.map(|(error_type, message)| (error_type.to_owned(), message));
+        assert_eq!(got, want, "{name} at {read} read units");
+    }
+}
+
+#[tokio::test]
+async fn create_table_and_update_table_apply_the_account_limits() {
+    let ctx = context(LimitsConfig {
+        max_tables_per_account: 3,
+        per_table_max_rcu: 100,
+        per_table_max_wcu: 100,
+        per_account_max_rcu: 150,
+        per_account_max_wcu: 150,
+        ..LimitsConfig::default()
+    })
+    .await;
+    for (row, op, want) in rows() {
+        let want = want.map(|(error_type, message)| (400, error_type.to_owned(), message));
+        assert_eq!(send(&ctx, op).await, want, "{row}");
+    }
+    // The limits read refuses a taken name itself, ahead of the maxima, so a
+    // DeleteTable of the name before the backend's create cannot let the
+    // create through unchecked.
+    let taken: extenddb_core::types::CreateTableInput =
+        serde_json::from_value(provisioned("lim-a", 1_000, 1)).expect("a request");
+    let answer = super::enforce_create_table(&ctx, &taken).await.err();
+    assert_eq!(
+        answer.as_ref().map(|e| (e.error_type(), e.message())),
+        Some(("ResourceInUseException", "Table already exists: lim-a"))
+    );
+}

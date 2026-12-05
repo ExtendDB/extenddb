@@ -207,11 +207,16 @@ pub async fn handle_update_table(
     // A switch to PAY_PER_REQUEST stores the on-demand minimum as the warm
     // throughput of a provisioned table that is below it, so it needs the table.
     let switches_to_on_demand = matches!(input.billing_mode, Some(BillingMode::PayPerRequest));
+    // The provisioned-capacity maxima are checked against what the table holds
+    // now, so they need the table too. One read serves every check below.
+    let raises_capacity =
+        extenddb_core::validation::provisioned_limits::changes_provisioned_capacity(&input);
     if companion.is_some()
         || projects_attributes
         || touches_warm
         || bare_update
         || switches_to_on_demand
+        || raises_capacity
     {
         let existing = ctx
             .storage
@@ -260,6 +265,10 @@ pub async fn handle_update_table(
             // beside BillingMode, so this is the only way both reach a backend.
             input.warm_throughput =
                 crate::warm_throughput::on_demand_switch_warm_throughput(&existing);
+        }
+        if raises_capacity {
+            refuse_ahead_of_the_maxima(&input, &existing)?;
+            crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
         }
     }
 
@@ -333,6 +342,62 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
         return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
     }
     None
+}
+
+/// The refusals that the service answers ahead of the provisioned-capacity
+/// maxima, with the backend's texts. One is `ResourceInUseException` on a
+/// table that is not `ACTIVE` (measured 2026-11-27 on CREATING, DELETING and
+/// UPDATING tables). The other is an index `Create` naming an index the table
+/// holds. The backend makes its own checks again when it applies the change.
+///
+/// - A CREATING or DELETING table gets `TableNotActive`, the backend's answer
+///   to a stored status other than `ACTIVE`.
+/// - An UPDATING table is inside the window of an earlier change, and storage
+///   keeps it `ACTIVE`. It gets `capacity_change_in_window`, the backend's
+///   answer to a capacity change in the window, whose text the service gave
+///   there (measured 2026-11-13 to 2026-11-17). The service's text over a
+///   maximum is not measured. Here every request that sets a provisioned
+///   throughput gets it, where the backend refuses only a change of the
+///   billing mode or the units. The backend applies an index `Create` in the
+///   window, and the service refuses it with a text that names the index
+///   change (#1091).
+fn refuse_ahead_of_the_maxima(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::TableStatus;
+    use extenddb_storage::error::StorageError;
+    let table = &input.table_name;
+    let refusal = match existing.table_status {
+        TableStatus::Active => None,
+        TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
+        TableStatus::Creating | TableStatus::Deleting => {
+            Some(StorageError::TableNotActive(table.clone()))
+        }
+    };
+    if let Some(refusal) = refusal {
+        return Err(update_table_err_to_dynamo(refusal, table));
+    }
+    let held = |name: &str| {
+        let gsis = existing.global_secondary_indexes.iter().flatten();
+        let lsis = existing.local_secondary_indexes.iter().flatten();
+        gsis.map(|g| &g.index_name)
+            .chain(lsis.map(|l| &l.index_name))
+            .any(|n| n == name)
+    };
+    let taken = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.create.as_ref())
+        .find(|c| held(&c.index_name));
+    match taken {
+        Some(create) => Err(update_table_err_to_dynamo(
+            StorageError::IndexAlreadyExists(create.index_name.clone()),
+            table,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The table's projected `NonKeyAttributes` once `updates` apply: its LSIs,
