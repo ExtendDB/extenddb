@@ -355,6 +355,48 @@ async fn a_request_refused_before_authentication_is_not_recorded() {
 #[tokio::test]
 async fn an_abandoned_request_is_recorded_with_status_zero() {
     let (state, _, observer) = observed_state(false).await;
+    abandon(&state);
+
+    let records = observer.records();
+    assert_eq!(records.len(), 1, "the abandoned request was recorded once");
+    assert_eq!(records[0].status, 0);
+    assert_eq!(records[0].operation, "ListTables");
+    assert_eq!(records[0].error_type, None);
+}
+
+/// A panic in the observer on the abandon path is caught in the guard's
+/// `Drop` and logged with the request id. No response exists on that path,
+/// and the log line names none.
+#[tokio::test]
+async fn an_observer_panic_on_the_abandon_path_is_caught_and_logged() {
+    struct Panicking;
+    impl RequestObserver for Panicking {
+        fn on_response(&self, _: RequestRecord) {
+            panic!("observer panic");
+        }
+    }
+    let (state, _) = build_state_with(
+        None,
+        |account_id| {
+            Arc::new(SwitchAuth {
+                account_id,
+                refuse: false,
+            })
+        },
+        Some(Arc::new(Panicking)),
+    )
+    .await;
+    let (logs, _guard) = crate::rate_limit::tests::capture_logs();
+    abandon(&state);
+    let text = logs.text();
+    assert!(text.contains("request observer panicked"), "{text}");
+    assert!(text.contains("request_id="), "{text}");
+    assert!(!text.contains("response"), "{text}");
+}
+
+/// Poll one ListTables once, so the handler passes the pre-auth checks and
+/// arms the guard, then drop it as hyper does when the client disconnects.
+fn abandon(state: &Arc<AppState>) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -380,17 +422,10 @@ async fn an_abandoned_request_is_recorded_with_status_zero() {
         "the in-memory engine yields at least once before answering, so the request is in flight after one poll"
     );
     drop(fut);
-
-    let records = observer.records();
-    assert_eq!(records.len(), 1, "the abandoned request was recorded once");
-    assert_eq!(records[0].status, 0);
-    assert_eq!(records[0].operation, "ListTables");
-    assert_eq!(records[0].error_type, None);
 }
 
 /// A request whose handler panics gets no record: the guard does not call the
-/// observer while the thread unwinds, where a panic in the observer would
-/// abort the process.
+/// observer while the thread unwinds.
 #[tokio::test]
 async fn a_request_whose_handler_panics_is_not_recorded() {
     let observer = Arc::new(Recording::default());

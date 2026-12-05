@@ -84,10 +84,9 @@ impl Extensions {
 /// send that write again. For an abandoned request (status 0) the call comes
 /// from a destructor, when hyper drops the request's future before it
 /// completes (the client went away), and a panic there is caught the same
-/// way. The server does not call the observer while the thread unwinds from
-/// another panic, where a second panic would abort the process, so a request
-/// whose handler panics gets no record. Under `panic = "abort"`, a panic in
-/// `on_response` ends the process.
+/// way. The server does not call the observer while the thread unwinds from a
+/// panic in the handler, so a request whose handler panics gets no record.
+/// Under `panic = "abort"`, a panic in `on_response` ends the process.
 pub trait RequestObserver: Send + Sync {
     /// One request's outcome.
     fn on_response(&self, record: RequestRecord);

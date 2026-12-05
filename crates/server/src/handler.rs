@@ -340,9 +340,9 @@ fn elapsed_us(start: std::time::Instant) -> u64 {
 }
 
 /// Hand one record to the observer. A panic in `on_response` is caught and
-/// logged with the request id, and the response is sent as usual: the
-/// request may have applied a write, and a connection closed without a
-/// response makes an SDK send that write again.
+/// logged with the request id, and the caller goes on. An exit then sends its
+/// response as usual: the request may have applied a write, and a connection
+/// closed without a response makes an SDK send that write again.
 fn observe(
     observer: &dyn crate::extensions::RequestObserver,
     record: crate::extensions::RequestRecord,
@@ -352,7 +352,7 @@ fn observe(
     if std::panic::catch_unwind(call).is_err() {
         tracing::error!(
             request_id = %request_id,
-            "the request observer panicked; the response is sent as usual"
+            "the request observer panicked; the panic is caught"
         );
     }
 }
@@ -363,9 +363,9 @@ fn observe(
 /// status 0, so a record of attempts includes the request the client gave up
 /// on. On the normal path `disarm` hands the record back for the exit to
 /// complete and report. A handler that panics drops the guard during
-/// unwinding; the observer is not called then, since a panic in the observer
-/// at that point would abort the process. When no panic is unwinding,
-/// `observe` catches a panic in the observer here as on the other exits.
+/// unwinding; the guard does not call the observer then, so a request whose
+/// handler panics gets no record. `observe` catches a panic in the observer
+/// here as on the other exits.
 struct AbandonGuard {
     observer: Arc<dyn crate::extensions::RequestObserver>,
     record: Option<crate::extensions::RequestRecord>,
