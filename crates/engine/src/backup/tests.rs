@@ -3285,7 +3285,7 @@ impl RestoreEngine for Fake {
             pass(gate.as_deref()).await;
             // Take one error from the budget, if any is left: a
             // compare-exchange loop, since `fetch_update` is deprecated on
-            // current stable and its replacement is unstable on 1.91.1.
+            // current stable and its replacement is unstable on 1.94.0.
             let mut left = self.count_errors.load(std::sync::atomic::Ordering::Acquire);
             while let Some(next) = left.checked_sub(1) {
                 match self.count_errors.compare_exchange(
@@ -4878,10 +4878,29 @@ fn throughput_override_under_pay_per_request_is_refused() {
 }
 
 #[test]
-fn invalid_provisioned_throughput_override_matches_create_table() {
-    let expected = "One or more parameter values were invalid: ReadCapacityUnits and \
-                    WriteCapacityUnits must both be greater than or equal to 1 for table";
-    for (read, write) in [(0, 5), (5, 0), (-1, 5), (5, -1)] {
+fn invalid_provisioned_throughput_override_names_the_override_member() {
+    // DynamoDB's answers, us-east-1, 2026-12-02, each request sent twice,
+    // with a BackupArn that does not exist.
+    for (read, write, expected) in [
+        // RVL8RFABG2FJG4S65OFFT0KSOVVV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            0,
+            5,
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+        // 0NHRH9U4POCH9F5HEL5K0LO74FVV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            5,
+            0,
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+        // F061E1DJNMH92C1I38DPHL0FM3VV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            0,
+            0,
+            "2 validation errors detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+    ] {
         let overrides = parse_restore_table_overrides(&json!({
             "BillingModeOverride": "PROVISIONED",
             "ProvisionedThroughputOverride": { "ReadCapacityUnits": read, "WriteCapacityUnits": write },
@@ -5481,7 +5500,11 @@ async fn index_overrides_the_service_refuses_are_refused() {
         (
             "{0, 0}",
             json!({ "GlobalSecondaryIndexOverride": [gsi_entry(Some((0, 0)))] }),
-            "ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to 1",
+            // DynamoDB names `globalSecondaryIndexOverride.1.member...` and
+            // answers before it reads the backup (#1097). ExtendDB checks the
+            // index throughput on the restored definition, so only the
+            // constraint is pinned here.
+            "failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
         (
             "an index on-demand throughput on a PROVISIONED restore",
@@ -6328,7 +6351,8 @@ fn an_unsupported_feature_is_a_validation_exception() {
 
 /// Measured on DynamoDB: `BackupName` and `TableName` are
 /// constrained as the service model says, with the service's texts; both
-/// constraints failing join under `2 validation errors detected:`.
+/// constraints failing join under `2 validation errors detected:`. An empty
+/// name fails both (measured in us-east-1 on 2026-11-20).
 #[test]
 fn backup_and_table_names_are_validated_as_the_model_says() {
     let ok = ["abc", "a.b-c_D", &"x".repeat(255)];
@@ -6349,8 +6373,9 @@ fn backup_and_table_names_are_validated_as_the_model_says() {
             "",
             "backupName",
             format!(
-                "1 validation error detected: {}",
-                constraint("", "backupName", short)
+                "2 validation errors detected: {}; {}",
+                constraint("", "backupName", short),
+                constraint("", "backupName", pattern)
             ),
         ),
         (
@@ -12023,7 +12048,7 @@ fn music_table() -> TableDescription {
         ],
         attribute_definitions: vec![attr("Artist"), attr("SongTitle"), attr("Genre")],
         table_status: TableStatus::Active,
-        creation_date_time: 1_757_400_000.0,
+        creation_date_time: Some(1_757_400_000.0),
         table_size_bytes: 123_456,
         item_count: 100_000,
         table_arn: source_arn(),

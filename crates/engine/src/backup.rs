@@ -22,10 +22,11 @@ use extenddb_core::backup_format::{BackupArn, check_store_prefix_table_name, is_
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BackupDescription, BillingMode, CreateTableInput, GlobalSecondaryIndexInfo,
-    LocalSecondaryIndexInfo, ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails,
-    SseDescription, StreamSpecification, TableDescription, TableStatus,
+    BackupDescription, BillingMode, GlobalSecondaryIndexInfo, LocalSecondaryIndexInfo,
+    ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails, SseDescription,
+    StreamSpecification, TableDescription, TableStatus,
 };
+use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::{
     BackupKey, BackupRow, BackupStatus, DeleteStart, is_backup_not_found,
 };
@@ -50,7 +51,7 @@ pub use store_identity::{STORE_IDENTITY_KEY, StoreIdentityFile, StoreProblem};
 
 use crate::backup_requests::{
     canonical_backup_arn, check_backup_arn, create_backup_table_name, required_str,
-    storage_err_to_dynamo, validate_name_member,
+    storage_err_to_dynamo,
 };
 use crate::{OperationContext, serialize_output};
 
@@ -323,7 +324,7 @@ where
         + 'static,
 {
     let desc = match probe {
-        Ok(desc) if desc.table_status == TableStatus::Active => desc,
+        Ok(desc) if desc.table_status.serves() => desc,
         Ok(_) => {
             return Err(create_backup_storage_err_to_dynamo(
                 StorageError::TableNotActive(table_name.to_owned()),
@@ -1059,13 +1060,14 @@ fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), Dyna
         ));
     }
 
-    if let Some(throughput) = &overrides.provisioned_throughput {
-        let input = CreateTableInput {
-            billing_mode: Some(BillingMode::Provisioned),
-            provisioned_throughput: Some(throughput.clone()),
-            ..Default::default()
-        };
-        extenddb_core::validation::validate_provisioned_throughput(&input)?;
+    if let Some(throughput) = &overrides.provisioned_throughput
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            throughput.read_capacity_units,
+            throughput.write_capacity_units,
+            "provisionedThroughputOverride",
+        )
+    {
+        return Err(e);
     }
     Ok(())
 }

@@ -25,7 +25,7 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
             if headers.contains_key("authorization") {
                 DynamoDbError::UnknownOperationException(String::new())
             } else {
-                DynamoDbError::MissingAuthenticationToken("Missing Authentication Token".to_owned())
+                DynamoDbError::missing_authentication_token()
             }
         })?;
 
@@ -255,6 +255,13 @@ pub(crate) async fn authorize_request(
         && !arn.is_empty()
     {
         authz_resource::validate_tag_resource_arn_shape(arn)?;
+    }
+
+    // A Query's request-time checks run before the IAM decision, after the
+    // cross-account refusal above; see
+    // `extenddb_engine::query_key_values::validate_query_request_body`.
+    if operation == "Query" {
+        extenddb_engine::query_key_values::validate_query_request_body(input)?;
     }
 
     // A StreamArn (DescribeStream, GetShardIterator) or BackupArn
@@ -503,6 +510,10 @@ pub(crate) async fn authorize_request(
                 key_info.as_ref(),
                 &state.limits,
             ),
+            // The service sets no `dynamodb:Attributes` value on a
+            // SearchVectors, so a bare negated operator over the key matches
+            // as it does in IAM (see `request_attributes`).
+            attributes_absent_on_service: operation == "SearchVectors",
             select: input
                 .get("Select")
                 .and_then(|v| v.as_str())

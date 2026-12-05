@@ -30,6 +30,7 @@ mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
 mod create_table;
+mod decimal_digits;
 mod delete_item;
 mod delete_table;
 mod describe_endpoints;
@@ -52,6 +53,8 @@ mod list_tables;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod pre_dispatch;
+#[cfg(test)]
+mod test_context;
 pub use pre_dispatch::{ParsedRequest, parse_request};
 // `private_fs` creates the private directories the filesystem-backed
 // import/export use; it has no wasm32 consumer and uses unix/windows file
@@ -60,12 +63,17 @@ pub use pre_dispatch::{ParsedRequest, parse_request};
 pub mod private_fs;
 mod put_item;
 mod query;
+#[cfg(test)]
+mod query_key_size_tests;
+pub mod query_key_values;
 mod read_helpers;
 mod request_limits;
 #[cfg(test)]
 mod request_scope_log_tests;
 mod scan;
 mod search_vectors;
+mod search_vectors_extended;
+mod search_vectors_params;
 #[cfg(test)]
 mod service_error_log_tests;
 mod start_key;
@@ -103,7 +111,12 @@ pub use put_item::handle_put_item;
 pub use query::handle_query;
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
-pub use search_vectors::handle_search_vectors;
+pub use search_vectors::{
+    CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
+    handle_search_vectors,
+};
+#[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
+pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
