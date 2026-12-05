@@ -198,7 +198,7 @@ impl crate::CassandraEngine {
         // Rows without item_data are skipped; a full read of nothing but such
         // rows reads on after its last row (see "Rows that hold no item").
         // Every read, the first one included, is read again with half the
-        // rows when Cassandra refuses it with a read failure.
+        // rows when Cassandra refuses it with a read failure or it times out.
         let mut read_limit = fetch_limit;
         let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
         let (items, full) = loop {

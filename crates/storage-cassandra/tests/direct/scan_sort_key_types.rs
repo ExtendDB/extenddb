@@ -178,6 +178,25 @@ async fn token_of(engine: &CassandraEngine, pk: &str) -> i64 {
         .expect("not null")
 }
 
+/// The node's range read timeout in milliseconds, which `nodetool
+/// settimeout range` sets.
+async fn range_request_timeout_ms(engine: &CassandraEngine) -> u64 {
+    let rows = engine
+        .session_arc()
+        .query("SELECT value FROM system_views.settings WHERE name = 'range_request_timeout_in_ms'")
+        .await
+        .expect("settings")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .expect("rows");
+    IntoRustByName::<String>::get_by_name(&rows[0], "value")
+        .expect("decode")
+        .expect("not null")
+        .parse()
+        .expect("milliseconds")
+}
+
 /// `n` partition keys `<prefix><i>`, in token order.
 async fn keys_in_token_order(engine: &CassandraEngine, prefix: &str, n: usize) -> Vec<String> {
     let mut tokens = Vec::with_capacity(n);
@@ -228,6 +247,12 @@ async fn test_scan_past_emptied_partitions_with_many_deleted_rows() {
 /// answers no item and no key in 6 range reads: the 3 refused ones, then 128,
 /// 128 and 44 rows. Later reads that grew back to 256 rows would take the
 /// last 172 partitions in one read, for 5 range reads.
+///
+/// CI runs it again on a node that times a range read out after 20 ms
+/// (`nodetool settimeout range 20`). There the first read of each call
+/// times out, and each read that times out runs again with half the rows in
+/// the same way. The number of range reads then depends on the node's
+/// speed, so the test does not check it.
 #[tokio::test]
 async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     if crate::helpers::skip_without_cassandra() {
@@ -266,7 +291,9 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
         .expect("scan after the fifth item, Limit 1024");
     let reads = range_reads(&engine, &table).await - before;
     assert_eq!((ids(&items), last_key), (Vec::<String>::new(), None));
-    assert_eq!(reads, 6, "range reads of the call after the fifth item");
+    if range_request_timeout_ms(&engine).await >= 1_000 {
+        assert_eq!(reads, 6, "range reads of the call after the fifth item");
+    }
 
     // CreateBackup, export and the TTL work read with Limit 1,000 from the
     // start. Cassandra refuses that first read of 1,001 rows and its retry
