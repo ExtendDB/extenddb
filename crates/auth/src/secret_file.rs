@@ -22,6 +22,7 @@
 //! KEK file and the Cassandra client key
 //! (`[storage.cassandra.tls] client_key_path`) are read through it.
 
+#[cfg(unix)]
 use std::path::Path;
 
 /// Open the file at `canonical`, a path with no symlink in it, and judge it
@@ -65,6 +66,7 @@ pub fn open_checked(canonical: &Path) -> Result<std::fs::File, String> {
 
 /// What checks 3 and 4 read of the descriptor's `fstat`.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct FileFacts {
     regular: bool,
     uid: u32,
@@ -180,6 +182,7 @@ pub fn read_acl(_file: &std::fs::File) -> Result<Option<Vec<AclEntry>>, String> 
 /// Checks 3 and 4 on what the descriptor gave, with `acl` read before the
 /// group bits are judged. The reason starts with a verb, after the file's
 /// name.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn judge(facts: &FileFacts, acl: Option<&[AclEntry]>, ids: Ids) -> Result<(), String> {
     let mode = facts.mode;
     if !facts.regular {
