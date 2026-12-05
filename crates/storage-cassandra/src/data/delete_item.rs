@@ -1362,15 +1362,17 @@ impl CassandraEngine {
 
     /// Fire the exact conditional release off the request's latency path.
     ///
-    /// A successful batch already wrote `prepared_txn_id = null` at its pinned
+    /// A claimed delete's batch already wrote the row tombstone at its pinned
     /// timestamp, which releases the claim whenever the pinned clock is not
     /// behind the coordinator clock that stamped the claim cells. Clock
     /// synchronization bounds that skew but does not order two clocks at
     /// microsecond precision, so a trailing application clock could leave the
     /// claim cells in place and the key unwritable until the claim's TTL. This
     /// detached exact release closes that residue without putting a Paxos
-    /// round back on the request; if the in-batch nulls already won, the
-    /// condition simply does not match.
+    /// round back on the request; if the tombstone already won, the condition
+    /// simply does not match. A claimed put or update keeps its claim cells
+    /// out of its batch and releases through [`Self::release_ttl_mutation_claim`]
+    /// instead (#1541).
     pub(crate) fn spawn_release_ttl_claim(
         &self,
         key_info: &TableKeyInfo,

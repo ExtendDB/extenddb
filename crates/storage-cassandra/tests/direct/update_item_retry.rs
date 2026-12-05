@@ -1,12 +1,13 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The windows an UpdateItem call sleeps in while it loses every attempt (#878).
+//! The windows an UpdateItem call sleeps in while it loses every attempt
+//! (#878), and the claim a call leaves visible on a TTL table (#1541).
 //!
 //! A call that loses its version check, or its TTL claim, or finds the item
 //! held by another owner, sleeps a random time below a window and tries
-//! again, 20 times, and then answers `TransactionConflict`. The windows are
-//! 4, 8, 16, 32, 64 and 128 ms, then 256 ms for the other 14 sleeps. Each
+//! again, 40 times, and then answers `TransactionConflict`. The windows are
+//! 4, 8, 16, 32, 64 and 128 ms, then 256 ms for the other 34 sleeps. Each
 //! test makes one of the three losses certain, records the windows the sleeps
 //! would have used (the hook skips the sleeps), and compares them. A call
 //! that sleeps in another window, sleeps less often, or does not sleep at one
@@ -22,10 +23,10 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::{DataEngine as _, MetadataEngine as _};
 use extenddb_storage_cassandra::test_hooks;
 
-/// The windows of the 20 sleeps of a call that loses all 21 attempts.
+/// The windows of the 40 sleeps of a call that loses all 41 attempts.
 fn expected_windows() -> Vec<u64> {
     let mut windows = vec![4, 8, 16, 32, 64, 128];
-    windows.extend(std::iter::repeat_n(256, 14));
+    windows.extend(std::iter::repeat_n(256, 34));
     windows
 }
 
@@ -113,7 +114,7 @@ async fn fixture(tag: &str, ttl: bool) -> (IsolatedEngine, IsolatedAccount) {
     (isolated, account)
 }
 
-/// `ADD n :one` on the item `hot`.
+/// `ADD n :one` on the item `hot`, returning the item it wrote.
 async fn update_hot(
     isolated: &IsolatedEngine,
     account: &IsolatedAccount,
@@ -132,7 +133,7 @@ async fn update_hot(
             &key(),
             &actions,
             false,
-            false,
+            true,
             None,
             &maps,
             None,
@@ -153,7 +154,7 @@ fn assert_gave_up_after_the_windows(
         expected_windows().as_slice(),
         "the sleeps of a call that loses every attempt"
     );
-    assert_eq!(windows.iter().sum::<u64>(), 3_836);
+    assert_eq!(windows.iter().sum::<u64>(), 8_956);
 }
 
 /// Every write loses its version check: the sleep after the lost write.
@@ -218,4 +219,61 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
 
     let windows = test_hooks::take_update_item_sleeps(&account_id);
     assert_gave_up_after_the_windows(result, &windows);
+}
+
+/// After an `ADD` on a TTL table, the next writer's claim on the item is seen
+/// by the writer after it, with the application clock 50 ms ahead of the
+/// Cassandra coordinator's (#1541).
+///
+/// The claimed write path's batch used to clear its claim at the application
+/// clock, in microseconds. Cassandra stamps a Paxos write at millisecond
+/// precision, so that null could sit above the next writer's claim and hide
+/// it: the claim applied, the row still read as unclaimed, and a third writer
+/// claimed the same image, so two writers wrote the same sum. With one clock
+/// the two stamps fell in the same millisecond in one round in 50 to 200 of
+/// the measured runs; the hook stamps the batch 50 ms ahead, as a host whose
+/// clock leads the coordinator's would, and every claim in that window was
+/// hidden. The batch now leaves the claim to a Paxos release, whatever the
+/// clocks do.
+/// Each round is one update, then two claims on the image it wrote: the
+/// first must apply and the second must find the row held.
+#[tokio::test]
+async fn a_claim_taken_after_an_update_on_a_ttl_table_is_seen_by_the_next_claim() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (isolated, account) = fixture("uir4", true).await;
+    let engine = &isolated.engine;
+    let key_info = &account.key_info;
+    test_hooks::lead_update_item_timestamps(
+        &key_info.account_id,
+        std::time::Duration::from_millis(50),
+    );
+
+    for round in 0..50 {
+        let (_, written) = update_hot(&isolated, &account).await.expect("update_item");
+        let image = written.expect("the written item");
+        let first = engine
+            .acquire_ttl_mutation_claim(key_info, &key(), Some(&image))
+            .await
+            .expect("the first claim after the update applies");
+        let second = engine
+            .acquire_ttl_mutation_claim(key_info, &key(), Some(&image))
+            .await;
+        let held = matches!(second, Err(StorageError::TransactionConflict(_)));
+        engine
+            .release_ttl_mutation_claim(key_info, &key(), first)
+            .await;
+        if let Ok(claim) = second {
+            engine
+                .release_ttl_mutation_claim(key_info, &key(), claim)
+                .await;
+        }
+        assert!(
+            held,
+            "round {round}: a second claim applied on the image an update had just written, \
+             so the first claim was hidden"
+        );
+    }
+    test_hooks::clear_update_item_losses(&key_info.account_id);
 }

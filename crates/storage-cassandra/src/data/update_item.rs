@@ -22,7 +22,7 @@ use crate::stream_util::stream_record_statement;
 const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 
 /// Maximum OCC retry attempts before giving up.
-const OCC_MAX_RETRIES: u32 = 20;
+const OCC_MAX_RETRIES: u32 = 40;
 
 /// Sleep before the retry after zero-based attempt `attempt`, and return the
 /// window in milliseconds that the sleep is below. All three retry sites of
@@ -35,7 +35,7 @@ const OCC_MAX_RETRIES: u32 = 20;
 /// retries. Then some of 50 concurrent `ADD` calls on one item used every
 /// attempt when five servers shared one Cassandra node (144 of 100,000 calls
 /// in the runs of #878). The windows of `ttl_claim_window_ms` add up to
-/// 3,836 ms.
+/// 8,956 ms over the 40 sleeps.
 ///
 /// A test that armed `record_update_item_sleeps` for `account_id` gets the
 /// window recorded and no sleep.
@@ -231,7 +231,10 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
             // --- WRITE (with OCC or TTL-claim guard) ---
             let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
@@ -259,16 +262,11 @@ impl CassandraEngine {
                 )
                 .await
             };
-            // On success the claimed path's batch cleared the claim columns at
-            // its pinned timestamp; the detached exact release covers a
-            // trailing local clock. A failed write may still hold the claim,
-            // so it releases synchronously.
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, key, ttl_claim);
-            }
+            // The batch leaves the claim in place (`occ_write`), so the request
+            // releases it through Paxos before it answers, whether the write
+            // landed or not.
+            self.release_ttl_mutation_claim(key_info, key, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if applied {
@@ -463,9 +461,13 @@ impl CassandraEngine {
 
         // Cassandra cannot mix an LWT with non-LWT statements in one batch. For a
         // claimed row, the exact claim is the fence and the base write joins this
-        // LOGGED BATCH at the pinned mutation timestamp: the claim cells it
-        // clears must not land above a later claim's Paxos timestamp, so the
-        // batch stays on the wall clock and the claim serializes the writers.
+        // LOGGED BATCH at the pinned mutation timestamp, so a request that
+        // resumes after its claim expired lands below any owner that committed
+        // in the meantime. The batch leaves the claim columns alone: Cassandra
+        // stamps a Paxos write at millisecond precision, so a null this batch
+        // wrote at the microsecond application clock could sit above the next
+        // writer's claim and hide it, and two writers then hold the row (#1541).
+        // The caller releases the claim through Paxos once the batch is in.
         // For an unclaimed row, the LWT above commits first and this batch
         // durably records all secondary effects and reconciliation work. Its
         // index statements carry the version that LWT stored, so index rows
@@ -480,8 +482,7 @@ impl CassandraEngine {
         if ttl_claim.is_some() {
             let (update_cql, update_qv) = if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
                 let cql = format!(
-                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ?, \
-                     prepared_txn_id = null, prepared_txn_timestamp = null \
+                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ? \
                      WHERE pk = ? AND {sk_col} = ?"
                 );
                 let vals = vec![
@@ -493,8 +494,8 @@ impl CassandraEngine {
                 (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
             } else {
                 let cql = format!(
-                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ?, \
-                     prepared_txn_id = null, prepared_txn_timestamp = null WHERE pk = ?"
+                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ? \
+                     WHERE pk = ?"
                 );
                 let vals = vec![
                     item_json_str.into(),
@@ -596,8 +597,8 @@ mod tests {
     /// some of 50 concurrent `ADD` calls on one item used every attempt in
     /// the five-server runs.
     #[test]
-    fn retry_windows_add_up_to_3836_ms() {
+    fn retry_windows_add_up_to_8956_ms() {
         let windows: u64 = (0..OCC_MAX_RETRIES).map(ttl_claim_window_ms).sum();
-        assert_eq!(windows, 3_836);
+        assert_eq!(windows, 8_956);
     }
 }

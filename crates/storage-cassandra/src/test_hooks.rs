@@ -69,7 +69,10 @@
 //! * a lost version check on the write of `update_item_impl`, a lost TTL claim
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
-//!   attempt waits in, and how many.
+//!   attempt waits in, and how many;
+//! * a lead on the timestamp `update_item_impl` pins for its claimed batch,
+//!   the shape of an application host whose clock runs ahead of the
+//!   Cassandra coordinator's, so a test can see what that batch hides.
 
 use std::time::Duration;
 
@@ -174,6 +177,7 @@ mod armed {
         pub(super) update_item_lost_writes: HashMap<String, usize>,
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
+        pub(super) update_item_timestamp_lead: HashMap<String, i64>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -1107,12 +1111,27 @@ pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
     })
 }
 
-/// Disarm the lost writes and lost claims armed for `account_id`.
+/// Stamp the claimed batch of every `update_item_impl` call on tables of
+/// `account_id` `lead` ahead of the clock reading it pins, until
+/// [`clear_update_item_losses`].
+#[cfg(feature = "test-hooks")]
+pub fn lead_update_item_timestamps(account_id: &str, lead: Duration) {
+    armed::with_hooks(|hooks| {
+        hooks.update_item_timestamp_lead.insert(
+            account_id.to_owned(),
+            i64::try_from(lead.as_micros()).expect("a lead below 292,000 years"),
+        );
+    });
+}
+
+/// Disarm the lost writes, lost claims and timestamp lead armed for
+/// `account_id`.
 #[cfg(feature = "test-hooks")]
 pub fn clear_update_item_losses(account_id: &str) {
     armed::with_hooks(|hooks| {
         hooks.update_item_lost_writes.remove(account_id);
         hooks.update_item_lost_claims.remove(account_id);
+        hooks.update_item_timestamp_lead.remove(account_id);
     });
 }
 
@@ -1152,6 +1171,26 @@ fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: 
             true
         }
         _ => false,
+    }
+}
+
+/// The microseconds a test asked `update_item_impl` on `account_id` to add to
+/// the timestamp it pins for its claimed batch; 0 when none is armed.
+pub(crate) fn update_item_timestamp_lead_micros(account_id: &str) -> i64 {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| {
+            hooks
+                .update_item_timestamp_lead
+                .get(account_id)
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        0
     }
 }
 
