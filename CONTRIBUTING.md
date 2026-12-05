@@ -32,6 +32,9 @@ We suggest following the workflow below for proposing and contributing improveme
 1. Make, build, test and self-review your changes on a feature branch on your fork.
 1. Make your changes with clear, focused commits.
 1. Ensure all tests pass and code is properly formatted.
+1. If users must know about the change before they upgrade, add a note file to
+ [`docs/manuals/upgrade-notes/`](docs/manuals/upgrade-notes/README.md), not an entry in the upgrade
+ manual. The README there gives the format.
 1. Submit your changes as a pull request, linked to the issue and (if applicable) RFC that your
  work addresses.
 1. Title the pull request as a [conventional commit](https://www.conventionalcommits.org/) subject,
