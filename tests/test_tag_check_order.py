@@ -334,8 +334,8 @@ def test_create_table_checks_the_tags_before_the_definition(
 
 
 # These faults beside a long-s key are reported before it (measured
-# 2026-11-24). ExtendDB words each of them in its own text, as main does
-# (#1041, #1147, #904), so a row holds the code and that the long-s check did
+# 2026-11-24). ExtendDB words PROVISIONED without throughput in its own text,
+# as main does (#1041), so a row holds the code and that the long-s check did
 # not answer.
 CONSTRAINTS_BEFORE_LONG_S = [
     ("provisioned-without-throughput", {"BillingMode": "PROVISIONED"}),
