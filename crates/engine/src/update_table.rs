@@ -162,7 +162,8 @@ pub async fn handle_update_table(
     // A stream change is refused beside some other changes, and nothing
     // applies (measured 2026-10-24 and 2026-11-11). TableClass gets its
     // only-operation sentence before the table is read, as the service answers
-    // for a missing table. Billing or throughput (the IOPS sentence), an index
+    // for a missing table, and after the view type check above (measured
+    // 2026-12-07). Billing or throughput (the IOPS sentence), an index
     // Create or Delete (the index sentence), and an index WarmThroughput or
     // DeletionProtection (their only-operation sentences) are refused by
     // `stream_change_companion`, after the index checks above and the stream
