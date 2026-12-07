@@ -44,17 +44,41 @@ fn a_repeated_first_operand_is_refused_in_each_measured_form() {
 }
 
 #[test]
-fn only_an_execute_statement_select_is_refused() {
+fn a_repeated_operand_is_not_refused_in_an_update_or_a_delete() {
     for sql in [
         "UPDATE \"tbl\" SET x = 1 WHERE pk = 'a' AND a = a",
         "DELETE FROM \"tbl\" WHERE pk = 'a' AND a IN <<a>>",
-        "DELETE FROM \"tbl\" WHERE pk = pk",
-        "SELECT pk FROM \"tbl\".\"idx\" WHERE gk = gk",
-        "SELECT pk FROM \"tbl\".\"nope\" WHERE gk = 'a' AND a = a",
     ] {
         assert!(request(sql).is_ok(), "{sql}");
     }
-    // The same SELECT through a batch or transaction parse is not refused.
+}
+
+#[test]
+fn a_delete_keyed_pk_equals_pk_leaves_the_key_rule_to_the_engine() {
+    // Main answers this DELETE with the key equality refusal, which the
+    // engine gives (`write_key_answer` in the engine tests). The parse passes.
+    assert!(request("DELETE FROM \"tbl\" WHERE pk = pk").is_ok());
+}
+
+#[test]
+fn a_missing_index_is_left_to_the_engine() {
+    // Main answers a SELECT on an index that does not exist with the index
+    // refusal, which the engine gives. The parse passes and keeps the index.
+    for sql in [
+        "SELECT pk FROM \"tbl\".\"nope\" WHERE gk = 'a' AND a = a",
+        "SELECT pk FROM \"tbl\".\"idx\" WHERE gk = gk",
+    ] {
+        let Ok(Statement::Select(select)) = request(sql) else {
+            panic!("expected a SELECT: {sql}");
+        };
+        assert!(select.from.index.is_some(), "{sql}");
+    }
+}
+
+#[test]
+fn a_batch_or_transaction_select_is_not_refused() {
+    // Main answers a batch SELECT with the batch key rule, which the engine
+    // gives. The parse passes.
     assert!(
         parse_for_execute_statement("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND a = a", 0).is_ok(),
         "batch"

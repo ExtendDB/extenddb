@@ -203,6 +203,16 @@ fn a_write_key_equality_may_have_the_value_on_either_side() {
 }
 
 #[test]
+fn a_write_key_equal_to_itself_gives_the_key_equality_refusal() {
+    // The parser does not refuse a repeated first operand in a DELETE, so this
+    // is the answer the statement gets.
+    assert_eq!(
+        write_key_answer("pk = pk"),
+        Err("Where clause does not contain a mandatory equality on all key attributes".to_owned())
+    );
+}
+
+#[test]
 fn a_write_key_with_two_values_is_refused_naming_the_key() {
     let multiple = |name: &str| {
         Err(format!(
