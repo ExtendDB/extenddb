@@ -41,6 +41,15 @@ fn the_names_checks_take_the_service_order() {
     let empty_name =
         "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
     let key_b = r#"ExpressionAttributeNames contains invalid key: Syntax error; key: "b""#;
+    let key_long = "ExpressionAttributeNames contains invalid key: The expression attribute \
+                    map contains a key that is too long; size of key: 301";
+    let set = |reason: &str| {
+        format!("{INVALID_VALUE}One or more parameter values were invalid: {reason} for key :d")
+    };
+    let set_ns = format!("{INVALID_VALUE}Input collection contains duplicates for key :d");
+    let set_ss = set("Input collection [a, a] contains duplicates.");
+    let set_empty = set("An string set  may not be empty");
+    let set_bs = set("Input collection [YQ==, YQ==]of type BS contains duplicates.");
     let rows = [
         json!([false, {"a": "b"}, {":n": {"N": "bob"}}, INVALID_KEY]),
         json!([false, {}, {":n": {"N": "bob"}}, empty_map]),
@@ -66,6 +75,13 @@ fn the_names_checks_take_the_service_order() {
         json!([false, {"#a": "", "b": "c"}, {":x": {"X": "1"}}, key_b]),
         json!([false, {"#a": ""}, {":a": {"S": "a", "X": "1"}}, empty_name]),
         json!([false, {"#a": ""}, {":v": {"S": null, "N": "1"}}, empty_name]),
+        json!([false, {"#a": null, "a": "x"}, {}, INVALID_KEY]),
+        json!([false, {"#a": null, "#b": "x", "a": "y"}, {}, INVALID_KEY]),
+        json!([false, {"#a": null, (format!("#{}", "k".repeat(300))): "x"}, {}, key_long]),
+        json!([false, {"#a": null}, {":d": {"NS": ["1", "1"]}}, set_ns]),
+        json!([false, {"#a": null}, {":d": {"SS": ["a", "a"]}}, set_ss]),
+        json!([false, {"#a": null}, {":d": {"SS": []}}, set_empty]),
+        json!([false, {"#a": null}, {":d": {"BS": ["YQ==", "YQ=="]}}, set_bs]),
         json!([true, {"a": "b"}, {}, INVALID_KEY]),
         json!([true, {"a": "b"}, {":v": {"S": "x"}}, INVALID_KEY]),
         json!([true, {"a": "b"}, {":v": {"N": "bob"}}, INVALID_KEY]),

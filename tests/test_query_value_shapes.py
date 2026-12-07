@@ -318,6 +318,7 @@ class TestMembersTheServiceReadsAreNotShapeFaults:
 
 INVALID_KEY = 'ExpressionAttributeNames contains invalid key: Syntax error; key: "a"'
 BAD_NAMES = {"a": "b"}
+INVALID_KEY_B = 'ExpressionAttributeNames contains invalid key: Syntax error; key: "b"'
 
 # (row, ExpressionAttributeNames, values beside :p, other members, the
 # service's message).
@@ -330,6 +331,23 @@ NAMES = [
      INVALID_VALUE + NUMERIC + "bob for key :n"),
     ("null name alone", {"#a": None}, {}, {},
      "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a"),
+    ("null name ahead of an invalid key", {"#a": None, "b": "x"}, {}, {}, INVALID_KEY_B),
+    ("null name and a value ahead of an invalid key", {"#a": None, "#b": "x", "c": "y"}, {}, {},
+     'ExpressionAttributeNames contains invalid key: Syntax error; key: "c"'),
+    ("null name ahead of a key over 255 bytes", {"#a": None, "#" + "k" * 300: "x"}, {}, {},
+     "ExpressionAttributeNames contains invalid key: The expression attribute map contains a "
+     "key that is too long; size of key: 301"),
+    ("null name beside a duplicate NS", {"#a": None}, {":d": {"NS": ["1", "1"]}}, {},
+     INVALID_VALUE + "Input collection contains duplicates for key :d"),
+    ("null name beside a duplicate SS", {"#a": None}, {":d": {"SS": ["a", "a"]}}, {},
+     INVALID_VALUE + "One or more parameter values were invalid: Input collection [a, a] "
+     "contains duplicates. for key :d"),
+    ("null name beside an empty SS", {"#a": None}, {":d": {"SS": []}}, {},
+     INVALID_VALUE + "One or more parameter values were invalid: An string set  may not be "
+     "empty for key :d"),
+    ("null name beside a duplicate BS", {"#a": None}, {":d": {"BS": ["YQ==", "YQ=="]}}, {},
+     INVALID_VALUE + "One or more parameter values were invalid: Input collection "
+     "[YQ==, YQ==]of type BS contains duplicates. for key :d"),
     ("invalid key beside a duplicate NS", BAD_NAMES, {":d": {"NS": ["1", "1"]}}, {}, INVALID_KEY),
     ("invalid key beside an invalid Select", BAD_NAMES, {}, {"Select": "bad"}, INVALID_KEY),
     ("Limit 0 beside an invalid key", BAD_NAMES, {}, {"Limit": 0}, LIMIT_MSG),
