@@ -178,6 +178,7 @@ mod unix {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::test_context::Warnings;
 
     /// Set in the child process [`run_in_child`] starts, to the name of the
     /// test it runs.
@@ -255,57 +256,6 @@ mod unix {
     fn effective_uid_is_root() -> bool {
         // SAFETY: geteuid has no preconditions.
         unsafe { libc::geteuid() == 0 }
-    }
-
-    /// The warnings logged on this thread while the guard [`Warnings::capture`]
-    /// returns is held, one line of `name=value` fields each.
-    #[derive(Clone, Default)]
-    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl Warnings {
-        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-            let warnings = Self::default();
-            let guard = tracing::subscriber::set_default(warnings.clone());
-            (warnings, guard)
-        }
-
-        fn lines(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
-        }
-    }
-
-    impl tracing::Subscriber for Warnings {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() == tracing::Level::WARN
-        }
-
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut line = String::new();
-            event.record(&mut Fields(&mut line));
-            self.0.lock().unwrap().push(line);
-        }
-
-        fn enter(&self, _: &tracing::span::Id) {}
-
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    /// Writes an event's fields as `name=value` pairs.
-    struct Fields<'a>(&'a mut String);
-
-    impl tracing::field::Visit for Fields<'_> {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            use std::fmt::Write as _;
-            let _ = write!(self.0, "{}={value:?} ", field.name());
-        }
     }
 
     /// A full disk on the last line, without root or a mount: past
