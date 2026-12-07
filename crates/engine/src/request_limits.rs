@@ -20,7 +20,10 @@
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
 //! [`check_batch_counts`] and
 //! [`check_transact_count`], so they apply the checks in one order and return
-//! the same text.
+//! the same text, with one exception. A `BatchGetItem` refusal that names two
+//! or more tables names them in the order its caller lists them. The server
+//! lists the keys of the raw JSON object, and the handler the keys of a
+//! `HashMap`, so the two paths can name the same tables in another order.
 
 use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
