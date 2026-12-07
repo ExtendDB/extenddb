@@ -220,7 +220,7 @@ mod tests {
                 read_capacity_units: 1,
                 write_capacity_units: 1,
             };
-            let gsi_billing = |gsi_keys: Value, definitions: &[&str]| {
+            let with_gsi_throughput = |gsi_keys: Value, definitions: &[&str]| {
                 let mut input = table(json!([key("pk", "HASH")]), gsi_keys, definitions);
                 input.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
                     Some(throughput());
@@ -229,24 +229,27 @@ mod tests {
             let gsi_sentence = "ProvisionedThroughput should not be specified for index: \
                                 gsi1509 when BillingMode is PAY_PER_REQUEST";
             // Valid keys.
-            let valid = gsi_billing(json!([key("g", "HASH")]), &["pk", "g"]);
+            let valid = with_gsi_throughput(json!([key("g", "HASH")]), &["pk", "g"]);
             assert!(answer(&valid).contains(gsi_sentence), "{}", answer(&valid));
             // Beside a repeated name.
-            let repeated = gsi_billing(json!([key("g", "HASH"), key("g", "HASH")]), &["pk", "g"]);
+            let repeated = with_gsi_throughput(
+                json!([key("g", "HASH"), key("g", "HASH")]),
+                &["pk", "g"],
+            );
             assert!(
                 answer(&repeated).contains(gsi_sentence),
                 "{}",
                 answer(&repeated)
             );
             // Beside a key with no definition.
-            let undefined = gsi_billing(json!([key("g", "HASH")]), &["pk"]);
+            let undefined = with_gsi_throughput(json!([key("g", "HASH")]), &["pk"]);
             assert!(
                 answer(&undefined).contains(gsi_sentence),
                 "{}",
                 answer(&undefined)
             );
             // Beside an unused definition.
-            let unused = gsi_billing(json!([key("g", "HASH")]), &["pk", "g", "extra"]);
+            let unused = with_gsi_throughput(json!([key("g", "HASH")]), &["pk", "g", "extra"]);
             assert!(
                 answer(&unused).contains(gsi_sentence),
                 "{}",
