@@ -180,12 +180,14 @@ mod tests {
         }
 
         // The checks below pin where the new rule runs among the checks
-        // that were already there. The length, first-element and index name
-        // orders are main's and are not measured against the service. The
-        // billing order is measured (see the test for it).
+        // that were already there. A reviewer measured the length order on
+        // the service on 2026-12-05. #595 reports the service answering an
+        // index name fault before the billing rules (measured 2026-11-25),
+        // and the billing rules come before the new rule (see the test for
+        // the billing order).
 
         #[test]
-        fn the_table_length_rule_and_the_first_element_rule_run_before_the_new_rule() {
+        fn the_table_length_rule_runs_before_the_new_rule() {
             let three = table(
                 json!([key("pk", "HASH"), key("pk", "HASH"), key("pk", "RANGE")]),
                 Value::Null,
@@ -196,19 +198,10 @@ mod tests {
                 "{}",
                 answer(&three)
             );
-            let reversed = table(
-                json!([key("a", "RANGE"), key("a", "HASH")]),
-                Value::Null,
-                &["a"],
-            );
-            assert_eq!(
-                answer(&reversed),
-                "First KeySchemaElement is not a HASH type"
-            );
         }
 
         #[test]
-        fn a_gsi_index_name_fault_and_a_gsi_shape_fault_run_before_the_new_rule() {
+        fn a_gsi_index_name_fault_runs_before_the_new_rule() {
             let mut named = table(
                 json!([key("pk", "HASH")]),
                 json!([key("g", "HASH"), key("g", "HASH")]),
@@ -216,16 +209,6 @@ mod tests {
             );
             named.global_secondary_indexes.as_mut().unwrap()[0].index_name = "a".to_owned();
             assert!(answer(&named).contains("indexName"), "{}", answer(&named));
-            let shape = table(
-                json!([key("pk", "HASH")]),
-                json!([key("g", "RANGE"), key("g", "HASH")]),
-                &["pk", "g"],
-            );
-            assert!(
-                answer(&shape).contains("first KeySchemaElement is not a HASH type"),
-                "{}",
-                answer(&shape)
-            );
         }
 
         // Measured in us-east-1 on 2026-12-05 (2 of 2 each): a billing fault
