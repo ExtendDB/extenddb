@@ -48,7 +48,7 @@
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::number::{check_number, parameter_message};
+use super::number::{check_number, is_zero_past_the_scale, parameter_message};
 use crate::types::{AttributeValue, decode_base64};
 use crate::validation::MAX_ITEM_NESTING_DEPTH;
 pub use crate::validation::number::NUMBER_SET_DUPLICATES;
@@ -164,7 +164,8 @@ fn typed_members(members: &Map<String, Value>) -> impl Iterator<Item = (&str, &V
 }
 
 /// `value` as the attribute value model reads it: without the members it
-/// ignores, at every level. Its parameters passed [`check_parameter_types`]
+/// ignores, at every level, and with a zero past the scale (see
+/// [`is_zero_past_the_scale`]) read as `0`. Its parameters passed [`check_parameter_types`]
 /// and [`check_parameter_values`], so the result deserializes.
 #[must_use]
 pub fn modelled_value(value: &Value) -> Value {
@@ -182,6 +183,20 @@ pub fn modelled_value(value: &Value) -> Value {
             Value::Array(items) if tag == "L" => {
                 Value::Array(items.iter().map(modelled_value).collect())
             }
+            Value::String(text) if tag == "N" && is_zero_past_the_scale(text) => {
+                Value::String("0".to_owned())
+            }
+            Value::Array(members) if tag == "NS" => Value::Array(
+                members
+                    .iter()
+                    .map(|member| match member {
+                        Value::String(text) if is_zero_past_the_scale(text) => {
+                            Value::String("0".to_owned())
+                        }
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
             other => other.clone(),
         };
         (tag.to_owned(), payload)
@@ -368,6 +383,26 @@ mod tests {
         assert_eq!(
             check_parameter_values(&doc(&format!("[{list}]"))),
             Err(NESTING_MESSAGE.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_zero_past_the_scale_is_read_as_zero() {
+        let zero = format!("0.{}", "0".repeat(131));
+        let params = doc(&format!(
+            "[{{\"N\":\"{zero}\"}},{{\"L\":[{{\"N\":\"-{zero}\"}}]}},{{\"NS\":[\"{zero}\",\"1\"]}},{{\"N\":\"0E-131\"}}]"
+        ));
+        assert_eq!(
+            check_parameter_values(&params),
+            Err(UNDERFLOW_MESSAGE.to_owned())
+        );
+        let read: Vec<Value> = params.iter().take(3).map(modelled_value).collect();
+        assert_eq!(read[0], serde_json::json!({"N": "0"}));
+        assert_eq!(read[1], serde_json::json!({"L": [{"N": "0"}]}));
+        assert_eq!(read[2], serde_json::json!({"NS": ["0", "1"]}));
+        assert_eq!(
+            modelled_value(&params[3]),
+            serde_json::json!({"N": "0E-131"})
         );
     }
 

@@ -772,12 +772,14 @@ mod number_arithmetic {
         }
     }
 
-    /// A result that is zero is `0`, whatever scale the arithmetic gave it.
-    /// `1.5E-130 - 1.5E-130` has 131 fraction digits, which as a written
-    /// number would be below the range, but `BigDecimal` displays a zero of
-    /// any scale as `0`, so the result check reads `0`.
+    /// A zero result is range checked on its scale, as a zero written in a
+    /// request is. `1.5E-130 - 1.5E-130` has 131 fraction digits and the
+    /// service refuses it as a `Number overflow` (measured 2026-12-07,
+    /// us-east-1, with these four expressions and a `TransactWriteItems`
+    /// update); `1E-130 - 1E-130` has 130 and is `0`. `BigDecimal` prints
+    /// every zero as `0`, so the check reads the scale of the result.
     #[test]
-    fn a_zero_result_is_zero_whatever_its_scale() {
+    fn a_zero_result_with_more_than_130_fraction_digits_is_refused() {
         let small = "1.5E-130";
         for (expression, stored, value) in [
             ("SET n = n - :v", small, small),
@@ -786,7 +788,24 @@ mod number_arithmetic {
             ("SET n = n + :v", "-1.5E-130", small),
         ] {
             let (result, n) = update_n(expression, stored, value);
-            result.unwrap_or_else(|e| panic!("`{expression}`, n = {stored}: {e:?}"));
+            assert_eq!(validation_message(result), OVERFLOW, "`{expression}`");
+            assert_eq!(
+                n,
+                Some(AttributeValue::N(stored.to_owned())),
+                "`{expression}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_result_with_130_fraction_digits_is_zero() {
+        for (expression, stored, value) in [
+            ("SET n = n - :v", "1E-130", "1E-130"),
+            ("SET n = n - :v", "1.5E-129", "1.5E-129"),
+            ("ADD n :v", "1E-130", "-1E-130"),
+        ] {
+            let (result, n) = update_n(expression, stored, value);
+            result.unwrap_or_else(|e| panic!("`{expression}`: {e:?}"));
             assert_eq!(n, Some(AttributeValue::N("0".to_owned())), "`{expression}`");
         }
     }

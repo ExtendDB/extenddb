@@ -185,17 +185,124 @@ class TestRefused:
         ), text)
 
 
-def test_number_set_holding_a_refused_zero_and_zero(dynamodb_client, string_table):
-    # The request reader no longer folds `0E126` into `0`, so the pair is not
-    # reported as a duplicate. The set is refused either way.
+OVERFLOW_MESSAGE = (
+    "Number overflow. Attempting to store a number with magnitude larger than "
+    "supported range"
+)
+
+
+def _zero_scale(digits: int) -> str:
+    return "0." + "0" * digits
+
+
+def test_partiql_literal_zero_overflow_has_the_literal_suffix(dynamodb_client, string_table):
+    # The same text as `1E126` gets in a literal (measured on the service,
+    # 7 Dec 2026, a table name that does not exist).
     with pytest.raises(ClientError) as ei:
-        dynamodb_client.put_item(
-            TableName=string_table,
-            Item={"pk": {"S": "a"}, "n": {"NS": ["0E126", "0"]}},
+        dynamodb_client.execute_statement(
+            Statement=f"SELECT * FROM \"{string_table}\" WHERE pk = 'a' AND n = 0E126",
         )
     err = ei.value.response["Error"]
-    print("PROBE NS", err["Code"], err["Message"])
     assert err["Code"] == "ValidationException"
+    assert err["Message"] == OVERFLOW_MESSAGE + " under root"
+
+
+def test_partiql_update_parameter_zero_overflow_has_no_prefix(dynamodb_client, string_table):
+    with pytest.raises(ClientError) as ei:
+        dynamodb_client.execute_statement(
+            Statement=f"UPDATE \"{string_table}\" SET n = ? WHERE pk = 'a'",
+            Parameters=[{"N": "0E126"}],
+        )
+    err = ei.value.response["Error"]
+    assert err["Code"] == "ValidationException"
+    assert err["Message"] == OVERFLOW_MESSAGE
+
+
+@pytest.mark.parametrize("digits", [130, 131, 140])
+class TestPartiqlZeroWithManyFractionDigits:
+    """PartiQL reads a zero with no exponent as `0` at any scale, where an item
+    operation refuses one past 130 fraction digits (#1572 review)."""
+
+    def test_insert_literal(self, dynamodb_client, string_table, digits):
+        dynamodb_client.execute_statement(
+            Statement=f"INSERT INTO \"{string_table}\" VALUE "
+            f"{{'pk': 'a', 'n': {_zero_scale(digits)}}}",
+        )
+        stored = dynamodb_client.get_item(
+            TableName=string_table, Key={"pk": {"S": "a"}}, ConsistentRead=True
+        )
+        assert stored["Item"]["n"] == {"N": "0"}
+
+    def test_insert_parameter(self, dynamodb_client, string_table, digits):
+        dynamodb_client.execute_statement(
+            Statement=f"INSERT INTO \"{string_table}\" VALUE {{'pk': ?, 'n': ?}}",
+            Parameters=[{"S": "a"}, {"N": _zero_scale(digits)}],
+        )
+        stored = dynamodb_client.get_item(
+            TableName=string_table, Key={"pk": {"S": "a"}}, ConsistentRead=True
+        )
+        assert stored["Item"]["n"] == {"N": "0"}
+
+    def test_select_literal_and_parameter(self, dynamodb_client, string_table, digits):
+        dynamodb_client.put_item(
+            TableName=string_table, Item={"pk": {"S": "a"}, "n": {"N": "0"}}
+        )
+        zero = _zero_scale(digits)
+        literal = dynamodb_client.execute_statement(
+            Statement=f"SELECT pk FROM \"{string_table}\" WHERE pk = 'a' AND n = {zero}",
+        )
+        parameter = dynamodb_client.execute_statement(
+            Statement=f"SELECT pk FROM \"{string_table}\" WHERE pk = ? AND n = ?",
+            Parameters=[{"S": "a"}, {"N": zero}],
+        )
+        assert literal["Items"] == parameter["Items"] == [{"pk": {"S": "a"}}]
+
+    def test_update_literal_and_parameter(self, dynamodb_client, string_table, digits):
+        dynamodb_client.put_item(
+            TableName=string_table, Item={"pk": {"S": "a"}, "n": {"N": "1"}}
+        )
+        zero = _zero_scale(digits)
+        dynamodb_client.execute_statement(
+            Statement=f"UPDATE \"{string_table}\" SET n = {zero} WHERE pk = 'a'",
+        )
+        dynamodb_client.execute_statement(
+            Statement=f"UPDATE \"{string_table}\" SET m = ? WHERE pk = 'a' AND n = ?",
+            Parameters=[{"N": zero}, {"N": zero}],
+        )
+        stored = dynamodb_client.get_item(
+            TableName=string_table, Key={"pk": {"S": "a"}}, ConsistentRead=True
+        )
+        assert stored["Item"]["n"] == {"N": "0"}
+        assert stored["Item"]["m"] == {"N": "0"}
+
+    def test_delete_literal_and_parameter(self, dynamodb_client, string_table, digits):
+        zero = _zero_scale(digits)
+        for statement, parameters in [
+            (f"DELETE FROM \"{string_table}\" WHERE pk = 'a' AND n = {zero}", []),
+            (f"DELETE FROM \"{string_table}\" WHERE pk = ? AND n = ?",
+             [{"S": "a"}, {"N": zero}]),
+        ]:
+            dynamodb_client.put_item(
+                TableName=string_table, Item={"pk": {"S": "a"}, "n": {"N": "0"}}
+            )
+            if parameters:
+                dynamodb_client.execute_statement(Statement=statement, Parameters=parameters)
+            else:
+                dynamodb_client.execute_statement(Statement=statement)
+            stored = dynamodb_client.get_item(
+                TableName=string_table, Key={"pk": {"S": "a"}}, ConsistentRead=True
+            )
+            assert "Item" not in stored
+
+
+@pytest.mark.parametrize("members", [["0E126", "0"], ["0", "0E126"]])
+def test_number_set_holding_a_refused_zero_and_zero(dynamodb_client, string_table, members):
+    # The set is refused as an overflow in either order, not as a set that
+    # holds a number twice.
+    _refused(lambda: dynamodb_client.put_item(
+        TableName=string_table,
+        Item={"pk": {"S": "a"}, "n": {"NS": members}},
+    ), OVERFLOW)
 
 
 @pytest.mark.parametrize("value", ACCEPTED)

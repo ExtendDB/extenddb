@@ -67,10 +67,57 @@ fn significant_digits_ignore_leading_and_trailing_zeros() {
 }
 
 #[test]
-fn zero_is_accepted_at_any_scale() {
-    for text in ["0", "-0", "0.000", "0e-500", "000e2147483647"] {
+fn zero_without_an_exponent_is_accepted_at_any_scale() {
+    let long = format!("0.{}", "0".repeat(200));
+    for text in ["0", "-0", "0.000", long.as_str(), "-.000"] {
         assert_eq!(problem(text), None, "{text}");
     }
+}
+
+#[test]
+fn zero_with_an_exponent_is_range_checked() {
+    for text in ["0E125", "0.0E126", "0E-130", "0e0", "000e-5", "-0E-130"] {
+        assert_eq!(problem(text), None, "{text}");
+    }
+    for text in ["0E126", "0.0E200", "-0E126", "0e999", "000e2147483647"] {
+        assert_eq!(problem(text), Some(NumberProblem::Overflow), "{text}");
+    }
+    for text in ["0E-131", "0.0E-130", "0e-500", "-0E-131"] {
+        assert_eq!(problem(text), Some(NumberProblem::Underflow), "{text}");
+    }
+}
+
+#[test]
+fn a_zero_past_the_scale_is_read_as_a_zero() {
+    let at = |n: usize| format!("0.{}", "0".repeat(n));
+    assert!(!is_zero_past_the_scale(&at(130)));
+    assert!(is_zero_past_the_scale(&at(131)));
+    assert!(is_zero_past_the_scale(&format!("-{}", at(140))));
+    assert!(is_zero_past_the_scale(&format!(".{}", "0".repeat(131))));
+    assert!(!is_zero_past_the_scale(&format!("{}E0", at(131))));
+    assert!(!is_zero_past_the_scale(&format!("{}1", at(131))));
+    assert!(!is_zero_past_the_scale("0"));
+    assert_eq!(literal_text(at(131)), "0.0");
+    assert_eq!(literal_text(at(130)), at(130));
+}
+
+#[test]
+fn the_lexer_reads_a_zero_past_the_scale_as_a_decimal_zero() {
+    use crate::partiql::lexer::{TokenKind, lex};
+    let zero = format!("0.{}", "0".repeat(131));
+    let tokens = lex(&format!(
+        "n = {zero} AND m = .{} AND k = 1.5",
+        "0".repeat(140)
+    ))
+    .unwrap();
+    let numbers: Vec<&str> = tokens
+        .iter()
+        .filter_map(|t| match &t.kind {
+            TokenKind::Number(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(numbers, ["0.0", "0.0", "1.5"]);
 }
 
 #[test]

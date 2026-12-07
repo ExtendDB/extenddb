@@ -159,7 +159,9 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
             let len =
                 number_len(&chars, i).ok_or_else(|| malformed_number(start_line, start_col))?;
             tokens.push(Token {
-                kind: TokenKind::Number(chars[i..i + len].iter().collect()),
+                kind: TokenKind::Number(super::number::literal_text(
+                    chars[i..i + len].iter().collect(),
+                )),
                 line: start_line,
                 column: start_col,
                 length: len,
@@ -246,7 +248,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     number_len(&chars, i).ok_or_else(|| malformed_number(start_line, start_col))?;
                 let text: String = chars[i..i + len].iter().collect();
                 tokens.push(Token {
-                    kind: TokenKind::Number(text),
+                    kind: TokenKind::Number(super::number::literal_text(text)),
                     line: start_line,
                     column: start_col,
                     length: len,

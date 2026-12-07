@@ -768,6 +768,11 @@ fn import_row_refuses_a_number_out_of_range() {
             json!({"pk": {"S": "a"}, "n": {"N": "1E999999999"}}),
             NumberFault::Overflow,
         ),
+        // A zero is read as a number of its magnitude: `0E126` overflows.
+        (
+            json!({"pk": {"S": "a"}, "n": {"N": "0E126"}}),
+            NumberFault::Overflow,
+        ),
         (
             json!({"pk": {"S": "a"}, "n": {"N": "1E-131"}}),
             NumberFault::Underflow,
@@ -833,7 +838,4 @@ fn import_row_accepts_what_the_service_imports() {
     ] {
         assert_eq!(import_row(&import_item(&row)), Ok(()), "{row}");
     }
-    // `0E126` is read as a `Number overflow` as any number of that magnitude.
-    let zero = json!({"pk": {"S": "a"}, "n": {"N": "0E126"}});
-    assert!(import_row(&import_item(&zero)).is_err());
 }

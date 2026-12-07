@@ -172,7 +172,22 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
     let decimal = read_decimal(text).ok_or(NumberProblem::Unconvertible)?;
     let significant = decimal.digits.trim_start_matches('0');
     if significant.is_empty() {
-        // Zero, whatever its scale.
+        // A zero without an exponent is accepted at any scale (see
+        // [`is_zero_past_the_scale`]). One with an exponent is range checked
+        // on its exponent less its fraction digits, as the service does in
+        // PartiQL and in `PutItem`: `0E126` is an overflow, `0E-131` and
+        // `0.0E-130` an underflow, `0E125` and `0E-130` are zero. It counts
+        // as one digit, as the item check does.
+        if !text.contains(['e', 'E']) {
+            return Ok(());
+        }
+        let magnitude = 1 - i64::from(decimal.scale);
+        if magnitude > MAX_MAGNITUDE {
+            return Err(NumberProblem::Overflow);
+        }
+        if magnitude < MIN_MAGNITUDE {
+            return Err(NumberProblem::Underflow);
+        }
         return Ok(());
     }
     if significant.trim_end_matches('0').len() > MAX_SIGNIFICANT_DIGITS {
@@ -193,6 +208,37 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
         return Err(NumberProblem::Underflow);
     }
     Ok(())
+}
+
+/// The most fraction digits a zero without an exponent has before the item
+/// number check refuses it (its magnitude is then below the range).
+const MAX_ZERO_FRACTION_DIGITS: usize = 130;
+
+/// Whether `text` is a zero written with a decimal point, no exponent and
+/// more than 130 fraction digits, such as a Java `BigDecimal` zero of scale
+/// 200 written out. PartiQL reads it as `0` where the item operations refuse
+/// it: the service answers a PartiQL `INSERT` of it, and a `SELECT`, `UPDATE`
+/// or `DELETE` that holds it, as it answers `0` (measured 2026-12-07,
+/// us-east-1, a literal and a parameter with 131 and 140 zeros). A zero with
+/// an exponent (`0E126`, `0E-131`) is not one: the service refuses it in
+/// PartiQL as it does in `PutItem`.
+pub(crate) fn is_zero_past_the_scale(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    unsigned.split_once('.').is_some_and(|(whole, fraction)| {
+        fraction.len() > MAX_ZERO_FRACTION_DIGITS
+            && whole.bytes().chain(fraction.bytes()).all(|b| b == b'0')
+    })
+}
+
+/// The text of a number literal as the statement carries on: a zero past the
+/// scale is `0.0`, which keeps it a decimal zero for the negative zero check
+/// and is inside the item number range.
+pub(crate) fn literal_text(text: String) -> String {
+    if is_zero_past_the_scale(&text) {
+        "0.0".to_owned()
+    } else {
+        text
+    }
 }
 
 /// Whether `text`, a number with an optional sign, is a zero written with a
