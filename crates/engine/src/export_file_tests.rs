@@ -10,27 +10,6 @@ use extenddb_core::types::AttributeValue;
 /// Exports per run of [`the_file_is_complete_when_the_export_answers`].
 const EXPORTS: usize = 200;
 
-/// A fresh directory under the temp dir, removed when dropped.
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("eb-export-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn item(n: usize) -> Item {
     Item::from([
         ("pk".to_owned(), AttributeValue::S(format!("item-{n}"))),
@@ -93,11 +72,11 @@ fn assert_no_file(path: &Path) {
 /// found short by a read made at once.
 #[tokio::test]
 async fn the_file_is_complete_when_the_export_answers() {
-    let dir = Dir::new();
+    let dir = tempfile::tempdir().unwrap();
     let items = items(3);
     let expected = u64::try_from(bytes_of(&items)).unwrap();
     for n in 0..EXPORTS {
-        let path = dir.join(&format!("export-{n}.json"));
+        let path = dir.path().join(format!("export-{n}.json"));
         let mut file = create(&path).await;
         let count = write_export_file(&mut file, &path, 3, pages(vec![items.clone()]))
             .await
@@ -114,8 +93,8 @@ async fn the_file_is_complete_when_the_export_answers() {
 /// same path is not refused as an existing file.
 #[tokio::test]
 async fn an_export_over_the_item_limit_leaves_no_file_and_the_path_can_be_reused() {
-    let dir = Dir::new();
-    let path = dir.join("export.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.json");
     let pages_of_two = || pages(vec![items(2), items(2)]);
 
     let mut file = create(&path).await;
@@ -141,8 +120,8 @@ async fn an_export_over_the_item_limit_leaves_no_file_and_the_path_can_be_reused
 /// A scan that fails after a page was written leaves no file either.
 #[tokio::test]
 async fn an_export_whose_scan_fails_leaves_no_file() {
-    let dir = Dir::new();
-    let path = dir.join("export.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.json");
     let mut file = create(&path).await;
     let mut calls = 0;
     let err = write_export_file(&mut file, &path, 10, |_| {
@@ -168,8 +147,8 @@ async fn an_export_whose_scan_fails_leaves_no_file() {
 /// disconnects, leaves no file.
 #[tokio::test]
 async fn a_dropped_export_leaves_no_file() {
-    let dir = Dir::new();
-    let path = dir.join("export.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.json");
     let mut file = create(&path).await;
     let second_page_asked = tokio::sync::Notify::new();
     let mut calls = 0;
@@ -345,8 +324,8 @@ mod unix {
             run_in_child(NAME);
             return;
         }
-        let dir = Dir::new();
-        let path = dir.join("export.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
         let items = items(3);
         let first_two = u64::try_from(bytes_of(&items[..2])).unwrap();
         let mut file = create(&path).await;
@@ -375,8 +354,8 @@ mod unix {
             run_in_child(NAME);
             return;
         }
-        let dir = Dir::new();
-        let path = dir.join("export.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
         let page = items(3);
         let inside_second_line = u64::try_from(bytes_of(&page[..1])).unwrap() + 4;
         let mut file = create(&path).await;
@@ -399,8 +378,8 @@ mod unix {
     /// from the file's sync and from no other call.
     #[tokio::test]
     async fn a_file_whose_sync_fails_answers_cannot_write() {
-        let dir = Dir::new();
-        let path = dir.join("export.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
         let (_reader, writer) = std::io::pipe().unwrap();
         let writer = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
         let mut file = tokio::fs::File::from_std(writer);
@@ -425,8 +404,8 @@ mod unix {
             return;
         }
         let (warnings, _capture) = Warnings::capture();
-        let dir = Dir::new();
-        let write_only = dir.join("write-only");
+        let dir = tempfile::tempdir().unwrap();
+        let write_only = dir.path().join("write-only");
         std::fs::create_dir(&write_only).unwrap();
         std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
         let path = write_only.join("export.json");
@@ -436,7 +415,7 @@ mod unix {
         drop(file);
         // Search permission is enough to read the file by its path.
         let written = std::fs::read(&path).map(|bytes| bytes.len());
-        // Restored before any assert, so `Dir` can remove the directory.
+        // Restored before any assert, so `TempDir` can remove the directory.
         std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(result.unwrap(), 3);
         assert_eq!(written.unwrap(), bytes_of(&items));
@@ -498,8 +477,8 @@ mod unix {
     async fn a_failing_export_leaves_the_file_of_another_export_at_its_path() {
         use tokio::sync::Notify;
 
-        let dir = Dir::new();
-        let path = dir.join("export.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
 
         let a_paused = Notify::new();
         let a_resume = Notify::new();
@@ -586,8 +565,8 @@ mod unix {
             run_in_child(NAME);
             return;
         }
-        let dir = Dir::new();
-        let path = dir.join("export.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
         let mut file = create(&path).await;
         let mut pages_asked = 0;
         let replaced = set_open_files_limit(3);
@@ -596,7 +575,7 @@ mod unix {
             std::future::ready(Ok((items(2), None)))
         })
         .await;
-        // Restored before any assert, so `Dir` can remove the directory.
+        // Restored before any assert, so `TempDir` can remove the directory.
         set_open_files_limit(replaced);
         let err = result.unwrap_err();
         assert!(is_cannot_write(&err), "{err:?}");
@@ -610,9 +589,9 @@ mod unix {
     /// failed export leaves the symlink at the path.
     #[tokio::test]
     async fn a_symlink_put_at_the_path_of_a_failing_export_is_left() {
-        let dir = Dir::new();
-        let path = dir.join("export.json");
-        let moved = dir.join("moved.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
+        let moved = dir.path().join("moved.json");
         let mut file = create(&path).await;
         let mut calls = 0;
         let result = write_export_file(&mut file, &path, 10, |_| {
@@ -652,8 +631,8 @@ mod unix {
             return;
         }
         let (warnings, _capture) = Warnings::capture();
-        let dir = Dir::new();
-        let sub = dir.join("sub");
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         let path = sub.join("export.json");
         let mut file = create(&path).await;
@@ -672,7 +651,7 @@ mod unix {
         .await;
         drop(file);
         let left = std::fs::symlink_metadata(&path);
-        // Restored before any assert, so `Dir` can remove the directory.
+        // Restored before any assert, so `TempDir` can remove the directory.
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_err(), "{result:?}");
         assert!(left.is_ok(), "the file is still at its path: {left:?}");
