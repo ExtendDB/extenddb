@@ -138,11 +138,11 @@ impl AuthProvider for BuiltinAuthProvider {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<AuthIdentity, DynamoDbError> {
-        // Extract Authorization header
+        // Extract Authorization header. An absent header reads as an empty
+        // value, which the parse answers as a request with no header.
         let auth_header = headers
             .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(DynamoDbError::missing_authentication_token)?;
+            .map_or(&b""[..], |value| value.as_bytes());
 
         // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
         // DynamoDB reads the parts by position on these operations when the
@@ -168,7 +168,8 @@ impl AuthProvider for BuiltinAuthProvider {
                         | "TransactWriteItems"
                 )
             });
-        let parsed = sigv4::parse::parse_authorization(auth_header, by_position)?;
+        let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");
+        let parsed = sigv4::parse::parse_authorization(auth_header, has_date, by_position)?;
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key
