@@ -1065,9 +1065,9 @@ the file's directory entry.
 
 ### `Cannot create export file`
 
-**Cause:** The parent directory exists, but the server could not create the file in it: no write permission on the directory, a read-only filesystem, or a full disk.
+**Cause:** The parent directory exists, but the server could not create the file in it: no write permission on the directory, a read-only filesystem, or a filesystem with no free inodes. A filesystem whose data space is full can still create the file, and the export then answers `Cannot write export file`.
 
-**Fix:** Give the extenddb process write access to the destination directory, or free disk space, then export again.
+**Fix:** Give the extenddb process write access to the destination directory, or free inodes on the filesystem by removing files, then export again.
 
 ### `Cannot write export file`
 
