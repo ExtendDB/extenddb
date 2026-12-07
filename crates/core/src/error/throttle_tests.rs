@@ -152,6 +152,8 @@ fn throttle_error_documents_match_the_service() {
         ),
     ];
     for (error, expected) in cases {
-        assert_eq!(error_document(&error), expected, "{error:?}");
+        let document: serde_json::Value =
+            serde_json::from_slice(&error_document(&error)).expect("JSON body");
+        assert_eq!(document, expected, "{error:?}");
     }
 }
