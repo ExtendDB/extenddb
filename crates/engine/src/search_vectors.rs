@@ -90,7 +90,9 @@ pub async fn handle_search_vectors(
 }
 
 /// Handle a `SearchVectors` request that [`check_search_vectors_request`]
-/// checked for the account and storage engine of `ctx`.
+/// checked for the account and storage engine of `ctx`. The server calls this
+/// in place of [`crate::dispatch_with_throttle_events`], inside the request
+/// scope, so it writes that function's trace event at entry.
 ///
 /// # Errors
 ///
@@ -100,6 +102,7 @@ pub async fn handle_checked_search_vectors(
     checked: CheckedSearchVectors,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::trace_dispatch_entry("SearchVectors");
     search(checked.0, ctx).await
 }
 

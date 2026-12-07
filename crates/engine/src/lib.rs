@@ -7,6 +7,8 @@
 //! inputs, dispatches operations by name, and translates storage errors into
 //! `DynamoDB`-format error responses.
 
+#[macro_use]
+mod fault_log;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm; on wasm32 `dispatch` refuses its four operations
@@ -66,6 +68,8 @@ mod query_key_size_tests;
 pub mod query_key_values;
 mod read_helpers;
 mod request_limits;
+#[cfg(test)]
+mod request_scope_log_tests;
 mod scan;
 mod search_vectors;
 mod search_vectors_extended;
@@ -224,7 +228,7 @@ pub(crate) fn sanitize_storage_error(e: extenddb_storage::error::StorageError) -
     if let extenddb_storage::error::StorageError::Service(e) = e {
         return create_table::service_err_to_dynamo(e);
     }
-    tracing::error!(internal_error = %e, "storage internal error");
+    log_storage_fault!(e, "storage internal error");
     DynamoDbError::InternalServerError("Internal server error".to_owned())
 }
 
@@ -561,6 +565,15 @@ pub async fn dispatch(
 /// `throttled_tables`. Such a batch answers the throttle error alone; its
 /// events are those `DispatchMetrics::throttled_tables` carries on a 200.
 ///
+/// The server calls this inside the request scope
+/// (`extenddb_storage::request_scope`), so everything reached from here on the
+/// same task, including the storage backend and the error mappers, can read
+/// the request id and operation. The trace event at entry, under the target
+/// `extenddb_engine::dispatch`, is written inside that scope too. The engine
+/// writes it once for each request that reaches dispatch, here or in
+/// [`handle_checked_search_vectors`]. A request refused before dispatch
+/// writes none.
+///
 /// # Errors
 ///
 /// The error of the operation's handler.
@@ -571,6 +584,7 @@ pub async fn dispatch_with_throttle_events(
     server_addr: &str,
     throttled_tables: &mut std::collections::BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
+    trace_dispatch_entry(operation);
     match operation {
         "CreateTable" => handle_create_table(body, ctx)
             .await
@@ -694,6 +708,15 @@ pub async fn dispatch_with_throttle_events(
         )),
         _ => Err(DynamoDbError::UnknownOperationException(String::new())),
     }
+}
+
+/// The trace event at dispatch entry, under the target
+/// `extenddb_engine::dispatch`, with the operation. The server reaches an
+/// operation's handler through [`dispatch_with_throttle_events`] or, for a
+/// `SearchVectors` request it checked, [`handle_checked_search_vectors`];
+/// each writes this event once.
+fn trace_dispatch_entry(operation: &str) {
+    tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
 }
 
 #[cfg(test)]
