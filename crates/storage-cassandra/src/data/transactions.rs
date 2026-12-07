@@ -806,9 +806,8 @@ impl CassandraEngine {
                     }
                 } else {
                     // Delete of an existing item (mark the real row), or an
-                    // unconditional delete of a missing item. On a key with no
-                    // row, the UPDATE-IF writes a row that holds only the two
-                    // marker columns, and rollback_single_operation clears it.
+                    // unconditional delete of a missing item (UPDATE-IF is a no-op,
+                    // leaving no marker — the serialize-only guarantee).
                     self.prepare_item(key_info, key, txn_id, txn_timestamp, false)
                         .await?;
                 }
