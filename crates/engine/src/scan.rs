@@ -18,7 +18,7 @@ use extenddb_storage::error::StorageError;
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
-use crate::expression_helpers::{build_expression_maps, parse_optional_filter};
+use crate::expression_helpers::build_expression_maps;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
 };
@@ -68,16 +68,10 @@ pub async fn handle_scan(
     )?;
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
-    // The Limit, Segment and TotalSegments ranges come before the expression
-    // checks and the table lookup (measured 2026-11-19: `Limit: 0` or
-    // `TotalSegments: 0` beside a filter syntax error, an undefined value, an
-    // operand of the wrong type, an operator count over the cap, an unused
-    // value or a missing table answers the range). The Segment pairing and
-    // order checks come after the operator count and stay below.
-    validate_scan_ranges(&input)?;
-
-    // Validate Filter/Projection expressions before the existence
-    // check; index resolution, Segment pairing, Select and key checks stay after.
+    // Limit and the Segment range checks come first, then the Filter and
+    // Projection expressions and the Segment pairing checks, all before the
+    // existence check; index resolution, the Select checks that need the index
+    // and the key checks stay after it.
 
     // --- Legacy vs expression mutual exclusivity checks ---
     let has_fe = input.filter_expression.is_some();
@@ -88,6 +82,14 @@ pub async fn handle_scan(
         .as_ref()
         .is_some_and(|a| !a.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
+
+    // The range checks on Limit, Segment and TotalSegments are parameter-level
+    // checks the service runs ahead of every expression check (measured
+    // 2026-10-14: a Scan with an undefined filter value and Limit 0 reports the
+    // limit; see `validate_scan_ranges`). That Segment and TotalSegments go
+    // together, and Segment is below TotalSegments, is checked after the
+    // expressions (see below).
+    validate_scan_ranges(&input)?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
@@ -129,41 +131,46 @@ pub async fn handle_scan(
         input.scan_filter.as_ref().map_or(0, HashMap::len),
     )?;
 
-    // Parse FilterExpression or desugar legacy ScanFilter
-    let (filter, filter_maps) = if let Some(ref sf) = input.scan_filter {
-        if sf.is_empty() {
-            (
-                parse_optional_filter(input.filter_expression.as_deref(), &ctx.limits)?,
-                None,
-            )
-        } else {
+    // Parse FilterExpression or desugar legacy ScanFilter. The expression
+    // form runs the service's ordered semantic walk (references, functions,
+    // operand types) here, ahead of the projection, the unused check, and the
+    // table lookup, so an undefined `:q` is a request error even when no row
+    // would be evaluated (measured 2026-10-14 on an empty table). A legacy
+    // ScanFilter skips the parser; desugar_filter checks each
+    // ComparisonOperator against its value count and types with the service's
+    // messages, still before any row is read.
+    let (filter, filter_maps) =
+        if let Some(sf) = input.scan_filter.as_ref().filter(|sf| !sf.is_empty()) {
             let cond_op = input.conditional_operator.unwrap_or_default();
             let (expr, fmaps) = desugar_filter(sf, cond_op)?;
             (Some(expr), Some(fmaps))
-        }
-    } else {
-        (
-            parse_optional_filter(input.filter_expression.as_deref(), &ctx.limits)?,
-            None,
-        )
-    };
+        } else {
+            match input.filter_expression.as_deref() {
+                Some(expr) if !expr.is_empty() => (
+                    Some(crate::expression_helpers::parse_condition_checked(
+                        expr,
+                        &maps,
+                        &ctx.limits,
+                        true,
+                        ExpressionKind::Filter,
+                    )?),
+                    None,
+                ),
+                _ => (None, None),
+            }
+        };
 
-    // A FilterExpression's placeholders and operand types, then its operator
-    // count, are checked before the projection, the unused placeholder check
-    // and the table lookup (measured 2026-10-25 and 2026-11-19: the count
-    // beats an unused value, a missing table and an unknown IndexName, and an
-    // undefined placeholder or an operand of the wrong type beats the count).
-    // A legacy ScanFilter of 160 conditions is accepted (measured
-    // 2026-10-25), so it is not counted.
+    // The operator count of a FilterExpression comes after its references and
+    // operand types, which `parse_condition_checked` checked above, and before
+    // the projection, the unused placeholder check and the table lookup
+    // (measured 2026-10-25 and 2026-11-19: the count beats an unused value, a
+    // missing table and an unknown IndexName, and an undefined placeholder or
+    // an operand of the wrong type beats the count). A legacy ScanFilter of
+    // 160 conditions is accepted (measured 2026-10-25), so it is not counted.
     if filter_maps.is_none()
         && let Some(ref f) = filter
     {
-        crate::expression_helpers::check_parsed_condition(
-            f,
-            &maps,
-            ExpressionKind::Filter,
-            &ctx.limits,
-        )?;
+        crate::expression_helpers::check_operator_count(f, ExpressionKind::Filter, &ctx.limits)?;
     }
 
     // Parse ProjectionExpression or desugar legacy AttributesToGet
@@ -254,6 +261,34 @@ pub async fn handle_scan(
         )?;
     }
 
+    // Segment and TotalSegments go together, and Segment is below
+    // TotalSegments. The service checks this after the expressions and the
+    // unused names and values, and before the table lookup (measured
+    // 2026-10-27: an undefined filter value is reported ahead of a Segment
+    // with no TotalSegments, which is reported ahead of a missing table).
+    // DynamoDB returns a different message per direction.
+    match (input.segment, input.total_segments) {
+        (Some(_), None) => {
+            return Err(DynamoDbError::ValidationException(
+                "The TotalSegments parameter is required but was not present in the request when Segment parameter is present"
+                    .to_owned(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(DynamoDbError::ValidationException(
+                "The Segment parameter is required but was not present in the request when parameter TotalSegments is present"
+                    .to_owned(),
+            ));
+        }
+        (Some(seg), Some(total)) if seg >= total => {
+            return Err(DynamoDbError::ValidationException(format!(
+                "The Segment parameter is zero-based and must be less than parameter TotalSegments: \
+                 Segment: {seg} is not less than TotalSegments: {total}"
+            )));
+        }
+        _ => {}
+    }
+
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx
         .table_key_info(&input.table_name)
@@ -326,31 +361,6 @@ pub async fn handle_scan(
         )?;
     }
 
-    // The Segment and TotalSegments pairing and order, after the operator
-    // count (measured 2026-11-19). The service reports a missing partner with
-    // a message per direction. The ranges are checked in validate_scan_ranges.
-    match (input.segment, input.total_segments) {
-        (Some(_), None) => {
-            return Err(DynamoDbError::ValidationException(
-                "The TotalSegments parameter is required but was not present in the request when Segment parameter is present"
-                    .to_owned(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(DynamoDbError::ValidationException(
-                "The Segment parameter is required but was not present in the request when parameter TotalSegments is present"
-                    .to_owned(),
-            ));
-        }
-        (Some(seg), Some(total)) if seg >= total => {
-            return Err(DynamoDbError::ValidationException(format!(
-                "The Segment parameter is zero-based and must be less than parameter TotalSegments: \
-                 Segment: {seg} is not less than TotalSegments: {total}"
-            )));
-        }
-        _ => {}
-    }
-
     // For index scans, build a key_info that reflects the index's key schema.
     let scan_key_info = if let Some(ref idx) = index_info {
         TableKeyInfo {
@@ -365,6 +375,7 @@ pub async fn handle_scan(
             local_secondary_indexes: key_info.local_secondary_indexes.clone(),
             stream_specification: None, // Scans don't capture stream records
             vector_indexes: key_info.vector_indexes.clone(),
+            creation_date_time: key_info.creation_date_time,
         }
     } else {
         key_info.clone()
@@ -443,19 +454,6 @@ pub async fn handle_scan(
         }
     }
 
-    // The operand types of a legacy ScanFilter, before any rows are scanned.
-    // A FilterExpression's were checked with its placeholders above.
-    if filter_maps.is_some()
-        && let Some(ref f) = filter
-    {
-        extenddb_core::expression::validate_begins_with_operands(f, &combined_maps).map_err(
-            |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
-        )?;
-        extenddb_core::expression::validate_ordering_operand_types(f, &combined_maps).map_err(
-            |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
-        )?;
-    }
-
     // Determine which key schema to use for LastEvaluatedKey extraction.
     // For index scans the LEK carries the index key and the base table key,
     // and the same shape addresses each chunk read from storage.
@@ -530,12 +528,14 @@ pub async fn handle_scan(
 /// check reports the first of them. A missing partner is reported by the
 /// pairing check in `handle_scan`.
 fn validate_scan_ranges(input: &ScanInput) -> Result<(), DynamoDbError> {
+    // The service's Limit text carries neither the value nor a lower-case
+    // member name, for Scan as for Query (measured 2026-10-27).
     if let Some(limit) = input.limit
         && limit < 1
     {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{limit}' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1"
-        )));
+        return Err(DynamoDbError::ValidationException(
+            "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
+        ));
     }
     if let Some(seg) = input.segment {
         if seg < 0 {

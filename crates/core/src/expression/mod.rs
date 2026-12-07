@@ -26,6 +26,7 @@ mod search_condition;
 #[cfg(feature = "search-inequality-filters")]
 pub mod search_filter;
 pub mod search_params;
+mod semantics;
 mod syntax_error;
 #[cfg(test)]
 mod test_timeout;
@@ -34,12 +35,12 @@ mod update_evaluator;
 mod update_parser;
 
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
-pub use evaluator::evaluate_condition;
+pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
     KeyClauseOperand, KeyCondition, SortKeyCondition, key_condition_clause_operands,
     parse_key_condition, parse_key_condition_from,
 };
-pub use kind::{ExpressionKind, check_expression_size};
+pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
 pub use operand_check::validate_placeholders_and_operands;
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
@@ -49,15 +50,19 @@ pub use parser::{
 pub use projection::{Projection, parse_projection, parse_projection_from};
 pub use reserved_words::validate_no_reserved_words;
 pub use resolver::{
-    ExpressionMaps, collect_key_condition_refs, collect_value_placeholders, resolve_element_name,
-    resolve_name_ref, resolve_path, validate_begins_with_operands, validate_expression_param_usage,
-    validate_ordering_operand_types, validate_unused_attributes,
+    ExpressionMaps, attribute_type_code, collect_key_condition_refs, collect_value_placeholders,
+    resolve_element_name, resolve_name_ref, resolve_path, validate_begins_with_operands,
+    validate_expression_param_usage, validate_ordering_operand_types, validate_unused_attributes,
+    validate_update_paths_disjoint,
 };
 pub use search_condition::{
     MAX_INLINE_FILTER_CONDITIONS, MAX_PARTITION_KEY_CONDITIONS, MAX_SEARCH_CONDITIONS,
     SearchCondition, search_condition_name_refs, validate_conditions_against_search_schema,
     validate_search_condition_expression,
 };
+pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
-pub use update_parser::{parse_update, parse_update_from};
+pub use update_parser::{
+    ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
+};

@@ -19,11 +19,14 @@
 //! A parenthesized value and a function call each nest one level. Past
 //! `max_expression_depth` levels the expression is refused before the parser
 //! recurses further, so the stack a parse takes stays bounded whatever the
-//! size and token limits allow.
+//! size and token limits allow. The call that crosses the limit is checked by
+//! name, and a call the semantic pass refuses gets that refusal instead of the
+//! depth error. No other call is checked.
 
 use super::ast::{ArithOp, Expr, UpdateAction};
 use super::kind::ExpressionKind;
 use super::parser_common;
+use super::semantics::check_update_call_name;
 use super::syntax_error::{is_operator_or_keyword, syntax_error};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
@@ -64,20 +67,47 @@ impl Nesting {
     }
 }
 
+/// One `SET`, `REMOVE`, `ADD`, or `DELETE` section of a parsed update
+/// expression: its keyword and the range of actions it holds, in expression
+/// order. A keyword may appear more than once in the parse; the semantic pass
+/// reports the repetition after it has checked the section's own actions, as
+/// Amazon DynamoDB does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSection {
+    pub keyword: &'static str,
+    pub actions: std::ops::Range<usize>,
+}
+
+/// The grammar-level result of parsing an `UpdateExpression`: the actions in
+/// expression order and the sections that group them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedUpdate {
+    pub actions: Vec<UpdateAction>,
+    pub sections: Vec<UpdateSection>,
+}
+
 /// Parse an update expression token stream into a list of actions, with the
-/// default depth limit.
+/// grammar-only checks plus the repeated-section rule, and the default depth
+/// limit.
+///
+/// Callers that go on to run [`validate_update_semantics`](super::semantics::validate_update_semantics) should use
+/// [`parse_update_sections`] instead; this entry point serves the storage
+/// crates' tests and other callers that need only a parsed action list.
 ///
 /// # Errors
 ///
 /// Returns `ValidationException` for syntax errors or depth exceeded.
 pub fn parse_update(tokens: &[Token]) -> Result<Vec<UpdateAction>, DynamoDbError> {
-    parse_update_from(tokens, "", DEFAULT_MAX_DEPTH)
+    let parsed = parse_update_sections(tokens, "", DEFAULT_MAX_DEPTH)?;
+    check_sections_unique(&parsed.sections)?;
+    Ok(parsed.actions)
 }
 
-/// Parse an update expression whose tokens came from `source`, nesting at
-/// most `max_depth` levels of parentheses and function calls. A syntax error
-/// quotes the source window around the offending token as Amazon `DynamoDB`
-/// does. An empty `source` joins the token texts instead.
+/// Parse an update expression whose tokens came from `source`, with the
+/// repeated-section rule, nesting at most `max_depth` levels of parentheses
+/// and function calls. A syntax error quotes the source window around the
+/// offending token as Amazon `DynamoDB` does. An empty `source` joins the
+/// token texts instead.
 ///
 /// # Errors
 ///
@@ -87,37 +117,78 @@ pub fn parse_update_from(
     source: &str,
     max_depth: usize,
 ) -> Result<Vec<UpdateAction>, DynamoDbError> {
+    let parsed = parse_update_sections(tokens, source, max_depth)?;
+    check_sections_unique(&parsed.sections)?;
+    Ok(parsed.actions)
+}
+
+/// Grammar pass over an `UpdateExpression`.
+///
+/// Only syntax is checked here: the section keywords, the shape of each
+/// action, and balanced parentheses. Any identifier followed by `(` parses
+/// as a function call with its name kept as written, operand counts are not
+/// checked, and a section keyword may repeat. Amazon DynamoDB reports every
+/// syntax error ahead of every semantic one, so the semantic rules (function
+/// names, operand counts and types, undefined references, repeated sections,
+/// overlapping paths) run afterwards in [`validate_update_semantics`](super::semantics::validate_update_semantics) over
+/// the returned tree.
+///
+/// A syntax error quotes the window of `source` around the offending token
+/// as Amazon `DynamoDB` does. An empty `source` joins the token texts
+/// instead.
+///
+/// The parse nests at most `max_depth` levels of parentheses and function
+/// calls.
+///
+/// # Errors
+///
+/// Returns `ValidationException` for syntax errors or depth exceeded.
+pub fn parse_update_sections(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+) -> Result<ParsedUpdate, DynamoDbError> {
     parser_common::check_redundant_parens(tokens).map_err(|msg| {
         DynamoDbError::ValidationException(format!("Invalid UpdateExpression: {msg}"))
     })?;
 
     let mut pos = 0;
     let mut actions = Vec::new();
+    let mut sections: Vec<UpdateSection> = Vec::new();
     let mut nesting = Nesting::new(max_depth);
 
     while pos < tokens.len() {
-        match &tokens[pos] {
+        let start = actions.len();
+        let keyword = match &tokens[pos] {
             Token::Set => {
                 pos += 1;
                 parse_set_actions(tokens, source, &mut pos, &mut actions, &mut nesting)?;
+                "SET"
             }
             Token::Remove => {
                 pos += 1;
                 parse_remove_actions(tokens, source, &mut pos, &mut actions)?;
+                "REMOVE"
             }
             Token::Add => {
                 pos += 1;
                 parse_add_actions(tokens, source, &mut pos, &mut actions)?;
+                "ADD"
             }
             Token::Delete => {
                 pos += 1;
                 parse_delete_actions(tokens, source, &mut pos, &mut actions)?;
+                "DELETE"
             }
             // A token where a section keyword is required, such as the second
             // `+` of `SET #v = :v + :v + :v`, which answers token "+", near
             // ":v + :v" (measured 2026-10-25).
             _ => return Err(syntax_error(KIND, source, tokens, pos)),
-        }
+        };
+        sections.push(UpdateSection {
+            keyword,
+            actions: start..actions.len(),
+        });
     }
 
     if actions.is_empty() {
@@ -126,7 +197,24 @@ pub fn parse_update_from(
         ));
     }
 
-    Ok(actions)
+    Ok(ParsedUpdate { actions, sections })
+}
+
+/// Each of SET, REMOVE, ADD, and DELETE may open one section. The first
+/// repeated section in order of appearance is named.
+pub(crate) fn check_sections_unique(sections: &[UpdateSection]) -> Result<(), DynamoDbError> {
+    for (i, section) in sections.iter().enumerate() {
+        if sections[..i].iter().any(|s| s.keyword == section.keyword) {
+            return Err(repeated_section_err(section.keyword));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn repeated_section_err(keyword: &str) -> DynamoDbError {
+    validation_err(&format!(
+        "Invalid UpdateExpression: The \"{keyword}\" section can only be used once in an update expression;"
+    ))
 }
 
 /// Parse the path that starts an action. Input that ends here (`REMOVE`,
@@ -229,7 +317,17 @@ fn parse_value_expr(
     Ok(left)
 }
 
-/// Parse a SET operand: path, placeholder, or function call (`if_not_exists`, `list_append`).
+/// Parse a SET operand: path, placeholder, or function call.
+///
+/// Any identifier followed by `(` is a function call, with the name kept as
+/// written. This pass checks grammar only: whether the name exists, its case,
+/// and its operand count are checked afterwards by
+/// `validate_update_semantics`, over the whole parsed expression. The call
+/// that crosses the depth limit is the exception: that pass never runs, so its
+/// name is checked here (see `depth_tests.rs`). Amazon DynamoDB reports every
+/// syntax error before any semantic error (measured 2026-10-14: `SET x =
+/// foo(x), b = ` reports the syntax error at the end, not the unknown function
+/// name), and deferring the semantic checks gives the same precedence.
 fn parse_set_operand(
     tokens: &[Token],
     src: &str,
@@ -248,11 +346,10 @@ fn parse_set_operand(
             Ok(expr)
         }
         Token::Ident(name) => {
-            let fn_lower = name.to_ascii_lowercase();
-            if is_set_function(&fn_lower)
-                && *pos + 1 < tokens.len()
-                && tokens[*pos + 1] == Token::LParen
-            {
+            if *pos + 1 < tokens.len() && tokens[*pos + 1] == Token::LParen {
+                if nesting.depth >= nesting.max_depth {
+                    check_update_call_name(name)?;
+                }
                 nesting.enter()?;
                 let call = parse_set_function_call(tokens, src, pos, nesting)?;
                 nesting.leave();
@@ -292,7 +389,7 @@ fn parse_set_function_call(
     nesting: &mut Nesting,
 ) -> Result<Expr, DynamoDbError> {
     let name = match &tokens[*pos] {
-        Token::Ident(n) => n.to_ascii_lowercase(),
+        Token::Ident(n) => n.clone(),
         _ => {
             return Err(validation_err(
                 "Invalid UpdateExpression: expected function name",
@@ -302,21 +399,23 @@ fn parse_set_function_call(
     *pos += 1;
     parser_common::expect_token(tokens, pos, &Token::LParen, "(", "UpdateExpression")?;
 
-    let mut args = Vec::new();
-    if *pos < tokens.len() && tokens[*pos] != Token::RParen {
+    // The grammar requires at least one operand between the parentheses. A
+    // call with an empty operand list, `foo()`, is a grammar error on the
+    // service, reported at the `)` with the text below, before the function
+    // name is looked at (measured 2026-10-14).
+    if *pos < tokens.len() && tokens[*pos] == Token::RParen {
+        return Err(validation_err(
+            "Invalid UpdateExpression: Syntax error; token: \")\", near: \"()\"",
+        ));
+    }
+    let mut args = vec![parse_set_operand(tokens, src, pos, nesting)?];
+    while *pos < tokens.len() && tokens[*pos] == Token::Comma {
+        *pos += 1;
         args.push(parse_set_operand(tokens, src, pos, nesting)?);
-        while *pos < tokens.len() && tokens[*pos] == Token::Comma {
-            *pos += 1;
-            args.push(parse_set_operand(tokens, src, pos, nesting)?);
-        }
     }
 
     parser_common::expect_token(tokens, pos, &Token::RParen, ")", "UpdateExpression")?;
     Ok(Expr::Function { name, args })
-}
-
-fn is_set_function(name: &str) -> bool {
-    matches!(name, "if_not_exists" | "list_append")
 }
 
 /// Parse ADD actions: `ADD path value (, path value)*`

@@ -519,13 +519,13 @@ class TestChecksAheadOfTheCount:
             assert _after_prefix(_validation(request)) == f"Invalid {kind}Expression: {want}", case
 
 
-# The range texts: the service's, then ExtendDB's. ExtendDB keeps its own
-# wording for the three Scan ranges.
+# The range texts: the service's, then ExtendDB's. ExtendDB sends the
+# service's Limit text and keeps its own wording for TotalSegments.
 RANGE_TEXTS = {
     "Limit": (
         "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
         "Member must have value greater than or equal to 1",
-        "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: "
+        "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
         "Member must have value greater than or equal to 1",
     ),
     "TotalSegments": (
