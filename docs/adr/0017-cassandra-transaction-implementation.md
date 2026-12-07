@@ -112,9 +112,9 @@ CREATE INDEX ON transaction_ledger (started_at);
      ```
      If `partition_max_delete_timestamp` exists and `txn_timestamp <= partition_max_delete_timestamp`, reject transaction (would violate timestamp ordering—item was deleted at a later timestamp)
 6. If all conditions pass, **execute PREPARE for each item**:
-   - If item exists: `UPDATE items SET prepared_txn_id = ?, prepared_txn_timestamp = ? WHERE pk = ? AND sk = ? IF prepared_txn_id IS NULL`
+   - If item exists: `UPDATE items SET prepared_txn_id = ?, prepared_txn_timestamp = ? WHERE pk = ? AND sk = ? IF prepared_txn_id IS NULL AND version = ?`. The `version` value is the one that the read in step 5 returned. A single-item write that commits between that read and the marker changes `version` or deletes the row, so the marker fails.
    - If item doesn't exist (for Put): `INSERT INTO items (pk, sk, prepared_txn_id, prepared_txn_timestamp, created_to_prepare) VALUES (?, ?, ?, ?, true) IF NOT EXISTS`
-7. **If any PREPARE fails** (item already in another transaction): update ledger state to 'rollback' and proceed to ROLLBACK
+7. **A PREPARE fails** when another transaction holds the item, or when a single-item write changed it after the read in step 5. A Put or Update member then reads the item again and evaluates its condition again. A Delete member of an item that the read returned cancels the transaction with `TransactionConflict`. When a member cancels, update ledger state to 'rollback' and proceed to ROLLBACK
 
 **Phase 2: COMMIT** (if all prepares succeeded)
 
