@@ -70,6 +70,11 @@ pub(crate) const AT_LEAST_ONE: &str = "Member must have length greater than or e
 /// The constraint a member the request does not carry fails.
 pub(crate) const NOT_NULL: &str = "Member must not be null";
 
+/// The constraint a string or list longer than `max` fails.
+fn at_most(max: usize) -> String {
+    format!("Member must have length less than or equal to {max}")
+}
+
 /// The constraint a value of 1 to `max` code points fails, if any. The
 /// `TransactWriteItems` token check and the PartiQL request checks share it.
 pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
@@ -77,9 +82,7 @@ pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
     if length == 0 {
         Some(AT_LEAST_ONE.to_owned())
     } else if length > max {
-        Some(format!(
-            "Member must have length less than or equal to {max}"
-        ))
+        Some(at_most(max))
     } else {
         None
     }
@@ -108,39 +111,34 @@ pub(crate) fn check_transact_count(count: usize, member: &str) -> Result<(), Dyn
     Ok(())
 }
 
-/// The request map of a `BatchWriteItem` as a validation message quotes it:
-/// each table in name order, with each request printed as its type name. The
-/// service quotes every table in an order of its own and prints each request
-/// with its fields, or as object hashes on some sends (measured 2026-11-25
-/// and 2026-12-02), so the tables and the count of requests match and the
-/// text of each request does not.
-fn quoted_map(tables: &[(&str, Option<usize>)]) -> String {
+/// The clauses of a batch request whose request map fails `constraints`, one
+/// at `requestItems` for each, which quote the map: each of the `tables` in
+/// name order, with the text that `value` gives for its count. The service
+/// quotes every table in an order of its own and prints each value with its
+/// fields, or as object hashes on some sends (measured 2026-11-25,
+/// 2026-12-02 and 2026-12-07), so the tables match and the text of each
+/// value does not.
+fn quoted_clauses(
+    tables: &[(&str, Option<usize>)],
+    value: fn(Option<usize>) -> String,
+    constraints: &[&str],
+) -> Vec<String> {
     let mut tables = tables.to_vec();
     tables.sort_unstable_by_key(|&(table_name, _)| table_name);
     let map = tables
         .iter()
-        .map(|(t, n)| format!("{t}=[{}]", vec!["WriteRequest"; n.unwrap_or(0)].join(", ")))
+        .map(|&(t, n)| format!("{t}={}", value(n)))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{{{map}}}")
+    constraints
+        .iter()
+        .map(|c| format!("Value '{{{map}}}' at 'requestItems' failed to satisfy constraint: {c}"))
+        .collect()
 }
 
 /// The constraint of a `BatchWriteItem` table with no request or more than
 /// 25, in the service's text (measured 2026-10-21 and 2026-12-02).
 const MAP_VALUE: &str = "Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]";
-
-/// The refusal of a `BatchWriteItem` whose `tables` fail `constraints`, one
-/// clause at `requestItems` for each, which quotes the whole request map
-/// (measured 2026-11-25 and 2026-12-02).
-fn quoted_refusal(tables: &[(&str, Option<usize>)], constraints: &[&str]) -> DynamoDbError {
-    let map = quoted_map(tables);
-    validation_refusal(
-        constraints
-            .iter()
-            .map(|c| format!("Value '{map}' at 'requestItems' failed to satisfy constraint: {c}"))
-            .collect(),
-    )
-}
 
 /// Check the table and item counts of a `BatchGetItem` or `BatchWriteItem`.
 ///
@@ -177,7 +175,7 @@ pub(crate) fn check_batch_counts(
     // The service names the table count first when it is over the limit,
     // then the tables with too many items or none, before it counts the
     // total.
-    let too_many = format!("Member must have length less than or equal to {limit}");
+    let too_many = at_most(limit);
     let outside = |count: Option<usize>| count.filter(|&n| n == 0 || n > limit);
     let over = tables.len() > limit;
     if get {
@@ -212,7 +210,11 @@ pub(crate) fn check_batch_counts(
             .filter_map(|(fails, constraint)| fails.then_some(constraint))
             .collect();
         if !failed.is_empty() {
-            return Err(quoted_refusal(tables, &failed));
+            // A table's requests, each as its type name, so their count matches.
+            let requests =
+                |n: Option<usize>| format!("[{}]", vec!["WriteRequest"; n.unwrap_or(0)].join(", "));
+            let clauses = quoted_clauses(tables, requests, &failed);
+            return Err(validation_refusal(clauses));
         }
     }
 
@@ -272,17 +274,13 @@ fn check_batch_get_tables(
     sorted.sort_unstable_by_key(|&(table, _)| table);
     let mut missing = missing.to_vec();
     missing.sort_unstable();
-    let at_most = format!("Member must have length less than or equal to {MAX_BATCH_GET_KEYS}");
-    let map = (tables.len() > MAX_BATCH_GET_KEYS).then(|| {
-        let map: Vec<String> = sorted
-            .iter()
-            .map(|(table, _)| format!("{table}=KeysAndAttributes"))
-            .collect();
-        format!(
-            "Value '{{{}}}' at 'requestItems' failed to satisfy constraint: {at_most}",
-            map.join(", ")
-        )
-    });
+    let too_many = at_most(MAX_BATCH_GET_KEYS);
+    let constraint = [too_many.as_str()];
+    let map = if tables.len() > MAX_BATCH_GET_KEYS {
+        quoted_clauses(tables, |_| "KeysAndAttributes".to_owned(), &constraint)
+    } else {
+        Vec::new()
+    };
     let clauses = sorted.iter().filter_map(|&(table, keys)| {
         let (value, constraint) = if missing.binary_search(&table).is_ok() {
             ("null".to_owned(), NOT_NULL)
@@ -290,7 +288,7 @@ fn check_batch_get_tables(
             match keys? {
                 0 => ("'[]'".to_owned(), AT_LEAST_ONE),
                 n if n > MAX_BATCH_GET_KEYS => {
-                    (format!("'[{}]'", vec!["Key"; n].join(", ")), at_most.as_str())
+                    (format!("'[{}]'", vec!["Key"; n].join(", ")), too_many.as_str())
                 }
                 _ => return None,
             }
