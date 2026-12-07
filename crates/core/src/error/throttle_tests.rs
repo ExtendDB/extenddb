@@ -87,73 +87,59 @@ fn throttling_reason_serializes_with_the_measured_field_names() {
     );
 }
 
-/// The error document of each throttle class: the namespace, the reasons
-/// field and its casing (`ThrottlingReasons` on the provisioned class and
-/// `RequestLimitExceeded`, `throttlingReasons` on `ThrottlingException`), the
-/// list omitted when empty, and the message. The two measured messages are
-/// written out here, so a change to a message constant fails this test.
+/// The bytes of the error document of each throttle class: the namespace,
+/// the reasons field and its casing (`ThrottlingReasons` on the provisioned
+/// class and `RequestLimitExceeded`, `throttlingReasons` on
+/// `ThrottlingException`), the list omitted when empty, the message, and the
+/// member order. DynamoDB wrote `__type`, `ThrottlingReasons`, `message` in
+/// 86 `ProvisionedThroughputExceededException` bodies and `__type`,
+/// `message`, `throttlingReasons` in 41,605 `ThrottlingException` bodies (raw
+/// bodies, us-east-1, 2026-12-05). The order of `RequestLimitExceeded` is not
+/// measured. The two measured messages are written out here, so a change to a
+/// message constant fails this test.
 #[test]
 fn throttle_error_documents_match_the_service() {
     let one = |code: &str| vec![reason(code)];
-    let listed = |code: &str| serde_json::json!([{"reason": code, "resource": ARN}]);
-    let provisioned = "com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException";
-    let throttling = "com.amazon.coral.availability#ThrottlingException";
-    let request_limit = "com.amazonaws.dynamodb.v20120810#RequestLimitExceeded";
-    let measured_provisioned = "The level of configured provisioned throughput for the table was exceeded. Consider increasing your provisioning level with the UpdateTable API.";
-    let measured_hot_key = "Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html";
     let cases = [
         (
             DynamoDbError::provisioned_throughput_exceeded(
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
                 one("TableWriteProvisionedThroughputExceeded"),
             ),
-            serde_json::json!({
-                "__type": provisioned,
-                "message": measured_provisioned,
-                "ThrottlingReasons": listed("TableWriteProvisionedThroughputExceeded"),
-            }),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException","ThrottlingReasons":[{"reason":"TableWriteProvisionedThroughputExceeded","resource":"arn:aws:dynamodb:us-east-1:123456789012:table/T"}],"message":"The level of configured provisioned throughput for the table was exceeded. Consider increasing your provisioning level with the UpdateTable API."}"#,
         ),
         (
             DynamoDbError::throttling(
                 THROTTLING_EXCEPTION_MESSAGE,
                 one("TableWriteKeyRangeThroughputExceeded"),
             ),
-            serde_json::json!({
-                "__type": throttling,
-                "message": measured_hot_key,
-                "throttlingReasons": listed("TableWriteKeyRangeThroughputExceeded"),
-            }),
+            r#"{"__type":"com.amazon.coral.availability#ThrottlingException","message":"Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html","throttlingReasons":[{"reason":"TableWriteKeyRangeThroughputExceeded","resource":"arn:aws:dynamodb:us-east-1:123456789012:table/T"}]}"#,
         ),
         (
             DynamoDbError::request_limit_exceeded(
                 "Too many requests",
                 one("TableWriteAccountLimitExceeded"),
             ),
-            serde_json::json!({
-                "__type": request_limit,
-                "message": "Too many requests",
-                "ThrottlingReasons": listed("TableWriteAccountLimitExceeded"),
-            }),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#RequestLimitExceeded","ThrottlingReasons":[{"reason":"TableWriteAccountLimitExceeded","resource":"arn:aws:dynamodb:us-east-1:123456789012:table/T"}],"message":"Too many requests"}"#,
         ),
         // A hot-key Query on an on-demand table: no reasons list under either
         // spelling, which is what the service sends (5,615 of 5,615 Query
         // refusals).
         (
             DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, vec![]),
-            serde_json::json!({"__type": throttling, "message": measured_hot_key}),
+            r#"{"__type":"com.amazon.coral.availability#ThrottlingException","message":"Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html"}"#,
         ),
         (
             DynamoDbError::provisioned_throughput_exceeded("m", vec![]),
-            serde_json::json!({"__type": provisioned, "message": "m"}),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException","message":"m"}"#,
         ),
         (
             DynamoDbError::request_limit_exceeded("m", vec![]),
-            serde_json::json!({"__type": request_limit, "message": "m"}),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#RequestLimitExceeded","message":"m"}"#,
         ),
     ];
     for (error, expected) in cases {
-        let document: serde_json::Value =
-            serde_json::from_slice(&error_document(&error)).expect("JSON body");
+        let document = String::from_utf8(error_document(&error)).expect("UTF-8 body");
         assert_eq!(document, expected, "{error:?}");
     }
 }
