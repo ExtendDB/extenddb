@@ -211,6 +211,29 @@ async fn setup_emulator_context() -> Option<TestContext> {
     })
 }
 
+async fn lookup_gsi_shadow_table(
+    client: &BigtableClient,
+    account_id: &str,
+    table_name: &str,
+    data_table: &str,
+    index_name: &str,
+) -> String {
+    let cat = extenddb_storage_bigtable::catalog::Catalog::new(client);
+    if let Ok(Some(row)) = cat
+        .get(&extenddb_storage_bigtable::catalog::keys::table_meta(
+            account_id, table_name,
+        ))
+        .await
+        && let Some(shadow) = row
+            .get("gsi_shadow_tables")
+            .and_then(|v| v.get(index_name))
+            .and_then(serde_json::Value::as_str)
+    {
+        return shadow.to_owned();
+    }
+    extenddb_storage_bigtable::gsi::shadow_table_id(data_table, index_name)
+}
+
 // -----------------------------------------------------------------------------
 // Test 1: Bootstrapping, Migrations & Table Lifecycle
 // -----------------------------------------------------------------------------
@@ -1467,7 +1490,10 @@ async fn test_transact_get_items_read_through_log_rule() {
         .open(txn_id_committed, std::slice::from_ref(&part1))
         .await
         .unwrap();
-    coord.place_intent(txn_id_committed, &part1).await.unwrap();
+    coord
+        .place_intent(txn_id_committed, started_at_committed, &part1)
+        .await
+        .unwrap();
 
     let mut committed_item1 = item1.clone();
     committed_item1.insert(
@@ -1494,11 +1520,14 @@ async fn test_transact_get_items_read_through_log_rule() {
         data_table,
         row_key: enc_key2,
     };
-    let _ = coord
+    let (_, started_at_pending) = coord
         .open(txn_id_pending, std::slice::from_ref(&part2))
         .await
         .unwrap();
-    coord.place_intent(txn_id_pending, &part2).await.unwrap();
+    coord
+        .place_intent(txn_id_pending, started_at_pending, &part2)
+        .await
+        .unwrap();
 
     let mut k1: Item = BTreeMap::new();
     k1.insert("pk".to_string(), AttributeValue::S("row1".to_string()));
@@ -1532,9 +1561,13 @@ async fn test_transact_get_items_read_through_log_rule() {
         "TransactGetItems must serve current d value for PENDING transaction"
     );
 
-    let _ = coord.clear_intent(txn_id_committed, &part1).await;
+    let _ = coord
+        .clear_intent_for_incarnation(txn_id_committed, started_at_committed, &part1)
+        .await;
     let _ = coord.drop(txn_id_committed).await;
-    let _ = coord.clear_intent(txn_id_pending, &part2).await;
+    let _ = coord
+        .clear_intent_for_incarnation(txn_id_pending, started_at_pending, &part2)
+        .await;
     let _ = coord.drop(txn_id_pending).await;
 }
 
@@ -2479,6 +2512,7 @@ async fn test_ttl_sweeper_fenced_stream_emission_and_stale_index_guard() {
         let stale_ttl_key = extenddb_storage_bigtable::data::encoding::ttl_key::encode_ttl_key(
             &ctx.account_id,
             &table_name,
+            Some(&key_info.table_id),
             &base_rk,
             900,
         );
@@ -3546,7 +3580,14 @@ async fn test_aba_fencing_reused_token_gsi_toctou_and_cleanup_workers() {
 
     // 2. Post-lease-expiry ABA fencing on BOTH base row AND GSI shadow row:
     let data_table = ctx.engine.data_table_for(&key_info).await.unwrap();
-    let shadow_table = extenddb_storage_bigtable::gsi::shadow_table_id(&data_table, "by_gpk");
+    let shadow_table = lookup_gsi_shadow_table(
+        &ctx.client,
+        &ctx.account_id,
+        &table_name,
+        &data_table,
+        "by_gpk",
+    )
+    .await;
     let base_ops = extenddb_storage_bigtable::data::item_ops::ItemOps::new(
         ctx.engine.client_ref(),
         &data_table,
@@ -3623,7 +3664,7 @@ async fn test_aba_fencing_reused_token_gsi_toctou_and_cleanup_workers() {
         .unwrap();
     assert!(
         coord
-            .place_intent(&stale_insert_txn, &aba_part)
+            .place_intent(&stale_insert_txn, started_ins, &aba_part)
             .await
             .unwrap()
     );
@@ -3637,6 +3678,7 @@ async fn test_aba_fencing_reused_token_gsi_toctou_and_cleanup_workers() {
     let ins_applied = coord
         .apply_fenced_mutation(
             &stale_insert_txn,
+            Some(started_ins),
             &aba_part,
             &stale_payload,
             None,
@@ -3649,8 +3691,12 @@ async fn test_aba_fencing_reused_token_gsi_toctou_and_cleanup_workers() {
         !ins_applied,
         "(None, false) ABA guard must reject when row already exists"
     );
-    let _ = coord.clear_intent(&stale_insert_txn, &aba_part).await;
-    let _ = coord.cleaned(&stale_insert_txn, started_ins).await;
+    let _ = coord
+        .clear_intent_for_incarnation(&stale_insert_txn, started_ins, &aba_part)
+        .await;
+    let _ = coord
+        .cleaned(&stale_insert_txn, started_ins, Some(started_ins))
+        .await;
     let _ = coord.drop(&stale_insert_txn).await;
 
     // 2b. Verify `(Some(v1), true)` stale coordinator cannot clobber `v2` on base OR GSI shadow!
@@ -3659,7 +3705,12 @@ async fn test_aba_fencing_reused_token_gsi_toctou_and_cleanup_workers() {
         .open(&stale_txn, std::slice::from_ref(&aba_part))
         .await
         .unwrap();
-    assert!(coord.place_intent(&stale_txn, &aba_part).await.unwrap());
+    assert!(
+        coord
+            .place_intent(&stale_txn, started_stale, &aba_part)
+            .await
+            .unwrap()
+    );
     let gsi_desc = &create_desc.global_secondary_indexes.as_ref().unwrap()[0];
     let shadow_rk = extenddb_storage_bigtable::gsi::shadow_row_key_for_item(
         &item_v1,
@@ -3695,6 +3746,7 @@ async fn test_aba_fencing_reused_token_gsi_toctou_and_cleanup_workers() {
     let applied = coord
         .apply_fenced_mutation(
             &stale_txn,
+            Some(started_stale),
             &aba_part,
             &stale_payload,
             Some(v1),
@@ -3958,8 +4010,18 @@ async fn test_2pc_cas_sweeper_race_and_expired_committed_intent() {
         .await
         .unwrap();
     assert!(created);
-    assert!(coord.place_intent(&slow_txn, &part_a).await.unwrap());
-    assert!(coord.place_intent(&slow_txn, &part_b).await.unwrap());
+    assert!(
+        coord
+            .place_intent(&slow_txn, started_at, &part_a)
+            .await
+            .unwrap()
+    );
+    assert!(
+        coord
+            .place_intent(&slow_txn, started_at, &part_b)
+            .await
+            .unwrap()
+    );
 
     assert!(
         coord
@@ -4091,8 +4153,8 @@ async fn test_2pc_cas_sweeper_race_and_expired_committed_intent() {
         };
         let tid = extenddb_storage_bigtable::transact::TxnCoordinator::new_txn_id();
         let (_, st_ts) = coord.open(&tid, &[pa.clone(), pb.clone()]).await.unwrap();
-        assert!(coord.place_intent(&tid, &pa).await.unwrap());
-        assert!(coord.place_intent(&tid, &pb).await.unwrap());
+        assert!(coord.place_intent(&tid, st_ts, &pa).await.unwrap());
+        assert!(coord.place_intent(&tid, st_ts, &pb).await.unwrap());
 
         let race_ver = extenddb_storage_bigtable::data::item_ops::next_occ_version(None);
         let rmuts = vec![
@@ -4934,6 +4996,7 @@ async fn test_ttl_roll_forward_aba_same_second_fractional_and_millis_bounds() {
     let aba_ttl_rk = extenddb_storage_bigtable::data::encoding::ttl_key::encode_ttl_key(
         &ctx.account_id,
         &table_name,
+        Some(&key_info.table_id),
         &enc_aba,
         1000,
     );
@@ -4994,12 +5057,14 @@ async fn test_ttl_roll_forward_aba_same_second_fractional_and_millis_bounds() {
     let k1000 = extenddb_storage_bigtable::data::encoding::ttl_key::encode_ttl_key(
         &ctx.account_id,
         &table_name,
+        Some(&key_info.table_id),
         &enc_mk,
         1000,
     );
     let k900 = extenddb_storage_bigtable::data::encoding::ttl_key::encode_ttl_key(
         &ctx.account_id,
         &table_name,
+        Some(&key_info.table_id),
         &enc_mk,
         900,
     );
@@ -5186,7 +5251,12 @@ async fn test_idempotency_four_vectors_sorted_locking_and_ccf() {
         )
         .await
         .unwrap();
-    assert!(coord.place_intent(&derived_tid_b, &part_b).await.unwrap());
+    assert!(
+        coord
+            .place_intent(&derived_tid_b, st_b, &part_b)
+            .await
+            .unwrap()
+    );
     let ver_b = extenddb_storage_bigtable::data::item_ops::next_occ_version(None);
     coord
         .try_commit_full(
@@ -5249,7 +5319,12 @@ async fn test_idempotency_four_vectors_sorted_locking_and_ccf() {
     );
 
     // Verify `clear_intent_up_to` protects a newer reused-token intent timestamp from stale cleanup:
-    assert!(coord.place_intent(&derived_tid_b, &part_b).await.unwrap());
+    assert!(
+        coord
+            .place_intent(&derived_tid_b, st_b, &part_b)
+            .await
+            .unwrap()
+    );
     let snap_b = extenddb_storage_bigtable::data::item_ops::ItemOps::new(
         ctx.engine.client_ref(),
         &data_table,
@@ -5287,7 +5362,10 @@ async fn test_idempotency_four_vectors_sorted_locking_and_ccf() {
             .any(|(t, _)| t == &derived_tid_b),
         "clear_intent_up_to with older bound must NOT strip a newer reused-token intent"
     );
-    coord.clear_intent(&derived_tid_b, &part_b).await.unwrap();
+    coord
+        .clear_intent_for_incarnation(&derived_tid_b, st_b, &part_b)
+        .await
+        .unwrap();
 
     // --- Part C & D: Sweeper persists `idem:` before dropping recovered token txn,
     //                      and expired (>600s) `applied_at` allows fresh execution!
@@ -5321,7 +5399,12 @@ async fn test_idempotency_four_vectors_sorted_locking_and_ccf() {
         )
         .await
         .unwrap();
-    assert!(coord.place_intent(&derived_tid_c, &part_c).await.unwrap());
+    assert!(
+        coord
+            .place_intent(&derived_tid_c, st_c, &part_c)
+            .await
+            .unwrap()
+    );
     let ver_c = extenddb_storage_bigtable::data::item_ops::next_occ_version(None);
     coord
         .try_commit_full(
@@ -5828,7 +5911,14 @@ async fn test_gsi_version_guard_creating_refusal_update_table_lsi_scan_and_cas()
 
     // --- Part C: Delayed older version (`v1 < v2`) Put/Delete and orphan guard on GSI shadow ---
     let data_table = fresh_eng.data_table_for(&promoted_ki).await.unwrap();
-    let shadow_table = extenddb_storage_bigtable::gsi::shadow_table_id(&data_table, "by_dept");
+    let shadow_table = lookup_gsi_shadow_table(
+        fresh_eng.catalog_client_ref(),
+        &ctx.account_id,
+        &table_name,
+        &data_table,
+        "by_dept",
+    )
+    .await;
     let shadow_ops = extenddb_storage_bigtable::data::item_ops::ItemOps::new(
         fresh_eng.client_ref(),
         &shadow_table,
@@ -7308,6 +7398,7 @@ async fn test_ttl_backfill_preexisting_items_and_due_entries_while_disabled_or_e
     let off_ttl_rk = extenddb_storage_bigtable::data::encoding::ttl_key::encode_ttl_key(
         &ctx.account_id,
         &table_name,
+        Some(&key_info.table_id),
         &enc_off,
         1000,
     );
@@ -7541,8 +7632,18 @@ async fn test_deleted_table_roll_forward_side_effects_closed_shard_and_tombstone
         .open(&tid_drop, &[part_a.clone(), part_b.clone()])
         .await
         .unwrap();
-    assert!(coord.place_intent_once(&tid_drop, &part_a).await.unwrap());
-    assert!(coord.place_intent_once(&tid_drop, &part_b).await.unwrap());
+    assert!(
+        coord
+            .place_intent_once(&tid_drop, st_drop, &part_a)
+            .await
+            .unwrap()
+    );
+    assert!(
+        coord
+            .place_intent_once(&tid_drop, st_drop, &part_b)
+            .await
+            .unwrap()
+    );
     let ver_drop = extenddb_storage_bigtable::data::item_ops::next_occ_version(None);
     coord
         .try_commit_full(
@@ -7605,7 +7706,8 @@ async fn test_deleted_table_roll_forward_side_effects_closed_shard_and_tombstone
     );
 
     // 2. (#7 & #9): Durable post-commit side-effect recovery (`write_committed_side_effects`)
-    let gsi_shadow_tbl = extenddb_storage_bigtable::gsi::shadow_table_id(&dt_a, "ByGpk");
+    let gsi_shadow_tbl =
+        lookup_gsi_shadow_table(&ctx.client, &ctx.account_id, &tbl_a, &dt_a, "ByGpk").await;
     let se_item = s_item(&[("pk", "se_row"), ("gpk", "se_grp")]);
     ctx.engine
         .put_item(&ki_a, se_item.clone(), false, None, &empty_maps, None)
@@ -9179,7 +9281,7 @@ async fn test_chunked_mutation_fencing_prevents_torn_reads_and_delete_zombies() 
         .unwrap();
     let ki = engine1.table_key_info(&acct, &tbl).await.unwrap();
     let dt = format!("t{}", &desc.table_id.replace('-', "")[..16]);
-    let shadow_tbl = extenddb_storage_bigtable::gsi::shadow_table_id(&dt, "gsi_idx");
+    let shadow_tbl = lookup_gsi_shadow_table(&clean_client, &acct, &tbl, &dt, "gsi_idx").await;
     let maps = ExpressionMaps::default();
 
     let mk_wide = |pk: &str, gsi: &str, tag: &str| -> Item {
@@ -9964,7 +10066,7 @@ async fn test_ahead_of_clock_tombstone_reclamation_preserves_subsequent_gsi_inse
         .unwrap();
     assert!(
         coord
-            .place_intent_once("txn-ahead-seed", &part)
+            .place_intent_once("txn-ahead-seed", started_at, &part)
             .await
             .unwrap()
     );
@@ -10598,7 +10700,12 @@ async fn test_query_and_scan_resolve_committed_2pc_intents_and_skip_tombstones()
     let (opened, started_at) = coord.open(&txn_id, &parts).await.unwrap();
     assert!(opened);
     for p in &parts {
-        assert!(coord.place_intent_once(&txn_id, p).await.unwrap());
+        assert!(
+            coord
+                .place_intent_once(&txn_id, started_at, p)
+                .await
+                .unwrap()
+        );
     }
 
     let ops = ItemOps::new(&ctx.client, &dt, 60);
@@ -11363,6 +11470,7 @@ async fn test_leased_secret_paging_and_4kb_ttl_digest_eviction() {
     let expected_ttl_rk = extenddb_storage_bigtable::data::encoding::ttl_key::encode_ttl_key(
         &ctx.account_id,
         &long_tbl,
+        Some(&ki.table_id),
         &raw_base_rk,
         past_exp_num,
     );
@@ -13046,7 +13154,7 @@ async fn test_write_on_an_aged_cached_description_repairs_a_creating_index() {
         .unwrap();
 
     // Read the shadow table well before the build's scan can start.
-    let shadow = extenddb_storage_bigtable::gsi::shadow_table_id(&data_table, "late_idx");
+    let shadow = lookup_gsi_shadow_table(&clean_client, &acct, &tbl, &data_table, "late_idx").await;
     let shadow_rows = clean_client
         .data()
         .read_rows(ReadRowsRequest {
@@ -14576,7 +14684,12 @@ async fn test_retried_commit_that_finds_its_coordinator_row_gone_answers_unknown
         .open(&txn_id, std::slice::from_ref(&part))
         .await
         .unwrap();
-    assert!(coord_clean.place_intent_once(&txn_id, &part).await.unwrap());
+    assert!(
+        coord_clean
+            .place_intent_once(&txn_id, started_at, &part)
+            .await
+            .unwrap()
+    );
     // Open the proxy connection before arming the fault.
     assert!(coord_proxy.get_state(&txn_id).await.unwrap().is_some());
 
@@ -15314,22 +15427,23 @@ async fn test_ttl_pass_observes_recreated_table_within_cache_window_and_repairs_
         for i in 0..10_000u32 {
             let pk = format!("k-{target_shard}-{i}");
             let rk = encode_key(&s_item(&[("pk", &pk)]), &ks).unwrap();
-            let ttl_k = encode_ttl_key(&acct, table_name, &rk, 1_000);
+            let ttl_k = encode_ttl_key(&acct, table_name, None, &rk, 1_000);
             if ttl_k[0] == target_shard {
                 return pk;
             }
         }
         panic!("could not find key hashing to shard {target_shard}");
     };
-    let ttl_entry_exists = |table_name: &str, pk: &str, expiry: i64| {
+    let ttl_entry_exists = |table_name: &str, table_id: Option<&str>, pk: &str, expiry: i64| {
         let client = clean_client.clone();
         let acct = acct.clone();
         let ks = ks.clone();
         let table_name = table_name.to_owned();
+        let table_id = table_id.map(str::to_owned);
         let pk = pk.to_owned();
         async move {
             let rk = encode_key(&s_item(&[("pk", &pk)]), &ks).unwrap();
-            let tk = encode_ttl_key(&acct, &table_name, &rk, expiry);
+            let tk = encode_ttl_key(&acct, &table_name, table_id.as_deref(), &rk, expiry);
             !client
                 .data()
                 .read_rows(ReadRowsRequest {
@@ -15427,8 +15541,9 @@ async fn test_ttl_pass_observes_recreated_table_within_cache_window_and_repairs_
             .await
             .unwrap();
         rel.notify_waiters();
+        ki2.table_id
     };
-    let (sweep_res, ()) = tokio::join!(sweep_fut, recreate_fut);
+    let (sweep_res, ki2_tid) = tokio::join!(sweep_fut, recreate_fut);
     sweep_res.unwrap();
     assert_eq!(
         proxy.ttl_delete_hook_pause_budget.load(Ordering::SeqCst),
@@ -15440,11 +15555,11 @@ async fn test_ttl_pass_observes_recreated_table_within_cache_window_and_repairs_
         "recreation pass must complete inside METADATA_CACHE_TTL (1 s) to exercise the Absent cache"
     );
     assert!(
-        !ttl_entry_exists(&tbl_recreate, &pk_early, 1_000).await,
+        !ttl_entry_exists(&tbl_recreate, Some(&ki1.table_id), &pk_early, 1_000).await,
         "deleted T1's shard-0 orphan entry must be removed"
     );
     assert!(
-        ttl_entry_exists(&tbl_recreate, &pk_late, 1_000).await,
+        ttl_entry_exists(&tbl_recreate, Some(&ki2_tid), &pk_late, 1_000).await,
         "recreated table's TTL entry must survive when PassTables previously cached Absent"
     );
     engine_clean
@@ -15543,8 +15658,9 @@ async fn test_ttl_pass_observes_recreated_table_within_cache_window_and_repairs_
             .await
             .unwrap();
         rel_p.notify_waiters();
+        ki_p2.table_id
     };
-    let (sweep_p_res, ()) = tokio::join!(sweep_p, recreate_p);
+    let (sweep_p_res, ki_p2_tid) = tokio::join!(sweep_p, recreate_p);
     sweep_p_res.unwrap();
     assert_eq!(
         proxy.ttl_delete_hook_pause_budget.load(Ordering::SeqCst),
@@ -15556,11 +15672,11 @@ async fn test_ttl_pass_observes_recreated_table_within_cache_window_and_repairs_
         "recreation from Present(T1) must complete inside METADATA_CACHE_TTL (1 s)"
     );
     assert!(
-        !ttl_entry_exists(&tbl_present_rec, &pk_p0, 1_000).await,
+        !ttl_entry_exists(&tbl_present_rec, Some(&ki_p1.table_id), &pk_p0, 1_000).await,
         "disabled T1's shard-0 entry must be removed"
     );
     assert!(
-        ttl_entry_exists(&tbl_present_rec, &pk_p15, 1_000).await,
+        ttl_entry_exists(&tbl_present_rec, Some(&ki_p2_tid), &pk_p15, 1_000).await,
         "recreated T2's ENABLING entry in shard 15 must survive cached Present(T1)"
     );
     engine_clean
@@ -15644,7 +15760,7 @@ async fn test_ttl_pass_observes_recreated_table_within_cache_window_and_repairs_
         "all 5 retries must have been dropped so delete_ttl_index_entry_up_to returned Err"
     );
     assert!(
-        ttl_entry_exists(&tbl_slow, "slow-k", 1_000).await,
+        ttl_entry_exists(&tbl_slow, Some(&ki_slow.table_id), "slow-k", 1_000).await,
         "slow-error delete repair must have restored the TTL index entry"
     );
 
@@ -16416,5 +16532,2085 @@ async fn test_update_table_lost_answer_stream_enable_cas_preserves_superseded_sh
         sdesc1.shards.len(),
         4,
         "L1 must remain describable with all 4 closed shards"
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Regression Tests: Incarnation-Fenced 2PC Intents & Cleaned CAS, Closed Empty
+// Stream Shards, Online GSI Incarnation & Lease Fencing, Table-Scoped TTL Keys,
+// Unpublished Stream Filtering, IdempotentReplay LSI Read-After-Write, and
+// Pre-CAS Staged-Recovery Elapsed Guard
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_2pc_token_reuse_incarnation_fences_intent_clear_and_placement() {
+    use extenddb_storage_bigtable::data::encoding::row_key::encode_key;
+    use extenddb_storage_bigtable::data::item_ops::{ItemOps, next_occ_version};
+    use extenddb_storage_bigtable::transact::{
+        ParticipantMutation, ParticipantRow, TxnCoordinator, TxnOpPayload, TxnTokenMeta,
+    };
+    use sha2::{Digest, Sha256};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_2pc_incarnation_reuse");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let dt = ctx.engine.data_table_for(&ki).await.unwrap();
+    let empty_maps = ExpressionMaps::default();
+
+    for pk in ["k1", "k2", "k3"] {
+        ctx.engine
+            .put_item(
+                &ki,
+                s_item(&[("pk", pk), ("val", "init")]),
+                false,
+                None,
+                &empty_maps,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let rk1 = encode_key(&s_item(&[("pk", "k1")]), &ki.key_schema).unwrap();
+    let rk2 = encode_key(&s_item(&[("pk", "k2")]), &ki.key_schema).unwrap();
+    let rk3 = encode_key(&s_item(&[("pk", "k3")]), &ki.key_schema).unwrap();
+    let p1 = ParticipantRow {
+        data_table: dt.clone(),
+        row_key: rk1.clone(),
+    };
+    let p2 = ParticipantRow {
+        data_table: dt.clone(),
+        row_key: rk2.clone(),
+    };
+    let p3 = ParticipantRow {
+        data_table: dt.clone(),
+        row_key: rk3.clone(),
+    };
+
+    let tok = format!("tok-reuse-{}", Uuid::new_v4().simple());
+    let txn_id = {
+        let mut h = Sha256::new();
+        h.update(ctx.account_id.as_bytes());
+        h.update(b":");
+        h.update(tok.as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let tmeta = TxnTokenMeta {
+        account_id: ctx.account_id.clone(),
+        token: tok.clone(),
+        fingerprint: "fp-reuse".to_owned(),
+    };
+    let coord = TxnCoordinator::new(ctx.engine.client_ref(), Duration::from_secs(60));
+    let ops = ItemOps::new(ctx.engine.client_ref(), &dt, 60);
+
+    // Incarnation 1 opens, places intent on k1, then aborts and is dropped.
+    let (created1, s1) = coord
+        .open_with_token(&txn_id, &[p1.clone(), p2.clone()], Some(&tmeta))
+        .await
+        .unwrap();
+    assert!(created1);
+    assert!(coord.place_intent_once(&txn_id, s1, &p1).await.unwrap());
+    assert!(coord.try_abort_pending(&txn_id, s1, s1).await.unwrap());
+    coord
+        .clear_intent_for_incarnation(&txn_id, s1, &p1)
+        .await
+        .unwrap();
+    coord.drop_matching_start(&txn_id, s1).await.unwrap();
+
+    // Incarnation 2 opens on the same deterministic txn_id with strictly greater `started_at`.
+    let (created2, s2) = coord
+        .open_with_token_after(&txn_id, &[p1.clone(), p2.clone()], Some(&tmeta), s1)
+        .await
+        .unwrap();
+    assert!(created2);
+    assert!(s2 > s1, "reused-token incarnation must have s2 > s1");
+    assert!(coord.place_intent_once(&txn_id, s2, &p1).await.unwrap());
+    assert!(coord.place_intent_once(&txn_id, s2, &p2).await.unwrap());
+
+    // Delayed Incarnation 1 cleanup MUST NOT delete Incarnation 2's live intent on k1.
+    coord
+        .clear_intent_for_incarnation(&txn_id, s1, &p1)
+        .await
+        .unwrap();
+    let snap_k1 = ops.get_row_snapshot_by_raw_key(&rk1).await.unwrap();
+    assert_eq!(
+        snap_k1.intent_incarnations.get(&txn_id).copied(),
+        Some(s2),
+        "delayed Inc1 clear_intent_for_incarnation must preserve Inc2's intent"
+    );
+
+    // Because Inc2's intent survived, a concurrent PutItem on k1 must still see contention.
+    let concurrent_put = ctx
+        .engine
+        .put_item(
+            &ki,
+            s_item(&[("pk", "k1"), ("val", "intruder")]),
+            false,
+            None,
+            &empty_maps,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(concurrent_put, Err(StorageError::TransactionConflict(_))),
+        "concurrent PutItem must be blocked by Inc2's surviving intent, got {concurrent_put:?}"
+    );
+
+    // Stalled Incarnation 1 place_intent_once MUST NOT mistake Inc2's intent for its own.
+    assert!(
+        !coord.place_intent_once(&txn_id, s1, &p1).await.unwrap(),
+        "stalled Inc1 place_intent_once must return false when Inc2 holds the intent"
+    );
+
+    // Delayed Incarnation 1 Phase 2 apply MUST NOT mistake Incarnation 2's intent for its own.
+    let v1 = snap_k1.version;
+    let inc1_ver = next_occ_version(v1);
+    let stale_applied = coord
+        .apply_fenced_mutation(
+            &txn_id,
+            Some(s1),
+            &p1,
+            &TxnOpPayload::Put {
+                item: s_item(&[("pk", "k1"), ("val", "stale_inc1")]),
+            },
+            v1,
+            true,
+            inc1_ver,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !stale_applied,
+        "stale Inc1 apply_fenced_mutation must not apply under Inc2's intent"
+    );
+
+    // Commit Incarnation 2 atomically and roll forward.
+    let snap_k2 = ops.get_row_snapshot_by_raw_key(&rk2).await.unwrap();
+    let v2 = snap_k2.version;
+    let next_v = next_occ_version(v1.max(v2));
+    let muts = vec![
+        ParticipantMutation {
+            participant: p1.clone(),
+            payload: TxnOpPayload::Put {
+                item: s_item(&[("pk", "k1"), ("val", "inc2")]),
+            },
+            expected_version: v1,
+            row_existed: true,
+            new_version: Some(next_v),
+        },
+        ParticipantMutation {
+            participant: p2.clone(),
+            payload: TxnOpPayload::Put {
+                item: s_item(&[("pk", "k2"), ("val", "inc2")]),
+            },
+            expected_version: v2,
+            row_existed: true,
+            new_version: Some(next_v),
+        },
+    ];
+    assert!(
+        coord
+            .try_commit_full(&txn_id, s2, &muts, None, None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let st2 = coord.get_state(&txn_id).await.unwrap().unwrap();
+    ctx.engine.roll_forward(&txn_id, &st2).await.unwrap();
+
+    assert_eq!(
+        ctx.engine
+            .get_item(&ki, &s_item(&[("pk", "k1")]))
+            .await
+            .unwrap()
+            .and_then(|it| it.get("val").cloned()),
+        Some(AttributeValue::S("inc2".into()))
+    );
+    assert_eq!(
+        ctx.engine
+            .get_item(&ki, &s_item(&[("pk", "k2")]))
+            .await
+            .unwrap()
+            .and_then(|it| it.get("val").cloned()),
+        Some(AttributeValue::S("inc2".into()))
+    );
+
+    // Verify a dead earlier-incarnation orphan intent `{tid}@{s1}` on k3 does not
+    // permanently block a new transaction reusing the same token.
+    let tok_orphan = format!("tok-orphan-{}", Uuid::new_v4().simple());
+    let orphan_tid = {
+        let mut h = Sha256::new();
+        h.update(ctx.account_id.as_bytes());
+        h.update(b":");
+        h.update(tok_orphan.as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let (_, old_s) = coord
+        .open(&orphan_tid, std::slice::from_ref(&p3))
+        .await
+        .unwrap();
+    assert!(
+        coord
+            .place_intent_once(&orphan_tid, old_s, &p3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        coord
+            .try_abort_pending(&orphan_tid, old_s, old_s)
+            .await
+            .unwrap()
+    );
+    coord.drop_matching_start(&orphan_tid, old_s).await.unwrap();
+    // Coordinator row is gone, leaving an orphaned Inc1 intent on k3; a fresh
+    // TransactWriteItems reusing `tok_orphan` must clear the stale orphan and commit.
+    let new_k3 = s_item(&[("pk", "k3"), ("val", "recovered")]);
+    ctx.engine
+        .transact_write_items(
+            &[TransactWriteOp::Put {
+                key_info: &ki,
+                item: &new_k3,
+                condition: None,
+                maps: &empty_maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            }],
+            Some(IdempotencyKey {
+                account_id: &ctx.account_id,
+                token: &tok_orphan,
+                fingerprint: "fp-orphan",
+            }),
+        )
+        .await
+        .expect("reused token must clear dead earlier-incarnation orphan intent");
+    assert_eq!(
+        ctx.engine
+            .get_item(&ki, &s_item(&[("pk", "k3")]))
+            .await
+            .unwrap()
+            .and_then(|it| it.get("val").cloned()),
+        Some(AttributeValue::S("recovered".into()))
+    );
+
+    // Multi-chunk incarnation fencing: stale Inc1 chunked apply MUST fail when Inc2 holds the
+    // intent, Inc2's multi-chunk apply succeeds across `{txn_id}@{s2}:attr:<offset>` stages, and
+    // stale Inc1 clear_intent_for_incarnation must not clear Inc2's `:chunk:done` intent.
+    #[cfg(feature = "test-hooks")]
+    {
+        let k4 = s_item(&[("pk", "k4_chunk")]);
+        let p4 = ParticipantRow {
+            data_table: dt,
+            row_key: encode_key(&k4, &ki.key_schema).unwrap(),
+        };
+        let chunk_tid = format!("det-chunk-reuse-{}", Uuid::new_v4().simple());
+        let (_, cs1) = coord
+            .open(&chunk_tid, std::slice::from_ref(&p4))
+            .await
+            .unwrap();
+        assert!(coord.try_abort_pending(&chunk_tid, cs1, cs1).await.unwrap());
+        coord.drop_matching_start(&chunk_tid, cs1).await.unwrap();
+        let (_, cs2) = coord
+            .open_with_token_after(&chunk_tid, std::slice::from_ref(&p4), None, cs1)
+            .await
+            .unwrap();
+        assert!(cs2 > cs1);
+        assert!(coord.place_intent_once(&chunk_tid, cs2, &p4).await.unwrap());
+        let mut wide_item = k4.clone();
+        for i in 0..10 {
+            wide_item.insert(format!("a{i:02}"), AttributeValue::S(format!("val_{i:02}")));
+        }
+        let chunk_ver = next_occ_version(None);
+        let stale_chunk_applied =
+            extenddb_storage_bigtable::data::item_ops::with_max_mutations_per_rpc(
+                4,
+                coord.apply_fenced_mutation(
+                    &chunk_tid,
+                    Some(cs1),
+                    &p4,
+                    &TxnOpPayload::Put {
+                        item: wide_item.clone(),
+                    },
+                    None,
+                    false,
+                    chunk_ver,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !stale_chunk_applied,
+            "stale Inc1 multi-chunk apply must refuse under Inc2's intent"
+        );
+        let live_chunk_applied =
+            extenddb_storage_bigtable::data::item_ops::with_max_mutations_per_rpc(
+                4,
+                coord.apply_fenced_mutation(
+                    &chunk_tid,
+                    Some(cs2),
+                    &p4,
+                    &TxnOpPayload::Put {
+                        item: wide_item.clone(),
+                    },
+                    None,
+                    false,
+                    chunk_ver,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            live_chunk_applied,
+            "Inc2 multi-chunk apply must succeed under Inc2's own incarnation intent"
+        );
+        coord
+            .clear_intent_for_incarnation(&chunk_tid, cs1, &p4)
+            .await
+            .unwrap();
+        let snap4 = ops.get_row_snapshot_by_raw_key(&p4.row_key).await.unwrap();
+        assert_eq!(
+            snap4.intent_incarnations.get(&chunk_tid).copied(),
+            Some(cs2),
+            "stale Inc1 clear must not clear Inc2's :chunk:done intent"
+        );
+        coord
+            .clear_intent_for_incarnation(&chunk_tid, cs2, &p4)
+            .await
+            .unwrap();
+        coord.drop_matching_start(&chunk_tid, cs2).await.unwrap();
+        let got4 = ctx.engine.get_item(&ki, &k4).await.unwrap().unwrap();
+        assert_eq!(got4.len(), 11);
+    }
+}
+
+#[tokio::test]
+async fn test_2pc_cleaned_fenced_by_started_at_incarnation() {
+    use extenddb_storage_bigtable::data::encoding::row_key::encode_key;
+    use extenddb_storage_bigtable::data::item_ops::{ItemOps, next_occ_version};
+    use extenddb_storage_bigtable::transact::{
+        ParticipantMutation, ParticipantRow, TxnCoordinator, TxnOpPayload,
+    };
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_2pc_cleaned_fenced");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let dt = ctx.engine.data_table_for(&ki).await.unwrap();
+    let empty_maps = ExpressionMaps::default();
+
+    for pk in ["k1", "k2"] {
+        ctx.engine
+            .put_item(
+                &ki,
+                s_item(&[("pk", pk), ("val", "v0")]),
+                false,
+                None,
+                &empty_maps,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let rk1 = encode_key(&s_item(&[("pk", "k1")]), &ki.key_schema).unwrap();
+    let rk2 = encode_key(&s_item(&[("pk", "k2")]), &ki.key_schema).unwrap();
+    let p1 = ParticipantRow {
+        data_table: dt.clone(),
+        row_key: rk1.clone(),
+    };
+    let p2 = ParticipantRow {
+        data_table: dt.clone(),
+        row_key: rk2.clone(),
+    };
+    let coord = TxnCoordinator::new(ctx.engine.client_ref(), Duration::from_secs(60));
+    let txn_id = format!("det-clean-{}", Uuid::new_v4().simple());
+
+    // Incarnation 1 opens, commits on k1, rolls forward, and is dropped (simulating completion
+    // followed by token reuse after window expiry while a delayed Inc1 peer holds a stale snapshot).
+    let ops = ItemOps::new(ctx.engine.client_ref(), &dt, 60);
+    let v1_init = ops.get_row_snapshot_by_raw_key(&rk1).await.unwrap().version;
+    let (_, s1) = coord
+        .open(&txn_id, std::slice::from_ref(&p1))
+        .await
+        .unwrap();
+    assert!(coord.place_intent_once(&txn_id, s1, &p1).await.unwrap());
+    let inc1_ver = next_occ_version(v1_init);
+    let m1 = vec![ParticipantMutation {
+        participant: p1.clone(),
+        payload: TxnOpPayload::Put {
+            item: s_item(&[("pk", "k1"), ("val", "v10")]),
+        },
+        expected_version: v1_init,
+        row_existed: true,
+        new_version: Some(inc1_ver),
+    }];
+    assert!(
+        coord
+            .try_commit_full(&txn_id, s1, &m1, None, None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let st1_snapshot = coord.get_state(&txn_id).await.unwrap().unwrap();
+    ctx.engine
+        .roll_forward(&txn_id, &st1_snapshot)
+        .await
+        .unwrap();
+    assert!(coord.get_state(&txn_id).await.unwrap().is_none());
+
+    // Incarnation 2 opens with `s2 > s1`, locks both rows, and commits WITHOUT roll_forward yet.
+    let (_, s2) = coord
+        .open_with_token_after(&txn_id, &[p1.clone(), p2.clone()], None, s1)
+        .await
+        .unwrap();
+    assert!(s2 > s1);
+    assert!(coord.place_intent_once(&txn_id, s2, &p1).await.unwrap());
+    assert!(coord.place_intent_once(&txn_id, s2, &p2).await.unwrap());
+
+    let v1 = ops.get_row_snapshot_by_raw_key(&rk1).await.unwrap().version;
+    let v2 = ops.get_row_snapshot_by_raw_key(&rk2).await.unwrap().version;
+    let next_v = next_occ_version(v1.max(v2));
+    let muts = vec![
+        ParticipantMutation {
+            participant: p1.clone(),
+            payload: TxnOpPayload::Put {
+                item: s_item(&[("pk", "k1"), ("val", "v20")]),
+            },
+            expected_version: v1,
+            row_existed: true,
+            new_version: Some(next_v),
+        },
+        ParticipantMutation {
+            participant: p2.clone(),
+            payload: TxnOpPayload::Put {
+                item: s_item(&[("pk", "k2"), ("val", "v20")]),
+            },
+            expected_version: v2,
+            row_existed: true,
+            new_version: Some(next_v),
+        },
+    ];
+    let commit2_ts = coord
+        .try_commit_full(&txn_id, s2, &muts, None, None)
+        .await
+        .unwrap()
+        .expect("Inc2 commit must succeed");
+
+    // Delayed Inc1 peer attempts both direct `cleaned()` carrying Inc1's `started_at = Some(s1)`
+    // and full `roll_forward` using Inc1's cached `COMMITTED` snapshot.
+    coord
+        .cleaned(&txn_id, commit2_ts + 1_000, Some(s1))
+        .await
+        .unwrap();
+    ctx.engine
+        .roll_forward(&txn_id, &st1_snapshot)
+        .await
+        .unwrap();
+
+    let state = coord
+        .get_state(&txn_id)
+        .await
+        .unwrap()
+        .expect("Inc2 coordinator row must remain present");
+    assert_eq!(
+        state.state, "COMMITTED",
+        "stale Inc1 cleaned() must NOT flip Inc2 from COMMITTED to CLEANED"
+    );
+    assert_eq!(state.started_at, Some(s2));
+
+    // Sweeper rolls Inc2 forward completely.
+    extenddb_storage_bigtable::sweeper::sweep_once(&ctx.engine)
+        .await
+        .unwrap();
+    for pk in ["k1", "k2"] {
+        assert_eq!(
+            ctx.engine
+                .get_item(&ki, &s_item(&[("pk", pk)]))
+                .await
+                .unwrap()
+                .and_then(|it| it.get("val").cloned()),
+            Some(AttributeValue::S("v20".into())),
+            "Inc2 committed write for {pk} must be materialized after sweeper roll-forward"
+        );
+    }
+}
+
+fn empty_update_table(table_name: &str) -> extenddb_core::types::UpdateTableInput {
+    extenddb_core::types::UpdateTableInput {
+        table_name: table_name.to_owned(),
+        billing_mode: None,
+        table_throughput_mode: None,
+        provisioned_throughput: None,
+        deletion_protection_enabled: None,
+        global_secondary_index_updates: None,
+        attribute_definitions: None,
+        stream_specification: None,
+        table_class: None,
+        on_demand_throughput: None,
+        vector_index_updates: None,
+        warm_throughput: None,
+        sse_specification: None,
+    }
+}
+
+#[tokio::test]
+async fn test_closed_empty_stream_shard_unreadable_and_rejects_late_writes() {
+    use extenddb_core::types::{DescribeStreamInput, StreamSpecification};
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_closed_empty_shard");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::NewAndOldImages),
+    });
+    let created = ctx
+        .engine
+        .create_table(&ctx.account_id, create)
+        .await
+        .unwrap();
+    let stream_arn = created.latest_stream_arn.clone().unwrap();
+
+    // Immediately disable the stream before any writes occur so all 4 shards seal empty.
+    let mut disable_in = empty_update_table(&tbl);
+    disable_in.stream_specification = Some(StreamSpecification {
+        stream_enabled: false,
+        stream_view_type: None,
+    });
+    ctx.engine
+        .update_table(&ctx.account_id, disable_in)
+        .await
+        .unwrap();
+
+    let sdesc = ctx
+        .engine
+        .describe_stream(
+            &ctx.account_id,
+            &DescribeStreamInput {
+                stream_arn: stream_arn.clone(),
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sdesc.shards.len(), 4);
+    let shard0 = &sdesc.shards[0];
+    let seq_range = &shard0.sequence_number_range;
+    assert_eq!(
+        seq_range.ending_sequence_number.as_deref(),
+        Some(seq_range.starting_sequence_number.as_str()),
+        "closed empty shard must preserve wire EndingSequenceNumber == StartingSequenceNumber"
+    );
+
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    let raw_meta: extenddb_storage_bigtable::streams::ShardMeta = serde_json::from_value(
+        cat.get(&keys::stream_shard(&shard0.shard_id))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(raw_meta.closed_empty);
+    assert_eq!(raw_meta.readable_upper_sequence(), None);
+
+    // Plant an uncommitted slot 1 record + minute checkpoint + dedup row, simulating
+    // an in-flight writer that claimed slot 1 before `close_shards_by_id` ran.
+    let slot1_seq = seq_range.starting_sequence_number.clone();
+    let sample_item = s_item(&[("pk", "ghost")]);
+    let ks = vec![KeySchemaElement {
+        attribute_name: "pk".into(),
+        key_type: KeyType::Hash,
+    }];
+    let (mut ghost_rec, now_ms) = extenddb_storage_bigtable::streams::build_record_with_timestamp(
+        created.stream_specification.as_ref(),
+        None,
+        &ks,
+        None,
+        Some(&sample_item),
+        &slot1_seq,
+        ctx.engine.region(),
+    )
+    .unwrap();
+    ghost_rec.dynamodb.sequence_number = slot1_seq.clone();
+    let rec_key = keys::stream_record(&shard0.shard_id, &slot1_seq);
+    cat.put(
+        &rec_key,
+        &serde_json::json!({
+            "record": ghost_rec,
+            "created_at_ms": now_ms,
+        }),
+    )
+    .await
+    .unwrap();
+    let minute_bucket = now_ms.div_euclid(60_000);
+    cat.put(
+        &keys::stream_minute(&shard0.shard_id, minute_bucket),
+        &serde_json::json!({
+            "first_seq": slot1_seq,
+            "first_ts_ms": now_ms,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Closed empty shard must NOT expose the uncommitted slot 1 record via GetRecords,
+    // LATEST, or AT_TIMESTAMP.
+    let (recs, next_seq) = ctx
+        .engine
+        .get_stream_records(&ctx.account_id, &stream_arn, &shard0.shard_id, None, 100)
+        .await
+        .unwrap();
+    assert!(recs.is_empty(), "closed empty shard must return 0 records");
+    assert!(next_seq.is_none());
+    assert_eq!(
+        ctx.engine
+            .latest_sequence_number(&shard0.shard_id)
+            .await
+            .unwrap(),
+        None,
+        "latest_sequence_number on closed empty shard must be None"
+    );
+    assert_eq!(
+        ctx.engine
+            .first_sequence_number_at_or_after(&shard0.shard_id, now_ms - 1_000)
+            .await
+            .unwrap(),
+        None,
+        "AT_TIMESTAMP on closed empty shard must return None"
+    );
+
+    // Retention pruning on an orphan slot 1 record must NOT advance `next_seq_num` or clear `closed_empty`.
+    extenddb_storage_bigtable::streams::ensure_shard_past_record(&cat, &rec_key)
+        .await
+        .unwrap();
+    let meta_after_prune: extenddb_storage_bigtable::streams::ShardMeta = serde_json::from_value(
+        cat.get(&keys::stream_shard(&shard0.shard_id))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta_after_prune.next_seq_num, 1);
+    assert!(meta_after_prune.closed_empty);
+
+    // Step 2 dedup retry for slot 1 on closed empty shard must drop the record and return Ok(None).
+    let dedup_key = "dedup-closed-empty";
+    cat.put(
+        &keys::stream_dedup(&shard0.shard_id, dedup_key),
+        &serde_json::json!({
+            "seq": slot1_seq,
+            "created_at": now_ms / 1_000,
+        }),
+    )
+    .await
+    .unwrap();
+    let step2_res = extenddb_storage_bigtable::streams::write_record_ordered_at(
+        &cat,
+        &shard0.shard_id,
+        &ghost_rec,
+        Some(now_ms),
+        Some(dedup_key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        step2_res, None,
+        "write_record_ordered_at Step 2 must drop slot 1 on closed empty shard"
+    );
+    assert!(
+        cat.get(&rec_key).await.unwrap().is_none(),
+        "unexposed slot 1 record must be deleted"
+    );
+
+    // Fresh Step 3 write to a closed empty shard must also return Ok(None) without exposing any record.
+    let step3_res = extenddb_storage_bigtable::streams::write_record_ordered_at(
+        &cat,
+        &shard0.shard_id,
+        &ghost_rec,
+        Some(now_ms),
+        Some("dedup-fresh-late"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        step3_res, None,
+        "fresh write_record_ordered_at to closed empty shard must return Ok(None)"
+    );
+    assert!(
+        cat.scan_prefix(&keys::stream_record_shard_prefix(&shard0.shard_id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "no stream_record rows may remain on a closed empty shard"
+    );
+}
+
+#[tokio::test]
+async fn test_online_gsi_schema_table_and_shadow_incarnation_fencing() {
+    use extenddb_core::types::{
+        CreateGsiAction, DeleteGsiAction, DeleteTableInput, DescribeTableInput,
+        GlobalSecondaryIndexUpdate,
+    };
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    // Subtest A: Delete + recreate CREATING `idx1` with different key schema (`g1` -> `g2`)
+    // during Task 1's visibility fence must prevent Task 1 from prematurely promoting `g2`.
+    let tbl_a = unique_name("tbl_gsi_schema_fence");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl_a))
+        .await
+        .unwrap();
+    let ki_a = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl_a)
+        .await
+        .unwrap();
+    ctx.engine
+        .put_item(
+            &ki_a,
+            s_item(&[("pk", "row1"), ("g1", "val1"), ("g2", "val2")]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mk_create_idx1 = |tbl: &str, attr: &str| {
+        let mut u = empty_update_table(tbl);
+        u.attribute_definitions = Some(vec![AttributeDefinition {
+            attribute_name: attr.to_owned(),
+            attribute_type: ScalarAttributeType::S,
+        }]);
+        u.global_secondary_index_updates = Some(vec![GlobalSecondaryIndexUpdate {
+            create: Some(CreateGsiAction {
+                index_name: "idx1".to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: attr.to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                projection: Projection {
+                    projection_type: ProjectionType::All,
+                    non_key_attributes: None,
+                },
+                provisioned_throughput: None,
+                warm_throughput: None,
+            }),
+            update: None,
+            delete: None,
+        }]);
+        u
+    };
+
+    let eng1 = ctx.engine.clone();
+    let acct1 = ctx.account_id.clone();
+    let tbl_a1 = tbl_a.clone();
+    let task1 = tokio::spawn(async move {
+        eng1.update_table(&acct1, mk_create_idx1(&tbl_a1, "g1"))
+            .await
+    });
+
+    // Wait until Task 1 has published `idx1` on `g1` as `CREATING` and entered its visibility fence.
+    let mut shadow_g1 = String::new();
+    for _ in 0..200 {
+        let desc = ctx
+            .engine
+            .describe_table(
+                &ctx.account_id,
+                DescribeTableInput {
+                    table_name: tbl_a.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        if desc
+            .global_secondary_indexes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.index_name == "idx1" && g.index_status == "CREATING")
+        {
+            let dt = ctx.engine.data_table_for(&ki_a).await.unwrap();
+            shadow_g1 =
+                lookup_gsi_shadow_table(&ctx.client, &ctx.account_id, &tbl_a, &dt, "idx1").await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!shadow_g1.is_empty(), "Task 1 must publish CREATING idx1");
+
+    // Delete `idx1` (`g1`) and recreate `idx1` (`g2`) while Task 1 still holds the build lock.
+    let mut del_idx1 = empty_update_table(&tbl_a);
+    del_idx1.global_secondary_index_updates = Some(vec![GlobalSecondaryIndexUpdate {
+        create: None,
+        update: None,
+        delete: Some(DeleteGsiAction {
+            index_name: "idx1".to_owned(),
+        }),
+    }]);
+    ctx.engine
+        .update_table(&ctx.account_id, del_idx1)
+        .await
+        .unwrap();
+    let desc_g2 = ctx
+        .engine
+        .update_table(&ctx.account_id, mk_create_idx1(&tbl_a, "g2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_g2
+            .global_secondary_indexes
+            .as_deref()
+            .and_then(|gs| gs.iter().find(|g| g.index_name == "idx1"))
+            .map(|g| g.index_status.as_str()),
+        Some("CREATING"),
+        "Task 2 should leave recreated idx1(g2) in CREATING while Task 1 holds lock"
+    );
+
+    let dt_a = ctx.engine.data_table_for(&ki_a).await.unwrap();
+    let shadow_g2 =
+        lookup_gsi_shadow_table(&ctx.client, &ctx.account_id, &tbl_a, &dt_a, "idx1").await;
+    assert_eq!(shadow_g1.len(), 44);
+    assert_eq!(shadow_g2.len(), 44);
+    assert!(
+        extenddb_storage_bigtable::bootstrapper::is_extenddb_managed_data_table(&shadow_g2),
+        "per-incarnation GSI shadow table must be recognized by drop_databases/bootstrapper"
+    );
+    assert_ne!(
+        shadow_g1, shadow_g2,
+        "recreated GSI must receive a distinct incarnation-scoped shadow table ID"
+    );
+    assert_eq!(
+        ctx.engine
+            .lookup_gsi_shadow_table_for(&ctx.account_id, &tbl_a, "idx1")
+            .await
+            .unwrap(),
+        shadow_g2
+    );
+
+    // Let Task 1 finish; its promote CAS must NOT promote `idx1(g2)`.
+    let _ = task1.await.unwrap();
+    let after_task1 = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: tbl_a.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let idx_after_t1 = after_task1
+        .global_secondary_indexes
+        .as_deref()
+        .and_then(|gs| gs.iter().find(|g| g.index_name == "idx1"))
+        .expect("idx1(g2) must remain present");
+    assert_eq!(
+        idx_after_t1.key_schema[0].attribute_name, "g2",
+        "key schema must remain g2"
+    );
+    assert_eq!(
+        idx_after_t1.index_status, "CREATING",
+        "Task 1 for deleted g1 incarnation must NOT prematurely promote g2 to ACTIVE"
+    );
+
+    // gsi_worker finishes backfilling `idx1(g2)` and promotes it to ACTIVE.
+    extenddb_storage_bigtable::gsi_worker::sweep_once(&ctx.engine)
+        .await
+        .unwrap();
+    let ki_a_fresh = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl_a)
+        .await
+        .unwrap();
+    let mut qmaps = ExpressionMaps::default();
+    qmaps
+        .values
+        .insert("v".into(), AttributeValue::S("val2".into()));
+    let kc = parse_kc("g2 = :v");
+    let (items, _) = ctx
+        .engine
+        .query(&ki_a_fresh, &kc, &qmaps, true, None, None, Some("idx1"))
+        .await
+        .expect("query on promoted idx1(g2) must succeed");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].get("pk"), Some(&AttributeValue::S("row1".into())));
+
+    // Stale deletion of gen1's shadow table must leave gen2's ACTIVE shadow intact.
+    let mut admin = AdminClient::connect(&ctx.client).await.unwrap();
+    let _ = admin.delete_table(&shadow_g1).await;
+    let (items_after_stale_del, _) = ctx
+        .engine
+        .query(&ki_a_fresh, &kc, &qmaps, true, None, None, Some("idx1"))
+        .await
+        .expect("stale deletion of old incarnation shadow must not affect new ACTIVE GSI");
+    assert_eq!(items_after_stale_del.len(), 1);
+
+    // Subtest B: DeleteTable(T1) + CreateTable(T2) while T1's GSI backfill fails must
+    // NOT roll back T2's brand-new CREATING GSI of the same index name.
+    let tbl_b = unique_name("tbl_gsi_table_id_fence");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl_b))
+        .await
+        .unwrap();
+    let ki_b1 = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl_b)
+        .await
+        .unwrap();
+    let dt_b1 = ctx.engine.data_table_for(&ki_b1).await.unwrap();
+    ctx.engine
+        .put_item(
+            &ki_b1,
+            s_item(&[("pk", "r1"), ("g1", "x")]),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let eng_b = ctx.engine.clone();
+    let acct_b = ctx.account_id.clone();
+    let tbl_b_clone = tbl_b.clone();
+    let task_b1 = tokio::spawn(async move {
+        eng_b
+            .update_table(&acct_b, mk_create_idx1(&tbl_b_clone, "g1"))
+            .await
+    });
+
+    // Wait for T1's CREATING idx1, then delete T1 (which deletes T1's base & shadow tables,
+    // forcing T1's backfill to fail) and recreate T2 with its own CREATING idx1.
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    for _ in 0..200 {
+        if let Some(row) = cat
+            .get(&keys::table_meta(&ctx.account_id, &tbl_b))
+            .await
+            .unwrap()
+            && row
+                .get("description")
+                .and_then(|d| d.get("GlobalSecondaryIndexes"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = dt_b1;
+    ctx.engine
+        .delete_table(
+            &ctx.account_id,
+            DeleteTableInput {
+                table_name: tbl_b.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let desc_b2 = ctx
+        .engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl_b))
+        .await
+        .unwrap();
+    assert_ne!(desc_b2.table_id, ki_b1.table_id);
+
+    // Start creating `idx1` on T2 while T1's task is failing and attempting rollback.
+    let eng_b2 = ctx.engine.clone();
+    let acct_b2 = ctx.account_id.clone();
+    let tbl_b2 = tbl_b.clone();
+    let task_b2 = tokio::spawn(async move {
+        eng_b2
+            .update_table(&acct_b2, mk_create_idx1(&tbl_b2, "g1"))
+            .await
+    });
+
+    let _t1_res = task_b1.await.unwrap();
+    let t2_desc = task_b2.await.unwrap().expect("T2 UpdateTable must succeed");
+    assert_eq!(
+        t2_desc
+            .global_secondary_indexes
+            .as_deref()
+            .and_then(|gs| gs.iter().find(|g| g.index_name == "idx1"))
+            .map(|g| g.index_status.as_str()),
+        Some("ACTIVE"),
+        "T1's failed GSI rollback must NEVER wipe T2's recreated GSI"
+    );
+
+    // Subtest C: Slow write on a stale metadata cache after same-name GSI delete+recreate
+    // commits past SCHEMA_STALENESS_BUDGET and triggers `repair_slow_write_schema_drift`
+    // into the recreated GSI's distinct shadow table.
+    let Some((_clean_c, eng_clean_c, eng_proxy_c, proxy_c, acct_c)) =
+        setup_fault_proxy_context(2).await
+    else {
+        return;
+    };
+    let tbl_c = unique_name("tbl_gsi_drift_recreate");
+    eng_clean_c
+        .create_table(&acct_c, hash_only_table(&tbl_c))
+        .await
+        .unwrap();
+    let ki_c = eng_clean_c.table_key_info(&acct_c, &tbl_c).await.unwrap();
+    let empty_maps = ExpressionMaps::default();
+    eng_clean_c
+        .put_item(
+            &ki_c,
+            s_item(&[("pk", "p1"), ("g1", "alpha"), ("g2", "beta")]),
+            false,
+            None,
+            &empty_maps,
+            None,
+        )
+        .await
+        .unwrap();
+    eng_clean_c
+        .update_table(&acct_c, mk_create_idx1(&tbl_c, "g1"))
+        .await
+        .unwrap();
+    let shadow_c1 = eng_clean_c
+        .lookup_gsi_shadow_table_for(&acct_c, &tbl_c, "idx1")
+        .await
+        .unwrap();
+    // Warm `eng_proxy_c`'s metadata cache while `(idx1, shadow_c1)` is active.
+    let _ = eng_proxy_c
+        .get_item(&ki_c, &s_item(&[("pk", "p1")]))
+        .await
+        .unwrap();
+    // Delete `idx1(g1)` and recreate `idx1(g2)` with a new physical shadow table.
+    let mut del_c = empty_update_table(&tbl_c);
+    del_c.global_secondary_index_updates = Some(vec![GlobalSecondaryIndexUpdate {
+        create: None,
+        update: None,
+        delete: Some(DeleteGsiAction {
+            index_name: "idx1".to_owned(),
+        }),
+    }]);
+    eng_clean_c.update_table(&acct_c, del_c).await.unwrap();
+    eng_clean_c
+        .update_table(&acct_c, mk_create_idx1(&tbl_c, "g2"))
+        .await
+        .unwrap();
+    let shadow_c2 = eng_clean_c
+        .lookup_gsi_shadow_table_for(&acct_c, &tbl_c, "idx1")
+        .await
+        .unwrap();
+    assert_ne!(shadow_c1, shadow_c2);
+    proxy_c
+        .updated_val_delay_ms
+        .store(1_400, std::sync::atomic::Ordering::SeqCst);
+    eng_proxy_c
+        .put_item(
+            &ki_c,
+            s_item(&[("pk", "p2"), ("g1", "alpha2"), ("g2", "beta2")]),
+            false,
+            None,
+            &empty_maps,
+            None,
+        )
+        .await
+        .unwrap();
+    let ki_c_fresh = eng_clean_c.table_key_info(&acct_c, &tbl_c).await.unwrap();
+    let mut qmaps_c = ExpressionMaps::default();
+    qmaps_c
+        .values
+        .insert("v".into(), AttributeValue::S("beta2".into()));
+    let (rows_c, _) = eng_clean_c
+        .query(
+            &ki_c_fresh,
+            &parse_kc("g2 = :v"),
+            &qmaps_c,
+            true,
+            None,
+            None,
+            Some("idx1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_c.len(),
+        1,
+        "slow-write schema-drift repair must detect same-name GSI recreation via shadow table ID"
+    );
+    assert_eq!(rows_c[0].get("pk"), Some(&AttributeValue::S("p2".into())));
+}
+
+#[tokio::test]
+async fn test_ttl_row_key_table_id_isolation_across_delete_and_recreate() {
+    use extenddb_core::types::DeleteTableInput;
+    use extenddb_storage_bigtable::data::encoding::row_key::encode_key;
+    use extenddb_storage_bigtable::data::encoding::ttl_key::{TTL_INDEX_TABLE, encode_ttl_key};
+    use extenddb_storage_bigtable::data::item_ops::now_millis;
+    use extenddb_storage_bigtable::transact::{
+        ParticipantMutation, ParticipantRow, TxnCoordinator, TxnOpPayload, TxnTtlMutation,
+    };
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_ttl_tid_iso");
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki1 = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let dt1 = ctx.engine.data_table_for(&ki1).await.unwrap();
+    ctx.engine
+        .update_ttl(&ctx.account_id, &tbl, "exp", true)
+        .await
+        .unwrap();
+    ctx.engine
+        .create_ttl_index(&ctx.account_id, &tbl, "exp")
+        .await
+        .unwrap();
+
+    // Write expired item on T1 with a future-skewed version V1 > now_millis() (simulating
+    // a high-OCC-version table before deletion).
+    let shared_item = s_item(&[("pk", "shared_pk")]);
+    let mut item_with_ttl = shared_item.clone();
+    item_with_ttl.insert("exp".into(), AttributeValue::N("1000".into()));
+    let base_rk = encode_key(&shared_item, &ki1.key_schema).unwrap();
+    let v1_high = now_millis() + 60_000;
+    let coord = TxnCoordinator::new(ctx.engine.client_ref(), Duration::from_secs(60));
+    let tid = TxnCoordinator::new_txn_id();
+    let part = ParticipantRow {
+        data_table: dt1.clone(),
+        row_key: base_rk.clone(),
+    };
+    let (_, st) = coord.open(&tid, std::slice::from_ref(&part)).await.unwrap();
+    assert!(coord.place_intent_once(&tid, st, &part).await.unwrap());
+    let muts = [ParticipantMutation {
+        participant: part.clone(),
+        payload: TxnOpPayload::Put {
+            item: item_with_ttl.clone(),
+        },
+        expected_version: None,
+        row_existed: false,
+        new_version: Some(v1_high),
+    }];
+    let ttls = [TxnTtlMutation {
+        participant: part,
+        account_id: ctx.account_id.clone(),
+        table_name: tbl.clone(),
+        table_id: Some(ki1.table_id.clone()),
+        old_expiry: None,
+        new_expiry: Some(1_000),
+        new_version: v1_high,
+    }];
+    coord
+        .try_commit_full(&tid, st, &muts, None, Some(&ttls))
+        .await
+        .unwrap()
+        .unwrap();
+    let committed = coord.get_state(&tid).await.unwrap().unwrap();
+    ctx.engine.roll_forward(&tid, &committed).await.unwrap();
+
+    // Delete T1 and immediately recreate T2 under the same table name.
+    ctx.engine
+        .delete_table(
+            &ctx.account_id,
+            DeleteTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    ctx.engine
+        .create_table(&ctx.account_id, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki2 = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    assert_ne!(ki1.table_id, ki2.table_id);
+    ctx.engine
+        .update_ttl(&ctx.account_id, &tbl, "exp", true)
+        .await
+        .unwrap();
+    ctx.engine
+        .create_ttl_index(&ctx.account_id, &tbl, "exp")
+        .await
+        .unwrap();
+
+    // Insert the exact same expired `(pk, exp=1000)` into T2 at normal wall-clock V2 < V1.
+    ctx.engine
+        .put_item(
+            &ki2,
+            item_with_ttl,
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let key_t1 = encode_ttl_key(&ctx.account_id, &tbl, Some(&ki1.table_id), &base_rk, 1_000);
+    let key_t2 = encode_ttl_key(&ctx.account_id, &tbl, Some(&ki2.table_id), &base_rk, 1_000);
+    assert_ne!(
+        key_t1, key_t2,
+        "deleted T1 and recreated T2 must occupy disjoint TTL index row keys"
+    );
+
+    let ttl_rows = ctx
+        .client
+        .data()
+        .read_rows(ReadRowsRequest {
+            table_name: ctx.client.full_table_name(TTL_INDEX_TABLE),
+            rows: Some(RowSet {
+                row_keys: vec![key_t1.clone(), key_t2.clone()],
+                row_ranges: vec![],
+            }),
+            ..ReadRowsRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ttl_rows.len(),
+        2,
+        "both T1 orphan and T2 live TTL rows must coexist without timestamp shadowing"
+    );
+
+    // One ttl_worker sweep must retire T1's orphan AND expire T2's item!
+    sweep_once(&ctx.engine).await.unwrap();
+    assert!(
+        ctx.engine
+            .get_item(&ki2, &shared_item)
+            .await
+            .unwrap()
+            .is_none(),
+        "T2's expired item must be evicted even when deleted T1 had a higher cell version"
+    );
+    let remaining = ctx
+        .client
+        .data()
+        .read_rows(ReadRowsRequest {
+            table_name: ctx.client.full_table_name(TTL_INDEX_TABLE),
+            rows: Some(RowSet {
+                row_keys: vec![key_t1, key_t2],
+                row_ranges: vec![],
+            }),
+            ..ReadRowsRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "both T1 orphan and T2 expired TTL index entries must be cleaned up"
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_unpublished_stream_shards_hidden_and_discarded_after_supersede() {
+    use extenddb_core::types::{DescribeStreamInput, StreamSpecification};
+    use extenddb_storage_bigtable::catalog::{Catalog, keys};
+
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_unpublished_stream");
+    let mut create = hash_only_table(&tbl);
+    create.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::NewImage),
+    });
+    let created = ctx
+        .engine
+        .create_table(&ctx.account_id, create)
+        .await
+        .unwrap();
+    let l1 = created.latest_stream_label.clone().unwrap();
+    let arn_l1 = created.latest_stream_arn.clone().unwrap();
+
+    // Disable L1 so no stream is open.
+    let mut disable_l1 = empty_update_table(&tbl);
+    disable_l1.stream_specification = Some(StreamSpecification {
+        stream_enabled: false,
+        stream_view_type: None,
+    });
+    ctx.engine
+        .update_table(&ctx.account_id, disable_l1)
+        .await
+        .unwrap();
+
+    // Plant pre-created unpublished L2 shards (`L2 > L1`) directly in catalog, simulating
+    // a concurrent UpdateTable that stalled before its publishing CAS.
+    let l2 = extenddb_storage::stream_lineage::next_stream_label(Some(&l1));
+    let arn_l2 = extenddb_storage_bigtable::streams::build_stream_arn(
+        ctx.engine.region(),
+        &ctx.account_id,
+        &tbl,
+        &l2,
+    );
+    let cat = Catalog::new(ctx.engine.catalog_client_ref());
+    let mut l2_sids = Vec::new();
+    for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
+        let sid = extenddb_storage::stream_lineage::shard_id(
+            &created.table_id,
+            &l2,
+            StreamViewType::NewImage,
+            idx,
+        )
+        .unwrap();
+        let mut meta = extenddb_storage_bigtable::streams::ShardMeta::new_open(
+            created.table_id.clone(),
+            sid.clone(),
+            None,
+        );
+        meta.creator = Some("stalled-u2".to_owned());
+        extenddb_storage_bigtable::streams::put_shard(&cat, &meta)
+            .await
+            .unwrap();
+        l2_sids.push(sid);
+    }
+
+    // Unpublished L2 must be invisible to every stream API.
+    let (listed, _) = ctx
+        .engine
+        .list_streams(&ctx.account_id, Some(&tbl), 100, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.len(),
+        1,
+        "list_streams must expose only published L1, never unpublished L2"
+    );
+    assert_eq!(listed[0].stream_arn, arn_l1);
+    assert!(
+        ctx.engine
+            .describe_stream(
+                &ctx.account_id,
+                &DescribeStreamInput {
+                    stream_arn: arn_l2.clone(),
+                    limit: None,
+                    exclusive_start_shard_id: None,
+                },
+            )
+            .await
+            .is_err(),
+        "describe_stream must reject unpublished L2"
+    );
+    assert!(
+        ctx.engine
+            .validate_shard(&ctx.account_id, &arn_l2, &l2_sids[0])
+            .await
+            .is_err(),
+        "validate_shard must reject unpublished L2"
+    );
+    assert!(
+        ctx.engine
+            .assign_shard(&ctx.account_id, &tbl, "pk1")
+            .await
+            .is_err(),
+        "assign_shard must not route to unpublished L2 shards"
+    );
+    assert!(
+        ctx.engine
+            .get_stream_records(&ctx.account_id, &arn_l2, &l2_sids[0], None, 10)
+            .await
+            .is_err(),
+        "get_stream_records must reject unpublished L2"
+    );
+
+    // Enable L3 > L2: winner must NOT close unpublished L2 shards, and L2 remains hidden.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut enable_l3 = empty_update_table(&tbl);
+    enable_l3.stream_specification = Some(StreamSpecification {
+        stream_enabled: true,
+        stream_view_type: Some(StreamViewType::NewImage),
+    });
+    let enabled_l3 = ctx
+        .engine
+        .update_table(&ctx.account_id, enable_l3)
+        .await
+        .unwrap();
+    let l3 = enabled_l3.latest_stream_label.clone().unwrap();
+    assert!(l3 > l2, "expected L3 ({l3}) > L2 ({l2})");
+
+    let l2_meta_after_l3: extenddb_storage_bigtable::streams::ShardMeta = serde_json::from_value(
+        cat.get(&keys::stream_shard(&l2_sids[0]))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        l2_meta_after_l3.ending_sequence_number.is_none(),
+        "publishing L3 must not close unpublished L2 shards"
+    );
+
+    // Unknown-outcome cleanup for unpublished L2 MUST delete L2's shards even though L3 > L2.
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            &l2,
+            StreamViewType::NewImage,
+            Some("stalled-u2"),
+            true,
+        )
+        .await
+        .unwrap();
+    for sid in &l2_sids {
+        assert!(
+            cat.get(&keys::stream_shard(sid)).await.unwrap().is_none(),
+            "unpublished L2 shard {sid} must be deleted even when cas_outcome_unknown=true"
+        );
+    }
+
+    // Conversely, unknown-outcome cleanup for published L1 MUST retain L1's shards.
+    let l1_sids: Vec<String> = (0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM)
+        .map(|idx| {
+            extenddb_storage::stream_lineage::shard_id(
+                &created.table_id,
+                &l1,
+                StreamViewType::NewImage,
+                idx,
+            )
+            .unwrap()
+        })
+        .collect();
+    ctx.engine
+        .debug_discard_precreated_stream_shards(
+            &ctx.account_id,
+            &tbl,
+            &l1,
+            StreamViewType::NewImage,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    for sid in &l1_sids {
+        assert!(
+            cat.get(&keys::stream_shard(sid)).await.unwrap().is_some(),
+            "published L1 shard {sid} must be preserved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_idempotent_replay_marks_deferred_lsi_roll_forward_on_peer_failure() {
+    use extenddb_core::types::LsiInput;
+    use extenddb_storage_bigtable::data::encoding::row_key::encode_key;
+    use extenddb_storage_bigtable::data::item_ops::next_occ_version;
+    use extenddb_storage_bigtable::transact::{
+        ParticipantMutation, ParticipantRow, TxnCoordinator, TxnOpPayload, TxnTokenMeta,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(2).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_idem_replay_lsi");
+    let gsi_schema = vec![KeySchemaElement {
+        attribute_name: "gpk".into(),
+        key_type: KeyType::Hash,
+    }];
+    let lsi_schema = vec![
+        KeySchemaElement {
+            attribute_name: "pk".into(),
+            key_type: KeyType::Hash,
+        },
+        KeySchemaElement {
+            attribute_name: "lsk".into(),
+            key_type: KeyType::Range,
+        },
+    ];
+    let create = CreateTableInput {
+        table_name: tbl.clone(),
+        key_schema: vec![
+            KeySchemaElement {
+                attribute_name: "pk".into(),
+                key_type: KeyType::Hash,
+            },
+            KeySchemaElement {
+                attribute_name: "sk".into(),
+                key_type: KeyType::Range,
+            },
+        ],
+        attribute_definitions: vec![
+            AttributeDefinition {
+                attribute_name: "pk".into(),
+                attribute_type: ScalarAttributeType::S,
+            },
+            AttributeDefinition {
+                attribute_name: "sk".into(),
+                attribute_type: ScalarAttributeType::S,
+            },
+            AttributeDefinition {
+                attribute_name: "lsk".into(),
+                attribute_type: ScalarAttributeType::S,
+            },
+            AttributeDefinition {
+                attribute_name: "gpk".into(),
+                attribute_type: ScalarAttributeType::S,
+            },
+        ],
+        local_secondary_indexes: Some(vec![LsiInput {
+            index_name: "by_lsi".into(),
+            key_schema: lsi_schema.clone(),
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+        }]),
+        global_secondary_indexes: Some(vec![GsiInput {
+            index_name: "by_gpk".into(),
+            key_schema: gsi_schema.clone(),
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+            provisioned_throughput: None,
+            warm_throughput: None,
+        }]),
+        billing_mode: Some(BillingMode::PayPerRequest),
+        deletion_protection_enabled: Some(false),
+        ..CreateTableInput::default()
+    };
+    engine_clean.create_table(&acct, create).await.unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let dt = engine_clean.data_table_for(&ki).await.unwrap();
+    let gsi_shadow = lookup_gsi_shadow_table(&clean_client, &acct, &tbl, &dt, "by_gpk").await;
+    let lsi_shadow = extenddb_storage_bigtable::gsi::lsi_shadow_table_id(&dt, "by_lsi");
+
+    // Warm `engine_proxy` so `verified` marks `dt` clean before the replay.
+    let empty_maps = ExpressionMaps::default();
+    let mut lsi_qmaps = ExpressionMaps::default();
+    lsi_qmaps
+        .values
+        .insert("p".into(), AttributeValue::S("p1".into()));
+    let kc = parse_kc("pk = :p");
+    let (initial_rows, _) = engine_proxy
+        .query(&ki, &kc, &lsi_qmaps, true, None, None, Some("by_lsi"))
+        .await
+        .unwrap();
+    assert!(initial_rows.is_empty());
+    #[cfg(feature = "test-hooks")]
+    assert!(
+        !engine_proxy.debug_lsi_roll_forward_needed(&dt),
+        "initial LSI query must mark table verified"
+    );
+
+    // Stage a COMMITTED 2PC transaction with deterministic ClientRequestToken that has
+    // NOT rolled forward yet, with GSI shadow mutation preceding LSI shadow mutation.
+    let item = s_item(&[
+        ("pk", "p1"),
+        ("sk", "s1"),
+        ("lsk", "l1"),
+        ("gpk", "g1"),
+        ("v", "committed"),
+    ]);
+    let base_rk = encode_key(&item, &ki.key_schema).unwrap();
+    let gsi_rk =
+        extenddb_storage_bigtable::gsi::shadow_row_key_for_item(&item, &gsi_schema, &ki.key_schema)
+            .unwrap()
+            .unwrap();
+    let lsi_rk =
+        extenddb_storage_bigtable::gsi::shadow_row_key_for_item(&item, &lsi_schema, &ki.key_schema)
+            .unwrap()
+            .unwrap();
+
+    let tok = format!("tok-lsi-replay-{}", Uuid::new_v4().simple());
+    let fp = "fp-lsi-replay";
+    let txn_id = {
+        let mut h = Sha256::new();
+        h.update(acct.as_bytes());
+        h.update(b":");
+        h.update(tok.as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let coord = TxnCoordinator::new(engine_clean.client_ref(), Duration::from_secs(60));
+    let part = ParticipantRow {
+        data_table: dt.clone(),
+        row_key: base_rk,
+    };
+    let tmeta = TxnTokenMeta {
+        account_id: acct.clone(),
+        token: tok.clone(),
+        fingerprint: fp.to_owned(),
+    };
+    let (_, st) = coord
+        .open_with_token(&txn_id, std::slice::from_ref(&part), Some(&tmeta))
+        .await
+        .unwrap();
+    assert!(coord.place_intent_once(&txn_id, st, &part).await.unwrap());
+    let ver = next_occ_version(None);
+    let muts = vec![
+        ParticipantMutation {
+            participant: part,
+            payload: TxnOpPayload::Put { item: item.clone() },
+            expected_version: None,
+            row_existed: false,
+            new_version: Some(ver),
+        },
+        ParticipantMutation {
+            participant: ParticipantRow {
+                data_table: gsi_shadow,
+                row_key: gsi_rk,
+            },
+            payload: TxnOpPayload::Put { item: item.clone() },
+            expected_version: None,
+            row_existed: false,
+            new_version: Some(ver),
+        },
+        ParticipantMutation {
+            participant: ParticipantRow {
+                data_table: lsi_shadow,
+                row_key: lsi_rk,
+            },
+            payload: TxnOpPayload::Put { item: item.clone() },
+            expected_version: None,
+            row_existed: false,
+            new_version: Some(ver),
+        },
+    ];
+    coord
+        .try_commit_full(&txn_id, st, &muts, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Drop GSI shadow writes on `engine_proxy` so `roll_forward_as_peer` fails before LSI write.
+    proxy.shadow_drop_budget.store(30, Ordering::SeqCst);
+    let replay = engine_proxy
+        .transact_write_items(
+            &[TransactWriteOp::Put {
+                key_info: &ki,
+                item: &item,
+                condition: None,
+                maps: &empty_maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            }],
+            Some(IdempotencyKey {
+                account_id: &acct,
+                token: &tok,
+                fingerprint: fp,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(replay, Err(StorageError::IdempotentReplay)),
+        "expected IdempotentReplay, got {replay:?}"
+    );
+    #[cfg(feature = "test-hooks")]
+    assert!(
+        engine_proxy.debug_lsi_roll_forward_needed(&dt),
+        "failed roll_forward_as_peer on COMMITTED replay must mark table for LSI roll-forward"
+    );
+
+    // Restore connectivity and immediately query the LSI; it must observe the committed item.
+    proxy.shadow_drop_budget.store(0, Ordering::SeqCst);
+    let (rows_after, _) = engine_proxy
+        .query(&ki, &kc, &lsi_qmaps, true, None, None, Some("by_lsi"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_after.len(),
+        1,
+        "LSI read-after-write after IdempotentReplay must roll forward and see committed item"
+    );
+    assert_eq!(
+        rows_after[0].get("v"),
+        Some(&AttributeValue::S("committed".into()))
+    );
+}
+
+#[tokio::test]
+async fn test_online_gsi_rollback_verifies_live_build_lease_before_dropping() {
+    use extenddb_core::types::{CreateGsiAction, DescribeTableInput, GlobalSecondaryIndexUpdate};
+    use extenddb_storage_bigtable::catalog::Catalog;
+    use std::sync::atomic::Ordering;
+
+    let Some((clean_client, engine_clean, engine_proxy, proxy, acct)) =
+        setup_fault_proxy_context(5).await
+    else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_gsi_rollback_lease");
+    engine_clean
+        .create_table(&acct, hash_only_table(&tbl))
+        .await
+        .unwrap();
+    let ki = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let dt = engine_clean.data_table_for(&ki).await.unwrap();
+    for pk in ["k1", "k2"] {
+        engine_clean
+            .put_item(
+                &ki,
+                s_item(&[("pk", pk), ("gpk", "v1")]),
+                false,
+                None,
+                &ExpressionMaps::default(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let eng = engine_proxy.clone();
+    let acct_u = acct.clone();
+    let tbl_clone = tbl.clone();
+    let build_task = tokio::spawn(async move {
+        let mut upd = empty_update_table(&tbl_clone);
+        upd.attribute_definitions = Some(vec![AttributeDefinition {
+            attribute_name: "gpk".into(),
+            attribute_type: ScalarAttributeType::S,
+        }]);
+        upd.global_secondary_index_updates = Some(vec![GlobalSecondaryIndexUpdate {
+            create: Some(CreateGsiAction {
+                index_name: "idx_lease".into(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "gpk".into(),
+                    key_type: KeyType::Hash,
+                }],
+                projection: Projection {
+                    projection_type: ProjectionType::All,
+                    non_key_attributes: None,
+                },
+                provisioned_throughput: None,
+                warm_throughput: None,
+            }),
+            update: None,
+            delete: None,
+        }]);
+        eng.update_table(&acct_u, upd).await
+    });
+
+    // Wait until `idx_lease` is published as `CREATING` and its build lock is acquired
+    // (during the 1.35 s visibility fence, well before the 20 s lease renewal task ticks).
+    let cat = Catalog::new(clean_client.as_ref());
+    let lock_name =
+        extenddb_storage_bigtable::gsi_worker::gsi_build_lock_name(&ki.table_id, "idx_lease");
+    let lock_key = format!("lock:{lock_name}");
+    let mut shadow_tbl = String::new();
+    let mut data_client = clean_client.data();
+    for _ in 0..200 {
+        let rows = data_client
+            .read_rows(ReadRowsRequest {
+                table_name: clean_client
+                    .full_table_name(extenddb_storage_bigtable::catalog::CATALOG_TABLE),
+                rows: Some(RowSet {
+                    row_keys: vec![lock_key.as_bytes().to_vec()],
+                    row_ranges: vec![],
+                }),
+                rows_limit: 1,
+                ..ReadRowsRequest::default()
+            })
+            .await
+            .unwrap();
+        if !rows.is_empty() {
+            shadow_tbl =
+                lookup_gsi_shadow_table(&clean_client, &acct, &tbl, &dt, "idx_lease").await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!shadow_tbl.is_empty(), "build lock must be acquired");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Simulate lease handoff to another worker AND inject shadow backfill write failures via
+    // proxy so UpdateTable enters the rollback branch before its background renewal ticks.
+    cat.delete(&lock_key).await.unwrap();
+    assert!(
+        cat.try_lock(&lock_name, "other-worker", Duration::from_secs(300))
+            .await
+            .unwrap(),
+        "other-worker must acquire build lock"
+    );
+    proxy.shadow_drop_budget.store(24, Ordering::SeqCst);
+
+    // UpdateTable must verify the lease via synchronous `renew_lock`, detect ownership loss,
+    // leave both `idx_lease` (`CREATING`) and its physical shadow table intact, and return Ok.
+    let returned = build_task
+        .await
+        .unwrap()
+        .expect("UpdateTable must leave CREATING index intact when lease moved before rollback");
+    proxy.shadow_drop_budget.store(0, Ordering::SeqCst);
+    assert_eq!(
+        returned
+            .global_secondary_indexes
+            .as_deref()
+            .and_then(|gs| gs.iter().find(|g| g.index_name == "idx_lease"))
+            .map(|g| g.index_status.as_str()),
+        Some("CREATING"),
+        "idx_lease must remain CREATING instead of being rolled back without the lease"
+    );
+    // Verify the physical shadow table itself was NOT deleted by the stale caller.
+    let mut admin = AdminClient::connect(&clean_client).await.unwrap();
+    let existing_tables = admin.list_tables().await.unwrap();
+    assert!(
+        existing_tables.iter().any(|t| t == &shadow_tbl),
+        "physical GSI shadow table {shadow_tbl} must NOT be deleted when rollback lease check fails"
+    );
+
+    // Release the hijacked lock; `gsi_worker` backfills the intact shadow table and promotes.
+    cat.release_lock(&lock_name, "other-worker").await.unwrap();
+    extenddb_storage_bigtable::gsi_worker::sweep_once(&engine_clean)
+        .await
+        .unwrap();
+    let after = engine_clean
+        .describe_table(
+            &acct,
+            DescribeTableInput {
+                table_name: tbl.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after
+            .global_secondary_indexes
+            .as_deref()
+            .and_then(|gs| gs.iter().find(|g| g.index_name == "idx_lease"))
+            .map(|g| g.index_status.as_str()),
+        Some("ACTIVE")
+    );
+    let ki_fresh = engine_clean.table_key_info(&acct, &tbl).await.unwrap();
+    let mut lease_qmaps = ExpressionMaps::default();
+    lease_qmaps
+        .values
+        .insert("v".into(), AttributeValue::S("v1".into()));
+    let (items, _) = engine_clean
+        .query(
+            &ki_fresh,
+            &parse_kc("gpk = :v"),
+            &lease_qmaps,
+            true,
+            None,
+            None,
+            Some("idx_lease"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 2);
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_pre_cas_staged_recovery_elapsed_guard_aborts_before_base_cas() {
+    let Some(ctx) = setup_emulator_context().await else {
+        eprintln!("Skipping Bigtable test: emulator unavailable");
+        return;
+    };
+
+    let tbl = unique_name("tbl_pre_cas_guard");
+    ctx.engine
+        .create_table(&ctx.account_id, single_hash_table_with_all_gsi(&tbl))
+        .await
+        .unwrap();
+    let ki = ctx
+        .engine
+        .table_key_info(&ctx.account_id, &tbl)
+        .await
+        .unwrap();
+    let dt = ctx.engine.data_table_for(&ki).await.unwrap();
+    let empty_maps = ExpressionMaps::default();
+
+    // PutItem hitting the pre-CAS elapsed guard must discard its staged `pre-*` entry and
+    // return Transient without applying the base row or GSI shadow row.
+    ctx.engine
+        .debug_set_pre_cas_stage_max_elapsed(Some(Duration::ZERO));
+    let put_res = ctx
+        .engine
+        .put_item(
+            &ki,
+            s_item(&[("pk", "guard_put"), ("gsi_pk", "g_put")]),
+            false,
+            None,
+            &empty_maps,
+            None,
+        )
+        .await;
+    ctx.engine.debug_set_pre_cas_stage_max_elapsed(None);
+    assert!(
+        matches!(put_res, Err(StorageError::Transient(_))),
+        "expected Transient when pre-CAS elapsed guard trips on PutItem, got {put_res:?}"
+    );
+    assert!(
+        ctx.engine
+            .get_item(&ki, &s_item(&[("pk", "guard_put")]))
+            .await
+            .unwrap()
+            .is_none(),
+        "base row must not be written when pre-CAS guard rejects PutItem"
+    );
+    let mut guard_qmaps = ExpressionMaps::default();
+    guard_qmaps
+        .values
+        .insert("g".into(), AttributeValue::S("g_put".into()));
+    let (gsi_rows, _) = ctx
+        .engine
+        .query(
+            &ki,
+            &parse_kc("gsi_pk = :g"),
+            &guard_qmaps,
+            true,
+            None,
+            None,
+            Some("gsi_idx"),
+        )
+        .await
+        .unwrap();
+    assert!(gsi_rows.is_empty(), "GSI shadow must remain empty");
+    let pre_rows = ctx
+        .client
+        .data()
+        .read_rows(ReadRowsRequest {
+            table_name: ctx
+                .client
+                .full_table_name(extenddb_storage_bigtable::transact::TXN_LOG_TABLE),
+            rows: Some(RowSet {
+                row_keys: vec![],
+                row_ranges: vec![
+                    googleapis_tonic_google_bigtable_v2::google::bigtable::v2::RowRange {
+                        start_key: Some(
+                            googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_range::StartKey::StartKeyClosed(
+                                b"txn:pre-".to_vec(),
+                            ),
+                        ),
+                        end_key: Some(
+                            googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_range::EndKey::EndKeyOpen(
+                                b"txn:pre.".to_vec(),
+                            ),
+                        ),
+                    },
+                ],
+            }),
+            ..ReadRowsRequest::default()
+        })
+        .await
+        .unwrap();
+    let has_leftover_pre = pre_rows.iter().any(|(_, cells)| {
+        cells.iter().any(|cell| {
+            cell.qualifier == b"base_guard"
+                && serde_json::from_slice::<serde_json::Value>(&cell.value)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("data_table")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| s == dt)
+                    })
+                    .unwrap_or(false)
+        })
+    });
+    assert!(
+        !has_leftover_pre,
+        "staged pre-* recovery row must be discarded when pre-CAS elapsed guard aborts PutItem"
+    );
+
+    // Restoring default bound allows PutItem to succeed cleanly across base and GSI.
+    ctx.engine
+        .put_item(
+            &ki,
+            s_item(&[("pk", "guard_del"), ("gsi_pk", "g_del")]),
+            false,
+            None,
+            &empty_maps,
+            None,
+        )
+        .await
+        .unwrap();
+    // DeleteItem hitting the pre-CAS elapsed guard must also reject before mutating the row.
+    ctx.engine
+        .debug_set_pre_cas_stage_max_elapsed(Some(Duration::ZERO));
+    let del_res = ctx
+        .engine
+        .delete_item(
+            &ki,
+            &s_item(&[("pk", "guard_del")]),
+            false,
+            None,
+            &empty_maps,
+            None,
+        )
+        .await;
+    ctx.engine.debug_set_pre_cas_stage_max_elapsed(None);
+    assert!(
+        matches!(del_res, Err(StorageError::Transient(_))),
+        "expected Transient when pre-CAS elapsed guard trips on DeleteItem, got {del_res:?}"
+    );
+    assert!(
+        ctx.engine
+            .get_item(&ki, &s_item(&[("pk", "guard_del")]))
+            .await
+            .unwrap()
+            .is_some(),
+        "base row must survive when pre-CAS guard rejects DeleteItem"
+    );
+    let mut del_qmaps = ExpressionMaps::default();
+    del_qmaps
+        .values
+        .insert("g".into(), AttributeValue::S("g_del".into()));
+    let (del_gsi_rows, _) = ctx
+        .engine
+        .query(
+            &ki,
+            &parse_kc("gsi_pk = :g"),
+            &del_qmaps,
+            true,
+            None,
+            None,
+            Some("gsi_idx"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        del_gsi_rows.len(),
+        1,
+        "GSI shadow entry for guard_del must remain intact after pre-CAS abort"
     );
 }

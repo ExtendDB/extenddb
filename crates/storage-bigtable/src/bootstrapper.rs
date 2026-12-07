@@ -29,7 +29,8 @@ use crate::migrations::{MigrationLease, lease_of};
 const DEFAULT_ADMIN_USER: &str = "admin";
 
 /// Strict validator for `ExtendDB`-managed Bigtable data and secondary-index
-/// shadow table short names: `^t[0-9a-f]{16}(_[gl][0-9a-f]{8})?$`.
+/// shadow table short names:
+/// `^t[0-9a-f]{16}(_g[0-9a-f]{8}(_[0-9a-f]{16})?|_l[0-9a-f]{8})?$`.
 #[must_use]
 pub fn is_extenddb_managed_data_table(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -41,6 +42,15 @@ pub fn is_extenddb_managed_data_table(name: &str) -> bool {
                 && bytes[17] == b'_'
                 && (bytes[18] == b'g' || bytes[18] == b'l')
                 && bytes[19..27].iter().all(u8::is_ascii_hexdigit_lower)
+        }
+        44 => {
+            bytes[0] == b't'
+                && bytes[1..17].iter().all(u8::is_ascii_hexdigit_lower)
+                && bytes[17] == b'_'
+                && bytes[18] == b'g'
+                && bytes[19..27].iter().all(u8::is_ascii_hexdigit_lower)
+                && bytes[27] == b'_'
+                && bytes[28..44].iter().all(u8::is_ascii_hexdigit_lower)
         }
         _ => false,
     }
@@ -231,6 +241,19 @@ impl BigtableBootstrapper {
                 continue;
             };
             names.insert(data_table.to_owned());
+            if let Some(gsi_shadow_map) = meta
+                .get("gsi_shadow_tables")
+                .and_then(serde_json::Value::as_object)
+            {
+                for shadow in gsi_shadow_map
+                    .values()
+                    .filter_map(serde_json::Value::as_str)
+                {
+                    if !shadow.is_empty() {
+                        names.insert(shadow.to_owned());
+                    }
+                }
+            }
             if let Some(desc_val) = meta.get("description")
                 && let Ok(desc) = serde_json::from_value::<extenddb_core::types::TableDescription>(
                     desc_val.clone(),
@@ -707,6 +730,9 @@ mod tests {
             "t0123456789abcdef_gdeadbeef"
         ));
         assert!(is_extenddb_managed_data_table(
+            "t0123456789abcdef_gdeadbeef_0123456789abcdef"
+        ));
+        assert!(is_extenddb_managed_data_table(
             "t0123456789abcdef_l0123abcd"
         ));
 
@@ -715,6 +741,12 @@ mod tests {
         assert!(!is_extenddb_managed_data_table("t0123456789ABCDEF"));
         assert!(!is_extenddb_managed_data_table(
             "t0123456789abcdef_xdeadbeef"
+        ));
+        assert!(!is_extenddb_managed_data_table(
+            "t0123456789abcdef_l0123abcd_0123456789abcdef"
+        ));
+        assert!(!is_extenddb_managed_data_table(
+            "t0123456789abcdef_gdeadbeef_0123456789ABCDEF"
         ));
         assert!(!is_extenddb_managed_data_table("t0123456789abcdef_extra"));
         assert!(!is_extenddb_managed_data_table("__extenddb_foreign__"));

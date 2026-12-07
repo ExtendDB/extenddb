@@ -123,13 +123,7 @@ pub fn monotonic_timestamp_micros() -> i64 {
     monotonic_timestamp_after_micros(0)
 }
 
-/// Escape arbitrary bytes into an anchored RE2 regular expression (`^...$`)
-/// matching the exact byte sequence safely across printable ASCII, RE2
-/// metacharacters, and arbitrary binary / UTF-8 bytes.
-#[must_use]
-pub fn exact_re2_bytes(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len() * 2 + 2);
-    out.push(b'^');
+fn push_re2_escaped(out: &mut Vec<u8>, raw: &[u8]) {
     for &b in raw {
         match b {
             b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}'
@@ -143,7 +137,32 @@ pub fn exact_re2_bytes(raw: &[u8]) -> Vec<u8> {
             }
         }
     }
+}
+
+/// Escape arbitrary bytes into an anchored RE2 regular expression (`^...$`)
+/// matching the exact byte sequence safely across printable ASCII, RE2
+/// metacharacters, and arbitrary binary / UTF-8 bytes.
+#[must_use]
+pub fn exact_re2_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() * 2 + 2);
+    out.push(b'^');
+    push_re2_escaped(&mut out, raw);
     out.push(b'$');
+    out
+}
+
+/// Escape arbitrary bytes into an anchored RE2 regular expression
+/// (`^<prefix>(:.*)?$`) matching either the exact prefix or `<prefix>:<suffix>`.
+///
+/// Used to match incarnation-tagged 2PC intent values (`{txn_id}@{started_at}`,
+/// `{txn_id}@{started_at}:attr:<offset>`, `{txn_id}@{started_at}:chunk:done`)
+/// without colliding with longer timestamps (e.g. `1000` vs `10000`).
+#[must_use]
+pub fn exact_re2_prefix_or_colon_suffix(prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() * 2 + 10);
+    out.push(b'^');
+    push_re2_escaped(&mut out, prefix);
+    out.extend_from_slice(b"(:.*)?$");
     out
 }
 

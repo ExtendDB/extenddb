@@ -233,20 +233,27 @@ struct DueEntry<'a> {
     idx_ts_micros: i64,
     base_row_key: &'a [u8],
     table_id: Option<&'a str>,
+    /// `true` when `raw_key` embeds `table_id`, isolating it physically from
+    /// any recreated table with the same name.
+    key_scoped_to_table_id: bool,
 }
 
 /// Delete a due index entry of a table whose TTL is `DISABLED`, that no longer
 /// exists, or whose `table_id` was superseded.
 ///
 /// The delete must not remove an entry that the backfill of a later enable (or
-/// a table recreated with TTL enabled) wrote: for an unchanged item the
-/// backfill writes the very cell that was there before. An enable publishes
-/// `ENABLING` and starts its backfill only after the schema visibility fence,
-/// so a delete that finishes within [`SCHEMA_STALENESS_BUDGET`] of the status
-/// read lands before any backfill write. A delete that took longer—whether it
-/// answered `Ok` or failed slowly after Bigtable may have applied it—is
-/// followed by a fresh status read, and when the table is now `ENABLING` or
-/// `ENABLED` the entry of the live item is written again.
+/// a legacy unscoped entry of a table recreated with TTL enabled) wrote: for an
+/// unchanged item the backfill writes the very cell that was there before. An
+/// enable publishes `ENABLING` and starts its backfill only after the schema
+/// visibility fence, so a delete that finishes within [`SCHEMA_STALENESS_BUDGET`]
+/// of the status read lands before any backfill write. A delete that took
+/// longer—whether it answered `Ok` or failed slowly after Bigtable may have
+/// applied it—is followed by a fresh status read, and when the matching table
+/// is now `ENABLING` or `ENABLED` the entry of the live item is written again
+/// (retrying transient errors and scheduling a recovery record if writes keep
+/// failing).
+// Justification: disabled/orphan TTL entry retirement handles slow-delete repair retries and schedules durable fallback recovery records on transient failures.
+#[allow(clippy::too_many_lines)]
 async fn delete_entry_of_disabled_table(
     engine: &BigtableEngine,
     tables: &mut PassTables,
@@ -262,31 +269,119 @@ async fn delete_entry_of_disabled_table(
     if status_read_at.elapsed() < SCHEMA_STALENESS_BUDGET {
         return;
     }
-    let Ok(PassTableLookup::Present(fresh)) =
-        pass_table(engine, tables, account_id, table_name, entry.table_id, true).await
-    else {
+
+    let mut fresh_table: Option<TtlWorkerTable> = None;
+    for attempt in 0..3u8 {
+        match pass_table(engine, tables, account_id, table_name, entry.table_id, true).await {
+            Ok(PassTableLookup::Present(t)) => {
+                fresh_table = Some(TtlWorkerTable {
+                    key_info: t.key_info.clone(),
+                    status: t.status,
+                    attribute: t.attribute.clone(),
+                    read_started_at: t.read_started_at,
+                });
+                break;
+            }
+            Ok(PassTableLookup::Absent { .. }) => return,
+            Err(e) => {
+                tracing::warn!(
+                    table = %table_name,
+                    attempt,
+                    error = %e,
+                    "slow TTL disabled-entry repair could not refresh table status"
+                );
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt + 1))).await;
+                }
+            }
+        }
+    }
+    let Some(fresh) = fresh_table else {
         return;
     };
+    if entry.key_scoped_to_table_id
+        && entry
+            .table_id
+            .is_some_and(|tid| tid != fresh.key_info.table_id)
+    {
+        return;
+    }
     let (TimeToLiveStatus::Enabling | TimeToLiveStatus::Enabled, Some(ttl_attr)) =
         (fresh.status, fresh.attribute.as_deref())
     else {
         return;
     };
-    let Ok(base_key) =
-        crate::data::encoding::row_key::decode_key(base_row_key, &fresh.key_info.key_schema)
-    else {
+    let base_key = match crate::data::encoding::row_key::decode_key(
+        base_row_key,
+        &fresh.key_info.key_schema,
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!(
+                table = %table_name,
+                error = %e,
+                "slow TTL disabled-entry repair could not decode base row key"
+            );
+            return;
+        }
+    };
+
+    let mut live_item_ver = None;
+    for attempt in 0..3u8 {
+        match engine
+            .get_item_with_version(&fresh.key_info, &base_key)
+            .await
+        {
+            Ok(pair) => {
+                live_item_ver = Some(pair);
+                break;
+            }
+            Err(StorageError::TableNotFound(_)) => return,
+            Err(e) => {
+                tracing::warn!(
+                    table = %table_name,
+                    attempt,
+                    error = %e,
+                    "slow TTL disabled-entry repair base read failed"
+                );
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt + 1))).await;
+                }
+            }
+        }
+    }
+    let Some((Some(item), Some(version))) = live_item_ver else {
         return;
     };
-    if let Ok((Some(item), Some(version))) = engine
-        .get_item_with_version(&fresh.key_info, &base_key)
-        .await
-        && let Some(AttributeValue::N(n)) = item.get(ttl_attr)
-        && let Some(expiry) = parse_ttl_epoch_secs(n)
-    {
-        let _ = engine
+    let Some(AttributeValue::N(n)) = item.get(ttl_attr) else {
+        return;
+    };
+    let Some(expiry) = parse_ttl_epoch_secs(n) else {
+        return;
+    };
+
+    for attempt in 0..3u8 {
+        match engine
             .ensure_ttl_index_entry(&fresh.key_info, base_row_key, expiry, version)
-            .await;
+            .await
+        {
+            Ok(()) => return,
+            Err(e) => {
+                tracing::warn!(
+                    table = %table_name,
+                    attempt,
+                    error = %e,
+                    "slow TTL disabled-entry repair failed to restore index entry"
+                );
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt + 1))).await;
+                }
+            }
+        }
     }
+    engine
+        .schedule_ttl_index_repair(&fresh.key_info, base_row_key, expiry, version)
+        .await;
 }
 
 // Justification: per-shard TTL sweep pages chronological index entries, verifies table_id and live item state, emits service stream records, and retires stale entries.
@@ -369,6 +464,8 @@ async fn sweep_shard(
                 .find(|c| c.family_name == "d" && c.qualifier.is_empty())
                 .map_or(&[][..], |c| c.value.as_slice());
 
+            let key_scoped_to_table_id =
+                crate::data::encoding::ttl_key::ttl_key_has_table_id(&raw_key);
             let (_, expiry, account_id, table_name, entry_table_id, base_row_key) =
                 match crate::data::encoding::ttl_key::decode_ttl_entry(&raw_key, cell_val) {
                     Ok(decoded) => decoded,
@@ -393,24 +490,36 @@ async fn sweep_shard(
             .await
             {
                 Ok(PassTableLookup::Present(table)) => table,
-                // The table is gone: its entries are orphans. If deleting the
-                // entry takes past `SCHEMA_STALENESS_BUDGET`, re-check in case
-                // the table was recreated with TTL enabled meanwhile.
+                // The table is gone: its entries are orphans. A `table_id`-scoped
+                // row key is physically disjoint from any recreated table, so it
+                // can be retired directly; a legacy unscoped row key falls back
+                // to the slow-delete guard in case the name was recreated.
                 Ok(PassTableLookup::Absent { read_started_at }) => {
-                    delete_entry_of_disabled_table(
-                        engine,
-                        tables,
-                        account_id,
-                        table_name,
-                        read_started_at,
-                        &DueEntry {
-                            raw_key: &raw_key,
-                            idx_ts_micros,
-                            base_row_key,
-                            table_id: entry_table_id,
-                        },
-                    )
-                    .await;
+                    if key_scoped_to_table_id {
+                        if let Err(e) =
+                            delete_ttl_index_entry_up_to(engine, &raw_key, idx_ts_micros).await
+                        {
+                            tracing::warn!(
+                                "TTL delete of orphaned scoped index entry for {account_id}/{table_name} failed: {e}"
+                            );
+                        }
+                    } else {
+                        delete_entry_of_disabled_table(
+                            engine,
+                            tables,
+                            account_id,
+                            table_name,
+                            read_started_at,
+                            &DueEntry {
+                                raw_key: &raw_key,
+                                idx_ts_micros,
+                                base_row_key,
+                                table_id: entry_table_id,
+                                key_scoped_to_table_id,
+                            },
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -422,21 +531,32 @@ async fn sweep_shard(
             };
 
             if entry_table_id.is_some_and(|tid| tid != table.key_info.table_id) {
-                let status_read_at = table.read_started_at;
-                delete_entry_of_disabled_table(
-                    engine,
-                    tables,
-                    account_id,
-                    table_name,
-                    status_read_at,
-                    &DueEntry {
-                        raw_key: &raw_key,
-                        idx_ts_micros,
-                        base_row_key,
-                        table_id: entry_table_id,
-                    },
-                )
-                .await;
+                if key_scoped_to_table_id {
+                    if let Err(e) =
+                        delete_ttl_index_entry_up_to(engine, &raw_key, idx_ts_micros).await
+                    {
+                        tracing::warn!(
+                            "TTL delete of superseded scoped index entry for {account_id}/{table_name} failed: {e}"
+                        );
+                    }
+                } else {
+                    let status_read_at = table.read_started_at;
+                    delete_entry_of_disabled_table(
+                        engine,
+                        tables,
+                        account_id,
+                        table_name,
+                        status_read_at,
+                        &DueEntry {
+                            raw_key: &raw_key,
+                            idx_ts_micros,
+                            base_row_key,
+                            table_id: entry_table_id,
+                            key_scoped_to_table_id,
+                        },
+                    )
+                    .await;
+                }
                 continue;
             }
 
@@ -463,6 +583,7 @@ async fn sweep_shard(
                             idx_ts_micros,
                             base_row_key,
                             table_id: entry_table_id,
+                            key_scoped_to_table_id,
                         },
                     )
                     .await;

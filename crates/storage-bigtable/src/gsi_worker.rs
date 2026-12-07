@@ -101,6 +101,7 @@ async fn sweep_once_with_token(
             }
         };
 
+        let gsi_shadows = BigtableEngine::gsi_shadow_tables_from_row(&val);
         let gsis = desc.global_secondary_indexes.clone().unwrap_or_default();
         if !gsis.iter().any(|g| g.index_status == "CREATING") {
             continue;
@@ -113,10 +114,12 @@ async fn sweep_once_with_token(
             if shutdown.is_cancelled() {
                 return Ok(());
             }
+            let shadow_table =
+                BigtableEngine::gsi_shadow_table_for(data_table, &gsi_shadows, &gsi.index_name);
             // Only drive `CREATING` indexes; `ACTIVE` indexes are maintained
             // synchronously by writes and post-commit `sweeper` roll-forwards.
             if gsi.index_status != "CREATING"
-                || engine.is_gsi_building(&desc.table_id, &gsi.index_name)
+                || engine.is_gsi_building(&desc.table_id, &shadow_table)
             {
                 continue;
             }
@@ -152,7 +155,10 @@ async fn sweep_once_with_token(
                 table_name,
                 &base_key_info,
                 data_table,
+                &shadow_table,
                 &gsi,
+                &build_lock,
+                &owner,
                 &renew_token,
             )
             .await;
@@ -173,33 +179,51 @@ async fn sweep_once_with_token(
     Ok(())
 }
 
+// Justification: recovery needs engine, table/index descriptors, incarnation shadow_table, lease identity, and cancellation token.
+#[allow(clippy::too_many_arguments)]
 async fn recover_creating_gsi(
     engine: &BigtableEngine,
     acct_id: &str,
     table_name: &str,
     base_key_info: &TableKeyInfo,
     data_table: &str,
+    shadow_table: &str,
     gsi: &GsiDescription,
+    build_lock: &str,
+    owner: &str,
     token: &CancellationToken,
 ) -> Result<(), StorageError> {
-    // Re-verify under the build lock that the GSI is still `CREATING`.
+    // Re-verify under the build lock that this exact `(table_id, index_name,
+    // shadow_table, key_schema, projection)` incarnation is still `CREATING`.
     let meta_key = crate::catalog::keys::table_meta(acct_id, table_name);
     let Some(cur_row) = engine.cat().get(&meta_key).await? else {
         return Ok(());
     };
     let cur_desc = BigtableEngine::deserialize_table_description(&cur_row)?;
-    let still_creating = cur_desc
-        .global_secondary_indexes
-        .as_ref()
-        .is_some_and(|gsis| {
-            gsis.iter()
-                .any(|g| g.index_name == gsi.index_name && g.index_status == "CREATING")
-        });
+    let cur_shadows = BigtableEngine::gsi_shadow_tables_from_row(&cur_row);
+    let cur_data_table = cur_row
+        .get("data_table")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(data_table);
+    let still_creating = cur_desc.table_id == base_key_info.table_id
+        && BigtableEngine::gsi_shadow_table_for(cur_data_table, &cur_shadows, &gsi.index_name)
+            == shadow_table
+        && cur_desc
+            .global_secondary_indexes
+            .as_ref()
+            .is_some_and(|gsis| {
+                gsis.iter().any(|g| {
+                    g.index_name == gsi.index_name
+                        && g.index_status == "CREATING"
+                        && g.key_schema == gsi.key_schema
+                        && g.projection == gsi.projection
+                })
+            });
     if !still_creating {
         return Ok(());
     }
 
-    ensure_gsi_shadow_table(engine, data_table, &gsi.index_name).await?;
+    ensure_gsi_shadow_table(engine, shadow_table).await?;
     // Wait out peer metadata-cache + fast-write grace before scanning base rows
     // so no peer can commit a base write without seeing the `CREATING` GSI.
     engine
@@ -210,21 +234,35 @@ async fn recover_creating_gsi(
             "GSI build lease cancelled during visibility fence".into(),
         ));
     }
-    reconcile_table_gsi(engine, base_key_info, data_table, gsi, token).await?;
-    if token.is_cancelled() {
+    reconcile_table_gsi(engine, base_key_info, data_table, shadow_table, gsi, token).await?;
+    if token.is_cancelled()
+        || !matches!(
+            engine
+                .cat()
+                .renew_lock(build_lock, owner, GSI_BUILD_LEASE)
+                .await,
+            Ok(true)
+        )
+    {
         return Err(StorageError::Transient(
             "GSI build lease lost before ACTIVE promotion".into(),
         ));
     }
-    promote_creating_gsi_to_active(engine, acct_id, table_name, gsi).await
+    promote_creating_gsi_to_active(
+        engine,
+        acct_id,
+        table_name,
+        &base_key_info.table_id,
+        shadow_table,
+        gsi,
+    )
+    .await
 }
 
 pub(crate) async fn ensure_gsi_shadow_table(
     engine: &BigtableEngine,
-    data_table: &str,
-    index_name: &str,
+    shadow_table: &str,
 ) -> Result<(), StorageError> {
-    let shadow_table = crate::gsi::shadow_table_id(data_table, index_name);
     let mut admin = AdminClient::connect(engine.client_ref())
         .await
         .map_err(AdminError::into_storage_error)?;
@@ -234,7 +272,7 @@ pub(crate) async fn ensure_gsi_shadow_table(
         ("t", None),
     ];
     admin
-        .create_table(&shadow_table, &families)
+        .create_table(shadow_table, &families)
         .await
         .map_err(AdminError::into_storage_error)
 }
@@ -243,10 +281,16 @@ async fn promote_creating_gsi_to_active(
     engine: &BigtableEngine,
     acct_id: &str,
     table_name: &str,
+    expected_table_id: &str,
+    expected_shadow_table: &str,
     gsi: &GsiDescription,
 ) -> Result<(), StorageError> {
     let meta_key = crate::catalog::keys::table_meta(acct_id, table_name);
     let idx_name = gsi.index_name.clone();
+    let expected_tid = expected_table_id.to_owned();
+    let expected_shadow = expected_shadow_table.to_owned();
+    let expected_schema = gsi.key_schema.clone();
+    let expected_projection = gsi.projection.clone();
     let changed = engine
         .cat()
         .mutate_json_cas(&meta_key, std::convert::identity, |cur| {
@@ -254,10 +298,27 @@ async fn promote_creating_gsi_to_active(
                 return Ok((CatalogJsonAction::NoOp, false));
             };
             let mut desc = BigtableEngine::deserialize_table_description(&row)?;
+            if desc.table_id != expected_tid {
+                return Ok((CatalogJsonAction::NoOp, false));
+            }
+            let Some(cur_data_table) = row.get("data_table").and_then(serde_json::Value::as_str)
+            else {
+                return Ok((CatalogJsonAction::NoOp, false));
+            };
+            let cur_shadows = BigtableEngine::gsi_shadow_tables_from_row(&row);
+            if BigtableEngine::gsi_shadow_table_for(cur_data_table, &cur_shadows, &idx_name)
+                != expected_shadow
+            {
+                return Ok((CatalogJsonAction::NoOp, false));
+            }
             let mut promoted = false;
             if let Some(ref mut gsis) = desc.global_secondary_indexes {
                 for g in gsis.iter_mut() {
-                    if g.index_name == idx_name && g.index_status == "CREATING" {
+                    if g.index_name == idx_name
+                        && g.index_status == "CREATING"
+                        && g.key_schema == expected_schema
+                        && g.projection == expected_projection
+                    {
                         g.index_status = "ACTIVE".to_string();
                         promoted = true;
                     }
@@ -283,6 +344,7 @@ pub(crate) async fn reconcile_table_gsi(
     engine: &BigtableEngine,
     base_key_info: &TableKeyInfo,
     data_table: &str,
+    shadow_table: &str,
     gsi: &GsiDescription,
     token: &CancellationToken,
 ) -> Result<(), StorageError> {
@@ -292,8 +354,10 @@ pub(crate) async fn reconcile_table_gsi(
     let _ = engine
         .roll_forward_committed_txns_for_table(data_table)
         .await?;
-    reconcile_gsi_shadow_to_base(engine, base_key_info, data_table, gsi, token).await?;
-    reconcile_gsi_base_to_shadow(engine, base_key_info, data_table, gsi, token).await?;
+    reconcile_gsi_shadow_to_base(engine, base_key_info, data_table, shadow_table, gsi, token)
+        .await?;
+    reconcile_gsi_base_to_shadow(engine, base_key_info, data_table, shadow_table, gsi, token)
+        .await?;
     Ok(())
 }
 
@@ -301,11 +365,11 @@ async fn reconcile_gsi_shadow_to_base(
     engine: &BigtableEngine,
     base_key_info: &TableKeyInfo,
     data_table: &str,
+    shadow_table: &str,
     gsi: &GsiDescription,
     token: &CancellationToken,
 ) -> Result<(), StorageError> {
-    let shadow_table = crate::gsi::shadow_table_id(data_table, &gsi.index_name);
-    let shadow_qs = QueryScan::with_engine(engine, &shadow_table);
+    let shadow_qs = QueryScan::with_engine(engine, shadow_table);
 
     let gsi_key_info = TableKeyInfo {
         table_name: format!("{}__gsi_{}", base_key_info.table_name, gsi.index_name),
@@ -317,7 +381,7 @@ async fn reconcile_gsi_shadow_to_base(
         ..TableKeyInfo::default()
     };
 
-    let shadow_ops = ItemOps::new(engine.client_ref(), &shadow_table, 0);
+    let shadow_ops = ItemOps::new(engine.client_ref(), shadow_table, 0);
     let base_ops = ItemOps::new(engine.client_ref(), data_table, 0);
 
     let mut start_key = None;
@@ -356,6 +420,7 @@ async fn reconcile_gsi_shadow_to_base(
             reconcile_shadow_item_with_base(
                 engine,
                 data_table,
+                shadow_table,
                 &shadow_ops,
                 base_key_info,
                 gsi,
@@ -379,12 +444,12 @@ async fn reconcile_gsi_base_to_shadow(
     engine: &BigtableEngine,
     base_key_info: &TableKeyInfo,
     data_table: &str,
+    shadow_table: &str,
     gsi: &GsiDescription,
     token: &CancellationToken,
 ) -> Result<(), StorageError> {
     let base_qs = QueryScan::with_engine(engine, data_table);
-    let shadow_table = crate::gsi::shadow_table_id(data_table, &gsi.index_name);
-    let shadow_ops = ItemOps::new(engine.client_ref(), &shadow_table, 0);
+    let shadow_ops = ItemOps::new(engine.client_ref(), shadow_table, 0);
 
     let mut start_key = None;
     loop {
@@ -478,11 +543,12 @@ async fn reconcile_gsi_base_to_shadow(
     Ok(())
 }
 
-// Justification: shadow-vs-base item reconciliation needs engine, table/index descriptors, shadow ItemOps, and both decoded key/row views.
+// Justification: shadow-vs-base item reconciliation needs engine, table/index descriptors, shadow table name, shadow ItemOps, and both decoded key/row views.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_shadow_item_with_base(
     engine: &BigtableEngine,
     data_table: &str,
+    shadow_table: &str,
     shadow_ops: &ItemOps<'_>,
     base_key_info: &TableKeyInfo,
     gsi: &GsiDescription,
@@ -526,11 +592,7 @@ async fn reconcile_shadow_item_with_base(
                 .delete_shadow_versioned(&shadow_key_bytes, tombstone_ver)
                 .await?;
             engine
-                .enqueue_tombstone_gc_best_effort(
-                    &shadow_ops_table_name(data_table, gsi),
-                    &shadow_key_bytes,
-                    tombstone_ver,
-                )
+                .enqueue_tombstone_gc_best_effort(shadow_table, &shadow_key_bytes, tombstone_ver)
                 .await;
         }
         (None, None) => {
@@ -539,11 +601,7 @@ async fn reconcile_shadow_item_with_base(
                 .await?
             {
                 engine
-                    .enqueue_tombstone_gc_best_effort(
-                        &shadow_ops_table_name(data_table, gsi),
-                        &shadow_key_bytes,
-                        tomb_ver,
-                    )
+                    .enqueue_tombstone_gc_best_effort(shadow_table, &shadow_key_bytes, tomb_ver)
                     .await;
             }
         }
@@ -572,11 +630,7 @@ async fn reconcile_shadow_item_with_base(
                     .delete_shadow_versioned(&shadow_key_bytes, version)
                     .await?;
                 engine
-                    .enqueue_tombstone_gc_best_effort(
-                        &shadow_ops_table_name(data_table, gsi),
-                        &shadow_key_bytes,
-                        version,
-                    )
+                    .enqueue_tombstone_gc_best_effort(shadow_table, &shadow_key_bytes, version)
                     .await;
 
                 if let Some(key) = new_shadow_key {
@@ -589,8 +643,4 @@ async fn reconcile_shadow_item_with_base(
     }
 
     Ok(())
-}
-
-fn shadow_ops_table_name(data_table: &str, gsi: &GsiDescription) -> String {
-    crate::gsi::shadow_table_id(data_table, &gsi.index_name)
 }

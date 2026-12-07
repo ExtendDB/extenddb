@@ -206,14 +206,46 @@ pub enum CasOutcome {
 }
 
 /// Atomic single-row read snapshot capturing `d:*`, `m:v`, all physical
-/// `(txn_id, intent_cell_ts_micros)` entries regardless of wall-clock age, and
-/// whether an in-progress multi-chunk write is currently staging `d:*`.
+/// `(txn_id, intent_cell_ts_micros)` entries regardless of wall-clock age,
+/// incarnation start timestamps parsed from `{txn_id}@{started_at}` intent
+/// values, and whether an in-progress multi-chunk write is currently staging
+/// `d:*`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowSnapshot {
     pub item: Option<Item>,
     pub version: Option<u64>,
     pub intents: Vec<(String, i64)>,
+    pub intent_incarnations: BTreeMap<String, i64>,
     pub in_progress_chunk: bool,
+}
+
+/// Returns `true` when an `m:intent:<txn_id>` cell value marks an in-progress
+/// multi-chunk Phase 2 apply (`{txn_id}@{started_at}:attr:<offset>` or legacy
+/// `attr:<offset>`).
+#[must_use]
+pub(crate) fn is_in_progress_intent_chunk(val: &[u8]) -> bool {
+    if let Some(rest) = val.strip_prefix(b"attr:") {
+        return std::str::from_utf8(rest)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some();
+    }
+    if let Ok(s) = std::str::from_utf8(val)
+        && let Some((prefix, rest)) = s.rsplit_once(":attr:")
+    {
+        return prefix.contains('@') && rest.parse::<usize>().is_ok();
+    }
+    false
+}
+
+/// Extract `started_at_micros` from an incarnation-tagged `m:intent:<txn_id>`
+/// cell value (`{txn_id}@{started_at}` or `{txn_id}@{started_at}:<stage>`).
+/// Returns `None` for legacy untagged intent cells.
+#[must_use]
+pub(crate) fn parse_intent_incarnation(txn_id: &str, val: &[u8]) -> Option<i64> {
+    let rest = val.strip_prefix(txn_id.as_bytes())?.strip_prefix(b"@")?;
+    let ts_bytes = rest.split(|&b| b == b':').next()?;
+    std::str::from_utf8(ts_bytes).ok()?.parse::<i64>().ok()
 }
 
 /// Decodes an OCC row version from cell bytes.
@@ -586,14 +618,21 @@ pub(crate) fn decode_snapshot_cells(
             }
         }
     }
+    let mut intent_incarnations: BTreeMap<String, i64> = BTreeMap::new();
+    for (tid, (_, val)) in &intent_latest_val {
+        if let Some(started_at) = parse_intent_incarnation(tid, val) {
+            intent_incarnations.insert(tid.clone(), started_at);
+        }
+    }
     let in_progress_chunk = has_shadow_chunk
         || intent_latest_val
             .values()
-            .any(|(_, val)| val.starts_with(b"attr:"));
+            .any(|(_, val)| is_in_progress_intent_chunk(val));
     Ok(RowSnapshot {
         item: (!item.is_empty()).then_some(item),
         version,
         intents: intents.into_iter().collect(),
+        intent_incarnations,
         in_progress_chunk,
     })
 }
@@ -674,6 +713,7 @@ impl<'a> ItemOps<'a> {
                 item: None,
                 version: None,
                 intents: Vec::new(),
+                intent_incarnations: BTreeMap::new(),
                 in_progress_chunk: false,
             });
         };
@@ -722,6 +762,7 @@ impl<'a> ItemOps<'a> {
                     item: None,
                     version: None,
                     intents: Vec::new(),
+                    intent_incarnations: BTreeMap::new(),
                     in_progress_chunk: false,
                 })
             })

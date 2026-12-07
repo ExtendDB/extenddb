@@ -103,6 +103,13 @@ pub struct ShardMeta {
     pub starting_sequence_number: String,
     #[serde(default)]
     pub ending_sequence_number: Option<String>,
+    /// `true` when this shard was closed while holding zero committed records.
+    /// Wire `DescribeStream` still reports `EndingSequenceNumber = StartingSequenceNumber`,
+    /// while internal read bounds and cursor/append guards treat the shard as
+    /// sealed below slot 1 so an uncommitted slot 1 record is neither exposed
+    /// nor accepted after close.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_empty: bool,
     #[serde(default = "default_next_seq_num")]
     pub next_seq_num: u64,
     #[serde(default)]
@@ -135,6 +142,7 @@ impl ShardMeta {
             parent_shard_id,
             starting_sequence_number,
             ending_sequence_number: None,
+            closed_empty: false,
             next_seq_num: 1,
             last_sequence_number: None,
             creator: None,
@@ -143,19 +151,35 @@ impl ShardMeta {
         }
     }
 
+    /// Returns `true` when this shard has been closed and sealed strictly below
+    /// `seq`, including every slot on a shard that was closed while empty.
+    #[must_use]
+    pub fn is_sealed_below(&self, seq: &str) -> bool {
+        if self.closed_empty {
+            return true;
+        }
+        self.ending_sequence_number
+            .as_deref()
+            .is_some_and(|end_seq| seq > end_seq)
+    }
+
     /// The highest sequence number a reader may be given from this shard, or
-    /// `None` when no record of it is readable yet.
+    /// `None` when no record of it is readable yet (including when the shard
+    /// was closed while empty).
     ///
-    /// A closed shard is readable up to its `ending_sequence_number`. An open
-    /// shard is readable only up to its cursor (`last_sequence_number`, or the
-    /// slot before `next_seq_num`): a writer first claims the next slot with
-    /// its record and then advances the cursor, and a close that seals the
+    /// A non-empty closed shard is readable up to its `ending_sequence_number`.
+    /// An open shard is readable only up to its cursor (`last_sequence_number`,
+    /// or the slot before `next_seq_num`): a writer first claims the next slot
+    /// with its record and then advances the cursor, and a close that seals the
     /// shard below a claimed slot makes the writer delete that record. A
     /// record above the cursor is therefore not part of the stream yet, and a
     /// reader that saw it could hold a record above the `EndingSequenceNumber`
     /// that `DescribeStream` reports later.
     #[must_use]
     pub fn readable_upper_sequence(&self) -> Option<String> {
+        if self.closed_empty {
+            return None;
+        }
         if let Some(end_seq) = &self.ending_sequence_number {
             return Some(end_seq.clone());
         }
@@ -445,11 +469,7 @@ async fn advance_shard_cursor_if_open(
         };
         let mut meta: ShardMeta = serde_json::from_value(val)
             .map_err(|e| StorageError::Internal(format!("decode shard meta {shard_id}: {e}")))?;
-        if meta
-            .ending_sequence_number
-            .as_deref()
-            .is_some_and(|end_seq| committed_seq > end_seq)
-        {
+        if meta.is_sealed_below(committed_seq) {
             return Ok((CatalogJsonAction::NoOp, false));
         }
         let mut changed = false;
@@ -581,7 +601,7 @@ pub async fn close_shards_by_id(
             } else {
                 None
             };
-            let end_seq = [
+            let highest = [
                 meta.last_sequence_number.as_deref(),
                 computed_latest.as_deref(),
                 fallback_latest.as_deref(),
@@ -589,8 +609,14 @@ pub async fn close_shards_by_id(
             .into_iter()
             .flatten()
             .max()
-            .map_or_else(|| meta.starting_sequence_number.clone(), str::to_owned);
-            meta.ending_sequence_number = Some(end_seq);
+            .map(str::to_owned);
+            if let Some(end_seq) = highest {
+                meta.ending_sequence_number = Some(end_seq);
+                meta.closed_empty = false;
+            } else {
+                meta.ending_sequence_number = Some(meta.starting_sequence_number.clone());
+                meta.closed_empty = true;
+            }
             let encoded = serde_json::to_value(&meta)
                 .map_err(|e| StorageError::Internal(format!("encode shard meta: {e}")))?;
             Ok((CatalogJsonAction::Put(encoded), ()))
@@ -694,11 +720,7 @@ pub async fn write_record_ordered_at(
             .flatten()
         {
             if let Some(existing_seq) = read_dedup_seq(cat, drk).await? {
-                let sealed_below = |m: &ShardMeta| {
-                    m.ending_sequence_number
-                        .as_deref()
-                        .is_some_and(|end_seq| existing_seq.as_str() > end_seq)
-                };
+                let sealed_below = |m: &ShardMeta| m.is_sealed_below(&existing_seq);
                 if sealed_below(&meta) {
                     delete_unexposed_record_and_dedups(
                         cat,
@@ -772,8 +794,8 @@ pub async fn write_record_ordered_at(
             }
         }
 
-        // 3. Refuse appending to a closed shard (`ending_sequence_number` set).
-        if meta.ending_sequence_number.is_some() {
+        // 3. Refuse appending to a closed shard (`ending_sequence_number` or `closed_empty` set).
+        if meta.closed_empty || meta.ending_sequence_number.is_some() {
             return Ok(None);
         }
 
@@ -951,6 +973,10 @@ pub async fn latest_sequence_for_shard(
     let mut meta: ShardMeta = serde_json::from_value(val)
         .map_err(|e| StorageError::Internal(format!("decode shard meta {shard_id}: {e}")))?;
 
+    if meta.closed_empty {
+        return Ok(None);
+    }
+
     let mut best: Option<String> = meta.last_sequence_number.clone();
     if best.is_none() && meta.next_seq_num > 1 {
         best = Some(slot_sequence_number(shard_id, meta.next_seq_num - 1));
@@ -967,11 +993,7 @@ pub async fn latest_sequence_for_shard(
     let mut probe_slot = meta.next_seq_num.max(1);
     for _ in 0..64 {
         let probe_seq = slot_sequence_number(shard_id, probe_slot);
-        if meta
-            .ending_sequence_number
-            .as_deref()
-            .is_some_and(|end_seq| probe_seq.as_str() > end_seq)
-        {
+        if meta.is_sealed_below(&probe_seq) {
             break;
         }
         let rk = keys::stream_record(shard_id, &probe_seq);
@@ -1346,5 +1368,35 @@ mod tests {
 
         // Non-record JSON returns None cleanly.
         assert!(decode_stored_record(json!({"created_at_ms": 123})).is_none());
+    }
+
+    #[test]
+    fn closed_empty_shard_keeps_wire_ending_seq_but_is_sealed_and_unreadable() {
+        let sid = "shardId-0123456789abcdef-1700000000123400".to_owned();
+        let mut meta = ShardMeta::new_open("0123456789abcdef".to_owned(), sid.clone(), None);
+        assert!(!meta.closed_empty);
+        assert_eq!(meta.readable_upper_sequence(), None);
+        let slot1 = slot_sequence_number(&sid, 1);
+        assert!(!meta.is_sealed_below(&slot1));
+        assert!(
+            serde_json::to_value(&meta)
+                .unwrap()
+                .get("closed_empty")
+                .is_none()
+        );
+
+        meta.ending_sequence_number = Some(meta.starting_sequence_number.clone());
+        meta.closed_empty = true;
+        assert_eq!(meta.readable_upper_sequence(), None);
+        assert!(meta.is_sealed_below(&slot1));
+        assert_eq!(
+            meta.to_lineage_row().ending_sequence_number.as_deref(),
+            Some(slot1.as_str())
+        );
+
+        let rt: ShardMeta = serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();
+        assert!(rt.closed_empty);
+        assert_eq!(rt.readable_upper_sequence(), None);
+        assert!(rt.is_sealed_below(&slot1));
     }
 }

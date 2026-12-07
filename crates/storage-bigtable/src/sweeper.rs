@@ -604,7 +604,10 @@ async fn clear_aborted_intents_and_drop(
     let mut success = true;
     if let Some(parts) = participants {
         for p in parts {
-            if let Err(e) = coord.clear_intent(txn_id, p).await {
+            if let Err(e) = coord
+                .clear_intent_for_incarnation(txn_id, started_at_micros, p)
+                .await
+            {
                 tracing::warn!(
                     "2PC Sweeper: rollback failed to clear intent on {} for txn {txn_id}: {e}",
                     p.data_table

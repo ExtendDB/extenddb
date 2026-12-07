@@ -3,10 +3,12 @@
 
 //! Secondary Index (GSI & LSI) shadow-table encoding and projection helpers.
 //!
-//! Each GSI gets its own Bigtable table named `<base_data_table>_g<8hex>` and
-//! each LSI gets its own Bigtable table named `<base_data_table>_l<8hex>`
-//! (8 hex chars from FNV-1a over the index name, fitting Bigtable's 50-char
-//! table-ID limit).
+//! Each GSI incarnation gets its own unique Bigtable table named
+//! `<base_data_table>_g<8hex>_<16hex>` (44 chars, within Bigtable's 50-char
+//! table-ID limit; legacy rows without persisted `gsi_shadow_tables` fall back
+//! to `<base_data_table>_g<8hex>`), and each LSI gets its own Bigtable table
+//! named `<base_data_table>_l<8hex>` (8 hex chars from FNV-1a over the index
+//! name).
 //!
 //! Shadow Row Key layout (bounded to <= 3,276 bytes for all single-RANGE
 //! `DynamoDB` key combinations, well within Bigtable's 4,096-byte row-key limit):
@@ -31,6 +33,7 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::data::encoding::row_key;
 
@@ -117,10 +120,25 @@ fn fnv1a32(name: &str) -> u32 {
     (h & 0xFFFF_FFFF) as u32
 }
 
-/// Derive the Bigtable shadow-table ID for a GSI `(base_data_table, index_name)`.
+/// Derive the deterministic legacy Bigtable shadow-table ID for a GSI
+/// `(base_data_table, index_name)`. New GSI incarnations allocate a unique ID
+/// via [`new_gsi_shadow_table_id`] and persist it in `table_meta`.
 #[must_use]
 pub fn shadow_table_id(base_data_table: &str, index_name: &str) -> String {
     format!("{base_data_table}_g{:08x}", fnv1a32(index_name))
+}
+
+/// Allocate a unique incarnation-scoped Bigtable shadow-table ID for a GSI:
+/// `<base_data_table>_g<8hex>_<16hex>` (`44` chars, within Cloud Bigtable's
+/// 50-character table-ID limit).
+#[must_use]
+pub fn new_gsi_shadow_table_id(base_data_table: &str, index_name: &str) -> String {
+    let generation = Uuid::new_v4().simple().to_string();
+    format!(
+        "{base_data_table}_g{:08x}_{}",
+        fnv1a32(index_name),
+        &generation[..16]
+    )
 }
 
 /// Derive the Bigtable shadow-table ID for an LSI `(base_data_table, index_name)`.
@@ -129,8 +147,9 @@ pub fn lsi_shadow_table_id(base_data_table: &str, index_name: &str) -> String {
     format!("{base_data_table}_l{:08x}", fnv1a32(index_name))
 }
 
-/// Returns `true` when `table_id_short` names a GSI (`<base>_g<8hex>`) or LSI
-/// (`<base>_l<8hex>`) shadow table rather than a base data table (`t<16hex>`).
+/// Returns `true` when `table_id_short` names a GSI (`<base>_g<8hex>` or
+/// `<base>_g<8hex>_<16hex>`) or LSI (`<base>_l<8hex>`) shadow table rather than
+/// a base data table (`t<16hex>`).
 #[must_use]
 pub fn is_shadow_table_id(table_id_short: &str) -> bool {
     table_id_short.contains("_g") || table_id_short.contains("_l")
@@ -651,9 +670,15 @@ mod tests {
     #[test]
     fn test_shadow_table_ids_distinguish_gsi_and_lsi() {
         let gsi = shadow_table_id("t0123456789abcdef", "idx");
+        let gsi_gen1 = new_gsi_shadow_table_id("t0123456789abcdef", "idx");
+        let gsi_gen2 = new_gsi_shadow_table_id("t0123456789abcdef", "idx");
         let lsi = lsi_shadow_table_id("t0123456789abcdef", "idx");
         assert_ne!(gsi, lsi);
+        assert_ne!(gsi_gen1, gsi_gen2);
+        assert_eq!(gsi_gen1.len(), 44);
+        assert!(gsi_gen1.len() <= 50);
         assert!(is_shadow_table_id(&gsi));
+        assert!(is_shadow_table_id(&gsi_gen1));
         assert!(is_shadow_table_id(&lsi));
         assert!(!is_shadow_table_id("t0123456789abcdef"));
     }

@@ -23,6 +23,13 @@ const TTL_VALUE_MAGIC: &[u8; 4] = b"tv1:";
 /// suffix in [`encode_ttl_key`] when raw concatenation would exceed 4,096 bytes.
 const TAG_TTL_DIGEST: u8 = 0x44;
 
+/// Tag byte (`0x01`, disjoint from valid base-table row-key tags, `TAG_TTL_DIGEST`,
+/// and printable ASCII) introducing a length-prefixed `table_id` segment
+/// `[0x01][tid_len:1][table_id_bytes]` right after `[table_name]` so deleted
+/// and recreated tables sharing a name occupy disjoint Bigtable row keys in
+/// `__extenddb_ttl_index__`.
+const TAG_TTL_TABLE_SCOPED: u8 = 0x01;
+
 /// Prefix for delayed version-only row tombstone reclamation entries in
 /// `__extenddb_ttl_index__`. Byte `0` (`b't' = 0x74`) is strictly greater than
 /// `NUM_SHARDS - 1` (`0x0F`), keeping the two keyspaces completely disjoint.
@@ -34,7 +41,9 @@ pub const TOMBSTONE_GC_QUALIFIER: &[u8] = b"g";
 /// Parsed TTL index entry combining the row key and optional `d:""` cell payload.
 pub type DecodedTtlEntry<'a> = (u8, i64, &'a str, &'a str, Option<&'a str>, &'a [u8]);
 
-/// Build the TTL index row key, bounding total row-key length to Bigtable's
+/// Build the TTL index row key, scoping by `table_id` when supplied so
+/// `DeleteTable` + `CreateTable` name reuse never collides or shadows cells in
+/// `__extenddb_ttl_index__`, and bounding total row-key length to Bigtable's
 /// `4,096`-byte ceiling by substituting `SHA-256(base_row_key)` whenever raw
 /// concatenation would exceed `MAX_ROW_KEY_SIZE` (full `base_row_key` and
 /// `table_id` are stored in the `d:""` cell payload via [`encode_ttl_value`]).
@@ -42,6 +51,7 @@ pub type DecodedTtlEntry<'a> = (u8, i64, &'a str, &'a str, Option<&'a str>, &'a 
 pub fn encode_ttl_key(
     account_id: &str,
     table_name: &str,
+    table_id: Option<&str>,
     base_row_key: &[u8],
     expiry: i64,
 ) -> Vec<u8> {
@@ -54,7 +64,11 @@ pub fn encode_ttl_key(
 
     let acct_bytes = &account_id.as_bytes()[..account_id.len().min(usize::from(u8::MAX))];
     let table_bytes = &table_name.as_bytes()[..table_name.len().min(usize::from(u8::MAX))];
-    let header_len = 1 + 8 + 1 + acct_bytes.len() + 1 + table_bytes.len();
+    let tid_bytes = table_id
+        .filter(|s| !s.is_empty())
+        .map(|s| &s.as_bytes()[..s.len().min(usize::from(u8::MAX))]);
+    let tid_segment_len = tid_bytes.map_or(0, |b| 2 + b.len());
+    let header_len = 1 + 8 + 1 + acct_bytes.len() + 1 + table_bytes.len() + tid_segment_len;
     let needs_digest = header_len.saturating_add(base_row_key.len()) > MAX_ROW_KEY_SIZE;
     let suffix_len = if needs_digest { 33 } else { base_row_key.len() };
 
@@ -65,6 +79,11 @@ pub fn encode_ttl_key(
     out.extend_from_slice(acct_bytes);
     out.push(u8::try_from(table_bytes.len()).unwrap_or(u8::MAX));
     out.extend_from_slice(table_bytes);
+    if let Some(tid) = tid_bytes {
+        out.push(TAG_TTL_TABLE_SCOPED);
+        out.push(u8::try_from(tid.len()).unwrap_or(u8::MAX));
+        out.extend_from_slice(tid);
+    }
     if needs_digest {
         let digest = Sha256::digest(base_row_key);
         out.push(TAG_TTL_DIGEST);
@@ -92,13 +111,14 @@ pub fn encode_ttl_value(table_id: Option<&str>, base_row_key: &[u8]) -> Vec<u8> 
     out
 }
 
-/// Decode a TTL index row key back into `(shard_id, expiry, account_id, table_name, key_suffix)`.
+/// Decode a TTL index row key back into
+/// `(shard_id, expiry, account_id, table_name, key_table_id, key_suffix)`.
 ///
 /// # Errors
 ///
 /// Returns [`StorageError::Internal`] if `key` is truncated or contains invalid UTF-8
-/// in `account_id` or `table_name`.
-pub fn decode_ttl_key(key: &[u8]) -> Result<(u8, i64, &str, &str, &[u8]), StorageError> {
+/// in `account_id`, `table_name`, or `table_id`.
+pub fn decode_ttl_key(key: &[u8]) -> Result<DecodedTtlEntry<'_>, StorageError> {
     if key.len() < 1 + 8 + 1 + 1 {
         return Err(StorageError::Internal("malformed TTL key".into()));
     }
@@ -123,10 +143,45 @@ pub fn decode_ttl_key(key: &[u8]) -> Result<(u8, i64, &str, &str, &[u8]), Storag
     let table_name = std::str::from_utf8(&key[table_len_idx + 1..table_len_idx + 1 + table_len])
         .map_err(|e| StorageError::Internal(format!("decode table: {e}")))?;
 
-    let base_key_idx = table_len_idx + 1 + table_len;
-    let base_row_key = &key[base_key_idx..];
+    let rem = &key[table_len_idx + 1 + table_len..];
+    let (key_table_id, key_suffix) = if rem.first() == Some(&TAG_TTL_TABLE_SCOPED) {
+        if rem.len() < 2 {
+            return Err(StorageError::Internal(
+                "malformed TTL key (table_id len)".into(),
+            ));
+        }
+        let tid_len = usize::from(rem[1]);
+        if rem.len() < 2 + tid_len {
+            return Err(StorageError::Internal(
+                "malformed TTL key (table_id)".into(),
+            ));
+        }
+        let tid_str = std::str::from_utf8(&rem[2..2 + tid_len])
+            .map_err(|e| StorageError::Internal(format!("decode key table_id: {e}")))?;
+        let tid_opt = (!tid_str.is_empty()).then_some(tid_str);
+        (tid_opt, &rem[2 + tid_len..])
+    } else {
+        (None, rem)
+    };
 
-    Ok((shard_id, expiry, account_id, table_name, base_row_key))
+    Ok((
+        shard_id,
+        expiry,
+        account_id,
+        table_name,
+        key_table_id,
+        key_suffix,
+    ))
+}
+
+/// Returns `true` when `raw_key` embeds a `table_id` segment in the row key
+/// itself (so entries of different `table_id`s occupy disjoint rows in
+/// `__extenddb_ttl_index__`).
+#[must_use]
+pub fn ttl_key_has_table_id(raw_key: &[u8]) -> bool {
+    decode_ttl_key(raw_key)
+        .ok()
+        .is_some_and(|(_, _, _, _, key_tid, _)| key_tid.is_some())
 }
 
 /// Decode a TTL index `(raw_key, cell_value)` pair into
@@ -142,7 +197,8 @@ pub fn decode_ttl_entry<'a>(
     raw_key: &'a [u8],
     cell_value: &'a [u8],
 ) -> Result<DecodedTtlEntry<'a>, StorageError> {
-    let (shard_id, expiry, account_id, table_name, key_suffix) = decode_ttl_key(raw_key)?;
+    let (shard_id, expiry, account_id, table_name, key_table_id, key_suffix) =
+        decode_ttl_key(raw_key)?;
     if let Some(rest) = cell_value.strip_prefix(TTL_VALUE_MAGIC) {
         if rest.len() < 2 {
             return Err(StorageError::Internal("malformed TTL value header".into()));
@@ -155,7 +211,7 @@ pub fn decode_ttl_entry<'a>(
         }
         let tid_str = std::str::from_utf8(&rest[2..2 + tid_len])
             .map_err(|e| StorageError::Internal(format!("decode TTL table_id: {e}")))?;
-        let tid_opt = (!tid_str.is_empty()).then_some(tid_str);
+        let tid_opt = (!tid_str.is_empty()).then_some(tid_str).or(key_table_id);
         let base_rk = &rest[2 + tid_len..];
         Ok((shard_id, expiry, account_id, table_name, tid_opt, base_rk))
     } else if key_suffix.len() == 33 && key_suffix.first() == Some(&TAG_TTL_DIGEST) {
@@ -163,7 +219,14 @@ pub fn decode_ttl_entry<'a>(
             "digested TTL key missing tv1: cell payload".into(),
         ))
     } else {
-        Ok((shard_id, expiry, account_id, table_name, None, key_suffix))
+        Ok((
+            shard_id,
+            expiry,
+            account_id,
+            table_name,
+            key_table_id,
+            key_suffix,
+        ))
     }
 }
 
@@ -235,28 +298,50 @@ mod tests {
     fn test_ttl_key_roundtrip() {
         let account_id = "test-account";
         let table_name = "test-table";
+        let table_id = "550e8400-e29b-41d4-a716-446655440000";
         let base_row_key = b"my-base-row-key";
         let expiry = 1_719_692_400i64;
 
-        let key = encode_ttl_key(account_id, table_name, base_row_key, expiry);
-        let (shard_id, decoded_expiry, decoded_acct, decoded_table, decoded_base_key) =
+        let key = encode_ttl_key(account_id, table_name, Some(table_id), base_row_key, expiry);
+        assert!(ttl_key_has_table_id(&key));
+        let (shard_id, decoded_expiry, decoded_acct, decoded_table, decoded_tid, decoded_base_key) =
             decode_ttl_key(&key).unwrap();
 
         assert!(shard_id < NUM_SHARDS);
         assert_eq!(decoded_expiry, expiry);
         assert_eq!(decoded_acct, account_id);
         assert_eq!(decoded_table, table_name);
+        assert_eq!(decoded_tid, Some(table_id));
         assert_eq!(decoded_base_key, base_row_key);
+
+        // Distinct table_ids with the same (account_id, table_name, base_row_key, expiry)
+        // must produce disjoint row keys so DeleteTable + CreateTable never collide.
+        let key_other_tid = encode_ttl_key(
+            account_id,
+            table_name,
+            Some("660e8400-e29b-41d4-a716-446655440000"),
+            base_row_key,
+            expiry,
+        );
+        assert_ne!(key, key_other_tid);
+
+        // Legacy unscoped keys (table_id = None) continue to roundtrip.
+        let legacy_key = encode_ttl_key(account_id, table_name, None, base_row_key, expiry);
+        assert!(!ttl_key_has_table_id(&legacy_key));
+        let (_, _, _, _, legacy_tid, legacy_rk) = decode_ttl_key(&legacy_key).unwrap();
+        assert_eq!(legacy_tid, None);
+        assert_eq!(legacy_rk, base_row_key);
     }
 
     #[test]
     fn test_ttl_key_lexicographical_sorting() {
         let account_id = "test-account";
         let table_name = "test-table";
+        let table_id = "550e8400-e29b-41d4-a716-446655440000";
         let base_row_key = b"row-1";
 
-        let key_early = encode_ttl_key(account_id, table_name, base_row_key, 1000);
-        let key_late = encode_ttl_key(account_id, table_name, base_row_key, 2000);
+        let key_early = encode_ttl_key(account_id, table_name, Some(table_id), base_row_key, 1000);
+        let key_late = encode_ttl_key(account_id, table_name, Some(table_id), base_row_key, 2000);
 
         assert!(key_early < key_late);
     }
@@ -286,6 +371,7 @@ mod tests {
         let ttl_rk = encode_ttl_key(
             "000000000000",
             "wide-ttl-table",
+            Some("tbl-uuid-1234"),
             &max_base_key,
             1_750_000_000,
         );
@@ -295,6 +381,15 @@ mod tests {
             ttl_rk.len()
         );
         assert!(ttl_rk[0] < NUM_SHARDS);
+        assert!(ttl_key_has_table_id(&ttl_rk));
+        let ttl_rk_other = encode_ttl_key(
+            "000000000000",
+            "wide-ttl-table",
+            Some("tbl-uuid-5678"),
+            &max_base_key,
+            1_750_000_000,
+        );
+        assert_ne!(ttl_rk, ttl_rk_other);
 
         let payload = encode_ttl_value(Some("tbl-uuid-1234"), &max_base_key);
         let (shard, exp, acct, tbl, tid, decoded_rk) =
@@ -312,7 +407,7 @@ mod tests {
             decode_ttl_entry(&ttl_rk, b"").is_err(),
             "digested TTL row key with empty payload must fail rather than returning SHA-256 bytes"
         );
-        let small_rk = encode_ttl_key("000000000000", "tbl", b"short-key", 1_750_000_001);
+        let small_rk = encode_ttl_key("000000000000", "tbl", None, b"short-key", 1_750_000_001);
         let (_, _, _, _, tid_legacy, rk_legacy) =
             decode_ttl_entry(&small_rk, b"").expect("legacy empty payload");
         assert_eq!(tid_legacy, None);

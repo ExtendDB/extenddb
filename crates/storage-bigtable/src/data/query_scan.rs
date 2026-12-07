@@ -784,8 +784,12 @@ impl<'a> QueryScan<'a> {
             crate::transact::TxnCoordinator::new(self.client, std::time::Duration::from_mins(1));
         for attempt in 0..8u64 {
             for (tid, _) in &snap.intents {
+                let intent_incarnation = snap.intent_incarnations.get(tid).copied();
                 if let Some(st) = coord.get_state(tid).await?
                     && st.state == "COMMITTED"
+                    && (intent_incarnation.is_none()
+                        || st.started_at.is_none()
+                        || intent_incarnation == st.started_at)
                     && let Some(muts) = st.mutations
                 {
                     for pm in muts {

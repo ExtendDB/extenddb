@@ -130,6 +130,7 @@ enum PendingStreamOp {
         label: String,
         view: StreamViewType,
         label_to_close_prior: Option<String>,
+        published_labels: HashSet<String>,
     },
     /// The label whose shard rows this call created can no longer be
     /// published (the table's stream state changed since the call read it).
@@ -192,8 +193,24 @@ struct PendingSideEffectRecovery {
     side_ttls: Vec<crate::transact::TxnTtlMutation>,
 }
 
-/// Cached `table_meta` snapshot: `(data_table, description, ttl_attribute)`.
-type TableMeta = (String, TableDescription, Option<String>);
+/// Cached `table_meta` snapshot.
+#[derive(Clone)]
+struct TableMeta {
+    data_table: String,
+    desc: TableDescription,
+    ttl_attr: Option<String>,
+    gsi_shadows: BTreeMap<String, String>,
+    published_stream_labels: Option<HashSet<String>>,
+}
+
+struct ResolvedTxnOp {
+    op: OwnedTxnOp,
+    data_table: String,
+    desc: TableDescription,
+    ttl_attr: Option<String>,
+    gsi_shadows: BTreeMap<String, String>,
+    participant: crate::transact::ParticipantRow,
+}
 
 /// A cached [`TableMeta`] together with the instant its catalog read started,
 /// which is the time every staleness budget is counted from.
@@ -201,6 +218,13 @@ type TableMeta = (String, TableDescription, Option<String>);
 struct CachedTableMeta {
     meta: TableMeta,
     read_started_at: Instant,
+}
+
+/// Outcome of the fenced `CREATING -> ACTIVE` GSI promotion CAS in `update_table`.
+enum PromoteOutcome {
+    Promoted,
+    AlreadyActive,
+    StaleIncarnation,
 }
 
 /// What the TTL worker needs to know about one table, from one uncached
@@ -246,6 +270,9 @@ struct StagedSideEffects {
     /// Millisecond-aligned timestamp stamped on `t:base_guard` when staged, so
     /// [`BigtableEngine::confirm_staged_side_effects`] stamps strictly later.
     staged_ts_micros: i64,
+    /// Monotonic instant captured BEFORE writing `pre-<uuid>` so the pre-CAS
+    /// elapsed guard conservatively covers both staging RPC latency and stalls.
+    staged_at: Instant,
 }
 
 /// What happens to the coordinator row of a transaction once it is rolled
@@ -331,6 +358,146 @@ fn parse_ttl_status_and_attr(
         }
     };
     (status, attr, generation)
+}
+
+fn parse_gsi_shadow_tables(row: &serde_json::Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = row
+        .get("gsi_shadow_tables")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (name, val) in obj {
+            if let Some(shadow) = val.as_str()
+                && !shadow.is_empty()
+            {
+                out.insert(name.clone(), shadow.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn write_gsi_shadow_tables_into_row(
+    row: &mut serde_json::Value,
+    shadows: &BTreeMap<String, String>,
+) {
+    if let Some(obj) = row.as_object_mut() {
+        if shadows.is_empty() {
+            obj.remove("gsi_shadow_tables");
+        } else {
+            let map: serde_json::Map<String, serde_json::Value> = shadows
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            obj.insert(
+                "gsi_shadow_tables".to_string(),
+                serde_json::Value::Object(map),
+            );
+        }
+    }
+}
+
+/// Extract the authoritative set of published stream labels from a `table_meta`
+/// row, returning `None` only for legacy pre-upgrade rows that already had a
+/// stream (`latest_stream_label.is_some()`) before `published_stream_labels`
+/// was persisted.
+fn parse_published_stream_labels(
+    row: &serde_json::Value,
+    desc: &TableDescription,
+) -> Option<HashSet<String>> {
+    if let Some(arr) = row
+        .get("published_stream_labels")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut set: HashSet<String> = arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if let Some(latest) = &desc.latest_stream_label {
+            set.insert(latest.clone());
+        }
+        return Some(set);
+    }
+    if desc.latest_stream_label.is_none() {
+        return Some(HashSet::new());
+    }
+    None
+}
+
+fn add_published_stream_label_to_row(
+    row: &mut serde_json::Value,
+    desc: &TableDescription,
+    new_label: &str,
+    legacy_seed: &[String],
+) -> HashSet<String> {
+    let mut labels: Vec<String> = row
+        .get("published_stream_labels")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(
+            || {
+                let mut seeded = legacy_seed.to_vec();
+                if let Some(prev) = &desc.latest_stream_label
+                    && !seeded.iter().any(|l| l == prev)
+                {
+                    seeded.push(prev.clone());
+                }
+                seeded
+            },
+            |arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            },
+        );
+    if !labels.iter().any(|l| l == new_label) {
+        labels.push(new_label.to_owned());
+    }
+    if let Some(obj) = row.as_object_mut() {
+        let json_arr: Vec<serde_json::Value> = labels
+            .iter()
+            .map(|l| serde_json::Value::String(l.clone()))
+            .collect();
+        obj.insert(
+            "published_stream_labels".to_string(),
+            serde_json::Value::Array(json_arr),
+        );
+    }
+    labels.into_iter().collect()
+}
+
+fn filter_published_shards(
+    table_id: &str,
+    shards: &[crate::streams::ShardMeta],
+    published_labels: Option<&HashSet<String>>,
+) -> Vec<extenddb_storage::stream_lineage::ShardRow> {
+    shards
+        .iter()
+        .filter(|s| {
+            let Some(allowed) = published_labels else {
+                return true;
+            };
+            match extenddb_storage::stream_lineage::parse_shard_id(table_id, &s.shard_id) {
+                Some((
+                    extenddb_storage::stream_lineage::ShardStream::Labelled { label, .. },
+                    _,
+                )) => allowed.contains(&label),
+                Some((extenddb_storage::stream_lineage::ShardStream::Legacy, _)) | None => {
+                    !allowed.is_empty()
+                }
+            }
+        })
+        .map(crate::streams::ShardMeta::to_lineage_row)
+        .collect()
+}
+
+/// Returns `true` while a staged pre-CAS side-effect recovery entry still has
+/// enough of [`PREWRITTEN_RECORD_GRACE`] remaining to safely attempt the base
+/// row CAS without risking the sweeper dropping the staged record first.
+#[must_use]
+fn staged_pre_cas_within_budget(elapsed: Duration) -> bool {
+    elapsed < PREWRITTEN_RECORD_GRACE / 2
 }
 
 fn deserialize_table_description_row(
@@ -637,7 +804,10 @@ async fn rollback_pending_txn(
     let mut all_cleared = true;
     for &idx in placed_indices.iter().rev() {
         if let Some(p) = participants.get(idx)
-            && coord.clear_intent(txn_id, p).await.is_err()
+            && coord
+                .clear_intent_for_incarnation(txn_id, started_at_micros, p)
+                .await
+                .is_err()
         {
             all_cleared = false;
         }
@@ -655,6 +825,10 @@ pub struct BigtableEngine {
     max_item_size_bytes: usize,
     metadata_cache: Cache<(String, String), CachedTableMeta>,
     table_id_cache: Cache<String, (String, String)>,
+    /// Bounded per-deterministic-token `started_at` floor cache so rapid
+    /// same-millisecond `ClientRequestToken` reuses after a Phase 1 abort still
+    /// receive strictly increasing incarnation timestamps.
+    token_last_started_at: Cache<String, i64>,
     single_write_locks: std::sync::Mutex<SingleWriteLockMap>,
     building_gsis: std::sync::Mutex<HashSet<(String, String)>>,
     pending_side_effect_recoveries: Arc<std::sync::Mutex<Vec<PendingSideEffectRecovery>>>,
@@ -678,6 +852,11 @@ pub struct BigtableEngine {
     /// (`debug_lose_next_gsi_build_lease`).
     #[cfg(feature = "test-hooks")]
     lose_next_gsi_build_lease: AtomicBool,
+    /// Optional override (in milliseconds, `u64::MAX` = default
+    /// `PREWRITTEN_RECORD_GRACE / 2`) for the pre-CAS staged side-effect
+    /// elapsed guard (`debug_set_pre_cas_stage_max_elapsed`).
+    #[cfg(feature = "test-hooks")]
+    pre_cas_stage_max_elapsed_ms: std::sync::atomic::AtomicU64,
     node_id: String,
     region: String,
 }
@@ -725,6 +904,10 @@ impl BigtableEngine {
         let table_id_cache = Cache::builder()
             .time_to_live(Duration::from_mins(1))
             .build();
+        let token_last_started_at = Cache::builder()
+            .max_capacity(4_096)
+            .time_to_live(Duration::from_mins(1))
+            .build();
         let node_id = Uuid::new_v4().to_string();
         Self {
             catalog_client,
@@ -733,6 +916,7 @@ impl BigtableEngine {
             max_item_size_bytes,
             metadata_cache,
             table_id_cache,
+            token_last_started_at,
             single_write_locks: std::sync::Mutex::new(HashMap::new()),
             building_gsis: std::sync::Mutex::new(HashSet::new()),
             pending_side_effect_recoveries: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -746,6 +930,8 @@ impl BigtableEngine {
             stream_enable_retries: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]
             lose_next_gsi_build_lease: AtomicBool::new(false),
+            #[cfg(feature = "test-hooks")]
+            pre_cas_stage_max_elapsed_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
             node_id,
             region,
         }
@@ -813,6 +999,21 @@ impl BigtableEngine {
         set.contains(&(table_id.to_owned(), index_name.to_owned()))
     }
 
+    pub(crate) fn gsi_shadow_tables_from_row(row: &serde_json::Value) -> BTreeMap<String, String> {
+        parse_gsi_shadow_tables(row)
+    }
+
+    pub(crate) fn gsi_shadow_table_for(
+        data_table: &str,
+        gsi_shadows: &BTreeMap<String, String>,
+        index_name: &str,
+    ) -> String {
+        gsi_shadows
+            .get(index_name)
+            .cloned()
+            .unwrap_or_else(|| crate::gsi::shadow_table_id(data_table, index_name))
+    }
+
     pub(crate) fn deserialize_table_description(
         row: &serde_json::Value,
     ) -> Result<TableDescription, StorageError> {
@@ -874,16 +1075,12 @@ impl BigtableEngine {
     /// Delete the shard rows that this call pre-created for a stream label it
     /// did not publish.
     ///
-    /// The table is read again first:
-    /// - When `cas_outcome_unknown` is `false` (confirmed non-publishing exit,
-    ///   such as pre-CAS abort, `RetryEnable`, or a `Validation` / pre-write
-    ///   failure), rows are kept only when `latest_stream_label == pre.label`,
-    ///   so unpublished shards closed by a concurrent winner with a newer label
-    ///   are still cleaned up.
-    /// - When `cas_outcome_unknown` is `true` (a publishing CAS RPC failed
-    ///   without a definite answer), rows are kept whenever
-    ///   `latest_stream_label >= pre.label`, because `pre.label` may have
-    ///   committed, been disabled, and been superseded by a newer label.
+    /// The table is read again first. Because every published label is recorded
+    /// atomically in `table_meta["published_stream_labels"]` in the same CAS
+    /// that publishes `latest_stream_label`, rows are kept if and only if
+    /// `published_stream_labels` contains `pre.label` (falling back to the
+    /// `latest_stream_label` comparison only on legacy pre-upgrade rows that
+    /// lack `published_stream_labels`).
     ///
     /// When `pre.creator` is set, each row is removed by a compare-and-delete
     /// on `creator` so a row created by another call stays. When the table
@@ -898,13 +1095,16 @@ impl BigtableEngine {
             Ok(Some(row)) => match deserialize_table_description_row(&row) {
                 Ok(desc) => {
                     desc.table_id == pre.table_id
-                        && desc.latest_stream_label.as_deref().is_some_and(|cur| {
-                            if cas_outcome_unknown {
-                                cur >= pre.label.as_str()
-                            } else {
-                                cur == pre.label.as_str()
-                            }
-                        })
+                        && match parse_published_stream_labels(&row, &desc) {
+                            Some(published) => published.contains(&pre.label),
+                            None => desc.latest_stream_label.as_deref().is_some_and(|cur| {
+                                if cas_outcome_unknown {
+                                    cur >= pre.label.as_str()
+                                } else {
+                                    cur == pre.label.as_str()
+                                }
+                            }),
+                        }
                 }
                 Err(_) => return,
             },
@@ -947,31 +1147,46 @@ impl BigtableEngine {
         }
     }
 
-    /// Delete pre-created GSI shadow tables for indexes that `table_meta` does
-    /// not hold. Reads `table_meta` first so a concurrent call that published
-    /// the same index name, or a CAS whose answer was lost after applying,
-    /// keeps its shadow table.
-    async fn remove_unpublished_shadows(&self, meta_key: &str, shadows: &[(String, String)]) {
+    /// Delete pre-created GSI shadow tables that `table_meta` does not hold.
+    /// Reads `table_meta` first and checks the exact per-incarnation
+    /// `(table_id, shadow_table_id)` so a concurrent call that published another
+    /// incarnation of the same index name, or a CAS whose answer was lost after
+    /// applying, keeps its shadow table while unpublished shadows are removed.
+    async fn remove_unpublished_shadows(
+        &self,
+        meta_key: &str,
+        shadows: &[(String, String, String)],
+    ) {
         if shadows.is_empty() {
             return;
         }
-        let held: HashSet<String> = match self.cat().get(meta_key).await {
-            Ok(Some(row)) => deserialize_table_description_row(&row)
-                .ok()
-                .and_then(|d| d.global_secondary_indexes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|g| g.index_name)
-                .collect(),
-            Ok(None) => HashSet::new(),
-            // The table could not be read, so an index may hold the shadow table.
-            Err(_) => return,
-        };
+        let (live_table_id, held_shadows): (Option<String>, HashSet<String>) =
+            match self.cat().get(meta_key).await {
+                Ok(Some(row)) => {
+                    let Ok(desc) = deserialize_table_description_row(&row) else {
+                        return;
+                    };
+                    let dt = row
+                        .get("data_table")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let gsi_map = parse_gsi_shadow_tables(&row);
+                    let mut set: HashSet<String> = gsi_map.values().cloned().collect();
+                    for g in desc.global_secondary_indexes.unwrap_or_default() {
+                        set.insert(Self::gsi_shadow_table_for(dt, &gsi_map, &g.index_name));
+                    }
+                    (Some(desc.table_id), set)
+                }
+                Ok(None) => (None, HashSet::new()),
+                // The table could not be read, so an index may hold the shadow table.
+                Err(_) => return,
+            };
         let Ok(mut admin) = AdminClient::connect(&self.client).await else {
             return;
         };
-        for (index_name, shadow) in shadows {
-            if !held.contains(index_name) {
+        for (table_id, _, shadow) in shadows {
+            let same_table = live_table_id.as_deref() == Some(table_id.as_str());
+            if !same_table || !held_shadows.contains(shadow) {
                 let _ = admin.delete_table(shadow).await;
             }
         }
@@ -1185,8 +1400,8 @@ impl BigtableEngine {
     /// Returns [`StorageError::TableNotFound`] if the table does not exist or
     /// [`StorageError`] on catalog read failure.
     pub async fn data_table_for(&self, key_info: &TableKeyInfo) -> Result<String, StorageError> {
-        let (dt, _, _) = self.table_full_meta_for(key_info).await?;
-        Ok(dt)
+        let meta = self.table_full_meta_for(key_info).await?;
+        Ok(meta.data_table)
     }
 
     async fn table_full_meta_uncached(
@@ -1205,6 +1420,8 @@ impl BigtableEngine {
             .map(str::to_owned)
             .ok_or_else(|| StorageError::Internal("missing data_table in catalog".into()))?;
         let desc = deserialize_table_description_row(&row)?;
+        let gsi_shadows = parse_gsi_shadow_tables(&row);
+        let published_stream_labels = parse_published_stream_labels(&row, &desc);
         self.table_id_cache
             .insert(
                 desc.table_id.clone(),
@@ -1222,7 +1439,13 @@ impl BigtableEngine {
         .then_some(ttl_attr_raw)
         .flatten();
 
-        Ok((data_table, desc, ttl_attr))
+        Ok(TableMeta {
+            data_table,
+            desc,
+            ttl_attr,
+            gsi_shadows,
+            published_stream_labels,
+        })
     }
 
     /// Read `table_meta` through the cache, returning the snapshot and the
@@ -1388,6 +1611,76 @@ impl BigtableEngine {
         .await
     }
 
+    /// Persist a durable `post-*` side-effect recovery record (falling back to
+    /// the in-memory recovery flusher if `__extenddb_txn_log__` is unreachable)
+    /// when `ttl_worker` could not immediately restore an index entry after a
+    /// slow disabled-table delete.
+    pub(crate) async fn schedule_ttl_index_repair(
+        &self,
+        key_info: &TableKeyInfo,
+        base_row_key: &[u8],
+        expiry: i64,
+        version: u64,
+    ) {
+        let data_table = data_table_id(&key_info.table_id);
+        let side_ttls = vec![crate::transact::TxnTtlMutation {
+            participant: crate::transact::ParticipantRow {
+                data_table: data_table.clone(),
+                row_key: base_row_key.to_vec(),
+            },
+            account_id: key_info.account_id.clone(),
+            table_name: key_info.table_name.clone(),
+            table_id: Some(key_info.table_id.clone()),
+            old_expiry: None,
+            new_expiry: Some(expiry),
+            new_version: version,
+        }];
+        let base_guard = crate::transact::SideEffectBaseGuard {
+            participant: crate::transact::ParticipantRow {
+                data_table: data_table.clone(),
+                row_key: base_row_key.to_vec(),
+            },
+            base_version: version,
+            staged: false,
+            base_item_digest: None,
+        };
+        let coord = crate::transact::TxnCoordinator::new(
+            &self.client,
+            Duration::from_secs(self.intent_timeout_secs.max(1)),
+        );
+        let recovery_id = format!("post-{}", Uuid::new_v4().simple());
+        if let Err(e) = coord
+            .write_committed_side_effects_guarded(&recovery_id, Some(&base_guard), &[], &side_ttls)
+            .await
+        {
+            tracing::warn!(
+                table = %key_info.table_name,
+                recovery_id = %recovery_id,
+                error = %e,
+                "failed to persist TTL repair record immediately; queuing retry"
+            );
+            {
+                let mut queue = self
+                    .pending_side_effect_recoveries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                queue.push(PendingSideEffectRecovery {
+                    recovery_id,
+                    data_table,
+                    base_guard,
+                    side_muts: Vec::new(),
+                    side_ttls,
+                });
+            }
+            spawn_pending_recovery_flusher(
+                self.client.clone(),
+                self.intent_timeout_secs,
+                self.pending_side_effect_recoveries.clone(),
+                self.pending_recovery_task_running.clone(),
+            );
+        }
+    }
+
     /// Record that `data_table` has committed index work that was not applied
     /// inline, so the next LSI read rolls the table's log entries forward.
     fn mark_deferred_index_table(&self, data_table: &str) {
@@ -1501,6 +1794,65 @@ impl BigtableEngine {
         self.lose_next_gsi_build_lease.store(true, Ordering::SeqCst);
     }
 
+    /// Override the pre-CAS staged side-effect elapsed guard (`None` resets to
+    /// the default `PREWRITTEN_RECORD_GRACE / 2`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn debug_set_pre_cas_stage_max_elapsed(&self, max_elapsed: Option<Duration>) {
+        let ms = max_elapsed.map_or(u64::MAX, |d| {
+            u64::try_from(d.as_millis())
+                .unwrap_or(u64::MAX - 1)
+                .min(u64::MAX - 1)
+        });
+        self.pre_cas_stage_max_elapsed_ms
+            .store(ms, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(feature = "test-hooks"), allow(clippy::unused_self))]
+    fn pre_cas_stage_max_elapsed(&self) -> Duration {
+        #[cfg(feature = "test-hooks")]
+        {
+            let override_ms = self.pre_cas_stage_max_elapsed_ms.load(Ordering::SeqCst);
+            if override_ms != u64::MAX {
+                return Duration::from_millis(override_ms);
+            }
+        }
+        PREWRITTEN_RECORD_GRACE / 2
+    }
+
+    /// Look up the live Bigtable physical shadow-table short name for a GSI from
+    /// the catalog (`table_meta["gsi_shadow_tables"]`, with legacy fallback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::TableNotFound`] or [`StorageError::IndexNotFound`]
+    /// if the table or GSI does not exist, or [`StorageError`] on catalog failure.
+    pub async fn lookup_gsi_shadow_table_for(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        index_name: &str,
+    ) -> Result<String, StorageError> {
+        let meta = self
+            .table_full_meta_uncached(account_id, table_name)
+            .await?;
+        let exists = meta
+            .desc
+            .global_secondary_indexes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.index_name == index_name);
+        if !exists {
+            return Err(StorageError::IndexNotFound(index_name.to_owned()));
+        }
+        Ok(Self::gsi_shadow_table_for(
+            &meta.data_table,
+            &meta.gsi_shadows,
+            index_name,
+        ))
+    }
+
     /// Age of the `table_meta` snapshot that a request for this table is
     /// served now, counted from the start of the catalog read that produced it.
     ///
@@ -1537,9 +1889,10 @@ impl BigtableEngine {
         creator: Option<&str>,
         cas_outcome_unknown: bool,
     ) -> Result<(), StorageError> {
-        let (_, desc, _) = self
+        let meta = self
             .table_full_meta_uncached(account_id, table_name)
             .await?;
+        let desc = meta.desc;
         let mut shard_ids = Vec::new();
         for idx in 0..extenddb_storage::stream_lineage::SHARDS_PER_STREAM {
             shard_ids.push(extenddb_storage::stream_lineage::shard_id(
@@ -1750,7 +2103,7 @@ impl BigtableEngine {
                     {
                         if let Some(parts) = &st.participants {
                             for p in parts {
-                                let _ = coord.clear_intent(tid, p).await;
+                                let _ = coord.clear_intent_for_incarnation(tid, sa, p).await;
                             }
                         }
                         let _ = coord.drop_matching_start(tid, sa).await;
@@ -1871,11 +2224,13 @@ impl BigtableEngine {
         Ok(all_settled)
     }
 
+    // Justification: cooperative intent resolution inspects coordinator states across incarnations, clears dead/aborted/expired intents, and rolls forward committed transactions.
+    #[allow(clippy::too_many_lines)]
     async fn resolve_blocking_intents(
         &self,
         data_table: &str,
         row_key: &[u8],
-        exclude_txn_id: Option<&str>,
+        exclude_txn: Option<(&str, i64)>,
     ) -> Result<IntentBlockState, StorageError> {
         let ops = ItemOps::new(&self.client, data_table, self.intent_timeout_secs);
         let snap = ops.get_row_snapshot_by_raw_key(row_key).await?;
@@ -1899,74 +2254,164 @@ impl BigtableEngine {
         let mut saw_multi = false;
 
         for (tid, intent_ts) in snap.intents {
-            if exclude_txn_id.is_some_and(|ex| ex == tid) {
+            let intent_incarnation = snap.intent_incarnations.get(&tid).copied();
+            if exclude_txn.is_some_and(|(ex_tid, ex_start)| {
+                ex_tid == tid && intent_incarnation == Some(ex_start)
+            }) {
                 continue;
             }
             match coord.get_state(&tid).await? {
                 None => {
-                    let _ = coord.clear_intent_up_to(&tid, &this_part, intent_ts).await;
+                    if let Some(intent_start) = intent_incarnation {
+                        let _ = coord
+                            .clear_intent_for_incarnation(&tid, intent_start, &this_part)
+                            .await;
+                    } else {
+                        let _ = coord.clear_intent_up_to(&tid, &this_part, intent_ts).await;
+                    }
                 }
-                Some(ts) => match ts.state.as_str() {
-                    "COMMITTED" => {
-                        self.roll_forward_as_peer(&tid, &ts).await?;
-                    }
-                    "CLEANED" | "ABORTED" => {
-                        let bound = intent_ts.max(ts.state_ts_micros);
-                        let _ = coord.clear_intent_up_to(&tid, &this_part, bound).await;
-                        let mut all_cleared = true;
-                        if let Some(parts) = &ts.participants {
-                            for p in parts {
-                                if coord.clear_intent_up_to(&tid, p, bound).await.is_err() {
-                                    all_cleared = false;
-                                }
-                            }
-                        }
-                        if all_cleared && ts.state == "ABORTED" {
-                            if let Some(s) = ts.started_at {
-                                let _ = coord.drop_matching_start(&tid, s).await;
-                            } else {
-                                let _ = coord.drop(&tid).await;
-                            }
-                        }
-                    }
-                    "PENDING" => {
-                        if let Some(start) = ts.started_at
-                            && start < cutoff
-                        {
-                            if coord
-                                .try_abort_pending(&tid, start, start.max(ts.state_ts_micros))
-                                .await?
-                            {
-                                let _ = coord.clear_intent(&tid, &this_part).await;
-                                let mut all_cleared = true;
-                                if let Some(parts) = &ts.participants {
-                                    for p in parts {
-                                        if coord.clear_intent(&tid, p).await.is_err() {
-                                            all_cleared = false;
-                                        }
-                                    }
-                                }
-                                if all_cleared {
-                                    let _ = coord.drop_matching_start(&tid, start).await;
-                                }
-                            } else if let Some(fresh) = coord.get_state(&tid).await? {
-                                if fresh.state == "COMMITTED" && fresh.started_at == Some(start) {
-                                    self.roll_forward_as_peer(&tid, &fresh).await?;
-                                } else if fresh.state == "ABORTED" || fresh.state == "CLEANED" {
-                                    let bound = intent_ts.max(fresh.state_ts_micros);
-                                    let _ = coord.clear_intent_up_to(&tid, &this_part, bound).await;
-                                }
-                            }
+                Some(ts) => {
+                    // If the physical intent carries an incarnation strictly older than
+                    // the live coordinator row's `started_at`, the intent is an orphan
+                    // left behind by a dead earlier incarnation of the same deterministic
+                    // `ClientRequestToken` and can be cleared safely without touching the
+                    // live incarnation.
+                    if let (Some(intent_start), Some(cur_start)) =
+                        (intent_incarnation, ts.started_at)
+                        && intent_start != cur_start
+                    {
+                        if intent_start < cur_start {
+                            let _ = coord
+                                .clear_intent_for_incarnation(&tid, intent_start, &this_part)
+                                .await;
                         } else if crate::transact::TxnCoordinator::is_single_item_txn(&tid) {
                             saw_single = true;
                         } else {
                             saw_multi = true;
                         }
+                        continue;
                     }
-                    _ => {
-                        saw_multi = true;
+                    match ts.state.as_str() {
+                        "COMMITTED" => {
+                            self.roll_forward_as_peer(&tid, &ts).await?;
+                        }
+                        "CLEANED" | "ABORTED" => {
+                            let mut all_cleared = true;
+                            if let Some(s) = ts.started_at {
+                                if intent_incarnation.is_none() {
+                                    let _ =
+                                        coord.clear_intent_up_to(&tid, &this_part, intent_ts).await;
+                                }
+                                let _ = coord
+                                    .clear_intent_for_incarnation(&tid, s, &this_part)
+                                    .await;
+                                if let Some(parts) = &ts.participants {
+                                    for p in parts {
+                                        if coord
+                                            .clear_intent_for_incarnation(&tid, s, p)
+                                            .await
+                                            .is_err()
+                                        {
+                                            all_cleared = false;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let bound = intent_ts.max(ts.state_ts_micros);
+                                let _ = coord.clear_intent_up_to(&tid, &this_part, bound).await;
+                                if let Some(parts) = &ts.participants {
+                                    for p in parts {
+                                        if coord.clear_intent_up_to(&tid, p, bound).await.is_err() {
+                                            all_cleared = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if all_cleared && ts.state == "ABORTED" {
+                                if let Some(s) = ts.started_at {
+                                    let _ = coord.drop_matching_start(&tid, s).await;
+                                } else {
+                                    let _ = coord.drop(&tid).await;
+                                }
+                            }
+                        }
+                        "PENDING" => {
+                            if let Some(start) = ts.started_at
+                                && start < cutoff
+                            {
+                                if coord
+                                    .try_abort_pending(&tid, start, start.max(ts.state_ts_micros))
+                                    .await?
+                                {
+                                    if intent_incarnation.is_none() {
+                                        let _ = coord
+                                            .clear_intent_up_to(&tid, &this_part, intent_ts)
+                                            .await;
+                                    }
+                                    let _ = coord
+                                        .clear_intent_for_incarnation(&tid, start, &this_part)
+                                        .await;
+                                    let mut all_cleared = true;
+                                    if let Some(parts) = &ts.participants {
+                                        for p in parts {
+                                            if coord
+                                                .clear_intent_for_incarnation(&tid, start, p)
+                                                .await
+                                                .is_err()
+                                            {
+                                                all_cleared = false;
+                                            }
+                                        }
+                                    }
+                                    if all_cleared {
+                                        let _ = coord.drop_matching_start(&tid, start).await;
+                                    }
+                                } else if let Some(fresh) = coord.get_state(&tid).await? {
+                                    if fresh.state == "COMMITTED" && fresh.started_at == Some(start)
+                                    {
+                                        self.roll_forward_as_peer(&tid, &fresh).await?;
+                                    } else if fresh.started_at != Some(start) {
+                                        // The timed-out incarnation `start` has been replaced;
+                                        // clear only `start` (never clobbering the newer
+                                        // incarnation), and if the newer incarnation is itself
+                                        // ABORTED or CLEANED, clear it via its own incarnation.
+                                        if intent_incarnation.is_none() {
+                                            let _ = coord
+                                                .clear_intent_up_to(&tid, &this_part, intent_ts)
+                                                .await;
+                                        }
+                                        let _ = coord
+                                            .clear_intent_for_incarnation(&tid, start, &this_part)
+                                            .await;
+                                        if (fresh.state == "ABORTED" || fresh.state == "CLEANED")
+                                            && let Some(fs) = fresh.started_at
+                                        {
+                                            let _ = coord
+                                                .clear_intent_for_incarnation(&tid, fs, &this_part)
+                                                .await;
+                                        }
+                                    } else if fresh.state == "ABORTED" || fresh.state == "CLEANED" {
+                                        if intent_incarnation.is_none() {
+                                            let _ = coord
+                                                .clear_intent_up_to(&tid, &this_part, intent_ts)
+                                                .await;
+                                        }
+                                        let _ = coord
+                                            .clear_intent_for_incarnation(&tid, start, &this_part)
+                                            .await;
+                                    }
+                                }
+                            } else if crate::transact::TxnCoordinator::is_single_item_txn(&tid) {
+                                saw_single = true;
+                            } else {
+                                saw_multi = true;
+                            }
+                        }
+                        _ => {
+                            saw_multi = true;
+                        }
                     }
-                },
+                }
             }
         }
 
@@ -1982,13 +2427,14 @@ impl BigtableEngine {
     fn secondary_index_specs<'a>(
         data_table: &str,
         desc: &'a TableDescription,
+        gsi_shadows: &BTreeMap<String, String>,
     ) -> Vec<(String, &'a [KeySchemaElement], &'a Projection)> {
         let mut specs = Vec::new();
         if let Some(gsis) = &desc.global_secondary_indexes {
             for g in gsis {
                 if g.index_status != "DELETING" {
                     specs.push((
-                        crate::gsi::shadow_table_id(data_table, &g.index_name),
+                        Self::gsi_shadow_table_for(data_table, gsi_shadows, &g.index_name),
                         g.key_schema.as_slice(),
                         &g.projection,
                     ));
@@ -2014,10 +2460,11 @@ impl BigtableEngine {
         base_key_schema: &[KeySchemaElement],
         data_table: &str,
         desc: &TableDescription,
+        gsi_shadows: &BTreeMap<String, String>,
         old_item: Option<&Item>,
         new_item: Option<&Item>,
     ) -> Result<Vec<ShadowTargetPlan>, StorageError> {
-        let specs = Self::secondary_index_specs(data_table, desc);
+        let specs = Self::secondary_index_specs(data_table, desc, gsi_shadows);
         if specs.is_empty() {
             return Ok(Vec::new());
         }
@@ -2279,6 +2726,7 @@ impl BigtableEngine {
             &self.client,
             Duration::from_secs(self.intent_timeout_secs.max(1)),
         );
+        let staged_at = Instant::now();
         let staged_ts_micros = coord
             .write_committed_side_effects_guarded(
                 &recovery_id,
@@ -2291,6 +2739,7 @@ impl BigtableEngine {
             recovery_id,
             guard,
             staged_ts_micros,
+            staged_at,
         }))
     }
 
@@ -2509,6 +2958,7 @@ impl BigtableEngine {
         data_table: &str,
         base_row_key: &[u8],
         initial_desc: &TableDescription,
+        initial_gsi_shadows: &BTreeMap<String, String>,
         initial_ttl_attr: Option<&str>,
         old_item: Option<&Item>,
         committed_item: Option<&Item>,
@@ -2536,26 +2986,54 @@ impl BigtableEngine {
                 entry
             }
         };
-        let (fresh_data_table, fresh_desc, fresh_ttl_attr) = fresh.meta;
-        if fresh_data_table != data_table {
+        let TableMeta {
+            data_table: fresh_data_table,
+            desc: fresh_desc,
+            ttl_attr: fresh_ttl_attr,
+            gsi_shadows: fresh_gsi_shadows,
+            ..
+        } = fresh.meta;
+        if fresh_data_table != data_table || fresh_desc.table_id != initial_desc.table_id {
             // The table was dropped and recreated under a new `table_id`.
             return;
         }
 
-        let initial_gsi_names: HashSet<&str> = initial_desc
+        let initial_gsis: HashMap<&str, (&GsiDescription, String)> = initial_desc
             .global_secondary_indexes
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|g| g.index_name.as_str())
+            .filter(|g| g.index_status != "DELETING")
+            .map(|g| {
+                (
+                    g.index_name.as_str(),
+                    (
+                        g,
+                        Self::gsi_shadow_table_for(data_table, initial_gsi_shadows, &g.index_name),
+                    ),
+                )
+            })
             .collect();
-        let added_gsis: Vec<&GsiDescription> = fresh_desc
+        let added_gsis: Vec<(&GsiDescription, String)> = fresh_desc
             .global_secondary_indexes
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .filter(|g| {
-                g.index_status != "DELETING" && !initial_gsi_names.contains(g.index_name.as_str())
+            .filter_map(|g| {
+                if g.index_status == "DELETING" {
+                    return None;
+                }
+                let fresh_shadow =
+                    Self::gsi_shadow_table_for(data_table, &fresh_gsi_shadows, &g.index_name);
+                let unchanged =
+                    initial_gsis
+                        .get(g.index_name.as_str())
+                        .is_some_and(|(init_g, init_shadow)| {
+                            *init_shadow == fresh_shadow
+                                && init_g.key_schema == g.key_schema
+                                && init_g.projection == g.projection
+                        });
+                (!unchanged).then_some((g, fresh_shadow))
             })
             .collect();
         let ttl_changed = fresh_ttl_attr.is_some() && fresh_ttl_attr.as_deref() != initial_ttl_attr;
@@ -2604,8 +3082,7 @@ impl BigtableEngine {
 
         let mut repair_plans = Vec::with_capacity(added_gsis.len());
         let mut repair_gsi_schemas = Vec::with_capacity(added_gsis.len());
-        for g in added_gsis {
-            let shadow_table = crate::gsi::shadow_table_id(data_table, &g.index_name);
+        for (g, shadow_table) in added_gsis {
             let old_key = old_item.and_then(|o| {
                 crate::gsi::shadow_row_key_for_item(o, &g.key_schema, &fresh_desc.key_schema)
                     .ok()
@@ -2959,6 +3436,7 @@ impl BigtableEngine {
         key_info: &TableKeyInfo,
         data_table: &str,
         desc: &TableDescription,
+        gsi_shadows: &BTreeMap<String, String>,
         ttl_attr: Option<&str>,
         op: SingleWriteOp<'_>,
         condition: Option<&Expr>,
@@ -2998,14 +3476,17 @@ impl BigtableEngine {
             let mut backoff = Duration::from_millis(8);
 
             loop {
-                match coord.place_intent_once(&txn_id, &participant).await {
+                match coord
+                    .place_intent_once(&txn_id, started_at_micros, &participant)
+                    .await
+                {
                     Ok(true) => break,
                     Ok(false) => {
                         match self
                             .resolve_blocking_intents(
                                 data_table,
                                 &participant.row_key,
-                                Some(&txn_id),
+                                Some((&txn_id, started_at_micros)),
                             )
                             .await?
                         {
@@ -3057,7 +3538,9 @@ impl BigtableEngine {
                         let _ = coord
                             .try_abort_pending(&txn_id, started_at_micros, started_at_micros)
                             .await;
-                        let _ = coord.clear_intent(&txn_id, &participant).await;
+                        let _ = coord
+                            .clear_intent_for_incarnation(&txn_id, started_at_micros, &participant)
+                            .await;
                         let _ = coord.drop_matching_start(&txn_id, started_at_micros).await;
                         return Err(e);
                     }
@@ -3072,7 +3555,10 @@ impl BigtableEngine {
                     .abort_pending_or_observe(&txn_id, started_at_micros)
                     .await;
                 if matches!(outcome, crate::transact::AbortOutcome::Aborted)
-                    && coord.clear_intent(&txn_id, &participant).await.is_ok()
+                    && coord
+                        .clear_intent_for_incarnation(&txn_id, started_at_micros, &participant)
+                        .await
+                        .is_ok()
                 {
                     let _ = coord.drop_matching_start(&txn_id, started_at_micros).await;
                 }
@@ -3116,6 +3602,7 @@ impl BigtableEngine {
                 &key_info.key_schema,
                 data_table,
                 desc,
+                gsi_shadows,
                 existing.as_ref(),
                 post_stage.as_ref(),
             ) {
@@ -3276,6 +3763,7 @@ impl BigtableEngine {
         data_table: &str,
         row_key: &[u8],
         desc: &TableDescription,
+        gsi_shadows: &BTreeMap<String, String>,
         ttl_attr: Option<&str>,
         meta_read_at: Instant,
         op: SingleWriteOp<'_>,
@@ -3285,7 +3773,15 @@ impl BigtableEngine {
     ) -> Result<(Option<Item>, Option<Item>), StorageError> {
         let (existing, new_item, txn_id, committed_state) = self
             .commit_fenced_single_item_write(
-                key_info, data_table, desc, ttl_attr, op, condition, maps, stream,
+                key_info,
+                data_table,
+                desc,
+                gsi_shadows,
+                ttl_attr,
+                op,
+                condition,
+                maps,
+                stream,
             )
             .await?;
         let committed_at = Instant::now();
@@ -3313,6 +3809,7 @@ impl BigtableEngine {
                 data_table,
                 row_key,
                 desc,
+                gsi_shadows,
                 ttl_attr,
                 existing.as_ref(),
                 new_item.as_ref(),
@@ -3344,7 +3841,16 @@ impl BigtableEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
     ) -> Result<(Option<Item>, Option<Item>), StorageError> {
-        let ((data_table, desc, ttl_attr), meta_read_at) = self
+        let (
+            TableMeta {
+                data_table,
+                desc,
+                ttl_attr,
+                gsi_shadows,
+                ..
+            },
+            meta_read_at,
+        ) = self
             .table_full_meta_with_read_start(&key_info.account_id, &key_info.table_name)
             .await?;
 
@@ -3371,6 +3877,7 @@ impl BigtableEngine {
                     &data_table,
                     &row_key,
                     &desc,
+                    &gsi_shadows,
                     ttl_attr.as_deref(),
                     meta_read_at,
                     op,
@@ -3424,6 +3931,7 @@ impl BigtableEngine {
                         &data_table,
                         &row_key,
                         &desc,
+                        &gsi_shadows,
                         ttl_attr.as_deref(),
                         meta_read_at,
                         op,
@@ -3439,6 +3947,7 @@ impl BigtableEngine {
                 &key_info.key_schema,
                 &data_table,
                 &desc,
+                &gsi_shadows,
                 existing.as_ref(),
                 post_stage.as_ref(),
             )?;
@@ -3471,6 +3980,22 @@ impl BigtableEngine {
                 return Err(StorageError::Transient(
                     "injected stop after staging the side-effect entry".to_owned(),
                 ));
+            }
+
+            if let Some(ref staged_entry) = staged {
+                let max_elapsed = self.pre_cas_stage_max_elapsed();
+                let within_budget = if max_elapsed == PREWRITTEN_RECORD_GRACE / 2 {
+                    staged_pre_cas_within_budget(staged_entry.staged_at.elapsed())
+                } else {
+                    staged_entry.staged_at.elapsed() < max_elapsed
+                };
+                if !within_budget {
+                    self.discard_staged_side_effects(staged_entry).await;
+                    return Err(StorageError::Transient(
+                        "staged side-effect recovery entry exceeded pre-commit grace budget; retry"
+                            .to_owned(),
+                    ));
+                }
             }
 
             let cas_res = match &post_stage {
@@ -3584,6 +4109,7 @@ impl BigtableEngine {
                             &data_table,
                             &row_key,
                             &desc,
+                            &gsi_shadows,
                             ttl_attr.as_deref(),
                             existing.as_ref(),
                             post_stage.as_ref(),
@@ -3632,14 +4158,15 @@ impl BigtableEngine {
         item: Item,
         stream: Option<&StreamCapture>,
     ) -> Result<String, StorageError> {
-        let (data_table, desc, ttl_attr) = self.table_full_meta_for(key_info).await?;
+        let meta = self.table_full_meta_for(key_info).await?;
         let empty_maps = ExpressionMaps::default();
         let (_, _, txn_id, _) = self
             .commit_fenced_single_item_write(
                 key_info,
-                &data_table,
-                &desc,
-                ttl_attr.as_deref(),
+                &meta.data_table,
+                &meta.desc,
+                &meta.gsi_shadows,
+                meta.ttl_attr.as_deref(),
                 SingleWriteOp::Put { item },
                 None,
                 &empty_maps,
@@ -3656,10 +4183,10 @@ impl BigtableEngine {
         key_info: &TableKeyInfo,
         item: &Item,
     ) -> Result<String, StorageError> {
-        let (data_table, _, _) = self.table_full_meta_for(key_info).await?;
+        let meta = self.table_full_meta_for(key_info).await?;
         let row_key = crate::data::encoding::row_key::encode_key(item, &key_info.key_schema)?;
         let participant = crate::transact::ParticipantRow {
-            data_table,
+            data_table: meta.data_table,
             row_key,
         };
         let coord = crate::transact::TxnCoordinator::new(
@@ -3667,10 +4194,12 @@ impl BigtableEngine {
             Duration::from_secs(self.intent_timeout_secs.max(1)),
         );
         let txn_id = crate::transact::TxnCoordinator::new_single_txn_id();
-        coord
+        let (_, started_at) = coord
             .open(&txn_id, std::slice::from_ref(&participant))
             .await?;
-        let placed = coord.place_intent(&txn_id, &participant).await?;
+        let placed = coord
+            .place_intent(&txn_id, started_at, &participant)
+            .await?;
         if !placed {
             return Err(StorageError::TransactionConflict(
                 "failed to place intent in debug_fenced_put_open_intent_only".to_string(),
@@ -3868,8 +4397,12 @@ impl BigtableEngine {
                     // not even the cleanups, which would remove the index rows
                     // of the image that is still live.
                     let after_ts = state.state_ts_micros.max(state.started_at.unwrap_or(0));
-                    coord.cleaned(txn_id, after_ts).await?;
-                    coord.drop(txn_id).await?;
+                    coord.cleaned(txn_id, after_ts, state.started_at).await?;
+                    if let Some(start) = state.started_at {
+                        coord.drop_matching_start(txn_id, start).await?;
+                    } else {
+                        coord.drop(txn_id).await?;
+                    }
                     return Ok(true);
                 }
                 BaseGuardVerdict::Current | BaseGuardVerdict::Superseded => verdict,
@@ -3895,6 +4428,7 @@ impl BigtableEngine {
                     let applied = coord
                         .apply_fenced_mutation(
                             txn_id,
+                            state.started_at,
                             &m.participant,
                             &m.payload,
                             m.expected_version,
@@ -4075,13 +4609,18 @@ impl BigtableEngine {
         let mut all_intents_cleared = true;
         if let Some(parts) = &state.participants {
             for p in parts {
-                if coord.clear_intent(txn_id, p).await.is_err() {
+                let clear_res = if let Some(start) = state.started_at {
+                    coord.clear_intent_for_incarnation(txn_id, start, p).await
+                } else {
+                    coord.clear_intent_up_to(txn_id, p, after_ts).await
+                };
+                if clear_res.is_err() {
                     all_intents_cleared = false;
                 }
             }
         }
 
-        coord.cleaned(txn_id, after_ts).await?;
+        coord.cleaned(txn_id, after_ts, state.started_at).await?;
         // A side-effect entry has no committer that waits for it.
         let committer_may_wait = finished_row == FinishedRow::KeepForCommitter
             && !is_side_effect_only
@@ -4148,8 +4687,12 @@ impl BigtableEngine {
                 // Serve the authoritative post-image from `__extenddb_txn_log__`
                 // while a `COMMITTED` coordinator's chunks are still settling.
                 for (tid, _) in &snap.intents {
+                    let intent_incarnation = snap.intent_incarnations.get(tid).copied();
                     if let Some(st) = coord.get_state(tid).await?
                         && st.state == "COMMITTED"
+                        && (intent_incarnation.is_none()
+                            || st.started_at.is_none()
+                            || intent_incarnation == st.started_at)
                         && let Some(muts) = &st.mutations
                     {
                         for m in muts {
@@ -4768,13 +5311,15 @@ impl TableEngine for BigtableEngine {
                 .map_err(AdminError::into_storage_error)?;
 
             let mut created_shadows = Vec::new();
+            let mut gsi_shadow_map: BTreeMap<String, String> = BTreeMap::new();
             if let Some(gsis) = &input.global_secondary_indexes {
                 for g in gsis {
-                    let shadow = crate::gsi::shadow_table_id(&data_table, &g.index_name);
+                    let shadow = crate::gsi::new_gsi_shadow_table_id(&data_table, &g.index_name);
                     admin
                         .create_table(&shadow, &families)
                         .await
                         .map_err(AdminError::into_storage_error)?;
+                    gsi_shadow_map.insert(g.index_name.clone(), shadow.clone());
                     created_shadows.push(shadow);
                 }
             }
@@ -4927,10 +5472,17 @@ impl TableEngine for BigtableEngine {
                 crate::streams::put_shard(&self.cat(), shard_meta).await?;
             }
 
+            let published_stream_labels: Vec<serde_json::Value> = description
+                .latest_stream_label
+                .iter()
+                .map(|l| serde_json::Value::String(l.clone()))
+                .collect();
             let mut record = json!({
                 "data_table": data_table,
                 "ttl": {"status": "DISABLED", "enabled": false, "attribute": null, "generation": ""},
+                "published_stream_labels": published_stream_labels,
             });
+            write_gsi_shadow_tables_into_row(&mut record, &gsi_shadow_map);
             insert_table_description_into_row(&mut record, &description)?;
 
             let inserted = self.cat().put_if_absent(&meta_key, &record).await?;
@@ -5006,11 +5558,22 @@ impl TableEngine for BigtableEngine {
             let mut admin = AdminClient::connect(&self.client)
                 .await
                 .map_err(AdminError::into_storage_error)?;
+            let gsi_shadows = parse_gsi_shadow_tables(&row);
+            let mut gsi_tables_to_delete: HashSet<String> = HashSet::new();
             if let Some(gsis) = &description.global_secondary_indexes {
                 for g in gsis {
-                    let shadow = crate::gsi::shadow_table_id(data_table, &g.index_name);
-                    let _ = admin.delete_table(&shadow).await;
+                    gsi_tables_to_delete.insert(Self::gsi_shadow_table_for(
+                        data_table,
+                        &gsi_shadows,
+                        &g.index_name,
+                    ));
                 }
+            }
+            for shadow in gsi_shadows.values() {
+                gsi_tables_to_delete.insert(shadow.clone());
+            }
+            for shadow in &gsi_tables_to_delete {
+                let _ = admin.delete_table(shadow).await;
             }
             if let Some(lsis) = &description.local_secondary_indexes {
                 for l in lsis {
@@ -5142,8 +5705,8 @@ impl TableEngine for BigtableEngine {
             let meta_key = keys::table_meta(&account_id, &input.table_name);
 
             // Shadow tables that this call created for the indexes it adds, as
-            // `(index_name, shadow_table)`.
-            let mut precreated_shadows: Vec<(String, String)> = Vec::new();
+            // `(table_id, index_name, shadow_table)`.
+            let mut precreated_shadows: Vec<(String, String, String)> = Vec::new();
             // Token stamped on the stream shard rows created by this call so
             // cleanup only deletes rows created here.
             let shard_creator = Uuid::new_v4().simple().to_string();
@@ -5152,25 +5715,35 @@ impl TableEngine for BigtableEngine {
             let mut stream_label_floor: Option<String> = None;
             let mut stream_label_collisions = 0usize;
             let mut stream_enable_restarts = 0usize;
+            let mut gsi_shadow_restarts = 0usize;
 
-            let needs_pre_read = input
+            let has_gsi_creates = input
                 .global_secondary_index_updates
                 .as_ref()
-                .is_some_and(|u| u.iter().any(|x| x.create.is_some()))
+                .is_some_and(|u| u.iter().any(|x| x.create.is_some()));
+            let needs_pre_read = has_gsi_creates
                 || input
                     .stream_specification
                     .as_ref()
                     .is_some_and(|s| s.stream_enabled);
 
-            let (data_table, staged_desc, created_gsis, deleted_gsi_names, stream_op) = loop {
+            let (data_table, staged_desc, created_gsis, deleted_gsi_shadows, stream_op) = loop {
+                struct PreReadState {
+                    pre_stream: Option<PrecreatedStream>,
+                    legacy_stream_seed: Vec<String>,
+                }
+
                 enum PreReadOutcome {
-                    Ready(Option<PrecreatedStream>),
+                    Ready(PreReadState),
                     RetryLabel(String),
                 }
 
                 let pre_read = async {
                     if !needs_pre_read {
-                        return Ok::<_, StorageError>(PreReadOutcome::Ready(None));
+                        return Ok::<_, StorageError>(PreReadOutcome::Ready(PreReadState {
+                            pre_stream: None,
+                            legacy_stream_seed: Vec::new(),
+                        }));
                     }
                     let initial_row = self
                         .cat()
@@ -5248,14 +5821,24 @@ impl TableEngine for BigtableEngine {
                                         create.index_name.clone(),
                                     ));
                                 }
-                                let shadow =
-                                    crate::gsi::shadow_table_id(&initial_dt, &create.index_name);
-                                if !precreated_shadows.iter().any(|(_, s)| *s == shadow) {
+                                let already_prepared =
+                                    precreated_shadows.iter().any(|(tid, n, _)| {
+                                        *tid == initial_desc.table_id && *n == create.index_name
+                                    });
+                                if !already_prepared {
+                                    let shadow = crate::gsi::new_gsi_shadow_table_id(
+                                        &initial_dt,
+                                        &create.index_name,
+                                    );
                                     admin
                                         .create_table(&shadow, &families)
                                         .await
                                         .map_err(AdminError::into_storage_error)?;
-                                    precreated_shadows.push((create.index_name.clone(), shadow));
+                                    precreated_shadows.push((
+                                        initial_desc.table_id.clone(),
+                                        create.index_name.clone(),
+                                        shadow,
+                                    ));
                                 }
                             }
                         }
@@ -5276,6 +5859,33 @@ impl TableEngine for BigtableEngine {
                                 spec,
                             )
                     {
+                        let mut legacy_stream_seed = Vec::new();
+                        if initial_row.get("published_stream_labels").is_none()
+                            && let Some(latest_lbl) = initial_desc.latest_stream_label.as_deref()
+                        {
+                            let existing_shards = crate::streams::load_table_shards(
+                                &self.cat(),
+                                &initial_desc.table_id,
+                            )
+                            .await?;
+                            for shard in &existing_shards {
+                                if let Some((
+                                    extenddb_storage::stream_lineage::ShardStream::Labelled {
+                                        label,
+                                        ..
+                                    },
+                                    _,
+                                )) = extenddb_storage::stream_lineage::parse_shard_id(
+                                    &initial_desc.table_id,
+                                    &shard.shard_id,
+                                ) && label.as_str() <= latest_lbl
+                                    && !legacy_stream_seed.iter().any(|l| l == &label)
+                                {
+                                    legacy_stream_seed.push(label);
+                                }
+                            }
+                        }
+
                         let label_floor = [
                             initial_desc.latest_stream_label.as_deref(),
                             stream_label_floor.as_deref(),
@@ -5342,19 +5952,28 @@ impl TableEngine for BigtableEngine {
                             }
                             return Ok(PreReadOutcome::RetryLabel(pre_label));
                         }
-                        return Ok(PreReadOutcome::Ready(Some(PrecreatedStream {
-                            table_id: initial_desc.table_id.clone(),
-                            label: pre_label,
-                            view,
-                            shard_ids: owned_sids,
-                            creator: Some(shard_creator.clone()),
-                        })));
+                        return Ok(PreReadOutcome::Ready(PreReadState {
+                            pre_stream: Some(PrecreatedStream {
+                                table_id: initial_desc.table_id.clone(),
+                                label: pre_label,
+                                view,
+                                shard_ids: owned_sids,
+                                creator: Some(shard_creator.clone()),
+                            }),
+                            legacy_stream_seed,
+                        }));
                     }
-                    Ok(PreReadOutcome::Ready(None))
+                    Ok(PreReadOutcome::Ready(PreReadState {
+                        pre_stream: None,
+                        legacy_stream_seed: Vec::new(),
+                    }))
                 }
                 .await;
 
-                let precreated_stream = match pre_read {
+                let PreReadState {
+                    pre_stream: precreated_stream,
+                    legacy_stream_seed,
+                } = match pre_read {
                     Ok(PreReadOutcome::Ready(p)) => p,
                     Ok(PreReadOutcome::RetryLabel(collided_label)) => {
                         stream_label_collisions += 1;
@@ -5383,6 +6002,8 @@ impl TableEngine for BigtableEngine {
                 let pre_stream_for_cas = precreated_stream
                     .as_ref()
                     .map(|pre| (pre.table_id.clone(), pre.label.clone(), pre.view));
+                let pre_shadows_for_cas = precreated_shadows.clone();
+                let legacy_seed_for_cas = legacy_stream_seed.clone();
                 let attempted_publish = AtomicBool::new(false);
                 let attempted_publish_ref = &attempted_publish;
 
@@ -5441,6 +6062,7 @@ impl TableEngine for BigtableEngine {
                                             Vec::new(),
                                             Vec::new(),
                                             stream_op,
+                                            false,
                                         ),
                                     ));
                                 }
@@ -5488,9 +6110,16 @@ impl TableEngine for BigtableEngine {
                                                     Vec::new(),
                                                     Vec::new(),
                                                     PendingStreamOp::RetryEnable,
+                                                    false,
                                                 ),
                                             ));
                                         };
+                                        let published_labels = add_published_stream_label_to_row(
+                                            &mut row,
+                                            &description,
+                                            &label,
+                                            &legacy_seed_for_cas,
+                                        );
                                         let arn = crate::streams::build_stream_arn(
                                             &region,
                                             &acct_for_cas,
@@ -5505,6 +6134,7 @@ impl TableEngine for BigtableEngine {
                                             label,
                                             view,
                                             label_to_close_prior,
+                                            published_labels,
                                         };
                                     }
                                     extenddb_storage::stream_lineage::StreamChange::Disable => {
@@ -5601,8 +6231,9 @@ impl TableEngine for BigtableEngine {
                         );
                     }
 
-                    let mut created_gsis: Vec<GsiDescription> = Vec::new();
-                    let mut deleted_gsi_names: Vec<String> = Vec::new();
+                    let mut gsi_shadows = parse_gsi_shadow_tables(&row);
+                    let mut created_gsis: Vec<(GsiDescription, String)> = Vec::new();
+                    let mut deleted_gsi_shadows: Vec<(String, String)> = Vec::new();
 
                     if let Some(updates) = &input_for_cas.global_secondary_index_updates {
                         let building: Vec<String> = description
@@ -5684,7 +6315,13 @@ impl TableEngine for BigtableEngine {
                                 if gsis.is_empty() {
                                     description.global_secondary_indexes = None;
                                 }
-                                deleted_gsi_names.push(del.index_name.clone());
+                                let old_shadow = Self::gsi_shadow_table_for(
+                                    &data_table,
+                                    &gsi_shadows,
+                                    &del.index_name,
+                                );
+                                gsi_shadows.remove(&del.index_name);
+                                deleted_gsi_shadows.push((del.index_name.clone(), old_shadow));
                             }
                             if let Some(create) = &upd_action.create {
                                 if create.key_schema.is_empty() {
@@ -5739,6 +6376,28 @@ impl TableEngine for BigtableEngine {
                                         create.index_name.clone(),
                                     ));
                                 }
+                                let Some((_, _, shadow)) =
+                                    pre_shadows_for_cas.iter().find(|(tid, n, _)| {
+                                        *tid == description.table_id && *n == create.index_name
+                                    })
+                                else {
+                                    // The table was recreated under a new `table_id`
+                                    // between pre-read and CAS: restart pre-read so the
+                                    // shadow table for the new table exists before
+                                    // `CREATING` is published.
+                                    return Ok((
+                                        CatalogJsonAction::NoOp,
+                                        (
+                                            data_table,
+                                            description,
+                                            Vec::new(),
+                                            Vec::new(),
+                                            PendingStreamOp::None,
+                                            true,
+                                        ),
+                                    ));
+                                };
+                                let shadow = shadow.clone();
                                 let gsi_desc = GsiDescription {
                                     index_name: create.index_name.clone(),
                                     key_schema: create.key_schema.clone(),
@@ -5775,7 +6434,8 @@ impl TableEngine for BigtableEngine {
                                     .global_secondary_indexes
                                     .get_or_insert_with(Vec::new)
                                     .push(gsi_desc.clone());
-                                created_gsis.push(gsi_desc);
+                                gsi_shadows.insert(create.index_name.clone(), shadow.clone());
+                                created_gsis.push((gsi_desc, shadow));
                             }
                         }
 
@@ -5798,6 +6458,7 @@ impl TableEngine for BigtableEngine {
                         );
                     }
 
+                    write_gsi_shadow_tables_into_row(&mut row, &gsi_shadows);
                     insert_table_description_into_row(&mut row, &description)?;
                     attempted_publish_ref.store(
                         matches!(stream_op, PendingStreamOp::Enable { .. }),
@@ -5809,8 +6470,9 @@ impl TableEngine for BigtableEngine {
                             data_table,
                             description,
                             created_gsis,
-                            deleted_gsi_names,
+                            deleted_gsi_shadows,
                             stream_op,
+                            false,
                         ),
                     ))
                 })
@@ -5842,6 +6504,23 @@ impl TableEngine for BigtableEngine {
                     }
                 };
 
+                if outcome.5 {
+                    if let Some(pre) = &precreated_stream {
+                        self.discard_precreated_stream_shards(&meta_key, pre, false)
+                            .await;
+                    }
+                    gsi_shadow_restarts += 1;
+                    if gsi_shadow_restarts >= STREAM_ENABLE_ATTEMPTS {
+                        self.remove_unpublished_shadows(&meta_key, &precreated_shadows)
+                            .await;
+                        return Err(StorageError::Transient(
+                            "the table was recreated while UpdateTable was preparing a GSI; retry"
+                                .to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+
                 if matches!(outcome.4, PendingStreamOp::RetryEnable) {
                     #[cfg(feature = "test-hooks")]
                     self.stream_enable_retries.fetch_add(1, Ordering::SeqCst);
@@ -5867,7 +6546,7 @@ impl TableEngine for BigtableEngine {
                     self.discard_precreated_stream_shards(&meta_key, pre, false)
                         .await;
                 }
-                break outcome;
+                break (outcome.0, outcome.1, outcome.2, outcome.3, outcome.4);
             };
 
             if matches!(
@@ -5876,6 +6555,18 @@ impl TableEngine for BigtableEngine {
             ) {
                 self.remove_unpublished_shadows(&meta_key, &precreated_shadows)
                     .await;
+            } else if !precreated_shadows.is_empty() {
+                let published_shadows: HashSet<&str> =
+                    created_gsis.iter().map(|(_, s)| s.as_str()).collect();
+                let stale_precreated: Vec<(String, String, String)> = precreated_shadows
+                    .iter()
+                    .filter(|(_, _, s)| !published_shadows.contains(s.as_str()))
+                    .cloned()
+                    .collect();
+                if !stale_precreated.is_empty() {
+                    self.remove_unpublished_shadows(&meta_key, &stale_precreated)
+                        .await;
+                }
             }
 
             self.metadata_cache
@@ -5948,16 +6639,21 @@ impl TableEngine for BigtableEngine {
                     label,
                     view,
                     label_to_close_prior,
+                    published_labels,
                 } => {
                     let _ = self
                         .roll_forward_committed_txns_for_table(&data_table)
                         .await;
                     let existing_shards =
                         crate::streams::load_table_shards(&self.cat(), &table_id).await?;
-                    let lineage_rows: Vec<_> = existing_shards
-                        .iter()
-                        .map(crate::streams::ShardMeta::to_lineage_row)
-                        .collect();
+                    // Only close shards belonging to previously published
+                    // stream labels; never close pre-created shards of a
+                    // concurrent unpublished enable attempt.
+                    let lineage_rows = filter_published_shards(
+                        &table_id,
+                        &existing_shards,
+                        Some(&published_labels),
+                    );
                     let mut older = extenddb_storage::stream_lineage::open_shard_ids_before(
                         &table_id,
                         &label,
@@ -6004,9 +6700,9 @@ impl TableEngine for BigtableEngine {
             if !created_gsis.is_empty() {
                 let base_key_info =
                     table_key_info_from_description(&account_id, &input.table_name, &staged_desc);
-                for created_gsi in &created_gsis {
+                for (created_gsi, created_shadow) in &created_gsis {
                     let _building_guard =
-                        self.register_building_gsi(&staged_desc.table_id, &created_gsi.index_name);
+                        self.register_building_gsi(&staged_desc.table_id, created_shadow);
                     let build_lock =
                         gsi_build_lock_name(&staged_desc.table_id, &created_gsi.index_name);
                     let build_owner = format!("update-table-{}-{}", self.node_id, Uuid::new_v4());
@@ -6041,15 +6737,46 @@ impl TableEngine for BigtableEngine {
                     }
 
                     let backfill_res = async {
+                        // Re-verify under the build lock that this exact
+                        // `(table_id, index_name, shadow_table, schema)`
+                        // incarnation is still `CREATING` before creating or
+                        // reconciling its shadow table.
+                        let still_ours = match self.cat().get(&meta_key).await? {
+                            Some(cur_row) => {
+                                let cur_desc = deserialize_table_description_row(&cur_row)?;
+                                let cur_dt = cur_row
+                                    .get("data_table")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                let cur_shadows = parse_gsi_shadow_tables(&cur_row);
+                                cur_desc.table_id == staged_desc.table_id
+                                    && cur_dt == data_table
+                                    && Self::gsi_shadow_table_for(
+                                        cur_dt,
+                                        &cur_shadows,
+                                        &created_gsi.index_name,
+                                    ) == *created_shadow
+                                    && cur_desc.global_secondary_indexes.as_ref().is_some_and(
+                                        |gsis| {
+                                            gsis.iter().any(|g| {
+                                                g.index_name == created_gsi.index_name
+                                                    && g.index_status == "CREATING"
+                                                    && g.key_schema == created_gsi.key_schema
+                                                    && g.projection == created_gsi.projection
+                                            })
+                                        },
+                                    )
+                            }
+                            None => false,
+                        };
+                        if !still_ours {
+                            return Ok(false);
+                        }
+
                         // Ensure the shadow table exists in case a concurrent
                         // call that lost the race removed it; any write that
                         // missed it in between is covered by the backfill scan.
-                        crate::gsi_worker::ensure_gsi_shadow_table(
-                            self,
-                            &data_table,
-                            &created_gsi.index_name,
-                        )
-                        .await?;
+                        crate::gsi_worker::ensure_gsi_shadow_table(self, created_shadow).await?;
                         self.await_schema_visibility_fence(&data_table, &fence_token)
                             .await?;
                         if fence_token.is_cancelled() {
@@ -6061,6 +6788,7 @@ impl TableEngine for BigtableEngine {
                             self,
                             &base_key_info,
                             &data_table,
+                            created_shadow,
                             created_gsi,
                             &fence_token,
                         )
@@ -6070,7 +6798,7 @@ impl TableEngine for BigtableEngine {
                                 "GSI build lease lost before promotion".into(),
                             ));
                         }
-                        Ok(())
+                        Ok(true)
                     }
                     .await;
 
@@ -6097,94 +6825,239 @@ impl TableEngine for BigtableEngine {
                         continue;
                     }
 
-                    if let Err(e) = backfill_res {
-                        let failed_name = created_gsi.index_name.clone();
-                        // Roll back ONLY because we still hold `build_lock` and the index is
-                        // still `CREATING`; never drop an index when our lease expired or
-                        // `gsi_worker` already promoted it to `ACTIVE` (`#41`).
-                        let removed_creating = self
-                            .cat()
-                            .mutate_json_cas(&meta_key, std::convert::identity, move |existing| {
-                                let Some(mut row) = existing else {
-                                    return Ok((CatalogJsonAction::NoOp, false));
-                                };
-                                let mut desc = deserialize_table_description_row(&row)?;
-                                let mut removed = false;
-                                if let Some(gsis) = desc.global_secondary_indexes.as_mut() {
-                                    let before = gsis.len();
-                                    gsis.retain(|g| {
-                                        !(g.index_name == failed_name
-                                            && g.index_status == "CREATING")
-                                    });
-                                    removed = gsis.len() < before;
-                                    if gsis.is_empty() {
-                                        desc.global_secondary_indexes = None;
-                                    }
-                                }
-                                if !removed {
-                                    return Ok((CatalogJsonAction::NoOp, false));
-                                }
-                                insert_table_description_into_row(&mut row, &desc)?;
-                                Ok((CatalogJsonAction::Put(row), true))
-                            })
-                            .await
-                            .unwrap_or(false);
-
-                        if removed_creating
-                            && let Ok(mut admin) = AdminClient::connect(&self.client).await
-                        {
-                            let shadow =
-                                crate::gsi::shadow_table_id(&data_table, &created_gsi.index_name);
-                            let _ = admin.delete_table(&shadow).await;
-                        }
-                        let _ = self.cat().release_lock(&build_lock, &build_owner).await;
-                        self.metadata_cache
-                            .invalidate(&(account_id, input.table_name))
+                    match backfill_res {
+                        Ok(false) => {
+                            let _ = self.cat().release_lock(&build_lock, &build_owner).await;
+                            self.remove_unpublished_shadows(
+                                &meta_key,
+                                &[(
+                                    staged_desc.table_id.clone(),
+                                    created_gsi.index_name.clone(),
+                                    created_shadow.clone(),
+                                )],
+                            )
                             .await;
-                        return Err(e);
+                            continue;
+                        }
+                        Err(e) => {
+                            // Re-verify live catalog lease ownership right
+                            // before rolling back `CREATING` so a backfill
+                            // failure that happened faster than the lease
+                            // renewal tick cannot drop an index whose lease
+                            // already expired or moved to another worker.
+                            let still_holds_lease = matches!(
+                                self.cat()
+                                    .renew_lock(&build_lock, &build_owner, GSI_BUILD_LEASE)
+                                    .await,
+                                Ok(true)
+                            );
+                            if !still_holds_lease {
+                                tracing::warn!(
+                                    table = %input.table_name,
+                                    index = %created_gsi.index_name,
+                                    error = %e,
+                                    "GSI build lease lost before rollback; leaving CREATING index for gsi_worker"
+                                );
+                                let _ = self.cat().release_lock(&build_lock, &build_owner).await;
+                                continue;
+                            }
+
+                            let failed_name = created_gsi.index_name.clone();
+                            let expected_tid = staged_desc.table_id.clone();
+                            let expected_dt = data_table.clone();
+                            let expected_shadow = created_shadow.clone();
+                            let expected_schema = created_gsi.key_schema.clone();
+                            let expected_projection = created_gsi.projection.clone();
+                            // Roll back ONLY because we still hold `build_lock`
+                            // and this exact `(table_id, index_name, shadow,
+                            // schema)` incarnation is still `CREATING`.
+                            let removed_creating = self
+                                .cat()
+                                .mutate_json_cas(
+                                    &meta_key,
+                                    std::convert::identity,
+                                    move |existing| {
+                                        let Some(mut row) = existing else {
+                                            return Ok((CatalogJsonAction::NoOp, false));
+                                        };
+                                        let mut desc = deserialize_table_description_row(&row)?;
+                                        if desc.table_id != expected_tid {
+                                            return Ok((CatalogJsonAction::NoOp, false));
+                                        }
+                                        let cur_dt = row
+                                            .get("data_table")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("");
+                                        if cur_dt != expected_dt {
+                                            return Ok((CatalogJsonAction::NoOp, false));
+                                        }
+                                        let mut cur_shadows = parse_gsi_shadow_tables(&row);
+                                        if Self::gsi_shadow_table_for(
+                                            cur_dt,
+                                            &cur_shadows,
+                                            &failed_name,
+                                        ) != expected_shadow
+                                        {
+                                            return Ok((CatalogJsonAction::NoOp, false));
+                                        }
+                                        let mut removed = false;
+                                        if let Some(gsis) = desc.global_secondary_indexes.as_mut() {
+                                            let before = gsis.len();
+                                            gsis.retain(|g| {
+                                                !(g.index_name == failed_name
+                                                    && g.index_status == "CREATING"
+                                                    && g.key_schema == expected_schema
+                                                    && g.projection == expected_projection)
+                                            });
+                                            removed = gsis.len() < before;
+                                            if gsis.is_empty() {
+                                                desc.global_secondary_indexes = None;
+                                            }
+                                        }
+                                        if !removed {
+                                            return Ok((CatalogJsonAction::NoOp, false));
+                                        }
+                                        cur_shadows.remove(&failed_name);
+                                        write_gsi_shadow_tables_into_row(&mut row, &cur_shadows);
+                                        insert_table_description_into_row(&mut row, &desc)?;
+                                        Ok((CatalogJsonAction::Put(row), true))
+                                    },
+                                )
+                                .await
+                                .unwrap_or(false);
+
+                            if removed_creating
+                                && let Ok(mut admin) = AdminClient::connect(&self.client).await
+                            {
+                                let _ = admin.delete_table(created_shadow).await;
+                            }
+                            let _ = self.cat().release_lock(&build_lock, &build_owner).await;
+                            self.metadata_cache
+                                .invalidate(&(account_id, input.table_name))
+                                .await;
+                            return Err(e);
+                        }
+                        Ok(true) => {}
+                    }
+
+                    let still_holds_lease = matches!(
+                        self.cat()
+                            .renew_lock(&build_lock, &build_owner, GSI_BUILD_LEASE)
+                            .await,
+                        Ok(true)
+                    );
+                    if !still_holds_lease {
+                        tracing::warn!(
+                            table = %input.table_name,
+                            index = %created_gsi.index_name,
+                            "GSI build lease lost before promotion; leaving CREATING index for gsi_worker"
+                        );
+                        let _ = self.cat().release_lock(&build_lock, &build_owner).await;
+                        continue;
                     }
 
                     let promoted_name = created_gsi.index_name.clone();
+                    let expected_tid = staged_desc.table_id.clone();
+                    let expected_dt = data_table.clone();
+                    let expected_shadow = created_shadow.clone();
+                    let expected_schema = created_gsi.key_schema.clone();
+                    let expected_projection = created_gsi.projection.clone();
                     let promote_res = self
                         .cat()
                         .mutate_json_cas(&meta_key, std::convert::identity, move |existing| {
-                            let mut row = existing.ok_or_else(|| {
-                                StorageError::TableNotFound(promoted_name.clone())
-                            })?;
+                            let Some(mut row) = existing else {
+                                return Ok((
+                                    CatalogJsonAction::NoOp,
+                                    PromoteOutcome::StaleIncarnation,
+                                ));
+                            };
                             let mut desc = deserialize_table_description_row(&row)?;
+                            if desc.table_id != expected_tid {
+                                return Ok((
+                                    CatalogJsonAction::NoOp,
+                                    PromoteOutcome::StaleIncarnation,
+                                ));
+                            }
+                            let cur_dt = row
+                                .get("data_table")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if cur_dt != expected_dt {
+                                return Ok((
+                                    CatalogJsonAction::NoOp,
+                                    PromoteOutcome::StaleIncarnation,
+                                ));
+                            }
+                            let cur_shadows = parse_gsi_shadow_tables(&row);
+                            if Self::gsi_shadow_table_for(cur_dt, &cur_shadows, &promoted_name)
+                                != expected_shadow
+                            {
+                                return Ok((
+                                    CatalogJsonAction::NoOp,
+                                    PromoteOutcome::StaleIncarnation,
+                                ));
+                            }
+                            let mut outcome = PromoteOutcome::StaleIncarnation;
                             if let Some(gsis) = desc.global_secondary_indexes.as_mut() {
                                 for g in gsis.iter_mut() {
-                                    if g.index_name == promoted_name && g.index_status == "CREATING"
+                                    if g.index_name == promoted_name
+                                        && g.key_schema == expected_schema
+                                        && g.projection == expected_projection
                                     {
-                                        g.index_status = "ACTIVE".to_string();
+                                        if g.index_status == "CREATING" {
+                                            g.index_status = "ACTIVE".to_string();
+                                            outcome = PromoteOutcome::Promoted;
+                                        } else {
+                                            outcome = PromoteOutcome::AlreadyActive;
+                                        }
+                                        break;
                                     }
                                 }
                             }
+                            if !matches!(outcome, PromoteOutcome::Promoted) {
+                                return Ok((CatalogJsonAction::NoOp, outcome));
+                            }
                             insert_table_description_into_row(&mut row, &desc)?;
-                            Ok((CatalogJsonAction::Put(row), ()))
+                            Ok((CatalogJsonAction::Put(row), outcome))
                         })
                         .await;
                     let _ = self.cat().release_lock(&build_lock, &build_owner).await;
-                    promote_res?;
+                    if matches!(promote_res?, PromoteOutcome::StaleIncarnation) {
+                        self.remove_unpublished_shadows(
+                            &meta_key,
+                            &[(
+                                staged_desc.table_id.clone(),
+                                created_gsi.index_name.clone(),
+                                created_shadow.clone(),
+                            )],
+                        )
+                        .await;
+                    }
                 }
             }
 
-            if !deleted_gsi_names.is_empty()
+            if !deleted_gsi_shadows.is_empty()
                 && let Ok(mut admin) = AdminClient::connect(&self.client).await
             {
-                let current_desc = self
-                    .cat()
-                    .get(&meta_key)
-                    .await?
-                    .and_then(|r| deserialize_table_description_row(&r).ok());
-                for del_name in &deleted_gsi_names {
-                    let recreated = current_desc
-                        .as_ref()
-                        .and_then(|d| d.global_secondary_indexes.as_ref())
-                        .is_some_and(|gsis| gsis.iter().any(|g| &g.index_name == del_name));
-                    if !recreated {
-                        let shadow = crate::gsi::shadow_table_id(&data_table, del_name);
-                        let _ = admin.delete_table(&shadow).await;
+                let held_shadows: HashSet<String> = match self.cat().get(&meta_key).await? {
+                    Some(row) => {
+                        let gsi_map = parse_gsi_shadow_tables(&row);
+                        let mut set: HashSet<String> = gsi_map.values().cloned().collect();
+                        if let (Some(dt), Ok(desc)) = (
+                            row.get("data_table").and_then(serde_json::Value::as_str),
+                            deserialize_table_description_row(&row),
+                        ) {
+                            for g in desc.global_secondary_indexes.unwrap_or_default() {
+                                set.insert(Self::gsi_shadow_table_for(dt, &gsi_map, &g.index_name));
+                            }
+                        }
+                        set
+                    }
+                    None => HashSet::new(),
+                };
+                for (_del_name, del_shadow) in &deleted_gsi_shadows {
+                    if !held_shadows.contains(del_shadow) {
+                        let _ = admin.delete_table(del_shadow).await;
                     }
                 }
             }
@@ -6193,7 +7066,7 @@ impl TableEngine for BigtableEngine {
                 .invalidate(&(account_id.clone(), input.table_name.clone()))
                 .await;
 
-            if created_gsis.is_empty() && deleted_gsi_names.is_empty() {
+            if created_gsis.is_empty() && deleted_gsi_shadows.is_empty() {
                 Ok(staged_desc)
             } else {
                 self.describe_table(
@@ -6215,7 +7088,9 @@ impl TableEngine for BigtableEngine {
         let account_id = account_id.to_owned();
         let table_name = table_name.to_owned();
         Box::pin(async move {
-            let (_, description, _) = self
+            let TableMeta {
+                desc: description, ..
+            } = self
                 .table_full_meta_for_raw(&account_id, &table_name)
                 .await?;
             Ok(table_key_info_from_description(
@@ -6236,7 +7111,9 @@ impl TableEngine for BigtableEngine {
         let table_name = table_name.to_owned();
         let index_name = index_name.to_owned();
         Box::pin(async move {
-            let (_, description, _) = self
+            let TableMeta {
+                desc: description, ..
+            } = self
                 .table_full_meta_for_raw(&account_id, &table_name)
                 .await?;
             if let Some(gsis) = &description.global_secondary_indexes
@@ -6454,7 +7331,12 @@ impl DataEngine for BigtableEngine {
         let esk = exclusive_start_key.cloned();
         let index_name = index_name.map(str::to_owned);
         Box::pin(async move {
-            let (data_table, desc, _) = self.table_full_meta_for(&key_info).await?;
+            let TableMeta {
+                data_table,
+                desc,
+                gsi_shadows,
+                ..
+            } = self.table_full_meta_for(&key_info).await?;
             let gsis = desc.global_secondary_indexes.clone().unwrap_or_default();
             let lsis = desc.local_secondary_indexes.clone().unwrap_or_default();
             let base_ki = TableKeyInfo {
@@ -6470,7 +7352,7 @@ impl DataEngine for BigtableEngine {
                             return Err(StorageError::IndexNotFound(idx_name));
                         }
                         let shadow_table =
-                            crate::gsi::shadow_table_id(&data_table, &gsi.index_name);
+                            Self::gsi_shadow_table_for(&data_table, &gsi_shadows, &gsi.index_name);
                         let gsi_key_info = TableKeyInfo {
                             table_name: format!("{}__gsi_{}", key_info.table_name, gsi.index_name),
                             account_id: key_info.account_id.clone(),
@@ -6541,7 +7423,12 @@ impl DataEngine for BigtableEngine {
         let esk = exclusive_start_key.cloned();
         let index_name = index_name.map(str::to_owned);
         Box::pin(async move {
-            let (data_table, desc, _) = self.table_full_meta_for(&key_info).await?;
+            let TableMeta {
+                data_table,
+                desc,
+                gsi_shadows,
+                ..
+            } = self.table_full_meta_for(&key_info).await?;
             let base_ki = TableKeyInfo {
                 key_schema: desc.key_schema.clone(),
                 base_key_schema: desc.key_schema.clone(),
@@ -6557,7 +7444,7 @@ impl DataEngine for BigtableEngine {
                             return Err(StorageError::IndexNotFound(idx_name));
                         }
                         let shadow_table =
-                            crate::gsi::shadow_table_id(&data_table, &gsi.index_name);
+                            Self::gsi_shadow_table_for(&data_table, &gsi_shadows, &gsi.index_name);
                         let gsi_key_info = TableKeyInfo {
                             table_name: format!("{}__gsi_{}", key_info.table_name, gsi.index_name),
                             account_id: key_info.account_id.clone(),
@@ -6686,7 +7573,9 @@ impl DataEngine for BigtableEngine {
             let mut any_validation_failed = false;
             let mut resolved_ops = Vec::with_capacity(total_ops);
             for (idx, (key_info, key)) in owned.iter().enumerate() {
-                let (data_table, desc, _) = self.table_full_meta_for(key_info).await?;
+                let TableMeta {
+                    data_table, desc, ..
+                } = self.table_full_meta_for(key_info).await?;
                 match extenddb_core::validation::validate_key_only(
                     key,
                     &desc.key_schema,
@@ -6772,14 +7661,23 @@ impl DataEngine for BigtableEngine {
                     txns_1.insert(tid.clone(), st);
                 }
 
+                let intent_matches_state =
+                    |snap: &RowSnapshot, tid: &str, st: &crate::transact::TxnState| -> bool {
+                        snap.intent_incarnations
+                            .get(tid)
+                            .zip(st.started_at)
+                            .is_none_or(|(&intent_s, state_s)| intent_s == state_s)
+                    };
+
                 let mut torn_unlogged_chunk = false;
                 for ((dt, rk), snap) in &map_1 {
                     if snap.in_progress_chunk {
                         let has_committed_post_image = snap.intents.iter().any(|(tid, _)| {
-                            txns_1
-                                .get(tid)
-                                .and_then(Option::as_ref)
-                                .is_some_and(|st| st.state == "COMMITTED" && st.mutations.is_some())
+                            txns_1.get(tid).and_then(Option::as_ref).is_some_and(|st| {
+                                st.state == "COMMITTED"
+                                    && st.mutations.is_some()
+                                    && intent_matches_state(snap, tid, st)
+                            })
                         });
                         if !has_committed_post_image {
                             let _ = self.resolve_blocking_intents(dt, rk, None).await;
@@ -6800,6 +7698,10 @@ impl DataEngine for BigtableEngine {
                     if let Some(st) = st_opt
                         && st.state == "COMMITTED"
                         && let Some(mutations) = &st.mutations
+                        && map_1.values().any(|snap| {
+                            snap.intents.iter().any(|(t, _)| t == tid)
+                                && intent_matches_state(snap, tid, st)
+                        })
                     {
                         for m in mutations {
                             let target = (
@@ -6807,7 +7709,8 @@ impl DataEngine for BigtableEngine {
                                 m.participant.row_key.clone(),
                             );
                             if let Some(target_snap) = map_1.get(&target)
-                                && !target_snap.intents.iter().any(|(t, _)| t == tid)
+                                && !(target_snap.intents.iter().any(|(t, _)| t == tid)
+                                    && intent_matches_state(target_snap, tid, st))
                                 && m.new_version
                                     .is_some_and(|nv| target_snap.version.unwrap_or(0) < nv)
                             {
@@ -6896,7 +7799,9 @@ impl DataEngine for BigtableEngine {
                         let Some(Some(txn_state)) = txns_1.get(tid) else {
                             continue;
                         };
-                        if txn_state.state != "COMMITTED" {
+                        if txn_state.state != "COMMITTED"
+                            || !intent_matches_state(row_snap, tid, txn_state)
+                        {
                             continue;
                         }
                         if let Some(mutations) = &txn_state.mutations {
@@ -6970,21 +7875,30 @@ impl DataEngine for BigtableEngine {
             let mut meta_read_at = Instant::now();
             let mut pre_resolved = Vec::with_capacity(owned.len());
             for op in owned {
-                let ((data_table, desc, ttl_attr), read_started_at) = self
+                let (
+                    TableMeta {
+                        data_table,
+                        desc,
+                        ttl_attr,
+                        gsi_shadows,
+                        ..
+                    },
+                    read_started_at,
+                ) = self
                     .table_full_meta_with_read_start(
                         &op.key_info.account_id,
                         &op.key_info.table_name,
                     )
                     .await?;
                 meta_read_at = meta_read_at.min(read_started_at);
-                pre_resolved.push((op, data_table, desc, ttl_attr));
+                pre_resolved.push((op, data_table, desc, ttl_attr, gsi_shadows));
             }
 
             {
                 let mut key_reasons: Vec<CancellationReason> =
                     vec![CancellationReason::none(); pre_resolved.len()];
                 let mut any_key_fault = false;
-                for (i, (op, _, desc, _)) in pre_resolved.iter().enumerate() {
+                for (i, (op, _, desc, _, _)) in pre_resolved.iter().enumerate() {
                     if let Err(r) = Self::transact_op_key_checks(op, desc) {
                         any_key_fault = true;
                         key_reasons[i] = r;
@@ -6998,21 +7912,22 @@ impl DataEngine for BigtableEngine {
                 }
             }
 
-            let mut resolved: Vec<(
-                OwnedTxnOp,
-                String,
-                TableDescription,
-                Option<String>,
-                crate::transact::ParticipantRow,
-            )> = Vec::with_capacity(pre_resolved.len());
-            for (op, data_table, desc, ttl_attr) in pre_resolved {
+            let mut resolved: Vec<ResolvedTxnOp> = Vec::with_capacity(pre_resolved.len());
+            for (op, data_table, desc, ttl_attr, gsi_shadows) in pre_resolved {
                 let row_key =
                     crate::data::encoding::row_key::encode_key(op.lookup_key(), &desc.key_schema)?;
                 let participant = crate::transact::ParticipantRow {
                     data_table: data_table.clone(),
                     row_key,
                 };
-                resolved.push((op, data_table, desc, ttl_attr, participant));
+                resolved.push(ResolvedTxnOp {
+                    op,
+                    data_table,
+                    desc,
+                    ttl_attr,
+                    gsi_shadows,
+                    participant,
+                });
             }
 
             let intent_max_age = Duration::from_secs(self.intent_timeout_secs.max(1));
@@ -7030,18 +7945,38 @@ impl DataEngine for BigtableEngine {
                 });
             let coord = crate::transact::TxnCoordinator::new(&self.client, intent_max_age);
             let participants: Vec<crate::transact::ParticipantRow> =
-                resolved.iter().map(|(_, _, _, _, p)| p.clone()).collect();
+                resolved.iter().map(|r| r.participant.clone()).collect();
 
             let mut started_at_micros: i64 = 0;
+            let mut min_started_after: i64 = if token.is_some() {
+                self.token_last_started_at
+                    .get(&txn_id)
+                    .await
+                    .map_or(0, |last| {
+                        last.min(now_millis_micros().saturating_add(5_000_000))
+                    })
+            } else {
+                0
+            };
             let mut leader_opened = false;
             for _open_round in 0..4usize {
                 if let Some((acct, tok, fp)) = &token {
                     self.check_idempotency_record(acct, tok, fp).await?;
                 }
                 let (created, opened_ts) = coord
-                    .open_with_token(&txn_id, &participants, token_meta.as_ref())
+                    .open_with_token_after(
+                        &txn_id,
+                        &participants,
+                        token_meta.as_ref(),
+                        min_started_after,
+                    )
                     .await?;
                 if created {
+                    if token.is_some() {
+                        self.token_last_started_at
+                            .insert(txn_id.clone(), opened_ts)
+                            .await;
+                    }
                     if let Some((acct, tok, fp)) = &token
                         && let Err(idem_err) = self.check_idempotency_record(acct, tok, fp).await
                     {
@@ -7083,6 +8018,23 @@ impl DataEngine for BigtableEngine {
                     match ts.state.as_str() {
                         "COMMITTED" => {
                             if let Err(e) = self.roll_forward_as_peer(&txn_id, &ts).await {
+                                for r in &resolved {
+                                    self.mark_deferred_index_table(&r.data_table);
+                                }
+                                if let Some(parts) = &ts.participants {
+                                    for p in parts {
+                                        self.mark_deferred_index_table(&p.data_table);
+                                    }
+                                }
+                                if let Some(muts) = &ts.mutations {
+                                    for m in muts {
+                                        self.mark_deferred_index_table(
+                                            crate::sweeper::base_table_family_key(
+                                                &m.participant.data_table,
+                                            ),
+                                        );
+                                    }
+                                }
                                 tracing::warn!(
                                     txn_id = %txn_id,
                                     error = %e,
@@ -7101,33 +8053,36 @@ impl DataEngine for BigtableEngine {
                         }
                         "CLEANED" => {
                             let after_ts = ts.state_ts_micros.max(ts.started_at.unwrap_or(0));
-                            if let Some(tm) = &ts.token_meta {
-                                let _ = self
-                                    .persist_idempotency_if_unexpired(
-                                        &tm.account_id,
-                                        &tm.token,
-                                        &tm.fingerprint,
-                                        &txn_id,
-                                        after_ts,
-                                    )
-                                    .await;
+                            let idem_ok = if let Some(tm) = &ts.token_meta {
+                                self.persist_idempotency_if_unexpired(
+                                    &tm.account_id,
+                                    &tm.token,
+                                    &tm.fingerprint,
+                                    &txn_id,
+                                    after_ts,
+                                )
+                                .await
+                                .is_ok()
                             } else {
-                                let _ = self
-                                    .persist_idempotency_if_unexpired(
-                                        acct, tok, fp, &txn_id, after_ts,
-                                    )
-                                    .await;
-                            }
-                            // The request that committed this transaction
-                            // may still be waiting for the answer of its
-                            // commit CAS; a young row is left for it.
-                            match ts.started_at {
-                                Some(s) if self.committer_may_still_wait(s) => {}
-                                Some(s) => {
-                                    let _ = coord.drop_matching_start(&txn_id, s).await;
-                                }
-                                None => {
-                                    let _ = coord.drop(&txn_id).await;
+                                self.persist_idempotency_if_unexpired(
+                                    acct, tok, fp, &txn_id, after_ts,
+                                )
+                                .await
+                                .is_ok()
+                            };
+                            // Only drop the coordinator row once the
+                            // idempotency record is durably persisted (or
+                            // expired), and leave young rows for a committer
+                            // that may still be waiting on its commit CAS.
+                            if idem_ok {
+                                match ts.started_at {
+                                    Some(s) if self.committer_may_still_wait(s) => {}
+                                    Some(s) => {
+                                        let _ = coord.drop_matching_start(&txn_id, s).await;
+                                    }
+                                    None => {
+                                        let _ = coord.drop(&txn_id).await;
+                                    }
                                 }
                             }
                             return Err(StorageError::IdempotentReplay);
@@ -7136,10 +8091,20 @@ impl DataEngine for BigtableEngine {
                             let mut all_cleared = true;
                             if let Some(parts) = &ts.participants {
                                 for p in parts {
-                                    if coord.clear_intent(&txn_id, p).await.is_err() {
+                                    let res = if let Some(s) = ts.started_at {
+                                        coord.clear_intent_for_incarnation(&txn_id, s, p).await
+                                    } else {
+                                        coord
+                                            .clear_intent_up_to(&txn_id, p, ts.state_ts_micros)
+                                            .await
+                                    };
+                                    if res.is_err() {
                                         all_cleared = false;
                                     }
                                 }
+                            }
+                            if let Some(s) = ts.started_at {
+                                min_started_after = min_started_after.max(s);
                             }
                             if all_cleared {
                                 if let Some(s) = ts.started_at {
@@ -7169,11 +8134,16 @@ impl DataEngine for BigtableEngine {
                                     let mut all_cleared = true;
                                     if let Some(parts) = &ts.participants {
                                         for p in parts {
-                                            if coord.clear_intent(&txn_id, p).await.is_err() {
+                                            if coord
+                                                .clear_intent_for_incarnation(&txn_id, start, p)
+                                                .await
+                                                .is_err()
+                                            {
                                                 all_cleared = false;
                                             }
                                         }
                                     }
+                                    min_started_after = min_started_after.max(start);
                                     if all_cleared {
                                         let _ = coord.drop_matching_start(&txn_id, start).await;
                                     }
@@ -7215,7 +8185,7 @@ impl DataEngine for BigtableEngine {
             }
 
             let mut lock_order: Vec<usize> = (0..resolved.len()).collect();
-            lock_order.sort_by(|&a, &b| resolved[a].4.cmp(&resolved[b].4));
+            lock_order.sort_by(|&a, &b| resolved[a].participant.cmp(&resolved[b].participant));
 
             let mut intents_placed: Vec<usize> = Vec::with_capacity(resolved.len());
             let mut txn_attempts = 0usize;
@@ -7227,10 +8197,13 @@ impl DataEngine for BigtableEngine {
                 let mut conflict_orig_idx: Option<usize> = None;
 
                 for &orig_idx in &lock_order {
-                    let participant = &resolved[orig_idx].4;
+                    let participant = &resolved[orig_idx].participant;
                     let mut placed_this = false;
                     for _resolve_try in 0..2u8 {
-                        match coord.place_intent_once(&txn_id, participant).await {
+                        match coord
+                            .place_intent_once(&txn_id, started_at_micros, participant)
+                            .await
+                        {
                             Ok(true) => {
                                 placed_this = true;
                                 break;
@@ -7240,7 +8213,7 @@ impl DataEngine for BigtableEngine {
                                     .resolve_blocking_intents(
                                         &participant.data_table,
                                         &participant.row_key,
-                                        Some(&txn_id),
+                                        Some((&txn_id, started_at_micros)),
                                     )
                                     .await?
                                     != IntentBlockState::Cleared
@@ -7275,7 +8248,13 @@ impl DataEngine for BigtableEngine {
                 };
 
                 for &idx in intents_placed.iter().rev() {
-                    let _ = coord.clear_intent(&txn_id, &resolved[idx].4).await;
+                    let _ = coord
+                        .clear_intent_for_incarnation(
+                            &txn_id,
+                            started_at_micros,
+                            &resolved[idx].participant,
+                        )
+                        .await;
                 }
 
                 txn_attempts += 1;
@@ -7297,10 +8276,10 @@ impl DataEngine for BigtableEngine {
 
             let mut items_read: Vec<Option<Item>> = Vec::with_capacity(resolved.len());
             let mut read_versions: Vec<Option<u64>> = Vec::with_capacity(resolved.len());
-            for (op, data_table, _, _, _) in &resolved {
+            for r in &resolved {
                 let (existing, version) =
-                    match ItemOps::new(&self.client, data_table, self.intent_timeout_secs)
-                        .get_with_version(&op.key_info, op.lookup_key())
+                    match ItemOps::new(&self.client, &r.data_table, self.intent_timeout_secs)
+                        .get_with_version(&r.op.key_info, r.op.lookup_key())
                         .await
                     {
                         Ok(res) => res,
@@ -7324,8 +8303,10 @@ impl DataEngine for BigtableEngine {
             let mut staged_items: Vec<Option<Option<Item>>> = Vec::with_capacity(resolved.len());
             let mut any_failed = false;
 
-            for (idx, (op, _, desc, _, _)) in resolved.iter().enumerate() {
+            for (idx, r) in resolved.iter().enumerate() {
                 use extenddb_core::validation;
+                let op = &r.op;
+                let desc = &r.desc;
 
                 let existing = &items_read[idx];
                 let cond_reason =
@@ -7459,8 +8440,13 @@ impl DataEngine for BigtableEngine {
             let mut txn_mutations = Vec::with_capacity(resolved.len());
             let mut committed_versions: Vec<Option<u64>> = vec![None; resolved.len()];
 
-            for (idx, (op, data_table, desc, ttl_attr, participant)) in resolved.iter().enumerate()
-            {
+            for (idx, r) in resolved.iter().enumerate() {
+                let op = &r.op;
+                let data_table = &r.data_table;
+                let desc = &r.desc;
+                let ttl_attr = &r.ttl_attr;
+                let participant = &r.participant;
+
                 let Some(new_item) = staged_items[idx].clone() else {
                     continue;
                 };
@@ -7470,6 +8456,7 @@ impl DataEngine for BigtableEngine {
                     &op.key_info.key_schema,
                     data_table,
                     desc,
+                    &r.gsi_shadows,
                     existing.as_ref(),
                     new_item.as_ref(),
                 ) {
@@ -7623,8 +8610,8 @@ impl DataEngine for BigtableEngine {
                         crate::transact::AbortOutcome::Committed(st) => st.state_ts_micros,
                         crate::transact::AbortOutcome::Aborted => return Err(e),
                         crate::transact::AbortOutcome::Unknown => {
-                            for (_, data_table, _, _, _) in &resolved {
-                                self.mark_deferred_index_table(data_table);
+                            for r in &resolved {
+                                self.mark_deferred_index_table(&r.data_table);
                             }
                             return Err(e);
                         }
@@ -7649,8 +8636,8 @@ impl DataEngine for BigtableEngine {
             // Commit point has passed: log any post-commit roll_forward failure
             // so `sweeper` finishes it rather than triggering SDK double-retries (`#9`).
             if let Err(e) = self.roll_forward(&txn_id, &committed_state).await {
-                for (_, data_table, _, _, _) in &resolved {
-                    self.mark_deferred_index_table(data_table);
+                for r in &resolved {
+                    self.mark_deferred_index_table(&r.data_table);
                 }
                 tracing::warn!(
                     txn_id = %txn_id,
@@ -7660,18 +8647,17 @@ impl DataEngine for BigtableEngine {
             }
 
             if meta_read_at.elapsed() >= SCHEMA_STALENESS_BUDGET {
-                for (idx, (op, data_table, desc, ttl_attr, participant)) in
-                    resolved.iter().enumerate()
-                {
+                for (idx, r) in resolved.iter().enumerate() {
                     if let (Some(staged_item), Some(cver)) =
                         (staged_items[idx].as_ref(), committed_versions[idx])
                     {
                         self.repair_slow_write_schema_drift(
-                            &op.key_info,
-                            data_table,
-                            &participant.row_key,
-                            desc,
-                            ttl_attr.as_deref(),
+                            &r.op.key_info,
+                            &r.data_table,
+                            &r.participant.row_key,
+                            &r.desc,
+                            &r.gsi_shadows,
+                            r.ttl_attr.as_deref(),
                             items_read[idx].as_ref(),
                             staged_item.as_ref(),
                             cver,
@@ -8021,7 +9007,7 @@ impl StreamEngine for BigtableEngine {
             let target_shard = if shard_id.starts_with("shardId-") {
                 shard_id
             } else {
-                let (_, desc, _) = self
+                let TableMeta { desc, .. } = self
                     .table_full_meta_for_raw(&account_id, &table_name)
                     .await?;
                 let Some((_, sid)) =
@@ -8060,6 +9046,13 @@ impl StreamEngine for BigtableEngine {
                 return Err(extenddb_storage::util::stream_does_not_exist());
             };
             let desc = deserialize_table_description_row(&table_row)?;
+            let published = parse_published_stream_labels(&table_row, &desc);
+            if published
+                .as_ref()
+                .is_some_and(|labels| !labels.contains(&arn_label))
+            {
+                return Err(extenddb_storage::util::stream_does_not_exist());
+            }
 
             let Some(shard_val) = self.cat().get(&keys::stream_shard(&shard_id)).await? else {
                 return Err(extenddb_storage::util::stream_does_not_exist());
@@ -8078,10 +9071,7 @@ impl StreamEngine for BigtableEngine {
                 || async {
                     let all =
                         crate::streams::load_table_shards(&self.cat(), &desc.table_id).await?;
-                    let lineage: Vec<_> = all
-                        .iter()
-                        .map(crate::streams::ShardMeta::to_lineage_row)
-                        .collect();
+                    let lineage = filter_published_shards(&desc.table_id, &all, published.as_ref());
                     Ok::<_, StorageError>(extenddb_storage::stream_lineage::has_labelled_shard(
                         &desc.table_id,
                         &lineage,
@@ -8157,11 +9147,9 @@ impl StreamEngine for BigtableEngine {
                 .await?
                 .ok_or_else(|| extenddb_storage::util::stream_not_found(&arn))?;
             let desc = deserialize_table_description_row(&row)?;
+            let published = parse_published_stream_labels(&row, &desc);
             let shards = crate::streams::load_table_shards(&self.cat(), &desc.table_id).await?;
-            let shard_rows: Vec<_> = shards
-                .iter()
-                .map(crate::streams::ShardMeta::to_lineage_row)
-                .collect();
+            let shard_rows = filter_published_shards(&desc.table_id, &shards, published.as_ref());
             extenddb_storage::stream_lineage::describe_stream(
                 arn,
                 &Self::table_stream_row(&desc),
@@ -8204,8 +9192,13 @@ impl StreamEngine for BigtableEngine {
                 {
                     continue;
                 }
+                let published = parse_published_stream_labels(&value, &desc);
                 let shards = crate::streams::load_table_shards(&self.cat(), &desc.table_id).await?;
-                all_shards.extend(shards.iter().map(crate::streams::ShardMeta::to_lineage_row));
+                all_shards.extend(filter_published_shards(
+                    &desc.table_id,
+                    &shards,
+                    published.as_ref(),
+                ));
                 tables.push(Self::table_stream_row(&desc));
             }
             extenddb_storage::stream_lineage::list_streams(
@@ -8240,7 +9233,11 @@ impl StreamEngine for BigtableEngine {
         let table_name = table_name.to_owned();
         let partition_key = partition_key.to_owned();
         Box::pin(async move {
-            let (_, desc, _) = self
+            let TableMeta {
+                desc,
+                published_stream_labels,
+                ..
+            } = self
                 .table_full_meta_for_raw(&account_id, &table_name)
                 .await
                 .map_err(|e| match e {
@@ -8250,11 +9247,33 @@ impl StreamEngine for BigtableEngine {
                     other => other,
                 })?;
             let shards = crate::streams::load_table_shards(&self.cat(), &desc.table_id).await?;
-            let shard_rows: Vec<_> = shards
-                .iter()
-                .map(crate::streams::ShardMeta::to_lineage_row)
-                .collect();
-            let open = extenddb_storage::stream_lineage::open_shard_ids(&shard_rows);
+            let shard_rows =
+                filter_published_shards(&desc.table_id, &shards, published_stream_labels.as_ref());
+            let mut open = extenddb_storage::stream_lineage::open_shard_ids(&shard_rows);
+            if open.is_empty() {
+                // Re-check uncached catalog metadata once in case a stream was
+                // just enabled within `METADATA_CACHE_TTL`.
+                let fresh = self
+                    .table_full_meta_uncached(&account_id, &table_name)
+                    .await
+                    .map_err(|e| match e {
+                        StorageError::TableNotFound(_) => {
+                            extenddb_storage::util::stream_does_not_exist()
+                        }
+                        other => other,
+                    })?;
+                let fresh_shards = if fresh.desc.table_id == desc.table_id {
+                    shards
+                } else {
+                    crate::streams::load_table_shards(&self.cat(), &fresh.desc.table_id).await?
+                };
+                let fresh_rows = filter_published_shards(
+                    &fresh.desc.table_id,
+                    &fresh_shards,
+                    fresh.published_stream_labels.as_ref(),
+                );
+                open = extenddb_storage::stream_lineage::open_shard_ids(&fresh_rows);
+            }
             if open.is_empty() {
                 return Err(extenddb_storage::util::stream_does_not_exist());
             }
@@ -8292,12 +9311,10 @@ impl StreamEngine for BigtableEngine {
             {
                 Some(row) => {
                     let desc = deserialize_table_description_row(&row)?;
+                    let published = parse_published_stream_labels(&row, &desc);
                     let shards =
                         crate::streams::load_table_shards(&self.cat(), &desc.table_id).await?;
-                    let rows: Vec<_> = shards
-                        .iter()
-                        .map(crate::streams::ShardMeta::to_lineage_row)
-                        .collect();
+                    let rows = filter_published_shards(&desc.table_id, &shards, published.as_ref());
                     (Some(Self::table_stream_row(&desc)), rows)
                 }
                 None => (None, Vec::new()),
@@ -8365,6 +9382,7 @@ async fn apply_ttl_mutation_versioned(
             client,
             account_id,
             table_name,
+            table_id,
             base_row_key,
             old_exp,
             ts_micros,
@@ -8400,7 +9418,7 @@ async fn insert_ttl_index_entry_at(
         "TTL index timestamp must be positive and millisecond-aligned, got {ts_micros}"
     );
     let mut data = client.data();
-    let ttl_key = encode_ttl_key(account_id, table_name, base_row_key, expiry);
+    let ttl_key = encode_ttl_key(account_id, table_name, table_id, base_row_key, expiry);
     let ttl_val = encode_ttl_value(table_id, base_row_key);
     let mut mutations = Vec::with_capacity(2);
     mutations.push(Mutation {
@@ -8438,6 +9456,7 @@ async fn delete_ttl_index_entry_before(
     client: &BigtableClient,
     account_id: &str,
     table_name: &str,
+    table_id: Option<&str>,
     base_row_key: &[u8],
     expiry: i64,
     exclusive_end_ts_micros: i64,
@@ -8447,7 +9466,7 @@ async fn delete_ttl_index_entry_before(
         "TTL index delete bound must be positive and millisecond-aligned, got {exclusive_end_ts_micros}"
     );
     let mut data = client.data();
-    let ttl_key = encode_ttl_key(account_id, table_name, base_row_key, expiry);
+    let ttl_key = encode_ttl_key(account_id, table_name, table_id, base_row_key, expiry);
     let req = MutateRowRequest {
         table_name: client.full_table_name(TTL_INDEX_TABLE),
         app_profile_id: client.app_profile_id.clone().unwrap_or_default(),
@@ -8471,5 +9490,101 @@ fn get_ttl_expiry(item: &Item, attr_name: &str) -> Option<i64> {
     match item.get(attr_name) {
         Some(AttributeValue::N(s)) => parse_ttl_epoch_secs(s),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_pre_cas_budget_enforces_strict_half_grace_cutoff() {
+        let half = PREWRITTEN_RECORD_GRACE / 2;
+        assert!(staged_pre_cas_within_budget(Duration::ZERO));
+        assert!(staged_pre_cas_within_budget(
+            half.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(!staged_pre_cas_within_budget(half));
+        assert!(!staged_pre_cas_within_budget(half + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn published_stream_labels_distinguish_modern_empty_from_legacy() {
+        let desc_no_stream = TableDescription::default();
+        let modern_empty = json!({"published_stream_labels": []});
+        assert_eq!(
+            parse_published_stream_labels(&modern_empty, &desc_no_stream),
+            Some(HashSet::new())
+        );
+
+        let mut desc_legacy = TableDescription {
+            latest_stream_label: Some("2026-01-01T00:00:00.000".to_owned()),
+            ..TableDescription::default()
+        };
+        let legacy_row = json!({});
+        assert_eq!(
+            parse_published_stream_labels(&legacy_row, &desc_legacy),
+            None
+        );
+
+        let modern_row = json!({"published_stream_labels": ["2026-01-01T00:00:00.000"]});
+        let parsed = parse_published_stream_labels(&modern_row, &desc_legacy).unwrap();
+        assert!(parsed.contains("2026-01-01T00:00:00.000"));
+        assert!(!parsed.contains("2026-01-01T00:00:00.001"));
+
+        desc_legacy.latest_stream_label = None;
+        assert_eq!(
+            parse_published_stream_labels(&legacy_row, &desc_legacy),
+            Some(HashSet::new())
+        );
+    }
+
+    #[test]
+    fn filter_published_shards_hides_unpublished_precreated_labels() {
+        let table_id = "11111111-1111-1111-1111-111111111111";
+        let l1 = "2026-01-01T00:00:00.000";
+        let l2 = "2026-01-01T00:00:00.001";
+        let s1 =
+            extenddb_storage::stream_lineage::shard_id(table_id, l1, StreamViewType::NewImage, 0)
+                .unwrap();
+        let s2 =
+            extenddb_storage::stream_lineage::shard_id(table_id, l2, StreamViewType::NewImage, 0)
+                .unwrap();
+        let shards = vec![
+            crate::streams::ShardMeta::new_open(table_id.to_owned(), s1.clone(), None),
+            crate::streams::ShardMeta::new_open(table_id.to_owned(), s2.clone(), None),
+        ];
+
+        let only_l1: HashSet<String> = [l1.to_owned()].into_iter().collect();
+        let visible = filter_published_shards(table_id, &shards, Some(&only_l1));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].shard_id, s1);
+
+        let empty: HashSet<String> = HashSet::new();
+        assert!(filter_published_shards(table_id, &shards, Some(&empty)).is_empty());
+
+        let legacy_all = filter_published_shards(table_id, &shards, None);
+        assert_eq!(legacy_all.len(), 2);
+    }
+
+    #[test]
+    fn gsi_shadow_table_roundtrip_and_legacy_fallback() {
+        let mut row = json!({"data_table": "t0123456789abcdef"});
+        let mut map = BTreeMap::new();
+        map.insert(
+            "idx1".to_owned(),
+            "t0123456789abcdef_g01234567_fedcba9876543210".to_owned(),
+        );
+        write_gsi_shadow_tables_into_row(&mut row, &map);
+        let parsed = parse_gsi_shadow_tables(&row);
+        assert_eq!(parsed, map);
+        assert_eq!(
+            BigtableEngine::gsi_shadow_table_for("t0123456789abcdef", &parsed, "idx1"),
+            "t0123456789abcdef_g01234567_fedcba9876543210"
+        );
+        assert_eq!(
+            BigtableEngine::gsi_shadow_table_for("t0123456789abcdef", &parsed, "legacy_idx"),
+            crate::gsi::shadow_table_id("t0123456789abcdef", "legacy_idx")
+        );
     }
 }

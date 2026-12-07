@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::data::client::{
-    BigtableClient, exact_re2_bytes, is_table_not_found_err, map_bigtable_err,
-    monotonic_timestamp_after_micros, monotonic_timestamp_micros,
+    BigtableClient, exact_re2_bytes, exact_re2_prefix_or_colon_suffix, is_table_not_found_err,
+    map_bigtable_err, monotonic_timestamp_after_micros, monotonic_timestamp_micros,
 };
 use crate::data::item_ops::{
     FAMILY_DATA, QUALIFIER_VERSION, build_version_match_filter, max_mutations_per_rpc,
@@ -354,8 +354,31 @@ impl<'a> TxnCoordinator<'a> {
         participants: &[ParticipantRow],
         token_meta: Option<&TxnTokenMeta>,
     ) -> Result<(bool, i64), StorageError> {
+        self.open_with_token_after(txn_id, participants, token_meta, 0)
+            .await
+    }
+
+    /// Atomically open a `PENDING` coordinator row with `t:started_at` strictly
+    /// greater than `min_started_after_micros` (when positive), ensuring a
+    /// reused deterministic `ClientRequestToken` incarnation gets a distinct
+    /// `started_at` even when reopened within the same millisecond.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if serialization or the `CheckAndMutateRow` RPC fails.
+    pub async fn open_with_token_after(
+        &self,
+        txn_id: &str,
+        participants: &[ParticipantRow],
+        token_meta: Option<&TxnTokenMeta>,
+        min_started_after_micros: i64,
+    ) -> Result<(bool, i64), StorageError> {
         let mut data = self.client.data();
-        let now_micros = monotonic_timestamp_micros();
+        let now_micros = if min_started_after_micros > 0 {
+            monotonic_timestamp_after_micros(min_started_after_micros)
+        } else {
+            monotonic_timestamp_micros()
+        };
         let open_nonce = Uuid::new_v4().simple().to_string();
         let serialized = serde_json::to_vec(participants)
             .map_err(|e| StorageError::Internal(format!("serialize participants: {e}")))?;
@@ -489,8 +512,9 @@ impl<'a> TxnCoordinator<'a> {
         Ok(decode_txn_state_cells(cells))
     }
 
-    /// Single-RPC attempt to place `m:intent:<txn_id>` if and only if NO
-    /// physical `m:intent:*` cell currently exists on `participant`.
+    /// Single-RPC attempt to place `m:intent:<txn_id>` tagged with
+    /// `{txn_id}@{started_at_micros}` if and only if NO physical `m:intent:*`
+    /// cell currently exists on `participant`.
     ///
     /// # Errors
     ///
@@ -498,6 +522,7 @@ impl<'a> TxnCoordinator<'a> {
     pub async fn place_intent_once(
         &self,
         txn_id: &str,
+        started_at_micros: i64,
         participant: &ParticipantRow,
     ) -> Result<bool, StorageError> {
         let mut data = self.client.data();
@@ -514,7 +539,7 @@ impl<'a> TxnCoordinator<'a> {
             false_mutations: vec![Self::set_cell_at(
                 INTENT_FAMILY,
                 &qualifier,
-                txn_id.as_bytes().to_vec(),
+                intent_initial_value(txn_id, Some(started_at_micros)),
                 write_ts,
             )],
             ..CheckAndMutateRowRequest::default()
@@ -528,16 +553,22 @@ impl<'a> TxnCoordinator<'a> {
             return Ok(true);
         }
         // If an idempotent transport retry ran after our own intent was placed,
-        // `predicate_matched` is true because `m:intent:<txn_id>` already exists.
-        self.has_own_intent(txn_id, participant).await
+        // `predicate_matched` is true because our incarnation's intent cell
+        // (`{txn_id}@{started_at_micros}`) already exists. Checking the exact
+        // incarnation prefix ensures a stalled earlier incarnation never
+        // mistakes a newer reused-token incarnation's intent for its own.
+        self.has_own_intent(txn_id, started_at_micros, participant)
+            .await
     }
 
     async fn has_own_intent(
         &self,
         txn_id: &str,
+        started_at_micros: i64,
         participant: &ParticipantRow,
     ) -> Result<bool, StorageError> {
         let qualifier = Self::intent_qualifier(txn_id);
+        let expected_prefix = intent_initial_value(txn_id, Some(started_at_micros));
         let mut data = self.client.data();
         let req = ReadRowsRequest {
             table_name: self.client.full_table_name(&participant.data_table),
@@ -547,25 +578,10 @@ impl<'a> TxnCoordinator<'a> {
                 row_keys: vec![participant.row_key.clone()],
                 row_ranges: vec![],
             }),
-            filter: Some(RowFilter {
-                filter: Some(Filter::Chain(Chain {
-                    filters: vec![
-                        RowFilter {
-                            filter: Some(Filter::FamilyNameRegexFilter(format!(
-                                "^{INTENT_FAMILY}$"
-                            ))),
-                        },
-                        RowFilter {
-                            filter: Some(Filter::ColumnQualifierRegexFilter(exact_re2_bytes(
-                                &qualifier,
-                            ))),
-                        },
-                        RowFilter {
-                            filter: Some(Filter::CellsPerColumnLimitFilter(1)),
-                        },
-                    ],
-                })),
-            }),
+            filter: Some(build_intent_incarnation_match_filter(
+                &qualifier,
+                &expected_prefix,
+            )),
             ..ReadRowsRequest::default()
         };
         let resp = data
@@ -581,6 +597,7 @@ impl<'a> TxnCoordinator<'a> {
     pub async fn place_intent(
         &self,
         txn_id: &str,
+        started_at_micros: i64,
         participant: &ParticipantRow,
     ) -> Result<bool, StorageError> {
         let mut attempts = 0;
@@ -588,7 +605,10 @@ impl<'a> TxnCoordinator<'a> {
         let mut delay = Duration::from_millis(10);
 
         loop {
-            if self.place_intent_once(txn_id, participant).await? {
+            if self
+                .place_intent_once(txn_id, started_at_micros, participant)
+                .await?
+            {
                 return Ok(true);
             }
             attempts += 1;
@@ -935,20 +955,30 @@ impl<'a> TxnCoordinator<'a> {
         }
     }
 
-    /// Mark a `COMMITTED` coordinator `CLEANED` at `ts > after_ts_micros`
-    /// without resurrecting a row that was already dropped.
+    /// Mark a `COMMITTED` coordinator incarnation `CLEANED` at
+    /// `ts > after_ts_micros` without resurrecting a dropped row or clobbering
+    /// a newer reused-token incarnation.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the `CheckAndMutateRow` RPC fails.
-    pub async fn cleaned(&self, txn_id: &str, after_ts_micros: i64) -> Result<(), StorageError> {
+    pub async fn cleaned(
+        &self,
+        txn_id: &str,
+        after_ts_micros: i64,
+        started_at_micros: Option<i64>,
+    ) -> Result<(), StorageError> {
         let mut data = self.client.data();
-        let ts_micros = monotonic_timestamp_after_micros(after_ts_micros);
+        let ts_micros =
+            monotonic_timestamp_after_micros(after_ts_micros.max(started_at_micros.unwrap_or(0)));
         let req = CheckAndMutateRowRequest {
             table_name: self.client.full_table_name(TXN_LOG_TABLE),
             app_profile_id: self.client.app_profile_id.clone().unwrap_or_default(),
             row_key: Self::coordinator_row_key(txn_id).into_bytes(),
-            predicate_filter: Some(build_latest_txn_qualifier_match(b"state", STATE_COMMITTED)),
+            predicate_filter: Some(build_incarnation_predicate(
+                STATE_COMMITTED,
+                started_at_micros,
+            )),
             true_mutations: vec![Self::set_cell_at(
                 TXN_FAMILY,
                 b"state",
@@ -1017,24 +1047,27 @@ impl<'a> TxnCoordinator<'a> {
     }
 
     /// Apply participant mutation in Phase 2 fenced with predicate asserting BOTH:
-    /// 1. Coordinator's own intent `m:intent:<txn_id>` matches the expected stage, AND
+    /// 1. Coordinator's own intent `m:intent:<txn_id>` matches the expected
+    ///    incarnation stage (`{txn_id}@{started_at}` -> `...:attr:<offset>` ->
+    ///    `...:chunk:done`, or legacy untagged stages when `started_at_micros`
+    ///    is `None`), AND
     /// 2. Row's OCC state still matches `(expected_version, row_existed)`.
     ///
     /// When a `Put` exceeds `max_mutations_per_rpc()`, executes progressive
     /// `CheckAndMutateRow` chunks fenced on `rpc_limit`-independent attribute-offset
-    /// markers (`txn_id -> attr:<offset> -> ... -> chunk:done`) and `m:v`,
-    /// advancing `m:v = new_version` only on the final chunk so concurrent
-    /// `roll_forward` callers cooperatively complete remaining attributes without
-    /// premature intent clearing, torn reads, or post-delete zombie cells.
+    /// markers and `m:v`, advancing `m:v = new_version` only on the final chunk so
+    /// concurrent `roll_forward` callers cooperatively complete remaining attributes
+    /// without premature intent clearing, torn reads, or post-delete zombie cells.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if cell encoding or any `CheckAndMutateRow` RPC fails.
     // Justification: fenced Phase 2 apply covers Put, Delete, single-RPC CAS, and progressive multi-chunk attribute-offset CAS in one atomic state machine.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn apply_fenced_mutation(
         &self,
         txn_id: &str,
+        started_at_micros: Option<i64>,
         participant: &ParticipantRow,
         payload: &TxnOpPayload,
         expected_version: Option<u64>,
@@ -1043,6 +1076,7 @@ impl<'a> TxnCoordinator<'a> {
     ) -> Result<bool, StorageError> {
         let ts_micros = version_to_timestamp_micros(new_version);
         let rpc_limit = max_mutations_per_rpc().max(4);
+        let initial_stage = intent_initial_value(txn_id, started_at_micros);
         let mv_mutations = vec![
             Mutation {
                 mutation: Some(mutation::Mutation::SetCell(SetCell {
@@ -1077,6 +1111,7 @@ impl<'a> TxnCoordinator<'a> {
                     row_key: participant.row_key.clone(),
                     predicate_filter: Some(build_fenced_apply_predicate(
                         txn_id,
+                        started_at_micros,
                         expected_version,
                         row_existed,
                     )),
@@ -1119,7 +1154,7 @@ impl<'a> TxnCoordinator<'a> {
                         row_key: participant.row_key.clone(),
                         predicate_filter: Some(build_fenced_stage_predicate(
                             txn_id,
-                            txn_id.as_bytes(),
+                            &initial_stage,
                             expected_version,
                             row_existed,
                             false,
@@ -1146,7 +1181,7 @@ impl<'a> TxnCoordinator<'a> {
                     return Ok(false);
                 };
                 let mut floor_ts = cur_intent_ts;
-                let mut stage = match parse_chunk_stage(txn_id, &cur_stage) {
+                let mut stage = match parse_chunk_stage(txn_id, started_at_micros, &cur_stage) {
                     Some(ChunkStage::Initial) if data_muts.len().saturating_add(3) > rpc_limit => {
                         ChunkStage::Initial
                     }
@@ -1176,10 +1211,10 @@ impl<'a> TxnCoordinator<'a> {
                             });
                             body.extend_from_slice(&data_muts[..take]);
                             (
-                                txn_id.as_bytes().to_vec(),
+                                initial_stage.clone(),
                                 false,
                                 body,
-                                format!("attr:{take}").into_bytes(),
+                                intent_attr_stage_value(txn_id, started_at_micros, take),
                                 ChunkStage::AttrOffset(take),
                             )
                         }
@@ -1190,10 +1225,10 @@ impl<'a> TxnCoordinator<'a> {
                                 body.extend_from_slice(&data_muts[offset..]);
                                 body.extend(mv_mutations.iter().cloned());
                                 (
-                                    format!("attr:{offset}").into_bytes(),
+                                    intent_attr_stage_value(txn_id, started_at_micros, offset),
                                     true,
                                     body,
-                                    b"chunk:done".to_vec(),
+                                    intent_done_stage_value(txn_id, started_at_micros),
                                     ChunkStage::Done,
                                 )
                             } else {
@@ -1201,10 +1236,10 @@ impl<'a> TxnCoordinator<'a> {
                                 let next_off = offset + take;
                                 let body = data_muts[offset..next_off].to_vec();
                                 (
-                                    format!("attr:{offset}").into_bytes(),
+                                    intent_attr_stage_value(txn_id, started_at_micros, offset),
                                     true,
                                     body,
-                                    format!("attr:{next_off}").into_bytes(),
+                                    intent_attr_stage_value(txn_id, started_at_micros, next_off),
                                     ChunkStage::AttrOffset(next_off),
                                 )
                             }
@@ -1267,7 +1302,10 @@ impl<'a> TxnCoordinator<'a> {
                             return Ok(false);
                         };
                         floor_ts = floor_ts.max(fresh_ts);
-                        match (stage, parse_chunk_stage(txn_id, &fresh_stage)) {
+                        match (
+                            stage,
+                            parse_chunk_stage(txn_id, started_at_micros, &fresh_stage),
+                        ) {
                             (_, Some(ChunkStage::Done)) => return Ok(true),
                             (ChunkStage::Initial, Some(ChunkStage::AttrOffset(off)))
                                 if off <= data_muts.len() =>
@@ -1287,37 +1325,49 @@ impl<'a> TxnCoordinator<'a> {
         }
     }
 
-    /// Clear an intent cell unconditionally (used while this incarnation still owns `txn:<id>`).
-    /// Treats `NotFound` on a deleted table as completed so surviving participants'
-    /// intents are never stranded.
+    /// Atomically clear `m:intent:<txn_id>` if and only if its latest cell
+    /// belongs to incarnation `(txn_id, started_at_micros)` (value matches
+    /// `{txn_id}@{started_at_micros}` or `{txn_id}@{started_at_micros}:...`).
+    ///
+    /// Prevents delayed rollback/cleanup of an aborted deterministic
+    /// `ClientRequestToken` incarnation from deleting a newer incarnation's
+    /// live intent. Treats `NotFound` on a deleted table as completed so
+    /// surviving participants' intents are never stranded.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] if `MutateRow` fails with an error other than `NotFound`.
-    pub async fn clear_intent(
+    /// Returns [`StorageError`] if `CheckAndMutateRow` fails with an error other than `NotFound`.
+    pub async fn clear_intent_for_incarnation(
         &self,
         txn_id: &str,
+        started_at_micros: i64,
         participant: &ParticipantRow,
     ) -> Result<(), StorageError> {
         let qualifier = Self::intent_qualifier(txn_id);
+        let expected_prefix = intent_initial_value(txn_id, Some(started_at_micros));
         let mut data = self.client.data();
-        let req = MutateRowRequest {
+        let req = CheckAndMutateRowRequest {
             table_name: self.client.full_table_name(&participant.data_table),
             app_profile_id: self.client.app_profile_id.clone().unwrap_or_default(),
             row_key: participant.row_key.clone(),
-            mutations: vec![Mutation {
+            predicate_filter: Some(build_intent_incarnation_match_filter(
+                &qualifier,
+                &expected_prefix,
+            )),
+            true_mutations: vec![Mutation {
                 mutation: Some(mutation::Mutation::DeleteFromColumn(DeleteFromColumn {
                     family_name: INTENT_FAMILY.to_string(),
                     column_qualifier: qualifier,
                     time_range: None,
                 })),
             }],
-            ..MutateRowRequest::default()
+            false_mutations: vec![],
+            ..CheckAndMutateRowRequest::default()
         };
-        match data.mutate_row(req).await {
+        match data.check_and_mutate_row_idempotent(req).await {
             Ok(_) => Ok(()),
             Err(e) if is_table_not_found_err(&e) => Ok(()),
-            Err(e) => Err(map_bigtable_err("clear_intent", e)),
+            Err(e) => Err(map_bigtable_err("clear_intent_for_incarnation", e)),
         }
     }
 
@@ -1457,20 +1507,75 @@ fn build_latest_txn_qualifier_match(qualifier: &[u8], expected_val: &[u8]) -> Ro
     }
 }
 
-/// Predicate matching iff BOTH `latest(t:state) == "PENDING"` AND
-/// `latest(t:started_at) == started_at_micros`.
-fn build_pending_incarnation_predicate(started_at_micros: i64) -> RowFilter {
-    let state_pending = build_latest_txn_qualifier_match(b"state", STATE_PENDING);
+/// Predicate matching iff `latest(t:state) == expected_state` AND (when
+/// `started_at_micros` is `Some(s)`) `latest(t:started_at) == s`.
+fn build_incarnation_predicate(expected_state: &[u8], started_at_micros: Option<i64>) -> RowFilter {
+    let state_matches = build_latest_txn_qualifier_match(b"state", expected_state);
+    let Some(started_at) = started_at_micros else {
+        return state_matches;
+    };
     let start_matches =
-        build_latest_txn_qualifier_match(b"started_at", started_at_micros.to_string().as_bytes());
+        build_latest_txn_qualifier_match(b"started_at", started_at.to_string().as_bytes());
     RowFilter {
         filter: Some(Filter::Condition(Box::new(Condition {
-            predicate_filter: Some(Box::new(state_pending)),
+            predicate_filter: Some(Box::new(state_matches)),
             true_filter: Some(Box::new(start_matches)),
             false_filter: Some(Box::new(RowFilter {
                 filter: Some(Filter::BlockAllFilter(true)),
             })),
         }))),
+    }
+}
+
+/// Predicate matching iff BOTH `latest(t:state) == "PENDING"` AND
+/// `latest(t:started_at) == started_at_micros`.
+fn build_pending_incarnation_predicate(started_at_micros: i64) -> RowFilter {
+    build_incarnation_predicate(STATE_PENDING, Some(started_at_micros))
+}
+
+fn intent_initial_value(txn_id: &str, started_at_micros: Option<i64>) -> Vec<u8> {
+    match started_at_micros {
+        Some(s) => format!("{txn_id}@{s}").into_bytes(),
+        None => txn_id.as_bytes().to_vec(),
+    }
+}
+
+fn intent_attr_stage_value(txn_id: &str, started_at_micros: Option<i64>, offset: usize) -> Vec<u8> {
+    match started_at_micros {
+        Some(s) => format!("{txn_id}@{s}:attr:{offset}").into_bytes(),
+        None => format!("attr:{offset}").into_bytes(),
+    }
+}
+
+fn intent_done_stage_value(txn_id: &str, started_at_micros: Option<i64>) -> Vec<u8> {
+    match started_at_micros {
+        Some(s) => format!("{txn_id}@{s}:chunk:done").into_bytes(),
+        None => b"chunk:done".to_vec(),
+    }
+}
+
+fn build_intent_incarnation_match_filter(qualifier: &[u8], expected_prefix: &[u8]) -> RowFilter {
+    RowFilter {
+        filter: Some(Filter::Chain(Chain {
+            filters: vec![
+                RowFilter {
+                    filter: Some(Filter::FamilyNameRegexFilter(format!("^{INTENT_FAMILY}$"))),
+                },
+                RowFilter {
+                    filter: Some(Filter::ColumnQualifierRegexFilter(exact_re2_bytes(
+                        qualifier,
+                    ))),
+                },
+                RowFilter {
+                    filter: Some(Filter::CellsPerColumnLimitFilter(1)),
+                },
+                RowFilter {
+                    filter: Some(Filter::ValueRegexFilter(exact_re2_prefix_or_colon_suffix(
+                        expected_prefix,
+                    ))),
+                },
+            ],
+        })),
     }
 }
 
@@ -1481,7 +1586,24 @@ enum ChunkStage {
     Done,
 }
 
-fn parse_chunk_stage(txn_id: &str, raw: &[u8]) -> Option<ChunkStage> {
+fn parse_chunk_stage(
+    txn_id: &str,
+    started_at_micros: Option<i64>,
+    raw: &[u8],
+) -> Option<ChunkStage> {
+    if let Some(s) = started_at_micros {
+        let prefix = format!("{txn_id}@{s}");
+        if raw == prefix.as_bytes() {
+            return Some(ChunkStage::Initial);
+        }
+        let suffix = raw.strip_prefix(prefix.as_bytes())?;
+        if suffix == b":chunk:done" {
+            return Some(ChunkStage::Done);
+        }
+        let rest = suffix.strip_prefix(b":attr:")?;
+        let offset = std::str::from_utf8(rest).ok()?.parse::<usize>().ok()?;
+        return Some(ChunkStage::AttrOffset(offset));
+    }
     if raw == txn_id.as_bytes() {
         return Some(ChunkStage::Initial);
     }
@@ -1639,14 +1761,26 @@ fn build_fenced_stage_predicate(
     )
 }
 
-/// Predicate matching iff `m:intent:<txn_id>` is present AND the row's OCC
-/// state matches `(expected_version, row_existed)`, using a single flat outer
-/// `Filter::Condition` (zero nested `Condition`s).
+/// Predicate matching iff `m:intent:<txn_id>` is present (and matches
+/// `{txn_id}@{started_at_micros}` when `started_at_micros` is `Some`) AND the
+/// row's OCC state matches `(expected_version, row_existed)`, using a single
+/// flat outer `Filter::Condition` (zero nested `Condition`s).
 fn build_fenced_apply_predicate(
     txn_id: &str,
+    started_at_micros: Option<i64>,
     expected_version: Option<u64>,
     row_existed: bool,
 ) -> RowFilter {
+    if let Some(started_at) = started_at_micros {
+        let expected_val = intent_initial_value(txn_id, Some(started_at));
+        return build_fenced_stage_predicate(
+            txn_id,
+            &expected_val,
+            expected_version,
+            row_existed,
+            false,
+        );
+    }
     let qualifier = TxnCoordinator::intent_qualifier(txn_id);
     let intent_limit1 = RowFilter {
         filter: Some(Filter::Chain(Chain {
@@ -1948,6 +2082,11 @@ mod tests {
             &build_pending_incarnation_predicate(1_700_000_000_000),
             false,
         );
+        assert_no_nested_condition(
+            &build_incarnation_predicate(STATE_COMMITTED, Some(1_700_000_000_000)),
+            false,
+        );
+        assert_no_nested_condition(&build_incarnation_predicate(STATE_COMMITTED, None), false);
         assert_no_nested_condition(&build_txn_log_state_filter(b"PENDING"), false);
         assert_no_nested_condition(&build_txn_log_state_filter(b"COMMITTED"), false);
         for (expected, existed) in [
@@ -1956,19 +2095,21 @@ mod tests {
             (None, false),
             (None, true),
         ] {
-            let pred = build_fenced_apply_predicate("txn-abc.123", expected, existed);
-            assert_no_nested_condition(&pred, false);
-            if let Some(Filter::Condition(cond)) = pred.filter {
-                assert!(cond.predicate_filter.is_some());
-                assert!(cond.true_filter.is_some());
-                assert!(cond.false_filter.is_some());
-            } else {
-                panic!("expected outer Filter::Condition");
+            for started in [None, Some(1_700_000_000_000)] {
+                let pred = build_fenced_apply_predicate("txn-abc.123", started, expected, existed);
+                assert_no_nested_condition(&pred, false);
+                if let Some(Filter::Condition(cond)) = pred.filter {
+                    assert!(cond.predicate_filter.is_some());
+                    assert!(cond.true_filter.is_some());
+                    assert!(cond.false_filter.is_some());
+                } else {
+                    panic!("expected outer Filter::Condition");
+                }
             }
             for is_cont in [false, true] {
                 let spred = build_fenced_stage_predicate(
                     "txn-abc.123",
-                    b"attr:4",
+                    b"txn-abc.123@1700000000000:attr:4",
                     expected,
                     existed,
                     is_cont,
@@ -1977,17 +2118,84 @@ mod tests {
             }
         }
         assert_eq!(
-            parse_chunk_stage("txn-1", b"txn-1"),
+            parse_chunk_stage("txn-1", None, b"txn-1"),
             Some(ChunkStage::Initial)
         );
         assert_eq!(
-            parse_chunk_stage("txn-1", b"attr:42"),
+            parse_chunk_stage("txn-1", None, b"attr:42"),
             Some(ChunkStage::AttrOffset(42))
         );
         assert_eq!(
-            parse_chunk_stage("txn-1", b"chunk:done"),
+            parse_chunk_stage("txn-1", None, b"chunk:done"),
             Some(ChunkStage::Done)
         );
-        assert_eq!(parse_chunk_stage("txn-1", b"other"), None);
+        assert_eq!(parse_chunk_stage("txn-1", None, b"other"), None);
+
+        // Incarnation-tagged chunk stages match only their exact started_at.
+        let s1 = 1_700_000_000_000i64;
+        let s2 = 1_700_000_001_000i64;
+        assert_eq!(
+            parse_chunk_stage("txn-1", Some(s1), b"txn-1@1700000000000"),
+            Some(ChunkStage::Initial)
+        );
+        assert_eq!(
+            parse_chunk_stage("txn-1", Some(s1), b"txn-1@1700000000000:attr:42"),
+            Some(ChunkStage::AttrOffset(42))
+        );
+        assert_eq!(
+            parse_chunk_stage("txn-1", Some(s1), b"txn-1@1700000000000:chunk:done"),
+            Some(ChunkStage::Done)
+        );
+        assert_eq!(
+            parse_chunk_stage("txn-1", Some(s1), b"txn-1@1700000001000"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_stage("txn-1", Some(s1), b"txn-1@1700000001000:attr:42"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_stage("txn-1", Some(s2), b"txn-1@1700000000000:chunk:done"),
+            None
+        );
+        assert_eq!(parse_chunk_stage("txn-1", Some(s1), b"txn-1"), None);
+        assert_eq!(
+            crate::data::item_ops::parse_intent_incarnation("txn-1", b"txn-1@1700000000000"),
+            Some(s1)
+        );
+        assert_eq!(
+            crate::data::item_ops::parse_intent_incarnation(
+                "txn-1",
+                b"txn-1@1700000000000:attr:12"
+            ),
+            Some(s1)
+        );
+        assert_eq!(
+            crate::data::item_ops::parse_intent_incarnation(
+                "txn-1",
+                b"txn-1@1700000000000:chunk:done"
+            ),
+            Some(s1)
+        );
+        assert_eq!(
+            crate::data::item_ops::parse_intent_incarnation("txn-1", b"txn-1"),
+            None
+        );
+        assert!(crate::data::item_ops::is_in_progress_intent_chunk(
+            b"attr:4"
+        ));
+        assert!(crate::data::item_ops::is_in_progress_intent_chunk(
+            b"txn-1@1700000000000:attr:4"
+        ));
+        assert!(!crate::data::item_ops::is_in_progress_intent_chunk(
+            b"txn-1@1700000000000"
+        ));
+        assert!(!crate::data::item_ops::is_in_progress_intent_chunk(
+            b"txn-1@1700000000000:chunk:done"
+        ));
+        assert_eq!(
+            exact_re2_prefix_or_colon_suffix(b"txn.1@1700000000000"),
+            b"^txn\\.1@1700000000000(:.*)?$"
+        );
     }
 }
