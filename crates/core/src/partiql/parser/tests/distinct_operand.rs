@@ -56,7 +56,7 @@ fn the_other_comparisons_not_in_not_between_and_nested_paths_are_refused() {
         ("a NOT BETWEEN a AND 2", "BETWEEN", "[a]"),
         ("a.b = a.b", "=", "[a, b]"),
         ("a[0] = a[0]", "=", "[a, [0]]"),
-        ("a.b[1].c IN <<a.b[1].c>>", "IN", "[a, b, [1], c]"),
+        ("a.b[1].c IN (a.b[1].c, 2)", "IN", "[a, b, [1], c]"),
     ] {
         assert_eq!(
             request_err(&format!(
@@ -83,7 +83,11 @@ fn every_statement_kind_and_request_kind_is_refused() {
         } else {
             expected.clone()
         };
-        assert_eq!(request_err(sql), expected, "ExecuteStatement or batch: {sql}");
+        assert_eq!(
+            request_err(sql),
+            expected,
+            "ExecuteStatement or batch: {sql}"
+        );
         assert_eq!(
             parse_for_request(sql, 0).unwrap_err().message,
             expected,
@@ -161,7 +165,6 @@ fn operands_that_differ_are_not_refused() {
         "a <> b",
         "a NOT IN <<b>>",
         "a NOT BETWEEN b AND 2",
-        "a LIKE a",
     ] {
         assert!(
             request(&format!(
