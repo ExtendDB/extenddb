@@ -110,9 +110,7 @@ fn batch_count_refusals_name_each_path() {
     const LE100: &str = "less than or equal to 100";
     const GE1: &str = "greater than or equal to 1";
     let at = |path: &str, bound: &str| {
-        format!(
-            "Value at '{path}' failed to satisfy constraint: Member must have length {bound}"
-        )
+        format!("Value at '{path}' failed to satisfy constraint: Member must have length {bound}")
     };
     let g = |t: &str, bound: &str| at(&format!("RequestItems.{t}.member.Keys"), bound);
     let one = |c: String| format!("1 validation error detected: {c}");
@@ -376,8 +374,7 @@ fn batch_get_tables_without_keys() {
         )
     };
     let one = |c: String| format!("1 validation error detected: {c}");
-    let two =
-        |a: &str, b: &str| format!("2 validation errors detected: {}; {}", null(a), null(b));
+    let two = |a: &str, b: &str| format!("2 validation errors detected: {}; {}", null(a), null(b));
     let get = |items: Value| json!({ "RequestItems": items });
     let keys = || json!({"Keys": [{"pk": {"S": "a"}}]});
     let n_keys = |n: usize| json!({"Keys": vec![json!({"pk": {"S": "a"}}); n]});
