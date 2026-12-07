@@ -5,12 +5,12 @@
 //! and over the 1024 characters of the `TableName` member.
 //!
 //! Each row is the service's answer, measured on 2026-11-13, 2026-11-14,
-//! 2026-11-18 and 2026-12-03, except that a `RequestItems` row renders the
-//! key alone where the service quotes its rendering of the whole map, and the
-//! `BatchGetItem` row of two keys over 1024 characters lists them sorted,
-//! where the service listed them in either order. The context's catalog is
-//! an empty in-memory database, so a request that reached a table lookup
-//! would get none of these answers.
+//! 2026-11-18, 2026-12-03 and 2026-12-07, except that a `RequestItems` row
+//! renders the key alone where the service quotes its rendering of the whole
+//! map, and the `BatchGetItem` row of two keys over 1024 characters lists
+//! them sorted, where the service listed them in either order. The context's
+//! catalog is an empty in-memory database, so a request that reached a table
+//! lookup would get none of these answers.
 
 use std::sync::Arc;
 
@@ -61,7 +61,10 @@ fn member(locations: &[&str], clause: &str) -> Option<String> {
 
 /// The rows of the order of the name checks (measured 2026-12-03): a name of
 /// a bad length is answered ahead of the faults that follow it in each row,
-/// and a 37-character `ClientRequestToken` ahead of the name.
+/// and a 37-character `ClientRequestToken` ahead of the name. The four rows
+/// of an action with no operation were measured on 2026-12-07: it comes
+/// after a name over 1024 characters and ahead of the name of 2 characters
+/// and of an action with two members, in any place of the list.
 fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
     let x65536 = "x".repeat(65536);
     let token = "t".repeat(37);
@@ -73,7 +76,34 @@ fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
     let ab_key = one("ab", "requestItems", MAP_KEYS);
     let twi = |items: Value| json!({ "TransactItems": items });
     let bwi = |requests: Value| json!({ "RequestItems": { "ab": requests } });
+    let put = |t: &str| json!({ "Put": { "TableName": t, "Item": key("a") } });
+    let no_operation = one(
+        "",
+        "transactItems",
+        "TransactWriteRequest should contain Delete or Put or Update or ConditionCheck",
+    );
     vec![
+        (
+            "TransactWriteItems",
+            twi(json!([{}, put("ab")])),
+            no_operation.clone(),
+        ),
+        (
+            "TransactWriteItems",
+            twi(json!([put("ab"), {}])),
+            no_operation.clone(),
+        ),
+        (
+            "TransactWriteItems",
+            twi(json!([{ "Put": { "TableName": "abc", "Item": key("a") },
+                "Delete": { "TableName": "abc", "Key": key("a") } }, {}])),
+            no_operation,
+        ),
+        (
+            "TransactWriteItems",
+            twi(json!([{}, put(&"a".repeat(1025))])),
+            member(&["TransactItems.1.member.Put.TableName"], LEN1024),
+        ),
         (
             "TransactWriteItems",
             twi(json!([{ "Put": { "TableName": "ab",

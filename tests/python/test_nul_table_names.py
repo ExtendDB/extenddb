@@ -534,6 +534,16 @@ LENGTH_ROWS = [
         "Member must have length less than or equal to 36",
         id="TransactWriteItems-token-before-short",
     ),
+    # Measured on 2026-12-07: an action with no operation comes ahead of the
+    # name of a bad length.
+    pytest.param(
+        lambda c, t: c.transact_write_items(
+            TransactItems=[{}, {"Put": {"TableName": "ab", "Item": _pk("a")}}]
+        ),
+        _one("", "transactItems",
+             "TransactWriteRequest should contain Delete or Put or Update or ConditionCheck"),
+        id="TransactWriteItems-no-operation-before-short",
+    ),
     pytest.param(
         lambda c, t: c.batch_write_item(
             RequestItems={"ab": [{"PutRequest": {"Item": {**_pk("a"), X65536: {"S": "v"}}}}]}

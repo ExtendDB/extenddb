@@ -224,21 +224,30 @@ pub fn check_transact_member_bound<'a>(
     Err(member_error(over))
 }
 
+/// The clause of a `TransactItems` action that holds no operation, which the
+/// service reports at `transactItems` with an empty value (measured
+/// 2026-12-07).
+const NO_OPERATION: &str =
+    "TransactWriteRequest should contain Delete or Put or Update or ConditionCheck";
+
 /// The table names of a bad length in the actions of a `TransactWriteItems`
 /// request: the names over 1024 characters (see
-/// [`check_transact_member_bound`]), or else every action's fault of the
-/// deployment's bounds in one message, in action order (measured
+/// [`check_transact_member_bound`]), then an action with no operation in any
+/// place of the list (measured 2026-12-07), or else every action's fault of
+/// the deployment's bounds in one message, in action order (measured
 /// 2026-11-18). An empty name and a table ARN are left to the code after
 /// this.
 ///
 /// # Errors
 ///
-/// `ValidationException` listing each such name.
+/// `ValidationException` listing each such name, or the service's sentence
+/// for an action with no operation.
 pub fn validate_transact_write_names(
     items: &[TransactWriteItem],
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
     let mut names: Vec<(usize, &str, &str)> = Vec::new();
+    let mut no_operation = false;
     for (i, item) in items.iter().enumerate() {
         let members = [
             (
@@ -249,6 +258,7 @@ pub fn validate_transact_write_names(
             ("Delete", item.delete.as_ref().map(|o| &o.table_name)),
             ("Update", item.update.as_ref().map(|o| &o.table_name)),
         ];
+        no_operation |= members.iter().all(|(_, name)| name.is_none());
         for (member, name) in members {
             if let Some(name) = name.filter(|n| !n.is_empty() && !n.starts_with("arn:")) {
                 names.push((i, member, name));
@@ -256,6 +266,13 @@ pub fn validate_transact_write_names(
         }
     }
     check_transact_member_bound(names.iter().copied(), limits.max_table_name_length)?;
+    if no_operation {
+        return Err(DynamoDbError::ValidationException(validation_error(
+            "",
+            "transactItems",
+            NO_OPERATION,
+        )));
+    }
     let bounds = table_name_bounds(limits);
     let located: Vec<(&str, String, &str)> = names
         .iter()

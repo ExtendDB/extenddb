@@ -86,13 +86,15 @@ pub async fn handle_transact_write_items(
 
     // A table name of a bad length comes ahead of an action with two members,
     // an attribute name over the size limit and an `ExpressionAttributeNames`
-    // value over it (measured 2026-12-03).
+    // value over it (measured 2026-12-03). The same call refuses an action
+    // with no operation, after a name over 1024 characters and ahead of the
+    // other name faults (measured 2026-12-07).
     extenddb_core::validation::table_name_length::validate_transact_write_names(
         &input.transact_items,
         &ctx.limits,
     )?;
 
-    // Validate each item has exactly one operation
+    // An action with two or more operations.
     for (i, twi) in input.transact_items.iter().enumerate() {
         let count = [
             twi.condition_check.is_some(),
@@ -103,7 +105,7 @@ pub async fn handle_transact_write_items(
         .iter()
         .filter(|&&b| b)
         .count();
-        if count != 1 {
+        if count > 1 {
             return Err(DynamoDbError::ValidationException(format!(
                 "TransactItems[{i}] must contain exactly one of ConditionCheck, Put, Delete, or Update"
             )));
