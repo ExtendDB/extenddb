@@ -47,6 +47,9 @@ mod tests {
             .create_keyspace(test_keyspace)
             .await
             .expect("Failed to create keyspace");
+        extenddb_storage_cassandra::migrations::wait_for_schema_agreement(engine.session())
+            .await
+            .expect("wait for schema agreement");
 
         println!("✓ Created keyspace: {}", test_keyspace);
 
