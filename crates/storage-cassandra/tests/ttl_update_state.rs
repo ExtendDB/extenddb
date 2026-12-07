@@ -6,7 +6,8 @@
 //! the state again and answers as if the request had arrived second.
 //!
 //! Requires Cassandra at the contact point in
-//! `EXTENDDB_TEST_CASSANDRA_CONTACT_POINT` (default 127.0.0.1:9042).
+//! `EXTENDDB_TEST_CASSANDRA_CONTACT_POINT` (default 127.0.0.1:9042). Skipped
+//! without a node unless `EXTENDDB_TEST_CASSANDRA=required`.
 
 #[path = "common/mod.rs"]
 mod helpers;
@@ -27,6 +28,9 @@ async fn activate_tables(engine: &extenddb_storage_cassandra::CassandraEngine) {
 
 #[tokio::test]
 async fn a_second_enable_or_disable_is_refused_as_a_state_change() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
     let engine = setup_engine().await;
     let table = crate::helpers::TestTable::new(&engine, "TtlUpdateState", false).await;
     activate_tables(&engine).await;
