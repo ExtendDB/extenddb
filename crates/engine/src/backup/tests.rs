@@ -4849,10 +4849,29 @@ fn throughput_override_under_pay_per_request_is_refused() {
 }
 
 #[test]
-fn invalid_provisioned_throughput_override_matches_create_table() {
-    let expected = "One or more parameter values were invalid: ReadCapacityUnits and \
-                    WriteCapacityUnits must both be greater than or equal to 1 for table";
-    for (read, write) in [(0, 5), (5, 0), (-1, 5), (5, -1)] {
+fn invalid_provisioned_throughput_override_names_the_override_member() {
+    // DynamoDB's answers, us-east-1, 2026-12-02, each request sent twice,
+    // with a BackupArn that does not exist.
+    for (read, write, expected) in [
+        // RVL8RFABG2FJG4S65OFFT0KSOVVV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            0,
+            5,
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+        // 0NHRH9U4POCH9F5HEL5K0LO74FVV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            5,
+            0,
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+        // F061E1DJNMH92C1I38DPHL0FM3VV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            0,
+            0,
+            "2 validation errors detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+    ] {
         let overrides = parse_restore_table_overrides(&json!({
             "BillingModeOverride": "PROVISIONED",
             "ProvisionedThroughputOverride": { "ReadCapacityUnits": read, "WriteCapacityUnits": write },
@@ -4956,6 +4975,64 @@ async fn a_malformed_index_override_is_refused_before_any_storage_read() {
         "{err:?}"
     );
     assert_eq!(fake.source_reads(), 0);
+}
+
+/// An index override's `IndexName` is checked at the entry's member path
+/// after the `BackupArn` account and the `TargetTableName`, and before the
+/// backup is read. The answers are DynamoDB's for a backup that does not
+/// exist (measured in us-east-1 on 18 and 20 Nov 2026), except the text for
+/// the target name, which is CreateTable's.
+#[tokio::test]
+async fn an_index_override_name_is_checked_before_the_backup_is_read() {
+    let short = "Member must have length greater than or equal to 3";
+    let long = "Member must have length less than or equal to 255";
+    let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+    let target_ab = validation_message(
+        extenddb_core::validation::validate_table_name("ab", &LimitsConfig::default()).unwrap_err(),
+    );
+    let (emoji, x256): (&str, &str) = ("\u{1F600}\u{1F600}", &"x".repeat(256));
+    for (field, mut entry) in [
+        ("GlobalSecondaryIndexOverride", gsi_entry(None)),
+        ("LocalSecondaryIndexOverride", lsi_entry()),
+    ] {
+        let member = format!("{}{}", field[..1].to_lowercase(), &field[1..]);
+        let at = |name: &str, c: &str| {
+            format!(
+                "Value '{name}' at '{member}.1.member.indexName' failed to satisfy constraint: {c}"
+            )
+        };
+        let one = |name: &str, c: &str| format!("1 validation error detected: {}", at(name, c));
+        let both = format!(
+            "2 validation errors detected: {}; {}",
+            at(emoji, short),
+            at(emoji, pattern)
+        );
+        let (valid, denied) = ("ValidationException", "AccessDeniedException");
+        let (own, other, to) = (ACCOUNT, "111111111111", "MusicRestored");
+        // (IndexName, TargetTableName, account of the BackupArn, answer)
+        for (name, target, account, answer) in [
+            ("ab", to, own, (valid, one("ab", short))),
+            (emoji, to, own, (valid, both)),
+            ("g i", to, own, (valid, one("g i", pattern))),
+            (x256, to, own, (valid, one(x256, long))),
+            ("g i", to, other, (denied, "Access is denied".to_owned())),
+            ("g i", "ab", own, (valid, target_ab.clone())),
+        ] {
+            entry["IndexName"] = json!(name);
+            let fake = Arc::new(Fake::default());
+            let body = restore_body(json!({
+                "TargetTableName": target, "BackupArn": arn(account), field: [entry.clone()],
+            }));
+            let got = match restore(&fake, body).await.unwrap_err() {
+                DynamoDbError::ValidationException(m) => (valid, m),
+                DynamoDbError::AccessDeniedException(m) => (denied, m),
+                other => panic!("{field} {name}: {other:?}"),
+            };
+            assert_eq!(got, answer, "{field} {name} {target}");
+            assert_eq!(fake.source_reads(), 0, "{field} {name}");
+            assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
+        }
+    }
 }
 
 /// The backup's GSI and LSI as a client would send them back: the shape
@@ -5452,7 +5529,11 @@ async fn index_overrides_the_service_refuses_are_refused() {
         (
             "{0, 0}",
             json!({ "GlobalSecondaryIndexOverride": [gsi_entry(Some((0, 0)))] }),
-            "ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to 1",
+            // DynamoDB names `globalSecondaryIndexOverride.1.member...` and
+            // answers before it reads the backup (#1097). ExtendDB checks the
+            // index throughput on the restored definition, so only the
+            // constraint is pinned here.
+            "failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
         (
             "an index on-demand throughput on a PROVISIONED restore",

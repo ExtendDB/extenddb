@@ -22,9 +22,9 @@ use extenddb_core::backup_format::{BackupArn, check_store_prefix_table_name, is_
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BackupDescription, BillingMode, CreateTableInput, GlobalSecondaryIndexInfo,
-    LocalSecondaryIndexInfo, ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails,
-    SseDescription, StreamSpecification, TableDescription, TableStatus,
+    BackupDescription, BillingMode, GlobalSecondaryIndexInfo, LocalSecondaryIndexInfo,
+    ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails, SseDescription,
+    StreamSpecification, TableDescription, TableStatus,
 };
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::{
@@ -1057,13 +1057,14 @@ fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), Dyna
         ));
     }
 
-    if let Some(throughput) = &overrides.provisioned_throughput {
-        let input = CreateTableInput {
-            billing_mode: Some(BillingMode::Provisioned),
-            provisioned_throughput: Some(throughput.clone()),
-            ..Default::default()
-        };
-        extenddb_core::validation::validate_provisioned_throughput(&input)?;
+    if let Some(throughput) = &overrides.provisioned_throughput
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            throughput.read_capacity_units,
+            throughput.write_capacity_units,
+            "provisionedThroughputOverride",
+        )
+    {
+        return Err(e);
     }
     Ok(())
 }
@@ -1214,9 +1215,10 @@ where
 /// order: (1) parse the overrides and check their shape, with no storage
 /// read; (2) check `BackupArn`: missing or malformed is a
 /// `ValidationException`, another account's is an `AccessDeniedException`;
-/// (3) check `TargetTableName`'s syntax; (4) read the backup: the catalog
-/// index's row first ([`check_catalog_row_status`]: a CREATING row is
-/// `BackupInUseException`, a DELETING, DELETED or FAILED row
+/// (3) check `TargetTableName`'s syntax, then the `IndexName` of each index
+/// override ([`overrides::IndexOverrides::check_index_names`]); (4) read the
+/// backup: the catalog index's row first ([`check_catalog_row_status`]: a
+/// CREATING row is `BackupInUseException`, a DELETING, DELETED or FAILED row
 /// `BackupNotFoundException`), else the legacy reader's restore source, a
 /// missing backup being `BackupNotFoundException` whatever the target
 /// name's state; (5) check the target name under the account through
@@ -1284,9 +1286,12 @@ where
     // first (measured on DynamoDB with two invalid inputs).
     let backup_arn = backup_arn_field(body, account_id, region)?;
 
-    // 3. The name's syntax, before the backup is read.
+    // 3. The names' syntax, before the backup is read: the target name, then
+    // each index override's name. DynamoDB answers a bad override name only
+    // after the ARN's account and the target name (measured on 20 Nov 2026).
     let target_table_name = required_str(body, "TargetTableName", "targetTableName")?;
     extenddb_core::validation::validate_table_name(target_table_name, limits)?;
+    index_overrides.check_index_names()?;
 
     // 4. The catalog index first: a row of the healthy configured store is
     // restored from the store. With no row, the legacy reader under the ARN
