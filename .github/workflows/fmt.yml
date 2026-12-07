@@ -17,10 +17,10 @@ concurrency:
 
 jobs:
   fmt:
-    # Dedicated ExtendDB runner group (Ubuntu 24.04, 4 vCPU / 16 GB, capped at
-    # 20 concurrent). ubuntu-latest is an Amazon-wide shared pool where our jobs
-    # waited 10-90 minutes to start (2026-09-29/30); see integration.yml.
-    runs-on: extenddb_ubuntu-2404_4-core
+    # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
+    # runner group. The PR_RUNNER and CODEBUILD_PROJECT repository variables
+    # change the label. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

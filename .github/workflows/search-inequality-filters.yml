@@ -34,7 +34,7 @@ concurrency:
 # `--check on` it checks that the browser build enables it on all three.
 jobs:
   compiled-out:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -57,7 +57,7 @@ jobs:
             -p extenddb-server -p extenddb-app --lib
 
   wire:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -156,7 +156,7 @@ jobs:
         run: sudo journalctl -t extenddb --no-pager -n 500 || true
 
   search-inequality-filters:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
     timeout-minutes: 5
     needs: [compiled-out, wire]
     if: always()

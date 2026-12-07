@@ -83,6 +83,17 @@ tests the code for `wasm32-unknown-unknown`. `devtools/run-wasm-step <step>`
 runs one of its steps locally, as the script's header describes. The README's
 "Experimental: WebAssembly build" says what that build is.
 
+Pull request jobs run on GitHub's standard `ubuntu-24.04` runner (4 vCPU,
+16 GB RAM, 14 GB SSD). Merge group, push, scheduled and manual runs use the
+ExtendDB runner group `extenddb_ubuntu-2404_4-core`. Two repository variables
+change the label without a workflow change. `PR_RUNNER` replaces
+`ubuntu-24.04` for pull requests from branches of this repository: set it to
+`extenddb_ubuntu-2404_4-core` to put them back on the group. Pull requests
+from forks get no variables from GitHub, so their jobs always run on
+`ubuntu-24.04`. When `CODEBUILD_PROJECT` is set, merge group jobs run on the
+runners of the AWS CodeBuild project it names. The comment above `runs-on` in
+`.github/workflows/integration.yml` gives the reason for each label.
+
 ### Code Style
 
 All contributions must pass:
