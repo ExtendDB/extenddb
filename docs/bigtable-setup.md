@@ -138,7 +138,7 @@ provider = "builtin"
 ### Migrations and Teardown
 
 - **Schema & ledger initialization / upgrades**: `extenddb init` and `extenddb migrate --yes` acquire and renew the `lock:catalog_migrations` lease, verify no serving instances hold active `server_registration:*` leases, provision `__extenddb_catalog__` on `instance_id`, and provision `__extenddb_data_ledger__`, `__extenddb_txn_log__`, and `__extenddb_ttl_index__` on `data_instance_id` (or `instance_id` when shared).
-- **Safe teardown (`destroy`)**: `extenddb destroy` deletes only ExtendDB's four system tables (`__extenddb_catalog__`, `__extenddb_data_ledger__`, `__extenddb_txn_log__`, `__extenddb_ttl_index__`), tables recorded in the catalog, and orphaned physical tables matching ExtendDB's exact hex naming pattern (`t<16hex>`, `t<16hex>_g<8hex>`, `t<16hex>_l<8hex>`). Non-ExtendDB tables sharing the Bigtable instance are left untouched.
+- **Safe teardown (`destroy`)**: `extenddb destroy` deletes only ExtendDB's four system tables (`__extenddb_catalog__`, `__extenddb_data_ledger__`, `__extenddb_txn_log__`, `__extenddb_ttl_index__`), tables recorded in the catalog, and orphaned physical tables matching ExtendDB's exact hex naming pattern (`t<16hex>`, `t<16hex>_g<8hex>_<16hex>`, legacy `t<16hex>_g<8hex>`, `t<16hex>_l<8hex>`). Non-ExtendDB tables sharing the Bigtable instance are left untouched.
 
 ## Known Limitations
 
