@@ -806,8 +806,9 @@ impl CassandraEngine {
                     }
                 } else {
                     // Delete of an existing item (mark the real row), or an
-                    // unconditional delete of a missing item (UPDATE-IF is a no-op,
-                    // leaving no marker — the serialize-only guarantee).
+                    // unconditional delete of a missing item. On a key with no
+                    // row, the UPDATE-IF writes a row that holds only the two
+                    // marker columns, and rollback_single_operation clears it.
                     self.prepare_item(key_info, key, txn_id, txn_timestamp, false)
                         .await?;
                 }
@@ -2218,6 +2219,7 @@ impl CassandraEngine {
     ///
     /// For items created during PREPARE (`created_to_prepare=true)`: DELETE the item
     /// For existing items: Clear `prepared_txn_id` to restore unprepared state
+    /// For a key with no item: release this transaction's marker row
     async fn rollback_single_operation(
         &self,
         op: &TransactWriteOp<'_>,
@@ -2228,9 +2230,9 @@ impl CassandraEngine {
         // there is nothing to roll back for it. A ConditionCheck on an ABSENT item
         // plants a created_to_prepare marker (see prepare_single_operation) and
         // DOES need cleanup here — the generic logic below handles both: it reads
-        // the row (skipping this txn's own PREPARE), returns immediately if there
-        // is no row whatsoever, and otherwise deletes a created_to_prepare row or
-        // clears prepared_txn_id on a pre-existing one.
+        // the row (skipping this txn's own PREPARE), releases this txn's marker
+        // when the key holds no item, and otherwise deletes a created_to_prepare
+        // row or clears prepared_txn_id on a pre-existing one.
         let key_info = match op {
             TransactWriteOp::Put { key_info, .. }
             | TransactWriteOp::Delete { key_info, .. }
@@ -2255,9 +2257,12 @@ impl CassandraEngine {
             .fetch_item_for_transaction(key_info, key, Some(txn_id))
             .await?;
 
-        // If item doesn't exist, it's already been cleaned up (idempotent)
+        // No item: PREPARE's UPDATE-IF of an unconditional Delete wrote a row
+        // with only the two marker columns, the row shape a TTL claim writes.
+        // Clear both if the marker is ours: clearing `prepared_txn_id` alone
+        // leaves the row, and a later `INSERT ... IF NOT EXISTS` on the key fails.
         if existing.is_none() {
-            return Ok(());
+            return self.release_ttl_claim(key_info, key, txn_id).await;
         }
 
         // Try DELETE first (for items created during PREPARE with created_to_prepare=true).
