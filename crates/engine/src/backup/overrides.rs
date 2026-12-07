@@ -37,7 +37,7 @@
 //! (the service's reply to that case was not measured; ExtendDB's
 //! `CreateTable` accepts a PROVISIONED table whose GSI has no throughput, so
 //! there is no `CreateTable` text to borrow). `{0, 0}` and the rest of
-//! CreateTable's rules are left to `validate_create_table` on the result.
+//! `CreateTable`'s rules are left to `validate_recorded_table` on the result.
 //! When an index list is given, the attribute definitions only the dropped
 //! indexes used go with them, as CreateTable refuses unused definitions.
 //!
@@ -404,7 +404,7 @@ fn apply_gsis(
                 }
             }
             // An on-demand restore: a ProvisionedThroughput given here stays
-            // on the index and validate_create_table refuses it with
+            // on the index and validate_recorded_table refuses it with
             // CreateTable's text; an OnDemandThroughput is accepted and not
             // recorded (see the module documentation).
             Ok(GsiInput {
