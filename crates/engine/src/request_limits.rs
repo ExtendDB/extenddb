@@ -305,14 +305,19 @@ fn check_batch_get_tables(
 }
 
 /// Refuse a batch or transaction request whose counts fall outside the
-/// operation's limits, reading the counts from the raw request body.
+/// operation's limits, or a `BatchGetItem` table value with no `Keys`,
+/// reading them from the raw request body.
 ///
-/// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
-/// handlers run on the parsed request. A body whose top-level container is
-/// missing or not the expected type is left to the handler, which rejects it
-/// when it parses the request. A batch outside its counts that holds a value
-/// of another JSON type gets a `SerializationException` instead, as
-/// `type_fault` says. Any other operation passes.
+/// Runs [`check_batch_get_tables`] for a `BatchGetItem`,
+/// [`check_batch_counts`] for a `BatchWriteItem` and [`check_transact_count`]
+/// for a transaction, the checks the handlers run on the parsed request.
+/// [`check_batch_get_tables`] names each table value with no `Keys` or a null
+/// one in the same refusal as the count faults. A body whose top-level
+/// container is missing or not the expected type is left to the handler,
+/// which rejects it when it parses the request. A batch that these checks
+/// refuse and that holds a value of another JSON type gets a
+/// `SerializationException` instead, as `type_fault` says. Any other
+/// operation passes.
 ///
 /// # Errors
 ///
