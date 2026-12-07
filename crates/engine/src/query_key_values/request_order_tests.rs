@@ -399,10 +399,8 @@ fn legacy_condition_values_get_the_number_check() {
     let between = cond("BETWEEN", json!([{"N": "1"}, {"N": "x"}]));
     let gt = cond("GT", json!([{"N": "1e200"}]));
     let two = cond("EQ", json!([{"N": "abc"}, {"N": "1"}]));
-    let (sx, sy) = (
-        cond("EQ", json!([{"S": "x"}])),
-        cond("EQ", json!([{"S": "y"}])),
-    );
+    let sx = cond("EQ", json!([{"S": "x"}]));
+    let sy = cond("EQ", json!([{"S": "y"}]));
     let several = cond("EQ", json!([{"S": "x", "N": "1"}]));
     let (foo, foo_bob) = (
         cond("FOO", json!([{"S": "x"}])),
@@ -413,6 +411,7 @@ fn legacy_condition_values_get_the_number_check() {
         cond("BETWEEN", json!([{"N": "1"}])),
     );
     let (values, names) = (json!({":v": {"S": "x"}}), json!({"#a": "a"}));
+    let long_key = json!({ format!(":{}", "a".repeat(300)): {"S": "x"} });
     let kx = json!({"pk": sx});
     let select = one_error(&SELECT_BAD.replace("'bad'", "'BAD'"));
     let rows = [
@@ -473,6 +472,21 @@ fn legacy_condition_values_get_the_number_check() {
             "ExpressionAttributeValues": {}}, null]),
         json!(["P30", {"KeyConditions": {"pk": eq("1")}, "QueryFilter": bob,
             "ExpressionAttributeValues": {}}, null]),
+        // Not measured on the service. X1 to X4 hold a map that the
+        // `ExpressionAttributeValues` deserializer refuses: a key that is not
+        // `:` and a name, a key over 255 bytes, `{"NULL": false}` and an empty
+        // set. The deserializer then answers them with main's texts. X0 holds
+        // a map that it reads.
+        json!(["X1", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {"v": {"S": "x"}}}, null]),
+        json!(["X2", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": long_key}, null]),
+        json!(["X3", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {":v": {"NULL": false}}}, null]),
+        json!(["X4", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {":v": {"SS": []}}}, null]),
+        json!(["X0", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": values}, num("abc")]),
     ];
     for row in rows {
         let mut body = json!({"TableName": "n"});

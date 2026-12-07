@@ -35,6 +35,12 @@ use crate::legacy_filter::desugar_filter;
 ///   values of each `QueryFilter` condition, after the numbers of that
 ///   condition (see `desugar_filter`).
 ///
+/// Every `ExpressionAttributeValues` map that the deserializer refuses is left
+/// to it too, as the empty map is: a map with a key that is not `:` and a
+/// name, a key over 255 bytes, or a value that is not a valid `AttributeValue`,
+/// such as `{"NULL": false}` or an empty set. The request gets the answer it
+/// got before this check. The service's order for such a map is not measured.
+///
 /// A `QueryFilter` value that the service cannot read as one type stops the
 /// check, so the deserializer reports it after the `Select` check. A
 /// `KeyConditions` value of that kind is left to the deserializer. The
@@ -62,8 +68,9 @@ fn values<'a>(body: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
 }
 
 /// Whether the request fails a check that the service makes ahead of all the
-/// condition values; see [`validate_condition_value_numbers`]. The names and
-/// values rules are those of the handler's `validate_expression_param_usage`
+/// condition values, or holds an `ExpressionAttributeValues` map that the
+/// deserializer refuses; see [`validate_condition_value_numbers`]. The names
+/// and values rules are those of the handler's `validate_expression_param_usage`
 /// call.
 fn fails_check_ahead_of_values(body: &Value) -> bool {
     let expression = |field: &str| {
@@ -81,7 +88,7 @@ fn fails_check_ahead_of_values(body: &Value) -> bool {
         || body
             .get("ExpressionAttributeValues")
             .and_then(Value::as_object)
-            .is_some_and(|values| values.is_empty() || !values_used)
+            .is_some_and(|values| refuses_expression_values(values) || !values_used)
         || extenddb_core::validation::validate_conditional_operator_usage(
             present(body, "ConditionalOperator"),
             filter_conditions,
@@ -91,6 +98,15 @@ fn fails_check_ahead_of_values(body: &Value) -> bool {
             .get("ConditionalOperator")
             .filter(|operator| !operator.is_null())
             .is_some_and(|operator| ConditionalOperator::deserialize(operator).is_err())
+}
+
+/// Whether `deserialize_expression_values`, the handler's deserializer of the
+/// `ExpressionAttributeValues` map, refuses `values`: an empty map, a key that
+/// is not `:` and a name, a key over 255 bytes, or a value that is not a valid
+/// `AttributeValue`.
+fn refuses_expression_values(values: &Map<String, Value>) -> bool {
+    extenddb_core::serde_helpers::deserialize_expression_values(&Value::Object(values.clone()))
+        .is_err()
 }
 
 /// Whether `desugar_filter` refuses a `QueryFilter` condition, for its
