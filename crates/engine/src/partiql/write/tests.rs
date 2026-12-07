@@ -203,13 +203,19 @@ fn a_write_key_equality_may_have_the_value_on_either_side() {
 }
 
 #[test]
-fn a_write_key_equal_to_itself_gives_the_key_equality_refusal() {
-    // The parser does not refuse a repeated first operand in a DELETE, so this
-    // is the answer the statement gets.
-    assert_eq!(
-        write_key_answer("pk = pk"),
-        Err("Where clause does not contain a mandatory equality on all key attributes".to_owned())
-    );
+fn a_write_key_equal_to_itself_is_refused_before_the_key_rule() {
+    // The parse refuses a repeated first operand in a DELETE and in an
+    // UPDATE, so the key equality refusal is never reached.
+    for sql in [
+        "DELETE FROM \"t\" WHERE pk = pk",
+        "UPDATE \"t\" SET x = 1 WHERE pk = 'a' AND a = a",
+    ] {
+        let message = extenddb_core::partiql::parse(sql).unwrap_err().message;
+        assert!(
+            message.starts_with("The first operand must be distinct"),
+            "{sql}: {message}"
+        );
+    }
 }
 
 #[test]

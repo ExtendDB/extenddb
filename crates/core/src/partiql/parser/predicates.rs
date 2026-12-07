@@ -5,7 +5,7 @@
 //! `LIKE` and their `NOT` forms, and `IS`; and what may follow a predicate.
 
 use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser};
-use crate::partiql::ast::{CompareOp, Operand, TypeName, WhereExpr};
+use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
 use crate::partiql::lexer::{TokenKind, WordClass, is_function_keyword, word_class};
 use crate::types::AttributeValue;
 
@@ -48,34 +48,48 @@ impl Parser {
             "BETWEEN" => self.between(left)?,
             _ => self.like(left)?,
         };
+        self.refuse_repeated_first_operand(&predicate);
         self.after_predicate(WhereExpr::Not(Box::new(predicate)))
     }
 
-    /// Keep the refusal of a `=`, `IN` or `BETWEEN` whose first operand is a
-    /// name that is repeated among the other operands (measured 2026-12-01:
-    /// `a = @a`, `@pk = @pk`, `a IN <<a>>`, `pk IN [@pk]`, `a IN (@a, 2)` and
-    /// `a BETWEEN @a AND 2`; `@` reads as the name). The text is the one the
-    /// service gives for `contains` and for search filters, without a
-    /// prefix. Not measured, so not refused: other comparison operators,
-    /// `NOT IN` and `NOT BETWEEN`, a nested path, and a repeat of a name
-    /// that is not the first operand. Only an ExecuteStatement SELECT with no
-    /// index is refused (see [`Findings::distinct_operand`]).
+    /// Keep the refusal of a comparison, `IN` or `BETWEEN` (with or without
+    /// `NOT`) whose first operand is a path that is repeated among the other
+    /// operands. Measured on DynamoDB 2026-12-01 for `=`, `IN` and `BETWEEN`
+    /// on a name (`a = @a`, `@pk = @pk`, `a IN <<a>>`, `pk IN [@pk]`,
+    /// `a IN (@a, 2)`, `a BETWEEN @a AND 2`; `@` reads as the name) and
+    /// 2026-12-07 (reviewer of #1616) for `<>`, `<`, `>=`, `NOT IN`,
+    /// `NOT BETWEEN` and the nested paths `a.b` and `a[0]`, in every
+    /// statement kind. The text is the one the service gives for `contains`
+    /// and for search filters, without a prefix. The path is printed as
+    /// `[a]`, `[a, b]` or `[a, [0]]`. Not measured: the operator name the
+    /// service prints for `<>`, `<=`, `>`, `NOT IN` and `NOT BETWEEN`; this
+    /// prints the symbol as written and, for `NOT`, the operator it negates.
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
         let (operator, first, rest): (&str, &Operand, Vec<&Operand>) = match expr {
-            WhereExpr::Compare(first, CompareOp::Eq, other) => ("=", first, vec![other]),
+            WhereExpr::Compare(first, op, other) => {
+                let symbol = match op {
+                    CompareOp::Eq => "=",
+                    CompareOp::Ne => "<>",
+                    CompareOp::Lt => "<",
+                    CompareOp::Le => "<=",
+                    CompareOp::Gt => ">",
+                    CompareOp::Ge => ">=",
+                };
+                (symbol, first, vec![other])
+            }
             WhereExpr::In(first, items) => ("IN", first, items.iter().collect()),
             WhereExpr::Between(first, low, high) => ("BETWEEN", first, vec![low, high]),
             _ => return,
         };
         let Operand::Path(path) = first else { return };
-        let Some(name) = path.as_simple() else { return };
         let repeated = rest
             .into_iter()
-            .any(|o| matches!(o, Operand::Path(p) if p.as_simple() == Some(name)));
-        if repeated && self.refuse_distinct && self.in_where {
+            .any(|o| matches!(o, Operand::Path(p) if p == path));
+        if repeated && self.in_where {
             let refusal = format!(
                 "The first operand must be distinct from the remaining operands for this \
-                 operator or function; operator: {operator}, first operand: [{name}]"
+                 operator or function; operator: {operator}, first operand: {}",
+                printed_path(path)
             );
             self.found.keep_distinct_operand(refusal);
         }
@@ -451,3 +465,16 @@ impl Parser {
 
 #[cfg(test)]
 mod tests;
+
+/// A path as the service prints it in the refusal of a repeated first
+/// operand: `[a]`, `[a, b]`, `[a, [0]]`.
+fn printed_path(path: &Path) -> String {
+    let mut parts = vec![path.root.clone()];
+    for step in &path.steps {
+        parts.push(match step {
+            PathStep::Attribute(name) => name.clone(),
+            PathStep::Index(i) => format!("[{i}]"),
+        });
+    }
+    format!("[{}]", parts.join(", "))
+}

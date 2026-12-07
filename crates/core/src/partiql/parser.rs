@@ -122,7 +122,7 @@ const NO_COMPARISON: &str = "Expected a comparison operator";
 /// Returns a [`ParseError`] whose `message` is the service's
 /// `ValidationException` text for the failure.
 pub fn parse(input: &str) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, None, false, false, inline))
+    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, None, false, inline))
 }
 
 /// [`parse`] for a request that gives `parameters` values for the statement's
@@ -134,9 +134,7 @@ pub fn parse(input: &str) -> PResult<Statement> {
 ///
 /// As [`parse`].
 pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| {
-        parse_attempt(input, Some(parameters), false, false, inline)
-    })
+    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), false, inline))
 }
 
 /// [`parse_for_request`] for an ExecuteStatement request and for each
@@ -148,31 +146,14 @@ pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
 ///
 /// As [`parse`].
 pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| {
-        parse_attempt(input, Some(parameters), true, false, inline)
-    })
-}
-
-/// [`parse_for_execute_statement`] for an ExecuteStatement request alone. A
-/// SELECT with no index whose WHERE repeats its first operand is also refused,
-/// after the other refusals of the statement (see
-/// `Findings::distinct_operand`). A batch statement keeps the answers it had.
-///
-/// # Errors
-///
-/// As [`parse`].
-pub fn parse_for_single_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| {
-        parse_attempt(input, Some(parameters), true, true, inline)
-    })
+    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, inline))
 }
 
 /// [`parse`] with the full caps on the calling thread, for the tests that
 /// measure the stack a deep statement needs.
 #[cfg(test)]
 pub(crate) fn parse_with_full_caps(input: &str) -> PResult<Statement> {
-    parse_attempt(input, None, false, false, false)
-        .expect("only an inline parse runs out of budget")
+    parse_attempt(input, None, false, false).expect("only an inline parse runs out of budget")
 }
 
 /// One parse of `input`, for a request with `parameters` values when that is
@@ -183,7 +164,6 @@ fn parse_attempt(
     input: &str,
     parameters: Option<usize>,
     refuse_exists: bool,
-    refuse_distinct: bool,
     inline: bool,
 ) -> Option<PResult<Statement>> {
     // A lexing failure carries nothing after the prefix (see the lexer).
@@ -196,7 +176,6 @@ fn parse_attempt(
         next_param: 0,
         parameters,
         refuse_exists: false,
-        refuse_distinct,
         found: Findings::default(),
         select_list_call: None,
         table: None,
@@ -245,10 +224,6 @@ struct Parser {
     /// Whether the statement is an `EXISTS(SELECT ...)` that the request
     /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,
-    /// Whether the parse is for an ExecuteStatement request, which refuses a
-    /// SELECT whose WHERE repeats its first operand (see
-    /// `Findings::distinct_operand`). BatchExecuteStatement does not.
-    refuse_distinct: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
     /// parses; see [`walk`].

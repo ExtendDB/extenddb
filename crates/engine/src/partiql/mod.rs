@@ -35,7 +35,7 @@ use extenddb_core::partiql::operand_types::check_ordering_operands;
 use extenddb_core::partiql::params::{
     check_parameter_types, check_parameter_values, modelled_value,
 };
-use extenddb_core::partiql::parser::{MAX_STATEMENT_LENGTH, parse_for_single_execute_statement};
+use extenddb_core::partiql::parser::{MAX_STATEMENT_LENGTH, parse_for_execute_statement};
 use extenddb_core::partiql::values::{check_condition_values, check_written_values};
 use extenddb_core::partiql::{Statement, table_name_refusal};
 use extenddb_core::types::AttributeValue;
@@ -92,9 +92,9 @@ impl PartiqlExecutor for OperationContext {
         check_parameters(body.get("Parameters")).map_err(DynamoDbError::ValidationException)?;
         let req = SingleRequest::from_body(&body)?;
         // The parse refuses an EXISTS statement (see
-        // `parse_for_single_execute_statement`), after a parameter refused for its
+        // `parse_for_execute_statement`), after a parameter refused for its
         // content (measured 2026-11-18).
-        let statement = parse_for_single_execute_statement(&req.statement, req.parameters.len())
+        let statement = parse_for_execute_statement(&req.statement, req.parameters.len())
             .map_err(|e| DynamoDbError::ValidationException(e.message))?;
         match &statement {
             // A projected call (`COUNT(*)`) is reported once the target is
