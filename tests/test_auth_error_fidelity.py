@@ -285,12 +285,14 @@ class TestRequestChecks:
         self.url = endpoint_url or f"https://dynamodb.{self.region}.amazonaws.com/"
 
     def _post(self, body: dict, *, headers: dict | None = None, region: str | None = None,
-              token: str | None = "env") -> requests.Response:
+              token: str | None = "env", lead: str = "") -> requests.Response:
         """Sign and send one ListTables-style request with botocore's signer.
 
         ``headers`` are added before signing so they are covered. ``region``
         overrides the credential scope. ``token`` "env" uses the environment's
         session token, if any; None sends no token; a string sends that token.
+        ``lead`` goes between the algorithm's space and the first part of the
+        Authorization value, which the signature does not cover.
         """
         access_key, secret_key, env_token = _env_credentials()
         if token == "env":
@@ -303,12 +305,27 @@ class TestRequestChecks:
         hdrs.update(headers or {})
         aws_req = AWSRequest(method="POST", url=self.url, data=body_bytes, headers=hdrs)
         SigV4Auth(Credentials(access_key, secret_key, token), "dynamodb", region or self.region).add_auth(aws_req)
+        sent = dict(aws_req.headers)
+        sent["Authorization"] = sent["Authorization"].replace(" ", " " + lead, 1)
         return requests.post(
             self.url,
             data=body_bytes,
-            headers=dict(aws_req.headers),
+            headers=sent,
             verify=self.endpoint_url is None,
         )
+
+    @pytest.mark.parametrize("lead", [",", ",,", " ,"], ids=["comma", "two-commas", "space-and-comma"])
+    def test_item_operation_parts_after_commas_authenticate(self, lead):
+        # Measured against the service on 2026-12-07 on the nine item
+        # operations that read the parts by position: commas before the first
+        # part are skipped, so the request authenticates and the missing table
+        # answers. A space after the commas is refused (the
+        # item-comma-and-space row of test_authorization_part_without_equal_sign).
+        body = {"TableName": "no-such-table", "Item": {"pk": {"S": "x"}}}
+        resp = self._post(body, headers={"X-Amz-Target": "DynamoDB_20120810.PutItem"}, lead=lead)
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("#ResourceNotFoundException"), resp.text
+        assert resp.json()["message"] == "Requested resource not found", resp.text
 
     def test_scope_for_another_region_is_rejected(self):
         other = "us-west-2" if self.region != "us-west-2" else "us-east-1"
@@ -492,23 +509,34 @@ class TestRequestChecks:
             ("PutItem", f"{_CRED}, garbage, {_SH}, {_SIG}", "other"),
             ("PutItem", f"{_CRED}, garbage, {_SH}, other", "other"),
             ("PutItem", f"{_CRED_TODAY}, {_SH}, {_SIG}, garbage", "unknown-key"),
+            ("PutItem", f", {_CRED_TODAY}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f"Credential, {_SH}, {_SIG}", "equal-sign"),
+            ("PutItem", f"{_CRED}, SignedHeaders, {_SIG}", "equal-sign"),
+            ("PutItem", f"Signature, {_SH}, {_SIG}", "equal-sign"),
+            ("PutItem", f"{_SH}, Credential, {_SIG}", "equal-sign"),
+            ("PutItem", f"{_CRED}, Credential, {_SIG}", "other"),
         ],
         ids=[
             "alone", "first", "last", "middle", "key-only", "no-key", "unknown-key",
             "item-alone", "item-second", "item-third", "item-first-and-last", "item-first", "item-second-of-four",
-            "item-last-of-four", "item-after-signature",
+            "item-last-of-four", "item-after-signature", "item-comma-and-space", "item-credential-name",
+            "item-signed-headers-name", "item-signature-name-first", "item-credential-name-second",
+            "item-credential-name-after-credential",
         ],
     )
     def test_authorization_part_without_equal_sign(self, operation, pairs, answer):
         # Measured against the service on 2026-11-20 (DescribeTable), and on
-        # 2026-12-02 and 2026-12-03 (PutItem). On DescribeTable a part with no
-        # '=' gets this text wherever it sits, before any missing parameter is
-        # named. On PutItem with a valid body, as here, the parts are read by
-        # position, and the third part is the rest of the value: the text
-        # answers only when a parameter is missing and the last of the three
-        # parts has no '=', and a part after the signature is part of the
-        # signature. With a body that is not a valid request, DynamoDB reads
-        # the parts by key (measured 2026-12-03), which ExtendDB does not do.
+        # 2026-12-02, 2026-12-03 and 2026-12-07 (PutItem). On DescribeTable a
+        # part with no '=' gets this text wherever it sits, before any missing
+        # parameter is named. On PutItem with a valid body, as here, the parts
+        # are read by position, and the third part is the rest of the value.
+        # The text answers only when a parameter is missing and a part with no
+        # '=' is the last of the three or starts with a parameter name, except
+        # Credential after the credential. A part after the signature is part
+        # of the signature, and commas before the first part are skipped
+        # unless a space follows them. With a body that is not a valid request,
+        # DynamoDB reads the parts by key (measured 2026-12-03), which ExtendDB
+        # does not do.
         header = f"AWS4-HMAC-SHA256 {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
         u = urlparse(self.url)
         headers = [

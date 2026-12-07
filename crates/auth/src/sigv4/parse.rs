@@ -70,10 +70,19 @@ pub fn parse_authorization(
         ))
     };
     if by_position {
-        // Measured 2026-12-02 and 2026-12-03 on the item operations: DynamoDB
-        // refuses a part with no '=' only when a parameter is missing and the
-        // part is the last of the three. The third part is the rest of the
-        // value, so a part after the signature is part of the signature.
+        // Measured 2026-12-02, 2026-12-03 and 2026-12-07 on the item
+        // operations: DynamoDB skips the commas before the first part unless a
+        // space follows them. It refuses a part with no '=' only when a
+        // parameter is missing and the part is the last of the three or starts
+        // with a parameter name, except `Credential` after the credential. The
+        // third part is the rest of the value, so a part after the signature
+        // is part of the signature.
+        let skipped = rest.trim_start().trim_start_matches(',');
+        let rest = if skipped.starts_with(' ') {
+            rest
+        } else {
+            skipped
+        };
         let slots: Vec<&str> = rest.splitn(3, ',').map(str::trim).collect();
         let slot = |index: usize, key: &str| slots.get(index).and_then(|p| p.strip_prefix(key));
         credential = slot(0, "Credential=");
@@ -81,7 +90,11 @@ pub fn parse_authorization(
         signature = slot(2, "Signature=");
         let complete = credential.is_some() && signed_headers.is_some() && signature.is_some();
         let last = slots.iter().rfind(|part| !part.is_empty());
-        if !complete && last.is_some_and(|part| !part.contains('=')) {
+        let names =
+            &["Credential", "SignedHeaders", "Signature"][usize::from(credential.is_some())..];
+        let named =
+            |part: &&str| !part.contains('=') && names.iter().any(|name| part.starts_with(name));
+        if !complete && (last.is_some_and(|part| !part.contains('=')) || slots.iter().any(named)) {
             return Err(missing_equal_sign());
         }
     } else {
@@ -170,10 +183,10 @@ mod tests {
         assert!(parse_authorization(header, false).is_err());
     }
 
-    /// The hashes are DynamoDB's answers of 2026-11-20 (scope date 20261120)
-    /// and 2026-12-02 (scope date 20261202). `true` marks an item operation,
-    /// whose parts DynamoDB reads by position. Where no part lacks '=', or
-    /// where the parse goes on, ExtendDB's texts answer.
+    /// The hashes are DynamoDB's answers of 2026-11-20 (scope date 20261120),
+    /// 2026-12-02 (scope date 20261202) and 2026-12-07. `true` marks an item
+    /// operation, whose parts DynamoDB reads by position. Where no part lacks
+    /// '=', or where the parse goes on, ExtendDB's texts answer.
     #[test]
     fn part_without_equal_sign() {
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261120/us-east-1/dynamodb/aws4_request";
@@ -262,6 +275,44 @@ mod tests {
                 missing("SignedHeaders"),
             ),
             (format!("{cred2}, {sh}, {sig}, garbage"), true, None),
+            (format!(",{cred2}, {sh}, {sig}"), true, None),
+            (format!(",,{cred2}, {sh}, {sig}"), true, None),
+            (format!(" ,{cred2}, {sh}, {sig}"), true, None),
+            (
+                format!(", {cred2}, {sh}, {sig}"),
+                true,
+                missing("Credential"),
+            ),
+            (
+                format!("Credential, {sh}, {sig}"),
+                true,
+                eq("Fx9PvRrEUlO9a1hoZAuZt3FLGtmhqrS/pjPVdAxNH9g="),
+            ),
+            (
+                format!("{cred2}, SignedHeaders, {sig}"),
+                true,
+                eq("AvpDKeQhCHKK2pDO2wEHgTgdYjS0cXnIgFhBQEIibxk="),
+            ),
+            (
+                format!("Signature, {sh}, {sig}"),
+                true,
+                eq("R+snMvIayLhBPXNVCCsY9ghIeHvrNYtbUX6SjuQmyvM="),
+            ),
+            (
+                format!("CredentialX, {sh}, {sig}"),
+                true,
+                eq("URsDl9yM6eZetIAkaE/qoqEV85aojjpNZ2xsID606AU="),
+            ),
+            (
+                format!("{sh}, Credential, {sig}"),
+                true,
+                eq("2XKTJpUISn7gmQng79A7yBoAOo8NvNtrApzvq7qp8TA="),
+            ),
+            (
+                format!("{cred2}, Credential, {sig}"),
+                true,
+                missing("SignedHeaders"),
+            ),
         ];
         for (pairs, by_position, want) in rows {
             let header = format!("AWS4-HMAC-SHA256 {pairs}");
