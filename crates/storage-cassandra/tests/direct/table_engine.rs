@@ -186,4 +186,191 @@ mod tests {
         )
         .await;
     }
+
+    /// #1606: a control-plane round whose schema agreement wait fails, as it
+    /// fails while the live nodes disagree, moves no due CREATING table to
+    /// ACTIVE and still removes a due DELETING table. The next round moves
+    /// the CREATING table.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_round_whose_agreement_wait_fails_still_removes_deleting_tables() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use crate::update_item_retry::table_input;
+        use extenddb_core::types::{DescribeTableInput, TableStatus};
+        use extenddb_storage::TableEngine;
+        use extenddb_storage::error::StorageError;
+
+        let isolated = crate::helpers::isolated_engine("cp_disagree").await;
+        let engine = &isolated.engine;
+        let account = crate::helpers::isolated_account(&isolated, table_input("creating")).await;
+        let account_id = account.key_info.account_id.as_str();
+        let deleting = engine
+            .create_table(account_id, table_input("deleting"))
+            .await
+            .expect("CreateTable");
+        crate::backup_engine::apply(
+            engine,
+            &format!(
+                "UPDATE {}.tables SET table_status = 'DELETING', \
+                 status_transition_at = toTimestamp(now()) \
+                 WHERE account_id = ? AND table_name = ? IF table_id = ?",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, "deleting", deleting.table_id.as_str()),
+        )
+        .await;
+        // Past the default delay of 0.25 s, so the CREATING table is due.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+        extenddb_storage_cassandra::test_hooks::fail_control_plane_agreement(
+            &isolated.config.keyspace_prefix,
+        );
+        let moved = engine
+            .process_control_plane_transitions()
+            .await
+            .expect("the round whose agreement wait fails");
+        assert_eq!(moved, [("deleting".to_owned(), "DELETING → deleted")]);
+        let creating = crate::stream_disable::describe_table(engine, account_id, "creating").await;
+        assert_eq!(creating.table_status, TableStatus::Creating);
+        let deleted = engine
+            .describe_table(
+                account_id,
+                DescribeTableInput {
+                    table_name: "deleting".to_owned(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(deleted, Err(StorageError::TableNotFound(_))),
+            "{deleted:?}"
+        );
+
+        let moved = engine
+            .process_control_plane_transitions()
+            .await
+            .expect("the next round");
+        assert_eq!(moved, [("creating".to_owned(), "CREATING → active")]);
+    }
+
+    /// An engine of its own with a control-plane delay of 0, so CreateTable
+    /// moves a table to ACTIVE itself once the nodes agree, and the id of an
+    /// account on it.
+    #[cfg(feature = "test-hooks")]
+    async fn engine_without_delay(tag: &str) -> (crate::helpers::IsolatedEngine, String) {
+        use extenddb_storage::management_store::SettingsStore;
+        let isolated = crate::helpers::isolated_engine(tag).await;
+        isolated
+            .settings()
+            .set_setting("control_plane_delay_seconds", "0")
+            .await
+            .expect("delay");
+        let seed = crate::update_item_retry::table_input("seed");
+        let account = crate::helpers::isolated_account(&isolated, seed).await;
+        (isolated, account.key_info.account_id)
+    }
+
+    /// Start CreateTable of `name` in a task, and wait until it is paused
+    /// after its DDL, before its schema agreement wait.
+    #[cfg(feature = "test-hooks")]
+    async fn create_table_paused(
+        engine: &std::sync::Arc<CassandraEngine>,
+        account_id: &str,
+        name: &str,
+    ) -> (
+        std::sync::Arc<extenddb_storage_cassandra::test_hooks::Pause>,
+        tokio::task::JoinHandle<
+            Result<extenddb_core::types::TableDescription, extenddb_storage::error::StorageError>,
+        >,
+    ) {
+        use extenddb_storage::TableEngine;
+        let pause =
+            extenddb_storage_cassandra::test_hooks::pause_create_table_before_agreement(account_id);
+        let task = {
+            let engine = std::sync::Arc::clone(engine);
+            let (account_id, input) = (
+                account_id.to_owned(),
+                crate::update_item_retry::table_input(name),
+            );
+            tokio::spawn(async move { engine.create_table(&account_id, input).await })
+        };
+        pause.reached().await;
+        (pause, task)
+    }
+
+    /// #1606: CreateTable inserts its row CREATING and due 60 s past its
+    /// deadline, so a control-plane round after its DDL, before it waits for
+    /// schema agreement and makes the row due, leaves the table CREATING.
+    /// With a delay of 0 the deadline has passed.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_round_during_create_table_leaves_the_table_creating() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use extenddb_core::types::TableStatus;
+
+        let (isolated, account_id) = engine_without_delay("cp_during").await;
+        let engine = &isolated.engine;
+        let (pause, created) = create_table_paused(engine, &account_id, "t").await;
+        let moved = engine
+            .process_control_plane_transitions()
+            .await
+            .expect("round");
+        assert!(
+            moved.is_empty(),
+            "a round during CreateTable moved {moved:?}"
+        );
+        let during = crate::stream_disable::describe_table(engine, &account_id, "t").await;
+        assert_eq!(during.table_status, TableStatus::Creating);
+        pause.release();
+        let created = created.await.expect("join").expect("CreateTable");
+        assert_eq!(created.table_status, TableStatus::Active);
+    }
+
+    /// #1606: CreateTable conditions its write after the DDL on its table
+    /// id. A CreateTable paused there while its table is deleted and created
+    /// again leaves the row of the later table as it was.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn create_table_leaves_a_later_table_of_its_name_unchanged() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use extenddb_core::types::{DeleteTableInput, TableStatus};
+        use extenddb_storage::TableEngine;
+
+        let (isolated, account_id) = engine_without_delay("cp_later").await;
+        let engine = &isolated.engine;
+        let (first_pause, first) = create_table_paused(engine, &account_id, "t").await;
+        // The storage engine deletes a CREATING table (#603). #1329 refuses
+        // that in the request layer and leaves this delete path as it is.
+        engine
+            .delete_table(
+                &account_id,
+                DeleteTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+            .await
+            .expect("DeleteTable");
+        let (second_pause, second) = create_table_paused(engine, &account_id, "t").await;
+        let later = crate::stream_disable::describe_table(engine, &account_id, "t").await;
+        first_pause.release();
+        let first = first.await.expect("join").expect("the first CreateTable");
+        let after = crate::stream_disable::describe_table(engine, &account_id, "t").await;
+        assert_eq!(
+            (after.table_id.as_str(), after.table_status),
+            (later.table_id.as_str(), later.table_status),
+            "the first CreateTable wrote to the row of the later table"
+        );
+        assert_eq!(first.table_status, TableStatus::Creating);
+        second_pause.release();
+        let second = second.await.expect("join").expect("the second CreateTable");
+        assert_eq!(
+            (second.table_id, second.table_status),
+            (later.table_id, TableStatus::Active)
+        );
+    }
 }

@@ -2211,7 +2211,11 @@ async fn remove_index_rows(engine: &CassandraEngine, rows: &[&BackupRow]) {
 }
 
 /// Run `cql` with `values` as a lightweight transaction and assert it applied.
-async fn apply(engine: &CassandraEngine, cql: &str, values: cdrs_tokio::query::QueryValues) {
+pub(crate) async fn apply(
+    engine: &CassandraEngine,
+    cql: &str,
+    values: cdrs_tokio::query::QueryValues,
+) {
     let result =
         extenddb_storage_cassandra::cassandra_util::query_lwt(engine.session(), cql, values)
             .await

@@ -589,6 +589,8 @@ impl CassandraEngine {
             }
         }
 
+        crate::test_hooks::create_table_before_agreement(account_id).await;
+
         // A statement sent after this answer, or after the table is ACTIVE,
         // can reach any node, so every live node must have the tables above
         // first (#1606). With a delay of 0 the table is ACTIVE once they

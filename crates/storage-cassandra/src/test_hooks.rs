@@ -10,6 +10,14 @@
 //!
 //! The hooks:
 //!
+//! * a failed schema agreement wait in one control-plane round of an engine,
+//!   as when the live nodes disagree, which a single node never does, so a
+//!   test can see that round leave a due CREATING table CREATING and still
+//!   remove a due DELETING table;
+//! * a pause in CreateTable after its DDL and before its agreement wait,
+//!   while its row is CREATING and not yet due, so a test can run a
+//!   control-plane round, or delete the table and create it again, in that
+//!   gap;
 //! * the heartbeat period of the jobs of one account, in place of
 //!   [`extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL`], so a test
 //!   can watch a short create or restore beat;
@@ -140,6 +148,8 @@ mod armed {
 
     #[derive(Default)]
     pub(super) struct Hooks {
+        pub(super) failed_control_plane_agreements: std::collections::HashSet<String>,
+        pub(super) create_table_before_agreement: HashMap<String, Arc<Pause>>,
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
         pub(super) before_delete_claim: HashMap<String, Arc<Pause>>,
@@ -188,6 +198,65 @@ mod armed {
 
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
+
+/// Make the next control-plane round of the engine on `keyspace_prefix`
+/// that waits for schema agreement fail that wait, as it fails while the
+/// live nodes disagree. Taken once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .insert(keyspace_prefix.to_owned());
+    });
+}
+
+/// `wait`, the schema agreement wait of a control-plane round of the engine
+/// on `keyspace_prefix`, or a failure without running it if a test armed
+/// [`fail_control_plane_agreement`].
+pub(crate) async fn control_plane_agreement(
+    keyspace_prefix: &str,
+    wait: impl std::future::Future<Output = Result<(), extenddb_storage::migrations::MigrationError>>,
+) -> Result<(), extenddb_storage::migrations::MigrationError> {
+    #[cfg(feature = "test-hooks")]
+    if armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .remove(keyspace_prefix)
+    }) {
+        return Err(extenddb_storage::migrations::MigrationError::Store(
+            "test hook: the live Cassandra nodes did not agree on the schema".to_owned(),
+        ));
+    }
+    let _ = keyspace_prefix;
+    wait.await
+}
+
+/// Arm a pause in the next CreateTable of `account_id`, after its DDL and
+/// before its schema agreement wait, while its row is CREATING. A table that
+/// is not a restore target is due 60 s past its deadline at that point. The
+/// pause is taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_create_table_before_agreement(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .create_table_before_agreement
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause for the CreateTable of `account_id`.
+pub(crate) async fn create_table_before_agreement(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) =
+        armed::with_hooks(|hooks| hooks.create_table_before_agreement.remove(account_id))
+    {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
 
 /// Make the jobs of `account_id` heartbeat every `interval` instead of
 /// `JOB_HEARTBEAT_INTERVAL`.

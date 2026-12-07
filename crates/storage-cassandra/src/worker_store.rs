@@ -68,9 +68,12 @@ impl CassandraEngine {
         // due (#1606). While the live nodes disagree, this round moves no
         // CREATING table; the DELETING removals below still run.
         if !rows.is_empty()
-            && let Err(e) = crate::migrations::wait_for_agreement(
-                &self.session,
-                crate::migrations::AGREEMENT_TIMEOUT,
+            && let Err(e) = crate::test_hooks::control_plane_agreement(
+                &self.keyspace_prefix,
+                crate::migrations::wait_for_agreement(
+                    &self.session,
+                    crate::migrations::AGREEMENT_TIMEOUT,
+                ),
             )
             .await
         {
