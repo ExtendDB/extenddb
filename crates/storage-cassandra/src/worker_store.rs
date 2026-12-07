@@ -140,6 +140,9 @@ impl CassandraEngine {
             )
             .await?;
 
+            self.keep_deleted_table_stream(&account_id, &table_name, &table_id)
+                .await?;
+
             // Delete table row — LWT to avoid mixing plain/LWT writes on a row
             // created with IF NOT EXISTS. See ADR-0021.
             let table_delete = format!(

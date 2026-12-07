@@ -7,7 +7,8 @@
 
 use bson::doc;
 use extenddb_core::types::{
-    CreateTableInput, DeleteTableInput, KeyType, ScalarAttributeType, TableStatus, Tag,
+    CreateTableInput, DeleteTableInput, KeyType, ScalarAttributeType, StreamSpecification,
+    StreamViewType, TableStatus, Tag,
 };
 use extenddb_storage::{MetadataEngine, TableEngine};
 
@@ -18,8 +19,9 @@ const ACCOUNT: &str = "111111111111";
 /// A DeleteTable that stops after the collection drops, while the document
 /// says DELETING, leaves the tags in place; DeleteTable run again removes the
 /// document and the tags together, and a table created again under the name
-/// has none. The stop is made by turning `stream_shards` into a view, so the
-/// stream cleanup's `delete_many` on it fails.
+/// has none. The table has a stream, and the stop is made by turning
+/// `deleted_table_streams` into a view, so the write that keeps the stream
+/// fails in the transaction that removes the document.
 #[tokio::test]
 #[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
 async fn live_delete_table_keeps_tags_while_deleting() {
@@ -32,6 +34,10 @@ async fn live_delete_table_keeps_tags_while_deleting() {
         table_name: "t".to_owned(),
         key_schema: vec![key("pk", KeyType::Hash)],
         attribute_definitions: vec![def("pk", ScalarAttributeType::S)],
+        stream_specification: Some(StreamSpecification {
+            stream_enabled: true,
+            stream_view_type: Some(StreamViewType::KeysOnly),
+        }),
         ..Default::default()
     };
     let desc = engine
@@ -54,16 +60,17 @@ async fn live_delete_table_keeps_tags_while_deleting() {
         )
     };
 
-    let shards = engine.data_db.collection::<bson::Document>("stream_shards");
-    shards.drop().await.expect("drop stream_shards");
+    let kept = engine
+        .catalog_db
+        .collection::<bson::Document>("deleted_table_streams");
     engine
-        .data_db
-        .run_command(doc! { "create": "stream_shards", "viewOn": "none", "pipeline": [] })
+        .catalog_db
+        .run_command(doc! { "create": "deleted_table_streams", "viewOn": "none", "pipeline": [] })
         .await
-        .expect("stream_shards view");
+        .expect("deleted_table_streams view");
     delete()
         .await
-        .expect_err("the stream cleanup fails on a view");
+        .expect_err("keeping the stream fails on a view");
     let deleting = engine
         .describe_table_impl(ACCOUNT, "t")
         .await
@@ -75,7 +82,7 @@ async fn live_delete_table_keeps_tags_while_deleting() {
         "the tags are readable while the table is DELETING"
     );
 
-    shards.drop().await.expect("drop the view");
+    kept.drop().await.expect("drop the view");
     delete().await.expect("delete");
     assert!(engine.describe_table_impl(ACCOUNT, "t").await.is_err());
     assert_eq!(engine.list_tags(&arn).await.expect("list"), vec![]);

@@ -756,11 +756,12 @@ impl MongoEngine {
 
         self.gsi_cache_invalidate(&desc.table_id);
 
-        // Delete stream_shards, stream_records, and their sequence counters
-        // for this table. Prevents a table recreated with the same name
-        // (which will get a fresh table_id) from inheriting the deleted
-        // table's stream history. RFC-0003 §8.2 (table-name reuse).
-        self.cleanup_stream_state_for_table(&desc.table_id).await?;
+        // The stream's shards and records stay for the retention window,
+        // closed, and the document's stream fields are kept with the table
+        // document's removal below. A table created again under the name
+        // gets a new table id, which its shard ids carry, so it inherits
+        // none of them.
+        self.close_all_stream_shards(&desc.table_id).await?;
 
         // Tags are keyed by the table ARN rather than table_id, so a table
         // recreated with the same name would inherit any left behind. They
@@ -786,8 +787,9 @@ impl MongoEngine {
         })
     }
 
-    /// DeleteTable's last step: the table's tags and its catalog document,
-    /// removed in one session transaction. A transaction that lost a write
+    /// DeleteTable's last step: the table's tags and its catalog document
+    /// removed, and for a table with a stream its `deleted_table_streams`
+    /// document written, in one session transaction. A transaction that lost a write
     /// conflict is re-run. The document is matched by this table's id and
     /// DELETING status, not by name alone: a re-run that lands after another
     /// DeleteTable finished and a CreateTable reused the name must not delete
@@ -801,9 +803,13 @@ impl MongoEngine {
         table_arn: &str,
     ) -> Result<(), StorageError> {
         use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
+        use crate::stream_deleted::{DELETED_TABLE_STREAMS, deleted_stream_doc};
         let internal = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
         let tags = self.catalog_db.collection::<Document>("tags");
         let tables = self.catalog_db.collection::<Document>("tables");
+        let deleted_streams = self
+            .catalog_db
+            .collection::<Document>(DELETED_TABLE_STREAMS);
         let mut session = self.client.start_session().await.map_err(internal)?;
         let tx_options = self.write_transaction_options();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
@@ -813,16 +819,23 @@ impl MongoEngine {
                 .await
                 .map_err(internal)?;
             let body: Result<bool, TxErr> = async {
-                let removed = tables
-                    .delete_one(doc! {
+                let Some(removed) = tables
+                    .find_one_and_delete(doc! {
                         "_id": { "account_id": account_id, "table_name": table_name },
                         "table_id": table_id,
                         "table_status": "DELETING",
                     })
                     .session(&mut session)
-                    .await?;
-                if removed.deleted_count == 0 {
+                    .await?
+                else {
                     return Ok(false);
+                };
+                if let Some(kept) = deleted_stream_doc(account_id, table_name, &removed) {
+                    deleted_streams
+                        .replace_one(doc! { "_id": table_id }, kept)
+                        .upsert(true)
+                        .session(&mut session)
+                        .await?;
                 }
                 tags.delete_many(doc! { "resource_arn": table_arn })
                     .session(&mut session)

@@ -8,14 +8,182 @@
 use cdrs_tokio::types::IntoRustByName;
 use extenddb_core::types::StreamSpecification;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::stream_lineage::{ShardRow, TableStreamRow};
+use extenddb_storage::stream_lineage::{ShardRow, TableStreamRow, deleted_table_row};
 
 use super::internal;
 use crate::CassandraEngine;
+use crate::cassandra_util::PolicySession as _;
+use crate::cassandra_util::Stmt;
 use crate::cassandra_util::query_rows;
 use crate::stream_util::ZERO_SEQUENCE;
 
 impl CassandraEngine {
+    /// DeleteTable's part in the table's stream, before the table row goes:
+    /// close the open shards and keep the stream's columns in
+    /// `deleted_table_streams`, so the stream stays describable and readable.
+    /// The row expires with the stream records' TTL. A table that never had
+    /// a stream keeps nothing.
+    pub(crate) async fn keep_deleted_table_stream(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+    ) -> Result<(), StorageError> {
+        let Some((table, key_schema)) = self.stream_table_row(account_id, table_name).await? else {
+            return Ok(());
+        };
+        let Some(label) = table.stream_label.as_deref() else {
+            return Ok(());
+        };
+        if table.table_id != table_id {
+            return Ok(());
+        }
+        let account_ks = self.account_keyspace(account_id);
+        self.close_streams_before(&account_ks, table_id, label)
+            .await?;
+        self.close_stream_shards(&account_ks, table_id, label)
+            .await?;
+        let spec = table
+            .stream_specification
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(internal)?;
+        let catalog_ks = self.catalog_keyspace();
+        let ttl = self.stream_retention_seconds;
+        self.session
+            .run(
+                Stmt::Write,
+                &format!(
+                    "INSERT INTO {catalog_ks}.deleted_table_streams \
+                     (account_id, table_name, table_id, stream_label, stream_specification, \
+                      key_schema, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?) USING TTL {ttl}"
+                ),
+                cdrs_tokio::query_values!(
+                    account_id,
+                    table_name,
+                    table_id,
+                    label,
+                    spec,
+                    key_schema,
+                    chrono::Utc::now().timestamp_millis()
+                ),
+            )
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    /// The deleted tables of the account that had a stream, named
+    /// `table_name` or all of them, with each one's key schema JSON.
+    pub(crate) async fn deleted_stream_rows(
+        &self,
+        account_id: &str,
+        table_name: Option<&str>,
+    ) -> Result<Vec<(TableStreamRow, String)>, StorageError> {
+        let catalog_ks = self.catalog_keyspace();
+        let columns = "table_name, table_id, stream_label, stream_specification, key_schema";
+        let rows = match table_name {
+            Some(name) => {
+                query_rows::<StorageError>(
+                    &self.session,
+                    &format!(
+                        "SELECT {columns} FROM {catalog_ks}.deleted_table_streams \
+                         WHERE account_id = ? AND table_name = ?"
+                    ),
+                    cdrs_tokio::query_values!(account_id, name),
+                    "deleted_stream_rows",
+                )
+                .await?
+            }
+            None => {
+                query_rows::<StorageError>(
+                    &self.session,
+                    &format!(
+                        "SELECT {columns} FROM {catalog_ks}.deleted_table_streams \
+                         WHERE account_id = ?"
+                    ),
+                    cdrs_tokio::query_values!(account_id),
+                    "deleted_stream_rows",
+                )
+                .await?
+            }
+        };
+        rows.into_iter()
+            .map(|r| {
+                let spec: Option<String> = r.get_by_name("stream_specification").ok().flatten();
+                let spec = spec
+                    .as_deref()
+                    .map(serde_json::from_str::<StreamSpecification>)
+                    .transpose()
+                    .map_err(internal)?;
+                Ok((
+                    deleted_table_row(
+                        r.get_r_by_name("table_name").map_err(internal)?,
+                        r.get_r_by_name("table_id").map_err(internal)?,
+                        r.get_r_by_name("stream_label").map_err(internal)?,
+                        spec.and_then(|s| s.stream_view_type),
+                    ),
+                    r.get_r_by_name("key_schema").map_err(internal)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The rows a stream ARN's table name can name, the live table first and
+    /// then the deleted ones, and the shard rows of all of them.
+    pub(crate) async fn stream_candidates(
+        &self,
+        account_id: &str,
+        table_name: &str,
+    ) -> Result<(Vec<(TableStreamRow, String)>, Vec<ShardRow>), StorageError> {
+        let mut candidates: Vec<(TableStreamRow, String)> = self
+            .stream_table_row(account_id, table_name)
+            .await?
+            .into_iter()
+            .collect();
+        candidates.extend(
+            self.deleted_stream_rows(account_id, Some(table_name))
+                .await?,
+        );
+        extenddb_storage::stream_lineage::without_shadowed_deleted(&mut candidates, |(t, _)| t);
+        let account_ks = self.account_keyspace(account_id);
+        let mut shards = Vec::new();
+        for (t, _) in &candidates {
+            shards.extend(
+                self.stream_shard_rows(&account_ks, Some(&t.table_id))
+                    .await?,
+            );
+        }
+        Ok((candidates, shards))
+    }
+
+    /// The table a shard id of a stream ARN's table name belongs to: the live
+    /// table when the shard is its, else the deleted table with the shard's
+    /// table id.
+    pub(crate) async fn stream_table_for_shard(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        shard_id: &str,
+    ) -> Result<Option<TableStreamRow>, StorageError> {
+        let shard_table = super::shard_table_id(shard_id);
+        if let Some((table, _)) = self.stream_table_row(account_id, table_name).await?
+            && shard_table == Some(table.table_id.as_str())
+        {
+            return Ok(Some(table));
+        }
+        let Some(shard_table) = shard_table else {
+            return Ok(None);
+        };
+        Ok(self
+            .deleted_stream_rows(account_id, Some(table_name))
+            .await?
+            .into_iter()
+            .map(|(t, _)| t)
+            .find(|t| t.table_id == shard_table))
+    }
+
     fn table_stream_row(
         table_name: String,
         row: &cdrs_tokio::types::rows::Row,

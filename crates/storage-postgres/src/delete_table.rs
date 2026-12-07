@@ -24,6 +24,7 @@ use extenddb_storage::error::StorageError;
 
 use crate::PostgresEngine;
 use crate::data::LockHolders;
+use crate::deleted_table_streams::keep_deleted_table_stream;
 use crate::table_helpers::{IndexRow, TableRow};
 
 impl PostgresEngine {
@@ -202,7 +203,7 @@ impl PostgresEngine {
         #[cfg(feature = "test-hooks")]
         test_pause::reached(test_pause::DeleteTablePoint::BeforeDrops).await;
 
-        // Deleting the tables row cascades to indexes and stream rows via FK
+        // Deleting the tables row cascades to index rows via FK
         // CASCADE, and to vector index rows through
         // vector_indexes_table_id_fkey. The data tables need dropping, and
         // the cascade takes away the rows that name them, which is why the
@@ -336,7 +337,9 @@ impl PostgresEngine {
                     // starts, once the holder is done.
                     if !remove_deleting_row(&engine.pool, &table_arn, &table_id).await? {
                         engine.control_plane_notify.notify_one();
+                        return Ok(());
                     }
+                    engine.close_deleted_table_shards_or_log(&table_id).await;
                     Ok(())
                 })
                 .await
@@ -345,6 +348,9 @@ impl PostgresEngine {
                 tx.commit()
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
+                if row.stream_label.is_some() {
+                    self.close_deleted_table_shards_or_log(&row.table_id).await;
+                }
             }
         } else {
             // Async delete: set DELETING status with a scheduled removal time.
@@ -634,6 +640,9 @@ async fn remove_deleting_row(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
+    keep_deleted_table_stream(&mut tx, table_id)
+        .await
+        .map_err(internal)?;
     sqlx::query("DELETE FROM tables WHERE table_id = $1 AND table_status = 'DELETING'")
         .bind(table_id)
         .execute(&mut *tx)
@@ -711,6 +720,7 @@ async fn remove_after_savepoint(
         .bind(table_arn)
         .execute(&mut *tx)
         .await?;
+    keep_deleted_table_stream(&mut *tx, table_id).await?;
     sqlx::query("DELETE FROM tables WHERE table_id = $1")
         .bind(table_id)
         .execute(&mut *tx)

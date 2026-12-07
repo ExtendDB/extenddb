@@ -264,3 +264,154 @@ async fn live_stream_disable_closes_and_enable_replaces() {
     audit(&engine, "lifecycle").await;
     finish(engine).await;
 }
+
+/// DeleteTable keeps the table's stream: DescribeStream answers DISABLED
+/// with the table's name and every shard closed, GetShardIterator accepts
+/// its shards, and once the name is used again ListStreams lists the new
+/// stream first. The retention sweep removes it, shards included, once the
+/// window has passed.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_stream_of_a_deleted_table_stays_until_the_sweep() {
+    use extenddb_core::types::DeleteTableInput;
+    let engine = engine().await;
+    let first = stream_table(&engine, "gone").await;
+    let old = first.latest_stream_arn.expect("arn");
+    let delete = DeleteTableInput {
+        table_name: "gone".to_owned(),
+    };
+    engine
+        .delete_table(ACCOUNT, delete.clone())
+        .await
+        .expect("delete");
+    let d = describe_stream(&engine, &old).await;
+    assert!(matches!(d.stream_status, StreamStatus::Disabled));
+    assert_eq!(d.table_name, "gone");
+    assert_eq!(d.shards.len(), 4);
+    for s in &d.shards {
+        assert!(s.sequence_number_range.ending_sequence_number.is_some());
+        engine
+            .validate_shard(ACCOUNT, &old, &s.shard_id)
+            .await
+            .expect("a shard of the deleted table's stream");
+    }
+
+    let new = stream_table(&engine, "gone")
+        .await
+        .latest_stream_arn
+        .expect("new arn");
+    async fn listed(engine: &MongoEngine) -> Vec<String> {
+        let (page, _) = engine
+            .list_streams(ACCOUNT, Some("gone"), 100, None)
+            .await
+            .expect("list");
+        page.into_iter().map(|s| s.stream_arn).collect()
+    }
+    assert_eq!(listed(&engine).await, [new.clone(), old.clone()]);
+    assert!(matches!(
+        describe_stream(&engine, &new).await.stream_status,
+        StreamStatus::Enabled
+    ));
+
+    engine
+        .catalog_db
+        .collection::<Document>("deleted_table_streams")
+        .update_many(
+            doc! {},
+            doc! { "$set": { "deleted_at": mongodb::bson::DateTime::from_millis(0) } },
+        )
+        .await
+        .expect("age the kept stream");
+    engine
+        .cleanup_expired_stream_records(24)
+        .await
+        .expect("sweep");
+    let swept = engine
+        .describe_stream(
+            ACCOUNT,
+            &DescribeStreamInput {
+                stream_arn: old.clone(),
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .expect_err("swept");
+    assert!(matches!(swept, StorageError::TableNotFound(_)), "{swept:?}");
+    assert_eq!(listed(&engine).await, [new]);
+    let left = engine
+        .data_db
+        .collection::<Document>("stream_shards")
+        .count_documents(doc! { "table_id": &first.table_id })
+        .await
+        .expect("count");
+    assert_eq!(left, 0);
+    engine
+        .delete_table(ACCOUNT, delete)
+        .await
+        .expect("clean up");
+    finish(engine).await;
+}
+
+/// Deleting the account removes its deleted tables' streams, shards and
+/// records included, so an account created again under the id finds none.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_stream_deleting_the_account_removes_its_deleted_tables_streams() {
+    use extenddb_core::types::DeleteTableInput;
+    use extenddb_storage::management_store::ManagementStore;
+    let engine = engine().await;
+    let store =
+        crate::MongoCatalogStore::on_database(engine.client.clone(), engine.catalog_db.clone())
+            .with_data_database_for_tests(engine.data_db.clone());
+    store
+        .create_account(ACCOUNT, "acct")
+        .await
+        .expect("account");
+    let table = stream_table(&engine, "gone").await;
+    let arn = table.latest_stream_arn.expect("arn");
+    engine
+        .delete_table(
+            ACCOUNT,
+            DeleteTableInput {
+                table_name: "gone".to_owned(),
+            },
+        )
+        .await
+        .expect("delete");
+    store.delete_account(ACCOUNT).await.expect("delete account");
+    store
+        .create_account(ACCOUNT, "acct")
+        .await
+        .expect("account again");
+
+    let (listed, _) = engine
+        .list_streams(ACCOUNT, None, 100, None)
+        .await
+        .expect("list");
+    assert!(listed.is_empty(), "{listed:?}");
+    let err = engine
+        .describe_stream(
+            ACCOUNT,
+            &DescribeStreamInput {
+                stream_arn: arn,
+                limit: None,
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .expect_err("gone");
+    assert!(matches!(err, StorageError::TableNotFound(_)), "{err:?}");
+    for (db, coll) in [
+        (&engine.catalog_db, "deleted_table_streams"),
+        (&engine.data_db, "stream_shards"),
+    ] {
+        let left = db
+            .collection::<Document>(coll)
+            .count_documents(doc! {})
+            .await
+            .expect("count");
+        assert_eq!(left, 0, "{coll}");
+    }
+    finish(engine).await;
+}

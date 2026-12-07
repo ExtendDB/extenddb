@@ -225,6 +225,18 @@ impl PostgresEngine {
             .await
     }
 
+    /// Close every open shard of the table, of any stream, as
+    /// [`Self::close_stream_shards`] closes one stream's.
+    pub(crate) async fn close_all_stream_shards(&self, table_id: &str) -> Result<(), StorageError> {
+        self.close_selected_shards(table_id, "", |_, _, rows| {
+            rows.iter()
+                .filter(|r| r.ending_sequence_number.is_none())
+                .map(|r| r.shard_id.clone())
+                .collect()
+        })
+        .await
+    }
+
     async fn close_selected_shards(
         &self,
         table_id: &str,

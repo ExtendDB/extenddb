@@ -37,12 +37,12 @@ fn internal(e: impl std::fmt::Display) -> StorageError {
     StorageError::Internal(e.to_string())
 }
 
-fn spec_of(doc: &Document) -> Option<StreamSpecification> {
+pub(crate) fn spec_of(doc: &Document) -> Option<StreamSpecification> {
     doc.get("stream_specification")
         .and_then(|b| bson::from_bson(b.clone()).ok())
 }
 
-fn table_row(table_name: &str, doc: &Document) -> TableStreamRow {
+pub(crate) fn table_row(table_name: &str, doc: &Document) -> TableStreamRow {
     TableStreamRow {
         table_name: table_name.to_owned(),
         table_id: doc.get_str("table_id").unwrap_or_default().to_owned(),
@@ -160,6 +160,18 @@ impl MongoEngine {
     async fn close_streams_before(&self, table_id: &str, label: &str) -> Result<(), StorageError> {
         self.close_selected_shards(table_id, label, open_shard_ids_before)
             .await
+    }
+
+    /// Close the open shards of every stream of the table, as DeleteTable
+    /// does before the table document goes.
+    pub(crate) async fn close_all_stream_shards(&self, table_id: &str) -> Result<(), StorageError> {
+        self.close_selected_shards(table_id, "", |table_id, _, rows| {
+            rows.iter()
+                .filter(|r| r.table_id == table_id && r.ending_sequence_number.is_none())
+                .map(|r| r.shard_id.clone())
+                .collect()
+        })
+        .await
     }
 
     async fn close_selected_shards(

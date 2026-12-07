@@ -12,8 +12,8 @@
 use extenddb_core::types::{StreamSpecification, StreamViewType};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::stream_lineage::{
-    SHARDS_PER_STREAM, ShardRow, StreamChange, TableStreamRow, disabled_stream_to_close,
-    next_stream_label, shard_id, stored_specification, stream_change,
+    SHARDS_PER_STREAM, ShardRow, StreamChange, TableStreamRow, deleted_table_row,
+    disabled_stream_to_close, next_stream_label, shard_id, stored_specification, stream_change,
 };
 
 use crate::store::SqliteEngine;
@@ -169,6 +169,102 @@ impl SqliteEngine {
         Ok(None)
     }
 
+    /// DeleteTable's part in the table's stream, in its transaction before the
+    /// table row goes: close the open shards and keep the stream's columns in
+    /// `deleted_table_streams`, so the stream stays describable and readable
+    /// until the retention sweep removes it. A table that never had a stream
+    /// keeps nothing.
+    pub(crate) async fn keep_deleted_table_stream(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        table_id: &str,
+    ) -> Result<(), StorageError> {
+        Self::close_stream_shards(tx, table_id).await?;
+        let now = time::OffsetDateTime::now_utc();
+        let now_ms = now
+            .unix_timestamp()
+            .saturating_mul(1_000)
+            .saturating_add(i64::from(now.millisecond()));
+        sqlx::query(
+            "INSERT OR REPLACE INTO deleted_table_streams \
+               (table_id, account_id, table_name, stream_label, stream_specification, \
+                key_schema, deleted_at) \
+             SELECT table_id, account_id, table_name, stream_label, stream_specification, \
+                    key_schema, ? \
+             FROM tables WHERE table_id = ? AND stream_label IS NOT NULL",
+        )
+        .bind(crate::sqlite_util::format_epoch_millis(now_ms))
+        .bind(table_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    /// The deleted tables of the account that had a stream, named
+    /// `table_name` or all of them, with each one's key schema JSON.
+    pub(crate) async fn deleted_stream_rows(
+        &self,
+        account_id: &str,
+        table_name: Option<&str>,
+    ) -> Result<Vec<(TableStreamRow, String)>, StorageError> {
+        let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT table_name, table_id, stream_label, stream_specification, key_schema \
+             FROM deleted_table_streams WHERE account_id = ? AND (? IS NULL OR table_name = ?) \
+             ORDER BY deleted_at DESC",
+        )
+        .bind(account_id)
+        .bind(table_name)
+        .bind(table_name)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        rows.into_iter()
+            .map(|(table_name, table_id, label, spec, key_schema)| {
+                let spec: Option<StreamSpecification> = spec
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(internal)?;
+                Ok((
+                    deleted_table_row(
+                        table_name,
+                        table_id,
+                        label,
+                        spec.and_then(|s| s.stream_view_type),
+                    ),
+                    key_schema,
+                ))
+            })
+            .collect()
+    }
+
+    /// The rows a stream ARN's table name can name, the live table first and
+    /// then the deleted ones, and the shard rows of all of them.
+    pub(crate) async fn stream_candidates(
+        &self,
+        account_id: &str,
+        table_name: &str,
+    ) -> Result<(Vec<(TableStreamRow, String)>, Vec<ShardRow>), StorageError> {
+        let mut candidates: Vec<(TableStreamRow, String)> = self
+            .stream_table_row(account_id, table_name)
+            .await?
+            .into_iter()
+            .collect();
+        candidates.extend(
+            self.deleted_stream_rows(account_id, Some(table_name))
+                .await?,
+        );
+        extenddb_storage::stream_lineage::without_shadowed_deleted(&mut candidates, |(t, _)| t);
+        let mut shards = Vec::new();
+        for (t, _) in &candidates {
+            shards.extend(
+                self.stream_shard_rows(account_id, Some(&t.table_id))
+                    .await?,
+            );
+        }
+        Ok((candidates, shards))
+    }
+
     /// The table's stream columns and its key schema JSON, by name.
     pub(crate) async fn stream_table_row(
         &self,
@@ -234,7 +330,8 @@ impl SqliteEngine {
     }
 
     /// The shard rows of one table, or of every table of the account when
-    /// `table_id` is `None`.
+    /// `table_id` is `None`: its live tables and the deleted ones that kept a
+    /// stream.
     pub(crate) async fn stream_shard_rows(
         &self,
         account_id: &str,
@@ -243,9 +340,13 @@ impl SqliteEngine {
         let rows: Vec<ShardTuple> = sqlx::query_as(
             "SELECT s.table_id, s.shard_id, s.parent_shard_id, s.starting_sequence_number, \
                     s.ending_sequence_number \
-             FROM stream_shards s JOIN tables t ON t.table_id = s.table_id \
-             WHERE t.account_id = ? AND (? IS NULL OR s.table_id = ?)",
+             FROM stream_shards s \
+             WHERE s.table_id IN (SELECT table_id FROM tables WHERE account_id = ? \
+                                  UNION SELECT table_id FROM deleted_table_streams \
+                                  WHERE account_id = ?) \
+               AND (? IS NULL OR s.table_id = ?)",
         )
+        .bind(account_id)
         .bind(account_id)
         .bind(table_id)
         .bind(table_id)

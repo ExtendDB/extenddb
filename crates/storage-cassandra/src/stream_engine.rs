@@ -40,21 +40,31 @@ impl CassandraEngine {
                 StorageError::Internal(format!("Invalid shard_id format: {shard_id}"))
             })?;
 
+        // A deleted table that kept its stream is found by its row in
+        // `deleted_table_streams`.
         let catalog_keyspace = self.catalog_keyspace();
-        let query = format!("SELECT account_id FROM {catalog_keyspace}.tables WHERE table_id = ?");
-        let result = self
-            .session
-            .run(Stmt::Read, &query, cdrs_tokio::query_values!(table_id))
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let mut row = None;
+        for table in ["tables", "deleted_table_streams"] {
+            let query =
+                format!("SELECT account_id FROM {catalog_keyspace}.{table} WHERE table_id = ?");
+            let result = self
+                .session
+                .run(Stmt::Read, &query, cdrs_tokio::query_values!(table_id))
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            row = result
+                .response_body()
+                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .into_rows()
+                .unwrap_or_default()
+                .into_iter()
+                .next();
+            if row.is_some() {
+                break;
+            }
+        }
 
-        let account_id: String = result
-            .response_body()
-            .map_err(|e| StorageError::Internal(e.to_string()))?
-            .into_rows()
-            .unwrap_or_default()
-            .into_iter()
-            .next()
+        let account_id: String = row
             .ok_or_else(|| {
                 StorageError::TableNotFound(format!("No table found for shard {shard_id}"))
             })?
@@ -100,7 +110,9 @@ impl StreamEngine for CassandraEngine {
         Box::pin(async move {
             // Cassandra has no joins, so the stream resolves in two sequential
             // round trips: the table the ARN names (catalog keyspace, by
-            // primary key: its id and current stream label), then the shard
+            // primary key: its id and current stream label, or the deleted
+            // table with the shard's table id when the live table is not the
+            // shard's), then the shard
             // row and the records, issued together and awaited together on the
             // account keyspace. The shard is the table's when its row carries
             // that table id, and the stream's when `shard_in_stream` says so
@@ -118,7 +130,10 @@ impl StreamEngine for CassandraEngine {
             // iterator's position together with the shard row read, and the
             // range the shard row gives is applied to the rows it returns.
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let Some((table, _)) = self.stream_table_row(&account_id, &table_name).await? else {
+            let Some(table) = self
+                .stream_table_for_shard(&account_id, &table_name, &shard_id)
+                .await?
+            else {
                 return Err(extenddb_storage::util::stream_does_not_exist());
             };
             let keyspace = self.account_keyspace_for(&account_id);
@@ -262,19 +277,15 @@ impl StreamEngine for CassandraEngine {
         let exclusive_start_shard_id = input.exclusive_start_shard_id.clone();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn_str)?;
-            let (table, ks_json) = self
-                .stream_table_row(&account_id, &table_name)
-                .await?
-                .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn_str))?;
-            let key_schema = serde_json::from_str(&ks_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let account_keyspace = self.account_keyspace_for(&account_id);
-            let shards = self
-                .stream_shard_rows(&account_keyspace, Some(&table.table_id))
-                .await?;
+            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
+            let (table, ks_json) =
+                stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
+                    .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn_str))?;
+            let key_schema =
+                serde_json::from_str(ks_json).map_err(|e| StorageError::Internal(e.to_string()))?;
             stream_lineage::describe_stream(
                 stream_arn_str,
-                &table,
+                table,
                 key_schema,
                 stream_label,
                 &shards,
@@ -299,7 +310,13 @@ impl StreamEngine for CassandraEngine {
                 .as_deref()
                 .map(parse_stream_arn)
                 .transpose()?;
-            let tables = self.stream_table_rows(&account_id).await?;
+            let mut tables = self.stream_table_rows(&account_id).await?;
+            tables.extend(
+                self.deleted_stream_rows(&account_id, None)
+                    .await?
+                    .into_iter()
+                    .map(|(t, _)| t),
+            );
             let account_keyspace = self.account_keyspace_for(&account_id);
             let shards = self.stream_shard_rows(&account_keyspace, None).await?;
             stream_lineage::list_streams(
@@ -313,7 +330,8 @@ impl StreamEngine for CassandraEngine {
         })
     }
 
-    /// No-op: Cassandra native TTL handles stream record expiry automatically.
+    /// No-op: Cassandra native TTL expires stream records and the
+    /// `deleted_table_streams` rows.
     fn cleanup_expired_stream_records(
         &self,
         _retention_hours: i64,
@@ -367,17 +385,10 @@ impl StreamEngine for CassandraEngine {
         let shard_id = shard_id.to_string();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let table = self.stream_table_row(&account_id, &table_name).await?;
-            let shards = match &table {
-                Some((t, _)) => {
-                    let account_keyspace = self.account_keyspace_for(&account_id);
-                    self.stream_shard_rows(&account_keyspace, Some(&t.table_id))
-                        .await?
-                }
-                None => Vec::new(),
-            };
+            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
             stream_lineage::validate_shard(
-                table.as_ref().map(|(t, _)| t),
+                stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
+                    .map(|(t, _)| t),
                 &stream_label,
                 &shards,
                 &shard_id,

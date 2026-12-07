@@ -352,7 +352,8 @@ impl PostgresEngine {
     /// for good. `stream_shards` is in the data database and `tables` in the
     /// catalog, so this is two steps: candidates are shards older than the
     /// retention window belonging to a table with no records left, and only those whose table id
-    /// is absent from the catalog are removed. A table created moments ago is
+    /// is absent from the catalog's `tables` and `deleted_table_streams` are
+    /// removed. A table created moments ago is
     /// never a candidate, because its shards are younger than the window, so
     /// the gap between inserting shards and committing the catalog row cannot
     /// be mistaken for a deletion. A live table's unused shards (after a
@@ -377,12 +378,14 @@ impl PostgresEngine {
         if candidates.is_empty() {
             return Ok(0);
         }
-        let live: Vec<String> =
-            sqlx::query_scalar("SELECT table_id FROM tables WHERE table_id = ANY($1)")
-                .bind(&candidates)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT table_id FROM tables WHERE table_id = ANY($1) \
+             UNION SELECT table_id FROM deleted_table_streams WHERE table_id = ANY($1)",
+        )
+        .bind(&candidates)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
         let gone: Vec<String> = candidates
             .into_iter()
             .filter(|id| !live.contains(id))
@@ -462,7 +465,20 @@ impl StreamEngine for PostgresEngine {
             // account) returns no rows. Whether the shard belongs to the stream
             // the ARN's label names is decided in Rust from the table's label
             // and the shard id (`shard_in_stream`), with a third round trip for
-            // a legacy id only: whether the table has a labelled shard.
+            // a legacy id only: whether the table has a labelled shard. A
+            // shard that is not the live table's is looked up among the
+            // deleted tables of that name.
+            let deleted = || {
+                let after = after_sequence.as_deref();
+                self.deleted_stream_records(
+                    &account_id,
+                    &table_name,
+                    &stream_label,
+                    &shard_id,
+                    after,
+                    limit,
+                )
+            };
             let table: Option<(String, Option<String>)> = sqlx::query_as(
                 "SELECT table_id, stream_label FROM tables \
                  WHERE account_id = $1 AND table_name = $2",
@@ -473,7 +489,7 @@ impl StreamEngine for PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
             let Some((table_id, table_label)) = table else {
-                return Err(extenddb_storage::util::stream_does_not_exist());
+                return deleted().await;
             };
 
             // Number a batch of the shard's committed records first, so the
@@ -484,27 +500,27 @@ impl StreamEngine for PostgresEngine {
             self.number_before_read_or_log(&shard_id, Some(&table_id))
                 .await;
 
-            let rows: Vec<(String, Option<serde_json::Value>)> = if let Some(after) = after_sequence
-            {
-                sqlx::query_as(STREAM_RECORDS_AFTER)
-                    .bind(&shard_id)
-                    .bind(&table_id)
-                    .bind(&after)
-                    .bind(limit)
-                    .fetch_all(&self.data_pool)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?
-            } else {
-                sqlx::query_as(STREAM_RECORDS_FROM_START)
-                    .bind(&shard_id)
-                    .bind(&table_id)
-                    .bind(limit)
-                    .fetch_all(&self.data_pool)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?
-            };
+            let rows: Vec<(String, Option<serde_json::Value>)> =
+                if let Some(after) = &after_sequence {
+                    sqlx::query_as(STREAM_RECORDS_AFTER)
+                        .bind(&shard_id)
+                        .bind(&table_id)
+                        .bind(after)
+                        .bind(limit)
+                        .fetch_all(&self.data_pool)
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?
+                } else {
+                    sqlx::query_as(STREAM_RECORDS_FROM_START)
+                        .bind(&shard_id)
+                        .bind(&table_id)
+                        .bind(limit)
+                        .fetch_all(&self.data_pool)
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?
+                };
             let Some((row_shard_id, _)) = rows.first() else {
-                return Err(extenddb_storage::util::stream_does_not_exist());
+                return deleted().await;
             };
             if !shard_in_stream(
                 &table_id,
@@ -540,17 +556,14 @@ impl StreamEngine for PostgresEngine {
         let exclusive_start_shard_id = input.exclusive_start_shard_id.clone();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let (table, ks_json) = self
-                .stream_table_row(&account_id, &table_name)
-                .await?
-                .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn))?;
-            let key_schema = from_catalog_json(ks_json)?;
-            let shards = self
-                .stream_shard_rows(std::slice::from_ref(&table.table_id))
-                .await?;
+            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
+            let (table, ks_json) =
+                stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
+                    .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn))?;
+            let key_schema = from_catalog_json(ks_json.clone())?;
             stream_lineage::describe_stream(
                 stream_arn,
-                &table,
+                table,
                 key_schema,
                 stream_label,
                 &shards,
@@ -576,7 +589,9 @@ impl StreamEngine for PostgresEngine {
                 .as_deref()
                 .map(parse_stream_arn)
                 .transpose()?;
-            let tables = self.stream_table_rows(&account_id).await?;
+            let mut tables = self.stream_table_rows(&account_id).await?;
+            let deleted = self.deleted_stream_rows(&account_id, None).await?;
+            tables.extend(deleted.into_iter().map(|(t, _)| t));
             let ids: Vec<String> = tables.iter().map(|t| t.table_id.clone()).collect();
             let shards = self.stream_shard_rows(&ids).await?;
             stream_lineage::list_streams(
@@ -603,6 +618,7 @@ impl StreamEngine for PostgresEngine {
             .execute(&self.data_pool)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+            self.sweep_deleted_table_streams(retention_hours).await?;
             self.cleanup_orphaned_stream_shards(retention_hours).await?;
             Ok(result.rows_affected())
         })
@@ -676,16 +692,10 @@ impl StreamEngine for PostgresEngine {
         let shard_id = shard_id.to_string();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let table = self.stream_table_row(&account_id, &table_name).await?;
-            let shards = match &table {
-                Some((t, _)) => {
-                    self.stream_shard_rows(std::slice::from_ref(&t.table_id))
-                        .await?
-                }
-                None => Vec::new(),
-            };
+            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
             stream_lineage::validate_shard(
-                table.as_ref().map(|(t, _)| t),
+                stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
+                    .map(|(t, _)| t),
                 &stream_label,
                 &shards,
                 &shard_id,

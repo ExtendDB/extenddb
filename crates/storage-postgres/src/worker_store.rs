@@ -90,7 +90,7 @@ impl PostgresEngine {
         // data tables are dropped before the catalog row: if any data DDL
         // fails, the transaction rolls back and the row remains DELETING for
         // the next pass. Once the data transaction commits, deleting the table
-        // row cascades its index and stream rows without orphaning data tables.
+        // row cascades its index rows without orphaning data tables.
         let mut tx = self
             .pool
             .begin()
@@ -162,7 +162,10 @@ impl PostgresEngine {
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
 
             // The successful data drop makes it safe to remove the catalog row.
-            // CASCADE removes indexes and streams.
+            // CASCADE removes indexes; the stream stays for the retention window.
+            crate::deleted_table_streams::keep_deleted_table_stream(&mut tx, table_id)
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query("DELETE FROM tables WHERE table_id = $1")
                 .bind(table_id)
                 .execute(&mut *tx)
@@ -175,6 +178,10 @@ impl PostgresEngine {
         tx.commit()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // The removed tables' shards, and any a DeleteTable left open.
+        if let Err(e) = self.close_open_deleted_table_shards().await {
+            tracing::warn!("closing the stream shards of deleted tables failed: {e}");
+        }
 
         Ok(ControlPlanePass {
             transitions,
