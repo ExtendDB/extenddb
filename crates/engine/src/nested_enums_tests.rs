@@ -249,6 +249,165 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         ),
         Some(format!("10 validation errors detected: {}", ten.join("; "))),
     ));
+    // The service skips a member that the model of its structure does not
+    // have, with all that the member holds, so the refusal of the value
+    // stands. The last two rows hold members that the model has, and their
+    // wrong JSON type answers first (measured 2026-12-07).
+    let gsi_all = |members: Value| json!({"GlobalSecondaryIndexes": [with(index("gsi", "g", "all"), members)]});
+    let all = projection("all", "globalSecondaryIndexes.1.member");
+    let view_fault = refused("x", VIEW, VIEW_SET);
+    let mut lsi_all = with(
+        bad_lsi(),
+        json!({"AttributeDefinitions": defs(&["pk", "sk", "l"])}),
+    );
+    lsi_all["LocalSecondaryIndexes"][0]["Projection"]["ProjectionType"] = json!("all");
+    lsi_all["LocalSecondaryIndexes"][0]["ProvisionedThroughput"] = json!([1]);
+    let projection_x =
+        json!({"Projection": {"ProjectionType": "all", "XFoo": {"KeySchema": ["x"]}}});
+    rows.extend([
+        (
+            create(with(
+                gsi_all(json!({})),
+                json!({"XFoo": {"KeySchema": ["x"]}}),
+            )),
+            all.clone(),
+        ),
+        (
+            create(with(
+                gsi_all(json!({})),
+                json!({"Extra": {"Projection": [1]}}),
+            )),
+            all.clone(),
+        ),
+        (
+            create(with(
+                gsi_all(json!({})),
+                json!({"Tags": [{"Key": "k", "Value": "v", "Update": 1}]}),
+            )),
+            all.clone(),
+        ),
+        (create(gsi_all(json!({"Delete": 1}))), all.clone()),
+        (create(gsi_all(projection_x)), all),
+        (
+            create(lsi_all),
+            projection("all", "localSecondaryIndexes.1.member"),
+        ),
+        (
+            update(json!({
+                "AttributeDefinitions": defs(&["g"]),
+                "GlobalSecondaryIndexUpdates": [{"Create": with(
+                    index("gsi", "g", "all"),
+                    json!({"Extra": {"ProvisionedThroughput": [1]}}),
+                )}],
+            })),
+            projection("all", "globalSecondaryIndexUpdates.1.member.create"),
+        ),
+        (
+            update(json!({"StreamSpecification": {
+                "StreamEnabled": true, "StreamViewType": "x", "Projection": 5,
+            }})),
+            view_fault.clone(),
+        ),
+        (
+            update(with(stream(true, "x"), json!({"KeySchema": ["x"]}))),
+            view_fault.clone(),
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"ReplicaUpdates": [{"Create": {
+                    "RegionName": "us-west-2", "ProvisionedThroughput": [1],
+                }}]}),
+            )),
+            view_fault.clone(),
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"AttributeDefinitions": [
+                    {"AttributeName": "g", "AttributeType": "S", "KeyType": {}},
+                ]}),
+            )),
+            view_fault,
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"TableThroughputMode": {"PROVISIONED": null}}),
+            )),
+            None,
+        ),
+        (
+            update(with(
+                stream(true, "x"),
+                json!({"ReplicaUpdates": [{"Create": [1]}]}),
+            )),
+            None,
+        ),
+    ]);
+    // The public model reads each of these members as a structure, a list of
+    // structures or an enum, written here with the wrong JSON type beside a
+    // refused value. DynamoDB is expected to answer SerializationException,
+    // as it does to the two rows above and the rows below. These rows are
+    // not measured.
+    let vector = |members: Value| {
+        let index = json!({
+            "IndexName": "v",
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "VectorAttribute": {"AttributeName": "vec"},
+            "Projection": {"ProjectionType": "ALL"},
+        });
+        with(index, members)
+    };
+    let projection_object = || json!({"Projection": {"ProjectionType": {"ALL": null}}});
+    let vector_attribute = || json!({"VectorAttribute": ["vec"]});
+    for members in [
+        json!({"GlobalTableWitnessUpdates": [{"Create": 5}]}),
+        json!({"GlobalTableWitnessUpdates": [{"Delete": [1]}]}),
+        json!({"GlobalTableWitnessUpdates": [5]}),
+        json!({"MultiRegionConsistency": {"STRONG": null}}),
+        json!({"GlobalTableSettingsReplicationMode": {"ENABLED": null}}),
+        json!({"ReplicaUpdates": [{"Create": {
+            "RegionName": "us-west-2", "ProvisionedThroughputOverride": [1],
+        }}]}),
+        json!({"ReplicaUpdates": [{"Create": {
+            "RegionName": "us-west-2", "TableClassOverride": {"STANDARD": null},
+        }}]}),
+        json!({"ReplicaUpdates": [{"Update": {
+            "RegionName": "us-west-2",
+            "GlobalSecondaryIndexes": [{"IndexName": "g", "OnDemandThroughputOverride": [1]}],
+        }}]}),
+        json!({"VectorIndexUpdates": [{"Delete": ["v"]}]}),
+        json!({"VectorIndexUpdates": [{"Create": vector(projection_object())}]}),
+        json!({"VectorIndexUpdates": [{"Create": vector(vector_attribute())}]}),
+        json!({"MultiRegionConsistency": ["STRONG"]}),
+        json!({"MultiRegionConsistency": 5}),
+        json!({"GlobalTableSettingsReplicationMode": ["ENABLED"]}),
+        json!({"GlobalTableWitnessUpdates": {"Create": {"RegionName": "us-west-2"}}}),
+        json!({"GlobalTableWitnessUpdates": "x"}),
+        json!({"ReplicaUpdates": [{"Create": {
+            "RegionName": "us-west-2", "TableClassOverride": ["STANDARD"],
+        }}]}),
+        json!({"ReplicaUpdates": [{"Update": {
+            "RegionName": "us-west-2", "GlobalSecondaryIndexes": {"IndexName": "g"},
+        }}]}),
+        json!({"SSESpecification": {"Enabled": true, "SSEType": ["KMS"]}}),
+    ] {
+        rows.push((update(with(stream(true, "x"), members)), None));
+    }
+    for members in [
+        json!({"VectorIndexes": [vector(projection_object())]}),
+        json!({"VectorIndexes": [vector(vector_attribute())]}),
+        json!({"VectorIndexes": [vector(json!({"SearchSchema": [
+            {"AttributeName": "s", "SearchSchemaElementType": {"HASH": null}},
+        ]}))]}),
+        json!({"GlobalTableSettingsReplicationMode": {"ENABLED": null}}),
+        json!({"GlobalTableSettingsReplicationMode": ["ENABLED"]}),
+        json!({"SSESpecification": {"Enabled": true, "SSEType": ["KMS"]}}),
+    ] {
+        rows.push((create(with(gsi_all(json!({})), members)), None));
+    }
     // A member of the wrong JSON type answers first. `ReplicaUpdates` holds
     // objects (measured 2026-11-25). Beside a refused value, so is a
     // structure written as a JSON array and an enum written as an object

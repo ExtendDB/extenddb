@@ -13,8 +13,10 @@
 //!
 //! The typed read takes a structure written as a JSON array and an enum
 //! written as a JSON object, which the service refuses while it reads the
-//! body (#1106). With a value replaced, such a member would no longer stop
-//! the read, so [`EnumFaults`] then refuses it as the service does.
+//! body (#1106). It takes any JSON value for some members of the model, and
+//! it does not read others. With a value replaced, a member of the wrong JSON
+//! type would then no longer stop the read, so [`EnumFaults`] refuses it as
+//! the service does.
 
 use serde_json::Value;
 
@@ -32,42 +34,128 @@ const STREAM_VIEW_TYPES: &[&str] = &["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAG
 /// feature.
 const MAX_FAULTS: usize = 10;
 
-/// The members of a `CreateTable` or `UpdateTable` body that the service
-/// reads as a structure. The typed read takes `SSESpecification` as any JSON
-/// value.
-const STRUCTURES: &[&str] = &[
-    "Create",
-    "Delete",
-    "OnDemandThroughput",
-    "Projection",
-    "ProvisionedThroughput",
-    "SSESpecification",
-    "StreamSpecification",
-    "Update",
-    "WarmThroughput",
+/// How the service reads a member that [`wrong_type`] checks, with the
+/// members it checks inside it. The service skips a member that the model
+/// of its structure does not have, with all that the member holds (measured
+/// 2026-12-07), so a name is checked only where the model has it.
+enum Shape {
+    /// A JSON object.
+    Structure(&'static [(&'static str, Shape)]),
+    /// A JSON array of objects.
+    List(&'static [(&'static str, Shape)]),
+    /// A JSON string.
+    Enum,
+}
+
+use Shape::{Enum, List, Structure};
+
+/// A structure with no member that [`wrong_type`] checks.
+const STRUCTURE: Shape = Structure(&[]);
+
+const KEY_SCHEMA: Shape = List(&[("KeyType", Enum)]);
+
+const PROJECTION: Shape = Structure(&[("ProjectionType", Enum)]);
+
+/// A `GlobalSecondaryIndexes` element, or the `Create` action of a
+/// `GlobalSecondaryIndexUpdates` element.
+const INDEX: &[(&str, Shape)] = &[
+    ("KeySchema", KEY_SCHEMA),
+    ("OnDemandThroughput", STRUCTURE),
+    ("Projection", PROJECTION),
+    ("ProvisionedThroughput", STRUCTURE),
+    ("WarmThroughput", STRUCTURE),
 ];
 
-/// The members that the service reads as a list of structures.
-const STRUCTURE_LISTS: &[&str] = &[
-    "AttributeDefinitions",
-    "GlobalSecondaryIndexUpdates",
-    "GlobalSecondaryIndexes",
-    "KeySchema",
-    "LocalSecondaryIndexes",
-    "ReplicaUpdates",
-    "Tags",
+/// A `VectorIndexes` element, or the `Create` action of a
+/// `VectorIndexUpdates` element.
+const VECTOR_INDEX: &[(&str, Shape)] = &[
+    ("DistanceFunction", Enum),
+    ("Projection", PROJECTION),
+    ("SearchSchema", List(&[("SearchSchemaElementType", Enum)])),
+    ("VectorAttribute", STRUCTURE),
 ];
 
-/// The members that the service reads as an enum.
-const ENUMS: &[&str] = &[
-    "AttributeType",
-    "BillingMode",
-    "KeyType",
-    "ProjectionType",
-    "SSEType",
-    "StreamViewType",
-    "TableClass",
-    "TableThroughputMode",
+/// The `Create` or `Update` action of a `ReplicaUpdates` element.
+const REPLICA: Shape = Structure(&[
+    (
+        "GlobalSecondaryIndexes",
+        List(&[
+            ("OnDemandThroughputOverride", STRUCTURE),
+            ("ProvisionedThroughputOverride", STRUCTURE),
+        ]),
+    ),
+    ("OnDemandThroughputOverride", STRUCTURE),
+    ("ProvisionedThroughputOverride", STRUCTURE),
+    ("TableClassOverride", Enum),
+]);
+
+/// The members that a `CreateTable` body and an `UpdateTable` body both
+/// have in the public model and that hold a structure, a list of structures
+/// or an enum. `TableThroughputMode` is not in the public model, but the
+/// service reads it as an enum in both bodies (measured 2026-12-07). The
+/// typed read takes `SSESpecification` as any JSON value.
+const TABLE: &[(&str, Shape)] = &[
+    ("AttributeDefinitions", List(&[("AttributeType", Enum)])),
+    ("BillingMode", Enum),
+    ("GlobalTableSettingsReplicationMode", Enum),
+    ("OnDemandThroughput", STRUCTURE),
+    ("ProvisionedThroughput", STRUCTURE),
+    ("SSESpecification", Structure(&[("SSEType", Enum)])),
+    (
+        "StreamSpecification",
+        Structure(&[("StreamViewType", Enum)]),
+    ),
+    ("TableClass", Enum),
+    ("TableThroughputMode", Enum),
+    ("WarmThroughput", STRUCTURE),
+];
+
+/// The other members of a `CreateTable` body.
+const CREATE_TABLE: &[(&str, Shape)] = &[
+    ("GlobalSecondaryIndexes", List(INDEX)),
+    ("KeySchema", KEY_SCHEMA),
+    (
+        "LocalSecondaryIndexes",
+        List(&[("KeySchema", KEY_SCHEMA), ("Projection", PROJECTION)]),
+    ),
+    ("Tags", List(&[])),
+    ("VectorIndexes", List(VECTOR_INDEX)),
+];
+
+/// The other members of an `UpdateTable` body.
+const UPDATE_TABLE: &[(&str, Shape)] = &[
+    (
+        "GlobalSecondaryIndexUpdates",
+        List(&[
+            ("Create", Structure(INDEX)),
+            ("Delete", STRUCTURE),
+            (
+                "Update",
+                Structure(&[
+                    ("OnDemandThroughput", STRUCTURE),
+                    ("ProvisionedThroughput", STRUCTURE),
+                    ("WarmThroughput", STRUCTURE),
+                ]),
+            ),
+        ]),
+    ),
+    (
+        "GlobalTableWitnessUpdates",
+        List(&[("Create", STRUCTURE), ("Delete", STRUCTURE)]),
+    ),
+    ("MultiRegionConsistency", Enum),
+    (
+        "ReplicaUpdates",
+        List(&[
+            ("Create", REPLICA),
+            ("Delete", STRUCTURE),
+            ("Update", REPLICA),
+        ]),
+    ),
+    (
+        "VectorIndexUpdates",
+        List(&[("Create", Structure(VECTOR_INDEX)), ("Delete", STRUCTURE)]),
+    ),
 ];
 
 /// Each member outside its set: the value sent, the member's path and the
@@ -81,24 +169,25 @@ impl EnumFaults {
         faults.projections(body, "GlobalSecondaryIndexes", false);
         faults.stream_view_type(body);
         faults.projections(body, "LocalSecondaryIndexes", false);
-        faults.member_types(body)
+        faults.member_types(body, CREATE_TABLE)
     }
 
     pub(crate) fn update_table(body: &mut Value) -> Result<Self, DynamoDbError> {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexUpdates", true);
         faults.stream_view_type(body);
-        faults.member_types(body)
+        faults.member_types(body, UPDATE_TABLE)
     }
 
     /// The record, or, when it replaced a value, the `SerializationException`
     /// of a member of the wrong JSON type (see [`wrong_type`]), which the
-    /// service answers first.
-    fn member_types(self, body: &Value) -> Result<Self, DynamoDbError> {
+    /// service answers first. `members` are the members of the body that
+    /// [`TABLE`] does not hold.
+    fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
         if self.0.is_empty() {
             return Ok(self);
         }
-        wrong_type(body).map_or(Ok(self), Err)
+        wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
     }
 
     pub(crate) fn check(&self) -> Result<(), DynamoDbError> {
@@ -155,34 +244,30 @@ impl EnumFaults {
 }
 
 /// The `SerializationException` for the first member, at any depth, that the
-/// service refuses while it reads the body: a structure that is not a JSON
-/// object, an element of a list of structures that is not an object, or an
-/// enum that is an object. A null member is absent. The service gives no
-/// message for a JSON array in place of a structure, and `Start of structure
-/// or map found where not expected` for an object in place of an enum
-/// (measured 2026-11-17, 2026-11-18 and 2026-12-02). The text here names the
-/// member.
-fn wrong_type(value: &Value) -> Option<DynamoDbError> {
-    match value {
-        Value::Array(elements) => elements.iter().find_map(wrong_type),
-        Value::Object(members) => members.iter().find_map(|(name, member)| {
-            let name = name.as_str();
-            let refused = !member.is_null()
-                && ((STRUCTURES.contains(&name) && !member.is_object())
-                    || (STRUCTURE_LISTS.contains(&name)
-                        && member
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|e| !e.is_object())))
-                    || (ENUMS.contains(&name) && member.is_object()));
-            if refused {
-                return Some(DynamoDbError::SerializationException(format!(
-                    "Start of structure or map found where not expected: {name}"
-                )));
-            }
-            wrong_type(member)
-        }),
-        _ => None,
-    }
+/// service refuses while it reads the body: a member of the model written
+/// with a JSON type other than its own. That is a structure that is not a
+/// JSON object, a list of structures that is not a JSON array of objects, or
+/// an enum that is not a JSON string. `model` holds the members of the
+/// structure that `value` is (see [`Shape`]). A null member is absent. A
+/// member of another kind, such as a string, a number or a boolean, has no
+/// entry in the tables, so its JSON type is not checked here. The service
+/// gives no message for a JSON array in place of a structure, `Unexpected
+/// field type` for a string in place of a list or a structure, and `Start of
+/// structure or map found where not expected` for an object in place of an
+/// enum (measured 2026-11-17, 2026-11-18, 2026-12-02 and 2026-12-07). The
+/// text here names the member.
+fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError> {
+    value.as_object()?.iter().find_map(|(name, member)| {
+        let (_, shape) = model.iter().copied().flatten().find(|(n, _)| n == name)?;
+        match (shape, member) {
+            (_, Value::Null) | (&Enum, Value::String(_)) => None,
+            (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
+            (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
+                .iter()
+                .find_map(|element| wrong_type(element, &[inner])),
+            _ => Some(crate::serialization_exception(name.clone())),
+        }
+    })
 }
 
 // The row test takes its context from `partiql::test_context`, so it runs

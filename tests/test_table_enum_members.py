@@ -80,6 +80,7 @@ HASH = [{"AttributeName": "pk", "KeyType": "HASH"}]
 TABLE = {"AttributeDefinitions": _defs("pk", "g"), "KeySchema": HASH,
          "BillingMode": "PAY_PER_REQUEST"}
 BAD_GSI = [_index("gsi", "g", "EVERY_ATTRIBUTE")]
+GSI_ALL = [_index("gsi", "g", "all")]
 BAD_CREATE = [{"Create": _index("gsi", "g", "ALL_ATTRIBUTES")}]
 LSI = {
     "IndexName": "lsi",
@@ -88,6 +89,7 @@ LSI = {
     "Projection": {"ProjectionType": "INCLUDES"},
 }
 GSI_FAULT = _projection("EVERY_ATTRIBUTE", "globalSecondaryIndexes.1.member")
+ALL_FAULT = _projection("all", "globalSecondaryIndexes.1.member")
 CREATE_FAULT = _projection("ALL_ATTRIBUTES", "globalSecondaryIndexUpdates.1.member.create")
 
 # (id, operation, body without TableName, the answer's message or SERIALIZATION).
@@ -157,6 +159,52 @@ ROWS = [
     (f"ut-stream-{view or 'empty'}", "UpdateTable",
      {"StreamSpecification": _stream(True, view)}, _view(view))
     for view in ("NEW_AND_OLD_IMAGE", "keys_only", "", "TOTAL")
+] + [
+    # The service skips a member that the model of its structure does not
+    # have, with all that the member holds, so the refusal of the value
+    # stands. The last two rows hold members that the model has, and their
+    # wrong JSON type answers first (measured 7 Dec 2026).
+    ("ct-unknown-key-schema", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": GSI_ALL, "XFoo": {"KeySchema": ["x"]}}, ALL_FAULT),
+    ("ct-unknown-projection", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": GSI_ALL, "Extra": {"Projection": [1]}}, ALL_FAULT),
+    ("ct-tag-update", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": GSI_ALL,
+      "Tags": [{"Key": "k", "Value": "v", "Update": 1}]}, ALL_FAULT),
+    ("ct-gsi-delete", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": [{**GSI_ALL[0], "Delete": 1}]}, ALL_FAULT),
+    ("ct-projection-unknown", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": [
+         {**GSI_ALL[0], "Projection": {"ProjectionType": "all", "XFoo": {"KeySchema": ["x"]}}}]},
+     ALL_FAULT),
+    ("ct-lsi-throughput", "CreateTable",
+     {**TABLE, "AttributeDefinitions": _defs("pk", "sk", "l"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
+      "LocalSecondaryIndexes": [{**LSI, "Projection": {"ProjectionType": "all"},
+                                 "ProvisionedThroughput": [1]}]},
+     _projection("all", "localSecondaryIndexes.1.member")),
+    ("ut-create-unknown", "UpdateTable",
+     {"AttributeDefinitions": _defs("g"), "GlobalSecondaryIndexUpdates": [
+         {"Create": {**GSI_ALL[0], "Extra": {"ProvisionedThroughput": [1]}}}]},
+     _projection("all", "globalSecondaryIndexUpdates.1.member.create")),
+    ("ut-stream-projection", "UpdateTable",
+     {"StreamSpecification": {**_stream(True, "x"), "Projection": 5}}, _view("x")),
+    ("ut-key-schema", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "KeySchema": ["x"]}, _view("x")),
+    ("ut-replica-create-throughput", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "ReplicaUpdates": [
+         {"Create": {"RegionName": "us-west-2", "ProvisionedThroughput": [1]}}]},
+     _view("x")),
+    ("ut-definition-key-type", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"),
+      "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S", "KeyType": {}}]},
+     _view("x")),
+    ("ut-throughput-mode-object", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "TableThroughputMode": {"PROVISIONED": None}},
+     SERIALIZATION),
+    ("ut-replica-create-array", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "ReplicaUpdates": [{"Create": [1]}]},
+     SERIALIZATION),
 ] + [
     # A member of the wrong JSON type answers first.
     ("ct-defs", "CreateTable",
