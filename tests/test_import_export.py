@@ -532,6 +532,9 @@ OUT_OF_RANGE = [
     # Number underflow: the 32-bit magnitude wraps. Both measured 2026-11-11.
     pytest.param({"n": {"N": "1E2147483647"}}, id="magnitude-wraps"),
     pytest.param({"n": {"N": "10E2147483647"}}, id="magnitude-wraps-two-digits"),
+    # A zero is read as a number of its magnitude (#1526).
+    pytest.param({"n": {"N": "0E126"}}, id="zero-overflow"),
+    pytest.param({"n": {"N": "0E-131"}}, id="zero-underflow"),
     pytest.param({"s": {"NS": ["1", "1E126"]}}, id="number-set"),
     pytest.param({"m": {"M": {"x": {"N": "1E126"}}}}, id="in-a-map"),
     pytest.param({"l": {"L": [{"N": "1E-131"}]}}, id="in-a-list"),

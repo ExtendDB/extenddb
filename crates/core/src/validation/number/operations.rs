@@ -44,7 +44,10 @@
 
 use std::collections::HashMap;
 
-use super::{MAX_MAGNITUDE, MAX_SIGNIFICANT_DIGITS, MIN_MAGNITUDE, NumberFault, normalize_number};
+use super::{
+    MAX_MAGNITUDE, MAX_SIGNIFICANT_DIGITS, MIN_MAGNITUDE, NumberFault, is_long_zero,
+    normalize_number,
+};
 use crate::error::DynamoDbError;
 use crate::types::{
     AttributeValue, BatchWriteItemInput, DeleteItemInput, ExpectedAttributeValue, GetItemInput,
@@ -64,8 +67,9 @@ enum EmptyText {
     /// and `TransactWriteItems` keys and items had no colon on 2026-10-27).
     WithColon,
     /// The message without the colon: keys and items of `BatchWriteItem`, an
-    /// `NS` member included (measured 2026-10-27 and 2026-11-11).
-    WithoutColon,
+    /// `NS` member included (measured 2026-10-27 and 2026-11-11). Also
+    /// `BatchWriteItem`'s reading of a zero: see [`batch_write_zero`].
+    BatchWrite,
 }
 
 /// Refuse a `GetItem` key holding a number the service cannot read.
@@ -222,10 +226,10 @@ pub fn batch_write_item(input: &BatchWriteItemInput) -> Result<(), DynamoDbError
         for request in &input.request_items[table_name] {
             if let Some(put) = &request.put_request {
                 crate::validation::validate_item_nesting_depth(&put.item)?;
-                item_numbers(EmptyText::WithoutColon, &put.item).map_err(bare)?;
+                item_numbers(EmptyText::BatchWrite, &put.item).map_err(bare)?;
             }
             if let Some(delete) = &request.delete_request {
-                item_numbers(EmptyText::WithoutColon, &delete.key).map_err(bare)?;
+                item_numbers(EmptyText::BatchWrite, &delete.key).map_err(bare)?;
             }
         }
     }
@@ -419,12 +423,91 @@ fn attribute_numbers(empty: EmptyText, value: &AttributeValue) -> Result<(), Str
 /// One number's text, as the message the service gives when it cannot read
 /// it, with the operation's text for an empty value.
 fn number_text(empty: EmptyText, n: &str) -> Result<(), String> {
+    if matches!(empty, EmptyText::BatchWrite) {
+        batch_write_zero(n)?;
+        if is_long_zero(n) {
+            return Ok(());
+        }
+    }
     match empty {
         EmptyText::WithColon if n.is_empty() => Err(format!("{}: ", NumberFault::Empty.text())),
         // `NumberFault::message` gives an empty value without the colon.
         _ => normalize_number(n)
             .map(drop)
             .map_err(|fault| fault.message(n)),
+    }
+}
+
+/// `BatchWriteItem` reads a zero differently from `PutItem` in two ways
+/// (measured 2026-12-07, us-east-1, each request twice). A zero of 19 or more
+/// characters is stored as `0` whatever its exponent (see [`is_long_zero`]).
+/// A shorter zero whose scale, the fraction digits less the exponent, does not
+/// fit in 32 bits, with an exponent that does: `0E-2147483648`,
+/// `0.0E-2147483647` and `0.0E-2147483648` answer `The parameter cannot be
+/// converted to a numeric value: <v>`, where `PutItem` answers `Number
+/// underflow`. An exponent past 32 bits goes to the number check: `0E-2147483649`
+/// is a `Number underflow` (measured 2026-11-11). The overflow side
+/// (`0E2147483648`) was not measured and is left to the number check.
+///
+/// # Errors
+///
+/// Returns the message for a zero whose scale does not fit in 32 bits.
+fn batch_write_zero(n: &str) -> Result<(), String> {
+    if is_long_zero(n) {
+        return Ok(());
+    }
+    let unsigned = n.strip_prefix(['+', '-']).unwrap_or(n);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()),
+        None => (unsigned, Some(0)),
+    };
+    let is_zero = mantissa.bytes().any(|b| b == b'0')
+        && mantissa.bytes().all(|b| b == b'0' || b == b'.')
+        && mantissa.bytes().filter(|&b| b == b'.').count() <= 1;
+    let fraction_digits = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+    let scale = exponent
+        .filter(|e| i32::try_from(*e).is_ok())
+        .map(|e| i128::from(i64::try_from(fraction_digits).unwrap_or(i64::MAX)) - i128::from(e))
+        .filter(|scale| *scale > i128::from(i32::MAX));
+    if is_zero && scale.is_some() {
+        return Err(NumberFault::Malformed.message(n));
+    }
+    Ok(())
+}
+
+/// Store each zero of 19 or more characters in a `BatchWriteItem` put item or
+/// delete key as `0`, as the service does (see [`batch_write_zero`]). Call it
+/// after [`batch_write_item`] accepted the request.
+pub fn batch_write_item_long_zeros(input: &mut BatchWriteItemInput) {
+    for request in input.request_items.values_mut().flatten() {
+        if let Some(put) = &mut request.put_request {
+            put.item.values_mut().for_each(long_zeros_to_zero);
+        }
+        if let Some(delete) = &mut request.delete_request {
+            delete.key.values_mut().for_each(long_zeros_to_zero);
+        }
+    }
+}
+
+/// `value` with every zero of 19 or more characters in it read as `0`.
+fn long_zeros_to_zero(value: &mut AttributeValue) {
+    match value {
+        AttributeValue::N(n) if is_long_zero(n) => "0".clone_into(n),
+        AttributeValue::NS(set) if set.iter().any(|n| is_long_zero(n)) => {
+            *set = set
+                .iter()
+                .map(|n| {
+                    if is_long_zero(n) {
+                        "0".to_owned()
+                    } else {
+                        n.clone()
+                    }
+                })
+                .collect();
+        }
+        AttributeValue::L(list) => list.iter_mut().for_each(long_zeros_to_zero),
+        AttributeValue::M(map) => map.values_mut().for_each(long_zeros_to_zero),
+        _ => {}
     }
 }
 

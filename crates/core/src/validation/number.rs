@@ -102,6 +102,51 @@ impl NumberFault {
     }
 }
 
+/// The number of characters from which a zero is never refused for its range
+/// on `BatchWriteItem` and in PartiQL.
+const LONG_ZERO_CHARS: usize = 19;
+
+/// Whether `s` is a zero written with at least 19 characters: only zeros and
+/// at most one point in the mantissa (at least one zero), and an optional
+/// exponent that fits in a 64-bit integer. `BatchWriteItem` (put values and
+/// delete keys) and PartiQL (`ExecuteStatement`, `BatchExecuteStatement` and
+/// `ExecuteTransaction`, parameters and literals) store such a zero as `0`
+/// whatever its exponent. `PutItem`, `UpdateItem`, `TransactWriteItems`,
+/// `GetItem` and `Query` refuse it as they refuse a shorter one, and so do
+/// those operations for a zero of 18 characters (measured 2026-12-07,
+/// us-east-1, each request twice: `00000000000000E-131`,
+/// `0.000000000000E-119`, `0.0000000000E-12345` and `0.` followed by 131
+/// zeros are stored as `0`, `0000000000000E-131` and `0.000000000000E140`
+/// are refused). The service's count is of the characters as sent; whether
+/// a sign counts was not measured, so this counts it. `BatchWriteItem` still
+/// answers `Number underflow` for `0E9223372036854775807` (measured
+/// 2026-11-11), where the exponent of the normalized form passes `i64::MAX`,
+/// so such a zero is not a long zero here.
+#[must_use]
+pub fn is_long_zero(s: &str) -> bool {
+    if s.chars().count() < LONG_ZERO_CHARS {
+        return false;
+    }
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
+    };
+    let zeros = mantissa.bytes().filter(|&b| b == b'0').count();
+    let points = mantissa.bytes().filter(|&b| b == b'.').count();
+    let fraction_digits = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+    zeros > 0
+        && points <= 1
+        && zeros + points == mantissa.len()
+        && exponent.is_none_or(|e| {
+            e.parse::<i64>().is_ok_and(|e| {
+                !normalized_exponent_exceeds_i64(
+                    i128::from(e) - digit_count(&"0".repeat(fraction_digits)),
+                )
+            })
+        })
+}
+
 /// Validate and normalize a `DynamoDB` number string.
 ///
 /// # Errors
@@ -675,6 +720,41 @@ mod tests {
     // A zero is range checked on its exponent less its fraction digits, as a
     // number with other digits is: `0E126` and the next four are a `Number
     // overflow`, `0.0E-130` and the rest a `Number underflow` (#1526).
+    // The 18 and 19 character pair measured on `BatchWriteItem` and in
+    // PartiQL (2026-12-07); `normalize_number` itself refuses both.
+    #[test]
+    fn a_long_zero_is_a_zero_of_19_or_more_characters() {
+        for n in [
+            "00000000000000E-131",
+            "0.0000000000000E140",
+            "0.0000000000E-12345",
+            "+0.000000000000E-119",
+            "0000000000000000000",
+        ] {
+            assert_eq!(is_long_zero(n), n.len() >= 19, "{n}");
+        }
+        assert!(is_long_zero(&format!("0.{}", "0".repeat(131))));
+        // The exponent of the normalized form passes i64::MAX.
+        assert!(!is_long_zero("0E9223372036854775807"));
+        assert!(!is_long_zero("00000000000000000E9223372036854775807"));
+        assert!(is_long_zero("00000000000000000E9223372036854775806"));
+        assert!(is_long_zero("0.0E9223372036854775807"));
+        for n in [
+            "0000000000000E-131",
+            "0.000000000000E140",
+            "0.0",
+            "",
+            "0.00000000000000000001",
+            "0.0000000000000000000.0",
+            "0.000000000000000000E",
+            "0.000000000000000000E1.5",
+            "0.0000000000000000000E9223372036854775808",
+            "...................",
+        ] {
+            assert!(!is_long_zero(n), "{n}");
+        }
+    }
+
     #[test]
     fn zero_with_exponent_inside_i32_is_range_checked() {
         for n in [

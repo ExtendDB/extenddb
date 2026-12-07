@@ -1233,13 +1233,14 @@ mod tests {
         for zero in ["0E125", "0E-130", "0E+125", "0.0E126"] {
             assert_eq!(validate_and_normalize_number(zero).unwrap(), "0", "{zero}");
         }
-        for zero in [
-            "0E2147483647",
-            "0E-2147483648",
-            "0E+2147483647",
-            "0.0E-2147483648",
+        for (zero, text) in [
+            ("0E2147483647", "Number overflow"),
+            ("0E-2147483648", "Number underflow"),
+            ("0E+2147483647", "Number overflow"),
+            ("0.0E-2147483648", "Number underflow"),
         ] {
-            assert!(validate_and_normalize_number(zero).is_err(), "{zero}");
+            let message = validate_and_normalize_number(zero).unwrap_err().to_string();
+            assert!(message.contains(text), "{zero}: {message}");
         }
         // A non-zero value with an exponent at either end is refused by its
         // magnitude, without overflow in the exponent arithmetic.

@@ -50,6 +50,10 @@ pub fn validate_query_exclusive_start_key(
     key_info: &extenddb_core::types::TableKeyInfo,
     index_info: Option<&IndexInfo>,
 ) -> Result<(), extenddb_core::error::DynamoDbError> {
+    // A number the service cannot store is refused before the key is read:
+    // a zero such as `0E-99999` reaches the storage layer as written, and on
+    // PostgreSQL that is a 500 where the service answers `Number underflow`.
+    extenddb_core::validation::validate_item_numbers(start_key)?;
     let required = combined_lek_key_schema(&key_info.key_schema, index_info);
     check_exclusive_start_key(
         start_key,

@@ -775,7 +775,7 @@ mod number_arithmetic {
     /// A zero result is range checked on its scale, as a zero written in a
     /// request is. `1.5E-130 - 1.5E-130` has 131 fraction digits and the
     /// service refuses it as a `Number overflow` (measured 2026-12-07,
-    /// us-east-1, with these four expressions and a `TransactWriteItems`
+    /// us-east-1, with these expressions and a `TransactWriteItems`
     /// update); `1E-130 - 1E-130` has 130 and is `0`. `BigDecimal` prints
     /// every zero as `0`, so the check reads the scale of the result.
     #[test]
@@ -786,6 +786,7 @@ mod number_arithmetic {
             ("SET n = :v - n", small, small),
             ("ADD n :v", small, "-1.5E-130"),
             ("SET n = n + :v", "-1.5E-130", small),
+            ("SET n = n - :v", "1.25E-129", "1.25E-129"),
         ] {
             let (result, n) = update_n(expression, stored, value);
             assert_eq!(validation_message(result), OVERFLOW, "`{expression}`");

@@ -30,6 +30,7 @@
 //! the signs (see [`is_zero_decimal`]).
 
 use crate::types::AttributeValue;
+use crate::validation::number::is_long_zero;
 
 use super::ast::Operand;
 use super::lexer::{Token, TokenKind};
@@ -172,14 +173,21 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
     let decimal = read_decimal(text).ok_or(NumberProblem::Unconvertible)?;
     let significant = decimal.digits.trim_start_matches('0');
     if significant.is_empty() {
-        // A zero without an exponent is accepted at any scale (see
-        // [`is_zero_past_the_scale`]). One with an exponent is range checked
-        // on its exponent less its fraction digits, as the service does in
-        // PartiQL and in `PutItem`: `0E126` is an overflow, `0E-131` and
-        // `0.0E-130` an underflow, `0E125` and `0E-130` are zero. It counts
-        // as one digit, as the item check does.
-        if !text.contains(['e', 'E']) {
+        // A zero of 19 or more characters is accepted at any scale (see
+        // [`is_zero_past_the_scale`]), and so is one without an exponent. One
+        // with an exponent is range checked on its exponent less its fraction
+        // digits, as the service does in PartiQL and in `PutItem`: `0E126` is
+        // an overflow, `0E-131` and `0.0E-130` an underflow, `0E125` and
+        // `0E-130` are zero. It counts as one digit, as the item check does.
+        if is_zero_past_the_scale(text) || !text.contains(['e', 'E']) {
             return Ok(());
+        }
+        // Measured 2026-12-07: `0E2147483646`, `0E2147483647` and
+        // `0.0E2147483647` are a `Number underflow`, where `0E126` is an
+        // overflow. The exponent of the normalized form, the magnitude plus
+        // one, wraps in 32 bits there, as the nonzero rule below does.
+        if 2 - i64::from(decimal.scale) > i64::from(i32::MAX) {
+            return Err(NumberProblem::Underflow);
         }
         let magnitude = 1 - i64::from(decimal.scale);
         if magnitude > MAX_MAGNITUDE {
@@ -210,24 +218,18 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
     Ok(())
 }
 
-/// The most fraction digits a zero without an exponent has before the item
-/// number check refuses it (its magnitude is then below the range).
-const MAX_ZERO_FRACTION_DIGITS: usize = 130;
-
-/// Whether `text` is a zero written with a decimal point, no exponent and
-/// more than 130 fraction digits, such as a Java `BigDecimal` zero of scale
-/// 200 written out. PartiQL reads it as `0` where the item operations refuse
-/// it: the service answers a PartiQL `INSERT` of it, and a `SELECT`, `UPDATE`
-/// or `DELETE` that holds it, as it answers `0` (measured 2026-12-07,
-/// us-east-1, a literal and a parameter with 131 and 140 zeros). A zero with
-/// an exponent (`0E126`, `0E-131`) is not one: the service refuses it in
-/// PartiQL as it does in `PutItem`.
+/// Whether `text` is a zero written with 19 or more characters, at any
+/// exponent that converts (see [`is_long_zero`]), such as a Java `BigDecimal`
+/// zero of scale 200 written out. PartiQL reads it as `0`: the service answers
+/// a PartiQL `INSERT` of it, and a `SELECT`, `UPDATE` or `DELETE` that holds
+/// it, as it answers `0` (measured 2026-12-07, us-east-1, a literal and a
+/// parameter: `0.` and 131 or 140 zeros, `00000000000000E-131`,
+/// `0.000000000000E-119`). A zero of 18 characters or fewer with an exponent
+/// (`0E126`, `0E-131`) is range checked by [`check_number`], as the service
+/// does in PartiQL and in `PutItem`. An exponent that does not fit in 32 bits
+/// is left to [`check_number`]: its answer for a long zero was not measured.
 pub(crate) fn is_zero_past_the_scale(text: &str) -> bool {
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    unsigned.split_once('.').is_some_and(|(whole, fraction)| {
-        fraction.len() > MAX_ZERO_FRACTION_DIGITS
-            && whole.bytes().chain(fraction.bytes()).all(|b| b == b'0')
-    })
+    is_long_zero(text) && read_decimal(text).is_some()
 }
 
 /// The text of a number literal as the statement carries on: a zero past the

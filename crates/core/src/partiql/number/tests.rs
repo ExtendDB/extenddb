@@ -79,8 +79,17 @@ fn zero_with_an_exponent_is_range_checked() {
     for text in ["0E125", "0.0E126", "0E-130", "0e0", "000e-5", "-0E-130"] {
         assert_eq!(problem(text), None, "{text}");
     }
-    for text in ["0E126", "0.0E200", "-0E126", "0e999", "000e2147483647"] {
+    for text in ["0E126", "0.0E200", "-0E126", "0e999", "0E2147483645"] {
         assert_eq!(problem(text), Some(NumberProblem::Overflow), "{text}");
+    }
+    // Measured 2026-12-07: the normalized exponent wraps in 32 bits.
+    for text in [
+        "0E2147483647",
+        "0E2147483646",
+        "0.0E2147483647",
+        "000e2147483647",
+    ] {
+        assert_eq!(problem(text), Some(NumberProblem::Underflow), "{text}");
     }
     for text in ["0E-131", "0.0E-130", "0e-500", "-0E-131"] {
         assert_eq!(problem(text), Some(NumberProblem::Underflow), "{text}");
@@ -88,17 +97,40 @@ fn zero_with_an_exponent_is_range_checked() {
 }
 
 #[test]
-fn a_zero_past_the_scale_is_read_as_a_zero() {
+fn a_zero_of_19_characters_is_read_as_a_zero_at_any_exponent() {
     let at = |n: usize| format!("0.{}", "0".repeat(n));
-    assert!(!is_zero_past_the_scale(&at(130)));
-    assert!(is_zero_past_the_scale(&at(131)));
+    // The 18 and 19 character pair, at either end of the range.
+    for text in ["0000000000000E-131", "0.000000000000E140"] {
+        assert_eq!(text.len(), 18);
+        assert!(!is_zero_past_the_scale(text), "{text}");
+    }
+    assert_eq!(
+        problem("0000000000000E-131"),
+        Some(NumberProblem::Underflow)
+    );
+    assert_eq!(problem("0.000000000000E140"), Some(NumberProblem::Overflow));
+    for text in [
+        "00000000000000E-131",
+        "0.0000000000000E140",
+        "0.000000000000E-119",
+        "0.0000000000E-12345",
+    ] {
+        assert_eq!(text.len(), 19);
+        assert!(is_zero_past_the_scale(text), "{text}");
+        assert_eq!(problem(text), None, "{text}");
+        assert_eq!(literal_text(text.to_owned()), "0.0", "{text}");
+    }
+    // Without an exponent, at 130 and 131 fraction digits and beyond.
+    for n in [130, 131, 140, 200] {
+        assert!(is_zero_past_the_scale(&at(n)), "{n}");
+        assert_eq!(literal_text(at(n)), "0.0", "{n}");
+    }
     assert!(is_zero_past_the_scale(&format!("-{}", at(140))));
     assert!(is_zero_past_the_scale(&format!(".{}", "0".repeat(131))));
-    assert!(!is_zero_past_the_scale(&format!("{}E0", at(131))));
     assert!(!is_zero_past_the_scale(&format!("{}1", at(131))));
     assert!(!is_zero_past_the_scale("0"));
-    assert_eq!(literal_text(at(131)), "0.0");
-    assert_eq!(literal_text(at(130)), at(130));
+    // An exponent that does not fit in 32 bits stays unconvertible.
+    assert!(!is_zero_past_the_scale("0.0000000000000E2147483648"));
 }
 
 #[test]

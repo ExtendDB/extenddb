@@ -10,6 +10,11 @@ underflow`. The legacy `QueryFilter`, `ScanFilter` and the Scan
 covered here. The checks match the message by its first words, because the
 prefix each operation puts ahead of it is covered by
 test_number_validation_all_ops.py.
+
+A zero written with 19 or more characters is a different case. BatchWriteItem
+(put values, delete keys) and PartiQL (ExecuteStatement, BatchExecuteStatement,
+ExecuteTransaction) store it as `0` at any exponent, and every other operation
+refuses it as it refuses a shorter one (measured on the service 7 Dec 2026).
 """
 
 from __future__ import annotations
@@ -299,10 +304,18 @@ class TestPartiqlZeroWithManyFractionDigits:
 def test_number_set_holding_a_refused_zero_and_zero(dynamodb_client, string_table, members):
     # The set is refused as an overflow in either order, not as a set that
     # holds a number twice.
-    _refused(lambda: dynamodb_client.put_item(
-        TableName=string_table,
-        Item={"pk": {"S": "a"}, "n": {"NS": members}},
-    ), OVERFLOW)
+    with pytest.raises(ClientError) as ei:
+        dynamodb_client.put_item(
+            TableName=string_table,
+            Item={"pk": {"S": "a"}, "n": {"NS": members}},
+        )
+    err = ei.value.response["Error"]
+    assert err["Code"] == "ValidationException"
+    # The full text, so that the test fails when the zero is read as `0`
+    # again (the duplicates text then). PutItem's item numbers carry no
+    # `1 validation error detected: ` prefix on this branch or on main; the
+    # review of #1572 reports that the service sends it here.
+    assert err["Message"] == OVERFLOW_MESSAGE
 
 
 @pytest.mark.parametrize("value", ACCEPTED)
@@ -325,3 +338,282 @@ def test_a_refused_zero_writes_nothing(dynamodb_client, string_table):
         TableName=string_table, Key={"pk": {"S": "good"}}, ConsistentRead=True
     )
     assert "Item" not in stored
+
+
+# ---------------------------------------------------------------------------
+# A zero of 19 or more characters, and its 18 character neighbours.
+# ---------------------------------------------------------------------------
+
+# Each is 19 characters or more. `0.` and 131 zeros has 131 fraction digits.
+LONG_ZEROS = [
+    pytest.param("00000000000000E-131", UNDERFLOW, id="19-underflow"),
+    pytest.param("0.0000000000000E140", OVERFLOW, id="19-overflow"),
+    pytest.param("0.000000000000E-119", UNDERFLOW, id="scale-131"),
+    pytest.param("0.0000000000E-12345", UNDERFLOW, id="exponent-12345"),
+    pytest.param("0." + "0" * 131, UNDERFLOW, id="131-fraction-digits"),
+    pytest.param("0." + "0" * 200, UNDERFLOW, id="200-fraction-digits"),
+]
+# Each is 18 characters: refused everywhere.
+SHORT_ZEROS = [
+    pytest.param("0000000000000E-131", UNDERFLOW, id="18-underflow"),
+    pytest.param("0.000000000000E140", OVERFLOW, id="18-overflow"),
+]
+
+
+def test_the_zeros_are_the_lengths_the_tests_name():
+    assert all(len(p.values[0]) >= 19 for p in LONG_ZEROS)
+    assert all(len(p.values[0]) == 18 for p in SHORT_ZEROS)
+
+
+def _stored(dynamodb_client, table: str, key: dict):
+    return dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True)
+
+
+class TestLongZeroIsRefusedByTheItemOperations:
+    @pytest.mark.parametrize("value,text", LONG_ZEROS + SHORT_ZEROS)
+    def test_put_update_transact_get_and_query(
+        self, dynamodb_client, number_table, value, text
+    ):
+        key = {"pk": {"S": "a"}, "sk": {"N": value}}
+        for call in (
+            lambda: dynamodb_client.put_item(
+                TableName=number_table, Item={**key, "n": {"N": value}}),
+            lambda: dynamodb_client.put_item(TableName=number_table, Item=key),
+            lambda: dynamodb_client.update_item(
+                TableName=number_table, Key={"pk": {"S": "a"}, "sk": {"N": "1"}},
+                UpdateExpression="SET n = :v",
+                ExpressionAttributeValues={":v": {"N": value}}),
+            lambda: dynamodb_client.transact_write_items(TransactItems=[
+                {"Put": {"TableName": number_table, "Item": key}}]),
+            lambda: dynamodb_client.get_item(TableName=number_table, Key=key),
+            lambda: dynamodb_client.query(
+                TableName=number_table,
+                KeyConditionExpression="pk = :p AND sk = :v",
+                ExpressionAttributeValues={":p": {"S": "a"}, ":v": {"N": value}}),
+        ):
+            _refused(call, text)
+
+
+class TestPutItemFractionDigits:
+    def test_130_fraction_digits_is_zero_and_131_is_refused(
+        self, dynamodb_client, string_table
+    ):
+        dynamodb_client.put_item(
+            TableName=string_table,
+            Item={"pk": {"S": "a"}, "n": {"N": "0." + "0" * 130}},
+        )
+        assert _stored(dynamodb_client, string_table, {"pk": {"S": "a"}})["Item"]["n"] == {"N": "0"}
+        _refused(lambda: dynamodb_client.put_item(
+            TableName=string_table,
+            Item={"pk": {"S": "b"}, "n": {"N": "0." + "0" * 131}},
+        ), UNDERFLOW)
+
+
+class TestBatchWriteItemLongZero:
+    @pytest.mark.parametrize("value,text", LONG_ZEROS)
+    def test_put_value_is_stored_as_zero(
+        self, dynamodb_client, string_table, value, text
+    ):
+        dynamodb_client.batch_write_item(RequestItems={string_table: [
+            {"PutRequest": {"Item": {
+                "pk": {"S": "a"},
+                "n": {"N": value},
+                "s": {"NS": [value, "1"]},
+                "l": {"L": [{"N": value}]},
+                "m": {"M": {"x": {"N": value}}},
+            }}},
+        ]})
+        item = _stored(dynamodb_client, string_table, {"pk": {"S": "a"}})["Item"]
+        assert item["n"] == {"N": "0"}
+        assert sorted(item["s"]["NS"]) == ["0", "1"]
+        assert item["l"] == {"L": [{"N": "0"}]}
+        assert item["m"] == {"M": {"x": {"N": "0"}}}
+
+    @pytest.mark.parametrize("value,text", LONG_ZEROS)
+    def test_delete_key_is_read_as_zero(
+        self, dynamodb_client, number_table, value, text
+    ):
+        dynamodb_client.put_item(
+            TableName=number_table, Item={"pk": {"S": "a"}, "sk": {"N": "0"}}
+        )
+        dynamodb_client.batch_write_item(RequestItems={number_table: [
+            {"DeleteRequest": {"Key": {"pk": {"S": "a"}, "sk": {"N": value}}}},
+        ]})
+        assert "Item" not in _stored(
+            dynamodb_client, number_table, {"pk": {"S": "a"}, "sk": {"N": "0"}}
+        )
+
+    @pytest.mark.parametrize("value,text", SHORT_ZEROS)
+    def test_a_zero_of_18_characters_is_refused_in_a_put_value(
+        self, dynamodb_client, string_table, value, text
+    ):
+        _refused(lambda: dynamodb_client.batch_write_item(RequestItems={string_table: [
+            {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": value}}}}
+        ]}), text)
+
+    @pytest.mark.parametrize("value,text", SHORT_ZEROS)
+    def test_a_zero_of_18_characters_is_refused_in_a_delete_key(
+        self, dynamodb_client, number_table, value, text
+    ):
+        _refused(lambda: dynamodb_client.batch_write_item(RequestItems={number_table: [
+            {"DeleteRequest": {"Key": {"pk": {"S": "a"}, "sk": {"N": value}}}}
+        ]}), text)
+
+    @pytest.mark.parametrize("value", [
+        "0E-2147483648", "0.0E-2147483647", "0.0E-2147483648",
+    ])
+    def test_a_zero_whose_scale_is_over_32_bits_cannot_be_converted(
+        self, dynamodb_client, string_table, value
+    ):
+        with pytest.raises(ClientError) as ei:
+            dynamodb_client.batch_write_item(RequestItems={string_table: [
+                {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": value}}}}
+            ]})
+        err = ei.value.response["Error"]
+        assert err["Code"] == "ValidationException"
+        assert err["Message"] == (
+            f"The parameter cannot be converted to a numeric value: {value}"
+        )
+
+
+def _insert(client, table: str, number: str, as_parameter: bool) -> None:
+    if as_parameter:
+        client.execute_statement(
+            Statement=f"INSERT INTO \"{table}\" VALUE {{'pk': ?, 'n': ?}}",
+            Parameters=[{"S": "a"}, {"N": number}],
+        )
+    else:
+        client.execute_statement(
+            Statement=f"INSERT INTO \"{table}\" VALUE {{'pk': 'a', 'n': {number}}}",
+        )
+
+
+@pytest.mark.parametrize("as_parameter", [True, False], ids=["parameter", "literal"])
+class TestPartiqlLongZero:
+    @pytest.mark.parametrize("value,text", LONG_ZEROS)
+    def test_a_zero_of_19_characters_is_stored_as_zero(
+        self, dynamodb_client, string_table, value, text, as_parameter
+    ):
+        _insert(dynamodb_client, string_table, value, as_parameter)
+        item = _stored(dynamodb_client, string_table, {"pk": {"S": "a"}})["Item"]
+        assert item["n"] == {"N": "0"}
+
+    @pytest.mark.parametrize("value,text", SHORT_ZEROS)
+    def test_a_zero_of_18_characters_is_refused(
+        self, dynamodb_client, string_table, value, text, as_parameter
+    ):
+        _refused(lambda: _insert(dynamodb_client, string_table, value, as_parameter), text)
+
+    @pytest.mark.parametrize("value,text", LONG_ZEROS)
+    def test_select_and_update_accept_a_zero_of_19_characters(
+        self, dynamodb_client, string_table, value, text, as_parameter
+    ):
+        dynamodb_client.put_item(
+            TableName=string_table, Item={"pk": {"S": "a"}, "n": {"N": "0"}}
+        )
+        if as_parameter:
+            select = dict(
+                Statement=f"SELECT pk FROM \"{string_table}\" WHERE pk = ? AND n = ?",
+                Parameters=[{"S": "a"}, {"N": value}],
+            )
+            update = dict(
+                Statement=f"UPDATE \"{string_table}\" SET m = ? WHERE pk = 'a'",
+                Parameters=[{"N": value}],
+            )
+        else:
+            select = dict(
+                Statement=f"SELECT pk FROM \"{string_table}\" WHERE pk = 'a' AND n = {value}"
+            )
+            update = dict(
+                Statement=f"UPDATE \"{string_table}\" SET m = {value} WHERE pk = 'a'"
+            )
+        assert dynamodb_client.execute_statement(**select)["Items"] == [{"pk": {"S": "a"}}]
+        dynamodb_client.execute_statement(**update)
+        assert _stored(dynamodb_client, string_table, {"pk": {"S": "a"}})["Item"]["m"] == {"N": "0"}
+
+
+class TestPartiqlOtherStatements:
+    @pytest.mark.parametrize("value,text", LONG_ZEROS[:2])
+    def test_batch_execute_statement_and_execute_transaction_accept_a_long_zero(
+        self, dynamodb_client, string_table, value, text
+    ):
+        dynamodb_client.batch_execute_statement(Statements=[{
+            "Statement": f"INSERT INTO \"{string_table}\" VALUE {{'pk': ?, 'n': ?}}",
+            "Parameters": [{"S": "a"}, {"N": value}],
+        }])
+        dynamodb_client.execute_transaction(TransactStatements=[{
+            "Statement": f"INSERT INTO \"{string_table}\" VALUE {{'pk': ?, 'n': ?}}",
+            "Parameters": [{"S": "b"}, {"N": value}],
+        }])
+        for pk in ("a", "b"):
+            assert _stored(dynamodb_client, string_table, {"pk": {"S": pk}})["Item"]["n"] == {"N": "0"}
+
+    @pytest.mark.parametrize("value", ["0E126", "1E126"])
+    def test_batch_execute_statement_refuses_the_value_per_statement(
+        self, dynamodb_client, string_table, value
+    ):
+        resp = dynamodb_client.batch_execute_statement(Statements=[{
+            "Statement": f"INSERT INTO \"{string_table}\" VALUE {{'pk': ?, 'n': ?}}",
+            "Parameters": [{"S": "a"}, {"N": value}],
+        }])
+        assert resp["Responses"] == [{"Error": {
+            "Code": "ValidationError",
+            "Message": OVERFLOW_MESSAGE,
+        }}]
+        assert "Item" not in _stored(dynamodb_client, string_table, {"pk": {"S": "a"}})
+
+
+class TestPartiqlScanAndExponents:
+    """A zero with an exponent is range checked in a scan filter as `1E126` is."""
+
+    @pytest.mark.parametrize("value", ["0E126", "1E126"])
+    def test_scan_parameter_and_literal(self, dynamodb_client, string_table, value):
+        dynamodb_client.put_item(
+            TableName=string_table, Item={"pk": {"S": "a"}, "n": {"N": "0"}}
+        )
+        for call, suffix in (
+            (lambda: dynamodb_client.execute_statement(
+                Statement=f"SELECT * FROM \"{string_table}\" WHERE n = ?",
+                Parameters=[{"N": value}]), ""),
+            (lambda: dynamodb_client.execute_statement(
+                Statement=f"SELECT * FROM \"{string_table}\" WHERE n = {value}"),
+             " under root"),
+        ):
+            with pytest.raises(ClientError) as ei:
+                call()
+            err = ei.value.response["Error"]
+            assert err["Code"] == "ValidationException"
+            assert err["Message"] == OVERFLOW_MESSAGE + suffix
+
+    @pytest.mark.parametrize("value", ["0E2147483647", "0E2147483646", "0.0E2147483647"])
+    def test_a_zero_exponent_near_the_32_bit_maximum_is_an_underflow(
+        self, dynamodb_client, string_table, value
+    ):
+        for statement, parameters in (
+            (f"SELECT * FROM \"{string_table}\" WHERE n = ?", [{"N": value}]),
+            (f"SELECT * FROM \"{string_table}\" WHERE pk = ? AND n = ?",
+             [{"S": "a"}, {"N": value}]),
+        ):
+            _refused(lambda: dynamodb_client.execute_statement(
+                Statement=statement, Parameters=parameters), UNDERFLOW)
+
+    def test_a_negative_zero_literal_has_its_own_refusal(
+        self, dynamodb_client, string_table
+    ):
+        _refused(lambda: dynamodb_client.execute_statement(
+            Statement=f"SELECT * FROM \"{string_table}\" WHERE pk = 'a' AND n = -0E126",
+        ), "Negative zero decimal is not supported")
+
+
+@pytest.mark.parametrize("value", ["0E-99999", "1E-99999", "0E126"])
+def test_query_exclusive_start_key_with_a_number_out_of_range_is_refused(
+    dynamodb_client, number_table, value
+):
+    # On PostgreSQL this was a 500: the value cannot be bound as a NUMERIC.
+    text = OVERFLOW if value.endswith("126") else UNDERFLOW
+    _refused(lambda: dynamodb_client.query(
+        TableName=number_table,
+        KeyConditionExpression="pk = :p",
+        ExpressionAttributeValues={":p": {"S": "a"}},
+        ExclusiveStartKey={"pk": {"S": "a"}, "sk": {"N": value}},
+    ), text)

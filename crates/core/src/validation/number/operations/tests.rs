@@ -406,6 +406,93 @@ fn batch_write_item_checks_put_items_and_delete_keys() {
     .unwrap();
 }
 
+// A zero of 19 or more characters is stored as `0` on `BatchWriteItem`, and one
+// of 18 is refused (measured 2026-12-07, us-east-1, each request twice).
+#[test]
+fn batch_write_item_accepts_a_zero_of_19_characters_and_refuses_one_of_18() {
+    let batch = |n: &str| -> BatchWriteItemInput {
+        serde_json::from_value(json!({"RequestItems": {"t": [
+            {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": n}}}},
+            {"DeleteRequest": {"Key": {"pk": {"N": n}}}},
+        ]}}))
+        .unwrap()
+    };
+    for (n, want) in [
+        ("0000000000000E-131", UNDERFLOW),
+        ("0.000000000000E140", OVERFLOW),
+    ] {
+        assert_eq!(n.len(), 18, "{n}");
+        assert_eq!(refused(batch_write_item(&batch(n))), want, "{n}");
+    }
+    for n in [
+        "00000000000000E-131",
+        "0.0000000000000E140",
+        "0.0000000000E-12345",
+        "0.000000000000E-119",
+        &format!("0.{}", "0".repeat(131)),
+        &format!("0.{}", "0".repeat(200)),
+    ] {
+        assert!(n.len() >= 19, "{n}");
+        let mut input = batch(n);
+        batch_write_item(&input).unwrap();
+        batch_write_item_long_zeros(&mut input);
+        let requests = &input.request_items["t"];
+        let put = requests[0].put_request.as_ref().unwrap();
+        assert_eq!(put.item["n"], AttributeValue::N("0".to_owned()), "{n}");
+        let delete = requests[1].delete_request.as_ref().unwrap();
+        assert_eq!(delete.key["pk"], AttributeValue::N("0".to_owned()), "{n}");
+    }
+}
+
+#[test]
+fn batch_write_item_long_zeros_are_read_inside_sets_lists_and_maps() {
+    let long = "0".repeat(19);
+    let mut input: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+        {"PutRequest": {"Item": {
+            "pk": {"S": "a"},
+            "s": {"NS": [long, "1"]},
+            "l": {"L": [{"N": format!("0.{}", "0".repeat(200))}]},
+            "m": {"M": {"x": {"N": format!("0E-{}1", "0".repeat(20))}}},
+        }}},
+    ]}}))
+    .unwrap();
+    batch_write_item(&input).unwrap();
+    batch_write_item_long_zeros(&mut input);
+    let item = &input.request_items["t"][0]
+        .put_request
+        .as_ref()
+        .unwrap()
+        .item;
+    assert_eq!(
+        item["s"],
+        AttributeValue::NS(["0".to_owned(), "1".to_owned()].into())
+    );
+    assert_eq!(
+        item["l"],
+        AttributeValue::L(vec![AttributeValue::N("0".to_owned())])
+    );
+}
+
+// Measured 2026-12-07 (us-east-1, each request twice).
+#[test]
+fn batch_write_item_cannot_convert_a_zero_whose_scale_is_over_32_bits() {
+    for n in ["0E-2147483648", "0.0E-2147483647", "0.0E-2147483648"] {
+        let input: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+            {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": n}}}},
+        ]}}))
+        .unwrap();
+        assert_eq!(
+            refused(batch_write_item(&input)),
+            format!("{NUMERIC}: {n}"),
+            "{n}"
+        );
+        // `PutItem` answers `Number underflow` for the same zero.
+        // An exponent that does not fit in 32 bits is read as on `PutItem`.
+        assert_eq!(four_paths(n)[0], Err(UNDERFLOW.to_owned()), "PutItem {n}");
+    }
+    assert_eq!(four_paths("0E-2147483649")[1], Err(UNDERFLOW.to_owned()));
+}
+
 fn transact(action: Value) -> TransactWriteItem {
     serde_json::from_value(action).unwrap()
 }
@@ -768,10 +855,15 @@ fn import_row_refuses_a_number_out_of_range() {
             json!({"pk": {"S": "a"}, "n": {"N": "1E999999999"}}),
             NumberFault::Overflow,
         ),
-        // A zero is read as a number of its magnitude: `0E126` overflows.
+        // A zero is read as a number of its magnitude: `0E126` overflows and
+        // `0E-131` underflows. Either skips the row; the import goes on.
         (
             json!({"pk": {"S": "a"}, "n": {"N": "0E126"}}),
             NumberFault::Overflow,
+        ),
+        (
+            json!({"pk": {"S": "a"}, "n": {"N": "0E-131"}}),
+            NumberFault::Underflow,
         ),
         (
             json!({"pk": {"S": "a"}, "n": {"N": "1E-131"}}),

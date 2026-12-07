@@ -312,7 +312,7 @@ fn check_text(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::partiql::number::UNDERFLOW_MESSAGE;
+    use crate::partiql::number::{OVERFLOW_MESSAGE, UNDERFLOW_MESSAGE};
 
     fn doc(json: &str) -> Vec<Value> {
         match serde_json::from_str::<Value>(json).unwrap() {
@@ -403,6 +403,23 @@ mod tests {
         assert_eq!(
             modelled_value(&params[3]),
             serde_json::json!({"N": "0E-131"})
+        );
+    }
+
+    #[test]
+    fn a_zero_of_19_characters_passes_and_one_of_18_does_not() {
+        let ok = doc(r#"[{"N":"00000000000000E-131"},{"NS":["0.0000000000000E140"]}]"#);
+        assert_eq!(check_parameter_values(&ok), Ok(()));
+        let read: Vec<Value> = ok.iter().map(modelled_value).collect();
+        assert_eq!(read[0], serde_json::json!({"N": "0"}));
+        assert_eq!(read[1], serde_json::json!({"NS": ["0"]}));
+        assert_eq!(
+            check_parameter_values(&doc(r#"[{"N":"0000000000000E-131"}]"#)),
+            Err(UNDERFLOW_MESSAGE.to_owned())
+        );
+        assert_eq!(
+            check_parameter_values(&doc(r#"[{"N":"0.000000000000E140"}]"#)),
+            Err(OVERFLOW_MESSAGE.to_owned())
         );
     }
 
