@@ -8,8 +8,9 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    StoredCapacity, answer_status, building_refuses, capacity_change_in_window, changes_capacity,
-    effective_attribute_definitions, enters_updating, warm_throughput_record_for_create,
+    StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
+    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
+    warm_throughput_record_for_create,
 };
 
 use crate::PostgresEngine;
@@ -111,8 +112,9 @@ impl PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        // Lock the row and fetch table_id, key_schema, attribute_definitions and
-        // the stored billing mode.
+        // Lock the row and fetch table_id, key_schema, attribute_definitions,
+        // the stored billing mode and throughput, and NOW(), the start of this
+        // transaction on the database clock.
         //
         // `stored_billing_mode` is read once here and threaded through every
         // later check that needs it, matching the SQLite backend. Re-querying it
@@ -130,9 +132,11 @@ impl PostgresEngine {
             Option<serde_json::Value>,
             Option<String>,
             Option<bool>,
+            f64,
         )> = sqlx::query_as(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
-             provisioned_throughput, table_class, status_transition_at > NOW() AS in_window \
+             provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
+             EXTRACT(EPOCH FROM NOW())::FLOAT8 \
              FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
         )
         .bind(account_id)
@@ -150,6 +154,7 @@ impl PostgresEngine {
             stored_throughput,
             stored_table_class,
             in_window,
+            now,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if status != "ACTIVE" {
             return Err(StorageError::TableNotActive(input.table_name.clone()));
@@ -260,18 +265,12 @@ impl PostgresEngine {
             }
         }
 
-        let current_pt =
-            stored_throughput.unwrap_or(serde_json::Value::Object(serde_json::Map::default()));
-        let current_rcu = current_pt
-            .get("ReadCapacityUnits")
-            .or_else(|| current_pt.get("read_capacity_units"))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        let current_wcu = current_pt
-            .get("WriteCapacityUnits")
-            .or_else(|| current_pt.get("write_capacity_units"))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
+        // The description parses the same value. A value it cannot parse
+        // stops the request here, before any write.
+        let stored_throughput: Option<TableThroughputRecord> = stored_throughput
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         // No-op rejection: setting same billing mode to PROVISIONED with same
         // throughput values is rejected by DynamoDB. This check runs under the
@@ -282,9 +281,11 @@ impl PostgresEngine {
         {
             let is_provisioned = stored_billing_mode.as_deref() == Some("PROVISIONED")
                 || stored_billing_mode.is_none();
+            let current = stored_throughput.unwrap_or_default();
+
             if is_provisioned
-                && current_rcu == pt.read_capacity_units
-                && current_wcu == pt.write_capacity_units
+                && current.read_capacity_units == pt.read_capacity_units
+                && current.write_capacity_units == pt.write_capacity_units
             {
                 return Err(StorageError::NoOpUpdate(format!(
                     "The provisioned throughput for the table will not change. \
@@ -293,7 +294,10 @@ impl PostgresEngine {
                          Requested ReadCapacityUnits: {}. \
                          Current WriteCapacityUnits provisioned for the table: {}. \
                          Requested WriteCapacityUnits: {}.",
-                    current_rcu, pt.read_capacity_units, current_wcu, pt.write_capacity_units
+                    current.read_capacity_units,
+                    pt.read_capacity_units,
+                    current.write_capacity_units,
+                    pt.write_capacity_units
                 )));
             }
         }
@@ -302,13 +306,24 @@ impl PostgresEngine {
         // row lock opens the window and the others read it here.
         let stored = StoredCapacity {
             pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
-            units: (current_rcu, current_wcu),
+            units: stored_throughput
+                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
             table_class: stored_table_class.as_deref(),
         };
         if in_window == Some(true) && changes_capacity(&input, &stored) {
             return Err(capacity_change_in_window(&input.table_name));
         }
         let opens_window = enters_updating(&input, &stored);
+
+        // The end of the UPDATING window this request opens, written to
+        // `status_transition_at` below. It is on the database clock, which
+        // `transition_in_secs` reads it with.
+        let updating_until = if opens_window {
+            let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
+            (delay_secs > 0.0).then_some(now + delay_secs)
+        } else {
+            None
+        };
 
         // Apply billing mode change.
         if let Some(bm) = &input.billing_mode {
@@ -329,8 +344,14 @@ impl PostgresEngine {
 
         // Apply provisioned throughput change.
         if let Some(pt) = &input.provisioned_throughput {
+            let record = TableThroughputRecord::for_update(
+                stored_throughput,
+                stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
+                pt,
+                updating_until,
+            );
             let pt_json =
-                serde_json::to_value(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
+                serde_json::to_value(record).map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query("UPDATE tables SET provisioned_throughput = $1 WHERE account_id = $2 AND table_name = $3")
                 .bind(&pt_json)
                 .bind(account_id)
@@ -396,20 +417,17 @@ impl PostgresEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
-        if opens_window {
-            let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
-            if delay_secs > 0.0 {
-                sqlx::query(
-                    "UPDATE tables SET status_transition_at = NOW() + make_interval(secs => $1) \
-                     WHERE account_id = $2 AND table_name = $3",
-                )
-                .bind(delay_secs)
-                .bind(account_id)
-                .bind(&input.table_name)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            }
+        if let Some(at) = updating_until {
+            sqlx::query(
+                "UPDATE tables SET status_transition_at = to_timestamp($1) \
+                 WHERE account_id = $2 AND table_name = $3",
+            )
+            .bind(at)
+            .bind(account_id)
+            .bind(&input.table_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
