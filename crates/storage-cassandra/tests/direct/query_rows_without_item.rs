@@ -38,6 +38,22 @@ async fn claim(engine: &CassandraEngine, table: &TestTable, sk: &str) {
     claim_row(engine, table, "p", Some(Value::from(sk))).await;
 }
 
+/// Writes a row without an item at each of `claims`, then an item at each
+/// of `items`, in partition `p`.
+async fn fill(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    claims: &[impl AsRef<str>],
+    items: &[impl AsRef<str>],
+) {
+    futures::stream::iter(claims)
+        .for_each_concurrent(32, |sk| claim(engine, table, sk.as_ref()))
+        .await;
+    futures::stream::iter(items)
+        .for_each_concurrent(32, |sk| put(engine, table, at(sk.as_ref())))
+        .await;
+}
+
 async fn query(
     engine: &CassandraEngine,
     table: &TestTable,
@@ -223,10 +239,7 @@ async fn test_query_past_a_row_without_an_item_in_a_large_partition() {
     let engine = setup_engine().await;
     let table = TestTable::new(&engine, "QueryClaimRowLarge", true).await;
     let live: Vec<String> = (0..3000).map(|i| format!("s{i:04}")).collect();
-    futures::stream::iter(&live)
-        .for_each_concurrent(32, |sk| put(&engine, &table, at(sk)))
-        .await;
-    claim(&engine, &table, "a0").await;
+    fill(&engine, &table, &["a0"], &live).await;
 
     // The page comes from the first rows read, whatever the size of the
     // partition behind them.
@@ -251,12 +264,7 @@ async fn test_query_past_a_long_run_of_rows_without_an_item() {
     let engine = setup_engine().await;
     let table = TestTable::new(&engine, "QueryClaimRowRun", true).await;
     let claims: Vec<String> = (0..3000).map(|i| format!("a{i:04}")).collect();
-    futures::stream::iter(&claims)
-        .for_each_concurrent(32, |sk| claim(&engine, &table, sk))
-        .await;
-    for sk in ["s0", "s1"] {
-        put(&engine, &table, at(sk)).await;
-    }
+    fill(&engine, &table, &claims, &["s0", "s1"]).await;
 
     let before = partition_reads(&engine, &table).await;
     assert_eq!(
@@ -284,12 +292,7 @@ async fn max_rows_per_read_at_limit_128(
     let table = TestTable::new(engine, name, true).await;
     let claim_keys: Vec<String> = (0..claims).map(|i| format!("a{i:04}")).collect();
     let live: Vec<String> = (0..300).map(|i| format!("s{i:04}")).collect();
-    futures::stream::iter(&claim_keys)
-        .for_each_concurrent(32, |sk| claim(engine, &table, sk))
-        .await;
-    futures::stream::iter(&live)
-        .for_each_concurrent(32, |sk| put(engine, &table, at(sk)))
-        .await;
+    fill(engine, &table, &claim_keys, &live).await;
 
     let reads_before = partition_reads(engine, &table).await;
     let counted_before = data_table_metric::<i64>(engine, &table, "rows_per_read", "count")
@@ -372,13 +375,8 @@ async fn test_query_past_rows_without_an_item_reads_limit_plus_one_items() {
         let table = TestTable::new(&engine, name, true).await;
         let first = if forward { "a" } else { "z" };
         let claim_keys: Vec<String> = (0..claims).map(|i| format!("{first}{i:04}")).collect();
-        futures::stream::iter(&claim_keys)
-            .for_each_concurrent(32, |sk| claim(&engine, &table, sk))
-            .await;
         let mut items: Vec<String> = (1..=limit + 1).map(|i| format!("s{i:04}")).collect();
-        futures::stream::iter(&items)
-            .for_each_concurrent(32, |sk| put(&engine, &table, at(sk)))
-            .await;
+        fill(&engine, &table, &claim_keys, &items).await;
         // The row after the items in the order of the read.
         let after = if forward {
             format!("s{:04}", limit + 2)
@@ -473,12 +471,7 @@ async fn test_query_past_rows_without_an_item_keeps_the_key_condition() {
     ] {
         let table = TestTable::new(&engine, name, true).await;
         let claim_keys: Vec<String> = (0..3000).map(|i| format!("{claims}{i:04}")).collect();
-        futures::stream::iter(&claim_keys)
-            .for_each_concurrent(32, |sk| claim(&engine, &table, sk))
-            .await;
-        for sk in items {
-            put(&engine, &table, at(sk)).await;
-        }
+        fill(&engine, &table, &claim_keys, &items).await;
         assert_eq!(
             query_where(&engine, &table, Some((op, "b")), forward, Some(1), None).await,
             (Vec::new(), None),
