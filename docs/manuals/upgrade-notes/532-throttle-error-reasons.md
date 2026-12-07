@@ -4,8 +4,12 @@
 carries a reasons list, as the throttle errors of Amazon DynamoDB do. Its one
 `{reason, resource}` entry names the limit and the table ARN. The list is
 `ThrottlingReasons` on `ProvisionedThroughputExceededException` and
-`RequestLimitExceeded`, and `throttlingReasons` on `ThrottlingException`. The
-class follows the bucket that refused the request:
+`RequestLimitExceeded`, and `throttlingReasons` on `ThrottlingException`.
+`ThrottlingReasons` comes after `__type` and before the message, and
+`throttlingReasons` comes after the message, as the service wrote them on
+2026-12-05. The member order of a `RequestLimitExceeded` body is not measured
+and follows `ProvisionedThroughputExceededException`. The class follows the
+bucket that refused the request:
 
 - The capacity or a hot key of a provisioned table:
   `ProvisionedThroughputExceededException` with the 1.1.0 message, and the
