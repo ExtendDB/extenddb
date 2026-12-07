@@ -158,9 +158,9 @@ pub fn presized_buckets(n: usize) -> usize {
 /// Not modelled: a bucket that holds eight or more names and takes another
 /// while the table has 64 or more buckets. `HashMap` turns that bucket into a
 /// tree, which it iterates in another order. A list of 13 names with ten in
-/// one bucket reaches it, and a list of 12 names with ten in one bucket does
-/// not, as the table for 12 names starts with 16 buckets and the one for 13
-/// with 32 (measured 2026-11-25).
+/// one bucket reaches it. The measured list of 12 names with ten in one
+/// bucket does not, as the table for 12 names starts with 16 buckets and the
+/// one for 13 with 32 (measured 2026-11-25).
 fn listed<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Vec<&'a str> {
     let mut buckets = presized_buckets(names.len());
     let mut seen = HashSet::new();
