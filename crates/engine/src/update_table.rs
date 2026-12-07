@@ -353,15 +353,17 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
 /// - A CREATING or DELETING table gets `TableNotActive`, the backend's answer
 ///   to a stored status other than `ACTIVE`.
 /// - An UPDATING table is inside the window of an earlier change, and storage
-///   keeps it `ACTIVE`. An index `Create` gets the text that the service gave
-///   it while the table's throughput was updating (#1091, measured
-///   2026-11-17, and 2026-12-07 at 1/1 and at 80001 units). Every other
-///   request that sets a provisioned throughput gets
-///   `capacity_change_in_window`, the backend's answer to a capacity change
-///   in the window, whose text the service gave there (measured 2026-11-13
-///   to 2026-11-17), where the backend refuses only a change of the billing
-///   mode or the units. The service's text over a maximum is not measured,
-///   and neither is its text after a change other than a throughput change.
+///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
+///   or `BillingMode` beside it gets the text that the service gave it while
+///   the table's throughput was updating (#1091, measured 2026-11-17, and
+///   2026-12-07 at 1/1 and at 80001 units). Every other request that sets a
+///   provisioned throughput gets `capacity_change_in_window`, the backend's
+///   answer to a capacity change in the window, whose text the service gave
+///   there (measured 2026-11-13 to 2026-11-17), where the backend refuses
+///   only a change of the billing mode or the units. The service's text over
+///   a maximum is not measured, and neither is its text for an index `Create`
+///   beside a table capacity member or after a change other than a throughput
+///   change.
 fn refuse_ahead_of_the_maxima(
     input: &UpdateTableInput,
     existing: &extenddb_core::types::TableDescription,
@@ -378,7 +380,11 @@ fn refuse_ahead_of_the_maxima(
     };
     let refusal = match existing.table_status {
         TableStatus::Active => None,
-        TableStatus::Updating if creates().next().is_some() => {
+        TableStatus::Updating
+            if input.provisioned_throughput.is_none()
+                && input.billing_mode.is_none()
+                && creates().next().is_some() =>
+        {
             Some(StorageError::IndexesInUse(format!(
                 "Attempt to change a resource which is still in use: Can't create or delete \
                  indexes while table IOPS are being updated. Table: {table}"

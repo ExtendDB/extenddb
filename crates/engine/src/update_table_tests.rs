@@ -255,11 +255,14 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
 /// with the sentence that the service gave (measured 2026-11-13 to
 /// 2026-11-17), and an index `Create` gets the service's index sentence
 /// (measured 2026-11-17 and 2026-12-07 while the table's throughput was
-/// updating).
+/// updating). Beside a table `ProvisionedThroughput` or `BillingMode`, an
+/// index `Create` keeps the IOPS sentence. The service's answer to that
+/// request is not measured.
 #[test]
 fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() {
     use extenddb_core::types::{
-        GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription, TableStatus,
+        BillingMode, GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription,
+        TableStatus,
     };
     let projection = || Projection {
         projection_type: ProjectionType::All,
@@ -306,6 +309,10 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         "ProvisionedThroughput": { "ReadCapacityUnits": 20, "WriteCapacityUnits": 20 },
     }))
     .unwrap();
+    let mut raising_and_creating = creating("new");
+    raising_and_creating.provisioned_throughput = raising.provisioned_throughput.clone();
+    let mut billing_and_creating = creating("new");
+    billing_and_creating.billing_mode = Some(BillingMode::PayPerRequest);
     let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
     let iops = Some((
         "ResourceInUseException",
@@ -323,6 +330,8 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         (TableStatus::Deleting, creating("new"), in_use),
         (TableStatus::Updating, raising, iops),
         (TableStatus::Updating, creating("new"), index_in_use),
+        (TableStatus::Updating, raising_and_creating, iops),
+        (TableStatus::Updating, billing_and_creating, iops),
         (
             TableStatus::Active,
             creating("g"),
