@@ -42,12 +42,22 @@ pub(crate) const TTL_CLAIM_MAX_RETRIES: u32 = 8;
 const TTL_CLAIM_BASE_DELAY_MS: u64 = 4;
 const TTL_CLAIM_EXP_CAP: u32 = 6;
 
+/// The window, in milliseconds, that the retry after zero-based attempt
+/// `attempt` sleeps below: 4 ms doubling to a cap of 256 ms.
+pub(crate) fn ttl_claim_window_ms(attempt: u32) -> u64 {
+    TTL_CLAIM_BASE_DELAY_MS * (1u64 << attempt.min(TTL_CLAIM_EXP_CAP))
+}
+
+/// Sleep a random time below `window_ms`.
+async fn sleep_below(window_ms: u64) {
+    let sleep_ms = rand::random::<u64>() % window_ms.max(1);
+    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+}
+
 /// Sleep for a jittered, exponentially widening window before retrying a
 /// contended claim.
 pub(crate) async fn ttl_claim_backoff(attempt: u32) {
-    let window_ms = TTL_CLAIM_BASE_DELAY_MS * (1u64 << attempt.min(TTL_CLAIM_EXP_CAP));
-    let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+    sleep_below(ttl_claim_window_ms(attempt)).await;
 }
 
 /// The error a single-item write reports when another owner holds the base row.

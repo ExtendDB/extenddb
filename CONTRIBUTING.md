@@ -32,6 +32,9 @@ We suggest following the workflow below for proposing and contributing improveme
 1. Make, build, test and self-review your changes on a feature branch on your fork.
 1. Make your changes with clear, focused commits.
 1. Ensure all tests pass and code is properly formatted.
+1. If users must know about the change before they upgrade, add a note file to
+ [`docs/manuals/upgrade-notes/`](docs/manuals/upgrade-notes/README.md), not an entry in the upgrade
+ manual. The README there gives the format.
 1. Submit your changes as a pull request, linked to the issue and (if applicable) RFC that your
  work addresses.
 1. Title the pull request as a [conventional commit](https://www.conventionalcommits.org/) subject,
@@ -366,14 +369,24 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    raises `RELEASED_THROUGH` to the last id pastes the lines the test
    prints; the release workflows' gate jobs run
    `devtools/check-released-through` on the tagged commit and refuse a tag
-   whose bound is below the last id:
+   whose bound is below the last id. `devtools/freeze-migrations` makes both
+   edits. It runs the four tests below, takes the lines for the migrations
+   above the bound, raises the bound, inserts the lines, formats the four
+   crates and runs the four tests again. With `--release-version X.Y.Z` it
+   refuses to freeze a breaking migration in a patch release from 1.0 on.
+   The four tests are:
 
    ```bash
-   cargo test -p extenddb-storage-sqlite --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-postgres --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-mongodb --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-cassandra --lib the_released_bodies -- --nocapture
+   cargo test --locked -p extenddb-storage-sqlite --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-postgres --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-mongodb --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-cassandra --lib the_released_bodies_match_their_checksums -- --nocapture
    ```
+
+   To check the script on the real crates, remove the last migration's
+   entries from the four `RELEASED` tables, lower `RELEASED_THROUGH` by one,
+   run `devtools/freeze-migrations` and run `git diff`, which must show
+   nothing. This holds while the last migration has no `rebless` entry.
 
    A released body does not change. If one has to, for example because a
    dependency upgrade changes a code body's source, add a second `RELEASED`
