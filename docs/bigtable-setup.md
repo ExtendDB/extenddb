@@ -25,7 +25,7 @@ Verify the compiled backend:
 ```bash
 ./target/release/extenddb version
 # extenddb 1.1.0
-# catalog migration 12 (bigtable)
+# catalog migration 13 (bigtable)
 ```
 
 ## Local Setup (`cbtemulator`)

@@ -264,4 +264,24 @@ mod tests {
         );
         rt(AttributeValue::M(outer));
     }
+
+    #[test]
+    fn roundtrip_nul_and_soh_in_strings_sets_lists_and_maps() {
+        let nul = "\u{0000}";
+        let soh = "\u{0001}";
+        rt(AttributeValue::S(format!("v{nul}{soh}")));
+        rt(AttributeValue::SS(
+            [nul.to_owned(), soh.to_owned(), "\\u0000".to_owned()]
+                .into_iter()
+                .collect(),
+        ));
+        rt(AttributeValue::L(vec![
+            AttributeValue::S(nul.to_owned()),
+            AttributeValue::S(format!("{soh}{nul}{soh}")),
+        ]));
+        let mut map = BTreeMap::new();
+        map.insert(format!("k{nul}"), AttributeValue::S(nul.to_owned()));
+        map.insert(format!("k{soh}{soh}"), AttributeValue::N("1".into()));
+        rt(AttributeValue::M(map));
+    }
 }

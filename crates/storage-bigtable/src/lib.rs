@@ -60,13 +60,7 @@ pub fn backend() -> extenddb_storage::Backend {
                 Ok(Box::new(store) as Box<dyn extenddb_storage::bootstrapper::Bootstrapper>)
             })
         },
-        storage_config: |table| {
-            let config: BigtableStorageConfig = table
-                .clone()
-                .try_into()
-                .map_err(|e: toml::de::Error| format!("Failed to parse bigtable config: {e}"))?;
-            Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
-        },
+        storage_config: config::deserialize_config,
         operations: &operations::BigtableOperationsEngine,
         settings_store: |connection_string| {
             let connection_string = connection_string.to_string();

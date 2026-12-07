@@ -423,4 +423,30 @@ mod tests {
             other => panic!("expected Validation error, got {other:?}"),
         }
     }
+
+    #[test]
+    fn nul_and_soh_keys_round_trip_and_preserve_byte_order() {
+        let schema = vec![ks("pk", KeyType::Hash), ks("sk", KeyType::Range)];
+        let mk = |pk: &str, sk: &str| {
+            let mut item = std::collections::BTreeMap::new();
+            item.insert("pk".to_string(), AttributeValue::S(pk.into()));
+            item.insert("sk".to_string(), AttributeValue::S(sk.into()));
+            encode_key(&item, &schema).unwrap()
+        };
+
+        let pk_nul = "a\u{0000}b";
+        let pk_plain = "ab";
+        assert_ne!(mk(pk_nul, "x"), mk(pk_plain, "x"));
+
+        let ordered = ["\u{0000}", "\u{0001}", " ", "\\u0000", "a"];
+        let encoded: Vec<Vec<u8>> = ordered.iter().map(|sk| mk(pk_nul, sk)).collect();
+        for w in encoded.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        for (sk, raw) in ordered.iter().zip(&encoded) {
+            let dec = decode_key(raw, &schema).unwrap();
+            assert_eq!(dec.get("pk"), Some(&AttributeValue::S(pk_nul.to_owned())));
+            assert_eq!(dec.get("sk"), Some(&AttributeValue::S((*sk).to_owned())));
+        }
+    }
 }

@@ -26,6 +26,9 @@ use crate::data::{data_collection_name, document_to_item, item_to_document, pk_f
 #[path = "data_engine_live_tests_create.rs"]
 mod create;
 
+#[path = "data_engine_live_tests_control_names.rs"]
+mod control_names;
+
 #[path = "data_engine_live_tests_key_names.rs"]
 mod key_names;
 
@@ -40,6 +43,9 @@ mod repair_pass;
 
 #[path = "data_engine_live_tests_delete_table.rs"]
 mod delete_table;
+
+#[path = "data_engine_live_tests_update_window.rs"]
+mod update_window;
 
 fn uri() -> String {
     std::env::var("EXTENDDB_TEST_MONGODB_URI").expect(

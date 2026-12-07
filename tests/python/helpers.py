@@ -73,6 +73,28 @@ def unique_name(prefix: str = "test") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
+def configured_backend() -> str | None:
+    """The backend of the server under test: `EXTENDDB_TEST_BACKEND`, else
+    `[storage] backend` from `EXTENDDB_CONFIG` (or `extenddb.toml`), else None."""
+    explicit = os.environ.get("EXTENDDB_TEST_BACKEND", "").strip()
+    if explicit:
+        return explicit
+    path = os.environ.get("EXTENDDB_CONFIG", "").strip() or "extenddb.toml"
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    current = None
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith("["):
+            current = line.strip("[]").strip()
+        elif current == "storage" and "=" in line and line.split("=", 1)[0].strip() == "backend":
+            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return None
+
+
 # What GetShardIterator answers for a stream ARN that names no stream of the
 # caller's account (measured 2026-10-24). GetRecords answers the same for such
 # an ARN and for a shard that is not one of that stream's shards.

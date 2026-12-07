@@ -18614,3 +18614,191 @@ async fn test_pre_cas_staged_recovery_elapsed_guard_aborts_before_base_cas() {
         "GSI shadow entry for guard_del must remain intact after pre-CAS abort"
     );
 }
+
+#[tokio::test]
+async fn update_table_window_conformance_stream_expiry_and_corrupt_timestamp() {
+    let Some(ctx) = setup_emulator_context().await else {
+        return;
+    };
+
+    let cat_store = Arc::new(extenddb_storage_bigtable::BigtableCatalogStore::new(
+        ctx.client.clone(),
+        None,
+    ));
+    let set_delay = {
+        let cat_store = cat_store.clone();
+        move |value: &'static str| -> futures::future::BoxFuture<'static, ()> {
+            let cat_store = cat_store.clone();
+            Box::pin(async move {
+                use extenddb_storage::management_store::SettingsStore as _;
+                cat_store
+                    .set_setting("control_plane_delay_seconds", value)
+                    .await
+                    .expect("set control_plane_delay_seconds");
+            })
+        }
+    };
+
+    let prefix = unique_name("uwc_");
+    extenddb_storage::update_window_conformance::run(
+        ctx.engine.as_ref(),
+        &ctx.account_id,
+        &prefix,
+        &set_delay,
+    )
+    .await;
+
+    // Verify a short UPDATING window expires cleanly back to ACTIVE and that
+    // stream enable/disable open the UPDATING window as well.
+    set_delay("0.15").await;
+    let stream_tbl = unique_name("uwc_stream");
+    ctx.engine
+        .create_table(
+            &ctx.account_id,
+            CreateTableInput {
+                table_name: stream_tbl.clone(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "pk".into(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".into(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                ..CreateTableInput::default()
+            },
+        )
+        .await
+        .expect("create stream window table");
+
+    let enable_input: extenddb_core::types::UpdateTableInput =
+        serde_json::from_value(serde_json::json!({
+            "TableName": stream_tbl,
+            "StreamSpecification": {
+                "StreamEnabled": true,
+                "StreamViewType": "NEW_AND_OLD_IMAGES"
+            }
+        }))
+        .expect("enable stream input");
+    let enabled_desc = ctx
+        .engine
+        .update_table(&ctx.account_id, enable_input)
+        .await
+        .expect("enable stream");
+    assert_eq!(enabled_desc.table_status, TableStatus::Updating);
+    assert_eq!(
+        ctx.engine
+            .describe_table(
+                &ctx.account_id,
+                DescribeTableInput {
+                    table_name: stream_tbl.clone(),
+                },
+            )
+            .await
+            .expect("describe during enable window")
+            .table_status,
+        TableStatus::Updating
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        ctx.engine
+            .describe_table(
+                &ctx.account_id,
+                DescribeTableInput {
+                    table_name: stream_tbl.clone(),
+                },
+            )
+            .await
+            .expect("describe after enable window")
+            .table_status,
+        TableStatus::Active
+    );
+
+    let disable_input: extenddb_core::types::UpdateTableInput =
+        serde_json::from_value(serde_json::json!({
+            "TableName": stream_tbl,
+            "StreamSpecification": {
+                "StreamEnabled": false
+            }
+        }))
+        .expect("disable stream input");
+    let disabled_desc = ctx
+        .engine
+        .update_table(&ctx.account_id, disable_input)
+        .await
+        .expect("disable stream");
+    assert_eq!(disabled_desc.table_status, TableStatus::Updating);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        ctx.engine
+            .describe_table(
+                &ctx.account_id,
+                DescribeTableInput {
+                    table_name: stream_tbl,
+                },
+            )
+            .await
+            .expect("describe after disable window")
+            .table_status,
+        TableStatus::Active
+    );
+    set_delay("0").await;
+
+    // A corrupt `status_transition_at` persisted on a table catalog row must
+    // surface `StorageError::Internal` from `DescribeTable` and `UpdateTable`
+    // rather than silently treating the table as `ACTIVE`.
+    let table_name = format!("{prefix}p");
+    let meta_key =
+        extenddb_storage_bigtable::catalog::keys::table_meta(&ctx.account_id, &table_name);
+    let cat = extenddb_storage_bigtable::catalog::Catalog::new(&ctx.client);
+    let original_row = cat
+        .get(&meta_key)
+        .await
+        .expect("read table_meta")
+        .expect("table_meta exists");
+    let mut corrupt_row = original_row.clone();
+    corrupt_row
+        .as_object_mut()
+        .expect("table_meta object")
+        .insert("status_transition_at".into(), serde_json::json!("soon"));
+    cat.put(&meta_key, &corrupt_row)
+        .await
+        .expect("corrupt status_transition_at");
+
+    let desc_err = ctx
+        .engine
+        .describe_table(
+            &ctx.account_id,
+            DescribeTableInput {
+                table_name: table_name.clone(),
+            },
+        )
+        .await
+        .expect_err("corrupt status_transition_at must fail describe_table");
+    assert!(
+        matches!(&desc_err, StorageError::Internal(m) if m.starts_with("Parse status_transition_at:")),
+        "unexpected describe_table error: {desc_err:?}"
+    );
+
+    let upd_input: extenddb_core::types::UpdateTableInput =
+        serde_json::from_value(serde_json::json!({
+            "TableName": table_name,
+            "DeletionProtectionEnabled": true
+        }))
+        .expect("UpdateTableInput");
+    let upd_err = ctx
+        .engine
+        .update_table(&ctx.account_id, upd_input)
+        .await
+        .expect_err("corrupt status_transition_at must fail update_table");
+    assert!(
+        matches!(&upd_err, StorageError::Internal(m) if m.starts_with("Parse status_transition_at:")),
+        "unexpected update_table error: {upd_err:?}"
+    );
+
+    // Restore the original row so no corrupt catalog entry remains.
+    cat.put(&meta_key, &original_row)
+        .await
+        .expect("restore table_meta");
+}

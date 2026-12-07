@@ -921,6 +921,10 @@ pub fn migration(id: MigrationId) -> Migration<BigtableMigrationStores> {
         MigrationId::UniqueAccessKeyIds => Migration::NotApplicable(
             "Bigtable keys access_key:<id> rows directly by the access key ID",
         ),
+        MigrationId::EscapeControlChars => Migration::NotApplicable(
+            "Bigtable stores U+0000 in raw row keys, column qualifiers, cell bytes, and JSON \
+             payloads as written, so its stored form of strings does not change",
+        ),
     }
 }
 
@@ -1748,6 +1752,13 @@ mod tests {
         for id in MigrationId::ALL {
             let _ = BigtableCatalogMigrations.listed(id);
         }
+        assert!(
+            matches!(
+                migration(MigrationId::EscapeControlChars),
+                Migration::NotApplicable(_)
+            ),
+            "Bigtable stores U+0000 natively and records EscapeControlChars as NotApplicable"
+        );
     }
 
     #[test]

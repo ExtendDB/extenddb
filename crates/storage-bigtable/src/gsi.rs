@@ -682,4 +682,41 @@ mod tests {
         assert!(is_shadow_table_id(&lsi));
         assert!(!is_shadow_table_id("t0123456789abcdef"));
     }
+
+    #[test]
+    fn shadow_keys_preserve_nul_and_soh_order_and_distinctness() {
+        let base_ks = vec![ks("pk", KeyType::Hash), ks("sk", KeyType::Range)];
+        let gsi_ks = vec![ks("gpk", KeyType::Hash), ks("gsk", KeyType::Range)];
+        let mk = |pk: &str, sk: &str, gpk: &str, gsk: &str| {
+            let mut it = BTreeMap::new();
+            it.insert("pk".into(), AttributeValue::S(pk.into()));
+            it.insert("sk".into(), AttributeValue::S(sk.into()));
+            it.insert("gpk".into(), AttributeValue::S(gpk.into()));
+            it.insert("gsk".into(), AttributeValue::S(gsk.into()));
+            shadow_row_key_for_item(&it, &gsi_ks, &base_ks)
+                .unwrap()
+                .unwrap()
+        };
+
+        assert_ne!(
+            mk("p\u{0000}1", "s", "g\u{0000}p", "x"),
+            mk("p\u{0000}1", "s", "gp", "x")
+        );
+
+        let ordered = [
+            "\u{0000}",
+            "\u{0000}\u{0000}",
+            "\u{0001}",
+            " ",
+            "\\u0000",
+            "a",
+        ];
+        let keys: Vec<Vec<u8>> = ordered
+            .iter()
+            .map(|gsk| mk("p\u{0000}1", "s\u{0000}1", "g\u{0000}p", gsk))
+            .collect();
+        for w in keys.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+    }
 }

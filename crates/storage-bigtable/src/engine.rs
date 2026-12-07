@@ -23,8 +23,9 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::hooks::{CancellationToken, sleep_or_shutdown};
 use extenddb_storage::util::{
-    building_refuses, effective_attribute_definitions, parse_warm_throughput_record,
-    warm_throughput_record_for_create, warm_throughput_record_for_update,
+    StoredCapacity, answer_status, building_refuses, capacity_change_in_window, changes_capacity,
+    effective_attribute_definitions, enters_updating, parse_warm_throughput_record,
+    reported_status, warm_throughput_record_for_create, warm_throughput_record_for_update,
     warm_throughput_record_json,
 };
 use extenddb_storage::{
@@ -225,6 +226,18 @@ enum PromoteOutcome {
     Promoted,
     AlreadyActive,
     StaleIncarnation,
+}
+
+/// Outcome of the `table_meta` CAS in `update_table`.
+struct UpdateTableCasOutcome {
+    data_table: String,
+    staged_desc: TableDescription,
+    created_gsis: Vec<(GsiDescription, String)>,
+    deleted_gsi_shadows: Vec<(String, String)>,
+    stream_op: PendingStreamOp,
+    restart_gsi_shadows: bool,
+    opens_window: bool,
+    transition_at: Option<time::OffsetDateTime>,
 }
 
 /// What the TTL worker needs to know about one table, from one uncached
@@ -498,6 +511,125 @@ fn filter_published_shards(
 #[must_use]
 fn staged_pre_cas_within_budget(elapsed: Duration) -> bool {
     elapsed < PREWRITTEN_RECORD_GRACE / 2
+}
+
+fn parse_status_transition_at(
+    row: &serde_json::Value,
+) -> Result<Option<time::OffsetDateTime>, StorageError> {
+    let Some(val) = row.get("status_transition_at") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let text = val.as_str().ok_or_else(|| {
+        StorageError::Internal(format!(
+            "Parse status_transition_at: expected RFC 3339 string, got {val}"
+        ))
+    })?;
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+        .map(Some)
+        .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))
+}
+
+fn write_status_transition_at(
+    row: &mut serde_json::Value,
+    at: time::OffsetDateTime,
+) -> Result<(), StorageError> {
+    let formatted = at
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|e| StorageError::Internal(format!("Format status_transition_at: {e}")))?;
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert(
+            "status_transition_at".to_string(),
+            serde_json::Value::String(formatted),
+        );
+    }
+    Ok(())
+}
+
+fn updating_window_end(now: time::OffsetDateTime, delay_secs: f64) -> Option<time::OffsetDateTime> {
+    if !delay_secs.is_finite() || delay_secs <= 0.0 {
+        return None;
+    }
+    let std_dur = Duration::try_from_secs_f64(delay_secs).ok()?;
+    if std_dur.is_zero() {
+        return None;
+    }
+    let dur = time::Duration::try_from(std_dur).ok()?;
+    now.checked_add(dur)
+}
+
+fn stored_capacity_from_description(desc: &TableDescription) -> StoredCapacity<'_> {
+    let pay_per_request = desc
+        .billing_mode_summary
+        .as_ref()
+        .is_some_and(|s| s.billing_mode == BillingMode::PayPerRequest);
+    let table_class = desc
+        .table_class_summary
+        .as_ref()
+        .and_then(|v| v.get("TableClass"))
+        .and_then(serde_json::Value::as_str);
+    StoredCapacity {
+        pay_per_request,
+        units: (
+            desc.provisioned_throughput.read_capacity_units,
+            desc.provisioned_throughput.write_capacity_units,
+        ),
+        table_class,
+    }
+}
+
+fn validate_capacity_update_and_window(
+    input: &UpdateTableInput,
+    description: &TableDescription,
+    transition_at: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+) -> Result<(BillingMode, bool), StorageError> {
+    let stored_billing = description
+        .billing_mode_summary
+        .as_ref()
+        .map_or(BillingMode::Provisioned, |s| s.billing_mode);
+    let effective_billing = input.billing_mode.unwrap_or(stored_billing);
+
+    if input.provisioned_throughput.is_some() && effective_billing == BillingMode::PayPerRequest {
+        return Err(StorageError::Validation(
+            "One or more parameter values were invalid: Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST"
+                .to_owned(),
+        ));
+    }
+
+    if matches!(input.billing_mode, Some(BillingMode::Provisioned))
+        && let Some(pt) = &input.provisioned_throughput
+        && stored_billing == BillingMode::Provisioned
+        && description.provisioned_throughput.read_capacity_units == pt.read_capacity_units
+        && description.provisioned_throughput.write_capacity_units == pt.write_capacity_units
+    {
+        return Err(StorageError::NoOpUpdate(format!(
+            "The provisioned throughput for the table will not change. The requested value equals the current value. Current ReadCapacityUnits provisioned for the table: {}. Requested ReadCapacityUnits: {}. Current WriteCapacityUnits provisioned for the table: {}. Requested WriteCapacityUnits: {}.",
+            description.provisioned_throughput.read_capacity_units,
+            pt.read_capacity_units,
+            description.provisioned_throughput.write_capacity_units,
+            pt.write_capacity_units
+        )));
+    }
+
+    let stored = stored_capacity_from_description(description);
+    if changes_capacity(input, &stored) && transition_at.is_some_and(|at| at > now) {
+        return Err(capacity_change_in_window(&input.table_name));
+    }
+    Ok((effective_billing, enters_updating(input, &stored)))
+}
+
+fn describe_table_from_row(row: &serde_json::Value) -> Result<TableDescription, StorageError> {
+    let mut desc = deserialize_table_description_row(row)?;
+    let transition_at = parse_status_transition_at(row)?;
+    desc.table_status = reported_status(
+        desc.table_status,
+        transition_at,
+        time::OffsetDateTime::now_utc(),
+    );
+    Ok(desc)
 }
 
 fn deserialize_table_description_row(
@@ -5643,7 +5775,7 @@ impl TableEngine for BigtableEngine {
                 .get(&keys::table_meta(&account_id, &input.table_name))
                 .await?
                 .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-            deserialize_table_description_row(&row)
+            describe_table_from_row(&row)
         })
     }
 
@@ -5727,7 +5859,16 @@ impl TableEngine for BigtableEngine {
                     .as_ref()
                     .is_some_and(|s| s.stream_enabled);
 
-            let (data_table, staged_desc, created_gsis, deleted_gsi_shadows, stream_op) = loop {
+            let UpdateTableCasOutcome {
+                data_table,
+                staged_desc,
+                created_gsis,
+                deleted_gsi_shadows,
+                stream_op,
+                opens_window,
+                transition_at: new_transition_at,
+                ..
+            } = loop {
                 struct PreReadState {
                     pre_stream: Option<PrecreatedStream>,
                     legacy_stream_seed: Vec<String>,
@@ -5761,6 +5902,13 @@ impl TableEngine for BigtableEngine {
                     if initial_desc.table_status != TableStatus::Active {
                         return Err(StorageError::TableNotActive(input.table_name.clone()));
                     }
+                    let initial_transition_at = parse_status_transition_at(&initial_row)?;
+                    let _ = validate_capacity_update_and_window(
+                        &input,
+                        &initial_desc,
+                        initial_transition_at,
+                        time::OffsetDateTime::now_utc(),
+                    )?;
 
                     let stream_precheck_ok =
                         input.stream_specification.as_ref().is_none_or(|spec| {
@@ -6027,6 +6175,14 @@ impl TableEngine for BigtableEngine {
                             input_for_cas.table_name.clone(),
                         ));
                     }
+                    let transition_at = parse_status_transition_at(&row)?;
+                    let now = time::OffsetDateTime::now_utc();
+                    let (effective_billing, opens_window) = validate_capacity_update_and_window(
+                        &input_for_cas,
+                        &description,
+                        transition_at,
+                        now,
+                    )?;
 
                     // Decide any stream change before applying companion fields or GSI
                     // updates so a refused disable/enable writes no other table member
@@ -6056,14 +6212,16 @@ impl TableEngine for BigtableEngine {
                                     };
                                     return Ok((
                                         CatalogJsonAction::NoOp,
-                                        (
+                                        UpdateTableCasOutcome {
                                             data_table,
-                                            description,
-                                            Vec::new(),
-                                            Vec::new(),
+                                            staged_desc: description,
+                                            created_gsis: Vec::new(),
+                                            deleted_gsi_shadows: Vec::new(),
                                             stream_op,
-                                            false,
-                                        ),
+                                            restart_gsi_shadows: false,
+                                            opens_window: false,
+                                            transition_at,
+                                        },
                                     ));
                                 }
                                 return Err(StorageError::Validation(msg));
@@ -6104,14 +6262,16 @@ impl TableEngine for BigtableEngine {
                                             // exist, so end the CAS unchanged and start again.
                                             return Ok((
                                                 CatalogJsonAction::NoOp,
-                                                (
+                                                UpdateTableCasOutcome {
                                                     data_table,
-                                                    description,
-                                                    Vec::new(),
-                                                    Vec::new(),
-                                                    PendingStreamOp::RetryEnable,
-                                                    false,
-                                                ),
+                                                    staged_desc: description,
+                                                    created_gsis: Vec::new(),
+                                                    deleted_gsi_shadows: Vec::new(),
+                                                    stream_op: PendingStreamOp::RetryEnable,
+                                                    restart_gsi_shadows: false,
+                                                    opens_window: false,
+                                                    transition_at,
+                                                },
                                             ));
                                         };
                                         let published_labels = add_published_stream_label_to_row(
@@ -6150,38 +6310,6 @@ impl TableEngine for BigtableEngine {
                                 }
                             }
                         }
-                    }
-
-                    let stored_billing = description
-                        .billing_mode_summary
-                        .as_ref()
-                        .map_or(BillingMode::Provisioned, |s| s.billing_mode);
-                    let effective_billing = input_for_cas.billing_mode.unwrap_or(stored_billing);
-
-                    if input_for_cas.provisioned_throughput.is_some()
-                        && effective_billing == BillingMode::PayPerRequest
-                    {
-                        return Err(StorageError::Validation(
-                            "One or more parameter values were invalid: Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST"
-                                .to_owned(),
-                        ));
-                    }
-
-                    if matches!(input_for_cas.billing_mode, Some(BillingMode::Provisioned))
-                        && let Some(pt) = &input_for_cas.provisioned_throughput
-                        && stored_billing == BillingMode::Provisioned
-                        && description.provisioned_throughput.read_capacity_units
-                            == pt.read_capacity_units
-                        && description.provisioned_throughput.write_capacity_units
-                            == pt.write_capacity_units
-                    {
-                        return Err(StorageError::NoOpUpdate(format!(
-                            "The provisioned throughput for the table will not change. The requested value equals the current value. Current ReadCapacityUnits provisioned for the table: {}. Requested ReadCapacityUnits: {}. Current WriteCapacityUnits provisioned for the table: {}. Requested WriteCapacityUnits: {}.",
-                            description.provisioned_throughput.read_capacity_units,
-                            pt.read_capacity_units,
-                            description.provisioned_throughput.write_capacity_units,
-                            pt.write_capacity_units
-                        )));
                     }
 
                     if let Some(b) = input_for_cas.billing_mode {
@@ -6387,14 +6515,16 @@ impl TableEngine for BigtableEngine {
                                     // `CREATING` is published.
                                     return Ok((
                                         CatalogJsonAction::NoOp,
-                                        (
+                                        UpdateTableCasOutcome {
                                             data_table,
-                                            description,
-                                            Vec::new(),
-                                            Vec::new(),
-                                            PendingStreamOp::None,
-                                            true,
-                                        ),
+                                            staged_desc: description,
+                                            created_gsis: Vec::new(),
+                                            deleted_gsi_shadows: Vec::new(),
+                                            stream_op: PendingStreamOp::None,
+                                            restart_gsi_shadows: true,
+                                            opens_window: false,
+                                            transition_at,
+                                        },
                                     ));
                                 };
                                 let shadow = shadow.clone();
@@ -6458,6 +6588,12 @@ impl TableEngine for BigtableEngine {
                         );
                     }
 
+                    let mut new_transition_at = transition_at;
+                    if opens_window && let Some(at) = updating_window_end(now, delay_secs) {
+                        write_status_transition_at(&mut row, at)?;
+                        new_transition_at = Some(at);
+                    }
+
                     write_gsi_shadow_tables_into_row(&mut row, &gsi_shadows);
                     insert_table_description_into_row(&mut row, &description)?;
                     attempted_publish_ref.store(
@@ -6466,14 +6602,16 @@ impl TableEngine for BigtableEngine {
                     );
                     Ok((
                         CatalogJsonAction::Put(row),
-                        (
+                        UpdateTableCasOutcome {
                             data_table,
-                            description,
+                            staged_desc: description,
                             created_gsis,
                             deleted_gsi_shadows,
                             stream_op,
-                            false,
-                        ),
+                            restart_gsi_shadows: false,
+                            opens_window,
+                            transition_at: new_transition_at,
+                        },
                     ))
                 })
                 .await;
@@ -6504,7 +6642,7 @@ impl TableEngine for BigtableEngine {
                     }
                 };
 
-                if outcome.5 {
+                if outcome.restart_gsi_shadows {
                     if let Some(pre) = &precreated_stream {
                         self.discard_precreated_stream_shards(&meta_key, pre, false)
                             .await;
@@ -6521,7 +6659,7 @@ impl TableEngine for BigtableEngine {
                     continue;
                 }
 
-                if matches!(outcome.4, PendingStreamOp::RetryEnable) {
+                if matches!(outcome.stream_op, PendingStreamOp::RetryEnable) {
                     #[cfg(feature = "test-hooks")]
                     self.stream_enable_retries.fetch_add(1, Ordering::SeqCst);
                     if let Some(pre) = &precreated_stream {
@@ -6540,13 +6678,13 @@ impl TableEngine for BigtableEngine {
                     continue;
                 }
                 // A CAS that did not publish the prepared label leaves its rows unused.
-                if !matches!(outcome.4, PendingStreamOp::Enable { .. })
+                if !matches!(outcome.stream_op, PendingStreamOp::Enable { .. })
                     && let Some(pre) = &precreated_stream
                 {
                     self.discard_precreated_stream_shards(&meta_key, pre, false)
                         .await;
                 }
-                break (outcome.0, outcome.1, outcome.2, outcome.3, outcome.4);
+                break outcome;
             };
 
             if matches!(
@@ -7066,8 +7204,14 @@ impl TableEngine for BigtableEngine {
                 .invalidate(&(account_id.clone(), input.table_name.clone()))
                 .await;
 
-            if created_gsis.is_empty() && deleted_gsi_shadows.is_empty() {
-                Ok(staged_desc)
+            let mut desc = if created_gsis.is_empty() && deleted_gsi_shadows.is_empty() {
+                let mut desc = staged_desc;
+                desc.table_status = reported_status(
+                    desc.table_status,
+                    new_transition_at,
+                    time::OffsetDateTime::now_utc(),
+                );
+                desc
             } else {
                 self.describe_table(
                     &account_id,
@@ -7075,8 +7219,10 @@ impl TableEngine for BigtableEngine {
                         table_name: input.table_name,
                     },
                 )
-                .await
-            }
+                .await?
+            };
+            answer_status(&mut desc, opens_window);
+            Ok(desc)
         })
     }
 
@@ -9586,5 +9732,133 @@ mod tests {
             BigtableEngine::gsi_shadow_table_for("t0123456789abcdef", &parsed, "legacy_idx"),
             crate::gsi::shadow_table_id("t0123456789abcdef", "legacy_idx")
         );
+    }
+
+    #[test]
+    fn status_transition_at_roundtrip_bounds_and_invalid_values() {
+        assert_eq!(parse_status_transition_at(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_status_transition_at(&json!({"status_transition_at": null})).unwrap(),
+            None
+        );
+
+        let now = time::OffsetDateTime::now_utc();
+        assert_eq!(updating_window_end(now, 0.0), None);
+        assert_eq!(updating_window_end(now, -1.0), None);
+        assert_eq!(updating_window_end(now, f64::NAN), None);
+        assert_eq!(updating_window_end(now, f64::INFINITY), None);
+        assert_eq!(updating_window_end(now, 1e-100), None);
+        assert_eq!(updating_window_end(now, 1e200), None);
+        let at_250ms = updating_window_end(now, 0.25).expect("0.25s window");
+        assert_eq!(at_250ms, now + time::Duration::milliseconds(250));
+
+        let mut row = json!({});
+        let future = updating_window_end(now, 30.0).expect("30s window");
+        write_status_transition_at(&mut row, future).unwrap();
+        let parsed = parse_status_transition_at(&row).unwrap();
+        assert_eq!(parsed, Some(future));
+        assert_eq!(
+            reported_status(TableStatus::Active, parsed, now),
+            TableStatus::Updating
+        );
+        assert_eq!(
+            reported_status(TableStatus::Active, parsed, future),
+            TableStatus::Active
+        );
+        assert_eq!(
+            reported_status(TableStatus::Creating, parsed, now),
+            TableStatus::Creating
+        );
+
+        let bad_str = parse_status_transition_at(&json!({"status_transition_at": "soon"}))
+            .expect_err("unparseable timestamp must fail");
+        assert!(
+            matches!(&bad_str, StorageError::Internal(m) if m.starts_with("Parse status_transition_at:")),
+            "unexpected error: {bad_str:?}"
+        );
+        let bad_type = parse_status_transition_at(&json!({"status_transition_at": 12345}))
+            .expect_err("non-string timestamp must fail");
+        assert!(
+            matches!(&bad_type, StorageError::Internal(m) if m.starts_with("Parse status_transition_at:")),
+            "unexpected error: {bad_type:?}"
+        );
+    }
+
+    #[test]
+    fn describe_table_from_row_projects_updating_without_mutating_stored_status() {
+        let base_desc = TableDescription {
+            table_name: "tbl".to_owned(),
+            table_status: TableStatus::Active,
+            ..TableDescription::default()
+        };
+        let mut row = json!({});
+        insert_table_description_into_row(&mut row, &base_desc).expect("insert desc");
+        assert_eq!(
+            describe_table_from_row(&row)
+                .expect("no window")
+                .table_status,
+            TableStatus::Active
+        );
+
+        let now = time::OffsetDateTime::now_utc();
+        write_status_transition_at(&mut row, now - time::Duration::seconds(1)).unwrap();
+        assert_eq!(
+            describe_table_from_row(&row)
+                .expect("expired window")
+                .table_status,
+            TableStatus::Active
+        );
+
+        write_status_transition_at(&mut row, now + time::Duration::seconds(60)).unwrap();
+        assert_eq!(
+            describe_table_from_row(&row)
+                .expect("active window")
+                .table_status,
+            TableStatus::Updating
+        );
+        assert_eq!(
+            deserialize_table_description_row(&row)
+                .expect("stored")
+                .table_status,
+            TableStatus::Active
+        );
+
+        let creating_desc = TableDescription {
+            table_name: "tbl".to_owned(),
+            table_status: TableStatus::Creating,
+            ..TableDescription::default()
+        };
+        insert_table_description_into_row(&mut row, &creating_desc).expect("insert creating");
+        assert_eq!(
+            describe_table_from_row(&row)
+                .expect("creating")
+                .table_status,
+            TableStatus::Creating
+        );
+    }
+
+    #[test]
+    fn stored_capacity_from_description_extracts_billing_units_and_table_class() {
+        let mut desc = TableDescription {
+            provisioned_throughput: ProvisionedThroughputDescription {
+                read_capacity_units: 7,
+                write_capacity_units: 9,
+                ..ProvisionedThroughputDescription::default()
+            },
+            ..TableDescription::default()
+        };
+        let cap = stored_capacity_from_description(&desc);
+        assert!(!cap.pay_per_request);
+        assert_eq!(cap.units, (7, 9));
+        assert_eq!(cap.table_class, None);
+
+        desc.billing_mode_summary = Some(BillingModeSummary {
+            billing_mode: BillingMode::PayPerRequest,
+            last_update_to_pay_per_request_date_time: None,
+        });
+        desc.table_class_summary = Some(json!({"TableClass": "STANDARD_INFREQUENT_ACCESS"}));
+        let cap = stored_capacity_from_description(&desc);
+        assert!(cap.pay_per_request);
+        assert_eq!(cap.table_class, Some("STANDARD_INFREQUENT_ACCESS"));
     }
 }
