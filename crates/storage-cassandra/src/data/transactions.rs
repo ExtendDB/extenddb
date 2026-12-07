@@ -2203,6 +2203,9 @@ impl CassandraEngine {
         let index_batch = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if stream_stmt.is_some() {
+            crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
+        }
         for batch in secondary_effect_batches(index_batch, stream_stmt) {
             self.session.run_batch(batch).await.map_err(|e| {
                 StorageError::Internal(format!("commit_secondary_effects batch: {e}"))

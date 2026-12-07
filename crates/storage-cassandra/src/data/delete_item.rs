@@ -517,6 +517,7 @@ impl CassandraEngine {
                 if let Some(stmt) = stream_stmt {
                     batch =
                         batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
+                    crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
                 }
 
                 let built = match batch.build() {
@@ -804,6 +805,7 @@ impl CassandraEngine {
                 if let Some(stmt) = stream_stmt {
                     batch =
                         batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
+                    crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
                 }
 
                 let built = match batch.build() {
@@ -1173,6 +1175,7 @@ impl CassandraEngine {
                     cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
                 );
                 has_effects = true;
+                crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
             }
         }
 
@@ -1689,6 +1692,7 @@ impl CassandraEngine {
             .unzip();
         if let Some(stmt) = stream_stmt {
             batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
+            crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
         }
 
         let built = batch

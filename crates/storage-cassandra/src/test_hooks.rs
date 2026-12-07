@@ -26,9 +26,9 @@
 //!   fence's own `heartbeat_at = ?` condition leave it alone.
 //! * a lost answer on the maintenance claim's insert, so a test can see the
 //!   re-read settle a claim whose `INSERT ... IF NOT EXISTS` committed;
-//! * a pause in a `PutItem` or `UpdateItem` between taking its stream record's
-//!   sequence number and the batch that stores the record, so a test can store
-//!   a record with a higher number in that gap and read the shard;
+//! * a pause in a write that stores a stream record, between taking the
+//!   record's sequence number and the batch that stores the record, so a test
+//!   can store a record with a higher number in that gap and read the shard;
 //! * a pause between a maintenance claim takeover's read and its write, so
 //!   a test can hold two takers of one stale row there and see one win;
 //! * a pause in `claim_dead_backup` between its `LOCAL_SERIAL` read and its
@@ -834,8 +834,9 @@ pub fn pause_gsi_worker_before_wait(
     pause
 }
 
-/// Arm a pause in the next `PutItem` or `UpdateItem` of `account_id` that
-/// writes a stream record, after it took the record's sequence number and
+/// Arm a pause in the next write of `account_id` that stores a stream record
+/// (a `PutItem`, `UpdateItem` or `DeleteItem`, a `TransactWriteItems`
+/// mutation, or a TTL delete), after it took the record's sequence number and
 /// before the batch that stores the record. The pause is taken once and then
 /// disarmed.
 #[cfg(feature = "test-hooks")]
