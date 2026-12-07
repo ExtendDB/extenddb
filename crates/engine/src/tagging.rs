@@ -5,9 +5,11 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    ListTagsOfResourceInput, ListTagsOfResourceOutput, TagResourceInput, UntagResourceInput,
+    DescribeStreamInput, ListTagsOfResourceInput, ListTagsOfResourceOutput, TagResourceInput,
+    UntagResourceInput,
 };
 use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
+use extenddb_storage::error::StorageError;
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -197,20 +199,39 @@ async fn validate_arn_region_and_table(
         return Err(err);
     }
 
+    let not_found = || {
+        DynamoDbError::ResourceNotFoundException(format!(
+            "Requested resource not found: ResourceArn: {arn} not found"
+        ))
+    };
     // Verify the table exists via table_key_info (lightweight check).
-    ctx.storage
+    match ctx
+        .storage
         .table_key_info(&ctx.account_id, table_name_of(fields.resource))
         .await
-        .map_err(|e| match e {
-            extenddb_storage::error::StorageError::TableNotFound(_) => {
-                DynamoDbError::ResourceNotFoundException(format!(
-                    "Requested resource not found: ResourceArn: {arn} not found"
-                ))
-            }
-            other => sanitize_storage_error(other),
-        })?;
-
-    Ok(())
+    {
+        Ok(_) => Ok(()),
+        // A deleted table's stream keeps its tags for as long as the stream
+        // stays describable, as on the service (measured 2026-12-04).
+        Err(StorageError::TableNotFound(_)) if tag_subresource_is_stream(fields.resource) => ctx
+            .storage
+            .describe_stream(
+                &ctx.account_id,
+                &DescribeStreamInput {
+                    stream_arn: arn.to_owned(),
+                    limit: Some(1),
+                    exclusive_start_shard_id: None,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| match e {
+                StorageError::TableNotFound(_) => not_found(),
+                other => sanitize_storage_error(other),
+            }),
+        Err(StorageError::TableNotFound(_)) => Err(not_found()),
+        Err(other) => Err(sanitize_storage_error(other)),
+    }
 }
 
 /// Handle `TagResource` — add or overwrite tags on a resource.
