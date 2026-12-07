@@ -232,10 +232,8 @@ mod tests {
             let valid = with_gsi_throughput(json!([key("g", "HASH")]), &["pk", "g"]);
             assert!(answer(&valid).contains(gsi_sentence), "{}", answer(&valid));
             // Beside a repeated name.
-            let repeated = with_gsi_throughput(
-                json!([key("g", "HASH"), key("g", "HASH")]),
-                &["pk", "g"],
-            );
+            let repeated =
+                with_gsi_throughput(json!([key("g", "HASH"), key("g", "HASH")]), &["pk", "g"]);
             assert!(
                 answer(&repeated).contains(gsi_sentence),
                 "{}",
