@@ -230,13 +230,15 @@ fn batch_count_refusals_name_each_path() {
 #[test]
 fn malformed_entries_in_order() {
     // Measured 2026-11-20 and 2026-11-21, 2026-11-25 for rows 17 and 18,
-    // and 2026-12-02 for rows 4, 13, 15 and 17 to 37. Rows 0 to 3, 6, 7, 20
-    // and 21 to 36 have the service's error type. Rows 4, 13 to 15 and 37
-    // have its text outside the quoted map. Rows 8 to 10 and 16 to 19 pin
-    // this server's answer, which has the service's type only. Rows 5, 11
-    // and 12 are within the counts, where the check passes. Rows 22 to 31
-    // hold a fault that a typed parse stops at in an earlier table and a
-    // value of another type in a later one, then the two in the other order.
+    // 2026-12-02 for rows 4, 13, 15 and 17 to 37, and 2026-12-07 for rows 8
+    // to 11 and 38. Rows 0 to 3, 6, 7, 20 and 21 to 36 have the service's
+    // error type. Rows 4, 8 to 10, 13 to 15 and 37 have its text outside the
+    // quoted map. Row 11 has its text, and rows 16 to 19 pin this server's
+    // answer, which has the service's type only. Rows 5, 12 and 38 are within
+    // the counts, where the check passes, and the service refuses row 38 with
+    // a text of its own. Rows 22 to 31 hold a fault that a typed parse stops
+    // at in an earlier table and a value of another type in a later one,
+    // then the two in the other order.
     let many = names(101);
     // `n` tables of one item each, with the value of `odd` at its indexes.
     let body = |op: &str, n: usize, odd: &[(usize, Value)]| {
@@ -257,6 +259,31 @@ fn malformed_entries_in_order() {
         )
     };
     let one = |c: String| format!("1 validation error detected: {c}");
+    // The clause of the table at `i`, whose value has no `Keys`.
+    let null = |i: usize| {
+        format!(
+            "Value null at 'requestItems.{}.member.keys' failed to satisfy constraint: Member must not be null",
+            many[i]
+        )
+    };
+    // The refusal of 101 tables with `clauses`: the table count clause, which
+    // quotes the request map, then `clauses`.
+    let tables: Vec<String> = many
+        .iter()
+        .map(|t| format!("{t}=KeysAndAttributes"))
+        .collect();
+    let beside_null = |clauses: &[String]| {
+        let count = format!(
+            "Value '{{{}}}' at 'requestItems' failed to satisfy constraint: Member must have length less than or equal to 100",
+            tables.join(", ")
+        );
+        let clauses = [&[count][..], clauses].concat();
+        format!(
+            "{} validation errors detected: {}",
+            clauses.len(),
+            clauses.join("; ")
+        )
+    };
     // The `BatchWriteItem` table count clause, which quotes the 26 tables.
     let map: Vec<String> = many[..26]
         .iter()
@@ -290,18 +317,26 @@ fn malformed_entries_in_order() {
         (bw, 2, vec![(1, json!(1))], ok()),
         (bg, 101, vec![(5, json!(1))], ser()),
         (bg, 101, vec![(5, json!({"Keys": 1}))], ser()),
-        (bg, 101, vec![(5, json!({}))], one(count(100))),
-        (bg, 101, vec![(5, json!({"Keys": null}))], one(count(100))),
+        (bg, 101, vec![(5, json!({}))], beside_null(&[null(5)])),
+        (
+            bg,
+            101,
+            vec![(5, json!({"Keys": null}))],
+            beside_null(&[null(5)]),
+        ),
         (
             bg,
             101,
             vec![(5, json!({})), (9, json!({"Keys": []}))],
-            format!(
-                "2 validation errors detected: {}; Value at 'RequestItems.t009.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1",
-                count(100)
-            ),
+            beside_null(&[
+                null(5),
+                format!(
+                    "Value '[]' at 'requestItems.{}.member.keys' failed to satisfy constraint: Member must have length greater than or equal to 1",
+                    many[9]
+                ),
+            ]),
         ),
-        (bg, 2, vec![(1, json!({}))], ok()),
+        (bg, 2, vec![(1, json!({}))], one(null(1))),
         (bg, 2, vec![(1, json!(1))], ok()),
         (bw, 26, vec![(5, put_x(json!({"S": null})))], quoted()),
         (bw, 26, vec![(5, put_x(json!({"X": "a"})))], quoted()),
@@ -338,6 +373,7 @@ fn malformed_entries_in_order() {
         (bw, 26, vec![(5, json!([{"PutRequest": []}]))], ser()),
         (bw, 26, vec![(5, put_x(json!({"S": 1})))], ser()),
         (bw, 26, vec![(5, empty_value())], quoted()),
+        (bg, 2, vec![(1, Value::Null)], ok()),
     ];
     let failed: Vec<String> = cases
         .into_iter()
@@ -360,14 +396,16 @@ fn malformed_entries_in_order() {
 #[test]
 fn batch_get_tables_without_keys() {
     // The service's clauses, measured 2026-11-20 for rows 0 to 2,
-    // 2026-11-21 for rows 3 to 8, 2026-11-25 for rows 4 and 6, and
-    // 2026-11-25 and 2026-12-02 for rows 5 and 9 to 11. Rows 3 to 5 and 9
-    // list the tables in name order, which is this server's order. The
-    // service lists the same clauses in an order of its own, and in row 9
-    // any 10 of the 11. Rows 6 and 7 compare the type only. Rows 10 and 11
-    // pin this server's answer beside a count fault, which has the
-    // service's type only: the service adds the null clause to the count
-    // clause in row 10 and answers it alone in row 11.
+    // 2026-11-21 for rows 3 to 8, 2026-11-25 for rows 4 and 6, 2026-11-25
+    // and 2026-12-02 for rows 5 and 9 to 11, and 2026-12-07 for rows 10, 12
+    // and 13. Rows 3 to 5, 9 and 10 list the tables in name order, which is
+    // this server's order. The service lists the same clauses in an order of
+    // its own, and in row 9 any 10 of the 11. Rows 6 and 7 compare the type
+    // only. Beside a count fault, the service names a table with no Keys with
+    // the count clause at its model's path (rows 10 and 13), or alone in
+    // place of the count of all keys (rows 11 and 12). Row 13 quotes the 101
+    // keys in this server's form. Each row goes through the check before
+    // authorization and through the check of the parsed request.
     let null = |t: &str| {
         format!(
             "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: Member must not be null"
@@ -423,29 +461,48 @@ fn batch_get_tables_without_keys() {
         ),
         (
             get(json!({"t000": {}, "t001": {"Keys": []}})),
-            one(
-                "Value at 'RequestItems.t001.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned(),
+            format!(
+                "2 validation errors detected: {}; Value '[]' at 'requestItems.t001.member.keys' failed to satisfy constraint: Member must have length greater than or equal to 1",
+                null("t000")
             ),
         ),
         (
             get(json!({"t000": n_keys(60), "t001": n_keys(41), "t002": {}})),
-            "Too many items requested for the BatchGetItem call".to_owned(),
+            one(null("t002")),
+        ),
+        (
+            get(json!({"t000": n_keys(60), "t001": n_keys(41), "t002": {"Keys": null}})),
+            one(null("t002")),
+        ),
+        (
+            get(json!({"t000": n_keys(101), "t001": {}})),
+            format!(
+                "2 validation errors detected: Value '[{}]' at 'requestItems.t000.member.keys' failed to satisfy constraint: Member must have length less than or equal to 100; {}",
+                vec!["Key"; 101].join(", "),
+                null("t001")
+            ),
         ),
     ];
     let failed: Vec<String> = cases
         .into_iter()
         .enumerate()
         .filter_map(|(row, (body, expected))| {
-            let checked = serde_json::from_value::<BatchGetItemInput>(body)
+            let raw = check_request_item_counts("BatchGetItem", &body);
+            let parsed = serde_json::from_value::<BatchGetItemInput>(body)
                 .map_err(crate::deserialize_error)
                 .and_then(|input| check_batch_get(&input));
-            let got = match checked {
-                Ok(()) => "Ok".to_owned(),
-                Err(DynamoDbError::SerializationException(_)) => ser(),
-                Err(DynamoDbError::ValidationException(m)) => m,
-                Err(other) => format!("{other:?}"),
-            };
-            (got != expected).then(|| format!("row {row}: {got}"))
+            let got: Vec<String> = [raw, parsed]
+                .into_iter()
+                .map(|checked| match checked {
+                    Ok(()) => "Ok".to_owned(),
+                    Err(DynamoDbError::SerializationException(_)) => ser(),
+                    Err(DynamoDbError::ValidationException(m)) => m,
+                    Err(other) => format!("{other:?}"),
+                })
+                .collect();
+            got.iter()
+                .any(|got| *got != expected)
+                .then(|| format!("row {row}: {got:?}"))
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));

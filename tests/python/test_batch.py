@@ -565,18 +565,29 @@ def test_batch_type_fault_over_the_table_count(
 
 # BatchGetItem table values by the suffix of each table name, within the table
 # count. DynamoDB refused each value with no Keys or a null Keys at its member
-# path, in one message, at most MAX_CLAUSES of them. It listed the same names
-# in the same order on each send, but that order was neither the name order
-# nor the order of the request (measured 2026-11-25 and 2026-12-02), so the
-# test checks the clauses in any order against DynamoDB. ExtendDB lists them
-# in name order. DynamoDB answered a SerializationException when another
+# path, in one message, at most MAX_CLAUSES of them. Beside such a value, it
+# named a table with an empty Keys list at a path of the same form. It left
+# out the count of the keys of all tables, an empty ExpressionAttributeNames
+# and an empty key value of another table (measured 2026-12-07). It listed
+# the same names in the same order on each send, and that order was not
+# always the name order (measured 2026-11-25, 2026-12-02 and 2026-12-07), so
+# the test checks the clauses in any order against DynamoDB. ExtendDB lists
+# them in name order. DynamoDB answered a SerializationException when another
 # member of such a value is of another JSON type (measured 2026-11-20 and
 # 2026-11-21).
 NULL_KEYS = (
     "Value null at 'requestItems.{}.member.keys' failed to satisfy constraint: "
     "Member must not be null"
 )
+EMPTY_KEYS = (
+    "Value '[]' at 'requestItems.{}.member.keys' failed to satisfy constraint: "
+    "Member must have length greater than or equal to 1"
+)
 GET_KEYS = {"Keys": [{"pk": {"S": "k0"}}]}
+
+
+def _get_keys(start: int, stop: int) -> dict:
+    return {"Keys": [{"pk": {"S": f"k{i}"}} for i in range(start, stop)]}
 
 
 @pytest.mark.parametrize(
@@ -595,6 +606,16 @@ GET_KEYS = {"Keys": [{"pk": {"S": "k0"}}]}
         pytest.param(
             {f"{i:03}": {} for i in range(11)}, [f"{i:03}" for i in range(11)], id="eleven"
         ),
+        pytest.param(
+            {"a": _get_keys(0, 60), "b": _get_keys(60, 110), "c": {}}, ["c"],
+            id="beside_too_many_keys",
+        ),
+        pytest.param({"a": {}, "b": {"Keys": []}}, ["a", "b"], id="beside_empty_keys"),
+        pytest.param(
+            {"a": {}, "b": {**GET_KEYS, "ExpressionAttributeNames": {}}}, ["a"],
+            id="beside_empty_names",
+        ),
+        pytest.param({"a": {}, "b": {"Keys": [{"pk": {"S": ""}}]}}, ["a"], id="beside_empty_value"),
         pytest.param({"000": {"Keys": None, "ConsistentRead": "x"}}, None, id="string_read"),
         pytest.param(
             {"000": {"Keys": None, "ProjectionExpression": 5}}, None, id="number_projection"
@@ -612,7 +633,10 @@ def test_batch_get_table_without_keys(raw_client, is_extenddb, values, named):
         assert error["Code"] == "SerializationException"
         return
     assert error["Code"] == "ValidationException"
-    clauses = [NULL_KEYS.format(f"{prefix}-{s}") for s in sorted(named)]
+    clauses = [
+        (EMPTY_KEYS if values[s].get("Keys") == [] else NULL_KEYS).format(f"{prefix}-{s}")
+        for s in sorted(named)
+    ]
     _assert_clauses(error["Message"], clauses)
     if is_extenddb:
         listed = clauses[:MAX_CLAUSES]

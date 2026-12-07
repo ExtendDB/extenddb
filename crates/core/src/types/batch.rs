@@ -16,7 +16,7 @@ use super::capacity::{
 #[derive(Debug, Clone, Deserialize)]
 pub struct KeysAndAttributes {
     /// `None` when the table value has no `Keys` or a null one, which the
-    /// handler refuses after the count checks.
+    /// handler refuses with the count checks.
     #[serde(rename = "Keys")]
     pub keys: Option<Vec<Item>>,
     #[serde(rename = "ConsistentRead")]

@@ -18,11 +18,11 @@
 //! `TransactWriteItems` item before the handler's one-operation rule rejects an
 //! item with several, so a transaction reads at most 400 tables (100 items, four
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
-//! [`check_batch_counts`] and
-//! [`check_transact_count`], so they apply the count checks in one order and
-//! return the same count refusal. Only the `BatchGetItem` handler refuses a
-//! table value with no `Keys` ([`check_batch_get`]), so that refusal comes
-//! after authorization.
+//! [`check_batch_get_tables`], [`check_batch_counts`] and
+//! [`check_transact_count`], so they apply the checks in one order and return
+//! the same text. So a `BatchGetItem` table value with no `Keys` is refused
+//! before authorization too, and the service names it in the same refusal as
+//! the count faults of the request (measured 2026-12-07).
 
 use std::collections::HashMap;
 
@@ -146,11 +146,11 @@ fn quoted_refusal(tables: &[(&str, Option<usize>)], constraints: &[&str]) -> Dyn
 ///
 /// `tables` lists each entry of `RequestItems` with its key count
 /// (`BatchGetItem`) or write-request count (`BatchWriteItem`), or `None` when
-/// the entry is not the expected shape or has no `Keys` list; the handler
-/// rejects such an entry, so it counts towards the number of tables only.
-/// The checks run in this order: an empty `RequestItems`, then too many
-/// tables and the tables with too many items or none, in one refusal, then
-/// too many items in total.
+/// the entry is not the expected shape; the handler's deserialization rejects
+/// such an entry, so it counts towards the number of tables only. The checks
+/// run in this order: an empty `RequestItems`, then too many tables and the
+/// tables with too many items or none, in one refusal, then too many items in
+/// total.
 ///
 /// # Errors
 ///
@@ -225,12 +225,7 @@ pub(crate) fn check_batch_counts(
     Ok(())
 }
 
-/// Check a parsed `BatchGetItem`: [`check_batch_counts`], then each table
-/// value with no `Keys` or a null one. The service names each such table in
-/// one refusal. It gave the same names the same order on each send, and that
-/// order was neither the name order nor the order of the request (measured
-/// 2026-11-25 and 2026-12-02). This check lists them in name order, at most
-/// [`MAX_PARTS`] of them.
+/// Check a parsed `BatchGetItem` with [`check_batch_get_tables`].
 ///
 /// # Errors
 ///
@@ -241,24 +236,71 @@ pub(crate) fn check_batch_get(input: &BatchGetItemInput) -> Result<(), DynamoDbE
         .iter()
         .map(|(table, ka)| (table.as_str(), ka.keys.as_ref().map(Vec::len)))
         .collect();
-    check_batch_counts("BatchGetItem", &tables)?;
-    let mut missing: Vec<&str> = tables
+    let missing: Vec<&str> = tables
         .iter()
         .filter_map(|&(table, keys)| keys.is_none().then_some(table))
         .collect();
+    check_batch_get_tables(&tables, &missing)
+}
+
+/// Check the `tables` of a `BatchGetItem`, as [`check_batch_counts`] takes
+/// them, of which the tables `missing` have a value with no `Keys` or a null
+/// one. With no such table, this is [`check_batch_counts`].
+///
+/// With one, the service names each fault of the request in one refusal, at
+/// the member paths of its model: the table count when it is over the limit,
+/// then each table with no `Keys`, with no key or with more than 100 keys. It
+/// does not count the keys in all, and it quotes the value of a count fault
+/// (measured 2026-12-07). It gave the same names the same order on each
+/// send, and that order was not always the name order (measured 2026-11-25,
+/// 2026-12-02 and 2026-12-07). This check lists the tables in name order, at
+/// most [`MAX_PARTS`] clauses. It quotes a key list as `Key` for each key and
+/// the request map as each table name with `KeysAndAttributes`, where the
+/// service prints its own objects.
+///
+/// # Errors
+///
+/// `ValidationException` for the first check that fails.
+fn check_batch_get_tables(
+    tables: &[(&str, Option<usize>)],
+    missing: &[&str],
+) -> Result<(), DynamoDbError> {
     if missing.is_empty() {
-        return Ok(());
+        return check_batch_counts("BatchGetItem", tables);
     }
+    let mut sorted = tables.to_vec();
+    sorted.sort_unstable_by_key(|&(table, _)| table);
+    let mut missing = missing.to_vec();
     missing.sort_unstable();
-    Err(validation_refusal(
-        missing
+    let at_most = format!("Member must have length less than or equal to {MAX_BATCH_GET_KEYS}");
+    let map = (tables.len() > MAX_BATCH_GET_KEYS).then(|| {
+        let map: Vec<String> = sorted
             .iter()
-            .map(|t| {
-                format!(
-                    "Value null at 'requestItems.{t}.member.keys' failed to satisfy constraint: {NOT_NULL}"
-                )
-            })
-            .collect(),
+            .map(|(table, _)| format!("{table}=KeysAndAttributes"))
+            .collect();
+        format!(
+            "Value '{{{}}}' at 'requestItems' failed to satisfy constraint: {at_most}",
+            map.join(", ")
+        )
+    });
+    let clauses = sorted.iter().filter_map(|&(table, keys)| {
+        let (value, constraint) = if missing.binary_search(&table).is_ok() {
+            ("null".to_owned(), NOT_NULL)
+        } else {
+            match keys? {
+                0 => ("'[]'".to_owned(), AT_LEAST_ONE),
+                n if n > MAX_BATCH_GET_KEYS => {
+                    (format!("'[{}]'", vec!["Key"; n].join(", ")), at_most.as_str())
+                }
+                _ => return None,
+            }
+        };
+        Some(format!(
+            "Value {value} at 'requestItems.{table}.member.keys' failed to satisfy constraint: {constraint}"
+        ))
+    });
+    Err(validation_refusal(
+        map.into_iter().chain(clauses).take(MAX_PARTS).collect(),
     ))
 }
 
@@ -304,8 +346,22 @@ pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), Dy
                         )
                     })
                     .collect();
-                check_batch_counts(operation, &tables)
-                    .map_err(|count| type_fault(operation, body).unwrap_or(count))?;
+                let checked = if operation == "BatchGetItem" {
+                    // The table values with no `Keys` or a null one.
+                    let missing: Vec<&str> = map
+                        .iter()
+                        .filter(|(_, entry)| {
+                            entry
+                                .as_object()
+                                .is_some_and(|e| e.get("Keys").is_none_or(Value::is_null))
+                        })
+                        .map(|(table_name, _)| table_name.as_str())
+                        .collect();
+                    check_batch_get_tables(&tables, &missing)
+                } else {
+                    check_batch_counts(operation, &tables)
+                };
+                checked.map_err(|count| type_fault(operation, body).unwrap_or(count))?;
             }
         }
         _ => {}
