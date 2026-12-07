@@ -175,6 +175,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         use extenddb_server::dev_credentials::{ENV_IGNORE_CLOCK_SKEW, read_switch};
         read_switch(
             ENV_IGNORE_CLOCK_SKEW,
+            "turn off the X-Amz-Date clock skew check",
             std::env::var_os(ENV_IGNORE_CLOCK_SKEW),
         )?
     };

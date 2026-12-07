@@ -113,7 +113,7 @@ pub struct ServeParams {
     /// the loopback-only bind before handing over the listener.
     pub dev_mode: bool,
     /// Skip the ±15 minute `X-Amz-Date` check (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`).
-    /// Only a `dev-mode` build of the app crate ever sets this.
+    /// Ignored unless `dev_mode` is also set.
     pub ignore_clock_skew: bool,
     /// The config file `serve` was started with, named in the command a
     /// catalog refusal prints. `None` when it started from built-in defaults.
@@ -156,7 +156,7 @@ impl ServeParams {
         self
     }
 
-    /// Skip the ±15 minute `X-Amz-Date` check. Only a dev-mode build sets this.
+    /// Skip the ±15 minute `X-Amz-Date` check. Ignored unless dev mode is on.
     #[must_use]
     pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
         self.ignore_clock_skew = ignore_clock_skew;
@@ -679,7 +679,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     });
     let auth: Arc<dyn extenddb_auth::AuthProvider> = Arc::new(
         extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone())
-            .with_ignore_clock_skew(ignore_clock_skew),
+            .with_ignore_clock_skew(ignore_clock_skew && dev_mode),
     );
 
     // Phase 3: Build the authorization cache.

@@ -117,17 +117,26 @@ fn resolve_with(
     resolve_from(
         non_empty(ENV_ACCESS_KEY_ID),
         non_empty(ENV_SECRET_ACCESS_KEY),
-        read_switch(ENV_DISABLE_EXAMPLE, env(ENV_DISABLE_EXAMPLE))?,
+        read_switch(
+            ENV_DISABLE_EXAMPLE,
+            "remove the example credential",
+            env(ENV_DISABLE_EXAMPLE),
+        )?,
     )
 }
 
-/// Read an on/off switch from a raw env value (`None` when unset). Unlike
+/// Read an on/off switch from a raw env value (`None` when unset). `when_on`
+/// says what turning it on does, for the error message. Unlike
 /// `std::env::var(..).ok()`, it refuses a value that is not UTF-8.
 ///
 /// # Errors
 ///
 /// A value other than `1`, `true`, `0` or `false`, or one that is not UTF-8.
-pub fn read_switch(name: &str, value: Option<std::ffi::OsString>) -> anyhow::Result<bool> {
+pub fn read_switch(
+    name: &str,
+    when_on: &str,
+    value: Option<std::ffi::OsString>,
+) -> anyhow::Result<bool> {
     let value = value
         .map(|v| {
             v.into_string().map_err(|_| {
@@ -135,7 +144,7 @@ pub fn read_switch(name: &str, value: Option<std::ffi::OsString>) -> anyhow::Res
             })
         })
         .transpose()?;
-    parse_switch(name, value)
+    parse_switch(name, when_on, value)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -148,7 +157,7 @@ fn non_empty_env(name: &str) -> Option<String> {
 /// accepting it. An empty value is refused for the same reason: `-e NAME=$VAR`
 /// with `VAR` unset sets it empty, and reading that as "off" would ignore what
 /// the operator asked for.
-fn parse_switch(name: &str, value: Option<String>) -> anyhow::Result<bool> {
+fn parse_switch(name: &str, when_on: &str, value: Option<String>) -> anyhow::Result<bool> {
     let Some(value) = value else {
         return Ok(false);
     };
@@ -156,8 +165,8 @@ fn parse_switch(name: &str, value: Option<String>) -> anyhow::Result<bool> {
         "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
         "" => anyhow::bail!(
-            "{name} is set but empty; set it to 1 or true to turn it on, 0 or false \
-             to turn it off, or unset it."
+            "{name} is set but empty; set it to 1 or true to {when_on}, 0 or false to keep \
+             it, or unset it."
         ),
         other => anyhow::bail!("{name} must be 1, true, 0 or false (got '{other}')."),
     }
@@ -523,21 +532,23 @@ mod tests {
         assert!(!msg.contains(EXAMPLE_ACCESS_KEY_ID), "{msg}");
     }
 
+    const WHEN_ON: &str = "remove the example credential";
+
     #[test]
     fn disable_switch_accepts_on_and_off_values() {
         for on in ["1", "true", " 1 "] {
             assert!(
-                parse_switch(ENV_DISABLE_EXAMPLE, Some(on.into())).unwrap(),
+                parse_switch(ENV_DISABLE_EXAMPLE, WHEN_ON, Some(on.into())).unwrap(),
                 "{on}"
             );
         }
         for off in ["0", "false", " 0 "] {
             assert!(
-                !parse_switch(ENV_DISABLE_EXAMPLE, Some(off.into())).unwrap(),
+                !parse_switch(ENV_DISABLE_EXAMPLE, WHEN_ON, Some(off.into())).unwrap(),
                 "{off}"
             );
         }
-        assert!(!parse_switch(ENV_DISABLE_EXAMPLE, None).unwrap());
+        assert!(!parse_switch(ENV_DISABLE_EXAMPLE, WHEN_ON, None).unwrap());
     }
 
     #[test]
@@ -545,10 +556,11 @@ mod tests {
         // `-e NAME=$VAR` with VAR unset: the operator asked for the switch,
         // so an empty value must not quietly leave the public key active.
         for empty in ["", " "] {
-            let err = parse_switch(ENV_DISABLE_EXAMPLE, Some(empty.into())).unwrap_err();
+            let err = parse_switch(ENV_DISABLE_EXAMPLE, WHEN_ON, Some(empty.into())).unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains(ENV_DISABLE_EXAMPLE), "{msg}");
             assert!(msg.contains("empty"), "{msg}");
+            assert!(msg.contains("to remove the example credential"), "{msg}");
         }
     }
 
@@ -593,6 +605,7 @@ mod tests {
             let msg = err.to_string();
             assert!(msg.contains(ENV_DISABLE_EXAMPLE), "{msg}");
             assert!(msg.contains("empty"), "{msg}");
+            assert!(msg.contains("to remove the example credential"), "{msg}");
         }
     }
 
@@ -618,7 +631,7 @@ mod tests {
     fn disable_switch_rejects_an_unrecognised_value() {
         // A typo must not leave the public credential quietly active.
         for bad in ["yes", "on", "TRUE", "2"] {
-            let err = parse_switch(ENV_DISABLE_EXAMPLE, Some(bad.into())).unwrap_err();
+            let err = parse_switch(ENV_DISABLE_EXAMPLE, WHEN_ON, Some(bad.into())).unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains(ENV_DISABLE_EXAMPLE), "{msg}");
             assert!(msg.contains(bad), "{msg}");
