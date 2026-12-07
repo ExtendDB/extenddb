@@ -116,7 +116,7 @@ async fn a_new_gsi_is_on_every_node_before_update_table_returns_and_its_backfill
         assert_eq!(
             helpers_tables(&first_node, &account).await,
             helpers_tables(&second_node, &account).await,
-            "{name}: the two nodes list different tables of {account} when UpdateTable returns"
+            "{name}: the two nodes list different tables when UpdateTable returns"
         );
 
         recover_stale_gsi_backfills_for_tests(&engine, ACCOUNT, Duration::from_secs(120))
