@@ -23,13 +23,14 @@ use crate::legacy_filter::desugar_filter;
 /// each sent four times).
 ///
 /// The service makes these checks ahead of the values (rows P1 to P25,
-/// measured 2026-12-03, each request twice). The handler makes them after
-/// the table lookup, so this check leaves a request that fails one to it:
+/// measured 2026-12-03, and P28 to P30, measured 2026-12-07, each request
+/// twice). The handler makes them after the table lookup, or its deserializer
+/// before it, so this check leaves a request that fails one to it:
 ///
 /// - ahead of all the values: `ExpressionAttributeNames` or
-///   `ExpressionAttributeValues` with no expression that can use them, and a
-///   `ConditionalOperator` outside its enum or without two or more
-///   `QueryFilter` conditions;
+///   `ExpressionAttributeValues` with no expression that can use them, an
+///   empty `ExpressionAttributeValues` map, and a `ConditionalOperator`
+///   outside its enum or without two or more `QueryFilter` conditions;
 /// - ahead of the `KeyConditions` values: the operator and the number of
 ///   values of each `QueryFilter` condition, after the numbers of that
 ///   condition (see `desugar_filter`).
@@ -77,7 +78,10 @@ fn fails_check_ahead_of_values(body: &Value) -> bool {
         .and_then(Value::as_object)
         .map_or(0, Map::len);
     (non_empty(body, "ExpressionAttributeNames") && !names_used)
-        || (non_empty(body, "ExpressionAttributeValues") && !values_used)
+        || body
+            .get("ExpressionAttributeValues")
+            .and_then(Value::as_object)
+            .is_some_and(|values| values.is_empty() || !values_used)
         || extenddb_core::validation::validate_conditional_operator_usage(
             present(body, "ConditionalOperator"),
             filter_conditions,

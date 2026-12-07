@@ -465,6 +465,14 @@ fn legacy_condition_values_get_the_number_check() {
             NUMERIC_BOB]),
         json!(["P21", {"KeyConditions": kx, "QueryFilter": {"a": eq("bob"), "b": sy},
             "ConditionalOperator": "XOR"}, null]),
+        // Rows P28 to P30, measured 2026-12-07 in the same way: the handler's
+        // deserializer then answers `ExpressionAttributeValues must not be
+        // empty`, as the service does.
+        json!(["P28", {"KeyConditions": k1, "ExpressionAttributeValues": {}}, null]),
+        json!(["P29", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {}}, null]),
+        json!(["P30", {"KeyConditions": {"pk": eq("1")}, "QueryFilter": bob,
+            "ExpressionAttributeValues": {}}, null]),
     ];
     for row in rows {
         let mut body = json!({"TableName": "n"});

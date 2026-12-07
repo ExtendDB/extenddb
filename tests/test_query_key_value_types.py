@@ -13,9 +13,9 @@ answer below was measured against the service on 2026-10-24 (15:10, 21:00,
 rows after b20), 2026-11-11 (rows b48 to b50, f8, f9, g9 and g10, and the
 digit runs) and 2026-11-22 (rows k1 to k16, the values of legacy KeyConditions
 and QueryFilter) on tables with S/S, S/N, N/N and B/B keys, a GSI, an LSI and
-a GSI with two HASH attributes, and on 2026-12-03 (rows p1 to p25) on a table
-that does not exist. A Unicode decimal digit below U+10000 in an N
-value counts as the digit it stands for.
+a GSI with two HASH attributes, and on 2026-12-03 (rows p1 to p25) and
+2026-12-07 (rows p28 to p30) on a table that does not exist. A Unicode decimal
+digit below U+10000 in an N value counts as the digit it stands for.
 The rows also pin where the two checks fall against the other Query checks:
 the numeric check after Limit, the ReturnConsumedCapacity enum and the
 expression parameter mix check, and before the Select enum and the table
@@ -616,6 +616,17 @@ ROWS = [
      {"KeyConditions": LEGACY_PK,
       "QueryFilter": {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [NB]}}},
      V, NUMERIC + "bob"),
+    # An empty ExpressionAttributeValues map is refused ahead of the legacy
+    # values too, with or without an expression that uses values (measured in
+    # the same way on 7 Dec 2026).
+    ("p28 legacy N abc with an empty ExpressionAttributeValues", "nn",
+     {**KC_ABC, "ExpressionAttributeValues": {}}, V, "ExpressionAttributeValues must not be empty"),
+    ("p29 legacy N abc with FilterExpression and an empty ExpressionAttributeValues", "nn",
+     {**KC_ABC, "FilterExpression": "a = :v", "ExpressionAttributeValues": {}},
+     V, "ExpressionAttributeValues must not be empty"),
+    ("p30 QueryFilter N bob with an empty ExpressionAttributeValues", "nn",
+     {"KeyConditions": {"pk": eq(N1)}, **QF_BOB, "ExpressionAttributeValues": {}},
+     V, "ExpressionAttributeValues must not be empty"),
 ]
 
 
