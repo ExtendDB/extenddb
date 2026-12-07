@@ -4,9 +4,9 @@
 """UpdateTable refusals whose sentence the service fixes.
 
 Each row asserts the code and the whole message as DynamoDB returns them
-(measured 2026-10-24, 2026-10-25 and 2026-11-25). The service answers the rows
-of NEVER_CREATED_ROWS before it looks the table up, so they go to a name no
-test creates. The other rows need a table.
+(measured 2026-10-24, 2026-10-25, 2026-11-25 and 2026-12-07). The service
+answers the rows of NEVER_CREATED_ROWS before it looks the table up, so they
+go to a name no test creates. The other rows need a table.
 """
 
 from __future__ import annotations
@@ -123,10 +123,10 @@ class TestIndexKeyAttributeUndefined:
 
 
 # Rows the service answers before it looks the table up: (operation, request
-# members, message). The first six pin which refusal a request with two or
+# members, message). The first seven pin which refusal a request with two or
 # more defects gets: a defective index Create and the billing rules come before
-# the view type, and both the index Create and the view type come before the
-# WarmThroughput rule.
+# the view type, both the index Create and the view type come before the
+# WarmThroughput rule, and the view type comes before the TableClass rule.
 NEVER_CREATED_ROWS = [
     pytest.param(
         "update_table",
@@ -157,6 +157,12 @@ NEVER_CREATED_ROWS = [
         },
         STREAM_VIEW_TYPE_REQUIRED,
         id="view-type-before-warm-throughput-with-deletion-protection",
+    ),
+    pytest.param(
+        "update_table",
+        {"StreamSpecification": STREAM_NO_VIEW, "TableClass": "STANDARD_INFREQUENT_ACCESS"},
+        STREAM_VIEW_TYPE_REQUIRED,
+        id="view-type-before-table-class",
     ),
     pytest.param(
         "update_table",
