@@ -23,10 +23,10 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::hooks::{CancellationToken, sleep_or_shutdown};
 use extenddb_storage::util::{
-    StoredCapacity, answer_status, building_refuses, capacity_change_in_window, changes_capacity,
-    effective_attribute_definitions, enters_updating, parse_warm_throughput_record,
-    reported_status, warm_throughput_record_for_create, warm_throughput_record_for_update,
-    warm_throughput_record_json,
+    StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
+    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
+    parse_warm_throughput_record, reported_status, warm_throughput_record_for_create,
+    warm_throughput_record_for_update, warm_throughput_record_json,
 };
 use extenddb_storage::{
     DataEngine, ItemPairResult, MetadataEngine, QueryResult, StreamCapture, StreamEngine,
@@ -238,6 +238,7 @@ struct UpdateTableCasOutcome {
     restart_gsi_shadows: bool,
     opens_window: bool,
     transition_at: Option<time::OffsetDateTime>,
+    throughput_record: Option<TableThroughputRecord>,
 }
 
 /// What the TTL worker needs to know about one table, from one uncached
@@ -330,10 +331,8 @@ fn data_table_id(table_id: &str) -> String {
     format!("t{}", &table_id.replace('-', "")[..16])
 }
 
-// Justification: Unix timestamps in seconds (circa 1.7e9, ~31 bits) fit well within f64's 53-bit mantissa.
-#[allow(clippy::cast_precision_loss)]
 fn now_unix_f64() -> f64 {
-    time::OffsetDateTime::now_utc().unix_timestamp() as f64
+    (time::OffsetDateTime::now_utc() - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64()
 }
 
 fn ttl_backfill_lock_name(table_id: &str) -> String {
@@ -621,14 +620,44 @@ fn validate_capacity_update_and_window(
     Ok((effective_billing, enters_updating(input, &stored)))
 }
 
+fn parse_throughput_record(
+    row: &serde_json::Value,
+) -> Result<Option<TableThroughputRecord>, StorageError> {
+    let Some(val) = row.get("throughput_record") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(val.clone())
+        .map(Some)
+        .map_err(|e| StorageError::Internal(format!("Parse throughput_record: {e}")))
+}
+
+fn write_throughput_record(
+    row: &mut serde_json::Value,
+    record: TableThroughputRecord,
+) -> Result<(), StorageError> {
+    let val = serde_json::to_value(record)
+        .map_err(|e| StorageError::Internal(format!("Serialize throughput_record: {e}")))?;
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("throughput_record".to_string(), val);
+    }
+    Ok(())
+}
+
 fn describe_table_from_row(row: &serde_json::Value) -> Result<TableDescription, StorageError> {
     let mut desc = deserialize_table_description_row(row)?;
     let transition_at = parse_status_transition_at(row)?;
-    desc.table_status = reported_status(
-        desc.table_status,
-        transition_at,
-        time::OffsetDateTime::now_utc(),
-    );
+    let throughput_record = parse_throughput_record(row)?;
+    // One clock read for both `TableStatus` and `LastIncreaseDateTime` so both
+    // compare the end of an `UPDATING` window against the same instant.
+    let now = time::OffsetDateTime::now_utc();
+    desc.table_status = reported_status(desc.table_status, transition_at, now);
+    if let Some(record) = throughput_record {
+        desc.provisioned_throughput =
+            record.description((now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64());
+    }
     Ok(desc)
 }
 
@@ -754,6 +783,7 @@ pub(crate) fn table_key_info_from_description(
             .collect(),
         stream_specification: description.stream_specification.clone(),
         vector_indexes: Vec::new(),
+        creation_date_time: description.creation_date_time.unwrap_or(0.0),
     }
 }
 
@@ -5867,6 +5897,7 @@ impl TableEngine for BigtableEngine {
                 stream_op,
                 opens_window,
                 transition_at: new_transition_at,
+                throughput_record: new_throughput_record,
                 ..
             } = loop {
                 struct PreReadState {
@@ -5903,6 +5934,7 @@ impl TableEngine for BigtableEngine {
                         return Err(StorageError::TableNotActive(input.table_name.clone()));
                     }
                     let initial_transition_at = parse_status_transition_at(&initial_row)?;
+                    let _ = parse_throughput_record(&initial_row)?;
                     let _ = validate_capacity_update_and_window(
                         &input,
                         &initial_desc,
@@ -6176,7 +6208,12 @@ impl TableEngine for BigtableEngine {
                         ));
                     }
                     let transition_at = parse_status_transition_at(&row)?;
+                    let mut stored_throughput = parse_throughput_record(&row)?;
                     let now = time::OffsetDateTime::now_utc();
+                    let was_provisioned = description
+                        .billing_mode_summary
+                        .as_ref()
+                        .is_none_or(|s| s.billing_mode != BillingMode::PayPerRequest);
                     let (effective_billing, opens_window) = validate_capacity_update_and_window(
                         &input_for_cas,
                         &description,
@@ -6221,6 +6258,7 @@ impl TableEngine for BigtableEngine {
                                             restart_gsi_shadows: false,
                                             opens_window: false,
                                             transition_at,
+                                            throughput_record: stored_throughput,
                                         },
                                     ));
                                 }
@@ -6271,6 +6309,7 @@ impl TableEngine for BigtableEngine {
                                                     restart_gsi_shadows: false,
                                                     opens_window: false,
                                                     transition_at,
+                                                    throughput_record: stored_throughput,
                                                 },
                                             ));
                                         };
@@ -6312,6 +6351,13 @@ impl TableEngine for BigtableEngine {
                         }
                     }
 
+                    let updating_until = if opens_window {
+                        updating_window_end(now, delay_secs)
+                    } else {
+                        None
+                    };
+                    let now_secs = (now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64();
+
                     if let Some(b) = input_for_cas.billing_mode {
                         match b {
                             BillingMode::PayPerRequest => {
@@ -6319,8 +6365,23 @@ impl TableEngine for BigtableEngine {
                                     billing_mode: BillingMode::PayPerRequest,
                                     last_update_to_pay_per_request_date_time: Some(now_unix_f64()),
                                 });
-                                description.provisioned_throughput =
-                                    ProvisionedThroughputDescription::default();
+                                let prev = stored_throughput.unwrap_or(TableThroughputRecord {
+                                    read_capacity_units: 0,
+                                    write_capacity_units: 0,
+                                    last_increase_date_time: description
+                                        .provisioned_throughput
+                                        .last_increase_date_time,
+                                    reported_until: None,
+                                });
+                                let record = TableThroughputRecord {
+                                    read_capacity_units: 0,
+                                    write_capacity_units: 0,
+                                    last_increase_date_time: prev.last_increase_date_time,
+                                    reported_until: prev.reported_until,
+                                };
+                                stored_throughput = Some(record);
+                                write_throughput_record(&mut row, record)?;
+                                description.provisioned_throughput = record.description(now_secs);
                                 if let Some(gsis) = description.global_secondary_indexes.as_mut() {
                                     for g in gsis.iter_mut() {
                                         g.provisioned_throughput =
@@ -6334,10 +6395,29 @@ impl TableEngine for BigtableEngine {
                         }
                     }
                     if let Some(pt) = &input_for_cas.provisioned_throughput {
-                        description.provisioned_throughput.read_capacity_units =
-                            pt.read_capacity_units;
-                        description.provisioned_throughput.write_capacity_units =
-                            pt.write_capacity_units;
+                        let before_record = stored_throughput.or(Some(TableThroughputRecord {
+                            read_capacity_units: description
+                                .provisioned_throughput
+                                .read_capacity_units,
+                            write_capacity_units: description
+                                .provisioned_throughput
+                                .write_capacity_units,
+                            last_increase_date_time: description
+                                .provisioned_throughput
+                                .last_increase_date_time,
+                            reported_until: None,
+                        }));
+                        let updating_until_secs = updating_until
+                            .map(|at| (at - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64());
+                        let record = TableThroughputRecord::for_update(
+                            before_record,
+                            was_provisioned,
+                            pt,
+                            updating_until_secs,
+                        );
+                        stored_throughput = Some(record);
+                        write_throughput_record(&mut row, record)?;
+                        description.provisioned_throughput = record.description(now_secs);
                     }
                     if let Some(odt) = &input_for_cas.on_demand_throughput {
                         description.on_demand_throughput = Some(odt.clone());
@@ -6524,6 +6604,7 @@ impl TableEngine for BigtableEngine {
                                             restart_gsi_shadows: true,
                                             opens_window: false,
                                             transition_at,
+                                            throughput_record: stored_throughput,
                                         },
                                     ));
                                 };
@@ -6589,7 +6670,7 @@ impl TableEngine for BigtableEngine {
                     }
 
                     let mut new_transition_at = transition_at;
-                    if opens_window && let Some(at) = updating_window_end(now, delay_secs) {
+                    if let Some(at) = updating_until {
                         write_status_transition_at(&mut row, at)?;
                         new_transition_at = Some(at);
                     }
@@ -6611,6 +6692,7 @@ impl TableEngine for BigtableEngine {
                             restart_gsi_shadows: false,
                             opens_window,
                             transition_at: new_transition_at,
+                            throughput_record: stored_throughput,
                         },
                     ))
                 })
@@ -7206,11 +7288,12 @@ impl TableEngine for BigtableEngine {
 
             let mut desc = if created_gsis.is_empty() && deleted_gsi_shadows.is_empty() {
                 let mut desc = staged_desc;
-                desc.table_status = reported_status(
-                    desc.table_status,
-                    new_transition_at,
-                    time::OffsetDateTime::now_utc(),
-                );
+                let now = time::OffsetDateTime::now_utc();
+                desc.table_status = reported_status(desc.table_status, new_transition_at, now);
+                if let Some(record) = new_throughput_record {
+                    desc.provisioned_throughput = record
+                        .description((now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64());
+                }
                 desc
             } else {
                 self.describe_table(
@@ -9860,5 +9943,75 @@ mod tests {
         let cap = stored_capacity_from_description(&desc);
         assert!(cap.pay_per_request);
         assert_eq!(cap.table_class, Some("STANDARD_INFREQUENT_ACCESS"));
+    }
+
+    #[test]
+    fn throughput_record_round_trip_window_expiry_and_corrupt_rejection() {
+        assert_eq!(parse_throughput_record(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_throughput_record(&json!({"throughput_record": null})).unwrap(),
+            None
+        );
+        assert!(matches!(
+            parse_throughput_record(&json!({"throughput_record": "not-an-object"})),
+            Err(StorageError::Internal(msg)) if msg.contains("Parse throughput_record")
+        ));
+
+        let base_desc = TableDescription {
+            table_name: "tbl".to_owned(),
+            table_status: TableStatus::Active,
+            ..TableDescription::default()
+        };
+        let mut row = json!({});
+        insert_table_description_into_row(&mut row, &base_desc).expect("insert desc");
+
+        let now = time::OffsetDateTime::now_utc();
+        let future = now + time::Duration::seconds(60);
+        let past = now - time::Duration::seconds(60);
+
+        // Switched from PAY_PER_REQUEST to PROVISIONED: reported while UPDATING.
+        let switched_active_window = TableThroughputRecord {
+            read_capacity_units: 5,
+            write_capacity_units: 7,
+            last_increase_date_time: Some(1_700_000_000.123),
+            reported_until: Some((future - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64()),
+        };
+        write_status_transition_at(&mut row, future).unwrap();
+        write_throughput_record(&mut row, switched_active_window).unwrap();
+        let described = describe_table_from_row(&row).expect("active window");
+        assert_eq!(described.table_status, TableStatus::Updating);
+        assert_eq!(described.provisioned_throughput.read_capacity_units, 5);
+        assert_eq!(described.provisioned_throughput.write_capacity_units, 7);
+        assert_eq!(
+            described.provisioned_throughput.last_increase_date_time,
+            Some(1_700_000_000.123)
+        );
+
+        // Once the window expires, LastIncreaseDateTime is omitted while units remain.
+        let switched_expired_window = TableThroughputRecord {
+            reported_until: Some((past - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64()),
+            ..switched_active_window
+        };
+        write_status_transition_at(&mut row, past).unwrap();
+        write_throughput_record(&mut row, switched_expired_window).unwrap();
+        let settled = describe_table_from_row(&row).expect("expired window");
+        assert_eq!(settled.table_status, TableStatus::Active);
+        assert_eq!(settled.provisioned_throughput.last_increase_date_time, None);
+
+        // Permanent raise (reported_until = None) persists even after switching to PAY_PER_REQUEST.
+        let ppr_after_raise = TableThroughputRecord {
+            read_capacity_units: 0,
+            write_capacity_units: 0,
+            last_increase_date_time: Some(1_700_000_005.456),
+            reported_until: None,
+        };
+        write_throughput_record(&mut row, ppr_after_raise).unwrap();
+        let ppr_desc = describe_table_from_row(&row).expect("ppr after raise");
+        assert_eq!(ppr_desc.provisioned_throughput.read_capacity_units, 0);
+        assert_eq!(ppr_desc.provisioned_throughput.write_capacity_units, 0);
+        assert_eq!(
+            ppr_desc.provisioned_throughput.last_increase_date_time,
+            Some(1_700_000_005.456)
+        );
     }
 }
