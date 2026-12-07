@@ -353,14 +353,15 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
 /// - A CREATING or DELETING table gets `TableNotActive`, the backend's answer
 ///   to a stored status other than `ACTIVE`.
 /// - An UPDATING table is inside the window of an earlier change, and storage
-///   keeps it `ACTIVE`. It gets `capacity_change_in_window`, the backend's
-///   answer to a capacity change in the window, whose text the service gave
-///   there (measured 2026-11-13 to 2026-11-17). The service's text over a
-///   maximum is not measured. Here every request that sets a provisioned
-///   throughput gets it, where the backend refuses only a change of the
-///   billing mode or the units. The backend applies an index `Create` in the
-///   window, and the service refuses it with a text that names the index
-///   change (#1091).
+///   keeps it `ACTIVE`. An index `Create` gets the text that the service gave
+///   it while the table's throughput was updating (#1091, measured
+///   2026-11-17, and 2026-12-07 at 1/1 and at 80001 units). Every other
+///   request that sets a provisioned throughput gets
+///   `capacity_change_in_window`, the backend's answer to a capacity change
+///   in the window, whose text the service gave there (measured 2026-11-13
+///   to 2026-11-17), where the backend refuses only a change of the billing
+///   mode or the units. The service's text over a maximum is not measured,
+///   and neither is its text after a change other than a throughput change.
 fn refuse_ahead_of_the_maxima(
     input: &UpdateTableInput,
     existing: &extenddb_core::types::TableDescription,
@@ -368,8 +369,21 @@ fn refuse_ahead_of_the_maxima(
     use extenddb_core::types::TableStatus;
     use extenddb_storage::error::StorageError;
     let table = &input.table_name;
+    let creates = || {
+        input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .filter_map(|u| u.create.as_ref())
+    };
     let refusal = match existing.table_status {
         TableStatus::Active => None,
+        TableStatus::Updating if creates().next().is_some() => {
+            Some(StorageError::IndexesInUse(format!(
+                "Attempt to change a resource which is still in use: Can't create or delete \
+                 indexes while table IOPS are being updated. Table: {table}"
+            )))
+        }
         TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
         TableStatus::Creating | TableStatus::Deleting => {
             Some(StorageError::TableNotActive(table.clone()))
@@ -385,12 +399,7 @@ fn refuse_ahead_of_the_maxima(
             .chain(lsis.map(|l| &l.index_name))
             .any(|n| n == name)
     };
-    let taken = input
-        .global_secondary_index_updates
-        .iter()
-        .flatten()
-        .filter_map(|u| u.create.as_ref())
-        .find(|c| held(&c.index_name));
+    let taken = creates().find(|c| held(&c.index_name));
     match taken {
         Some(create) => Err(update_table_err_to_dynamo(
             StorageError::IndexAlreadyExists(create.index_name.clone()),

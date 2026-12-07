@@ -253,7 +253,9 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
 /// CREATING, DELETING and UPDATING tables. An UPDATING table is inside the
 /// window of an earlier change. There the backend refuses a capacity change
 /// with the sentence that the service gave (measured 2026-11-13 to
-/// 2026-11-17).
+/// 2026-11-17), and an index `Create` gets the service's index sentence
+/// (measured 2026-11-17 and 2026-12-07 while the table's throughput was
+/// updating).
 #[test]
 fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() {
     use extenddb_core::types::{
@@ -311,10 +313,16 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
          updated. Table: t",
     ));
     let taken = |message| Some(("ValidationException", message));
+    let index_in_use = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Can't create or delete indexes \
+         while table IOPS are being updated. Table: t",
+    ));
     for (status, input, want) in [
         (TableStatus::Creating, creating("new"), in_use),
         (TableStatus::Deleting, creating("new"), in_use),
         (TableStatus::Updating, raising, iops),
+        (TableStatus::Updating, creating("new"), index_in_use),
         (
             TableStatus::Active,
             creating("g"),
