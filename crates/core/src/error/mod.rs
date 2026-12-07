@@ -439,18 +439,18 @@ pub fn error_document(error: &DynamoDbError) -> serde_json::Value {
     body
 }
 
-/// The key that carries the error message. `DynamoDB` sends `Message` on
-/// `TransactionCanceledException` and `IdempotentParameterMismatchException`
-/// (us-east-1, raw bodies, 2026-10-29, 2026-11-03 and 2026-11-19). It also
-/// sends `Message` on `TransactionInProgressException`, which ExtendDB does
-/// not raise, and on `AccessDeniedException` and `SerializationException`
-/// (2026-11-12 and 2026-11-19), which keep `message` here. The other errors
-/// measured carry `message`. REQ-ERR-002 in `docs/design/01-requirements.md`
-/// lists them.
+/// The key that carries the error message: `Message` on the errors matched
+/// below, as `DynamoDB` sends them (us-east-1, raw bodies, 2026-10-29 to
+/// 2026-11-20), `message` on the others. `DynamoDB` also sends `Message` on
+/// `TransactionInProgressException`, which ExtendDB does not raise, and on
+/// `AccessDeniedException` (2026-11-12 and 2026-11-19), which keeps `message`
+/// here. REQ-ERR-002 in `docs/design/01-requirements.md` lists the errors
+/// measured.
 fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
-        | DynamoDbError::IdempotentParameterMismatchException(_) => "Message",
+        | DynamoDbError::IdempotentParameterMismatchException(_)
+        | DynamoDbError::SerializationException(_) => "Message",
         _ => "message",
     }
 }
@@ -459,9 +459,10 @@ fn message_key(error: &DynamoDbError) -> &'static str {
 ///
 /// Real DynamoDB validates request format before authentication. The message
 /// is `Start of structure or map found where not expected: ` followed by the
-/// `Display` text of the `serde_json` parse error. Every entry point that
-/// parses a raw request body builds the error from this helper so a malformed
-/// request gets the same answer on every transport.
+/// `Display` text of the `serde_json` parse error. The engine's
+/// `parse_request` builds its error from this helper. The HTTP server parses
+/// a request body with its own parser (`crates/server/src/request_parse.rs`),
+/// whose answer to a body can differ.
 #[doc(hidden)]
 #[must_use]
 pub fn malformed_body_error(error: &serde_json::Error) -> DynamoDbError {
