@@ -223,7 +223,10 @@ async fn a_body_without_a_required_member_answers_validation_before_a_missing_ta
         (&["TableName", "IndexName", "TopK"], "IndexName"),
         (&["TableName", "SearchVector", "TopK"], "SearchVector"),
         (&["IndexName", "SearchVector", "TopK"], "IndexName"),
-        (&["TableName", "IndexName", "SearchVector", "TopK"], "IndexName"),
+        (
+            &["TableName", "IndexName", "SearchVector", "TopK"],
+            "IndexName",
+        ),
     ];
     for (removed, named) in rows {
         let mut body = request("missing", 4, us(), None);
