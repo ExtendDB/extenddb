@@ -134,7 +134,9 @@ pub fn parse(input: &str) -> PResult<Statement> {
 ///
 /// As [`parse`].
 pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), false, false, inline))
+    limits::parse_on_a_fitting_stack(|inline| {
+        parse_attempt(input, Some(parameters), false, false, inline)
+    })
 }
 
 /// [`parse_for_request`] for an ExecuteStatement request and for each
@@ -146,7 +148,9 @@ pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
 ///
 /// As [`parse`].
 pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, false, inline))
+    limits::parse_on_a_fitting_stack(|inline| {
+        parse_attempt(input, Some(parameters), true, false, inline)
+    })
 }
 
 /// [`parse_for_execute_statement`] for an ExecuteStatement request alone. A
@@ -158,14 +162,17 @@ pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<St
 ///
 /// As [`parse`].
 pub fn parse_for_single_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
-    limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, true, inline))
+    limits::parse_on_a_fitting_stack(|inline| {
+        parse_attempt(input, Some(parameters), true, true, inline)
+    })
 }
 
 /// [`parse`] with the full caps on the calling thread, for the tests that
 /// measure the stack a deep statement needs.
 #[cfg(test)]
 pub(crate) fn parse_with_full_caps(input: &str) -> PResult<Statement> {
-    parse_attempt(input, None, false, false, false).expect("only an inline parse runs out of budget")
+    parse_attempt(input, None, false, false, false)
+        .expect("only an inline parse runs out of budget")
 }
 
 /// One parse of `input`, for a request with `parameters` values when that is
