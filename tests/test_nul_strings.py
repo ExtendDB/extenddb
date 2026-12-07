@@ -525,14 +525,17 @@ def test_postgresql_refuses_nul_in_a_key_value(dynamodb_client):
 @pytest.mark.skipif(not ON_POSTGRESQL, reason="the refusal is the PostgreSQL backend's")
 def test_postgresql_leaves_a_nul_index_key_out_of_the_backfill(dynamodb_client):
     """An item written before its GSI existed, whose key for the GSI holds NUL:
-    the backfill leaves it out, a later UpdateItem of another attribute gets
-    NUL_IN_KEY, and a write that sets the key without NUL adds the item to the
-    index. The service indexes the item and accepts the update."""
+    the backfill leaves it out and indexes an item whose key does not hold
+    NUL, a later UpdateItem of another attribute gets NUL_IN_KEY, and a write
+    that sets the key without NUL adds the item to the index. The service
+    indexes the item and accepts the update."""
     from test_gsi_attribute_definitions import wait_for_gsi_active
 
     with scoped_table(dynamodb_client) as table:
         key = {"pk": {"S": "p"}}
+        plain = {"pk": {"S": "q"}, "g": {"S": "plain"}}
         dynamodb_client.put_item(TableName=table, Item={**key, "g": {"S": f"g{NUL}"}})
+        dynamodb_client.put_item(TableName=table, Item=plain)
         dynamodb_client.update_table(
             TableName=table,
             AttributeDefinitions=[{"AttributeName": "g", "AttributeType": "S"}],
@@ -551,7 +554,7 @@ def test_postgresql_leaves_a_nul_index_key_out_of_the_backfill(dynamodb_client):
         def scan():
             return dynamodb_client.scan(TableName=table, IndexName="gsi1")["Items"]
 
-        assert scan() == []
+        assert wait_for_gsi_items(scan, 1) == [plain]
         with pytest.raises(ClientError) as exc:
             dynamodb_client.update_item(
                 TableName=table,
@@ -566,7 +569,8 @@ def test_postgresql_leaves_a_nul_index_key_out_of_the_backfill(dynamodb_client):
             UpdateExpression="SET g = :g",
             ExpressionAttributeValues={":g": {"S": "g"}},
         )
-        assert wait_for_gsi_items(scan, 1) == [{**key, "g": {"S": "g"}}]
+        items = sorted(wait_for_gsi_items(scan, 2), key=lambda item: item["pk"]["S"])
+        assert items == [{**key, "g": {"S": "g"}}, plain]
 
 
 @pytest.fixture(scope="module")
