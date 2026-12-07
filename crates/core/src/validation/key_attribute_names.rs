@@ -4,7 +4,7 @@
 //! The check that a key schema names each attribute once.
 
 use crate::error::DynamoDbError;
-use crate::types::{KeySchemaElement, KeyType};
+use crate::types::KeySchemaElement;
 
 /// The sentence the service answers when one attribute is named in two
 /// elements of a key schema. It carries no `One or more parameter values
@@ -46,6 +46,7 @@ pub fn validate_distinct_key_attributes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::KeyType;
 
     fn schema(elements: &[(&str, KeyType)]) -> Vec<KeySchemaElement> {
         elements
