@@ -181,11 +181,13 @@ fn validate_create_table_with(
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
     // Order measured by the service (us-east-1, 2026-12-05): a billing fault
-    // answers before a repeated key name, before a key with no definition
-    // and before an unused definition. The repeated-name rule of the table's
-    // key schema runs inside `validate_key_schema`, after the length checks
-    // and before the second-element check. Each GSI's runs after the billing
-    // checks and before the definition checks.
+    // answers before a GSI key schema that repeats a name, before a key with
+    // no definition and before an unused definition. So each GSI's repeated-
+    // name rule runs after the billing checks and before the definition
+    // checks. The table's own rule runs inside `validate_key_schema`, after
+    // the length checks and before the second-element check, where main runs
+    // the table's shape checks; where the table billing check belongs
+    // relative to them is #595's change.
     validate_key_schema(
         input,
         limits.allow_multipart_table_keys,
