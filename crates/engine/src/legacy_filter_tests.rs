@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests for the legacy condition validator; every expected message was
-//! measured against Amazon DynamoDB on 2026-10-23.
+//! measured against Amazon DynamoDB on 2026-10-23, 2026-10-24, 2026-11-12,
+//! 2026-11-24 and 2026-11-25.
 
 use std::collections::BTreeMap;
 
@@ -191,55 +192,118 @@ fn desugar_filter_refuses_before_desugaring() {
     );
 }
 
+fn cond(op: &str, values: Vec<AttributeValue>) -> Condition {
+    Condition {
+        comparison_operator: op.to_owned(),
+        attribute_value_list: values,
+    }
+}
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_owned())
+}
+
+fn n(v: &str) -> AttributeValue {
+    AttributeValue::N(v.to_owned())
+}
+
+/// A number that does not parse is reported before the operator name, the
+/// count, the operator type, the same-type check and the range, inside sets,
+/// lists and maps too (measured 2026-10-24).
 #[test]
-fn key_conditions_refuse_non_indexable_operators_after_the_value_checks() {
-    let schema = vec![("pk".to_owned(), true), ("sk".to_owned(), false)];
-    let eq = |v: AttributeValue| Condition {
-        comparison_operator: "EQ".to_owned(),
-        attribute_value_list: vec![v],
+fn numbers_are_checked_before_the_operator_checks() {
+    let bad = |raw: &str| {
+        Some(format!(
+            "The parameter cannot be converted to a numeric value: {raw}"
+        ))
     };
-    for (op, values) in [
-        ("NE", vec![AttributeValue::S("a".to_owned())]),
-        ("NULL", Vec::new()),
-        ("NOT_NULL", Vec::new()),
-        ("CONTAINS", vec![AttributeValue::S("a".to_owned())]),
-        ("NOT_CONTAINS", vec![AttributeValue::N("1".to_owned())]),
-        (
-            "IN",
-            vec![
-                AttributeValue::S("a".to_owned()),
-                AttributeValue::S("b".to_owned()),
-            ],
-        ),
+    assert_eq!(msg("EQ", &[n("abc")]), bad("abc"));
+    assert_eq!(msg("EQ", &[n("")]), bad(""));
+    // An empty number keeps the separator inside a set, a list and a map too
+    // (measured 2026-11-12).
+    for nested in [
+        AttributeValue::NS([String::new()].into()),
+        AttributeValue::NS(["1".to_owned(), String::new()].into()),
+        AttributeValue::L(vec![n("")]),
+        AttributeValue::M([("k".to_owned(), n(""))].into()),
+        AttributeValue::L(vec![AttributeValue::M([("k".to_owned(), n(""))].into())]),
     ] {
-        let mut kc = HashMap::new();
-        kc.insert("pk".to_owned(), eq(AttributeValue::S("p".to_owned())));
-        kc.insert(
-            "sk".to_owned(),
-            Condition {
-                comparison_operator: op.to_owned(),
-                attribute_value_list: values,
-            },
-        );
-        let err = desugar_key_conditions(&kc, &schema).unwrap_err();
-        assert!(
-            matches!(&err, DynamoDbError::ValidationException(m) if Some(m.clone()) == refusal("Attempted conditional constraint is not an indexable operation")),
-            "{op}: {err:?}"
+        assert_eq!(msg("EQ", &[nested]), bad(""));
+    }
+    assert_eq!(msg("EQ", &[n("12e")]), bad("12e"));
+    assert_eq!(msg("BEGINS_WITH", &[n("abc")]), bad("abc"));
+    assert_eq!(msg("FOO", &[n("abc")]), bad("abc"));
+    assert_eq!(msg("EQ", &[n("abc"), s("x")]), bad("abc"));
+    assert_eq!(msg("EQ", &[s("x"), n("abc")]), bad("abc"));
+    assert_eq!(msg("IN", &[s("x"), n("abc")]), bad("abc"));
+    assert_eq!(msg("NULL", &[n("abc")]), bad("abc"));
+    assert_eq!(msg("BETWEEN", &[n("2"), n("abc")]), bad("abc"));
+    assert_eq!(msg("BETWEEN", &[n("abc"), n("2")]), bad("abc"));
+    assert_eq!(
+        msg(
+            "EQ",
+            &[AttributeValue::NS(
+                ["1".to_owned(), "abc".to_owned()].into()
+            )]
+        ),
+        bad("abc")
+    );
+    assert_eq!(msg("EQ", &[AttributeValue::L(vec![n("abc")])]), bad("abc"));
+    assert_eq!(
+        msg(
+            "EQ",
+            &[AttributeValue::M([("k".to_owned(), n("abc"))].into())]
+        ),
+        bad("abc")
+    );
+    assert_eq!(msg("LT", &[AttributeValue::L(vec![n("abc")])]), bad("abc"));
+    assert_eq!(
+        msg("EQ", &[n("1e400")]),
+        Some(
+            "Number overflow. Attempting to store a number with magnitude larger than supported range"
+                .to_owned()
+        )
+    );
+    assert_eq!(msg("EQ", &[n("1")]), None);
+    assert_eq!(msg("EQ", &[n("-1.5e3")]), None);
+    // The service reads a Unicode decimal digit of the Basic Multilingual
+    // Plane as the digit it stands for, inside a set, a list and a map too,
+    // and names a refused value with those digits read. It refuses the other
+    // characters outside ASCII here (measured 2026-11-24 for a top-level
+    // U+FF11 and 2026-11-25 for the rest).
+    for digits in [
+        n("\u{ff11}"),
+        AttributeValue::NS(["\u{ff11}".to_owned()].into()),
+        AttributeValue::L(vec![n("\u{ff11}")]),
+        AttributeValue::M([("k".to_owned(), n("\u{ff11}"))].into()),
+    ] {
+        assert_eq!(msg("EQ", std::slice::from_ref(&digits)), None, "{digits:?}");
+    }
+    for (value, named) in [
+        (n("a\u{ff11}"), "a1"),
+        (n("\u{e9}"), "\u{e9}"),
+        (n("1\u{e9}"), "1\u{e9}"),
+        (n("\u{b2}"), "\u{b2}"),
+        (n("\u{bd}"), "\u{bd}"),
+        (n("\u{2160}"), "\u{2160}"),
+        (n("\u{ff0d}1"), "\u{ff0d}1"),
+        (n("1\u{ff0e}5"), "1\u{ff0e}5"),
+        (n("\u{1d7cf}"), "\u{1d7cf}"),
+        (AttributeValue::NS(["\u{e9}".to_owned()].into()), "\u{e9}"),
+        (AttributeValue::L(vec![n("\u{e9}")]), "\u{e9}"),
+        (
+            AttributeValue::M([("k".to_owned(), n("\u{e9}"))].into()),
+            "\u{e9}",
+        ),
+        (AttributeValue::L(vec![n("a\u{ff11}")]), "a1"),
+    ] {
+        assert_eq!(
+            msg("EQ", std::slice::from_ref(&value)),
+            bad(named),
+            "{value:?}"
         );
     }
-    // A value the operator does not take is reported first, as is a count.
-    let mut kc = HashMap::new();
-    kc.insert("pk".to_owned(), eq(AttributeValue::S("p".to_owned())));
-    kc.insert(
-        "sk".to_owned(),
-        Condition {
-            comparison_operator: "CONTAINS".to_owned(),
-            attribute_value_list: vec![AttributeValue::L(Vec::new())],
-        },
-    );
-    let err = desugar_key_conditions(&kc, &schema).unwrap_err();
-    assert!(
-        matches!(&err, DynamoDbError::ValidationException(m) if Some(m.clone()) == type_refusal("CONTAINS", "L")),
-        "{err:?}"
-    );
 }
+
+#[path = "legacy_filter_key_schema_tests.rs"]
+mod key_schema;

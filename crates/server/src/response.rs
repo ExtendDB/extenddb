@@ -96,6 +96,21 @@ pub(crate) fn record_error_metrics(
     }
 }
 
+/// Record a request refused before dispatch, in the point-in-time recovery
+/// check or the authorization step: its error as [`record_error_metrics`]
+/// records it, with no table name, and its request count. A storage fault of
+/// the authorization step's key info lookup counts in `SystemErrors`, and a
+/// refusal in `UserErrors`.
+pub(crate) fn record_refused_request(
+    metrics: &extenddb_core::metrics::MetricsCollector,
+    error: &DynamoDbError,
+    account_id: &str,
+    operation: &str,
+) {
+    record_error_metrics(metrics, error, account_id, None, operation);
+    metrics.record_request_count(account_id, operation);
+}
+
 #[cfg(test)]
 mod tests {
     use extenddb_core::metrics::{
@@ -123,6 +138,45 @@ mod tests {
         dimensions
             .iter()
             .any(|d| matches!(d, Dimension::TableName(_)))
+    }
+
+    /// How many times `metric` was recorded in `collector`.
+    fn count_of(collector: &MetricsCollector, metric: MetricName) -> u64 {
+        collector
+            .query(&MetricsQuery {
+                metric: Some(metric),
+                window: Some(TimeWindow::AllTime),
+                ..Default::default()
+            })
+            .iter()
+            .map(|s| s.count)
+            .sum()
+    }
+
+    /// A refused request counts once in `RequestCount`. A storage fault of
+    /// the key info lookup, which `authorize_request` answers 503 or 500,
+    /// counts in `SystemErrors` and not in `UserErrors`.
+    #[test]
+    fn a_refused_request_counts_a_storage_fault_as_a_system_error() {
+        let cases = [
+            (DynamoDbError::ServiceUnavailable(String::new()), 1, 0),
+            (DynamoDbError::InternalServerError(String::new()), 1, 0),
+            (DynamoDbError::ValidationException(String::new()), 0, 1),
+            (DynamoDbError::AccessDeniedException(String::new()), 0, 1),
+        ];
+        for (error, system, user) in cases {
+            let collector = MetricsCollector::new();
+            record_refused_request(&collector, &error, ACCOUNT, "GetItem");
+            assert_eq!(
+                (
+                    count_of(&collector, MetricName::SystemErrors),
+                    count_of(&collector, MetricName::UserErrors),
+                    count_of(&collector, MetricName::RequestCount),
+                ),
+                (system, user, 1),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
