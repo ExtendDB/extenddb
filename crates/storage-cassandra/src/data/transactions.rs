@@ -1100,6 +1100,13 @@ impl CassandraEngine {
     }
 
     /// Execute ROLLBACK phase: clean up prepared items.
+    ///
+    /// Every op is rolled back, even after one fails. The rollback of an op
+    /// fails, for example, when its read of the row stops waiting for another
+    /// transaction's marker, and the ops after it must not keep this
+    /// transaction's markers. If an op failed, the ledger entry stays for the
+    /// recovery worker, whose statements apply only to a row that holds this
+    /// transaction's marker, and the first error is returned.
     async fn execute_rollback_phase(
         &self,
         account_keyspace: &str,
@@ -1112,13 +1119,15 @@ impl CassandraEngine {
 
         // TODO: Execute ROLLBACK operations for each item in parallel
         // For now, sequential execution
+        let mut first_error = None;
         for op in ops {
             if let Err(e) = self.rollback_single_operation(op, txn_id).await {
                 tracing::error!("execute_rollback_phase: rollback_single_operation failed: {e}");
-                // Continue rolling back other ops even if one fails, then return the error.
-                // For now, return immediately to preserve existing behaviour.
-                return Err(e);
+                first_error.get_or_insert(e);
             }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         // Delete transaction from ledger

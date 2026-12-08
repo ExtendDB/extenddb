@@ -583,3 +583,60 @@ async fn test_idempotency_token_is_scoped_to_account() {
         .await
         .expect("the same token in another account must not replay");
 }
+
+/// The rollback continues past a key whose row another transaction holds.
+/// The first key of a transaction holds a marker that `claim_row` writes, the
+/// second is a new key. The transaction is cancelled, the rollback of the
+/// first key fails, and the second key must not keep the cancelled
+/// transaction's marker: a PutItem of it succeeds. The ledger entry stays for
+/// the recovery worker. The case runs on a table without a sort key and on a
+/// table with one.
+#[tokio::test]
+async fn test_transact_write_rollback_continues_past_a_held_key() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use crate::helpers::{claim_row, key};
+    use crate::transact_write_stream_batch_limit::ledger_entries;
+    use extenddb_storage::error::StorageError;
+
+    let engine = setup_engine().await;
+    let maps = ExpressionMaps::default();
+    for has_sort_key in [false, true] {
+        let table = TestTable::new(&engine, "TxnRollbackHeldKey", has_sort_key).await;
+        let sort = has_sort_key.then(|| AttributeValue::S("s".to_owned()));
+        claim_row(&engine, &table, "held", has_sort_key.then(|| "s".into())).await;
+        let items = [key("held", sort.clone()), key("free", sort)];
+        let ops: Vec<_> = items
+            .iter()
+            .map(|item| TransactWriteOp::Put {
+                key_info: &table.key_info,
+                item,
+                condition: None,
+                maps: &maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            })
+            .collect();
+        match engine.transact_write_items(&ops, None).await {
+            Err(StorageError::TransactionCanceled(reasons)) => {
+                let codes: Vec<_> = reasons.iter().map(|r| r.code.as_str()).collect();
+                assert_eq!(
+                    codes,
+                    ["TransactionConflict", "None"],
+                    "sort key {has_sort_key}"
+                );
+            }
+            other => panic!("sort key {has_sort_key}: expected a cancellation, got {other:?}"),
+        }
+        engine
+            .put_item(&table.key_info, items[1].clone(), false, None, &maps, None)
+            .await
+            .unwrap_or_else(|e| panic!("sort key {has_sort_key}: PutItem of the new key: {e:?}"));
+        assert_eq!(
+            ledger_entries(&engine, &table.key_info).await,
+            1,
+            "sort key {has_sort_key}"
+        );
+    }
+}
