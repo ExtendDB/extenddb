@@ -8,10 +8,13 @@ use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_core::validation;
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{parse_sk, pk_to_text, sk_column, sk_info};
+use extenddb_storage::util::{sk_column, sk_info};
+
+use super::key_text::{parse_sk, pk_to_text, refuse_nul_index_keys};
 
 use super::gsi_build::fix_up_stale_write;
 use super::index::{enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
+use super::item_to_json;
 use super::query::check_condition;
 use super::tx_helpers::write_stream_record_in_tx;
 use super::{data_table_name, json_to_item};
@@ -137,18 +140,23 @@ impl PostgresEngine {
                     let select_sql = format!(
                         "SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2 FOR UPDATE"
                     );
-                    let row: Option<(serde_json::Value,)> =
-                        bind_sk_fetch_optional!(&select_sql, pk_text.as_ref(), sk, &mut *tx)?;
+                    let row: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                        sqlx::AssertSqlSafe(select_sql),
+                        pk_text.as_ref(),
+                        sk,
+                        &mut *tx
+                    )?;
                     row.map(|(v,)| v)
                 }
                 None => {
                     let select_sql =
                         format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 FOR UPDATE");
-                    let row: Option<(serde_json::Value,)> = sqlx::query_as(&select_sql)
-                        .bind(pk_text.as_ref())
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    let row: Option<(serde_json::Value,)> =
+                        sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
+                            .bind(pk_text.as_ref())
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))?;
                     row.map(|(v,)| v)
                 }
             };
@@ -227,6 +235,7 @@ impl PostgresEngine {
                     validation::SecondaryIndexEmptyContext::UpdateExpression,
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+                refuse_nul_index_keys(&item, &indexes)?;
             }
 
             // REMOVE and DELETE on a key that holds no row change nothing: the
@@ -239,8 +248,7 @@ impl PostgresEngine {
 
             let new_item = if return_new { Some(item.clone()) } else { None };
 
-            let item_json =
-                serde_json::to_value(&item).map_err(|e| StorageError::Internal(e.to_string()))?;
+            let item_json = item_to_json(&item)?;
 
             if old_json.is_some() {
                 // Row existed and is locked by the read above, so update in place.
@@ -249,12 +257,18 @@ impl PostgresEngine {
                         let update_sql = format!(
                             "UPDATE {ddb_table} SET item_data = $3 WHERE pk = $1 AND {sk_col} = $2"
                         );
-                        bind_sk_execute!(&update_sql, pk_text.as_ref(), sk, &item_json, &mut *tx)?;
+                        bind_sk_execute!(
+                            sqlx::AssertSqlSafe(update_sql),
+                            pk_text.as_ref(),
+                            sk,
+                            &item_json,
+                            &mut *tx
+                        )?;
                     }
                     None => {
                         let update_sql =
                             format!("UPDATE {ddb_table} SET item_data = $2 WHERE pk = $1");
-                        sqlx::query(&update_sql)
+                        sqlx::query(sqlx::AssertSqlSafe(update_sql))
                             .bind(pk_text.as_ref())
                             .bind(&item_json)
                             .execute(&mut *tx)
@@ -272,8 +286,14 @@ impl PostgresEngine {
                         "INSERT INTO {ddb_table} (pk, {sk_col}, item_data) VALUES ($1, $2, $3) \
                          ON CONFLICT (pk, {sk_col}) DO NOTHING"
                     );
-                    bind_sk_execute!(&insert_sql, pk_text.as_ref(), sk, &item_json, &mut *tx)?
-                        .rows_affected()
+                    bind_sk_execute!(
+                        sqlx::AssertSqlSafe(insert_sql),
+                        pk_text.as_ref(),
+                        sk,
+                        &item_json,
+                        &mut *tx
+                    )?
+                    .rows_affected()
                         == 1
                 }
                 None => {
@@ -281,7 +301,7 @@ impl PostgresEngine {
                         "INSERT INTO {ddb_table} (pk, item_data) VALUES ($1, $2) \
                          ON CONFLICT (pk) DO NOTHING"
                     );
-                    sqlx::query(&insert_sql)
+                    sqlx::query(sqlx::AssertSqlSafe(insert_sql))
                         .bind(pk_text.as_ref())
                         .bind(&item_json)
                         .execute(&mut *tx)

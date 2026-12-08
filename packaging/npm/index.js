@@ -278,7 +278,8 @@ function checkBinaryVersion(binary, env, cwd, deadline, timeoutMs) {
  * @param {number} [options.startupTimeoutMs]  The time budget of start(),
  *   shared by the binary's version check and the wait for the server to
  *   become healthy (default 15000). A health probe in flight at the deadline
- *   can add up to 1 s.
+ *   can add up to 1 s. When the server misses it, start() stops the
+ *   server it spawned before it rejects.
  * @returns {Promise<{endpoint: string, port: number, credentials: object,
  *                    region: string, storage: string, stop: () => Promise<void>}>}
  */
@@ -309,6 +310,9 @@ async function start(options = {}) {
     cwd,
     stdio: ["ignore", "ignore", "pipe"],
   });
+  // Best effort: do not outlive the caller.
+  const killOnExit = () => child.kill("SIGKILL");
+  process.once("exit", killOnExit);
   let stderrTail = "";
   child.stderr.on("data", (d) => {
     stderrTail = (stderrTail + d.toString()).slice(-4000);
@@ -327,9 +331,19 @@ async function start(options = {}) {
       reject(new Error(`extenddb exited during startup (code ${code}): ${stderrTail}`))
     );
   });
-  // The health wait gets the time the version check left.
-  await Promise.race([waitHealthy(endpoint, deadline, timeoutMs), spawned]);
+  // The health wait gets the time the version check left. A server that
+  // misses the deadline must not outlive the failed start.
+  await Promise.race([waitHealthy(endpoint, deadline, timeoutMs), spawned]).catch(async (err) => {
+    process.off("exit", killOnExit);
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGKILL");
+      await exited;
+    }
+    throw err;
+  });
   child.removeAllListeners("exit");
+  child.once("exit", () => process.off("exit", killOnExit));
 
   let stopped = false;
   const stop = () =>
@@ -340,9 +354,6 @@ async function start(options = {}) {
       child.kill("SIGTERM");
       setTimeout(() => child.kill("SIGKILL"), 5000).unref();
     });
-  // Best effort: do not outlive the caller.
-  process.once("exit", () => child.kill("SIGKILL"));
-
   return {
     endpoint,
     port,
