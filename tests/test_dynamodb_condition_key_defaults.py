@@ -374,28 +374,65 @@ TRANSACTION_CANCELED = ("Transaction cancelled, please refer cancellation reason
                         "specific reasons [ConditionalCheckFailed]")
 
 # (write, ReturnValuesOnConditionCheckFailure, the ReturnValues values the
-# policy allows, DynamoDB's answer). Each write names a key that holds no item
-# and carries ConditionExpression attribute_exists(pk), so its condition fails.
-# Measured on DynamoDB on 2026-12-08, each request twice with the same answer.
+# policy allows, the value it denies or None, DynamoDB's answer). Each write
+# names a key that holds no item and carries ConditionExpression
+# attribute_exists(pk), so its condition fails. Measured on DynamoDB on
+# 2026-12-08 at 03:12 and 05:02 UTC, each request twice with the same answer.
+# An AccessDeniedException under a Deny is an explicit deny.
 FAILED_CONDITION_ROWS = [
-    ("PutItem", "ALL_OLD", ["NONE"], "AccessDeniedException"),
-    ("PutItem", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
-    ("PutItem", "NONE", ["NONE"], "ConditionalCheckFailedException"),
-    ("PutItem ReturnValues NONE", "ALL_OLD", ["NONE"], "AccessDeniedException"),
-    ("PutItem ReturnValues NONE", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
-    ("DeleteItem", "ALL_OLD", ["NONE"], "AccessDeniedException"),
-    ("DeleteItem", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
-    ("UpdateItem", "ALL_OLD", ["NONE"], "AccessDeniedException"),
-    ("UpdateItem", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
-    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW"], "AccessDeniedException"),
-    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_OLD"], "AccessDeniedException"),
-    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW", "ALL_OLD"],
+    ("PutItem", "ALL_OLD", ["NONE"], None, "AccessDeniedException"),
+    ("PutItem", "ALL_OLD", ["ALL_OLD"], None, "ConditionalCheckFailedException"),
+    ("PutItem", "ALL_OLD", ["NONE", "ALL_OLD"], None, "ConditionalCheckFailedException"),
+    ("PutItem", "ALL_OLD", ["NONE", "ALL_OLD"], "NONE", "ConditionalCheckFailedException"),
+    ("PutItem", "ALL_OLD", ["NONE", "ALL_OLD"], "ALL_OLD", "AccessDeniedException"),
+    ("PutItem", "NONE", ["NONE"], None, "ConditionalCheckFailedException"),
+    ("PutItem ReturnValues NONE", "ALL_OLD", ["NONE"], None, "AccessDeniedException"),
+    ("PutItem ReturnValues NONE", "ALL_OLD", ["ALL_OLD"], None,
      "ConditionalCheckFailedException"),
-    ("TransactWriteItems Put", "ALL_OLD", ["NONE"], "AccessDeniedException"),
-    ("TransactWriteItems Put", "ALL_OLD", ["ALL_OLD"], "AccessDeniedException"),
-    ("TransactWriteItems Put", "ALL_OLD", ["NONE", "ALL_OLD"], "TransactionCanceledException"),
-    ("TransactWriteItems Put", "NONE", ["NONE"], "TransactionCanceledException"),
+    ("PutItem ReturnValues NONE", "ALL_OLD", ["NONE", "ALL_OLD"], "NONE",
+     "ConditionalCheckFailedException"),
+    ("DeleteItem", "ALL_OLD", ["NONE"], None, "AccessDeniedException"),
+    ("DeleteItem", "ALL_OLD", ["ALL_OLD"], None, "ConditionalCheckFailedException"),
+    ("UpdateItem", "ALL_OLD", ["NONE"], None, "AccessDeniedException"),
+    ("UpdateItem", "ALL_OLD", ["ALL_OLD"], None, "ConditionalCheckFailedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW"], None, "AccessDeniedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_OLD"], None, "AccessDeniedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW", "ALL_OLD"], None,
+     "ConditionalCheckFailedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW", "ALL_OLD"], "ALL_NEW",
+     "AccessDeniedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW", "ALL_OLD"], "ALL_OLD",
+     "AccessDeniedException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["NONE"], None, "AccessDeniedException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["ALL_OLD"], None, "AccessDeniedException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["NONE", "ALL_OLD"], None,
+     "TransactionCanceledException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["NONE", "ALL_OLD"], "NONE", "AccessDeniedException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["NONE", "ALL_OLD"], "ALL_OLD",
+     "AccessDeniedException"),
+    ("TransactWriteItems Put", "NONE", ["NONE"], None, "TransactionCanceledException"),
+    ("TransactWriteItems Update", "ALL_OLD", ["NONE"], None, "AccessDeniedException"),
+    ("TransactWriteItems Update", "ALL_OLD", ["ALL_OLD"], None, "AccessDeniedException"),
+    ("TransactWriteItems Update", "ALL_OLD", ["NONE", "ALL_OLD"], None,
+     "TransactionCanceledException"),
+    ("TransactWriteItems Delete", "ALL_OLD", ["NONE"], None, "AccessDeniedException"),
+    ("TransactWriteItems Delete", "ALL_OLD", ["ALL_OLD"], None, "AccessDeniedException"),
+    ("TransactWriteItems Delete", "ALL_OLD", ["NONE", "ALL_OLD"], None,
+     "TransactionCanceledException"),
 ]
+
+
+def _return_values_policy(arn: str, action: str, allowed: list[str], denied: str | None) -> dict:
+    """An Allow of `action` gated on StringEquals over dynamodb:ReturnValues and
+    `allowed`, and a Deny of it gated on `denied` when one is given."""
+    def gate(value: Any) -> dict:
+        return {"StringEquals": {"dynamodb:ReturnValues": value}}
+
+    policy = _allow_only(arn, action, gate(allowed[0] if len(allowed) == 1 else allowed))
+    if denied is not None:
+        policy["Statement"].append({"Effect": "Deny", "Action": f"dynamodb:{action}",
+                                    "Resource": arn, "Condition": gate(denied)})
+    return policy
 
 
 def _failed_write(client: Any, table: str, write: str, key: dict, on_failure: str) -> Any:
@@ -415,28 +452,32 @@ def _failed_write(client: Any, table: str, write: str, key: dict, on_failure: st
     if write == "UpdateItem ReturnValues ALL_NEW":
         return client.update_item(TableName=table, Key=key, ReturnValues="ALL_NEW", **update,
                                   **condition)
-    assert write == "TransactWriteItems Put", write
+    member, body = {"TransactWriteItems Put": ("Put", {"Item": key}),
+                    "TransactWriteItems Update": ("Update", {"Key": key, **update}),
+                    "TransactWriteItems Delete": ("Delete", {"Key": key})}[write]
     return client.transact_write_items(
-        TransactItems=[{"Put": {"TableName": table, "Item": key, **condition}}])
+        TransactItems=[{member: {"TableName": table, **body, **condition}}])
 
 
-@pytest.mark.parametrize("write,on_failure,allowed,answer", FAILED_CONDITION_ROWS)
+@pytest.mark.parametrize("write,on_failure,allowed,denied,answer", FAILED_CONDITION_ROWS)
 def test_a_write_that_returns_the_stored_item_holds_return_values_all_old(
     env: Env, client_for, table_arn: str, write: str, on_failure: str, allowed: list[str],
-    answer: str
+    denied: str | None, answer: str
 ):
     """ReturnValuesOnConditionCheckFailure ALL_OLD gives dynamodb:ReturnValues
     ALL_OLD: in place of NONE on a single-item write, and as a second value
     that the policy must also allow on an UpdateItem with another ReturnValues
-    and on a transaction Put. Measured on DynamoDB on 2026-12-08."""
-    action = write.split()[0] if write.split()[0] != "TransactWriteItems" else "PutItem"
-    value = allowed[0] if len(allowed) == 1 else allowed
-    client = client_for(_allow_only(table_arn, action,
-                                    {"StringEquals": {"dynamodb:ReturnValues": value}}))
+    and on a transaction Put, Update or Delete. A Deny on NONE does not refuse
+    a single-item write, and a Deny on either value refuses an UpdateItem with
+    another ReturnValues and a transaction Put. Measured on DynamoDB on
+    2026-12-08."""
+    first, *rest = write.split()
+    action = f"{rest[0]}Item" if first == "TransactWriteItems" else first
+    client = client_for(_return_values_policy(table_arn, action, allowed, denied))
     key = _new_key()
     send = lambda: _failed_write(client, env.table, write, key, on_failure)  # noqa: E731
     if answer == "AccessDeniedException":
-        _assert_not_allowed(send, action)
+        (_assert_denied if denied else _assert_not_allowed)(send, action)
     else:
         with pytest.raises(ClientError) as exc:
             send()

@@ -166,11 +166,11 @@ fn returns_old_item_on_failure(write: &Value) -> bool {
 /// as `ALL_NEW`, or a `Put`, `Update` or `Delete` item of a
 /// `TransactWriteItems`, which holds `NONE`. They are `keys` with `ALL_OLD`.
 /// DynamoDB grants such a write only when the policies allow both values. An
-/// `Allow` gated on either value alone refused it, and one gated on both
-/// granted it (measured on 2026-12-08 for an `UpdateItem` with `ALL_NEW` and
-/// for a transaction `Put`; the transaction `Update` and `Delete` follow the
-/// `Put`). Each authorization must pass, so a `Deny` on either value refuses
-/// the write. That side was not measured.
+/// `Allow` gated on either value alone refused it, one gated on both granted
+/// it, and a `Deny` on either value refused it (measured on 2026-12-08: the
+/// `Allow` side for an `UpdateItem` with `ALL_NEW` and for a transaction
+/// `Put`, `Update` and `Delete`, the `Deny` side for the `UpdateItem` and the
+/// transaction `Put`).
 pub(crate) fn condition_failure(keys: &ParameterKeys, write: &Value) -> Option<ParameterKeys> {
     (returns_old_item_on_failure(write)
         && keys.return_values.as_deref().is_some_and(|v| v != ALL_OLD))

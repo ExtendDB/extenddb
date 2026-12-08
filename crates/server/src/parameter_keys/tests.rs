@@ -232,9 +232,9 @@ fn writes_that_return_the_stored_item_on_a_failed_condition() {
 
 /// A `Put`, `Update` or `Delete` item that sets
 /// `ReturnValuesOnConditionCheckFailure` `ALL_OLD` is authorized with
-/// `dynamodb:ReturnValues` `NONE` and again with `ALL_OLD` (the `Put` measured
-/// on 2026-12-08, the `Update` and `Delete` following it). A `ConditionCheck`
-/// leaves the key absent and is authorized once.
+/// `dynamodb:ReturnValues` `NONE` and again with `ALL_OLD` (measured on
+/// 2026-12-08). A `ConditionCheck` leaves the key absent and is authorized
+/// once.
 #[test]
 fn transaction_writes_that_return_the_stored_item_are_authorized_twice() {
     let none = keys(None, Some("NONE"), Some("NONE"));
