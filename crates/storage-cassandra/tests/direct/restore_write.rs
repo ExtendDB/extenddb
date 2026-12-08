@@ -90,20 +90,19 @@ async fn row_version(
         .and_then(|row| row.get_by_name("version").ok().flatten())
 }
 
-/// An indexed source table (base `id` + `sort`, GSI `ByGroup` on `gpk` +
-/// `gsk` projecting `value`, LSI `ByLocal` on `id` + `lsk` projecting all),
-/// seeded with `items`, backed up and restored into `target`. Returns the
-/// account and the restored table's key info.
+/// An indexed source table of `account_id` (base `id` + `sort`, GSI
+/// `ByGroup` on `gpk` + `gsk` projecting `value`, LSI `ByLocal` on `id` +
+/// `lsk` projecting all), seeded with `items`, backed up and restored into
+/// `target`. Returns the restored table's key info.
 pub(crate) async fn restored_indexed_table(
     engine: &CassandraEngine,
+    account_id: &str,
     items: Vec<Item>,
     target: &str,
-) -> (TestAccount, TableKeyInfo) {
-    let account = TestAccount::new(engine, "extenddb_ttl_test").await;
-    let account_id = account.account_id.clone();
+) -> TableKeyInfo {
     let source = create_active_table(
         engine,
-        &account_id,
+        account_id,
         CreateTableInput {
             table_name: format!("{target}Source"),
             key_schema: vec![ks("id", KeyType::Hash), ks("sort", KeyType::Range)],
@@ -141,7 +140,7 @@ pub(crate) async fn restored_indexed_table(
     put_all(engine, &source, items).await;
     let backup = engine
         .create(
-            &account_id,
+            account_id,
             &source.table_name,
             "restore-write",
             JobPermit::detached(),
@@ -150,7 +149,7 @@ pub(crate) async fn restored_indexed_table(
         .expect("create backup");
     let initial = restore(
         engine,
-        &account_id,
+        account_id,
         &backup.backup_arn,
         target,
         &RestoreTableOverrides::default(),
@@ -158,15 +157,15 @@ pub(crate) async fn restored_indexed_table(
     .await
     .expect("restore");
     assert_eq!(initial.table_status, TableStatus::Creating);
-    wait_active(engine, &account_id, target, Duration::from_secs(120)).await;
+    wait_active(engine, account_id, target, Duration::from_secs(120)).await;
     let restored = engine
-        .table_key_info(&account_id, target)
+        .table_key_info(account_id, target)
         .await
         .expect("target key info");
     // Restored GSIs are synchronous in these tests as well, so a later write's
     // index row lands before it is queried.
     make_gsis_synchronous(engine, &restored.table_id, &["ByGroup"]).await;
-    (account, restored)
+    restored
 }
 
 fn indexed_item(id: &str, sort: &str, group: &str, gsk: i64, lsk: i64, value: &str) -> Item {
@@ -225,7 +224,9 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
             it
         },
     ];
-    let (_account, restored) = restored_indexed_table(&engine, items, "RestoreWrite").await;
+    let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
+    let restored =
+        restored_indexed_table(&engine, &account.account_id, items, "RestoreWrite").await;
     let maps = ExpressionMaps::default();
 
     // Every restored row carries a version in the microsecond clock domain.
@@ -460,6 +461,93 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
     let local = query_index(&engine, &restored, "ByLocal", "id", s("c")).await;
     let values: Vec<&AttributeValue> = local.iter().filter_map(|it| it.get("value")).collect();
     assert_eq!(values, [&s("v-c1"), &s("v-c2-txn")]);
+}
+
+/// #1529 for the legacy copy: a restore whose host reads its clock ahead of
+/// the Cassandra node's (the test hook adds 60 s) loses none of the writes
+/// made through the ACTIVE target afterwards. `UpdateItem` and `DeleteItem`
+/// are lightweight transactions, which the coordinator stamps from its own
+/// clock, so the restored rows must sort below them, and the GSI and LSI must
+/// agree with the base table.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
+    extenddb_storage_cassandra::test_hooks::set_restore_clock_lead(
+        &account.account_id,
+        Duration::from_secs(60),
+    );
+    let items = vec![
+        indexed_item("a", "1", "g1", 1, 10, "v-a1"),
+        indexed_item("b", "1", "g2", 2, 20, "v-b1"),
+    ];
+    let restored = restored_indexed_table(&engine, &account.account_id, items, "Ahead").await;
+    let mut values = HashMap::new();
+    values.insert(":g".to_owned(), s("g9"));
+    let set_g = [UpdateAction::Set {
+        path: vec![PathElement::Attribute("gpk".to_owned())],
+        value: Expr::Placeholder(":g".to_owned()),
+    }];
+    engine
+        .update_item(
+            &restored,
+            &key("a", Some("1")),
+            &set_g,
+            false,
+            false,
+            None,
+            &ExpressionMaps::new(HashMap::new(), values),
+            None,
+        )
+        .await
+        .expect("update through the ACTIVE target");
+    engine
+        .delete_item(
+            &restored,
+            &key("b", Some("1")),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .expect("delete through the ACTIVE target");
+    let updated = engine
+        .get_item(&restored, &key("a", Some("1")))
+        .await
+        .expect("get a/1");
+    assert_eq!(
+        updated.as_ref().and_then(|it| it.get("gpk")),
+        Some(&s("g9"))
+    );
+    assert_eq!(
+        engine
+            .get_item(&restored, &key("b", Some("1")))
+            .await
+            .expect("get b/1"),
+        None
+    );
+    assert_eq!(
+        index_keys(&engine, &restored, "ByGroup", "gpk", "g9").await,
+        ["a|1"]
+    );
+    for group in ["g1", "g2"] {
+        assert!(
+            index_keys(&engine, &restored, "ByGroup", "gpk", group)
+                .await
+                .is_empty(),
+            "{group}"
+        );
+    }
+    assert!(
+        index_keys(&engine, &restored, "ByLocal", "id", "b")
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -1302,6 +1302,23 @@ impl CassandraEngine {
         for index in &mut indexes {
             index.propagation_delay_ms = Some(0);
         }
+        // One write timestamp for every restored row, read before the first
+        // write: the lower of this host's clock (`data::version`) and the
+        // Cassandra coordinator's, to the millisecond. A later write or
+        // delete through the ACTIVE target takes one of those two clocks, so
+        // it sorts above the restored rows whichever clock leads (#1529). A
+        // legacy restore is never resumed (the reconciler marks a dead one
+        // FAILED and removes its target), so no successor writes into its
+        // target, and the copy needs no fresh reading per item, as the
+        // store-backed restore's takeover fence does.
+        let host = crate::data::version::now_micros().saturating_add(
+            crate::test_hooks::restore_clock_lead_micros(&job.account_id),
+        );
+        let coordinator = crate::backup_catalog::coordinator_now_millis(self)
+            .await
+            .map_err(CopyError::Failed)?
+            .saturating_mul(1_000);
+        let stamp = host.min(coordinator);
         let account_keyspace = self.account_keyspace(&job.account_id);
         let read_bucket = |bucket: i64| {
             let account_keyspace = &account_keyspace;
@@ -1309,9 +1326,12 @@ impl CassandraEngine {
                 if heartbeat.is_lost() {
                     return Err(CopyError::OwnershipLost);
                 }
-                self.read_backup_bucket(account_keyspace, &job.backup_arn, bucket)
+                let items = self
+                    .read_backup_bucket(account_keyspace, &job.backup_arn, bucket)
                     .await
-                    .map_err(CopyError::Failed)
+                    .map_err(CopyError::Failed)?;
+                crate::test_hooks::after_legacy_restore_bucket_read(&job.backup_arn, bucket).await;
+                Ok(items)
             }
         };
         // Buckets are read ahead of the writes so the copy is never waiting on
@@ -1331,16 +1351,15 @@ impl CassandraEngine {
                     // The read stage checks ownership per bucket; with the
                     // buckets read ahead and the writes in flight, items of
                     // up to three buckets would otherwise still be written
-                    // into a target the sweep has claimed.
+                    // into a target the sweep has claimed. After a loss,
+                    // only the writes already in flight still land.
                     if heartbeat.is_lost() {
                         return Err(CopyError::OwnershipLost);
                     }
-                    // The clock reading a new row's version takes
-                    // (`data::version`), also the write timestamp of the
-                    // item's base and index rows, so the host and node
-                    // clock rule of `restore_engine`'s module doc applies to
-                    // this copy too.
-                    let stamp = crate::data::version::now_micros();
+                    // A payload holds each key once: `create` writes it from
+                    // one scan of the source table. So no item replaces
+                    // another here, and the write has no old index rows to
+                    // remove.
                     self.put_restored_item_at(key_info, indexes, &item, stamp)
                         .await
                         .map_err(CopyError::Failed)?;

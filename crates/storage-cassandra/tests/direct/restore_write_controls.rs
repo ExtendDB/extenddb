@@ -336,8 +336,9 @@ async fn test_restored_rows_have_the_put_path_shape() {
             it
         },
     ];
-    let (account, restored) = restored_indexed_table(&engine, items, "RestoreShape").await;
+    let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
     let account_id = account.account_id.clone();
+    let restored = restored_indexed_table(&engine, &account_id, items, "RestoreShape").await;
     let source = engine
         .table_key_info(&account_id, "RestoreShapeSource")
         .await

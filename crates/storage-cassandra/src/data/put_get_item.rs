@@ -78,16 +78,19 @@ impl CassandraEngine {
     /// writer but its restore job, whose writes are idempotent upserts of the
     /// backup's items, so the put path's version fence has nothing to
     /// serialize against; what the timestamp buys is the fence the restore
-    /// needs instead (`restore_engine`'s module doc): a job reads `stamp`
-    /// before it checks its claim, so a batch it lands late, after a takeover,
-    /// carries a timestamp below every write and delete the successor made,
-    /// and Cassandra keeps the later cell. `version` is set to `stamp`, so a
-    /// later ordinary write's `next_row_version` is above it and its index
-    /// rows resolve in order (`data::version`). `indexes` are the target's,
-    /// read once per data file by the caller, each with its propagation delay
-    /// zeroed so every GSI is written in the batch as LSIs always are. The
-    /// legacy copy (`backup_engine`) writes each item through this too, with
-    /// the indexes read once per copy and the clock reading as `stamp`.
+    /// needs instead (`restore_engine`'s module doc): the store-backed job
+    /// reads `stamp` before it checks its claim, so a batch it lands late,
+    /// after a takeover, carries a timestamp below every write and delete the
+    /// successor made, and Cassandra keeps the later cell. `version` is set to
+    /// `stamp`, so a later ordinary write's `next_row_version` is above it and
+    /// its index rows resolve in order (`data::version`). `indexes` are the
+    /// target's, read once per data file by the caller, each with its
+    /// propagation delay zeroed so every GSI is written in the batch as LSIs
+    /// always are. The legacy copy (`backup_engine`) writes each item through
+    /// this too, with the indexes read once per copy and one `stamp` for the
+    /// whole copy, read before its first claim check and its first write: a
+    /// legacy restore is never resumed, so its stamp only has to sort below
+    /// the writes made through the ACTIVE target.
     pub(crate) async fn put_restored_item_at(
         &self,
         key_info: &TableKeyInfo,

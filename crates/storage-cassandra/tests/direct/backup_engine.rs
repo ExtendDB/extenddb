@@ -4965,6 +4965,59 @@ async fn test_a_target_claimed_to_deleting_stops_the_restore_copy_at_its_next_he
 }
 
 #[cfg(feature = "test-hooks")]
+/// The copy checks its claim before each item it writes, not only when it
+/// reads a payload bucket. Here the claim is lost after the copy has read
+/// its first bucket (and the bucket it reads ahead) with the claim still
+/// held, and before it writes any item: no item reaches the target. Without
+/// the check before each item, the copy writes the two buckets it read.
+#[tokio::test]
+async fn test_a_claim_lost_after_a_bucket_read_stops_the_restore_copy_before_its_items() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    const ITEMS: usize = 200;
+    let engine = setup_engine().await;
+    let (account, _source, backup_arn) = backed_up_plain_table(&engine, "IcSource", ITEMS).await;
+    let account_id = account.account_id.clone();
+    extenddb_storage_cassandra::test_hooks::set_heartbeat_interval(
+        &account_id,
+        Duration::from_millis(100),
+    );
+    let read =
+        extenddb_storage_cassandra::test_hooks::pause_after_legacy_restore_bucket_read(&backup_arn);
+    let target = restore(
+        &engine,
+        &account_id,
+        &backup_arn,
+        "IcTarget",
+        &RestoreTableOverrides::default(),
+    )
+    .await
+    .expect("restore");
+    read.reached().await;
+    // FAILED under the record's own generation: the next beat is not
+    // applied, and the copy's claim is lost.
+    apply(
+        &engine,
+        &format!(
+            "UPDATE {}.tables SET restore_status = 'FAILED', \
+             restore_completed_at = toTimestamp(now()) \
+             WHERE account_id = ? AND table_name = ? IF table_id = ? AND restore_status = 'RUNNING'",
+            engine.catalog_keyspace()
+        ),
+        cdrs_tokio::query_values!(account_id.as_str(), "IcTarget", target.table_id.as_str()),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    read.release();
+    assert_eq!(
+        settled_item_count(&engine, &account_id, &target.table_id).await,
+        0,
+        "items written after the claim was lost"
+    );
+}
+
+#[cfg(feature = "test-hooks")]
 /// The abandoned-create fence is conditioned on the heartbeat the scan read:
 /// a create whose heartbeat lands between the scan and the fence keeps its
 /// CREATING row under its own generation, and is not reported. The scan is
