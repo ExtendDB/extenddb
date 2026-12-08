@@ -18,8 +18,10 @@ use extenddb_core::types::{
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    effective_attribute_definitions, index_arn, merge_attribute_definitions, sk_info, stream_arn,
-    table_arn,
+    StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
+    changes_capacity, effective_attribute_definitions, enters_updating, index_arn,
+    merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
+    table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -163,7 +165,12 @@ impl MongoEngine {
         let deletion_protection = input.deletion_protection_enabled.unwrap_or(false);
 
         let now = time::OffsetDateTime::now_utc();
-        let creation_epoch = now.unix_timestamp() as f64;
+        // Keep the sub-second part. bson::DateTime stores milliseconds, and
+        // the transaction ConsumedCapacity order sorts tables by this value,
+        // so whole seconds make two tables created in the same second tie and
+        // fall back to name order, which the service does not do.
+        let creation_millis = now.unix_timestamp() * 1000 + i64::from(now.millisecond());
+        let creation_epoch = creation_millis as f64 / 1000.0;
 
         // Build the table metadata document
         let key_schema_bson =
@@ -256,7 +263,7 @@ impl MongoEngine {
             "stream_specification": stream_bson.unwrap_or(bson::Bson::Null),
             "table_status": table_status,
             "status_transition_at": status_transition_at,
-            "creation_date_time": bson::DateTime::from_millis((creation_epoch * 1000.0) as i64),
+            "creation_date_time": bson::DateTime::from_millis(creation_millis),
             "table_size_bytes": 0_i64,
             "item_count": 0_i64,
             "table_arn": &table_arn_val,
@@ -658,7 +665,7 @@ impl MongoEngine {
             } else {
                 TableStatus::Active
             },
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: 0,
             item_count: 0,
             table_arn: table_arn_val,
@@ -818,7 +825,10 @@ impl MongoEngine {
         // Remove the document and the tags in one transaction, so no tag
         // outlives the document, and remove the tags only when this call
         // removed this table id's DELETING document: tags are keyed by the
-        // ARN, which a table created into the same name shares. A write
+        // ARN, which a table created into the same name shares. Until then
+        // authorization's `aws:ResourceTag` reads see the tags while the table
+        // reads DELETING (#604); ListTagsOfResource is unaffected, since its
+        // existence check refuses a table that is not ACTIVE. A write
         // conflict aborts the transaction with nothing removed. The writer it
         // met is another run of these steps, claiming or removing the
         // document, so the document is left to that run, or to the control
@@ -971,8 +981,31 @@ impl MongoEngine {
         // write is refused there. The index inserts, the index collection
         // creation and the stream shard creation are not conditioned on the
         // table's status; only this first check guards them.
-        self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+        let table_doc = self
+            .require_active_table(&tables_coll, &table_filter, &input.table_name)
             .await?;
+        // A capacity change is refused inside a window it reads here, and its
+        // write below matches only the `status_transition_at` it read, so of
+        // changes sent at the same moment one applies.
+        let stored_units = table_doc
+            .get("provisioned_throughput")
+            .and_then(|b| {
+                bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(b.clone()).ok()
+            })
+            .map_or((0, 0), |pt| {
+                (pt.read_capacity_units, pt.write_capacity_units)
+            });
+        let stored = StoredCapacity {
+            pay_per_request: table_doc.get_str("billing_mode").ok() == Some("PAY_PER_REQUEST"),
+            units: stored_units,
+            table_class: table_doc.get_str("table_class").ok(),
+        };
+        let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
+        let capacity_change = changes_capacity(&input, &stored);
+        if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        let opens_window = enters_updating(&input, &stored);
 
         // Reject ProvisionedThroughput when the effective billing mode is
         // PAY_PER_REQUEST. The effective mode is the requested billing_mode
@@ -1023,8 +1056,30 @@ impl MongoEngine {
             }
         }
 
+        // The end of the UPDATING window this request opens, written to
+        // `status_transition_at` below.
+        let updating_until = if opens_window {
+            let delay_secs = self.control_plane_delay_seconds().await;
+            (delay_secs > 0.0).then(|| {
+                bson::DateTime::from_millis(
+                    bson::DateTime::now().timestamp_millis() + (delay_secs * 1000.0) as i64,
+                )
+            })
+        } else {
+            None
+        };
+
         if let Some(pt) = &input.provisioned_throughput {
-            let pt_bson = bson::to_bson(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
+            let record = TableThroughputRecord::for_update(
+                table_doc
+                    .get("provisioned_throughput")
+                    .and_then(|b| bson::from_bson(b.clone()).ok()),
+                table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
+                pt,
+                updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+            );
+            let pt_bson =
+                bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);
         }
 
@@ -1074,9 +1129,19 @@ impl MongoEngine {
             }
         }
 
+        if let Some(at) = updating_until {
+            update_doc.insert("status_transition_at", at);
+        }
+
         if !update_doc.is_empty() {
             let mut filter = active_table_filter(&table_filter);
             filter.extend(stream_guard);
+            if capacity_change {
+                filter.insert(
+                    "status_transition_at",
+                    transition_read.map_or(bson::Bson::Null, bson::Bson::DateTime),
+                );
+            }
             let result = tables_coll
                 .update_one(filter, doc! { "$set": &update_doc })
                 .await
@@ -1087,8 +1152,13 @@ impl MongoEngine {
                 // change the re-read state would still accept (a disable that
                 // overlapped an enable) is reported as not ACTIVE, the nearest
                 // of ExtendDB's answers to the service's in-progress refusal.
-                self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+                let current = self
+                    .require_active_table(&tables_coll, &table_filter, &input.table_name)
                     .await?;
+                let current_at = current.get_datetime("status_transition_at").ok().copied();
+                if capacity_change && current_at.is_some() && current_at != transition_read {
+                    return Err(capacity_change_in_window(&input.table_name));
+                }
                 if let Some(ss) = &input.stream_specification {
                     let table_doc = tables_coll
                         .find_one(doc! {
@@ -1340,8 +1410,11 @@ impl MongoEngine {
             }
         }
 
-        self.describe_table_impl(account_id, &input.table_name)
-            .await
+        let mut desc = self
+            .describe_table_impl(account_id, &input.table_name)
+            .await?;
+        answer_status(&mut desc, opens_window);
+        Ok(desc)
     }
 
     /// The error for a CreateTable or restore whose catalog insert hit the
@@ -1373,24 +1446,25 @@ impl MongoEngine {
         StorageError::TableAlreadyExists(table_name.to_owned())
     }
 
-    /// `TableNotFound` when no catalog document matches `filter`,
-    /// `TableBeingDeleted` when one does and its `table_status` is
-    /// `DELETING`, `TableNotActive` when it is any other status but
-    /// `ACTIVE`. UpdateTable's guard; also used after a conditional write
-    /// matched nothing to report which of the three happened.
+    /// The table's catalog document. `TableNotFound` when no catalog document
+    /// matches `filter`, `TableBeingDeleted` when one does and its
+    /// `table_status` is `DELETING`, `TableNotActive` when it is any other
+    /// status but `ACTIVE`. UpdateTable's guard; also used after a
+    /// conditional write matched nothing to report which of the three
+    /// happened.
     async fn require_active_table(
         &self,
         tables_coll: &mongodb::Collection<Document>,
         filter: &Document,
         table_name: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Document, StorageError> {
         let table_doc = tables_coll
             .find_one(filter.clone())
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
         match table_doc.get_str("table_status").unwrap_or("ACTIVE") {
-            "ACTIVE" => Ok(()),
+            "ACTIVE" => Ok(table_doc),
             "DELETING" => Err(StorageError::TableBeingDeleted(table_name.to_owned())),
             _ => Err(StorageError::TableNotActive(table_name.to_owned())),
         }
@@ -1407,7 +1481,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "_id": { "account_id": account_id, "table_name": table_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, true).await
@@ -1428,7 +1502,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "table_id": table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_id.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, false).await
@@ -1496,12 +1570,12 @@ impl MongoEngine {
         let mut idx_cursor = indexes_coll
             .find(doc! { "_id.table_id": &table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?;
         let mut infos = Vec::new();
         while let Some(idx_doc) = idx_cursor
             .try_next()
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
         {
             infos.push(index_info_from_doc(&idx_doc)?);
         }
@@ -1512,6 +1586,10 @@ impl MongoEngine {
         let global_secondary_indexes = grouped.gsis;
         let local_secondary_indexes = grouped.lsis;
         let has_lsi = !local_secondary_indexes.is_empty();
+        let creation_date_time = table_doc
+            .get_datetime("creation_date_time")
+            .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+            .unwrap_or(0.0);
 
         let key_info = TableKeyInfo {
             table_name,
@@ -1524,6 +1602,7 @@ impl MongoEngine {
             global_secondary_indexes,
             local_secondary_indexes,
             stream_specification,
+            creation_date_time,
             // Fields for features this backend does not implement, vector
             // indexes today, take their defaults. Adding one to TableKeyInfo
             // then does not break this build.
@@ -1559,7 +1638,7 @@ impl MongoEngine {
         let index_doc = indexes_coll
             .find_one(doc! { "_id": { "table_id": table_id, "index_name": index_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         let index_id = index_doc
@@ -1641,13 +1720,18 @@ impl MongoEngine {
             .to_string();
 
         let status_str = doc.get_str("table_status").unwrap_or("ACTIVE");
-        let table_status = match status_str {
+        let stored_status = match status_str {
             "CREATING" => TableStatus::Creating,
             "ACTIVE" => TableStatus::Active,
             "DELETING" => TableStatus::Deleting,
             "UPDATING" => TableStatus::Updating,
             _ => TableStatus::Active,
         };
+        let table_status = reported_status(
+            stored_status,
+            doc.get_datetime("status_transition_at").ok().copied(),
+            bson::DateTime::now(),
+        );
 
         let creation_dt = doc
             .get_datetime("creation_date_time")
@@ -1686,31 +1770,10 @@ impl MongoEngine {
             _ => BillingMode::Provisioned,
         };
 
-        let pt_desc = doc
-            .get("provisioned_throughput")
-            .and_then(|b| {
-                if b.as_null().is_some() {
-                    None
-                } else {
-                    bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(b.clone()).ok()
-                }
-            })
-            .map_or(
-                ProvisionedThroughputDescription {
-                    read_capacity_units: 0,
-                    write_capacity_units: 0,
-                    number_of_decreases_today: 0,
-                    last_increase_date_time: None,
-                    last_decrease_date_time: None,
-                },
-                |pt| ProvisionedThroughputDescription {
-                    read_capacity_units: pt.read_capacity_units,
-                    write_capacity_units: pt.write_capacity_units,
-                    number_of_decreases_today: 0,
-                    last_increase_date_time: None,
-                    last_decrease_date_time: None,
-                },
-            );
+        let pt_desc = table_throughput_description(
+            doc.get("provisioned_throughput")
+                .and_then(|b| bson::from_bson(b.clone()).ok()),
+        );
 
         let billing_summary = if billing_mode == BillingMode::PayPerRequest {
             Some(BillingModeSummary {
@@ -1908,7 +1971,7 @@ impl MongoEngine {
             key_schema,
             attribute_definitions,
             table_status,
-            creation_date_time: creation_dt,
+            creation_date_time: Some(creation_dt),
             table_size_bytes,
             item_count,
             table_arn: table_arn_val,
@@ -2116,7 +2179,7 @@ mod deleting_window_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::active_table_filter;
+    use super::{StorageError, active_table_filter};
     use mongodb::bson::doc;
 
     #[test]
@@ -2126,5 +2189,29 @@ mod tests {
         assert_eq!(active.get_str("table_status"), Ok("ACTIVE"));
         assert_eq!(active.get_document("_id"), filter.get_document("_id"));
         assert_eq!(active.len(), 2);
+    }
+
+    /// The `indexes` read of `table_key_info_from_doc`. Through the lookups
+    /// the closed-port engine fails at the `tables` read before it, so this
+    /// test hands the function a catalog document as `create_table` writes
+    /// one, and the index list is then the first read that reaches the driver.
+    #[tokio::test]
+    async fn an_unreachable_deployment_makes_the_index_list_read_transient() {
+        let engine = crate::error_class::engine_on_a_closed_port().await;
+        let table_doc = doc! {
+            "_id": { "account_id": "444455556666", "table_name": "t" },
+            "table_id": "t-id",
+            "table_status": "ACTIVE",
+            "key_schema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "attribute_definitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+        };
+        let err = engine
+            .table_key_info_from_doc(&table_doc, true)
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(err, StorageError::Transient(_)),
+            "the index list read must report an unreachable deployment as Transient, got {err:?}"
+        );
     }
 }

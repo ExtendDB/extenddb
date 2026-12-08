@@ -75,7 +75,7 @@ These mechanisms failed in the following ways:
 - No test started from a catalog that a released binary created, and no test
   compared an upgraded catalog with a fresh one.
 
-v1.0 supports one serving instance per catalog (`README.md:141`). Upgrades
+v1.0 supports one serving instance per catalog (`README.md`, "What ExtendDB is not"). Upgrades
 have to run in place: `destroy` drops the databases with their items, and
 ADR-0003 accepted that only while no deployment depended on a catalog.
 
@@ -351,7 +351,7 @@ that each backend implements, as follows.
   per-table objects also changes the DDL that creates new ones, in the same
   PR, and is breaking. Released bodies are not edited, and the release PR
   pastes the checksum literals. The procedure is in the
-  [catalog migration section of CONTRIBUTING.md](../../CONTRIBUTING.md#adding-a-catalog-migration).
+  [catalog migration section of CONTRIBUTING.md](https://github.com/ExtendDB/extenddb/blob/main/CONTRIBUTING.md#adding-a-catalog-migration).
 - An operator upgrades by stopping the server, backing up the stores the
   backend uses, running `extenddb migrate` to see what is pending (exit 3
   when something is), running `extenddb migrate --yes`, and starting `serve`.
@@ -421,7 +421,7 @@ that each backend implements, as follows.
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

@@ -20,14 +20,14 @@ concurrency:
 
 jobs:
   run-tests:
-    # Dedicated ExtendDB runner group (Ubuntu 24.04, 4 vCPU / 16 GB, capped at
-    # 20 concurrent). ubuntu-latest is an Amazon-wide shared pool where our jobs
-    # waited 10-90 minutes to start (2026-09-29/30); see integration.yml.
-    runs-on: extenddb_ubuntu-2404_4-core
-    timeout-minutes: 15
+    # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
+    # runner group. PR_RUNNER changes the label of pull requests from branches
+    # of this repository. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 20
     strategy:
       matrix:
-        toolchain: [stable, "1.91.1"]
+        toolchain: [stable, "1.94.0"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -115,7 +115,7 @@ jobs:
   # the verify job of release-crates.yml, before the upload, and not on each
   # PR.
   package:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -128,8 +128,9 @@ jobs:
       - run: devtools/check-crate-packages
 
   test:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 15
+    # Every job must be in `needs`: merge-group-fail-fast.yml cancels on any failure.
     needs: [run-tests, package]
     if: always()
     steps:

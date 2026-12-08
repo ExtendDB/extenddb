@@ -7,13 +7,15 @@ use extenddb_core::expression::{Expr, ExpressionMaps};
 use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info};
+use extenddb_storage::util::{sk_column, sk_info};
+
+use super::key_text::{composite_pk_to_text, parse_sk, pk_to_text, refuse_nul_index_keys};
 
 use super::gsi_build::fix_up_stale_write;
-use super::index::{db_error, enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
+use super::index::{enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
 use super::query::check_condition;
 use super::tx_helpers::write_stream_record_in_tx;
-use super::{data_table_name, json_to_item};
+use super::{data_table_name, item_to_json, json_to_item};
 use crate::PostgresEngine;
 
 impl PostgresEngine {
@@ -31,8 +33,7 @@ impl PostgresEngine {
 
         let pk_text = composite_pk_to_text(&item, &key_info.key_schema)?;
 
-        let item_json =
-            serde_json::to_value(&item).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let item_json = item_to_json(&item)?;
 
         // Both index families in one catalog visit (D-4: sync + async split for the
         // secondary indexes).
@@ -73,6 +74,7 @@ impl PostgresEngine {
                 super::index::fresh_attr_defs(&indexes, &key_info.attribute_definitions),
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
+            refuse_nul_index_keys(&item, &indexes)?;
         }
 
         // Read whenever anything can propagate, secondary or vector. Gating this on
@@ -111,10 +113,18 @@ impl PostgresEngine {
                     "SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2 FOR UPDATE"
                 );
 
-                let mut tx = self.data_pool.begin().await.map_err(db_error)?;
+                let mut tx = self
+                    .data_pool
+                    .begin()
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let mut old: Option<(serde_json::Value,)> =
-                    bind_sk_fetch_optional!(&select_sql, pk_text.as_str(), &sk, &mut *tx)?;
+                let mut old: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                    sqlx::AssertSqlSafe(select_sql.as_str()),
+                    pk_text.as_str(),
+                    &sk,
+                    &mut *tx
+                )?;
 
                 let mut attempt: u32 = 0;
                 loop {
@@ -131,7 +141,13 @@ impl PostgresEngine {
                         let update_sql = format!(
                             "UPDATE {ddb_table} SET item_data = $3 WHERE pk = $1 AND {sk_col} = $2"
                         );
-                        bind_sk_execute!(&update_sql, pk_text.as_str(), &sk, &item_json, &mut *tx)?;
+                        bind_sk_execute!(
+                            sqlx::AssertSqlSafe(update_sql),
+                            pk_text.as_str(),
+                            &sk,
+                            &item_json,
+                            &mut *tx
+                        )?;
                         break;
                     }
                     // No existing item: the condition checks against an empty item
@@ -147,8 +163,13 @@ impl PostgresEngine {
                         "INSERT INTO {ddb_table} (pk, {sk_col}, item_data) VALUES ($1, $2, $3) \
                          ON CONFLICT (pk, {sk_col}) DO NOTHING"
                     );
-                    let result =
-                        bind_sk_execute!(&insert_sql, pk_text.as_str(), &sk, &item_json, &mut *tx)?;
+                    let result = bind_sk_execute!(
+                        sqlx::AssertSqlSafe(insert_sql),
+                        pk_text.as_str(),
+                        &sk,
+                        &item_json,
+                        &mut *tx
+                    )?;
                     if result.rows_affected() == 1 {
                         break;
                     }
@@ -161,7 +182,12 @@ impl PostgresEngine {
                     if attempt >= MAX_CREATE_RACE_ATTEMPTS {
                         return Err(create_race_exhausted(attempt));
                     }
-                    old = bind_sk_fetch_optional!(&select_sql, pk_text.as_str(), &sk, &mut *tx)?;
+                    old = bind_sk_fetch_optional!(
+                        sqlx::AssertSqlSafe(select_sql.as_str()),
+                        pk_text.as_str(),
+                        &sk,
+                        &mut *tx
+                    )?;
                 }
 
                 // Sync GSI/LSI update within transaction (D-4).
@@ -239,7 +265,9 @@ impl PostgresEngine {
                     fix_up_stale_write(&mut tx, &self.pool, stamp, key_info, &indexes, &item)
                         .await?;
 
-                tx.commit().await.map_err(db_error)?;
+                tx.commit()
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
 
                 if async_enqueued > 0
                     && let Some(ref q) = self.gsi_queue
@@ -259,7 +287,7 @@ impl PostgresEngine {
                 );
                 super::gsi_build::pause_before_autocommit_statement().await;
                 bind_sk_execute!(
-                    &upsert_sql,
+                    sqlx::AssertSqlSafe(upsert_sql),
                     pk_text.as_str(),
                     &sk,
                     &item_json,
@@ -274,14 +302,20 @@ impl PostgresEngine {
                 let select_sql =
                     format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 FOR UPDATE");
 
-                let mut tx = self.data_pool.begin().await.map_err(db_error)?;
+                let mut tx = self
+                    .data_pool
+                    .begin()
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
 
                 let fetch_old = async |tx: &mut sqlx::PgConnection| {
-                    sqlx::query_as::<_, (serde_json::Value,)>(&select_sql)
-                        .bind(pk_text.as_str())
-                        .fetch_optional(tx)
-                        .await
-                        .map_err(db_error)
+                    sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(
+                        select_sql.as_str(),
+                    ))
+                    .bind(pk_text.as_str())
+                    .fetch_optional(tx)
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))
                 };
                 let mut old: Option<(serde_json::Value,)> = fetch_old(&mut tx).await?;
 
@@ -299,12 +333,12 @@ impl PostgresEngine {
                         // Row exists, condition passed: update in place.
                         let update_sql =
                             format!("UPDATE {ddb_table} SET item_data = $2 WHERE pk = $1");
-                        sqlx::query(&update_sql)
+                        sqlx::query(sqlx::AssertSqlSafe(update_sql))
                             .bind(pk_text.as_str())
                             .bind(&item_json)
                             .execute(&mut *tx)
                             .await
-                            .map_err(db_error)?;
+                            .map_err(|e| StorageError::Internal(e.to_string()))?;
                         break;
                     }
                     let empty = std::collections::BTreeMap::new();
@@ -319,12 +353,12 @@ impl PostgresEngine {
                         "INSERT INTO {ddb_table} (pk, item_data) VALUES ($1, $2) \
                          ON CONFLICT (pk) DO NOTHING"
                     );
-                    let result = sqlx::query(&insert_sql)
+                    let result = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
                         .bind(pk_text.as_str())
                         .bind(&item_json)
                         .execute(&mut *tx)
                         .await
-                        .map_err(db_error)?;
+                        .map_err(|e| StorageError::Internal(e.to_string()))?;
                     if result.rows_affected() == 1 {
                         break;
                     }
@@ -411,7 +445,9 @@ impl PostgresEngine {
                     fix_up_stale_write(&mut tx, &self.pool, stamp, key_info, &indexes, &item)
                         .await?;
 
-                tx.commit().await.map_err(db_error)?;
+                tx.commit()
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
 
                 if async_enqueued > 0
                     && let Some(ref q) = self.gsi_queue
@@ -430,12 +466,12 @@ impl PostgresEngine {
                      ON CONFLICT (pk) DO UPDATE SET item_data = EXCLUDED.item_data"
                 );
                 super::gsi_build::pause_before_autocommit_statement().await;
-                sqlx::query(&upsert_sql)
+                sqlx::query(sqlx::AssertSqlSafe(upsert_sql))
                     .bind(pk_text.as_str())
                     .bind(&item_json)
                     .execute(&self.data_pool)
                     .await
-                    .map_err(db_error)?;
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
                 self.fix_up_autocommit(stamp, key_info, &item).await;
                 Ok(None)
             }
@@ -465,16 +501,20 @@ impl PostgresEngine {
             let sk = parse_sk(sk_value, sk_type)?;
             let sk_col = sk_column(sk_type);
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2");
-            let row: Option<(serde_json::Value,)> =
-                bind_sk_fetch_optional!(&sql, pk_text.as_ref(), &sk, &self.data_pool)?;
+            let row: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                sqlx::AssertSqlSafe(sql),
+                pk_text.as_ref(),
+                &sk,
+                &self.data_pool
+            )?;
             row.map(|(v,)| v)
         } else {
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1");
-            let row: Option<(serde_json::Value,)> = sqlx::query_as(&sql)
+            let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(pk_text.as_ref())
                 .fetch_optional(&self.data_pool)
                 .await
-                .map_err(db_error)?;
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
             row.map(|(v,)| v)
         };
 

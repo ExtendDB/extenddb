@@ -26,8 +26,9 @@ impl SqliteEngine {
         // DeleteTable calls on one table are serialized: the second reads the
         // row the first committed (DELETING, or gone) rather than the ACTIVE
         // row both would otherwise read before either wrote. A DELETING row is
-        // fetched too, so that a DeleteTable of a table already being deleted
-        // can be answered the way the service answers it.
+        // fetched too, so DeleteTable of a table that is already being deleted
+        // is refused as the service refuses it, not answered as a table that
+        // does not exist.
         let _writer = self.write_lock.lock().await;
         let mut tx = self
             .pool
@@ -35,10 +36,10 @@ impl SqliteEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let row: Option<TableRow> = sqlx::query_as(&format!(
+        let row: Option<TableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TABLE_COLUMNS} FROM tables WHERE account_id = ? AND table_name = ? \
              AND table_status IN ('ACTIVE', 'CREATING', 'DELETING')"
-        ))
+        )))
         .bind(account_id)
         .bind(&input.table_name)
         .fetch_optional(&mut *tx)
@@ -47,9 +48,10 @@ impl SqliteEngine {
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if row.table_status == "DELETING" {
-            // The service answers a DeleteTable of a table that is already
-            // being deleted as a table still in use (measured 2026-10-25 and
-            // 2026-10-30), not with the table's description.
+            // Already scheduled for removal by the control-plane worker:
+            // nothing to change. The service answers a DeleteTable of a table
+            // that is already being deleted as a table still in use (measured
+            // 2026-10-25, 2026-10-30 and 2026-11-30).
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
         if row.deletion_protection_enabled {
@@ -79,9 +81,9 @@ impl SqliteEngine {
             }
         }
 
-        let index_rows: Vec<IndexRow> = sqlx::query_as(&format!(
+        let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&mut *tx)
         .await
@@ -200,35 +202,36 @@ impl SqliteEngine {
 }
 
 #[cfg(test)]
-mod deleting_window_tests {
-    use crate::SqliteEngine;
-    use extenddb_core::types::{DeleteTableInput, UpdateTableInput};
-    use extenddb_storage::TableEngine;
+mod tests {
+    use extenddb_core::types::{DeleteTableInput, TimeToLiveStatus, UpdateTableInput};
     use extenddb_storage::error::StorageError;
+    use extenddb_storage::{MetadataEngine, TableEngine};
     use serde_json::json;
 
-    const ACCOUNT: &str = "000000000000";
+    use crate::SqliteEngine;
 
-    /// An engine with one ACTIVE table `t`, whose catalog row is then set to
-    /// DELETING directly: the window a slow data drop would hold open.
-    async fn engine_with_deleting_table() -> SqliteEngine {
-        let engine = SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
+    const ACCOUNT: &str = "000000000000";
+    const CONCURRENT: usize = 10;
+
+    /// An engine holding one ACTIVE table `t` and the given control-plane delay.
+    async fn engine_with_table(delay: &str) -> SqliteEngine {
+        let engine = SqliteEngine::new(":memory:", 2, "us-east-1", 409_600)
             .await
             .expect("engine");
         crate::migrations::apply_for_tests(&engine.pool).await;
-        sqlx::query(
-            "INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0') \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .execute(&engine.pool)
-        .await
-        .expect("delay");
         sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
             .bind(ACCOUNT)
             .execute(&engine.pool)
             .await
             .expect("account");
-        let input: extenddb_core::types::CreateTableInput = serde_json::from_value(json!({
+        // Created ACTIVE at once; the delay under test is set afterwards.
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0')",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("delay");
+        let input = serde_json::from_value(json!({
             "TableName": "t",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
@@ -238,7 +241,19 @@ mod deleting_window_tests {
         engine
             .create_table_impl(ACCOUNT, input, false)
             .await
-            .expect("create table");
+            .expect("create");
+        sqlx::query("UPDATE settings SET value = ? WHERE key = 'control_plane_delay_seconds'")
+            .bind(delay)
+            .execute(&engine.pool)
+            .await
+            .expect("delay");
+        engine
+    }
+
+    /// An engine with one ACTIVE table `t`, whose catalog row is then set to
+    /// DELETING directly: the window a slow data drop would hold open.
+    async fn engine_with_deleting_table() -> SqliteEngine {
+        let engine = engine_with_table("0").await;
         sqlx::query("UPDATE tables SET table_status = 'DELETING' WHERE table_name = 't'")
             .execute(&engine.pool)
             .await
@@ -314,5 +329,133 @@ mod deleting_window_tests {
             matches!(&err, StorageError::TableNotActive(name) if name == "t"),
             "expected TableNotActive(\"t\"), got {err:?}"
         );
+    }
+
+    /// UpdateTimeToLive by the status of `t`'s catalog row, each row on a fresh
+    /// engine. DELETING is admitted beside ACTIVE in both directions, the way
+    /// the service runs its ordinary TTL rules in the window (measured
+    /// 2026-10-25), and the write leaves the status alone. A CREATING table
+    /// keeps `TableNotActive` and a missing one `TableNotFound`, ExtendDB's
+    /// current answers: the service answers `ResourceNotFoundException` for a
+    /// CREATING table (measured 2026-11-20).
+    #[tokio::test]
+    async fn update_ttl_by_table_status() {
+        // (status of `t`, table named, the calls' `enabled` in order, the TTL
+        // description after them or the last call's error)
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static [bool],
+            Result<(TimeToLiveStatus, Option<&'static str>), &'static str>,
+        );
+        let rows: [Row; 4] = [
+            (
+                "DELETING",
+                "t",
+                &[true],
+                Ok((TimeToLiveStatus::Enabled, Some("ttl"))),
+            ),
+            (
+                "DELETING",
+                "t",
+                &[true, false],
+                Ok((TimeToLiveStatus::Disabled, None)),
+            ),
+            ("CREATING", "t", &[true], Err("TableNotActive(\"t\")")),
+            (
+                "DELETING",
+                "absent",
+                &[true],
+                Err("TableNotFound(\"absent\")"),
+            ),
+        ];
+        for (status, table, calls, expected) in rows {
+            let row = format!("{status} {table} {calls:?}");
+            let engine = engine_with_deleting_table().await;
+            sqlx::query("UPDATE tables SET table_status = ? WHERE table_name = 't'")
+                .bind(status)
+                .execute(&engine.pool)
+                .await
+                .expect("set the status");
+            let (last, earlier) = calls.split_last().expect("one call at least");
+            for &enabled in earlier {
+                engine
+                    .update_ttl(ACCOUNT, table, "ttl", enabled)
+                    .await
+                    .unwrap_or_else(|e| panic!("{row}: an earlier call failed: {e:?}"));
+            }
+            let result = engine.update_ttl(ACCOUNT, table, "ttl", *last).await;
+            match expected {
+                Ok(described) => {
+                    result.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                    let desc = engine
+                        .describe_ttl(ACCOUNT, table)
+                        .await
+                        .expect("the TTL description");
+                    assert_eq!(
+                        (desc.time_to_live_status, desc.attribute_name.as_deref()),
+                        described,
+                        "{row}"
+                    );
+                }
+                Err(error) => assert_eq!(format!("{:?}", result.expect_err(&row)), error, "{row}"),
+            }
+            let after: String =
+                sqlx::query_scalar("SELECT table_status FROM tables WHERE table_name = 't'")
+                    .fetch_one(&engine.pool)
+                    .await
+                    .expect("row still present");
+            assert_eq!(after, status, "{row}: the write must not change the status");
+        }
+    }
+
+    /// `CONCURRENT` DeleteTables on `t` at once; each takes the write lock
+    /// before it reads the table.
+    async fn delete_concurrently(
+        engine: &SqliteEngine,
+    ) -> Vec<Result<extenddb_core::types::TableDescription, extenddb_storage::error::StorageError>>
+    {
+        futures::future::join_all((0..CONCURRENT).map(|_| {
+            engine.delete_table(
+                ACCOUNT,
+                DeleteTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+        }))
+        .await
+    }
+
+    /// With a control-plane delay the table goes to DELETING: exactly one
+    /// concurrent DeleteTable succeeds and the rest are refused as in use,
+    /// the split the service and PostgreSQL give.
+    #[tokio::test]
+    async fn concurrent_deletes_of_one_table_let_exactly_one_through() {
+        let engine = engine_with_table("5").await;
+        let results = delete_concurrently(&engine).await;
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok, 1, "{} of {CONCURRENT} succeeded", ok);
+        for r in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(
+                matches!(r, StorageError::TableBeingDeleted(name) if name == "t"),
+                "{r:?}"
+            );
+        }
+    }
+
+    /// With no delay the first DeleteTable removes the table; the rest find
+    /// it gone rather than answering 200 for a delete they did not perform.
+    #[tokio::test]
+    async fn concurrent_immediate_deletes_let_exactly_one_through() {
+        let engine = engine_with_table("0").await;
+        let results = delete_concurrently(&engine).await;
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok, 1, "{} of {CONCURRENT} succeeded", ok);
+        for r in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(
+                matches!(r, extenddb_storage::error::StorageError::TableNotFound(_)),
+                "{r:?}"
+            );
+        }
     }
 }

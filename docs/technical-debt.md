@@ -14,7 +14,7 @@ Last updated: 2026-11-09
 | # | Item | Location | Priority | Origin |
 |---|------|----------|----------|--------|
 | F-1 | `AttributesToGet` (legacy API) not supported | `core/types/batch.rs:27` | Low | P6 |
-| F-2 | `ConsistentRead=false` not routed to read replica | `core/types/item.rs:166` | Low | P5 |
+| F-2 | `ConsistentRead=false` is served the same way as `ConsistentRead=true` on every backend; the PostgreSQL read replica mode that would route it is proposed, not built (REQ-PG-008) | `core/types/item.rs:176` | Low | P5 |
 | F-3 | Import/export: full Ion parser not implemented (JSON subset only) | `engine/import_export.rs:339` | Medium | P24 |
 | F-4 | Import/export: full Ion writer not implemented (JSON subset only) | `engine/import_export.rs:433` | Medium | P24 |
 | F-5 | `PutItem` returns `None` for `Item` field instead of omitting it | `server/lib.rs:235` | Low | P2 |
@@ -80,7 +80,7 @@ Last updated: 2026-11-09
 
 **Current state:** Implemented on PostgreSQL. `extenddb init` creates both databases, records the data connection string in the catalog `settings` table (`PostgresBootstrapper::record_data_connection` in `storage-postgres/src/bootstrapper.rs`, a `Bootstrapper` method of `storage/src/bootstrapper.rs`, called from `app/src/cmd_init.rs`), and initialises the data schema. The runtime reads that setting and opens a second pool (`PostgresEngine::new` in `storage-postgres/src/lib.rs`). Table creation, the GSI queue, the item-write paths, vector index data, and the backup and stream engines all take that pool (`create_table.rs`, `gsi_queue.rs`, `data/put_item.rs`, `data/vector_index.rs`, `backup_engine.rs`, `stream_engine.rs`), and `create_table_impl_inner` (`create_table.rs`) commits catalog metadata before creating data tables. `extenddb destroy` drops both databases (`PostgresBootstrapper::drop_databases` in `storage-postgres/src/bootstrapper.rs`). SQLite co-locates catalog and data by design, which its worker module states (`storage-sqlite/src/workers.rs:11`).
 
-**Residual, which is a note rather than an architectural gap:** the pool selection ends in `_ => pool.clone()`, so a catalog with no `data_database_connection_string` runs both roles on one database and nothing says so. The separation is enforced by `init` rather than by the code path. That is also what the connection formula in `docs/getting-started.md` assumes: it says the collapsed shape is the only one where the two `pool_size` pools become one, and that `extenddb init` does not produce it. Fix, if wanted: warn or refuse when the setting is absent, instead of collapsing silently.
+**Residual, which is a note rather than an architectural gap:** the pool selection ends in `_ => pool.clone()`, so a catalog with no `data_database_connection_string` runs both roles on one database and nothing says so. The separation is enforced by `init` rather than by the code path. That is also what the connection formula in `docs/manuals/11-deployment-guide.md` assumes: it says the collapsed shape is the only one where the two `pool_size` pools become one, and that `extenddb init` does not produce it. Fix, if wanted: warn or refuse when the setting is absent, instead of collapsing silently.
 
 ## Unenforced DynamoDB Limits
 
@@ -92,7 +92,6 @@ See `docs/dynamodb-limits.md` for the full catalog. The following are the highes
 | L-3 | Batch/transaction aggregate request size | 4–16 MB | Low | P42 |
 | L-5 | Shard iterator lifetime | 15 minutes | Medium | P42 |
 | L-6 | Tag count per resource | 50 | Low | P42 |
-| L-7 | Tag key/value length limits | 128/256 chars | Low | P42 |
 | L-8 | LSI item collection size | 10 GB | Low | P42 |
 | L-9 | Provisioned capacity decrease limit | 27/day | Low | P42 |
 
@@ -147,7 +146,7 @@ Resolved (split in P94–P96):
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

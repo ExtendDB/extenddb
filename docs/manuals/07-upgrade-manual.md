@@ -1,8 +1,14 @@
-# Upgrade Manual
+---
+description: "Upgrading an ExtendDB deployment from one version to the next, with the catalog migrations each release requires."
+---
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+# Upgrading
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Current Status
+
+1.1.0 carries the same catalog migrations as 0.1.15 and 1.0.0, 1 to 12, adds no configuration key and writes backups in the format 1.0.0 reads. A catalog that 1.0.0 served is Current under 1.1.0, so a deployment on 1.0.0 stops its servers and starts the 1.1.0 binary with no `migrate` step, and a rollback to 1.0.0 starts the 1.0.0 binary on the same catalog and configuration (see the [Rollback Procedure](#rollback-procedure)). The answers that change are listed under [Behavior Changes by Release](#behavior-changes-by-release) with a `v1.1.0:` heading. Among them, Query refuses a malformed number in `ExpressionAttributeValues` before it looks the table up, and checks the types of its key condition values before it reads any item ([the v1.1.0 entry](#v110-query-checks-its-values-against-the-number-rules-and-the-key-schema)). On PostgreSQL, `extenddb catalog-check --fix` of 1.0.0 drops the data tables of live tables, and the 1.1.0 command does not ([the v1.1.0 entry](#v110-catalog-check-on-postgresql-names-the-data-tables-as-the-server-does-and---fix-keeps-live-tables)). Before upgrading a PostgreSQL deployment, check `PGHOSTADDR` and the `.pgpass` passwords that ExtendDB reads, since 1.1.0 reads them as libpq does ([the v1.1.0 entry](#v110-postgresql-connections-read-pghostaddr-hostaddr-and-pgpass-as-libpq-does-and-a-source-build-needs-rust-1940)). A deployment on 0.1.15 also takes the steps that the next paragraph gives for 1.0.0.
 
 1.0.0 carries the same catalog migrations as 0.1.15, 1 to 12. A catalog that 0.1.15 migrated is Current under 1.0.0, so a deployment on 0.1.15 stops its servers and starts the 1.0.0 binary with no `migrate` step, and a rollback to 0.1.15 starts the 0.1.15 binary on the same catalog and configuration while the deployment has not run `extenddb encryption-key switch`. 1.0.0 also refuses to start on a catalog key that is not 32 bytes in base64 (0.1.15 started on one and failed every signed request), keeps the key in locked memory, and adds an optional KEK file outside the catalog (see [the v1.0.0 entry](#v100-the-catalog-key-is-checked-at-startup-and-kept-in-locked-memory-a-kek-file-is-optional)). On Cassandra, 1.0.0 reads and writes at `LOCAL_QUORUM` where 0.1.15 read many of its rows at `ONE`, so a request fails while fewer than a quorum of its keyspace's replicas are up, which at a replication factor of 2 means one replica down: use a replication factor of 3 before the upgrade (see [the v1.0.0 entry](#v100-cassandra-reads-and-writes-at-local_quorum)). The paragraphs below on catalog migrations 1 to 12, and on a rollback to 0.1.14 or an earlier release, are for a deployment on 0.1.14 or an earlier release. The notes on `[backup.store]` and on backups taken by 0.1.14 and earlier releases apply to every deployment.
 
@@ -15,6 +21,8 @@ Migration 10, `account_metrics`, replaces the catalog's `metrics` table (on Mong
 Migration 11 rewrites the attribute names that a PostgreSQL deployment stores in its catalog, so that a name can hold U+0000. It does not apply to the other backends (see step 4 of the [general upgrade procedure](#general-upgrade-procedure)).
 
 Migration 12, `unique_access_key_ids`, gives the MongoDB `access_keys` collection a unique index on the access key ID (see step 4 of the [general upgrade procedure](#general-upgrade-procedure)); it does not apply on the other backends.
+
+1.2.0 adds migration 13, `escape_control_chars`, which re-encodes the item documents that a PostgreSQL deployment stored before it, so that a document can hold U+0000, and runs only with every server of an earlier release stopped (see v1.2.0: U+0000 in strings on PostgreSQL and MongoDB in [Behavior Changes by Release](#behavior-changes-by-release)). It does not apply on the other backends, where `extenddb migrate --yes` records it as not applicable. A deployment on 0.1.15, 1.0.0 or 1.1.0 runs `extenddb migrate --yes` once for it, on every backend.
 
 Configure `[backup.store]` before the release that stops creating in-catalog backups. The [Backup and Restore manual](14-backup-and-restore.md) covers choosing and securing a store, the recovery figures, the restore drill, catalog-loss recovery and what to do with in-catalog backups. This section says what the upgrade changes. In this release, CreateBackup and RestoreTableFromBackup work as follows:
 
@@ -30,7 +38,7 @@ An S3 store needs `spool_path` set on every backend except file-backed SQLite, w
 
 Migration 8 adds the `restore_progress` table to the PostgreSQL data database. Run `extenddb migrate --yes` before you start the new binary. If you restore the PostgreSQL data database from a dump taken before migration 8, run `extenddb migrate --yes` again. That dump has no data table for the target of a store-backed restore that was running. The reconciler marks such a restore `FAILED` and removes its target, so run the restore again.
 
-If a store-backed restore whose server stopped has no recorded progress, the reconciler starts it again from its first data file. It marks the restore `FAILED` as `target_not_empty` only when the target holds more items than the backup. To restore that backup again, run `extenddb backup remove-target --account <account> <table>`. It removes the target and its record (see the admin guide's [`[backup.store]`](05-admin-guide.md#backupstore) section). `backup remove-target` writes the catalog, so on SQLite stop the server for it, as for `purge`.
+If a store-backed restore whose server stopped has no recorded progress, the reconciler starts it again from its first data file. It marks the restore `FAILED` as `target_not_empty` only when the target holds more items than the backup. To restore that backup again, run `extenddb backup remove-target --account <account> <table>`. It removes the target and its record (see the admin guide's [backup store section](05-admin-guide.md#backup-store-and-the-extenddb-backup-commands)). `backup remove-target` writes the catalog, so on SQLite stop the server for it, as for `purge`.
 
 A rollback to 0.1.14 or an earlier release restores the catalog from the pre-upgrade backup (see [Migration 6](#migration-6-the-backup-catalog-index)), so a store-backed restore in flight loses its job record. A binary of those releases resumes no restore. Quiesce restores before a downgrade.
 
@@ -46,6 +54,8 @@ More than one server on one catalog is not supported in this release. Instances 
 A backup that 0.1.14 or an earlier release took can restore without its global and local secondary indexes: a SQLite backup taken by 0.1.14 records only the table's key schema and attribute definitions, and its restore creates the table with its items and no index. Take a new backup of each table after upgrading to 0.1.15 or later, and keep the earlier backups for their items only. `extenddb backup migrate-legacy` refuses these backups on their ids, which have the 13-digit shape that 0.1.14 and earlier releases issued, so a restore and a new backup is also their way into the store.
 
 The [general upgrade procedure](#general-upgrade-procedure) gives the sequence. The [version history](#version-history) records the catalog versions of 0.1.14 and earlier and what those binaries print, and [Behavior Changes by Release](#behavior-changes-by-release) what each release changes in behavior.
+
+This page covers a server built from source ([General Upgrade Procedure](#general-upgrade-procedure)) and a deployment running the published container images ([Upgrading a container deployment](#upgrading-a-container-deployment)). For installing either, see [Install from source](../install-from-source.md), [Docker Compose with PostgreSQL](../local-dev-docker-compose.md) and [Development image](../dev-image.md).
 
 ## How Catalog Upgrades Work
 
@@ -76,7 +86,7 @@ Exit status 6 means the migration lock, or a running server, was still held when
 
 `verify` also checks the connection to the data database. When that check fails, `verify` exits 1 on a Behind catalog instead of 3, because `migrate --yes` cannot apply the pending migrations while the data database cannot be reached. It still exits 4 or 5 for the statuses that need a person.
 
-A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 12 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, is not convergent: the repair skips it and prints a line that says so (see the v0.1.14 notes below).
+A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 13 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, migration 11, which rewrites stored attribute names on PostgreSQL, and migration 13, which re-encodes stored strings on PostgreSQL, are not convergent: the repair skips them and prints a line for each that says so (see the v0.1.14 notes below).
 
 ### Migration 6: the backup catalog index
 
@@ -88,17 +98,19 @@ A rollback to 0.1.14 or an earlier release needs two things: the catalog restore
 
 ### The switch to a KEK file: rollback
 
-A deployment that moved its stored secrets under a key-encryption key (KEK) file with `extenddb encryption-key switch` (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section) has no `encryption_key` row in its catalog: the switch deleted it, and the catalog holds the data encryption key wrapped under the KEK in the `encryption_key_ring` row instead. The change adds no catalog migration, and a deployment that keeps the catalog key needs no `migrate --yes` run for it. A previous binary started on a switched catalog refuses with `MissingEncryptionKey`. On PostgreSQL it stops before that, because the switch also encrypted the `data_database_connection_string` row: the 0.1.15 server exits 1 with `the catalog's data_database_connection_string row is not a PostgreSQL URL`. To run the previous binary again, restore a catalog copy taken before the switch, which holds the catalog key; every catalog write since that copy is lost, and on Cassandra this manual has no tested rollback. Also delete `[auth.encryption]` and any `EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` override from the configuration: the previous binary refuses an unknown field in `[auth]`, as it refuses `[backup]` above. The locked key store and the signing-key cache change no stored byte, so they need no rollback step.
+A deployment that moved its stored secrets under a key-encryption key (KEK) file with `extenddb encryption-key switch` (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section) has no `encryption_key` row in its catalog: the switch deleted it, and the catalog holds the data encryption key wrapped under the KEK in the `encryption_key_ring` row instead. The change adds no catalog migration, and a deployment that keeps the catalog key needs no `migrate --yes` run for it. A binary of 0.1.15 or an earlier release started on a switched catalog refuses with `MissingEncryptionKey`. On PostgreSQL it stops before that, because the switch also encrypted the `data_database_connection_string` row: the 0.1.15 server exits 1 with `the catalog's data_database_connection_string row is not a PostgreSQL URL`. To run such a binary again, restore a catalog copy taken before the switch, which holds the catalog key; every catalog write since that copy is lost, and on Cassandra this manual has no tested rollback. Also delete `[auth.encryption]` and any `EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` override from the configuration: that binary refuses an unknown field in `[auth]`, as it refuses `[backup]` above. The locked key store and the signing-key cache change no stored byte, so they need no rollback step.
 
-A SQLite dev image of a previous release started on a switched catalog writes a new `encryption_key` row into it and serves with that key, so every request signed with a credential under the DEK fails with HTTP 500. A server of this release then refuses to start on that catalog, and `extenddb encryption-key switch --key-file <path> --accept-catalog-key --yes`, run with a configuration that does not set `key_file`, re-encrypts the secrets under the DEK and deletes the row.
+1.0.0 and later releases serve a switched catalog with the same `[auth.encryption]` section, so a rollback from 1.1.0 to 1.0.0 needs none of these steps.
+
+A SQLite dev image of 0.1.15 or an earlier release started on a switched catalog writes a new `encryption_key` row into it and serves with that key, so every request signed with a credential under the DEK fails with HTTP 500. A server of this release then refuses to start on that catalog, and `extenddb encryption-key switch --key-file <path> --accept-catalog-key --yes`, run with a configuration that does not set `key_file`, re-encrypts the secrets under the DEK and deletes the row.
 
 ## Writing a New Migration
 
-Writing a catalog migration is contributor work. The procedure, with a worked example and the tests to run on each backend, is in the [catalog migration section](../../CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` in the repository root. `extenddb migrate --list` prints the migrations the binary carries, with each one's kind on its backend.
+Writing a catalog migration is contributor work. The procedure, with a worked example and the tests to run on each backend, is in the [catalog migration section](https://github.com/ExtendDB/extenddb/blob/main/CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` in the repository root. `extenddb migrate --list` prints the migrations the binary carries, with each one's kind on its backend.
 
 ## General Upgrade Procedure
 
-For releases that include catalog changes. An upgrade from 0.1.14 or an earlier release to 1.0.0 takes every step. From 0.1.15, step 4's `migrate` prints `Up to date` and exits 0, and `migrate --yes` changes nothing. Before step 1, check the catalog key as [the v1.0.0 entry](#v100-the-catalog-key-is-checked-at-startup-and-kept-in-locked-memory-a-kek-file-is-optional) describes: `migrate` and `verify` do not check it, and `serve` refuses one that is not 32 bytes. On Cassandra, before step 1, raise each keyspace with a replication factor below 3 as [Keyspace replication](../cassandra-setup.md#keyspace-replication) describes ([v1.0.0](#v100-cassandra-reads-and-writes-at-local_quorum) reads and writes at `LOCAL_QUORUM`). The names below in angle brackets are the ones chosen at `extenddb init`: `<catalog-db>` and `<data-db>` (`--catalog-db`, `--data-db`; defaults `extenddb_catalog` and `extenddb`) and `<owner>`, the application role (`--extenddb-user`, default `extenddb`). `<admin>` is the PostgreSQL role `init` connected as (`--pg-user`).
+For releases that include catalog changes. An upgrade from 0.1.14 or an earlier release to 1.1.0 takes every step. From 0.1.15 or 1.0.0, step 4's `migrate` prints `Up to date` and exits 0, and `migrate --yes` changes nothing. From 0.1.15 or an earlier release, before step 1, check the catalog key as [the v1.0.0 entry](#v100-the-catalog-key-is-checked-at-startup-and-kept-in-locked-memory-a-kek-file-is-optional) describes: `migrate` and `verify` do not check it, and `serve` refuses one that is not 32 bytes. On Cassandra, from 0.1.15 or an earlier release, before step 1, raise each keyspace with a replication factor below 3 as [Keyspace replication](../cassandra-setup.md#keyspace-replication) describes ([v1.0.0](#v100-cassandra-reads-and-writes-at-local_quorum) reads and writes at `LOCAL_QUORUM`). From 1.0.0 neither check is needed: 1.0.0 already refuses such a key and reads and writes at `LOCAL_QUORUM`. On PostgreSQL, from any release, before step 1, make the checks that [the v1.1.0 entry](#v110-postgresql-connections-read-pghostaddr-hostaddr-and-pgpass-as-libpq-does-and-a-source-build-needs-rust-1940) lists under **Before upgrading**. The names below in angle brackets are the ones chosen at `extenddb init`: `<catalog-db>` and `<data-db>` (`--catalog-db`, `--data-db`; defaults `extenddb_catalog` and `extenddb`) and `<owner>`, the application role (`--extenddb-user`, default `extenddb`). `<admin>` is the PostgreSQL role `init` connected as (`--pg-user`).
 
 1. **Stop the server**
 
@@ -202,6 +214,8 @@ On PostgreSQL `migrate --yes` can also print:
 
 On PostgreSQL one `--lock-timeout` bounds every wait of a run together: the wait for another migrator's lock, the wait for running servers, and the wait for an earlier migrator's statements. Each wait gets the time the earlier ones left, and its line prints the seconds left. With `--lock-timeout 0` a run makes one attempt at each: it exits 6 at once when another migrator or a running server holds its key, or when an earlier migrator's statement is still running.
 
+Exit 3 for a pending preview is the behaviour of a binary built from this tree. The published tags up to `0.1.14` print `Error: --yes is required to apply migrations. Pending: ...` and exit 1 instead; see [Upgrading a container deployment](#upgrading-a-container-deployment).
+
 5. **Verify**
 
 ```bash
@@ -218,9 +232,204 @@ extenddb serve --config extenddb.toml
 
 SQLite deployments follow the same sequence, backing up the database files as [SQLite](#sqlite) describes. MongoDB deployments track their own catalog version, and a release states whether it changes; the Behavior Changes section below still applies to them.
 
+## Upgrading a container deployment
+
+The published images carry the same binary as a source build, so the catalog rules above apply unchanged: `migrate` must run once per deployment before the new server starts, and an older binary refuses a newer catalog. What differs is where `migrate` runs and how the version is chosen: the version is the image tag, and the repository's Compose files run `migrate` for you in the `extenddb-bootstrap` service. That service runs the preview first (`extenddb migrate --config ...`, which takes no lock) and runs `migrate --yes` only when the preview exits 3, so an `up` on a current catalog exits 0 without taking the migration lock. A preview that exits with another status ends the service with that status, and the server does not start.
+
+Published tags are listed on Docker Hub for [`extenddb/extenddb-postgres`](https://hub.docker.com/r/extenddb/extenddb-postgres/tags), [`extenddb/extenddb-dev`](https://hub.docker.com/r/extenddb/extenddb-dev/tags) and [`extenddb/extenddb-mongodb`](https://hub.docker.com/r/extenddb/extenddb-mongodb/tags). `docker run --rm <image> version` prints the catalog version an image expects. The newest published tag, `1.0.0`, reports `catalog migration 12` and the name of its backend. `0.1.15` and `1.0.0` carry the migration ledger this page describes, with migrations 1 to 12. `0.1.14`, the last tag before the ledger, reports `catalog 0.0.3 (postgres)`, `catalog 0.0.3 (sqlite)` and `catalog 0.0.2 (mongodb)`. The PostgreSQL tags `0.1.5` to `0.1.10` report `catalog 0.0.2 (postgres)`, and every `extenddb-dev` tag up to `0.1.14` reports `catalog 0.0.3 (sqlite)`. The commands and output below were run on the PostgreSQL stack upgraded from `0.1.14` (catalog 0.0.3) to `1.0.0` (catalog migration 12), so they show a volume initialised before the migration ledger being migrated. <!-- version-literal-ok: names the measured tags -->
+
+### Docker Compose (PostgreSQL)
+
+This is the stack started as described in [Docker Compose with PostgreSQL](../local-dev-docker-compose.md): the repository's `docker-compose.yml`, run from the directory that holds it, with the image chosen by `EXTENDDB_IMAGE`. The catalog lives in the `postgres` container's `postgres-data` volume; the config file and TLS material live in the `extenddb-state` volume. Neither volume is touched by changing the image tag, so an upgrade keeps the tables, items, users and access keys.
+
+Every `docker compose` command below needs the same `EXTENDDB_IMAGE` the stack was started with, until the step that changes it. Setting it on each command works; so does putting `EXTENDDB_IMAGE=extenddb/extenddb-postgres:0.1.14` in a `.env` file beside the Compose file, which Compose reads on every command, in which case the upgrade is one edit to that file.
+
+1. **Back up the catalog and data databases.** `pg_dump` runs inside the `postgres` container; the PostgreSQL superuser is `PG_ADMIN_USER` (default `postgres`) and the database names are the Compose defaults.
+
+```bash
+docker compose exec -T postgres pg_dump -U postgres extenddb_catalog > catalog_backup_$(date +%Y%m%d).sql
+docker compose exec -T postgres pg_dump -U postgres extenddb > data_backup_$(date +%Y%m%d).sql
+```
+
+A catalog at 0.0.3 holding one table dumped to 780 non-empty lines; the dump's `settings` rows include `catalog_version\t0.0.3`, which is how to check what a dump holds.
+
+2. **Change the tag, pull, and start.** Compose compares the image of every service against the running containers, recreates `extenddb-volume-init`, `extenddb-bootstrap` and `extenddb` from the new image (which stops the server), runs the two bootstrap services to completion and starts the server. The server is stopped before `extenddb-bootstrap` starts, so `migrate` runs with no server on the catalog.
+
+```bash
+export EXTENDDB_IMAGE=extenddb/extenddb-postgres:1.0.0
+docker compose pull extenddb
+docker compose up -d
+```
+
+```
+ Container extenddb-postgres-dev-postgres-1  Running
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Recreate
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Recreated
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Recreate
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Recreated
+ Container extenddb-postgres-dev-extenddb-1  Recreate
+ Container extenddb-postgres-dev-extenddb-1  Recreated
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Started
+ Container extenddb-postgres-dev-postgres-1  Healthy
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Exited
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Started
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Exited
+ Container extenddb-postgres-dev-extenddb-1  Started
+```
+
+Compose also prints `Starting` and `Waiting` lines, left out above.
+
+3. **Read the bootstrap log.** `extenddb-bootstrap` finds the config file written by the first start in `/var/lib/extenddb/extenddb.toml`, runs the preview `extenddb migrate --config /var/lib/extenddb/extenddb.toml`, and when that exits 3 runs `extenddb migrate --config /var/lib/extenddb/extenddb.toml --yes --pg-user $PG_ADMIN_USER`, with `EXTENDDB_PG_PASSWORD` taken from `PG_ADMIN_PASSWORD`. On a first start, when the file does not exist, the same service runs `extenddb init` instead.
+
+```bash
+docker compose logs extenddb-bootstrap
+```
+
+```
+bootstrap: existing config detected; running migrations
+=== extenddb migrate ===
+Config:           /var/lib/extenddb/extenddb.toml
+Catalog:          postgresql://extenddb_app:***@postgres:5432/extenddb_catalog (postgres)
+
+Stop every server that uses this catalog before applying: a server of a release before 0.1.15 is not detected while it runs.
+The catalog has no migration ledger (a release before 0.1.15 created it); this binary carries migrations 1 to 12.
+Pending:
+  1 baseline (catalog, breaking): create the catalog schema, or bring a released catalog to it
+  1 baseline (data, breaking): create the catalog schema, or bring a released catalog to it
+  ...
+  12 unique_access_key_ids (catalog, additive): make every access key ID unique, which the MongoDB catalog did not enforce
+Migration 2 rewrites no stored policy.
+
+Nothing was changed; back up both PostgreSQL databases, the catalog database extenddb_catalog and the data database extenddb, then run again with --yes to apply (exit status 3: migrations pending).
+=== extenddb migrate ===
+Config:           /var/lib/extenddb/extenddb.toml
+Catalog:          postgresql://extenddb_app:***@postgres:5432/extenddb_catalog (postgres)
+
+--- Taking the migration lock (waiting up to 60 s for a server or another migration)...
+  Applied 1 baseline in extenddb_catalog
+  Applied 1 baseline in extenddb
+  Applied 2 resource_tag_condition_keys in extenddb_catalog
+  ...
+  Applied 11 attribute_name_escape in extenddb
+  Recorded 12 unique_access_key_ids in extenddb_catalog as not applicable
+
+=== extenddb migrate complete ===
+Catalog: no ledger -> migration 12
+```
+
+The log is shortened to its first and last migration lines. On a volume whose catalog already matches the new image, the preview prints `Up to date: the catalog is at migration 12, the latest this binary carries. No migrations needed.` and the service exits 0 without running `migrate --yes`. The `pgvector` notice described under [Catalog 0.0.3](#catalog-003) appears in this log on the Compose stack, because the `postgres` image carries no `vector` extension.
+
+4. **Check the server.** `docker compose ps -a` shows `extenddb-bootstrap` as `Exited (0)` and `extenddb` as `(healthy)` after 10 to 20 seconds, both on the new image. The first lines of the server's log after the banner name the version and catalog it started with:
+
+```bash
+docker compose logs extenddb
+```
+
+```
+extenddb 1.0.0 (catalog migration 12) starting on 0.0.0.0:18443
+  storage: postgres (postgresql://extenddb_app:***@postgres:5432/extenddb_catalog)
+  backup store: none ([backup.store] is absent); CreateBackup writes in-catalog backups
+```
+
+A table created and an item written under `0.1.14` were listed and read back unchanged through the `1.0.0` server with the same access key; `select value from settings where key = 'catalog_version'` on the catalog database returned `12`, the catalog database's `extenddb_migrations` ledger listed migrations 1 to 12 and the data database's ledger 1, 4, 7, 8 and 11. The `schema_history` table of the older release keeps its three rows and is not read.
+
+#### Running migrate as a one-off step
+
+To see or apply the migration separately from starting the server, stop the server and run the bootstrap service on its own. It runs the preview and then, when the preview exits 3, the same `migrate --yes`, and exits with the exit status of `migrate`; `--rm` removes the one-off container.
+
+```bash
+docker compose stop extenddb
+EXTENDDB_IMAGE=extenddb/extenddb-postgres:1.0.0 docker compose run --rm extenddb-bootstrap
+echo $?
+```
+
+On a catalog at 0.0.3 this printed the plan, applied migrations 1 to 12, printed `Catalog: no ledger -> migration 12` and exited 0. To preview without applying, override the entrypoint and leave `--yes` off; a pending migration prints the plan and exits 3:
+
+```bash
+EXTENDDB_IMAGE=extenddb/extenddb-postgres:1.0.0 docker compose run --rm --entrypoint extenddb \
+  extenddb-bootstrap migrate --config /var/lib/extenddb/extenddb.toml --pg-user postgres
+```
+
+```
+Nothing was changed; back up both PostgreSQL databases, the catalog database extenddb_catalog and the data database extenddb, then run again with --yes to apply (exit status 3: migrations pending).
+```
+
+The Compose files of this release upgrade to `0.1.15` or later only. The `migrate` of a tag up to `0.1.14` exits 1 on a pending catalog, so with such a tag as the target the bootstrap service exits 1 and the server is not started. On a catalog that tag is already at, its preview exits 0 (`Everything is up to date (catalog version 0.0.3). No migrations needed.`) and the stack starts.
+
+`docker compose run --rm extenddb-bootstrap` does not stop a running server first: run while the `1.0.0` server was up on a current catalog, it printed `Up to date: the catalog is at migration 12, the latest this binary carries. No migrations needed.` and exited 0. Stop the server before a run that applies a migration, as step 1 of the general procedure does and as `docker compose up -d` does. After the one-off run, `docker compose up -d` recreates the server from the new image; its own `extenddb-bootstrap` run then reports nothing pending.
+
+#### What a downgrade shows
+
+Pointing `EXTENDDB_IMAGE` at the older tag and running `docker compose up -d` fails at the Compose level. The older image's `extenddb-bootstrap` runs its preview against the newer catalog, reads `Current version: 12`, and exits 1; the catalog is not changed. Compose stops there: `docker compose up -d` prints `service "extenddb-bootstrap" didn't complete successfully: exit 1` and exits 1, `docker compose ps -a` shows `extenddb-bootstrap` as `Exited (1)` and `extenddb` as `Created` on the older image, the server never starts, and the port answers nothing. The refusal is in the bootstrap's log, shown without its table key and resource-tag check lines:
+
+```bash
+docker compose logs extenddb-bootstrap
+```
+
+```
+bootstrap: existing config detected; running migrations
+=== extenddb migrate ===
+Config:           /var/lib/extenddb/extenddb.toml
+
+--- Loading defaults from /var/lib/extenddb/extenddb.toml
+--- Checking current catalog version...
+  Current version: 12
+--- Checking data migrations...
+  Data migrations up to date.
+Error: --yes is required to apply migrations. Pending: catalog 12 -> 0.0.3; record the resource-tag migration marker.
+```
+
+Setting `EXTENDDB_IMAGE` back to the newer tag and running `docker compose up -d` brought the server back with its data: the table and item written under `0.1.14` were listed and read back. To run the older version on the data written before the upgrade, follow [Rollback Procedure](#rollback-procedure) against the `postgres` container (`docker compose exec -T postgres psql -U postgres -d postgres -c ...` and `docker compose exec -T postgres psql -U postgres -d extenddb_catalog < catalog_backup_YYYYMMDD.sql`), then start the older image.
+
+### Docker Compose (MongoDB)
+
+`docker-compose.mongodb.yml` has the same `extenddb-bootstrap` service; its image variable is `EXTENDDB_MONGODB_IMAGE` and its `migrate` takes no admin flags. The upgrade is the same three commands with `-f docker-compose.mongodb.yml` and the MongoDB variable. Upgrading from `extenddb/extenddb-mongodb:0.1.14` to `1.0.0` applied migrations 1 to 12 in the bootstrap log (`Catalog: no ledger -> migration 12`; on MongoDB migrations 3, 4, 7, 8, 9 and 11 are recorded as not applicable) and the server started with `extenddb 1.0.0 (catalog migration 12) starting on 0.0.0.0:18443`. The table and item written under `0.1.14` were still there, but the access key created under `0.1.14` answered `UnrecognizedClientException` through the `1.0.0` server, and `manage list-accounts` listed no account. The account document that `init` writes on MongoDB has no `account_id` field, which this release's credential lookup and account listing read ([#643](https://github.com/ExtendDB/extenddb/issues/643)). Until that is fixed, set the field on the account documents after the upgrade, then check `manage list-accounts`:
+
+```bash
+docker compose -f docker-compose.mongodb.yml exec -T mongodb mongosh --quiet extenddb_catalog \
+  --eval 'db.accounts.find({account_id: {$exists: false}}).forEach(a => db.accounts.updateOne({_id: a._id}, {$set: {account_id: a._id}}))'
+```
+
+With the field set, `manage list-accounts` listed the account and the same `0.1.14` access key listed and read the table through the `1.0.0` server. A key that the server refused less than 5 seconds earlier stays refused until that time passes (`[auth.cache] negative_ttl_seconds`). The MongoDB container's notes are in [docker/README-mongodb.md](https://github.com/ExtendDB/extenddb/blob/main/docker/README-mongodb.md).
+
+### The development image
+
+`extenddb/extenddb-dev` (see [Development image](../dev-image.md)) has no bootstrap service and no config file: `serve` creates the SQLite database in `/var/lib/extenddb` on first start and opens it on later starts. Upgrading is replacing the container with one from the new tag on the same volume. With `docker run`:
+
+```bash
+docker pull extenddb/extenddb-dev:1.0.0
+docker rm -f <container>
+docker run -d -p 127.0.0.1:18080:18080 -v extenddb:/var/lib/extenddb extenddb/extenddb-dev:1.0.0
+```
+
+With the repository's `docker-compose.dev.yml`, where the image is `EXTENDDB_DEV_IMAGE`:
+
+```bash
+EXTENDDB_DEV_IMAGE=extenddb/extenddb-dev:1.0.0 docker compose -f docker-compose.dev.yml pull extenddb-dev
+EXTENDDB_DEV_IMAGE=extenddb/extenddb-dev:1.0.0 docker compose -f docker-compose.dev.yml up -d extenddb-dev
+```
+
+Both were run from `0.1.14` to `1.0.0`, with a table and an item written on the first version. The second start copies the database file aside (to `extenddb.sqlite.pre-migration-<from>-to-<to>-<time>` beside it), applies the pending catalog migrations, and logs the new version, the existing file and the backup store it defaults beside the file; the table was listed and the item read back afterwards, with the seeded key pair (the `DEVELOPER MODE` line is left out):
+
+```
+extenddb 1.0.0 (catalog migration 12) starting on 0.0.0.0:18080
+  storage: sqlite (/var/lib/extenddb/extenddb.sqlite)
+  backup store: filesystem /var/lib/extenddb/backups (the default beside the database file)
+--- Copying the database (319488 bytes) to /var/lib/extenddb/extenddb.sqlite.pre-migration-legacy-to-12-20261125T121450Z...
+--- Copied the database in 0.0 s
+```
+
+To see what a new tag will apply before you start it, run its preview against the volume; it reads `EXTENDDB__STORAGE__SQLITE__PATH` from the image and needs no config file:
+
+```bash
+docker run --rm -v extenddb:/var/lib/extenddb extenddb/extenddb-dev:1.0.0 migrate
+```
+
+It exits 3 and lists the pending migrations, or exits 0 when the volume is current (`Up to date: the catalog is at migration 12, the latest this binary carries. No migrations needed.`). To roll back, stop the container, remove `extenddb.sqlite-wal` and `extenddb.sqlite-shm`, put the copied file back in place of `extenddb.sqlite`, and start the older tag: run this way, the `0.1.14` image started on the volume and listed the table written before the upgrade.
+
 ## Rollback Procedure
 
-The upgrade is not reversible in place when it applies a breaking migration, and every migration in this release is breaking (see [The Catalog Status](#the-catalog-status)). An upgrade from 0.1.15 to 1.0.0 applies no migration: to roll it back, stop the 1.0.0 server and start the 0.1.15 binary, with any `[auth.encryption]` section deleted from the configuration. After `extenddb encryption-key switch`, the 0.1.15 binary refuses the catalog: see [The switch to a KEK file: rollback](#the-switch-to-a-kek-file-rollback). A Cassandra keyspace whose replication factor was raised for 1.0.0 can keep it under 0.1.15. If an upgrade fails or must be undone (PostgreSQL; for SQLite see [SQLite](#sqlite) below):
+The upgrade is not reversible in place when it applies a breaking migration, and every migration in this release is breaking (see [The Catalog Status](#the-catalog-status)). An upgrade from 1.0.0 to 1.1.0 applies no migration and adds no configuration key: to roll it back, stop the 1.1.0 servers and start the 1.0.0 binary on the same catalog and configuration, with `[auth.encryption]` and a switched catalog included. 1.1.0 writes items, catalog rows, access keys, stream records, metrics rows and store-backed backups in the formats 1.0.0 reads. After the rollback, each change under a `v1.1.0:` heading goes back to the 1.0.0 answer, with one addition: a `ClientRequestToken` that 1.1.0 stored for a `TransactWriteItems` or `ExecuteTransaction` request with `ReturnConsumedCapacity` `TOTAL` or `INDEXES`, or `ReturnItemCollectionMetrics` `SIZE`, answers `IdempotentParameterMismatchException` to every retry under 1.0.0 while the backend keeps the token: 10 minutes on PostgreSQL, SQLite and MongoDB, with no expiry on Cassandra ([the v1.1.0 entry](#v110-a-clientrequesttoken-retry-compares-returnconsumedcapacity-and-returnitemcollectionmetrics)). The `catalog-check --fix` of 1.0.0 drops live tables on PostgreSQL, so do not run it. An upgrade from 0.1.15 to 1.0.0 or 1.1.0 applies no migration either: to roll it back, stop the server and start the 0.1.15 binary, with any `[auth.encryption]` section deleted from the configuration. After `extenddb encryption-key switch`, the 0.1.15 binary refuses the catalog: see [The switch to a KEK file: rollback](#the-switch-to-a-kek-file-rollback). A Cassandra keyspace whose replication factor was raised for 1.0.0 can keep it under 0.1.15. If an upgrade fails or must be undone (PostgreSQL; for SQLite see [SQLite](#sqlite) below):
 
 1. Stop the server
 2. Restore both databases from the backups into new databases, connected as `<admin>` to the `postgres` database, with the upgraded databases renamed aside rather than dropped:
@@ -387,6 +596,210 @@ The first release, so all 0.0.2 deployments were fresh installs.
 Catalog upgrades change the schema; behavior changes alter how the running server
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
+The notes for the next release are in `docs/manuals/upgrade-notes/` and move
+into this section when the release is made.
+
+### v1.1.0: latency `segments` are summed into time buckets
+
+**What changed** (#398). The latency `segments` that `/metrics` and the console's `/console/metrics-data` return come from time buckets per account and operation. 1.0.0 kept one record per request for 24 hours. Each operation's count and means are still exact over the requests that the window covers. Four things change:
+
+- A window of `W` seconds returns at least the last `W` seconds and at most one bucket width more: up to 1 second more for `LastMinute` and `Last5Minutes`, and up to 60 seconds more for `LastHour` and `LastDay`. 1.0.0 cut each window exactly `W` seconds before the query.
+- `AllTime` returns the same as `LastDay`. 1.0.0 returned every record it held, 24 hours to 24 hours and 5 minutes of requests.
+- The operations are sorted by name. 1.0.0 returned them in no fixed order.
+- The segment memory is bounded: at most 111,488 bytes of buckets for each operation of each account that sent it in the last day, about 4.46 MB for an account that sends all 40 operations every second. 1.0.0 kept about 250 bytes for each request that reached dispatch in the last 24 hours, so the per-request sizing rule that the deployment guide's [Process Memory](11-deployment-guide.md#process-memory) section gives for 1.0.0 and earlier releases stops applying after the upgrade.
+
+**Who is affected.** Tools that read the `segments` of `/metrics` or of `/console/metrics-data`, and operators who size the server's memory for the segment records. No catalog migration or configuration change is required.
+
+### v1.1.0: `GetShardIterator` takes `AT_TIMESTAMP` and checks its parameters as DynamoDB Streams does
+
+**What changed** (#468). `GetShardIterator` accepts the `AT_TIMESTAMP` iterator type with a `Timestamp` on every backend; 1.0.0 answered `SerializationException` for it. [Differences from DynamoDB](../differences-from-dynamodb.md#streams) describes it. The checks it comes with change the answers to requests that 1.0.0 also served:
+
+- `AFTER_SEQUENCE_NUMBER` without a `SequenceNumber` answers `One or more parameter values were invalid: SequenceNumber cannot be null`, where 1.0.0 answered `SequenceNumber is required for AFTER_SEQUENCE_NUMBER iterator type`.
+- `TRIM_HORIZON` or `LATEST` with a `SequenceNumber` answers `One or more parameter values were invalid: SequenceNumber should not be passed for this iterator type` once the shard is found. Each type other than `AT_TIMESTAMP` answers `One or more parameter values were invalid: Timestamp should not be passed for this iterator type` for a `Timestamp`. 1.0.0 ignored both members there.
+- An absent, null or empty `StreamArn` answers `Invalid StreamArn`. A missing or unknown `ShardIteratorType`, a short `SequenceNumber`, and a missing or short `ShardId` answer one `ValidationException` that names every violated constraint after `N validation errors detected`. 1.0.0 answered a missing member or an unknown type with `SerializationException` and serde's text, and a short `ShardId` before a short `SequenceNumber`, alone.
+- A body that does not deserialize gets `SerializationException` with the prefix `Start of structure or map found where not expected: `, as on the other operations. A `SequenceNumber` or `Timestamp` of the wrong JSON type gets DynamoDB's text, such as `NUMBER_VALUE cannot be converted to String`.
+
+**Who is affected.** A stream consumer that sends these parameters or matches the earlier text. No catalog migration is required.
+
+### v1.1.0: on MongoDB, an unreachable deployment answers 503 to item requests
+
+**What changed** (#486). On MongoDB, a data-plane request such as GetItem, PutItem, Query or BatchGetItem reads the table's key schema from the catalog before it runs, and the server's authorization path reads it too. When that read cannot reach the deployment, the request answers 503 `ServiceUnavailable` with `Service is temporarily unavailable`, as on PostgreSQL. 1.0.0 answered 500 `InternalServerError`. The read cannot reach the deployment when server selection times out, the connection fails or a name lookup gets no answer, or when the server answers a code in the driver's retryable-read set. Only this read changes. The server keeps a caller's access key and a table's key schema for 60 seconds. A request whose access key the server must read again fails at authentication, and one that finds the key schema kept fails at the item read. Both answer 500 as before. UpdateTable also still answers 500 (#1451).
+
+**Who is affected.** Clients, alarms and dashboards that read the status of answers from a MongoDB deployment during an outage. No catalog migration or configuration change is required. The other backends are not affected.
+
+### v1.1.0: SQLite keeps stream records for the full 24 hours
+
+**What changed** (#503). On SQLite, the hourly stream retention sweep deletes the records created more than 24 hours before it runs. It compares each record's creation time, stored as text with three fraction digits, with a cutoff written in the same form. 1.0.0 dropped the trailing zeros of the cutoff's fraction. When two fraction digits or fewer were left, the sweep also deleted the records created at or after the cutoff in the same hundredth, tenth or second, up to 9, 99 or 999 ms before their 24 hours ended. The 1.0.0 cutoff kept the clock's digits below the millisecond, so a fraction that short was rare. GetRecords now returns a record at least until its 24 hours end. PostgreSQL, MongoDB and Cassandra are not affected.
+
+**Who is affected.** SQLite stream consumers that read records near the end of their 24 hours. No catalog migration is required.
+
+### v1.1.0: a `ClientRequestToken` retry compares `ReturnConsumedCapacity` and `ReturnItemCollectionMetrics`
+
+**What changed** (#526). `TransactWriteItems` decides whether a request with a known `ClientRequestToken` is a replay. It compares a fingerprint of the request with the fingerprint stored for the token. Before this release the fingerprint covered `TransactItems` only. It now also covers `ReturnConsumedCapacity` when the value is `TOTAL` or `INDEXES`, and `ReturnItemCollectionMetrics` when the value is `SIZE`. A retry that keeps the token and the items but changes either field now answers `IdempotentParameterMismatchException`, as Amazon DynamoDB does (measured 2026-10-24). Earlier releases served it as a replay. The mismatch message of `TransactWriteItems` is now the service's, `Specified idempotent token was used with different request parameters within the idempotency window`, which `ExecuteTransaction` already sent. Earlier releases sent `The request uses the same client token as a previous, but different, request.` A request with neither field, or with both set to `NONE`, has the same fingerprint as in earlier releases. An `ExecuteTransaction` write uses the same fingerprint with the request's `ReturnConsumedCapacity`, and the service answers its retries the same way (measured 2026-11-10).
+
+**Who is affected.** Clients that retry a `TransactWriteItems` or `ExecuteTransaction` request with the same token across an upgrade or a downgrade. The change affects requests that set `ReturnConsumedCapacity` to `TOTAL` or `INDEXES`, or `ReturnItemCollectionMetrics` to `SIZE`. 0.1.15 and 1.0.0 serve `ExecuteTransaction` with the earlier fingerprint. A token that either release stored for an `ExecuteTransaction` write therefore gets the same answers as one stored for a `TransactWriteItems` request.
+
+**Impact.** After an upgrade, a token that the earlier release stored for such a request answers `IdempotentParameterMismatchException` to an identical retry. The server replays a retry without the field. After a downgrade, a token that this release stored for such a request answers `IdempotentParameterMismatchException` to every retry. This includes an identical retry and a retry without the field. A token for a request with neither field, or with both set to `NONE`, replays in both directions. On PostgreSQL, MongoDB and Cassandra nothing stops servers of both releases from sharing one database during a rolling upgrade (see the deployment guide's [Multi-Instance Considerations](11-deployment-guide.md#multi-instance-considerations)). A retry that reaches a server of the other release then gets the same answers. On SQLite, run the two releases one after the other. On Linux and macOS a second server refuses to start while another process holds the lock on `<database>.lock`. On Windows the server takes no lock (#642). PostgreSQL, SQLite and MongoDB keep a token for 10 minutes. On those backends every token that the release you upgrade or downgrade from stored expires at most 10 minutes after its last server stops. The Cassandra backend does not expire tokens, so there a later retry with such a token gets these answers at any time. No catalog migration is required.
+
+### v1.1.0: `Query` checks its values against the number rules and the key schema
+
+**What changed** (#544). `Query` checks the values of `ExpressionAttributeValues` before it looks the table up, and checks its key condition values against the key schema of the table or index it reads, as DynamoDB does. On every backend:
+
+- An `N` value that is not a number answers `ValidationException` `The parameter cannot be converted to a numeric value: <value>`, or the overflow, underflow or 38-digit text. The check reads every value of the map, `NS` members and values inside `L` and `M` included, whether the key condition, the `FilterExpression` or nothing reads it. 1.0.0 did not check them: `{"N": "bob"}` as the partition key value on an `S` key answered `One or more parameter values were invalid: Condition parameter type does not match schema type`, on a table that does not exist it answered `ResourceNotFoundException`, and in the filter alone the request succeeded. The [v0.1.15 entry](#v0115-numbers-and-table-names-are-checked-as-dynamodb-checks-them-and-expression-depth-is-limited) says that Query inputs are not checked. From 1.1.0 they are; Scan inputs still are not.
+- These checks run in DynamoDB's order, before the table lookup: `Limit`, `ReturnConsumedCapacity`, the mix of expression and non-expression parameters, `ExpressionAttributeNames`, the numbers, then `Select`. So `Limit` 0 on a table that does not exist answers `1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1`, where 1.0.0 answered `ResourceNotFoundException`.
+- The server runs the same checks before the IAM decision. A caller under a `dynamodb:LeadingKeys` condition that sends `{"N": "bob"}` as the key value gets the numeric `ValidationException`, where 1.0.0 answered `AccessDeniedException` or the schema type text.
+- A value that is null, or holds no known type descriptor or more than one, answers `ExpressionAttributeValues contains invalid value: <reason> for key <placeholder>`. `{"X": "1"}` answers `ExpressionAttributeValues contains invalid value: Supplied AttributeValue is empty, must contain exactly one of the supported datatypes for key :z`, where 1.0.0 answered `SerializationException`.
+- On a single-attribute key schema, a key condition value of the wrong type gets the schema type text after the missing key, `FilterExpression`, `ProjectionExpression`, unused value and `Select` checks, and before the `ExclusiveStartKey` check. `sk = :s` with `:s` set to `{"N": "5"}` and no partition key condition answers `Query condition missed key schema element: pk`, where 1.0.0 answered the schema type text.
+- `begins_with` in a `KeyConditionExpression` on a single-attribute key schema is refused by the type of its value. A value of a type other than `S` or `B`, such as `N`, `BOOL`, `NULL`, a set, a list or a map, answers `Invalid KeyConditionExpression: Incorrect operand type for operator or function; operator or function: begins_with, operand type: <type>` on a sort key of any type. An `S` or `B` value on a sort key of another type answers the schema type text, as in 1.0.0. 1.0.0 answered the `operand type: N` text only for an `N` value on an `N` sort key, and the schema type text for every other value whose type was not the sort key's. On a multi-attribute key schema and in legacy `KeyConditions`, the value's type is checked against the sort key first, so the answers are those of 1.0.0.
+
+**Who is affected.** A client that sends a malformed number in a Query, or a `begins_with` value that is not `S` or `B`, or that matches the earlier text. A malformed number now gets `ValidationException` before the table lookup, and a key value of the wrong type gets it after the lookup, in the order the bullets above give. A Query can no longer name such a number in its key condition, so an item that an earlier release stored under a partition key holding one can now be read only by Scan. No catalog migration is required.
+
+### v1.1.0: an unknown expression character, Scan values without a filter, and two error bodies answer as on DynamoDB
+
+**What changed.** On every backend:
+
+- A character outside the expression grammar, such as `é`, `$` or `@`, answers `Syntax error; token: "<character>", near: "<window>"` with DynamoDB's window (#567). The window runs from the start of the token before the character to the end of the token after it, or from the start or to the end of the expression when there is no such token: `#v = ééé` answers `token: "é", near: "= éé"`. 1.0.0 answered five bytes on each side of the character in conditions and filters, and the character with the character after it in key condition, update and projection expressions. 1.1.0 also drops U+0000 from the token and the window, as DynamoDB does: `#v = \u0000x` answers `token: "", near: "= x"`. This covers `ConditionExpression`, `FilterExpression`, `KeyConditionExpression`, `UpdateExpression` and `ProjectionExpression`. The status, 400, and the `ValidationException` code do not change.
+- A Scan with `ExpressionAttributeValues` and no `FilterExpression` answers `ExpressionAttributeValues can only be specified when using expressions`, where 1.0.0 added `: FilterExpression is null` (#765). Query already answered the shorter text.
+- `TransactionCanceledException` and `IdempotentParameterMismatchException` carry their message under `Message`, the key DynamoDB sends for them, where 1.0.0 sent `message` (#774). Every other error keeps `message`. botocore reads either key. A client that reads the raw body of these two errors finds the text under `Message`.
+
+**Who is affected.** A client that matches these texts, or that reads `message` from the raw body of the two errors. No catalog migration is required.
+
+### v1.1.0: `begins_with` on a string sort key returns the keys that continue with U+10FFFF
+
+**What changed** (#588). A Query key condition `begins_with(sk, :p)` on a string sort key, of a table or an index, returns every key that starts with `:p`, as DynamoDB does. 1.0.0 read it on PostgreSQL, SQLite and Cassandra as the range from `:p` up to `:p` followed by U+10FFFF, so it left out each key that continues the prefix with U+10FFFF, such as `:p` followed by U+10FFFF and `b`. The upper bound is now the prefix with its trailing U+10FFFF characters dropped and its last character replaced by the next Unicode scalar value (U+E000 after U+D7FF). A prefix made only of U+10FFFF characters has no upper bound. MongoDB already computed the bound this way and does not change.
+
+**Who is affected.** A table or index whose string sort keys hold U+10FFFF after a queried prefix. Such a Query now returns those items, so its `Count` and its pages can differ from 1.0.0. No catalog migration is required.
+
+### v1.1.0: UpdateExpression `ADD` on a nested path creates no missing map
+
+**What changed** (#596). An `ADD` on a nested path, such as `ADD #z.#a :one`, needs every element above the leaf to exist with the type the next element needs: a map for a name, a list for an index. This is what DynamoDB requires. 1.0.0 created each missing map on the way: on an item without `z` it stored `z: {a: 1}`, and on a key that held no item it created the item with that map. Now such an update answers `ValidationException` `The document path provided in the update expression is invalid for update` and writes nothing, the request's other actions included, and on a missing key it creates no item. In TransactWriteItems the Update is cancelled with a `ValidationError` reason that carries the same text. An index past the end of a list above the leaf gets the same text, where 1.0.0 answered `The provided expression refers to an attribute that does not exist in the item`. A failing `ConditionExpression` is still reported first. The change applies on every backend.
+
+**Who is affected.** A client that relied on `ADD` to create a nested map. Create the parent map first, for example with `SET #z = :emptyMap` in an earlier request, as on DynamoDB. No catalog migration is required.
+
+### v1.1.0: `catalog-check` on PostgreSQL names the data tables as the server does, and `--fix` keeps live tables
+
+**What changed** (#690). `extenddb catalog-check` compares the data database's `_ddb_` relations with the relations that the catalog's table, index and vector index rows name, for rows in every status. It computes those names from the catalog ids, with the functions the server uses. 1.0.0 expected names built from the account and table names, which the server does not use. So it reported every live data table as orphaned and names that do not exist as missing, and `--fix` dropped the data tables of live tables: GetItem then answered `ResourceNotFoundException` while DescribeTable still reported the table `ACTIVE`. The 1.0.0 troubleshooting guide said not to run `--fix` for this reason. Now `--fix` waits up to 30 s for the index changes in flight, reads the catalog again, and drops only relations that no row names, each in its own transaction with a 1 s lock wait. It prints `Dropped`, `Already gone`, `Kept` with the reason, or `FAILED` with the error for each one. The command no longer prints `Connected to data database.`, and prints `Compared data relations with the catalog.` after the comparison. Each line under `Checking for missing data tables` now names the relation and, in parentheses, the table, index or vector index it belongs to, such as `table 123456789012/orders`. As in 1.0.0, a catalog switched to a KEK file needs the configuration that sets `key_file`: the command reads the KEK as `verify` does, to open the encrypted connection string row. The command still refuses to run while it finds the server's PID file. [Data tables without a catalog row](../troubleshooting.md#data-tables-without-a-catalog-row-postgresql-separate-data-database) in the troubleshooting guide describes the check.
+
+**Who is affected.** PostgreSQL operators who run `catalog-check`, and scripts that read its output. Run the 1.1.0 binary's `catalog-check`. Do not run `catalog-check --fix` of 1.0.0 or an earlier release, also after a rollback to 1.0.0. The other backends are not affected. No catalog migration is required.
+
+### v1.1.0: UpdateTable refuses `TableClass` beside a stream change and answers an index `Update` beside one as DynamoDB does
+
+**What changed** (#963). An UpdateTable that carries `StreamSpecification` answers the changes beside it as DynamoDB does (measured 2026-11-11). On every backend:
+
+- `TableClass` beside a stream change answers `One or more parameter values were invalid: TableClass modification must be the only operation in the request`, before the table is read. 1.0.0 applied both changes, and answered `ResourceNotFoundException` for a table that does not exist.
+- A `GlobalSecondaryIndexUpdates` `Update` beside a stream change no longer answers `One or more parameter values were invalid: You cannot create or delete index while changing stream status`. An `Update` that carries `WarmThroughput` answers `One or more parameter values were invalid: WarmThroughput must be the only operation in the request`. Any other `Update` gets the stream state check first, `Table has no stream to disable: TableName: <table>` or `Table already has an enabled stream: TableName: <table>`, as in 1.0.0, and then the answer it gets without the stream change, such as `UpdateGlobalSecondaryIndex is not yet supported`. A `Create` or `Delete` still answers the index sentence.
+
+On SQLite, a second disable of a table's stream answers `Table has no stream to disable: TableName: <table>` and writes nothing. 1.0.0 gave the same answer but stored the request's `OnDemandThroughput` and `TableClass`.
+
+**Who is affected.** Clients that send `TableClass` or an index `Update` in the same UpdateTable as `StreamSpecification`. Send each in its own request, as DynamoDB requires. No catalog migration is required.
+
+### v1.1.0: `ExecuteStatement` reads `Limit` from any JSON number
+
+**What changed** (#1144). `ExecuteStatement` reads `Limit` as DynamoDB does: from a JSON number, with its fraction truncated toward zero and a value outside the int32 range saturated. 1.0.0 read it only from a JSON integer, and ran a statement with `1.0`, `1.5` or `"2"` as if it had no `Limit`. Now `1.0` and `1.5` read as 1. `0.5` reads as 0 and answers `1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1`. A string, a boolean, an object or an array answers `SerializationException`, for example `STRING_VALUE cannot be converted to Integer`, before the constraint checks. This applies to every statement, so an `INSERT`, `UPDATE` or `DELETE` with a `Limit` of `"2"` or `0.5`, which 1.0.0 ran, is now refused. A null `Limit` still reads as no `Limit`, and a `BatchExecuteStatement` or `ExecuteTransaction` statement object with such a `Limit` still runs. The change applies on every backend.
+
+**Who is affected.** A client that sends `Limit` as a string or as a number with a fraction. No catalog migration is required.
+
+### v1.1.0: PostgreSQL connections read `PGHOSTADDR`, `hostaddr=` and `.pgpass` as libpq does, and a source build needs Rust 1.94.0
+
+**What changed** (#1166). ExtendDB moves from sqlx 0.8.6 to 0.9.1, so the SQLite builds bundle SQLite 3.54.1 in place of 3.46.0. RUSTSEC-2026-0459 covers SQLite before 3.54.0. Five things change:
+
+- A build from source needs Rust 1.94.0 or later. 1.0.0 needed 1.91.1.
+- When the environment of the ExtendDB process sets `PGHOSTADDR` to an IP address, every PostgreSQL TCP connection goes to that address. This holds also when the connection string names a host. 1.0.0 read `PGHOSTADDR` only when the connection string named no host, and then used it as the host name.
+- A connection string with `hostaddr=` connects to that address and keeps its host name for TLS. 1.0.0 used the address as the host. One connection differs: the migration runner opens an admin connection to create the pgvector extension. That connection goes to the host name. When the string names no host, it goes to the host in `PGHOST`, or to the default host (#1165).
+- ExtendDB reads a password in `.pgpass` with libpq's escapes. A `.pgpass` password that contains `\` now reaches the server as another password. Write a literal backslash in `.pgpass` as `\\`.
+- The text of an error that PostgreSQL returns now ends with ` at line <n>` in the ExtendDB log and in command output. `<n>` is a line in the PostgreSQL source code. 1.0.0 showed the text without it.
+
+**Before upgrading** a PostgreSQL deployment, check that the environment of the ExtendDB process does not set `PGHOSTADDR`, unless every connection is to go to that address. Check that no `.pgpass` entry that ExtendDB reads has a `\` in its password. Check any log alert that matches the whole text of a PostgreSQL error. SQLite deployments get SQLite 3.54.1. MongoDB and Cassandra deployments see only the Rust version change, and only in a build from source. The upgrade needs no catalog migration and no configuration change.
+
+### v1.1.0: Cassandra `destroy` and the workers use only the deployment's own keyspaces
+
+**What changed** (#1173). On Cassandra:
+
+- `extenddb destroy` drops only the catalog keyspace, `<prefix>_catalog`, and the account keyspaces, `<prefix>_account_` followed by a 12-digit account id. It prints the name of each other keyspace that starts with `<prefix>_` and leaves it in place. 1.0.0 dropped every keyspace whose name starts with `<prefix>_`, so `destroy` of the deployment `extenddb` also dropped the keyspaces of a deployment named `extenddb_test` and keyspaces made by hand. `destroy` now returns after the nodes agree on the schema, and returns an error when they do not within its wait ([Connection Details](../cassandra-setup.md#connection-details) in the Cassandra setup guide).
+- The GSI, transaction recovery and TTL workers list account keyspaces by the same rule. 1.0.0 listed every keyspace that starts with `<prefix>_account_`, which also matches the keyspaces of a deployment whose prefix is `<prefix>_account`.
+- `keyspace_prefix` in `[storage.cassandra]`, the prefix in a connection string and `init --keyspace-prefix` are lower-cased. Cassandra stores a keyspace name written without quotes in lower case, so with a prefix such as `Acme` the code of 1.0.0 that compares names with the cluster's keyspaces matched none of them.
+- `init` refuses a prefix of more than 27 characters before it creates the role or any keyspace, since a longer prefix makes the account keyspace name longer than Cassandra's limit of 48 characters. `destroy` still accepts such a prefix.
+
+**Who is affected.** A Cassandra cluster that holds more than one deployment, or keyspaces of its own that start with the prefix. Keyspace names do not change, so no catalog migration and no configuration change is required. Write the prefix in lower case so that a rollback to 1.0.0 reads it the same way. PostgreSQL, SQLite and MongoDB are not affected.
+
+### v1.1.0: on PostgreSQL, a refused or failed backup maintenance command releases its lock
+
+**What changed** (#1194). On PostgreSQL, `extenddb backup sync`, `purge`, `migrate-legacy` and `remove-target` take the backup maintenance claim under an advisory lock, on a database session of their own. When the take was refused because the previous holder's claim row was younger than `stale_job_after_secs`, or when it failed after it took the lock, 1.0.0 ended the session without releasing the lock. PostgreSQL frees the lock when the session's server process exits, which can come after the close returns. A CreateBackup or RestoreTableFromBackup in that interval found the lock held and answered `LimitExceededException` `A backup maintenance command holds this catalog's maintenance claim; backup and restore jobs are refused until it finishes`. 1.1.0 releases the lock before it closes the session. SQLite, MongoDB and Cassandra are not affected.
+
+**Who is affected.** Clients that send CreateBackup or RestoreTableFromBackup to a PostgreSQL deployment at the moment such a command is refused or fails while it takes the claim. A command that took the claim released the lock when it finished in 1.0.0 too. While the claim row is younger than the server's `stale_job_after_secs`, these requests get the same answer from the row, so the change shows after a failed take, or when the command ran with a larger `stale_job_after_secs` than the server's. No catalog migration is required.
+
+### v1.1.0: a request with no `Authorization` header answers `MissingAuthenticationTokenException`
+
+**What changed** (#1290). A request with no `Authorization` header answers HTTP 400 with the type `MissingAuthenticationTokenException` and the message `Request is missing Authentication Token`, as DynamoDB does (measured 2026-11-21 in us-east-1). 1.0.0 sent the type `MissingAuthenticationToken` and the message `Missing Authentication Token`. The status does not change.
+
+**Who is affected.** A client, a test or an alarm that matches the earlier type or message. No catalog migration or configuration change is required.
+
+### v1.1.0: `init` takes an empty admin variable as unset on every backend
+
+**What changed.** `extenddb init` takes an empty `EXTENDDB_ADMIN_USER` or `EXTENDDB_ADMIN_PASSWORD` as unset on every backend: it names the admin `admin`, or generates a password. On MongoDB, 1.0.0 took the empty string as the name or the password. On Cassandra, 1.0.0 took an empty password, and an empty name stopped `init` with an error. On Cassandra, `init` with `EXTENDDB_ADMIN_PASSWORD` set and `EXTENDDB_ADMIN_USER` not set no longer prints the supplied password (#1339).
+
+**Who is affected.** MongoDB and Cassandra catalogs that `init` of an earlier release created with an empty `EXTENDDB_ADMIN_PASSWORD` or an empty `EXTENDDB_ADMIN_USER`, and Cassandra catalogs that it created with only `EXTENDDB_ADMIN_PASSWORD` set.
+
+- An empty `EXTENDDB_ADMIN_PASSWORD` gave the admin an empty password. Log in with an empty `EXTENDDB_PASSWORD` and give the admin a password: `EXTENDDB_PASSWORD= extenddb manage --user <name> change-admin-password --admin-name <name> --new-password <password>`.
+- On MongoDB, an empty `EXTENDDB_ADMIN_USER` gave the admin an empty name, and `list-admins` shows it as `"admin_name": ""`. That admin logs in with `--user ''`, and `change-admin-password --admin-name ''` changes its password. `delete-admin --admin-name ''` fails with `HTTP 404`. To delete the admin, first create another one: `extenddb manage --user '' create-admin --admin-name <name> --admin-password <password>`. Then delete the document of the admin with the empty name in `mongosh`: `db.getSiblingDB("extenddb_catalog").admin_users.deleteOne({_id: ""})`.
+- On Cassandra, `init` with an empty `EXTENDDB_ADMIN_USER` stopped with `Error: Create admin user: Internal error: Database error` and wrote no admin, because Cassandra refuses an empty key. Run the same `init` command with this release. It finishes the catalog and creates the admin `admin`.
+
+The output of a Cassandra `init` from an earlier release with only `EXTENDDB_ADMIN_PASSWORD` set holds that password, so change it if that output was kept. No catalog migration is required.
+
+### v1.1.0: a `ClientRequestToken` is any 1 to 36 characters
+
+**What changed** (#1375). `TransactWriteItems` and `ExecuteTransaction` take a `ClientRequestToken` of 1 to 36 characters of any kind, as DynamoDB does (measured 2026-11-23). 1.0.0 measured the token in bytes and refused every character outside `[a-zA-Z0-9-]`. On every backend:
+
+- A token that holds `_`, a space, a control character, U+0000, a backslash or a character outside ASCII, such as 36 `é`, now passes and replays as any other token does. 1.0.0 refused it with `1 validation error detected: Value at 'clientRequestToken' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9-]+`, or with the length text when it held more than 36 bytes. `ExecuteTransaction` refused it with the same texts once it found the statements' tables.
+- `TransactWriteItems` names the member `ClientRequestToken` in its refusals, and answers an empty token with `1 validation error detected: Value at 'ClientRequestToken' failed to satisfy constraint: Member must have length greater than or equal to 1`. 1.0.0 named `clientRequestToken` and answered an empty token with the `less than or equal to 36` text. `ExecuteTransaction` keeps its own texts for an empty token and one of more than 36 characters.
+
+**Who is affected.** Clients that send a token outside `[a-zA-Z0-9-]` or match these texts. A token of `[a-zA-Z0-9-]` is stored as before, so the tokens that 1.0.0 stored still replay after the upgrade. A retry that reaches a 1.0.0 server, after a rollback or during a rolling upgrade, with a token that only 1.1.0 accepts gets the 1.0.0 refusal. No catalog migration is required.
+
+### v1.1.0: SearchVectors serves the extended `SearchConditionExpression` grammar
+
+**What changed** (#1449). A `SearchConditionExpression` takes the comparators `<>`, `<`, `<=`, `>` and `>=`, `BETWEEN`, `IN`, `OR`, `NOT`, parentheses, `attribute_exists` and `attribute_not_exists`, and more than one condition on an attribute, up to 50 conditions. DynamoDB accepts this grammar on the accounts and regions measured (us-east-1, eu-north-1, ap-southeast-2), although its API reference documents only `=`. Earlier releases accepted only an AND of equalities, at most 19, and refused the other forms with `ValidationException`. A Number in a condition on an inline filter attribute now compares as the nearest binary64 value of each side, as on DynamoDB, so `9007199254740992` and `9007199254740993` are equal. The equality on a Number HASH attribute still compares exactly, as on DynamoDB: with an item whose HASH attribute and inline filter attribute are both `9007199254740992`, the HASH equality with `9007199254740993` returns no item, and the inline filter equality with `9007199254740993` returns it. Earlier releases compared every Number in the condition exactly.
+
+The `search_inequality_filters` runtime setting selects the accounts that get the grammar: `all`, `off`, or a comma-separated list of 12-digit account IDs. An absent or empty value is every account. With `off`, or for an account the list does not name, a search condition is an AND of equalities, compared as in earlier releases. A server reads the setting only for a search whose answer depends on the grammar, and at most once a second, so a change applies within about a second without a restart. A search depends on the grammar when one grammar refuses its condition and the other accepts it or refuses it with another message, or when both accept it and would give the backend different searches. An AND of equalities on String and Binary attributes, at most 19 and written as earlier releases accepted them, never reads it. Other ANDs of equalities do: one on a Number inline filter attribute, one in parentheses such as `(Country = :c) AND Cat = :s`, one with the value first such as `:s = Cat`, one with an attribute twice, and one of 20 or more conditions. Earlier releases refused all of these but the first, and an account the setting leaves out gets those refusals. When a read fails or does not end within two seconds, the server uses the value of its last read that answered; before any read has answered, such a search answers `ServiceUnavailable` (HTTP 503), which the AWS SDKs retry. A malformed value in the catalog, which the CLI and the management API refuse to write, is logged once per change and enables no account. The [admin guide](05-admin-guide.md) lists the setting.
+
+For an account that gets the grammar, these requests that earlier releases served are now refused, as DynamoDB refuses them (measured 2026-11-25 in eu-north-1, each request twice):
+
+- A condition on an inline filter attribute whose name has a character outside `[A-Za-z0-9_]`, or starts with a digit or `_`, written without `ExpressionAttributeNames`: `Country = :c AND cat-x = :a` answers `Invalid SearchConditionExpression: Syntax error; token: "-", near: "cat-x"`, and `Catégorie`, `_cat` and `9lives` get the same kind of error. Through `ExpressionAttributeNames` the same names are served.
+- Whitespace other than space, tab, CR and LF between tokens: a form feed, a vertical tab, U+00A0 or U+2003 answers a syntax error.
+- A condition longer than 4096 bytes answers `Invalid SearchConditionExpression: Expression size has exceeded the maximum allowed size;`.
+
+**Who is affected.** A client that sent one of the new forms got `ValidationException` and now gets the items the condition selects. A client whose condition compares Numbers on an inline filter attribute that differ only after the 15th significant digit can get other items. A client that sent one of the refused forms above gets `ValidationException`. To keep the earlier grammar, run `extenddb settings --config extenddb.toml set search_inequality_filters off` after the upgrade; under `off` the requests above are served as before, and a search that depends on the grammar still reads the setting, so before any read has answered it can answer `ServiceUnavailable`. A build without the `search-inequality-filters` Cargo feature reads no setting. MongoDB and Cassandra refuse SearchVectors, as before, now ahead of the IAM decision (see below). No catalog migration is required.
+
+### v1.1.0: SearchVectors refuses a malformed `ExpressionAttributeNames` map
+
+**What changed** (#1449). SearchVectors refuses an `ExpressionAttributeNames` key that is not `#` followed by letters, digits and underscores, such as `n` or `##n`, with `ValidationException` `ExpressionAttributeNames contains invalid key: Syntax error; key: "n"`. It also refuses an empty map, a key longer than 255 bytes and an empty attribute name, with the messages GetItem gives. SearchVectors also refuses an empty key, an `ExpressionAttributeValues` key longer than 255 bytes (`ExpressionAttributeValues contains invalid key: The expression attribute map contains a key that is too long;`, where earlier releases served a search with two 2102-byte keys), an attribute name of 65536 bytes or more, an empty `ExpressionAttributeValues` map or a malformed key in it, either map without an expression that reads it, and a name that no expression uses. An empty attribute name or a name of 65536 bytes or more answers ahead of a bad key. These checks run after the `IndexName`, `SearchVector` and `TopK` checks and ahead of the table lookup. DynamoDB answers SearchVectors with the same messages in the same order. It answered an `IndexName` of two characters, an empty `SearchVector` and a `TopK` of 0 ahead of a bad key (measured 2026-11-21), and an empty or a too large attribute name ahead of a bad key (measured 2026-11-24). Earlier releases served such requests: a search with `ProjectionExpression` `#n` and the key `n` or `##n` returned the attribute the key named. `dynamodb:Attributes` did not hold that attribute, so a `Deny` on it did not refuse the search.
+
+Under `off`, for an account the setting leaves out, and in a build without the `search-inequality-filters` Cargo feature, a name written only inside parentheses in the `SearchConditionExpression` counts as unused. `Country = :c AND (#k) = :s` with `#k` naming `Cat` answers `Value provided in ExpressionAttributeNames unused in expressions: keys: {#k}`, where earlier releases answered `SearchConditionExpression must not contain any attributes that is not in SearchSchema. Invalid attribute: (#k)`. `(#h) = :c AND (Cat) = :s` with `#h` naming the HASH attribute answers the same message for `#h`, where earlier releases answered `SearchConditionExpression must have all HASH attributes in configured SearchSchema`. Both answers are `ValidationException`. With the extended grammar both searches return the items they select, as on DynamoDB (measured 2026-11-25 in eu-north-1, each request twice).
+
+**Who is affected.** A client that sends SearchVectors with such a map gets `ValidationException`, as it does on the other operations that take the map. No catalog migration is required.
+
+### v1.1.0: SearchVectors sets no `dynamodb:Attributes` value and checks its request before the policy
+
+**What changed** (#1449). A `SearchVectors` request carries no `dynamodb:Attributes` value, whatever its `ProjectionExpression` and `SearchConditionExpression` name, as on DynamoDB. Earlier releases put the attributes in `ProjectionExpression` in the key. SearchVectors also makes the checks that need no table, of the request body, `IndexName`, `SearchVector`, `TopK`, the expression maps, `ProjectionExpression` and `SearchConditionExpression`, before the IAM decision, as DynamoDB does. A table name outside the pattern `[a-zA-Z0-9_.-]+` answers first, and no length check applies to the table name. Earlier releases made the IAM decision first. Under every setting, a build without the feature included, a malformed `ProjectionExpression` now answers ahead of a missing table, a missing index and a `SearchVector` of the wrong dimension, as on DynamoDB (measured 2026-11-25 in eu-north-1, each request twice): `ProjectionExpression` `id,,Cat` on a missing table answers `Invalid ProjectionExpression` where earlier releases answered `ResourceNotFoundException`, `#nope` with no such name and `IndexName` `nope` answers that the name is not defined where they answered `The table does not have the specified index: nope`, and the reserved word `bucket` with a 2-element vector on a 4-dimension index answers `Attribute name is a reserved keyword; reserved keyword: bucket` where they answered `Input search vector dimension 2 does not match vector index dimension 4`. On a backend without vector search (MongoDB, Cassandra, and PostgreSQL without pgvector), the refusal `SearchVectors is not supported by this storage backend` also comes before the IAM decision.
+
+**Who is affected.** A deployment with a policy that gates `SearchVectors` on `dynamodb:Attributes`. A `Deny` on an attribute no longer refuses a search that projects it, and a `Deny` gated on `Null` `true` refuses every search, a projected one included. DynamoDB answers both the same way (measured 2026-11-21). An `Allow` gated on `ForAllValues` now grants every search its `Action` covers, because the key is absent. A bare negated operator over the key, such as `StringNotEquals` `{"dynamodb:Attributes": "x"}`, now matches every search, as IAM matches one on an absent key: a `Deny` gated on it refuses every search, a projected one included, and an `Allow` gated on it grants every search its `Action` covers. Earlier releases matched it on no search. This answer follows from the two measurements above and was not sent to DynamoDB under such a policy. A caller that a policy denies and that sends a request failing one of the checks gets `ValidationException` where it got `AccessDeniedException`, and on a backend without vector search a denied caller gets that refusal where it got `AccessDeniedException`. No catalog migration is required.
+
+### v1.1.0: the `memfd_secret` key store falls back to locked pages where 1.0.0 died with a bus error
+
+**What changed** (#1522). On Linux kernels with upstream commit 97d34aa65c29 ("mm/secretmem: properly account locked pages"), `memfd_secret` pages count per user against the memlock limit, and `CAP_IPC_LOCK` does not lift it. Linux 7.3 has the commit, and stable and distribution kernels carry it as a backport. When the key stores of one user's processes together exceed the limit, the kernel refuses a page. 1.0.0 wrote to that page and died with SIGBUS before its startup line: exit status 135, or `status=7/BUS` under systemd. 1.1.0 fills the store with reads from `/dev/zero`. On a refused page it uses locked pages (`mlock`), as on a kernel without `memfd_secret`. The server then starts with `key_store=locked pages` when the process's own limit covers its store. Otherwise it refuses to start with `key_file` set and warns without it, as [The locked key store cannot be locked](../troubleshooting.md#the-locked-key-store-cannot-be-locked) describes. `memfd_secret` also needs `/dev/zero` readable at startup, and without it the store uses locked pages.
+
+**Who is affected.** Linux deployments on such a kernel where several ExtendDB processes run as one uid on one host, containers of one uid without a user namespace included. To keep `memfd_secret`, set each process's memlock limit to at least the sum of that user's stores ([Memory locking](05-admin-guide.md#memory-locking)). No catalog migration or configuration change is required.
+
+### v1.1.0: a role session's policy, tags and issue time are read by its access key
+
+**What changed** (#1523). A request signed with a role session's credentials is authorized with the session policy, the session tags and the issue time (`aws:TokenIssueTime`) of the session whose access key signed it. Earlier releases read them by account, role and session name. AssumeRole stores a new session for every call, so once a session name had been used more than once, which session's data a request read could depend on row order.
+
+**Who is affected.** A deployment where a role has been assumed more than once under one session name, and a SQLite, PostgreSQL or MongoDB deployment that read a role session's data from the store for a request authenticated just before the session expired: there the read compared the session's expiry again, a moment after authentication had, and on PostgreSQL with the database's clock in place of the server's. No catalog migration or configuration change is required.
+
+### v1.1.0: `[storage.cassandra]` refuses unknown keys; every key has an environment form
+
+**What changed.** `[storage.cassandra]` refuses a key the struct does not have, as every other section already did. A hand-edited key such as `replication_factr` or `pasword`, or a variable such as `EXTENDDB__STORAGE__CASSANDRA__KEYSPACE`, started v1.0.0 with the default in force; `serve`, `verify`, `migrate` and `init` now stop with `unknown field` and the key named. Files `init` wrote carry only known keys and are unaffected. `import.paths`, `export.paths` and `storage.cassandra.contact_points` accept one comma-delimited string as well as an array, and `storage.sqlite.pool_size`, `storage.cassandra.replication_factor` and `storage.cassandra.max_connections` accept their string form, so each has an environment override. A value of the wrong type in a `[storage.<backend>]` table is reported with its key in front, on one line: `Failed to parse sqlite config: pool_size: invalid u32 value "-1": invalid digit found in string`.
+
+**Rollback.** The previous binary refuses a file that writes a list key as one string (`expected a sequence`) or one of the three numeric keys as a quoted number (`invalid type: string "4", expected u32`). Before a rollback, write those keys as an array or a bare integer again, and unset the matching `EXTENDDB__` variables.
 
 ### v1.0.0: Cassandra reads and writes at `LOCAL_QUORUM`
 
@@ -781,7 +1194,7 @@ migration is required.
 
 ---
 
-### v0.1.14 LeadingKeys now enforced on Query, batch and transaction operations
+### v0.1.14: LeadingKeys enforced on Query, batch and transaction operations
 
 **What changed.** `dynamodb:LeadingKeys` is now evaluated on `Query`,
 `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and `TransactWriteItems`.
@@ -943,12 +1356,12 @@ Request: BackupArn is not valid" on `DescribeBackup`, `DeleteBackup`, and
 (a listing of backups created under a valid region pages). The server starts
 with such a region and logs a warning naming the consequence at startup.
 
-### v0.1.6 — IAM: bare operators on multivalued condition keys are no-ops (BR-7085)
+### v0.1.6: IAM bare operators on multivalued condition keys are no-ops
 
 **What changed.** A **bare** condition operator (no `ForAnyValue:` / `ForAllValues:`
-qualifier) applied to a *multivalued* condition key — `dynamodb:Attributes` or
-`dynamodb:LeadingKeys` — now **never matches**, matching real AWS IAM exactly. Before
-v0.1.6, extenddb evaluated a bare operator as an implicit AND across the request's values,
+qualifier) applied to a *multivalued* condition key, `dynamodb:Attributes` or
+`dynamodb:LeadingKeys`, now **never matches**, matching AWS IAM exactly. Before
+v0.1.6, ExtendDB evaluated a bare operator as an implicit AND across the request's values,
 so such a condition could match and appear to enforce a restriction.
 
 **Who is affected.** Any deployment with an IAM policy that uses a bare operator (e.g.
@@ -961,7 +1374,7 @@ denylist that *appeared* to protect an attribute:
 ```
 
 Under the old behavior this could deny a single-attribute request; after the upgrade it is a
-no-op (as it always was on real AWS). **This is a security-relevant change: policies relying
+no-op (as it always was on the DynamoDB service). **This is a security-relevant change: policies relying
 on the old semantics no longer restrict access.**
 
 **Migration.** Rewrite affected policies to use a set qualifier before upgrading:
@@ -1232,55 +1645,10 @@ DescribeStream and GetShardIterator now refuse a client-built `StreamArn` with t
 
 ---
 
-### v1.1.0: a `ClientRequestToken` retry compares `ReturnConsumedCapacity` and `ReturnItemCollectionMetrics`
-
-**What changed.** `TransactWriteItems` decides whether a request with a known
-`ClientRequestToken` is a replay. It compares a fingerprint of the request with
-the fingerprint stored for the token. Before this release the fingerprint
-covered `TransactItems` only. It now also covers `ReturnConsumedCapacity` when
-the value is `TOTAL` or `INDEXES`, and `ReturnItemCollectionMetrics` when the
-value is `SIZE`. A retry that keeps the token and the items but changes either
-field now answers `IdempotentParameterMismatchException`, as Amazon DynamoDB
-does (measured 2026-10-24). Earlier releases served it as a replay. A request
-with neither field, or with both set to `NONE`, has the same fingerprint as in
-earlier releases. An `ExecuteTransaction` write uses the same fingerprint with
-the request's `ReturnConsumedCapacity`, and the service answers its retries the
-same way (measured 2026-11-10).
-
-**Who is affected.** Clients that retry a `TransactWriteItems` or
-`ExecuteTransaction` request with the same token across an upgrade or a
-downgrade. The change affects requests that set `ReturnConsumedCapacity` to
-`TOTAL` or `INDEXES`, or `ReturnItemCollectionMetrics` to `SIZE`. 0.1.15 and
-1.0.0 serve `ExecuteTransaction` with the earlier fingerprint. A token that
-either release stored for an `ExecuteTransaction` write therefore gets the same
-answers as one stored for a `TransactWriteItems` request.
-
-**Impact.** After an upgrade, a token that the earlier release stored for such
-a request answers `IdempotentParameterMismatchException` to an identical retry.
-The server replays a retry without the field. After a downgrade, a token that
-this release stored for such a request answers
-`IdempotentParameterMismatchException` to every retry. This includes an
-identical retry and a retry without the field. A token for a request with
-neither field, or with both set to `NONE`, replays in both directions. On
-PostgreSQL, MongoDB and Cassandra nothing stops servers of both releases from
-sharing one database during a rolling upgrade (see the deployment guide's
-[Multi-Instance Considerations](11-deployment-guide.md#multi-instance-considerations)).
-A retry that reaches a server of the other release then gets the same answers.
-On SQLite, run the two releases one after the other. On Linux and macOS a
-second server refuses to start while another process holds the lock on
-`<database>.lock`. On Windows the server takes no lock (#642). PostgreSQL,
-SQLite and MongoDB keep a token for 10 minutes. On those backends every token
-that the release you upgrade or downgrade from stored expires at most 10
-minutes after its last server stops. The Cassandra backend does not expire
-tokens, so there a later retry with such a token gets these answers at any time.
-No catalog migration is required.
-
----
-
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

@@ -46,7 +46,6 @@ Refreshed: v0.0.118 (P115)
 
 ### P115 — TTL Redesign (v0.0.118)
 - ✅ Indexed TTL sweep — partial B-tree expression index created on TTL enable, sweeper uses index-ordered scan
-- ✅ Configurable deletion target — `ttl_deletion_target_seconds` runtime setting (default 300)
 - ✅ Staleness metric — `TtlDeletionStaleness` records deletion lag (sum/count/min/max)
 - ✅ File split — extracted `ttl_worker.rs` from `workers.rs` (both under 500 lines)
 - ✅ SQL injection fix — `validate_ttl_attribute_name()` at engine layer for DDL safety
@@ -100,7 +99,7 @@ Refreshed: v0.0.118 (P115)
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

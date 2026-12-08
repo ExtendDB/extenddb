@@ -5,8 +5,11 @@
 //! for two `DeleteTable` calls racing on one table.
 //!
 //! Amazon DynamoDB serves `PutItem`, `GetItem`, `Query` and `Scan` on a
-//! `DELETING` table until the table is gone, and answers them
-//! `ResourceNotFoundException` once it is (measured 2026-10-25). Two
+//! `DELETING` table for the first seconds of the window, and answers them
+//! `ResourceNotFoundException` after that while `DescribeTable` still reads
+//! `DELETING` (measured 2026-10-25 and 2026-11-27). ExtendDB serves them for
+//! the whole window and answers `ResourceNotFoundException` once the data
+//! table is gone. Two
 //! `DeleteTable` calls on one `ACTIVE` table get one `200` and one
 //! `ResourceInUseException` with the `Table is being deleted` sentence.
 //!
@@ -164,10 +167,10 @@ async fn data_plane_is_served_during_the_window() {
 #[tokio::test]
 async fn a_request_after_the_data_drop_is_table_not_found() {
     let (engine, key_info) = engine_with_deleting_table().await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP TABLE {}",
         crate::data::data_table_name(&key_info.table_id)
-    ))
+    )))
     .execute(&engine.pool)
     .await
     .expect("drop the data table under the DELETING row");
@@ -195,6 +198,22 @@ async fn a_request_after_the_data_drop_is_table_not_found() {
         matches!(&err, StorageError::TableNotFound(name) if name == "t"),
         "expected TableNotFound(\"t\"), got {err:?}"
     );
+    let (condition, query_maps) = query_pk("pre");
+    let query = engine
+        .query(&key_info, &condition, &query_maps, true, None, None, None)
+        .await
+        .map(|_| ());
+    let scan = engine
+        .scan(&key_info, None, None, None, None, None)
+        .await
+        .map(|_| ());
+    for (what, result) in [("Query", query), ("Scan", scan)] {
+        let err = result.expect_err(what);
+        assert!(
+            matches!(&err, StorageError::TableNotFound(name) if name == "t"),
+            "{what}: expected TableNotFound(\"t\"), got {err:?}"
+        );
+    }
     // The transaction paths run outside the single-request statements, so
     // they are funnelled at their own entry points.
     let pre = item("pre");

@@ -40,8 +40,13 @@ use futures::future::BoxFuture;
 /// reference.
 #[derive(Clone)]
 pub struct CachedTableKeyInfoStore {
-    cache: SwrCache<(String, String), TableKeyInfo, StorageError>,
+    cache: SwrCache<(String, String), Loaded, StorageError>,
 }
+
+/// What a load stores: the key info, and whether the table was `DELETING`
+/// when it was read. [`CachedTableKeyInfoStore::get`] serves a `DELETING`
+/// entry once and drops it ([`load_key_info`]).
+type Loaded = (TableKeyInfo, bool);
 
 impl CachedTableKeyInfoStore {
     /// Wrap `inner` (typically the same `Arc<dyn StorageEngine>` held in
@@ -64,10 +69,10 @@ impl CachedTableKeyInfoStore {
 
     fn build_loader(
         inner: Arc<dyn StorageEngine>,
-    ) -> Loader<(String, String), TableKeyInfo, StorageError> {
+    ) -> Loader<(String, String), Loaded, StorageError> {
         Arc::new(
             move |(account_id, table_name): (String, String)|
-                  -> BoxFuture<'static, Result<Option<TableKeyInfo>, StorageError>> {
+                  -> BoxFuture<'static, Result<Option<Loaded>, StorageError>> {
                 let inner = inner.clone();
                 async move {
                     let key_info = inner.table_key_info(&account_id, &table_name).await;
@@ -105,12 +110,14 @@ impl CachedTableKeyInfoStore {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableKeyInfo, StorageError> {
-        match self
-            .cache
-            .get((account_id.to_owned(), table_name.to_owned()))
-            .await
-        {
-            Ok(Some(info)) => Ok(info),
+        let key = (account_id.to_owned(), table_name.to_owned());
+        match self.cache.get(key.clone()).await {
+            Ok(Some((info, deleting))) => {
+                if deleting {
+                    self.cache.invalidate(&key).await;
+                }
+                Ok(info)
+            }
             Ok(None) => Err(StorageError::TableNotFound(table_name.to_owned())),
             Err(e) => Err(e),
         }
@@ -163,8 +170,20 @@ impl CachedTableKeyInfoStore {
 /// the catalog does not have and for one it has as `CREATING` (a `CreateTable`
 /// or `RestoreTableFromBackup` target; the data plane reports both as
 /// `ResourceNotFoundException`, as the service does). PostgreSQL and SQLite
-/// answer the key info for a `DELETING` row, since the service serves the data
-/// plane until the table is gone.
+/// answer the key info for a `DELETING` row: ExtendDB serves the data plane
+/// for the whole `DELETING` window. The service serves single-item reads and
+/// writes, `Query` and `Scan` for the first seconds of it and then answers
+/// `ResourceNotFoundException` (measured 2026-11-27). So a found table is
+/// probed with `describe_table` too, and a `DELETING` one is served to this
+/// caller and marked, and `get` drops the entry: kept, an entry read on one
+/// server during the window named the removed table's id there after another
+/// server removed the table and created the name again, so that server
+/// refused the new table until the entry expired. That probe is one
+/// `describe_table` per load (a hard miss, or a refresh after `soft_ttl`).
+/// While a table is `DELETING`, `get` drops its entry after each read, so
+/// the requests on that table miss the cache and load its key info again,
+/// with the probe. The entries of the other tables stay.
+///
 /// Caching the `CREATING` answer as a negative entry made reads on a
 /// restored table fail for up to `negative_ttl` after `DescribeTable` reported
 /// it `ACTIVE`: a probe during the copy stored the entry, and nothing
@@ -187,13 +206,20 @@ impl CachedTableKeyInfoStore {
 async fn load_key_info<P, F>(
     key_info: Result<TableKeyInfo, StorageError>,
     probe: P,
-) -> Result<Option<TableKeyInfo>, StorageError>
+) -> Result<Option<Loaded>, StorageError>
 where
     P: FnOnce() -> F,
     F: std::future::Future<Output = Result<extenddb_core::types::TableStatus, StorageError>>,
 {
     match key_info {
-        Ok(info) => Ok(Some(info)),
+        // A failed probe marks the entry too: it is read again next time.
+        Ok(info) => {
+            let deleting = !matches!(
+                probe().await,
+                Ok(status) if status != extenddb_core::types::TableStatus::Deleting
+            );
+            Ok(Some((info, deleting)))
+        }
         Err(StorageError::TableNotFound(name)) => match probe().await {
             Err(StorageError::TableNotFound(_)) => Ok(None),
             // In the catalog but not ACTIVE (or the probe failed): not found
@@ -253,11 +279,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_active_table_is_cached_without_a_probe() {
+    async fn an_active_table_is_kept() {
         let ran = Cell::new(false);
         let got = load_key_info(Ok(info()), probe(&ran, Ok(TableStatus::Active))).await;
-        assert!(matches!(got, Ok(Some(_))));
-        assert!(!ran.get(), "no probe on a hit");
+        assert!(matches!(got, Ok(Some((_, false)))), "{got:?}");
+        assert!(ran.get());
+    }
+
+    /// A found table that the probe reads as DELETING, or that the probe
+    /// cannot read, is served and marked to be dropped.
+    #[tokio::test]
+    async fn a_deleting_table_is_served_and_marked() {
+        for status in [
+            Ok(TableStatus::Deleting),
+            Err(StorageError::Connection("down".to_owned())),
+        ] {
+            let ran = Cell::new(false);
+            let got = load_key_info(Ok(info()), probe(&ran, status)).await;
+            assert!(matches!(got, Ok(Some((_, true)))), "{got:?}");
+        }
+    }
+
+    /// `get` serves an entry marked DELETING and drops it, so the next read
+    /// loads again and finds the table created into the name after the
+    /// removal. A kept entry answered the removed table's id until it expired.
+    #[tokio::test]
+    async fn a_deleting_entry_is_served_once_and_not_kept() {
+        let entry = |id: &str, deleting: bool| {
+            let info = TableKeyInfo {
+                table_id: id.to_owned(),
+                ..info()
+            };
+            (info, deleting)
+        };
+        // Popped from the end: the DELETING read first, then the new table.
+        let loads = Arc::new(std::sync::Mutex::new(vec![
+            entry("new", false),
+            entry("old", true),
+        ]));
+        let script = loads.clone();
+        let loader: Loader<(String, String), Loaded, StorageError> = Arc::new(move |_| {
+            let next = script.lock().unwrap().pop();
+            async move { Ok(next) }.boxed()
+        });
+        let store = CachedTableKeyInfoStore {
+            cache: SwrCache::new(loader, SwrCacheConfig::default()),
+        };
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(
+                store
+                    .get("000000000000", "t")
+                    .await
+                    .expect("a read")
+                    .table_id,
+            );
+        }
+        assert_eq!(got, ["old", "new", "new"], "the third read is a cache hit");
+        assert!(loads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
