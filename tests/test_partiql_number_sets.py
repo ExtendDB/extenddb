@@ -87,6 +87,58 @@ def test_a_number_set_refusal_lists_the_members_in_the_order_written(
     assert _message(dynamodb_client, statement) == duplicates(members, path)
 
 
+def _message_by(client, operation, statement):
+    """The refusal text `operation` answers for `statement`, without the
+    prefix ExecuteTransaction puts ahead of it."""
+    if operation == "BatchExecuteStatement":
+        response = client.batch_execute_statement(Statements=[{"Statement": statement}])
+        err = response["Responses"][0]["Error"]
+        assert err["Code"] == "ValidationError", err
+        return err["Message"]
+    if operation == "ExecuteTransaction":
+        with pytest.raises(ClientError) as e:
+            client.execute_transaction(TransactStatements=[{"Statement": statement}])
+        err = e.value.response["Error"]
+        assert err["Code"] == "ValidationException", err
+        prefix = "Validation failed in TransactStatements[0]: "
+        assert err["Message"].startswith(prefix), err["Message"]
+        return err["Message"][len(prefix) :]
+    return _message(client, statement)
+
+
+KEY = "pk = 'h' AND sk = 's'"
+
+# The set refused is the one the service refuses first: the WHERE condition's
+# sets come ahead of the SET values', and each is listed in its own written
+# order, also when an earlier set in the text has the same members in another
+# order (measured on the service 2026-12-08, each statement twice).
+OWN_ORDER = [
+    (f"SET a = <<1.0, 1>> WHERE {KEY} AND b = <<1, 1.0>>", "1, 1.0"),
+    (f"SET v = <<1.50, 1.5>> WHERE {KEY} AND w = <<1.5, 1.50>>", "1.5, 1.50"),
+    (f"SET a = <<2, 1.0, 1>> WHERE {KEY} AND v IN [<<1, 1.0, 2>>]", "1, 1.0, 2"),
+    (f"SET a = <<1, 1.0>> WHERE {KEY} AND b = <<1.0, 1>>", "1.0, 1"),
+    (f"SET a = 1 WHERE {KEY} AND v = <<1.50, 1.5>>", "1.50, 1.5"),
+    # a sign or parentheses are not members of the set
+    (f"SET a = <<- -1.0, 1>> WHERE {KEY}", "1.0, 1"),
+    (f"SET a = <<(1.0), 1>> WHERE {KEY}", "1.0, 1"),
+    (f"SET a = <<+1.0, 1>> WHERE {KEY}", "1.0, 1"),
+    (f"SET a = <<-(5)>>, b = <<1.0, 1>> WHERE {KEY}", "1.0, 1"),
+    (f"SET a = <<-(1.0), -1>> WHERE {KEY}", "-1.0, -1"),
+    (f"SET a = <<-+1.0, -1>> WHERE {KEY}", "-1.0, -1"),
+]
+
+
+@pytest.mark.parametrize(
+    "operation", ["ExecuteStatement", "BatchExecuteStatement", "ExecuteTransaction"]
+)
+@pytest.mark.parametrize("tail, members", OWN_ORDER)
+def test_each_refused_set_lists_its_own_written_order(
+    dynamodb_client, ctable, operation, tail, members
+):
+    statement = f'UPDATE "{ctable}" {tail}'
+    assert _message_by(dynamodb_client, operation, statement) == duplicates(members)
+
+
 def test_a_set_of_distinct_numbers_is_not_refused(dynamodb_client, ctable):
     statement = INSERT.format(t=ctable, value="<<1, 1.5, 10>>", pk="fix886-ok")
     dynamodb_client.execute_statement(Statement=statement)

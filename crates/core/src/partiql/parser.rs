@@ -149,6 +149,17 @@ pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<St
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, inline))
 }
 
+/// The number sets the statement `input` writes, in the order written, each
+/// with its members' texts in the order written and whether the set is inside
+/// the WHERE condition. A statement that does not parse has none.
+pub(crate) fn written_number_sets(input: &str) -> Vec<(bool, Vec<String>)> {
+    let sets = std::sync::Mutex::new(Vec::new());
+    let _ = limits::parse_on_a_fitting_stack(|inline| {
+        parse_attempt_into(input, None, false, inline, &sets)
+    });
+    sets.into_inner().unwrap_or_default()
+}
+
 /// [`parse`] with the full caps on the calling thread, for the tests that
 /// measure the stack a deep statement needs.
 #[cfg(test)]
@@ -165,6 +176,24 @@ fn parse_attempt(
     parameters: Option<usize>,
     refuse_exists: bool,
     inline: bool,
+) -> Option<PResult<Statement>> {
+    parse_attempt_into(
+        input,
+        parameters,
+        refuse_exists,
+        inline,
+        &Default::default(),
+    )
+}
+
+/// [`parse_attempt`] that also leaves the number sets the statement wrote in
+/// `sets` (see [`written_number_sets`]).
+fn parse_attempt_into(
+    input: &str,
+    parameters: Option<usize>,
+    refuse_exists: bool,
+    inline: bool,
+    sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
 ) -> Option<PResult<Statement>> {
     // A lexing failure carries nothing after the prefix (see the lexer).
     let Ok(tokens) = lex(input) else {
@@ -189,6 +218,7 @@ fn parse_attempt(
         operator_refusals: 0,
         brackets: Brackets::Refused,
         bracket_groups: None,
+        number_sets: Vec::new(),
     };
     p.refuse_exists = refuse_exists && p.at_exists_statement();
 
@@ -202,6 +232,9 @@ fn parse_attempt(
     if p.nesting.out_of_budget {
         return None;
     }
+    *sets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut p.number_sets);
     // The service reads the whole statement before it checks what the
     // statement names, so a syntax error anywhere wins over an alias, an
     // empty table name or a refused FROM path, and those win over the checks
@@ -262,6 +295,9 @@ struct Parser {
     /// what encloses the condition being read (see
     /// [`Parser::negated_predicate`]).
     bracket_groups: Option<usize>,
+    /// The number sets read so far: whether each is in the WHERE condition and
+    /// its members' texts in the order written.
+    number_sets: Vec<(bool, Vec<String>)>,
 }
 
 impl Parser {

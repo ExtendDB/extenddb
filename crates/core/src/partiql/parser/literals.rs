@@ -225,6 +225,7 @@ impl Parser {
             }));
         }
         if saw_number {
+            self.number_sets.push((self.in_where, members));
             Ok(AttributeValue::NS(numbers))
         } else {
             Ok(AttributeValue::SS(strings))

@@ -437,6 +437,70 @@ fn a_number_set_refusal_lists_the_members_in_the_order_written() {
     }
 }
 
+/// The refused set lists its own members in the order written: the WHERE
+/// condition's sets are checked ahead of the SET values', and an earlier set
+/// in the text with the same members in another order is not the one refused
+/// (measured 2026-12-08).
+#[test]
+fn a_refused_set_lists_its_own_order_not_that_of_an_earlier_set() {
+    let key = "pk = 'h' AND sk = 's'";
+    for (tail, list) in [
+        (
+            format!("SET a = <<1.0, 1>> WHERE {key} AND b = <<1, 1.0>>"),
+            "1, 1.0",
+        ),
+        (
+            format!("SET v = <<1.50, 1.5>> WHERE {key} AND w = <<1.5, 1.50>>"),
+            "1.5, 1.50",
+        ),
+        (
+            format!("SET a = <<2, 1.0, 1>> WHERE {key} AND v IN [<<1, 1.0, 2>>]"),
+            "1, 1.0, 2",
+        ),
+        (
+            format!("SET a = <<1, 1.0>> WHERE {key} AND b = <<1.0, 1>>"),
+            "1.0, 1",
+        ),
+        (
+            format!("SET a = 1 WHERE {key} AND v = <<1.50, 1.5>>"),
+            "1.50, 1.5",
+        ),
+    ] {
+        let sql = format!("UPDATE \"tbl\" {tail}");
+        assert_eq!(
+            condition_values(&sql).and_then(|()| written(&sql)),
+            Err(format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under root"
+            )),
+            "{sql}"
+        );
+    }
+}
+
+/// A sign, parentheses and a `+` are not members of the set they are in.
+#[test]
+fn a_refused_set_lists_its_members_as_the_parser_reads_them() {
+    for (set, list) in [
+        ("SET a = <<- -1.0, 1>>", "1.0, 1"),
+        ("SET a = <<(1.0), 1>>", "1.0, 1"),
+        ("SET a = <<+1.0, 1>>", "1.0, 1"),
+        ("SET a = <<-(5)>>, b = <<1.0, 1>>", "1.0, 1"),
+        ("SET a = <<-(1.0), -1>>", "-1.0, -1"),
+        ("SET a = <<-+1.0, -1>>", "-1.0, -1"),
+    ] {
+        let sql = format!("UPDATE \"tbl\" {set} WHERE pk = 'h'");
+        assert_eq!(
+            written(&sql),
+            Err(format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under root"
+            )),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn a_number_is_listed_as_the_decimal_it_reads_as() {
     for (text, decimal) in [
