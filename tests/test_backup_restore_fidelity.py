@@ -2510,6 +2510,12 @@ _BAD_TARGET_NAME = (
     "1 validation error detected: Value 'bad name!' at 'targetTableName' failed to "
     "satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
 )
+# ExtendDB lists the enum values in another order than DynamoDB, so a row
+# with this text matches the message up to the list.
+_BAD_BACKUP_TYPE = (
+    "1 validation error detected: Value 'BAD' at 'backupType' failed to satisfy "
+    "constraint: Member must satisfy enum value set:"
+)
 # {other} is the missing backup's ARN in another account.
 _ID_CASES = [
     ("RestoreTableFromBackup", " {arn}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
@@ -2525,6 +2531,9 @@ _ID_CASES = [
     ("DeleteBackup", "{prefix}/ ", {}, _INVALID_BACKUP_ARN),
     ("DescribeBackup", "{prefix}/*", {}, _INVALID_BACKUP_ARN),
     ("DescribeBackup", "{prefix}/?", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", " {arn}", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
+    ("ListBackups", "{prefix}/ ", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
+    ("ListBackups", "{arn} ", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
 ]
 
 
@@ -2548,13 +2557,19 @@ def test_the_first_fault_and_blank_backup_ids_as_the_service_answers(
         other=other,
         other_prefix=other.rsplit("/", 1)[0],
     )
-    body = {"BackupArn": spelled, **members}
+    if operation == "ListBackups":
+        body = {"TableName": source, "ExclusiveStartBackupArn": spelled, **members}
+    else:
+        body = {"BackupArn": spelled, **members}
     if operation == "RestoreTableFromBackup":
         body.setdefault("TargetTableName", f"{source}-x")
     resp = _signed(operation, body)
     assert resp.status_code == 400, (spelled, resp.text)
     kind, text = expected if isinstance(expected, tuple) else ("ValidationException", expected)
-    assert _error(resp) == (kind, text), spelled
+    got_kind, got_text = _error(resp)
+    if text == _BAD_BACKUP_TYPE:
+        got_text = got_text[: len(text)]
+    assert (got_kind, got_text) == (kind, text), spelled
 
 
 def test_list_backups_cursor_and_time_range_are_checked(dynamodb_client):

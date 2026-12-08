@@ -240,6 +240,7 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
             ));
         }
     };
+    let filter = ListBackupsFilter::backup_type(body)?;
     let start = match body.get("ExclusiveStartBackupArn") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -252,7 +253,7 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
             Some(list_backups_cursor(arn, account_id, region, table_name)?)
         }
     };
-    let filter = ListBackupsFilter::parse(body)?;
+    let filter = filter.with_bounds(body)?;
 
     let bounds = TimeBounds {
         lower: filter.lower,
@@ -406,7 +407,10 @@ struct ListBackupsFilter {
 }
 
 impl ListBackupsFilter {
-    fn parse(body: &Value) -> Result<Self, DynamoDbError> {
+    /// The filter with its `BackupType` only. The service checks that member
+    /// before `ExclusiveStartBackupArn` (measured on 2026-12-08).
+    /// `with_bounds` reads the time bounds after the cursor, as before.
+    fn backup_type(body: &Value) -> Result<Self, DynamoDbError> {
         let backup_type = match body.get("BackupType") {
             // The service model's default.
             None | Some(Value::Null) => Some("USER".to_owned()),
@@ -427,6 +431,14 @@ impl ListBackupsFilter {
                 ));
             }
         };
+        Ok(Self {
+            backup_type,
+            ..Self::default()
+        })
+    }
+
+    /// `self` with the time bounds of `body`.
+    fn with_bounds(self, body: &Value) -> Result<Self, DynamoDbError> {
         let bound = |member: &str| match body.get(member) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => {
@@ -454,9 +466,9 @@ impl ListBackupsFilter {
             ));
         }
         Ok(Self {
-            backup_type,
             lower,
             upper,
+            ..self
         })
     }
 
