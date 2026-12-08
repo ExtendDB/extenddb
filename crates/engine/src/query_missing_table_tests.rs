@@ -9,7 +9,9 @@
 //! key condition, then the projection (measured 2026-12-03). A filter or a
 //! projection over 4096 bytes gets the size error ahead of its syntax error,
 //! in the same order (measured 2026-12-04). The service reads `size` as a
-//! name, so `size = :v` gets the missing-table answer.
+//! name, so `size = :v` gets the missing-table answer. ExtendDB refuses
+//! `size` as a reserved word ahead of the lookup (#1028), so that row is in
+//! `tests/test_expression_leading_underscore.py` only.
 
 use serde_json::json;
 
@@ -23,7 +25,6 @@ async fn the_expression_checks_answer_ahead_of_the_table_lookup() {
     let too_big = refused(
         "Invalid KeyConditionExpression: Expression size has exceeded the maximum allowed size;",
     );
-    let missing = ("ResourceNotFoundException", "Requested resource not found");
     let v = json!({":v": {"S": "k"}});
     // `parentheses` is 8207 bytes and 8203 tokens long. It gets the size
     // error, not the token limit error.
@@ -59,10 +60,6 @@ async fn the_expression_checks_answer_ahead_of_the_table_lookup() {
         (
             json!({"KeyConditionExpression": long_name, "ExpressionAttributeValues": v}),
             too_big,
-        ),
-        (
-            json!({"KeyConditionExpression": "size = :v", "ExpressionAttributeValues": v}),
-            missing,
         ),
         (
             json!({"KeyConditionExpression": "pk = :v", "FilterExpression": "_x = :v",

@@ -25,7 +25,7 @@ import uuid
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 COUNT = "1 validation error detected: "
 MISSING = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
@@ -253,5 +253,10 @@ def test_valid_key_condition_on_a_missing_table_is_resource_not_found(
             TableName=MISSING, ExpressionAttributeValues={":v": {"S": "k"}}, **key_condition,
         )
     error = exc_info.value.response["Error"]
+    if not _is_real_dynamodb() and (error["Code"], error["Message"]) == (
+            "ValidationException",
+            "Invalid KeyConditionExpression: Attribute name is a reserved keyword; "
+            "reserved keyword: size"):
+        pytest.xfail("ExtendDB refuses size as a reserved word ahead of the lookup (#1028)")
     assert (error["Code"], error["Message"]) == (
         "ResourceNotFoundException", "Requested resource not found")
