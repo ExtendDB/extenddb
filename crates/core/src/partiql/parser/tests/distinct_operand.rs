@@ -1,9 +1,10 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unit tests for the refusal of a comparison, `IN` or `BETWEEN` (with or
-//! without `NOT`) whose first operand path is repeated among the other
-//! operands. The refusal applies to every statement kind with a WHERE.
+//! Unit tests for the refusal of a comparison, `IN`, `BETWEEN` (with or
+//! without `NOT`), `contains`, `begins_with` or `attribute_type` whose first
+//! operand path is repeated among the other operands. The refusal applies to
+//! every statement kind with a WHERE.
 
 use super::*;
 
