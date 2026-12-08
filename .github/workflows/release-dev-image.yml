@@ -507,6 +507,7 @@ jobs:
       # changes digest. A failure here only warns.
       - name: Restore the Docker Hub listing order
         continue-on-error: true
+        timeout-minutes: 10
         run: python3 ci/dockerhub-order.py --apply --warn-only
 
       - name: Summarise for the release checklist
