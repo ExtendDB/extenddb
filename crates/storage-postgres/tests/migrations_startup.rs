@@ -24,7 +24,6 @@ use extenddb_storage_postgres::migrations::{
 use migrations_support::{
     LATEST, Scratch, base_conn, describe_pool, ledger, settings, skip, step_count,
 };
-use sqlx::postgres::PgConnectOptions;
 
 /// The advisory keys of the migration lock and the serving registration,
 /// `NAMESPACE`, `MIGRATION_KEY` and `SERVING_KEY` in
@@ -295,11 +294,10 @@ async fn a_holder_that_connects_during_the_wait_keeps_the_server_waiting() {
     let (first, target) = (s.catalog().await, Target::at(s.catalog_url()));
     let mut held = first.begin().await.unwrap();
     hold(&mut held, "pg_advisory_xact_lock", MIGRATION_KEY).await;
-    let catalog: PgConnectOptions = s.catalog_url().parse().unwrap();
     let started = Instant::now();
     let waiter = async {
         let lock = MigrationLock::acquire_unless_migrated(
-            &catalog,
+            &s.options(),
             Duration::from_secs(30),
             (&PostgresCatalogMigrations, &target),
         )
@@ -313,6 +311,7 @@ async fn a_holder_that_connects_during_the_wait_keeps_the_server_waiting() {
         tokio::join!(
             hold(&mut tx, "pg_advisory_xact_lock", MIGRATION_KEY),
             async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 held.rollback().await.unwrap();
             }
         );

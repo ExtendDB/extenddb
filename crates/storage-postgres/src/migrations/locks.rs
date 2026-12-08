@@ -270,8 +270,7 @@ impl MigrationLock {
     /// a read that finds none and a status read, with no lock, that finds the
     /// catalog `waiting` names still behind. `Ok(None)`, with no key held,
     /// when that status read finds the catalog migrated: the server then
-    /// serves it, and the server that migrated it is not refused when it
-    /// registers.
+    /// serves it.
     ///
     /// # Errors
     ///
