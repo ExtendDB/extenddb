@@ -1,6 +1,12 @@
-# Admin Guide
+---
+description: "Running an ExtendDB server: lifecycle, the configuration file, IAM administration, the web console, monitoring and troubleshooting."
+---
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+# Administration
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
+
+This guide covers running an ExtendDB server day to day: starting and stopping it, the configuration file, IAM administration (accounts, users, access keys, groups, roles, policies), the web console, monitoring and troubleshooting.
 
 ## Server Lifecycle
 
@@ -10,7 +16,7 @@
 ./target/release/extenddb serve --config extenddb.toml
 ```
 
-extenddb always runs as a daemon. On startup it:
+ExtendDB always runs as a daemon. On startup it:
 
 1. Reads `extenddb.toml` configuration
 2. Binds the TCP socket (port conflicts are reported before forking)
@@ -40,7 +46,7 @@ Or manually:
 kill <pid>
 ```
 
-extenddb handles SIGTERM and SIGINT gracefully: it drains active connections for up to 5 seconds (the TLS listener and the plain-HTTP listener of a dev-mode build alike), then waits up to 30 seconds for its running backup jobs to end (a job the stop cancels runs its failure path, which marks its row FAILED and deletes what it wrote to the store; on a large S3 prefix that takes longer than the other bounds), then up to 10 seconds for its registration supervisor to return, up to 16 seconds to stop its background workers (5 seconds for them to return, 1 second for the ones then aborted, and 10 seconds more behind a stop the supervisor was still running), up to 10 seconds to give up its serving registration (kept, to expire by itself, while a background worker or a backup job may still run), and 5 seconds for its runtime's blocking threads, and exits. With no backup job running the job wait ends at once, and in an ordinary stop the supervisor, the workers and the release each take moments. A `CreateBackup` that is still waiting in its snapshot open or row insert when the stop begins writes no row, and its client sees the connection closed by the drain (measured: 8.2 s after the request was sent): the jobs' token, which turns such a request into `ServiceUnavailable` "The server is shutting down. Retry the request.", is cancelled after the drain, so that answer reaches a client only after a registration loss, when the token is cancelled while the listener still serves. `extenddb stop` waits up to 76 seconds, the sum of these bounds, before it reports that the server did not exit.
+ExtendDB handles SIGTERM and SIGINT gracefully: it drains active connections for up to 5 seconds (the TLS listener and the plain-HTTP listener of a dev-mode build alike), then waits up to 30 seconds for its running backup jobs to end (a job the stop cancels runs its failure path, which marks its row FAILED and deletes what it wrote to the store; on a large S3 prefix that takes longer than the other bounds), then up to 10 seconds for its registration supervisor to return, up to 16 seconds to stop its background workers (5 seconds for them to return, 1 second for the ones then aborted, and 10 seconds more behind a stop the supervisor was still running), up to 10 seconds to give up its serving registration (kept, to expire by itself, while a background worker or a backup job may still run), and 5 seconds for its runtime's blocking threads, and exits. With no backup job running the job wait ends at once, and in an ordinary stop the supervisor, the workers and the release each take moments. A `CreateBackup` that is still waiting in its snapshot open or row insert when the stop begins writes no row, and its client sees the connection closed by the drain (measured: 8.2 s after the request was sent): the jobs' token, which turns such a request into `ServiceUnavailable` "The server is shutting down. Retry the request.", is cancelled after the drain, so that answer reaches a client only after a registration loss, when the token is cancelled while the listener still serves. `extenddb stop` waits up to 76 seconds, the sum of these bounds, before it reports that the server did not exit.
 
 Note that `extenddb stop` reads the PID file, which a server started with
 `serve --foreground` does not write by default. Stop a foreground server through
@@ -83,7 +89,7 @@ run bounded (5 s for a filesystem root, 30 s for a bucket, after which the
 check is abandoned and the store is `unreachable` until a later check
 answers), and the component recovers on its own.
 
-Or without `curl` — useful inside a minimal container image, and what a Docker
+Or without `curl`, useful inside a minimal container image, and what a Docker
 `HEALTHCHECK` should call:
 
 ```bash
@@ -106,7 +112,7 @@ only, and rely on client retries for backend failures.
 
 ## Configuration Reference
 
-### extenddb.toml — Static Configuration
+### extenddb.toml: Static Configuration
 
 These settings require a server restart to take effect.
 
@@ -123,7 +129,7 @@ These settings require a server restart to take effect.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `backend` | `postgres` | Storage backend (only `postgres` supported) |
+| `backend` | `postgres` | Storage backend: `postgres`, `mongodb`, `sqlite` or `cassandra`. Must match the feature the binary was built with; see [Storage backends](../storage-backends.md) |
 
 ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
 
@@ -269,7 +275,7 @@ In-memory stale-while-revalidate caches eliminate the per-request catalog roundt
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `true` | Master kill switch. When `false`, all caches operate in pass-through mode. |
-| `ttl_seconds` | `60` | Hard TTL — entries older than this trigger a fresh, request-blocking load. |
+| `ttl_seconds` | `60` | Hard TTL: entries older than this trigger a fresh, request-blocking load. |
 | `soft_ttl_seconds` | `30` | Stale-but-usable threshold; older entries still serve immediately while a background task refreshes them. |
 | `negative_ttl_seconds` | `5` | Negative-cache TTL for "not found" results. |
 | `max_entries` | `10000` | Maximum entries per cache. |
@@ -294,7 +300,7 @@ Statistics are exposed at `/management/auth-cache-metrics` (JSON, admin-authenti
 
 #### [limits]
 
-All defaults match real DynamoDB limits. Override only for testing edge cases.
+All defaults match the DynamoDB service limits. Override only for testing edge cases.
 
 #### [logging]
 
@@ -313,7 +319,12 @@ Any config key can be overridden via environment variables using the `EXTENDDB__
 EXTENDDB__SERVER__PORT=9000
 EXTENDDB__STORAGE__POSTGRES__CONNECTION_STRING="postgresql://..."
 EXTENDDB__AUTH__PROVIDER=builtin
+EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"
 ```
+
+A list key (`import.paths`, `export.paths`, `storage.cassandra.contact_points`) takes one comma-delimited string; items are trimmed and empty items dropped, so an empty variable is an empty list. An item that itself contains a comma can only be written as an array in the config file.
+
+Every `[section]` and the installed backend's `[storage.<backend>]` table refuse to start the server on a key they do not know, with `unknown field` and the key named, so a misspelled key is a startup error rather than a default silently in force. The `[storage]` table itself reads only `backend` and the installed backend's section: a misspelled key placed directly under `[storage]`, and a table for a backend this binary does not install (`[storage.postgres]` under the SQLite binary), are not read and raise no error.
 
 Precedence: CLI flags > environment variables > config file > defaults.
 
@@ -326,6 +337,7 @@ Managed via `extenddb settings set`. Changes take effect within 30 seconds witho
 | `log_level` | `info` | Log level: trace, debug, info, warn, error |
 | `control_plane_delay_seconds` | `0.25` | Delay for table status transitions, in seconds (0 = instant). PostgreSQL and SQLite write 0.25 into the catalog when it is created; MongoDB and Cassandra use 0.25 when the setting is absent. On PostgreSQL and SQLite a value below 1 makes DeleteTable remove the table in the request; on PostgreSQL, if a session holds a lock on the table's data (a reader, an open write transaction, an index build), DeleteTable returns `DELETING` instead (after at most about a second), the drop finishes in the background within about a second of that session's release, and a CreateTable of the same name is refused until then. |
 | `allow_credential_import` | `false` | Whether `import-access-key` is allowed. Only `true` enables it |
+| `search_inequality_filters` | every account | The accounts whose `SearchVectors` requests accept the extended `SearchConditionExpression` grammar, which DynamoDB accepts on the accounts and regions measured (us-east-1, eu-north-1, ap-southeast-2): `all`, `off`, or a comma-separated list of 12-digit account IDs. An absent or empty value is every account. A malformed value in the catalog, which the CLI and the management API refuse to write, is no account. With `off`, or for an account the list does not name, a search condition is an AND of equalities. A server reads the setting only for a search whose answer depends on the grammar, and at most once a second, so a change applies within about a second without a restart. When a read fails or does not end within two seconds, the server uses the value of its last read that answered; before any read has answered, such a search answers `ServiceUnavailable` (HTTP 503). The [upgrade manual](07-upgrade-manual.md) says which searches read it |
 | `vector_backfill_batch_delay_ms` | `0` | **Test-oriented.** Milliseconds to pause between batches while a vector index backfills. Zero in production. A test sets it so a write is guaranteed to land while the index is still building. The pause is outside the batch transaction, so writes are still accepted throughout, but it does extend the per-table propagation hold: no index on that table advances while the build runs, GSIs included, and the accepted range goes up to 60 s per batch. |
 | `vector_allocation_phase_delay_ms` | `0` | **Test-oriented.** Milliseconds to hold a new vector index in the resource-allocation phase (`CREATING` with `Backfilling: false`) before the scan starts. Zero in production. Without it the phase lasts only from the `UpdateTable` transaction, which inserts the row as `CREATING` with `Backfilling: false`, until the detached build task flips the flag, which is a window no client can time reliably rather than one that cannot exist. |
 
@@ -1102,9 +1114,11 @@ rm conn.txt
 
 ### Memory locking
 
-The server keeps the key that opens stored secrets and the cached SigV4 signing keys in the locked key store: memory that stays out of swap and out of core dumps. On Linux it uses `memfd_secret` where the kernel offers it (enabled by default since Linux 6.5), and otherwise an anonymous mapping locked with `mlock` and marked `MADV_DONTDUMP` and `MADV_WIPEONFORK`. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. The store's size follows `[auth.cache] max_entries`: two 32-byte slots per entry, so the default 10,000 entries need 640,000 bytes, plus one 32-byte buffer per runtime worker thread.
+The server keeps the key that opens stored secrets and the cached SigV4 signing keys in the locked key store: memory that stays out of swap and out of core dumps. On Linux it uses `memfd_secret` where the kernel offers it (enabled by default since Linux 6.5) and the memlock limit covers its pages. Otherwise it uses an anonymous mapping locked with `mlock` and marked `MADV_DONTDUMP` and `MADV_WIPEONFORK`. `memfd_secret` also needs `/dev/zero` readable at startup. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. The store's size follows `[auth.cache] max_entries`: two 32-byte slots per entry, so the default 10,000 entries need 640,000 bytes, plus one 32-byte buffer per runtime worker thread.
 
 The kernel's default memlock limit is 8 MiB on kernel 5.16 and later, and 64 KiB before. Hosts on an older kernel, for example RHEL 9 and Amazon Linux 2, need `LimitMEMLOCK=16M` in the unit, `--ulimit memlock=` in Docker, or a smaller `max_entries`. When locking fails under a configuration that sets `key_file`, startup refuses, names the limit it needs and both fixes; `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. Without `key_file` the server warns and starts.
+
+The change "mm/secretmem: properly account locked pages" (upstream commit 97d34aa65c29) is in Linux 7.3, and stable and distribution kernels carry it as a backport. Kernels with it count `memfd_secret` pages per user. The stores of one user's processes add up, and the limit of the process that touches a page applies. `CAP_IPC_LOCK` does not lift that limit. Containers of one uid on one host without a user namespace count as one user. When the total would exceed the limit, the store uses locked pages (`key_store=locked pages`), which count per process. To keep `memfd_secret`, set each process's memlock limit to at least the sum of that user's stores on the host.
 
 Core dumps stay on: `MADV_DONTDUMP` keeps the core and excludes the key pages, so a crash can still be diagnosed. An operator who wants no core at all sets `LimitCORE=0` in the unit. On macOS the store uses `mlock` with no per-range core exclusion, and on Windows `VirtualLock`.
 
@@ -1184,9 +1198,9 @@ Targets: `extenddb::audit::manage` (some management operations), `extenddb::audi
 curl --cacert ~/.extenddb/tls/cert.pem -u admin:<pw> https://127.0.0.1:18443/metrics
 ```
 
-JSON metrics endpoint with DynamoDB CloudWatch-style metric names and dimensions. The response shape is `{ metrics, buckets, segments, source }`. See `docs/design/06-component-server.md` §7.2 for the full schema and metric list.
+JSON metrics endpoint with DynamoDB CloudWatch-style metric names and dimensions. The response shape is `{ metrics, buckets, segments, source }`. See the [server component design](../design/06-component-server.md) section 7.2 for the full schema and metric list.
 
-### Health Check
+### Health Check Endpoint
 
 ```bash
 curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
@@ -1316,7 +1330,7 @@ On a new PostgreSQL server (the old one lost with its databases) create the appl
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

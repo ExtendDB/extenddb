@@ -1,38 +1,44 @@
+---
+description: "The parts of an ExtendDB server, how a request flows through them, and how the storage backends fit."
+---
+
 # Architecture Guide
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Overview
 
-extenddb (ExtendDB) is a standalone DynamoDB-compatible API server written in Rust. It receives DynamoDB wire protocol
+ExtendDB is a standalone DynamoDB-compatible API server written in Rust. It receives DynamoDB wire protocol
 requests over HTTP/HTTPS, authenticates and authorizes them via SigV4 and a local IAM policy engine, executes operation
 logic in a backend-agnostic engine, and delegates persistence to a pluggable storage backend (PostgreSQL, SQLite,
 MongoDB, or Apache Cassandra).
 
-extenddb runs as a daemon process, logging to syslog. It is designed for any environment where DynamoDB semantics are 
+ExtendDB runs as a daemon process, logging to syslog. It is designed for any environment where DynamoDB semantics are
 needed: local development, CI pipelines, self-hosted production, multi-cloud, or air-gapped deployments. Developers and
-applications point their AWS SDKs at extenddb and get identical DynamoDB behavior.
+applications point their AWS SDKs at ExtendDB and get identical DynamoDB behavior.
 
 ## Cargo Workspace
 
-The project is structured as a Cargo workspace with 13 crates. Crate boundaries enforce dependency rules at compile time.
+The project is structured as a Cargo workspace with 15 crates. Crate boundaries enforce dependency rules at compile time.
 
 ```
 extenddb/
 ├── crates/
 │   ├── app/                Application/CLI library the bin crate dispatches to
 │   ├── auth/               AuthProvider trait, SigV4 verification, IAM policy engine
+│   ├── backup-store/       Backup object store (filesystem and S3)
 │   ├── bin/                CLI entry point, config loading, daemon lifecycle
 │   ├── cache/              Stale-while-revalidate cache used by the auth and server layers
 │   ├── config/             Configuration types and loading
-│   ├── core/               Pure sync Rust: types, expressions, validation, errors
+│   ├── core/               Sync Rust: types, expressions, validation, errors, crypto
 │   ├── engine/             Async operation handlers (PutItem, Query, etc.)
 │   ├── server/             HTTP server (axum), management API, web console
 │   ├── storage/            Storage trait definitions and backend-agnostic utilities
 │   ├── storage-cassandra/  Cassandra backend implementation (experimental)
 │   ├── storage-mongodb/    MongoDB backend implementation
 │   ├── storage-postgres/   PostgreSQL backend implementation (default)
-│   └── storage-sqlite/     SQLite backend implementation (embedded)
+│   ├── storage-sqlite/     SQLite backend implementation (embedded)
+│   └── wasm-adapter/       Experimental WebAssembly build of the engine (publish = false)
 ```
 
 ## Crate Dependency Graph
@@ -47,25 +53,32 @@ bin ──→ server ──→ engine ──→ core
  │
  ├──→ storage-{postgres,sqlite,mongodb,cassandra} ──→ storage ──→ core
  └──→ core
+
+wasm-adapter ──→ engine, storage-sqlite, storage, auth, core
 ```
 
 Exactly one `storage-*` backend is linked per binary, selected by mutually exclusive Cargo features at build time.
 
-Key principle: `core` depends on nothing in the workspace and has no async runtime. It contains pure sync Rust: types,
-expression parsing and evaluation, input validation, capacity calculation, and error types. Every other crate depends on `core`.
+Key principle: `core` depends on nothing in the workspace and has no async runtime. It contains sync Rust: types,
+expression parsing and evaluation, input validation, capacity calculation, error types, and the crypto module, which
+links AWS-LC through `aws-lc-rs` natively. Every crate but `cache` and `backup-store` depends on `core`, directly or
+through another crate.
 
 ## Crate Roles
 
 ### core
 
-Pure sync Rust library. No async runtime, no database drivers, no HTTP framework.
+Sync Rust library. No async runtime, no database drivers, no HTTP framework.
 
 - **types**: `AttributeValue`, `KeySchema`, `TableMetadata`, `StreamRecord`, and all DynamoDB data types
 - **expression**: Parser and evaluator for `ConditionExpression`, `FilterExpression`, `UpdateExpression`, `ProjectionExpression`, and `KeyConditionExpression`
 - **validation**: Input validation (table names, item sizes, attribute types, key schema rules)
 - **error**: `DynamoDbError` enum mapping every DynamoDB error code to its HTTP status and message
-- **limits**: Configurable limits matching real DynamoDB defaults (item size, batch sizes, expression depth/tokens)
+- **limits**: Configurable limits matching the DynamoDB service defaults (item size, batch sizes, expression depth/tokens)
 - **capacity**: RCU/WCU calculation logic
+- **crypto**: SHA-256, HMAC-SHA256, constant-time comparison, AES-256-GCM `seal`/`open` and a random fill; AWS-LC
+  through `aws-lc-rs` natively; on `wasm32`, the RustCrypto `sha2`, `hmac` and `aes-gcm` crates, `subtle` for the
+  comparison and `getrandom` over the browser's Web Crypto for randomness
 
 ### engine
 
@@ -139,7 +152,7 @@ Authentication and authorization:
 
 - **BuiltinAuthProvider**: Full SigV4 signature verification with local IAM (`auth.provider = "builtin"`, the only supported mode)
 
-The IAM policy engine evaluates identity-based policies, group policies, role policies, session policies, and permissions boundaries. Policy evaluation follows the same logic as real AWS IAM. Unparseable stored policies fail closed (access denied).
+The IAM policy engine evaluates identity-based policies, group policies, role policies, session policies, and permissions boundaries. Policy evaluation follows the same logic as AWS IAM. Unparseable stored policies fail closed (access denied).
 
 ### server
 
@@ -162,6 +175,13 @@ Thin binary that wires everything together:
 - Daemon lifecycle (bind socket → fork → syslog → serve)
 - Background tasks (log level polling, throttling polling, GSI delay polling, stream record cleanup, TTL expiry, metrics persistence)
 
+### wasm-adapter
+
+Experimental WebAssembly build of the engine (`publish = false`). It compiles the engine, `storage-sqlite` over an
+in-memory database, and the crates they depend on to `wasm32-unknown-unknown`, and exposes a `wasm-bindgen` surface
+that answers a DynamoDB request by calling `engine`'s `dispatch` in process, with no server. The page
+[Experimental: WebAssembly build](../webassembly.md) lists what it does not do and what it refuses.
+
 ## Request Lifecycle
 
 1. AWS SDK sends `POST /` with `X-Amz-Target` header and JSON body
@@ -176,7 +196,7 @@ Thin binary that wires everything together:
 
 ## Process Lifecycle
 
-extenddb daemonizes by default. Pass `serve --foreground` (alias `--no-daemon`)
+ExtendDB daemonizes by default. Pass `serve --foreground` (alias `--no-daemon`)
 to stay attached, which is what container runtimes and process supervisors
 expect.
 
@@ -200,7 +220,7 @@ commands at the cost of needing a writable `run_dir`.
 
 ## Catalog Model
 
-extenddb uses a dual-database architecture:
+ExtendDB uses a dual-database architecture:
 
 - **Catalog database** (e.g., `extenddb_catalog`): Stores table metadata, account/user/group/role/policy definitions, access keys, settings, stream metadata, and metrics. Shared across all accounts.
 - **Data database** (`extenddb` for the default catalog `extenddb_catalog`: the catalog's name without its `_catalog` suffix): Stores user items, GSI/LSI data, and stream records. Each table gets its own PostgreSQL table.
@@ -224,7 +244,7 @@ Auth providers implement the `AuthProvider` trait using `#[async_trait]` for obj
 
 ## Security Architecture
 
-### Authentication
+### SigV4 Authentication
 
 SigV4 signature verification follows the AWS specification. Credentials are stored encrypted (AES-256-GCM) in the storage backend. Access key prefixes distinguish long-term (`AKIA`) from temporary (`ASIA`) credentials.
 
@@ -247,6 +267,7 @@ TLS is supported via rustls. `extenddb init` generates a self-signed certificate
 - CSRF tokens on all state-changing POST handlers
 - HttpOnly session cookies
 - Security headers: X-Content-Type-Options, X-Frame-Options, Referrer-Policy
+- A Content-Security-Policy on every HTML response under `/console`: no inline script runs
 - Sessions end 8 hours after login, however active they are, when the session cookie also expires
 
 ### Input Validation
@@ -282,11 +303,12 @@ The console reads all data through four of the traits that `CatalogStore` combin
 - Each request reads the principal's password hash from the catalog and ends the session if the principal was deleted or its password changed
 - CSRF tokens on all state-changing POST handlers
 - Security headers: X-Content-Type-Options (nosniff), X-Frame-Options (DENY), Referrer-Policy (strict-origin-when-cross-origin)
+- Content-Security-Policy on every HTML response under `/console` (see the security model manual)
 - Login rate limiting per user and source address, shared with the management API (see the security model manual)
 
 ### Unauthenticated Routes
 
-The documentation browser at `/console/docs` is accessible without login. All other console routes require authentication.
+The login page, the documentation browser at `/console/docs` and the console's two script files under `/console/assets/` are accessible without login. All other console routes require authentication.
 
 ## Configuration
 
@@ -299,7 +321,7 @@ Configuration precedence: CLI flags > environment variables > config file > defa
 
 ## DynamoDB Streams
 
-Extenddb implements DynamoDB Streams for change data capture. On the PostgreSQL, SQLite and MongoDB backends, stream records
+ExtendDB implements DynamoDB Streams for change data capture. On the PostgreSQL, SQLite and MongoDB backends, stream records
 are captured atomically with the data writes that produce them, inside the same transaction. On the Cassandra backend, an
 item mutation and the related stream record creation are generally non-atomic (TTL-enabled tables are the exception). A
 failure between the two can leave the item written with no stream record. Unlike Amazon DynamoDB, with ExtendDB both the
@@ -311,10 +333,10 @@ Stream records are retained for 24 hours. A background worker cleans up expired 
 
 ## Deployment Models
 
-extenddb is a single-binary server that connects to a storage backend. Deployment options include:
+ExtendDB is a single-binary server that connects to a storage backend. Deployment options include:
 
-- **Single-node**: extenddb + PostgreSQL on the same host (development, small workloads)
-- **Separated**: extenddb on an application server, PostgreSQL on a dedicated database server or managed service (RDS, Aurora, Cloud SQL)
+- **Single-node**: ExtendDB + PostgreSQL on the same host (development, small workloads)
+- **Separated**: ExtendDB on an application server, PostgreSQL on a dedicated database server or managed service (RDS, Aurora, Cloud SQL)
 - **Containerized**: Docker/Kubernetes with PostgreSQL as a sidecar or external service
 - **Air-gapped**: No internet connectivity required; all functionality is self-contained
 
@@ -325,7 +347,7 @@ The storage backend provides durability, replication, and backup. Use that backe
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
