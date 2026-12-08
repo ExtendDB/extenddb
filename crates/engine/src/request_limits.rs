@@ -195,7 +195,14 @@ pub(crate) fn check_batch_counts(
             return Err(validation_refusal(failed));
         }
     } else if tables.iter().any(|&(_, count)| outside(count).is_some()) {
-        return Err(quoted_refusal(tables, MAP_VALUE));
+        // The clause quotes the lists only. The handler refuses an entry that
+        // is not a list when it reads the request.
+        let lists: Vec<_> = tables
+            .iter()
+            .copied()
+            .filter(|(_, n)| n.is_some())
+            .collect();
+        return Err(quoted_refusal(&lists, MAP_VALUE));
     }
 
     let total: usize = tables.iter().filter_map(|(_, n)| *n).sum();
@@ -410,6 +417,11 @@ mod tests {
             bw(&[("a", 26), ("b", 0)], MAP_VALUE),
             bw(&[("a", 20), ("b", 10), ("c", 0)], MAP_VALUE),
             bw(&first(11, 0), MAP_VALUE),
+            (
+                "BatchWriteItem",
+                json!({"RequestItems": {"a": [], "b": {"x": 1}}}),
+                quoted(&[("a", 0)], MAP_VALUE),
+            ),
             (
                 bg,
                 bgi(&[("a", 101), ("b", 101)]),
