@@ -23,7 +23,7 @@
 
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
-use mongodb::bson::{self, Document, doc};
+use mongodb::bson::{self, Bson, Document, doc};
 
 use extenddb_storage::authorization_store::{AuthorizationStore, SessionData};
 use extenddb_storage::management_store::{OpError, OpResult};
@@ -379,8 +379,8 @@ impl AuthorizationStore for MongoCatalogStore {
 
 /// The fields that name the owner of a stored IAM document: its account,
 /// principal, group, session, policy, resource or tag key. The log line gives
-/// a string value of these fields and the BSON type of any other value, so it
-/// holds no policy, tag value or credential.
+/// their values as `logged` writes them, so it holds no policy, tag value or
+/// credential.
 const OWNER_FIELDS: [&str; 10] = [
     "account_id",
     "principal_type",
@@ -394,17 +394,27 @@ const OWNER_FIELDS: [&str; 10] = [
     "tag_key",
 ];
 
+/// A stored value as the log line of a document that cannot be read gives
+/// it. A string is quoted and escaped, so a quote or a line break in it
+/// cannot end the field or the line. An `ObjectId` is written as
+/// `ObjectId("<24 hex digits>")`, a form that `mongosh` accepts. Any other
+/// value gives only its BSON type, such as `<Int32>`.
+fn logged(value: &Bson) -> String {
+    match value {
+        Bson::String(s) => format!("{s:?}"),
+        Bson::ObjectId(_) => value.to_string(),
+        _ => format!("<{:?}>", value.element_type()),
+    }
+}
+
 /// The owner fields that `d` holds, as `field=value` pairs, for the log line
-/// of a document that cannot be read. A string value is quoted and escaped.
-/// Any other value gives only its BSON type, such as `<Int32>`.
+/// of a document that cannot be read.
 fn owner(d: &Document) -> String {
     OWNER_FIELDS
         .iter()
         .filter_map(|field| {
-            d.get(field).map(|value| match value.as_str() {
-                Some(s) => format!("{field}={s:?}"),
-                None => format!("{field}=<{:?}>", value.element_type()),
-            })
+            d.get(field)
+                .map(|value| format!("{field}={}", logged(value)))
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -415,7 +425,7 @@ fn owner(d: &Document) -> String {
 fn unreadable(collection: &str, d: &Document, fault: &str) -> OpError {
     tracing::error!(
         collection,
-        id = %d.get("_id").map_or_else(String::new, ToString::to_string),
+        id = %d.get("_id").map_or_else(String::new, logged),
         owner = %owner(d),
         "a stored IAM document cannot be read ({fault}); an authorization load \
          that needs it fails until the document is repaired or deleted"
@@ -471,9 +481,29 @@ fn bson_datetime_to_rfc3339(dt: &mongodb::bson::DateTime) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use mongodb::bson::{Binary, doc, spec::BinarySubtype};
+    use mongodb::bson::{Binary, doc, oid::ObjectId, spec::BinarySubtype};
 
-    use super::owner;
+    use super::{logged, owner};
+
+    /// The log line gives a stored `_id` as `logged` writes it: a string
+    /// quoted and escaped, an `ObjectId` in a form that `mongosh` accepts,
+    /// and the BSON type of any other value.
+    #[test]
+    fn the_log_line_gives_the_id_of_an_unreadable_document() {
+        let id = ObjectId::parse_str("6b0603127c34ca3ce12a6bdf").expect("an ObjectId");
+        let rows = [
+            (
+                doc! { "_id": id },
+                r#"ObjectId("6b0603127c34ca3ce12a6bdf")"#,
+            ),
+            (doc! { "_id": "b\"\nx" }, r#""b\"\nx""#),
+            (doc! { "_id": 7 }, "<Int32>"),
+            (doc! { "_id": { "a": "b\"" } }, "<EmbeddedDocument>"),
+        ];
+        for (d, want) in rows {
+            assert_eq!(logged(d.get("_id").expect("an _id")), want, "{d}");
+        }
+    }
 
     /// The owner part of the log line gives each owner field of an unreadable
     /// document as stored. It leaves out the document's content and a
