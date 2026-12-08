@@ -50,7 +50,7 @@ jobs:
     # runner group. PR_RUNNER changes the label of pull requests from branches
     # of this repository. See integration.yml.
     runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     services:
       cassandra:
         image: cassandra:4.1
@@ -73,7 +73,6 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: v0-cold-1644
           cache-on-failure: true
           # Only pushes to main save, so other runs restore main's cache.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -127,12 +126,6 @@ jobs:
         run: cargo test -p extenddb-storage-cassandra --features test-hooks --test direct_integration
         env:
           EXTENDDB_TEST_CASSANDRA: required
-      - name: Free disk at the end of the job (cold cache check)
-        if: always()
-        run: |
-          df -h /
-          du -sh target ~/.cargo ~/.rustup 2>/dev/null || true
-          docker system df || true
 
   # One release build shared by the jobs that test it; see integration.yml.
   build-cassandra:
