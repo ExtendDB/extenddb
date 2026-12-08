@@ -409,7 +409,8 @@ struct ListBackupsFilter {
 impl ListBackupsFilter {
     /// The filter with its `BackupType` only. The service checks that member
     /// before `ExclusiveStartBackupArn` (measured on 2026-12-08).
-    /// `with_bounds` reads the time bounds after the cursor, as before.
+    /// `list_backups` reads the time bounds with `with_bounds` after the cursor
+    /// (#1556 tracks that order).
     fn backup_type(body: &Value) -> Result<Self, DynamoDbError> {
         let backup_type = match body.get("BackupType") {
             // The service model's default.
