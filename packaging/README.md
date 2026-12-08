@@ -119,6 +119,11 @@ deliberate second step):
    migration"); `devtools/freeze-migrations --release-version X.Y.Z` makes
    both edits. The gate jobs of the release workflows run
    `devtools/check-released-through` on the tag and refuse it otherwise.
+   Run `devtools/upgrade-notes assemble X.Y.Z` after the last PR of the
+   release merges, and commit its changes in the release commit. The tag then
+   carries the upgrade manual with the release's entries
+   (`docs/manuals/upgrade-notes/README.md`). A note that merges later ships in
+   the next release.
 2. Rehearse first. Before the tag is pushed, run `devtools/release-dry-run`
    on the release commit: it runs the image workflows' gate and build steps
    on a developer's machine for the host's architecture (`--crates` adds
