@@ -193,3 +193,59 @@ async fn a_process_stopped_inside_a_bulk_batch_releases_the_write_owner_row() {
     drop(batch);
     s.cleanup().await;
 }
+
+/// A replaced item that holds U+0000 in a string goes into the ledger
+/// through the escape `item_data` uses, and reads back as `PutItem` stored
+/// it. PostgreSQL `jsonb` refuses the `\u0000` escape, so without the
+/// escape the batch fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_item_with_u0000_reads_back_from_the_ledger_as_stored() {
+    let test = "a_kept_item_with_u0000_reads_back_from_the_ledger_as_stored";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let _serial = SERIAL.lock().await;
+    let s = scratch().await;
+    let (key_info, _) = seeded_table(&s, "ledger_nul", 0).await;
+    let mut stored = item("k1", None);
+    stored.insert("note".to_owned(), AttributeValue::S("a\u{0}b".to_owned()));
+    s.engine
+        .put_item(
+            &key_info,
+            stored.clone(),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .expect("store the item that holds U+0000");
+    s.engine
+        .bulk_write_takeover(ACCOUNT, "op-nul", "owner-1", (0, 0))
+        .await
+        .expect("record the write owner");
+    let mut marked = row(item("k1", None));
+    marked.marker = Some(extenddb_storage::BulkRowMarker {
+        account_id: ACCOUNT.to_owned(),
+        operation_id: "op-nul".to_owned(),
+        file_index: 0,
+        row_index: 0,
+        owner: "owner-1".to_owned(),
+        keep_old: true,
+        settled: (0, 0),
+    });
+    s.engine
+        .put_items_batch(&key_info, vec![marked], None)
+        .await
+        .expect("replace the item with a batch that keeps it");
+    let kept: Vec<Option<Item>> = s
+        .engine
+        .bulk_rows_recorded(ACCOUNT, "op-nul", 0, 0, i64::MAX)
+        .await
+        .expect("read the ledger")
+        .into_iter()
+        .map(|recorded| recorded.old_image)
+        .collect();
+    assert_eq!(kept, vec![Some(stored)], "the ledger keeps the stored item");
+    s.cleanup().await;
+}
