@@ -28,8 +28,9 @@ use extenddb_storage::{
 use crate::MongoEngine;
 use crate::condition::condition_to_filter;
 use crate::data::{
-    binary_sk_to_hex, composite_id, data_collection_name, document_to_item, index_document,
-    index_entry_filter, item_to_document, pk_filter, sk_field_name, sk_suffix,
+    NAMES_ESCAPED, binary_sk_to_hex, composite_id, data_collection_name, document_to_item,
+    index_document, index_entry_filter, item_to_document, json_to_item_data, names_need_escape,
+    pk_filter, sk_field_name, sk_suffix,
 };
 use crate::pushdown::{Pushable, is_pushable};
 
@@ -37,8 +38,10 @@ use extenddb_core::types::{Projection, ProjectionType};
 
 /// Resolve a single-component update path for the native MongoDB fast path.
 /// Literal attribute names containing dots or beginning with `$` cannot be
-/// represented safely by MongoDB's ordinary update paths, so they must use
-/// the Rust/session path.
+/// represented safely by MongoDB's ordinary update paths, and a name
+/// containing U+0000 or U+0001 is stored escaped in a document marked
+/// `names_escaped` and as it is in another, which this path does not read,
+/// so they must use the Rust/session path.
 fn native_attribute_name(path: &[PathElement], maps: &ExpressionMaps) -> Option<String> {
     if path.len() != 1 {
         return None;
@@ -502,7 +505,24 @@ impl MongoEngine {
         // single-document atomicity instead. Two concurrent writes
         // serialize at the storage engine level; one wins the last-
         // writer-wins race and the other's version is overwritten.
-        // No txn, no retry loop, no possible 500 from contention.
+        //
+        // The one exception is two puts that both create the item: each
+        // finds no document and each inserts, and the second insert fails
+        // with a duplicate-key error. The collection has two unique
+        // indexes: `_id_`, and one on the key fields (`pk`, plus the sort
+        // key field on a table with a sort key). MongoDB retries such an
+        // upsert itself only when the filter is an equality on the fields
+        // of the index that raised the error. This filter names `pk` and,
+        // on a table with a sort key, the sort key field, so the server
+        // would retry a collision on the key-field index. Every
+        // duplicate-key error measured on MongoDB 7.0 names `_id_`, which
+        // the filter does not name, so the server does not retry it and
+        // this loop does. The error means another put's item is already in
+        // the collection, so the next attempt finds that item, replaces it
+        // and returns it as the old image; if a delete removed that item
+        // first, the next attempt inserts. Attempts share the transient
+        // retry budget and back off between them, as the transaction path
+        // below does.
         if condition.is_none()
             && stream.is_none()
             && self.gsi_cache_get_fresh(&key_info.table_id) == Some(false)
@@ -513,13 +533,23 @@ impl MongoEngine {
                 .upsert(true)
                 .return_document(ReturnDocument::Before)
                 .build();
-            let old_doc = coll
-                .find_one_and_replace(key_filter, new_doc)
-                .with_options(opts)
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let old_item = old_doc.as_ref().map(document_to_item).transpose()?;
-            return Ok(if return_old { old_item } else { None });
+            for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+                match coll
+                    .find_one_and_replace(key_filter.clone(), &new_doc)
+                    .with_options(opts.clone())
+                    .await
+                {
+                    Ok(old_doc) => {
+                        let old_item = old_doc.as_ref().map(document_to_item).transpose()?;
+                        return Ok(if return_old { old_item } else { None });
+                    }
+                    Err(e) if is_duplicate_key(&e) => {
+                        backoff_sleep(attempt).await;
+                    }
+                    Err(e) => return Err(StorageError::Internal(e.to_string())),
+                }
+            }
+            return Err(create_race_exhausted(TRANSIENT_RETRY_ATTEMPTS));
         }
 
         let mut session = self
@@ -529,6 +559,7 @@ impl MongoEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let tx_options = self.write_transaction_options();
+        let mut lost_create_races = 0;
 
         let mut last_cause = String::new();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
@@ -545,6 +576,9 @@ impl MongoEngine {
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
 
+            // Set when the unconditional upsert below hit a duplicate key on
+            // `_id`.
+            let mut lost_create_race = false;
             let attempt_res: Result<Option<Item>, TxErr> = async {
                 let old_item: Option<Item>;
 
@@ -611,12 +645,34 @@ impl MongoEngine {
                         .upsert(true)
                         .return_document(ReturnDocument::Before)
                         .build();
-                    let old_doc = coll
+                    // A put that loses the create race to another put does
+                    // not reach the duplicate-key arm here. Inside a
+                    // snapshot transaction MongoDB 7.0 reports that
+                    // collision as WriteConflict (code 112,
+                    // `WiredTigerIdIndex::_insert: index: _id_`) with the
+                    // TransientTransactionError label, whether the other
+                    // put is still open or committed after this
+                    // transaction's snapshot, and `TxErr::from` retries it.
+                    // The arm is a defence: a duplicate-key error here means
+                    // a document in this transaction's snapshot holds the
+                    // item's `_id` without matching the key filter. It runs
+                    // the transaction again with the retry budget and
+                    // backoff of a write conflict, and the put gives up with
+                    // the create race error when every attempt meets that
+                    // document.
+                    let old_doc = match coll
                         .find_one_and_replace(key_filter.clone(), new_doc)
                         .with_options(opts)
                         .session(&mut session)
                         .await
-                        .map_err(TxErr::from)?;
+                    {
+                        Ok(old_doc) => old_doc,
+                        Err(e) if is_duplicate_key(&e) => {
+                            lost_create_race = true;
+                            return Err(TxErr::Transient(e.to_string()));
+                        }
+                        Err(e) => return Err(TxErr::from(e)),
+                    };
                     old_item = old_doc.as_ref().map(document_to_item).transpose()?;
                 }
 
@@ -656,6 +712,9 @@ impl MongoEngine {
                 Err(TxErr::Transient(cause)) => {
                     last_cause = crate::write_conflict::retrying("PutItem", attempt, cause);
                     let _ = session.abort_transaction().await;
+                    if lost_create_race {
+                        lost_create_races += 1;
+                    }
                     backoff_sleep(attempt).await;
                     continue;
                 }
@@ -664,6 +723,12 @@ impl MongoEngine {
                     return Err(e);
                 }
             }
+        }
+
+        // Every attempt met a document that holds the item's `_id`: give up
+        // with the create race error the sessionless path returns.
+        if lost_create_races == TRANSIENT_RETRY_ATTEMPTS {
+            return Err(create_race_exhausted(lost_create_races));
         }
 
         // Retry ceiling exhausted: see `write_conflict::retry_budget_exhausted`.
@@ -899,8 +964,9 @@ impl MongoEngine {
         // common (no-GSI) case; when the cache is stale-or-unknown
         // we fall through to the slow path which is authoritative. Key
         // attribute names that are not plain path names (a dot, a leading
-        // `$`) also take the slow path, because the upsert writes the key
-        // attributes as `item_data.<name>` (see `update_create`).
+        // `$`, U+0000 or U+0001) also take the slow path, because the
+        // upsert writes the key attributes as `item_data.<name>` (see
+        // `update_create`).
         if condition.is_none()
             && !return_old
             && stream.is_none()
@@ -1834,7 +1900,15 @@ impl MongoEngine {
                         _ => return None, // complex expressions (if_not_exists, list_append, arithmetic)
                     };
                     let field = format!("item_data.{attr_name}");
+                    // The value lands inside item_data. A nested field name
+                    // holding U+0000 or U+0001 is stored escaped in a marked
+                    // document and as it is in another, and this path does
+                    // not read the document, so such a value takes the slow
+                    // path; any other value is stored the same in both.
                     let val_json = serde_json::to_value(val).ok()?;
+                    if names_need_escape(&val_json) {
+                        return None;
+                    }
                     let val_bson = bson::to_bson(&val_json).ok()?;
                     set_doc.insert(field, val_bson);
                 }
@@ -2254,8 +2328,10 @@ impl MongoEngine {
 
         let record_json =
             serde_json::to_value(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
-        let record_bson =
-            bson::to_bson(&record_json).map_err(|e| StorageError::Internal(e.to_string()))?;
+        // The record's key and image maps carry attribute names as object
+        // keys, which become BSON field names; convert through the same
+        // helper as item_data, and mark the record when it escaped them.
+        let (record_bson, escaped) = json_to_item_data(record_json)?;
 
         // key_info already carries table_id — no need to re-read the catalog
         // just to resolve it, and re-reading inside the session against the
@@ -2263,16 +2339,20 @@ impl MongoEngine {
         // needlessly.
         let table_id = &key_info.table_id;
 
+        let mut record_doc = doc! {
+            "sequence_number": &record.dynamodb.sequence_number,
+            "shard_id": &shard_id,
+            "table_id": table_id,
+            "event_name": crate::stream_engine::event_name_ddb_str(record.event_name),
+            "record_data": record_bson,
+            "created_at": created_at,
+        };
+        if escaped {
+            record_doc.insert(NAMES_ESCAPED, true);
+        }
         let records_coll = self.data_db.collection::<Document>("stream_records");
         records_coll
-            .insert_one(doc! {
-                "sequence_number": &record.dynamodb.sequence_number,
-                "shard_id": &shard_id,
-                "table_id": table_id,
-                "event_name": crate::stream_engine::event_name_ddb_str(record.event_name),
-                "record_data": record_bson,
-                "created_at": created_at,
-            })
+            .insert_one(record_doc)
             .session(&mut *session)
             .await
             .map_err(crate::write_conflict::transaction_error)?;
@@ -3891,17 +3971,38 @@ pub(crate) enum CommitOutcome {
     RerunBody(String),
 }
 
-/// Detect a duplicate-key error (E11000, code 11000). Used at
-/// conditional-insert sites — a duplicate is the manifestation of a
-/// conditional-put race, so it must be surfaced as
-/// `ConditionalCheckFailedException` rather than a 500.
+/// Detect a duplicate-key error (E11000, code 11000).
+///
+/// The driver reports it in two forms: `insert_one` returns it as a write
+/// error, and `findAndModify` (`find_one_and_replace` with upsert) returns
+/// it as a command error. At conditional-insert sites a duplicate is the
+/// manifestation of a conditional-put race, so it must be surfaced as
+/// `ConditionalCheckFailedException` rather than a 500. At unconditional
+/// upsert sites it means another put created the item first, and the put
+/// is retried so that it replaces that item.
 pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
-    matches!(
-        *e.kind,
-        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
-            mongodb::error::WriteError { code: 11000, .. }
-        ))
-    )
+    matches!(*e.kind, mongodb::error::ErrorKind::Command(ref c) if c.code == 11000)
+        || matches!(
+            *e.kind,
+            mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
+                mongodb::error::WriteError { code: 11000, .. }
+            ))
+        )
+}
+
+/// The error when every attempt of an unconditional PutItem lost the create
+/// race: on the sessionless path, each attempt found no item, and its insert
+/// hit an item another writer created, which was deleted again before the
+/// next attempt read it; on the transaction path, every attempt met a
+/// document that holds the item's `_id` without matching the key filter.
+/// `attempt` is the number of attempts made. The message is the internal
+/// error (HTTP 500) the PostgreSQL backend returns when its own retries of
+/// this race run out.
+fn create_race_exhausted(attempt: u32) -> StorageError {
+    StorageError::Internal(format!(
+        "PutItem could not create the item after {attempt} attempts: each insert lost the \
+         create race to a concurrent writer"
+    ))
 }
 
 /// Build a `mongodb::error::Error` carrying the given error labels.
@@ -4462,6 +4563,31 @@ mod tests {
         assert!(!is_transient_write_conflict(&e));
     }
 
+    /// Build a write error with the given code, the form `insert_one`
+    /// returns.
+    fn write_error(code: i32) -> mongodb::error::Error {
+        let write_error: mongodb::error::WriteError = bson::from_document(doc! {
+            "code": code,
+            "codeName": "SyntheticTestError",
+            "errmsg": "synthetic write error",
+        })
+        .expect("static WriteError document deserializes");
+        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(write_error))
+            .into()
+    }
+
+    #[test]
+    fn duplicate_key_is_recognized_as_a_command_error_and_as_a_write_error() {
+        // findAndModify, which an upserting find_one_and_replace sends,
+        // reports E11000 as a command error.
+        assert!(is_duplicate_key(&command_error(11000)));
+        // insert_one reports it as a write error.
+        assert!(is_duplicate_key(&write_error(11000)));
+        assert!(!is_duplicate_key(&command_error(112)));
+        assert!(!is_duplicate_key(&write_error(112)));
+        assert!(!is_transient_write_conflict(&command_error(11000)));
+    }
+
     #[derive(Default)]
     struct RecordingGsiIndexWriter {
         direct_writes: AtomicUsize,
@@ -4739,6 +4865,43 @@ transaction_read_concern = "majority""#,
         let path = vec![PathElement::Attribute("#name".to_owned())];
 
         assert_eq!(native_attribute_name(&path, &maps), None);
+    }
+
+    #[test]
+    fn native_update_rejects_control_character_literal_attribute_names() {
+        // A marked document stores the escaped form of U+0000 and U+0001
+        // in field names, so a native update path built from the raw name
+        // would target a different field there; these names must use the
+        // Rust/session path.
+        for name in ["a\u{0}b", "a\u{1}b"] {
+            let mut names = std::collections::HashMap::new();
+            names.insert("name".to_owned(), name.to_owned());
+            let maps = ExpressionMaps::new(names, std::collections::HashMap::new());
+            let path = vec![PathElement::Attribute("#name".to_owned())];
+
+            assert_eq!(native_attribute_name(&path, &maps), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn native_update_leaves_a_value_with_control_character_field_names() {
+        // A marked document stores such a nested name escaped and another
+        // document stores it as it is, and the native path reads neither, so
+        // the update takes the session path. A plain nested name stays native.
+        for (key, native) in [("k\u{0}", false), ("k\u{1}", false), ("k\u{2}", true)] {
+            let inner =
+                std::collections::BTreeMap::from([(key.to_owned(), AttributeValue::S("v".into()))]);
+            let values =
+                std::collections::HashMap::from([("m".to_owned(), AttributeValue::M(inner))]);
+            let maps = ExpressionMaps::new(std::collections::HashMap::new(), values);
+            let tokens = expression::tokenize("SET a = :m").unwrap();
+            let actions = expression::parse_update(&tokens).unwrap();
+            assert_eq!(
+                MongoEngine::try_build_native_update(&actions, &maps).is_some(),
+                native,
+                "{key:?}"
+            );
+        }
     }
 
     #[test]
