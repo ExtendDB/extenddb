@@ -131,18 +131,13 @@ pub(super) struct Findings {
     /// checks (a DELETE keyed `pk = pk`, a missing index and a batch SELECT
     /// give this refusal; a number overflow, a missing parameter and a
     /// projection refusal keep their own; measured 2026-12-07).
-    distinct_operand: Option<String>,
+    pub(super) distinct_operand: Option<String>,
+    /// Set once a predicate holds an operand an ordering operator refuses
+    /// before any repeat is found: the service reports that refusal, so no
+    /// repeat is kept after it (see `Parser::refuse_repeated_first_operand`).
+    pub(super) ordering_fault_first: bool,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,
-}
-
-impl Findings {
-    /// Keep the first refusal of a repeated first operand.
-    pub(super) fn keep_distinct_operand(&mut self, message: String) {
-        if self.distinct_operand.is_none() {
-            self.distinct_operand = Some(message);
-        }
-    }
 }
 
 /// The parts of a statement, in the order their refusals are reported.
@@ -376,7 +371,11 @@ impl Parser {
             refusal = refusal.or(found.after_where);
         }
         // A repeated first operand comes last of the checks made at parse
-        // time, in every statement that parses and has a WHERE condition.
+        // time, in every statement that parses and has a WHERE condition. A
+        // refusal that stops the parse (a call with a wrong argument, as in
+        // `a = @a AND attribute_exists(1)`) comes first here; the service
+        // reports the repeat for those (measured 2026-12-08), which is not
+        // changed.
         if result.is_ok() && condition {
             refusal = refusal.or(found.distinct_operand);
         }

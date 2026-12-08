@@ -174,11 +174,13 @@ impl Parser {
                 let mut it = args.into_iter();
                 let a = it.next().unwrap();
                 let b = it.next().unwrap();
-                return self.after_predicate(match lname.as_str() {
+                let call = match lname.as_str() {
                     "begins_with" => WhereExpr::BeginsWith(a, b),
                     "contains" => WhereExpr::Contains(a, b),
                     _ => WhereExpr::AttributeType(a, b),
-                });
+                };
+                self.refuse_repeated_first_operand(&call);
+                return self.after_predicate(call);
             }
             // In brackets a size call may stand alone as a value, so it is
             // read as an operand (measured 2026-11-06: `m[k[size(x)]]` is

@@ -15,8 +15,22 @@ fn refusal(operator: &str, name: &str) -> String {
 }
 
 fn request(sql: &str) -> PResult<Statement> {
-    parse_for_execute_statement(sql, 0)
+    parse_for_execute_statement(sql, &[])
 }
+
+/// `count` parameters, none of them refused by an ordering operator.
+fn bound(count: usize) -> Vec<AttributeValue> {
+    vec![AttributeValue::S(String::new()); count]
+}
+
+fn request_with(sql: &str, parameters: &[AttributeValue]) -> PResult<Statement> {
+    parse_for_execute_statement(sql, parameters)
+}
+
+const BOOL_GREATER: &str = "Incorrect operand type for operator or function; operator or \
+                            function: >, operand type: BOOL";
+const BOOL_BETWEEN: &str = "Incorrect operand type for operator or function; operator or \
+                            function: BETWEEN, operand type: BOOL";
 
 fn request_err(sql: &str) -> String {
     request(sql).unwrap_err().message
@@ -48,6 +62,7 @@ fn a_repeated_first_operand_is_refused_in_each_measured_form() {
 fn the_other_comparisons_not_in_not_between_and_nested_paths_are_refused() {
     for (condition, operator, name) in [
         ("a <> a", "<>", "[a]"),
+        ("a != a", "<>", "[a]"),
         ("a < a", "<", "[a]"),
         ("a <= a", "<=", "[a]"),
         ("a > a", ">", "[a]"),
@@ -89,7 +104,7 @@ fn every_statement_kind_and_request_kind_is_refused() {
             "ExecuteStatement or batch: {sql}"
         );
         assert_eq!(
-            parse_for_request(sql, 0).unwrap_err().message,
+            parse_for_request(sql, &[]).unwrap_err().message,
             expected,
             "transaction: {sql}"
         );
@@ -122,11 +137,11 @@ fn the_other_refusals_of_the_statement_come_first() {
             PARAMETER_COUNT_MISMATCH,
         ),
     ] {
-        let message = parse_for_execute_statement(sql, parameters)
+        let message = parse_for_execute_statement(sql, &bound(parameters))
             .unwrap_err()
             .message;
         assert!(message.starts_with(expected), "{sql}: {message}");
-        let main = parse_for_execute_statement(&sql.replace("a = a", "a = b"), parameters)
+        let main = parse_for_execute_statement(&sql.replace("a = a", "a = b"), &bound(parameters))
             .unwrap_err()
             .message;
         assert_eq!(message, main, "{sql}");
@@ -180,4 +195,141 @@ fn operands_that_differ_are_not_refused() {
 fn a_syntax_error_in_the_statement_comes_first() {
     let m = request_err("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND a = a AND b IN");
     assert!(!m.starts_with("The first operand must be distinct"), "{m}");
+}
+
+#[test]
+fn the_first_repeat_in_the_statement_is_named() {
+    for (condition, name) in [
+        ("a = a AND b = b", "[a]"),
+        ("b = b AND a = a", "[b]"),
+        ("a = a OR b IN (b, 1)", "[a]"),
+        ("contains(a, a) AND b = b", "[a]"),
+        ("b = b AND contains(a, a)", "[b]"),
+    ] {
+        let message = request_err(&format!(
+            "SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {condition}"
+        ));
+        assert!(
+            message.ends_with(&format!("first operand: {name}")),
+            "{condition}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_repeat_is_found_at_any_member_of_an_in_list() {
+    for (condition, name) in [
+        ("a IN [2, a]", "[a]"),
+        ("a IN (b, a)", "[a]"),
+        ("a IN (1, 2, 3, a)", "[a]"),
+        ("a.b IN (1, a.b)", "[a, b]"),
+        ("a NOT IN (b, a)", "[a]"),
+    ] {
+        assert_eq!(
+            request_err(&format!(
+                "SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {condition}"
+            )),
+            refusal("IN", name),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn a_repeat_in_a_condition_function_is_refused_with_the_function_named() {
+    for (condition, function, name) in [
+        ("contains(a, a)", "contains", "[a]"),
+        ("begins_with(a, a)", "begins_with", "[a]"),
+        ("attribute_type(a, a)", "attribute_type", "[a]"),
+        ("contains(pk, pk)", "contains", "[pk]"),
+        ("begins_with(sk, sk)", "begins_with", "[sk]"),
+        ("contains(a.b, a.b)", "contains", "[a, b]"),
+    ] {
+        assert_eq!(
+            request_err(&format!(
+                "SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {condition}"
+            )),
+            refusal(function, name),
+            "{condition}"
+        );
+    }
+    for condition in [
+        "contains(a, b)",
+        "begins_with(a, 'a')",
+        "attribute_type(a, 'S')",
+    ] {
+        assert!(
+            request(&format!(
+                "SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {condition}"
+            ))
+            .is_ok(),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
+    let bool_parameter = [AttributeValue::Bool(true)];
+    // The refused operand is written at or before the repeat: it is the
+    // statement's first fault, so the parse passes it on to the operand type
+    // check.
+    for (sql, parameters) in [
+        ("x > true AND a = a", &[][..]),
+        ("x > ? AND a = a", &bool_parameter[..]),
+        ("x BETWEEN true AND 2 AND a = a", &[][..]),
+        ("a BETWEEN a AND true", &[][..]),
+        ("a BETWEEN true AND a", &[][..]),
+        ("x > true AND a = a AND b = b", &[][..]),
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        assert!(request_with(&sql, parameters).is_ok(), "{sql}");
+        let Ok(statement) = request_with(&sql, parameters) else {
+            unreachable!()
+        };
+        let message =
+            crate::partiql::operand_types::check_ordering_operands(&statement, parameters)
+                .unwrap_err();
+        assert!(
+            message == BOOL_GREATER || message == BOOL_BETWEEN,
+            "{sql}: {message}"
+        );
+    }
+    // A repeat written first keeps the repeat.
+    for (sql, parameters) in [
+        ("a = a AND x > true", &[][..]),
+        ("a = a AND x > ?", &bool_parameter[..]),
+        ("a = a AND x BETWEEN true AND 2", &[][..]),
+        ("a < a AND x > true", &[][..]),
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        let message = request_with(&sql, parameters).unwrap_err().message;
+        assert!(
+            message.starts_with("The first operand must be distinct"),
+            "{sql}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_equality_with_a_bool_parameter_is_not_refused_for_its_type() {
+    // `x = ?` accepts every type, so the repeat is the first fault.
+    let sql = "SELECT pk FROM \"tbl\" WHERE pk = 'a' AND x = ? AND a = a";
+    let message = request_with(sql, &[AttributeValue::Bool(true)])
+        .unwrap_err()
+        .message;
+    assert_eq!(message, refusal("=", "[a]"));
+}
+
+#[test]
+fn a_refusal_that_is_not_a_syntax_error_replaces_the_repeat() {
+    // The repeat is reported only for a statement that parses: here the
+    // function call is refused first. The service gives the repeat for this
+    // statement (measured 2026-12-08); that is not changed here.
+    let message =
+        request_err("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND a = @a AND attribute_exists(1)");
+    assert!(
+        !message.starts_with("The first operand must be distinct"),
+        "{message}"
+    );
 }

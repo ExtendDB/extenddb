@@ -7,17 +7,19 @@ repeated among the other operands of a comparison, `IN` or `BETWEEN`.
 The service refuses the statement before it looks up the table, in every
 statement kind (SELECT, SELECT on an index, UPDATE, DELETE) and in every
 request kind (ExecuteStatement, BatchExecuteStatement, ExecuteTransaction).
+The first fault in the statement is the one it reports: an operand an ordering
+operator refuses (BOOL, for example) that is written at or before the repeat
+replaces the repeat, and a repeat written first replaces what follows it.
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
-assertions. The expected values are those measured on the service in ExtendDB
-issue 1544 (2026-12-01) and by the reviewer of PR 1616 (2026-12-07). The
-operator name the service prints for `<>`, `<=`, `>`, `NOT IN` and
-`NOT BETWEEN` was not recorded, so those rows check the text around it.
+assertions. The expected values were measured on the service on 2026-12-01,
+2026-12-07 and 2026-12-08.
 Tables use the ``extenddb-measure-pqd-`` prefix and are deleted at the end.
 """
 
 from __future__ import annotations
 
+import time
 import uuid
 
 import pytest
@@ -31,6 +33,19 @@ DISTINCT = (
     "The first operand must be distinct from the remaining operands for this "
     "operator or function; operator: {op}, first operand: [{name}]"
 )
+
+
+def _wait_for_index(client, name, timeout=120.0):
+    """Poll DescribeTable until every global secondary index is ACTIVE."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        indexes = client.describe_table(TableName=name)["Table"].get(
+            "GlobalSecondaryIndexes", []
+        )
+        if all(index.get("IndexStatus") == "ACTIVE" for index in indexes):
+            return
+        time.sleep(1.0)
+    raise TimeoutError(f"Indexes of {name} did not become ACTIVE within {timeout}s")
 
 
 @pytest.fixture(scope="module")
@@ -55,6 +70,7 @@ def table(dynamodb_client):
     )
     try:
         wait_for_active(dynamodb_client, name)
+        _wait_for_index(dynamodb_client, name)
         dynamodb_client.put_item(
             TableName=name, Item={"pk": {"S": "a"}, "gk": {"S": "a"}}
         )
@@ -62,8 +78,9 @@ def table(dynamodb_client):
     finally:
         try:
             dynamodb_client.delete_table(TableName=name)
-        except ClientError:
-            pass
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                raise
 
 
 CASES = [
@@ -119,29 +136,67 @@ def _is_distinct(message, name):
     )
 
 
-# Forms whose operator name was not recorded: the text around it is checked.
+# The operator is named `<>` for `<>` and `!=`, `IN` for NOT IN and `BETWEEN`
+# for NOT BETWEEN (measured 2026-12-08).
 OTHER_FORMS = [
-    ("a <> a", "a"),
-    ("a < a", "a"),
-    ("a >= a", "a"),
-    ("a > a", "a"),
-    ("a <= a", "a"),
-    ("a NOT IN <<a>>", "a"),
-    ("a NOT BETWEEN a AND 2", "a"),
-    ("a.b = a.b", "a, b"),
-    ("a[0] = a[0]", "a, [0]"),
+    ("a <> a", "<>", "a"),
+    ("a != a", "<>", "a"),
+    ("a < a", "<", "a"),
+    ("a >= a", ">=", "a"),
+    ("a > a", ">", "a"),
+    ("a <= a", "<=", "a"),
+    ("a NOT IN <<a>>", "IN", "a"),
+    ("a NOT BETWEEN a AND 2", "BETWEEN", "a"),
+    ("a.b = a.b", "=", "a, b"),
+    ("a[0] = a[0]", "=", "a, [0]"),
+    ("a IN [2, a]", "IN", "a"),
+    ("a IN (b, a)", "IN", "a"),
+    ("a BETWEEN 1 AND a", "BETWEEN", "a"),
+    ("a = a AND b = b", "=", "a"),
+    ("b = b AND a = a", "=", "b"),
+    ("contains(a, a)", "contains", "a"),
+    ("begins_with(a, a)", "begins_with", "a"),
+    ("attribute_type(a, a)", "attribute_type", "a"),
+    ("contains(pk, pk)", "contains", "pk"),
+    ("begins_with(pk, pk)", "begins_with", "pk"),
+    ("contains(a, a) AND b = b", "contains", "a"),
 ]
 
 
-@pytest.mark.parametrize(("where", "name"), OTHER_FORMS)
-def test_other_operators_and_nested_paths_are_refused(
-    dynamodb_client, table, where, name
+@pytest.mark.parametrize(("where", "op", "name"), OTHER_FORMS)
+def test_other_operators_functions_and_nested_paths_are_refused(
+    dynamodb_client, table, where, op, name
 ):
     code, message = _error_of(
         dynamodb_client, f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND {where}"
     )
     assert code == "ValidationException"
-    assert _is_distinct(message, name), message
+    assert message == DISTINCT.format(op=op, name=name)
+
+
+def test_a_repeated_sort_key_in_a_function_is_refused(dynamodb_client, table):
+    code, message = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND begins_with(pk, pk)",
+    )
+    assert code == "ValidationException"
+    assert message == DISTINCT.format(op="begins_with", name="pk")
+
+
+def test_the_refusal_of_a_function_comes_before_the_table_is_looked_up(
+    dynamodb_client, table
+):
+    for where, op, name in [
+        ("a = a AND contains(b, b)", "=", "a"),
+        ("contains(b, b) AND a = a", "contains", "b"),
+        ("begins_with(b, b) AND a = a", "begins_with", "b"),
+    ]:
+        code, message = _error_of(
+            dynamodb_client,
+            f"SELECT pk FROM \"{table}-absent\" WHERE pk = 'a' AND {where}",
+        )
+        assert code == "ValidationException"
+        assert message == DISTINCT.format(op=op, name=name)
 
 
 def test_an_update_is_refused(dynamodb_client, table):
@@ -282,11 +337,83 @@ def test_a_count_projection_keeps_its_refusal(dynamodb_client, table):
     assert not repeated[1].startswith(PREFIX)
 
 
-def test_a_bool_parameter_refusal_is_replaced_by_the_repeat(dynamodb_client, table):
+# The first fault in the statement is reported. An operand an ordering operator
+# refuses (BOOL) keeps its own refusal when it is written at or before the
+# repeat; `=` and `<>` accept every type, so a BOOL operand there is no fault.
+
+BOOL_OPERAND = (
+    "Incorrect operand type for operator or function; operator or function: "
+    "{op}, operand type: BOOL"
+)
+
+TYPE_FIRST = [
+    ("x > true AND a = a", ">", None),
+    ("x > ? AND a = a", ">", [{"BOOL": True}]),
+    ("x BETWEEN true AND 2 AND a = a", "BETWEEN", None),
+    ("a BETWEEN a AND true", "BETWEEN", None),
+    ("a BETWEEN true AND a", "BETWEEN", None),
+    ("x > true AND a = a AND b = b", ">", None),
+]
+
+
+@pytest.mark.parametrize(("where", "op", "parameters"), TYPE_FIRST)
+def test_a_type_refusal_written_before_the_repeat_is_kept(
+    dynamodb_client, table, where, op, parameters
+):
     code, message = _error_of(
         dynamodb_client,
-        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND a = @a AND x = ?",
-        parameters=[{"BOOL": True}],
+        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND {where}",
+        parameters=parameters,
+    )
+    assert code == "ValidationException"
+    assert message == BOOL_OPERAND.format(op=op)
+
+
+@pytest.mark.parametrize(
+    ("where", "parameters"),
+    [
+        ("a = a AND x > true", None),
+        ("a = a AND x > ?", [{"BOOL": True}]),
+        ("a = a AND x BETWEEN true AND 2", None),
+        ("x = ? AND a = a", [{"BOOL": True}]),
+    ],
+)
+def test_a_repeat_written_first_replaces_the_type_refusal(
+    dynamodb_client, table, where, parameters
+):
+    code, message = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND {where}",
+        parameters=parameters,
     )
     assert code == "ValidationException"
     assert message == DISTINCT.format(op="=", name="a")
+
+
+def test_a_type_refusal_before_the_repeat_is_kept_in_an_update(dynamodb_client, table):
+    code, message = _error_of(
+        dynamodb_client,
+        f"UPDATE \"{table}\" SET y = 1 WHERE pk = 'a' AND x > true AND a = a",
+    )
+    assert code == "ValidationException"
+    assert message == BOOL_OPERAND.format(op=">")
+
+
+def test_a_type_refusal_before_the_repeat_is_kept_in_a_batch_and_a_transaction(
+    dynamodb_client, table
+):
+    statement = f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND x > true AND a = a"
+    batch = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    error = batch["Responses"][0]["Error"]
+    assert not error["Message"].startswith(PREFIX), error
+    assert "operand type: BOOL" in error["Message"], error
+    with pytest.raises(ClientError) as excinfo:
+        dynamodb_client.execute_transaction(
+            TransactStatements=[
+                {"Statement": f"SELECT pk FROM \"{table}\" WHERE pk = 'a'"},
+                {"Statement": statement},
+            ]
+        )
+    message = excinfo.value.response["Error"]["Message"]
+    assert PREFIX not in message, message
+    assert "operand type: BOOL" in message, message

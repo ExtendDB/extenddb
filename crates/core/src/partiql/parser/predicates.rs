@@ -7,6 +7,7 @@
 use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser};
 use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
 use crate::partiql::lexer::{TokenKind, WordClass, is_function_keyword, word_class};
+use crate::partiql::operand_types::ordering_fault;
 use crate::types::AttributeValue;
 
 impl Parser {
@@ -52,20 +53,36 @@ impl Parser {
         self.after_predicate(WhereExpr::Not(Box::new(predicate)))
     }
 
-    /// Keep the refusal of a comparison, `IN` or `BETWEEN` (with or without
-    /// `NOT`) whose first operand is a path that is repeated among the other
-    /// operands. Measured on DynamoDB 2026-12-01 for `=`, `IN` and `BETWEEN`
-    /// on a name (`a = @a`, `@pk = @pk`, `a IN <<a>>`, `pk IN [@pk]`,
-    /// `a IN (@a, 2)`, `a BETWEEN @a AND 2`; `@` reads as the name) and
-    /// 2026-12-07 (reviewer of #1616) for `<>`, `<`, `>=`, `NOT IN`,
-    /// `NOT BETWEEN` and the nested paths `a.b` and `a[0]`, in every
-    /// statement kind. The text is the one the service gives for `contains`
-    /// and for search filters, without a prefix. The path is printed as
-    /// `[a]`, `[a, b]` or `[a, [0]]`. Not measured: the operator name the
-    /// service prints for `<>`, `<=`, `>`, `NOT IN` and `NOT BETWEEN`; this
-    /// prints the symbol as written and, for `NOT`, the operator it negates.
+    /// Keep the refusal of a comparison, `IN`, `BETWEEN` (with or without
+    /// `NOT`) or `contains`, `begins_with` and `attribute_type` whose first
+    /// operand is a path that is repeated among the other operands. Measured
+    /// on DynamoDB 2026-12-01 for `=`, `IN` and `BETWEEN` on a name (`a =
+    /// @a`, `@pk = @pk`, `a IN <<a>>`, `pk IN [@pk]`, `a IN (@a, 2)`, `a
+    /// BETWEEN @a AND 2`; `@` reads as the name) and 2026-12-07 for `<>`,
+    /// `<`, `>=`, `NOT IN`, `NOT BETWEEN` and the nested paths `a.b` and
+    /// `a[0]`, in every statement kind, and 2026-12-08 for every operator
+    /// name below and for the three functions. The text is the one the
+    /// service gives for search filters, without a prefix. The path is
+    /// printed as `[a]`, `[a, b]` or `[a, [0]]`. The operator is named `<>`
+    /// for `<>` and `!=`, `<=`, `>`, `IN` for `NOT IN`, `BETWEEN` for `NOT
+    /// BETWEEN`, and the function's own name.
+    ///
+    /// The first fault in the statement is the one reported: a refusal of an
+    /// ordering operand (see [`ordering_fault`]) in this predicate or an
+    /// earlier one replaces the repeat, and a repeat written first replaces
+    /// the operand refusals after it (measured 2026-12-08).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
-        let (operator, first, rest): (&str, &Operand, Vec<&Operand>) = match expr {
+        if !self.in_where || self.found.distinct_operand.is_some() {
+            return;
+        }
+        let types = |index: usize| self.parameter_types.get(index).copied().flatten();
+        if ordering_fault(expr, &types) {
+            self.found.ordering_fault_first = true;
+        }
+        if self.found.ordering_fault_first {
+            return;
+        }
+        let (operator, first, repeated): (&str, &Operand, bool) = match expr {
             WhereExpr::Compare(first, op, other) => {
                 let symbol = match op {
                     CompareOp::Eq => "=",
@@ -75,23 +92,38 @@ impl Parser {
                     CompareOp::Gt => ">",
                     CompareOp::Ge => ">=",
                 };
-                (symbol, first, vec![other])
+                (symbol, first, [other].into_iter().any(|o| o == first))
             }
-            WhereExpr::In(first, items) => ("IN", first, items.iter().collect()),
-            WhereExpr::Between(first, low, high) => ("BETWEEN", first, vec![low, high]),
+            WhereExpr::In(first, items) => ("IN", first, items.iter().any(|o| o == first)),
+            WhereExpr::Between(first, low, high) => (
+                "BETWEEN",
+                first,
+                [low, high].into_iter().any(|o| o == first),
+            ),
+            WhereExpr::BeginsWith(first, other) => (
+                "begins_with",
+                first,
+                [other].into_iter().any(|o| o == first),
+            ),
+            WhereExpr::Contains(first, other) => {
+                ("contains", first, [other].into_iter().any(|o| o == first))
+            }
+            WhereExpr::AttributeType(first, other) => (
+                "attribute_type",
+                first,
+                [other].into_iter().any(|o| o == first),
+            ),
             _ => return,
         };
-        let Operand::Path(path) = first else { return };
-        let repeated = rest
-            .into_iter()
-            .any(|o| matches!(o, Operand::Path(p) if p == path));
-        if repeated && self.in_where {
-            let refusal = format!(
+        // Only a name repeats: a literal or a call is not compared.
+        if let Operand::Path(path) = first
+            && repeated
+        {
+            self.found.distinct_operand = Some(format!(
                 "The first operand must be distinct from the remaining operands for this \
                  operator or function; operator: {operator}, first operand: {}",
                 printed_path(path)
-            );
-            self.found.keep_distinct_operand(refusal);
+            ));
         }
     }
 
