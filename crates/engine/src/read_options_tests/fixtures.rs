@@ -106,5 +106,6 @@ pub(super) fn table_info(name: &str) -> TableKeyInfo {
         local_secondary_indexes: lsis,
         stream_specification: None,
         vector_indexes: Vec::new(),
+        creation_date_time: 0.0,
     }
 }
