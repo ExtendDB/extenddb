@@ -1274,7 +1274,7 @@ mod tests {
         let (owned, left_alone) = split_keyspaces(
             names(&[
                 "cui_catalog",
-                "cui_account_346032218963",
+                "cui_account_111122223333",
                 "cui_reports",
                 "cui_test_account_123456789012",
                 "cui_test_catalog",
@@ -1283,7 +1283,7 @@ mod tests {
             ]),
             "cui",
         );
-        assert_eq!(owned, names(&["cui_catalog", "cui_account_346032218963"]));
+        assert_eq!(owned, names(&["cui_catalog", "cui_account_111122223333"]));
         assert_eq!(
             left_alone,
             names(&[
