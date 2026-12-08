@@ -394,9 +394,9 @@ async fn a_cleanup_with_nothing_to_delete_runs_one_statement() {
 #[tokio::test]
 async fn a_batch_reads_the_created_at_index_in_order() {
     let engine = engine_at(":memory:").await;
-    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "EXPLAIN QUERY PLAN {DELETE_EXPIRED_STREAM_RECORDS_BATCH}"
-    ))
+    )))
     .bind(CUTOFF)
     .bind(10_i64)
     .fetch_all(&engine.pool)
