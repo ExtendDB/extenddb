@@ -970,11 +970,7 @@ fn a_number_set_of_a_long_zero_and_a_zero_is_a_duplicate_only_on_batch_write_ite
         );
         let put: PutItemInput =
             serde_json::from_value(json!({"TableName": "t", "Item": item.clone()})).unwrap();
-        assert_eq!(
-            refused(put_item_item(&put)),
-            UNDERFLOW,
-            "{members}"
-        );
+        assert_eq!(refused(put_item_item(&put)), UNDERFLOW, "{members}");
         let transact: TransactWriteItem =
             serde_json::from_value(json!({"Put": {"TableName": "t", "Item": item}})).unwrap();
         assert_eq!(

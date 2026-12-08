@@ -349,15 +349,15 @@ mod tests {
         ] {
             let len = set.as_array().unwrap().len();
             let value =
-                serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set }))
-                    .unwrap();
+                serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set })).unwrap();
             let AttributeValue::NS(members) = value else {
                 panic!("{set}");
             };
             assert_eq!(members.len(), len, "{set}");
         }
-        let err = serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": ["0", "0E0"] }))
-            .unwrap_err();
+        let err =
+            serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": ["0", "0E0"] }))
+                .unwrap_err();
         assert!(err.to_string().contains("contains duplicates"), "{err}");
     }
 

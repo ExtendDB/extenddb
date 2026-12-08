@@ -472,7 +472,11 @@ fn batch_write_zero_members(set: &BTreeSet<String>) -> Result<(), String> {
         .filter(|n| is_long_zero(n) || normalize_number(n).is_ok_and(|n| n == "0"))
         .count();
     if zeros > 1 {
-        let repr = set.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let repr = set
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(format!(
             "One or more parameter values were invalid: Input collection [{repr}] contains duplicates."
         ));

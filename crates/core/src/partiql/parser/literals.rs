@@ -224,12 +224,20 @@ impl Parser {
         if saw_number
             && written
                 .iter()
-                .filter(|(n, _)| crate::validation::number::normalize_number(n).is_ok_and(|n| n == "0"))
+                .filter(|(n, _)| {
+                    crate::validation::number::normalize_number(n).is_ok_and(|n| n == "0")
+                })
                 .count()
                 > 1
         {
-            numbers = written.iter().map(|(_, as_written)| as_written.clone()).collect();
-            members = written.into_iter().map(|(_, as_written)| as_written).collect();
+            numbers = written
+                .iter()
+                .map(|(_, as_written)| as_written.clone())
+                .collect();
+            members = written
+                .into_iter()
+                .map(|(_, as_written)| as_written)
+                .collect();
         }
         let distinct = if saw_number {
             numbers.len()
