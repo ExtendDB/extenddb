@@ -25,7 +25,7 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
             if headers.contains_key("authorization") {
                 DynamoDbError::UnknownOperationException(String::new())
             } else {
-                DynamoDbError::MissingAuthenticationToken("Missing Authentication Token".to_owned())
+                DynamoDbError::missing_authentication_token()
             }
         })?;
 
@@ -39,8 +39,11 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
 /// Extract the top-level `TableName` from a request body.
 ///
 /// Used to pre-fetch table key info for item operations. Batch and transact
-/// operations embed table names in nested structures and carry no top-level
-/// `TableName`, so this returns `None` for them. The authorization resource is
+/// operations embed table names in nested structures. Batch requests carry no
+/// top-level `TableName`, so this returns `None` for them. TransactGetItems
+/// and TransactWriteItems ignore a stray top-level `TableName` of any type
+/// (#1535), so this returns it for them when it is a string; callers must not
+/// treat it as the table the request acts on. The authorization resource is
 /// derived separately by `authz_resource::authz_targets`, which never falls
 /// back to a `table/*` wildcard.
 pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
@@ -508,6 +511,10 @@ pub(crate) async fn authorize_request(
                 key_info.as_ref(),
                 &state.limits,
             ),
+            // The service sets no `dynamodb:Attributes` value on a
+            // SearchVectors, so a bare negated operator over the key matches
+            // as it does in IAM (see `request_attributes`).
+            attributes_absent_on_service: operation == "SearchVectors",
             select: parameters.select,
             return_values: parameters.return_values,
             return_consumed_capacity: parameters.return_consumed_capacity,
