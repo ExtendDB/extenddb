@@ -5268,8 +5268,9 @@ fn gsi2_entry(nka: Value, pt: Option<(i64, i64)>) -> Value {
 /// A backup of a table whose GSI names one attribute in two key elements
 /// (`[a HASH, b HASH, a RANGE]`, which an UpdateTable GSI `Create` and three
 /// shapes of 1.0.0's CreateTable accepted before #1509) restores, because
-/// `validate_recorded_table` skips the repeated-name rule. Both restore paths validate the recorded table:
-/// the legacy one in `backup.rs` and the manifest one in `backup/restore.rs`.
+/// `validate_recorded_table` skips the repeated-name rule. Both restore
+/// paths validate the recorded table: the legacy one in `backup.rs` and the
+/// manifest one in `backup/restore.rs`.
 /// `restored_input` runs both and requires them to agree.
 #[tokio::test]
 async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {

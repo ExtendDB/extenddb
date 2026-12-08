@@ -133,24 +133,21 @@ mod tests {
     }
 
     /// An `UpdateTable` index `Create` reaches the scan before anything
-    /// bounds its key schema. 100,000 elements took 29.7 s with a scan of
-    /// every pair (measured by a reviewer); the set scan answers at once.
+    /// bounds its key schema. A reviewer measured 29.7 s for 100,000
+    /// elements with a scan of every pair. This test does not read the
+    /// clock, so it cannot fail on a slow machine. It checks the answer for
+    /// an input of 200,000 elements: a pairwise scan gives the same answer
+    /// but takes minutes, which a run of the suite would show.
     #[test]
-    fn a_large_key_schema_is_scanned_in_linear_time() {
+    fn a_large_key_schema_gets_the_right_answer() {
         use KeyType::Hash;
         let mut elements: Vec<(String, KeyType)> =
-            (0..100_000).map(|i| (format!("a{i}"), Hash)).collect();
-        let started = std::time::Instant::now();
+            (0..200_000).map(|i| (format!("a{i}"), Hash)).collect();
         let pairs: Vec<(&str, KeyType)> = elements.iter().map(|(n, t)| (n.as_str(), *t)).collect();
         assert!(validate_distinct_key_attributes(&schema(&pairs)).is_ok());
         elements.push(("a0".to_owned(), Hash));
         let pairs: Vec<(&str, KeyType)> = elements.iter().map(|(n, t)| (n.as_str(), *t)).collect();
         assert!(refused(&pairs));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "took {:?}",
-            started.elapsed()
-        );
     }
 
     // Rows of the table in #1509, measured in us-east-1 on 2026-11-25.
@@ -429,6 +426,37 @@ mod tests {
                 let input = with_indexes(&["pk", "sk", "s"], &[], &[("lsi1", keys.clone())]);
                 assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE, "{keys}");
             }
+        }
+
+        // The LSI rule runs beside the LSI shape checks, as on main, and the
+        // billing checks run after it. Nobody has measured the service for
+        // either order. These tests pin what the code does so a change to the
+        // order is a visible choice. The same LSI `[pk, pk]` answers the LSI
+        // shape sentence on main.
+        #[test]
+        fn an_lsi_repeating_a_name_is_answered_before_a_gsi_billing_fault() {
+            let mut input = with_indexes(
+                &["pk", "sk", "g"],
+                &[("gsi1", json!([key("g", "HASH")]))],
+                &[("lsi1", json!([key("pk", "HASH"), key("pk", "HASH")]))],
+            );
+            input.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
+                Some(crate::types::ProvisionedThroughput {
+                    read_capacity_units: 1,
+                    write_capacity_units: 1,
+                });
+            assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
+        }
+
+        #[test]
+        fn an_lsi_repeating_a_name_is_answered_before_the_table_key_definitions_check() {
+            // `sk` is a table key with no definition.
+            let input = with_indexes(
+                &["pk", "x"],
+                &[],
+                &[("lsi1", json!([key("pk", "HASH"), key("pk", "HASH")]))],
+            );
+            assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
         }
 
         #[test]

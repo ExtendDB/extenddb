@@ -1071,7 +1071,6 @@ fn validate_lsi_key_schemas(
     let table_hash_key = &input.key_schema[0].attribute_name;
     for lsi in lsis {
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&lsi.key_schema) {
-            validate_gsi_provisioned_throughput(input)?;
             validate_distinct_key_attributes(&lsi.key_schema)?;
         }
         match lsi.key_schema.as_slice() {
