@@ -130,13 +130,18 @@ pub(crate) async fn handle_request(
 
     // A body deeper than the pre-auth depth is parsed now, on a thread whose
     // stack `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match pre_auth_input {
+    let mut input: Value = match pre_auth_input {
         Some(v) => v,
         None => match crate::request_parse::parse_request_value(&body, depth) {
             Ok(v) => v,
             Err(e) => return error_response(&e, &request_id),
         },
     };
+    // A Scan's or Query's Limit, Segment or TotalSegments written with a
+    // fraction or an exponent is read from the digits as written, so the
+    // request-time checks and the handler see the value the service reads;
+    // see `extenddb_engine::read_floats_as_written`.
+    extenddb_engine::read_floats_as_written(&operation, &mut input, &body);
 
     let account_id: Arc<str> = match &identity {
         extenddb_auth::AuthIdentity::User { account_id, .. }
