@@ -130,6 +130,40 @@ async fn destroy_endpoint_has_no_password() {
     assert!(endpoint.contains("127.0.0.1:1"), "{endpoint}");
 }
 
+/// A URI with no credentials, whose query holds `@` and `:`, is printed as
+/// configured, and one with credentials loses only the password.
+#[tokio::test]
+async fn destroy_endpoint_keeps_a_query_that_holds_an_at_sign() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+
+    for (url, shown) in [
+        (
+            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=300&connectTimeoutMS=300&appName=x:y@z"
+                .to_owned(),
+            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=300&connectTimeoutMS=300&appName=x:y@z"
+                .to_owned(),
+        ),
+        (
+            format!(
+                "mongodb://alice:p%40{SECRET}@127.0.0.1:1/?serverSelectionTimeoutMS=300&appName=x:y@z"
+            ),
+            "mongodb://alice:<redacted>@127.0.0.1:1/?serverSelectionTimeoutMS=300&appName=x:y@z"
+                .to_owned(),
+        ),
+    ] {
+        let file = ConfigFile::new(
+            "endpoint-query",
+            &format!("{SECTION}connection_string = \"{url}\"\n"),
+        );
+        let bootstrapper = MongoBootstrapper::from_config(file.path(), &[])
+            .await
+            .expect("the driver connects lazily");
+        let endpoint = bootstrapper.endpoint_info();
+        assert_clean(&endpoint);
+        assert_eq!(endpoint, shown);
+    }
+}
+
 /// The migration target holds the connection string and does not print it.
 #[test]
 fn debug_of_the_migration_target_hides_the_connection_string() {

@@ -413,14 +413,20 @@ connection_string = "{}"
 
 /// Replace `user:password` userinfo with `user:<redacted>` in a MongoDB URI.
 ///
-/// Returns the original string unchanged if no `@` separator is present or if
-/// the userinfo section contains no `:` (username-only, no password).
+/// The userinfo ends at the last `@` before the first `?` or `#`, so a query
+/// option that holds `@` or `:` is not read as credentials, and a password
+/// that holds `@`, `:` or `/` is hidden whole. The string is returned
+/// unchanged when there is no such `@` or the userinfo has no `:` (a username
+/// without a password, or no userinfo).
 fn redact_connection_string(uri: &str) -> String {
     let Some(scheme_end) = uri.find("://") else {
         return uri.to_string();
     };
     let after_scheme = scheme_end + 3;
-    let Some(at_offset) = uri[after_scheme..].find('@') else {
+    let userinfo_limit = uri[after_scheme..]
+        .find(['?', '#'])
+        .map_or(uri.len(), |at| after_scheme + at);
+    let Some(at_offset) = uri[after_scheme..userinfo_limit].rfind('@') else {
         return uri.to_string();
     };
     let at_idx = after_scheme + at_offset;
@@ -596,6 +602,64 @@ mod tests {
         assert_eq!(
             redact_connection_string("mongodb://host:27017/?authSource=admin"),
             "mongodb://host:27017/?authSource=admin"
+        );
+    }
+
+    /// A query option that holds `@` and `:` is not userinfo (the URI of the
+    /// review of #1575): the line is printed as configured.
+    #[test]
+    fn at_and_colon_in_the_query_are_not_userinfo() {
+        for uri in [
+            "mongodb://127.0.0.1/?appName=x:y@z",
+            "mongodb://127.0.0.1:31430/?replicaSet=rs0&directConnection=true&appName=x:y@z",
+            "mongodb+srv://cluster.example.com/?appName=x:y@z",
+            "mongodb://h1:1,h2:2/db?appName=x:y@z#frag:a@b",
+            "mongodb://127.0.0.1/#x:y@z",
+        ] {
+            assert_eq!(redact_connection_string(uri), uri);
+        }
+    }
+
+    #[test]
+    fn query_with_at_does_not_hide_the_password_before_it() {
+        assert_eq!(
+            redact_connection_string("mongodb://alice:secret@host/?appName=x:y@z"),
+            "mongodb://alice:<redacted>@host/?appName=x:y@z"
+        );
+    }
+
+    #[test]
+    fn password_with_at_slash_or_colon_is_hidden_whole() {
+        for password in ["p@ss", "p/ss", "p:ss", "@@zq", "a@b:c/d@e", "p%40ss"] {
+            let uri = format!("mongodb://alice:{password}@host:27017/db?authSource=admin");
+            let shown = redact_connection_string(&uri);
+            assert_eq!(
+                shown, "mongodb://alice:<redacted>@host:27017/db?authSource=admin",
+                "{password}"
+            );
+            assert!(!shown.contains(password), "{shown}");
+        }
+    }
+
+    #[test]
+    fn several_hosts_keep_every_host() {
+        assert_eq!(
+            redact_connection_string(
+                "mongodb://alice:secret@h1:27017,h2:27018,h3/db?replicaSet=rs0"
+            ),
+            "mongodb://alice:<redacted>@h1:27017,h2:27018,h3/db?replicaSet=rs0"
+        );
+        assert_eq!(
+            redact_connection_string("mongodb://h1:27017,h2:27018/db?replicaSet=rs0"),
+            "mongodb://h1:27017,h2:27018/db?replicaSet=rs0"
+        );
+    }
+
+    #[test]
+    fn username_without_password_untouched() {
+        assert_eq!(
+            redact_connection_string("mongodb+srv://alice@cluster.example.com/?appName=x:y@z"),
+            "mongodb+srv://alice@cluster.example.com/?appName=x:y@z"
         );
     }
 
