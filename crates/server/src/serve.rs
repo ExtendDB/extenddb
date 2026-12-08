@@ -944,10 +944,13 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     };
 
     let server_result = crate::start_server(listener, state, pid_file, tls_config).await;
+    // A request still running when the wait ended keeps the registration.
+    let requests_ended = matches!(server_result, Ok(true));
 
     // The HTTP server has stopped accepting.
     drain_then_release(
         &backup_runtime_for_reconciler,
+        requests_ended,
         JOB_DRAIN_TIMEOUT,
         &shutdown,
         supervisor,
@@ -982,6 +985,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 /// by itself ([`stop_then_release`]).
 async fn drain_then_release(
     jobs: &extenddb_engine::BackupRuntime,
+    requests_ended: bool,
     job_drain: Duration,
     shutdown: &CancellationToken,
     supervisor: Option<tokio::task::JoinHandle<()>>,
@@ -1000,7 +1004,7 @@ async fn drain_then_release(
             SUPERVISOR_TIMEOUT.as_secs()
         );
     }
-    stop_then_release(workers, registrar, jobs_left == 0).await;
+    stop_then_release(workers, registrar, jobs_left == 0 && requests_ended).await;
 }
 
 /// How long shutdown waits for the backup jobs' failure paths, before the
@@ -1184,8 +1188,9 @@ async fn stop_set(set: WorkerSet, drain: Duration, abort: Duration) -> bool {
 /// that waits for the servers starts once the registration is gone, so
 /// releasing it while a worker or a backup job runs would let the migration
 /// run beside work that still writes to the catalog. When a worker could
-/// not be stopped, or `jobs_ended` is false (a backup job outlived its
-/// drain), the registration is not released and expires by itself. The
+/// not be stopped, or `jobs_ended` is false (a backup job or a request
+/// outlived its drain), the registration is not released and expires by
+/// itself. The
 /// stop and the release are bounded.
 async fn stop_then_release(
     workers: &BackgroundWorkers,
@@ -1208,8 +1213,8 @@ async fn stop_then_release(
     }
     if !jobs_ended {
         tracing::warn!(
-            "A backup job may still run, so the serving registration is not released; it expires \
-             by itself"
+            "A backup job or a request may still run, so the serving registration is not \
+             released; it expires by itself"
         );
         return;
     }
@@ -1451,6 +1456,7 @@ mod tests {
             let registrar = Recorder(events.clone());
             super::drain_then_release(
                 &runtime,
+                true,
                 Duration::from_millis(100),
                 &shutdown,
                 None,
