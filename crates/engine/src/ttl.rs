@@ -349,6 +349,8 @@ mod tests {
 
     const DIFFERENT: &str =
         "TimeToLive is active on a different AttributeName: current AttributeName is ttl";
+    const ON: &str = "TimeToLive is already enabled";
+    const OFF: &str = "TimeToLive is already disabled";
     const RETRY: &str = "Time to live is being updated for this table. Retry the request once the \
                          current change completes.";
 
@@ -363,12 +365,12 @@ mod tests {
             // (state now, attribute now, request enables, request attribute, answer)
             (Enabled, Some("ttl"), true, "expires", DIFFERENT),
             (Enabling, Some("ttl"), true, "expires", DIFFERENT),
-            (Enabled, Some("ttl"), true, "ttl", "TimeToLive is already enabled"),
-            (Enabling, Some("ttl"), true, "ttl", "TimeToLive is already enabled"),
+            (Enabled, Some("ttl"), true, "ttl", ON),
+            (Enabling, Some("ttl"), true, "ttl", ON),
             (Enabled, Some("ttl"), false, "expires", DIFFERENT),
             (Enabling, Some("ttl"), false, "expires", DIFFERENT),
-            (Disabled, None, false, "ttl", "TimeToLive is already disabled"),
-            (Disabling, None, false, "ttl", "TimeToLive is already disabled"),
+            (Disabled, None, false, "ttl", OFF),
+            (Disabling, None, false, "ttl", OFF),
             // Changed and changed back: the retry text.
             (Enabled, Some("ttl"), false, "ttl", RETRY),
             (Enabling, Some("ttl"), false, "ttl", RETRY),
