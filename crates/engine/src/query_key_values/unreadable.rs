@@ -16,8 +16,8 @@ use extenddb_core::types::QueryInput;
 use serde_json::{Map, Value};
 
 use super::{
-    RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
-    validate_name_keys, validate_no_parameter_mix,
+    Fault, RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
+    validate_name_keys, validate_names, validate_no_parameter_mix,
 };
 
 /// Whether the service cannot read `value` as exactly one AttributeValue type:
@@ -205,30 +205,48 @@ pub(super) fn unreadable_value_checks(
     validate_name_keys(body)?;
 
     // The values the service cannot read first; the sort is stable, so each
-    // group keeps the placeholder order.
-    let mut entries = sorted_entries(values);
-    entries.sort_by_key(|(_, value)| !unreadable(value));
-    for (key, value) in entries {
-        if let Some(fault) = first_fault(value, None, true) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "ExpressionAttributeValues contains invalid value: {} for key {key}",
-                fault.reason()
-            )));
-        }
+    // group keeps the placeholder order. Beside a null name, a set fault in a
+    // value the service can read comes after a number fault in another one
+    // (measured 2026-12-08 by a reviewer of #1617: `:a` with a duplicate `NS`
+    // beside `:b` with `{"N": "bob"}` names `:b`).
+    let null_name = has_null_name(body);
+    let mut faults: Vec<(u8, &String, Fault<'_>)> = sorted_entries(values)
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let fault = first_fault(value, None, true)?;
+            let rank = match (unreadable(value), null_name, &fault) {
+                (true, ..) => 0,
+                (false, true, Fault::Set(_)) => 2,
+                _ => 1,
+            };
+            Some((rank, key, fault))
+        })
+        .collect();
+    faults.sort_by_key(|(rank, ..)| *rank);
+    if let Some((_, key, fault)) = faults.into_iter().next() {
+        return Err(DynamoDbError::ValidationException(format!(
+            "ExpressionAttributeValues contains invalid value: {} for key {key}",
+            fault.reason()
+        )));
+    }
+    if !null_name {
+        return validate_names(body);
     }
     // Beside a null name, a fault in `ExclusiveStartKey` is reported ahead of
     // the empty name, as `main` did (measured 2026-12-08 on DynamoDB by the
     // reviewers of #1617: `{"pk": {}}` beside `{"#a": null}`). An empty string
-    // as a name keeps the empty name text, as on `main`.
-    if has_null_name(body)
-        && let Some(fault) = start_key_fault(body)
-    {
-        return Err(fault);
+    // as a name keeps the empty name text, as on `main`. A start key with an
+    // unknown type descriptor is left to the handler's deserializer, which
+    // answers its `SerializationException` as it did on `main` (not measured
+    // on DynamoDB).
+    match start_key_fault(body) {
+        Some(fault @ DynamoDbError::ValidationException(_)) => Err(fault),
+        Some(_) => Ok(()),
+        None => empty_name_fault(body),
     }
-    empty_name_fault(body)
 }
 
-/// The deserializer's `ValidationException` for the `ExclusiveStartKey` of
+/// The deserializer's fault for the `ExclusiveStartKey` of
 /// `body` read on its own (an AttributeValue with no type descriptor, for
 /// one), under a table name that is not the body's, so a fault of the table
 /// name does not answer here.
@@ -239,8 +257,8 @@ fn start_key_fault(body: &Value) -> Option<DynamoDbError> {
         ("ExclusiveStartKey".to_owned(), start_key.clone()),
     ]));
     match serde_json::from_value::<QueryInput>(one).map_err(crate::deserialize_error) {
-        Err(fault @ DynamoDbError::ValidationException(_)) => Some(fault),
-        _ => None,
+        Err(fault) => Some(fault),
+        Ok(_) => None,
     }
 }
 

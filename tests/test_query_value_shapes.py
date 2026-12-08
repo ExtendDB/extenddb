@@ -7,7 +7,7 @@ ExpressionAttributeValues value the service cannot read as one type, and an
 ExpressionAttributeNames map the service refuses, in both member orders. boto3
 refuses or reshapes these bodies, so they go out as written. Every expected
 answer below was measured against the service on 2026-10-25 (11:31 UTC),
-2026-11-11, 2026-11-19, 2026-11-23, 2026-11-24 and 2026-11-25.
+2026-11-11, 2026-11-19, 2026-11-23, 2026-11-24, 2026-12-07 and 2026-12-08.
 
 Dual-target: runs against the service and against extenddb with the same
 assertions.
@@ -370,6 +370,17 @@ NAMES = [
      {"AttributesToGet": ["a"], "Select": "bad"}, SELECT_MSG),
     ("null name beside S plus X", {"#a": None}, {":z": S_PLUS_X}, {},
      "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a"),
+    # A number fault in one value comes ahead of a set fault in another beside a
+    # null name (reviewer measurement on #1617, 2026-12-08).
+    ("null name, a duplicate NS beside N bob", {"#a": None},
+     {":a": {"NS": ["1", "1"]}, ":b": NB}, {}, INVALID_VALUE + NUMERIC + "bob for key :b"),
+    ("null name, an empty SS beside N bob", {"#a": None}, {":a": {"SS": []}, ":b": NB}, {},
+     INVALID_VALUE + NUMERIC + "bob for key :b"),
+    ("null name, a duplicate BS beside N bob", {"#a": None},
+     {":a": {"BS": ["YQ==", "YQ=="]}, ":b": NB}, {}, INVALID_VALUE + NUMERIC + "bob for key :b"),
+    ("null name, a duplicate NS beside a list with N bob", {"#a": None},
+     {":a": {"NS": ["1", "1"]}, ":b": {"L": [NB]}}, {},
+     INVALID_VALUE + NUMERIC + "bob for key :b"),
     ("invalid key beside a duplicate NS", BAD_NAMES, {":d": {"NS": ["1", "1"]}}, {}, INVALID_KEY),
     ("invalid key beside an invalid Select", BAD_NAMES, {}, {"Select": "bad"}, INVALID_KEY),
     ("Limit 0 beside an invalid key", BAD_NAMES, {}, {"Limit": 0}, LIMIT_MSG),
@@ -495,3 +506,36 @@ class TestNullNameBesideAnInvalidStartKey:
         message = payload.get("message", payload.get("Message"))
         assert EMPTY_AV in message, payload
         assert "Empty attribute name" not in message, payload
+
+    @pytest.mark.parametrize("names_first", [True, False], ids=["names first", "names last"])
+    def test_unknown_descriptor_in_the_start_key(self, dynamodb_client, ss_table, names_first):
+        """Answered as before #1520, a SerializationException about the
+        descriptor (not measured on the service)."""
+        rest = {"KeyConditionExpression": "pk = :p", "ExpressionAttributeValues": {":p": SX},
+                "ExclusiveStartKey": {"pk": {"X": "1"}}}
+        names_member = {"ExpressionAttributeNames": {"#a": None}}
+        body = {"TableName": ss_table,
+                **(names_member | rest if names_first else rest | names_member)}
+        status, payload = client_post(dynamodb_client, "Query", body)
+        assert status == 400, payload
+        assert payload.get("__type", "").endswith("SerializationException"), payload
+        assert "type descriptor" in payload.get("message", payload.get("Message", "")), payload
+
+
+class TestEmptyNamesWithoutANullKeepThePlainAnswer:
+    """Names that are empty strings, with no null, answer as before #1520 whatever
+    value is beside them: the placeholder the plain names check names. This pins
+    the answer of the build before this change (the first by placeholder), not a
+    measurement of the service. Run on a server whose maps keep document order
+    (the MongoDB build) the answer follows the written order."""
+
+    @pytest.mark.parametrize("value", [None, S_PLUS_X], ids=["no other value", "S plus X"])
+    @pytest.mark.parametrize("names,named", [
+        ({"#c": "", "#b": ""}, "#b"), ({"#b": "", "#c": ""}, "#b"),
+        ({"#b": "", "#d": ""}, "#b"), ({"#d": "", "#b": ""}, "#b"),
+    ], ids=lambda v: str(v))
+    def test_pairs(self, dynamodb_client, ss_table, names, named, value):
+        values = {":p": SX} if value is None else {":p": SX, ":z": value}
+        body = {"TableName": ss_table, "KeyConditionExpression": "pk = :p",
+                "ExpressionAttributeValues": values, "ExpressionAttributeNames": names}
+        _assert_validation(*client_post(dynamodb_client, "Query", body), EMPTY_NAME + named)

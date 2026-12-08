@@ -314,3 +314,92 @@ fn the_empty_name_reported_does_not_depend_on_the_member_order() {
     }
     assert_answers(rows);
 }
+
+/// A body with no null name keeps the answer of the names check it had before
+/// #1520, whatever the value beside it: the names checks of
+/// `validate_names`, not the placeholder rule fitted to a null name. Beside
+/// `{"S": "a", "X": "1"}` (a value the service cannot read as one type) the
+/// answers must equal those of the same names beside a readable value. Both
+/// member orders; the expected text is `validate_names`'s own answer, which
+/// follows the map's iteration order.
+#[test]
+fn empty_names_without_a_null_keep_the_plain_check() {
+    let mut rows = Vec::new();
+    for (first, second) in [("#c", "#b"), ("#b", "#d"), ("#a", "#q"), ("#b", "#c")] {
+        for names in [
+            format!(r##"{{"{first}": "", "{second}": ""}}"##),
+            format!(r##"{{"{second}": "", "{first}": ""}}"##),
+        ] {
+            let plain = with_names(
+                body_with(json!({":p": {"S": "x"}}), json!({})),
+                &names,
+                &json!({}),
+            );
+            let expected = message(super::validate_names(&plain)).expect("an empty name");
+            let beside = with_names(
+                body_with(json!({":p": {"S": "x"}}), json!({})),
+                &names,
+                &json!({":z": {"S": "a", "X": "1"}}),
+            );
+            rows.push((plain, expected.clone()));
+            rows.push((beside, expected));
+        }
+    }
+    assert_answers(rows);
+}
+
+/// Beside a null name, a number fault in a value comes ahead of a set fault in
+/// another value that has a lower placeholder (measured 2026-12-08 by a
+/// reviewer of #1617: `:a` with a duplicate `NS` beside `:b` with `{"N":
+/// "bob"}` names `:b`). Without a null name, the placeholder order stays.
+#[test]
+fn a_null_name_names_a_number_fault_ahead_of_a_set_fault() {
+    let bob = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :b");
+    let ns_dup = format!("{INVALID_VALUE}{} for key :a", super::NUMBER_SET_DUPLICATES);
+    let rows = [
+        (json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}), true, bob.clone()),
+        (json!({":a": {"SS": []}, ":b": {"N": "bob"}}), true, bob.clone()),
+        (json!({":a": {"BS": ["YQ==", "YQ=="]}, ":b": {"N": "bob"}}), true, bob.clone()),
+        (json!({":a": {"NS": ["1", "1"]}, ":b": {"L": [{"N": "bob"}]}}), true, bob),
+        (json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "5"}}), true, ns_dup.clone()),
+        (json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}), false, ns_dup),
+    ];
+    assert_answers(rows.iter().map(|(members, null_name, expected)| {
+        let names = if *null_name { r##"{"#a": null}"## } else { "{}" };
+        let mut body = with_names(
+            body_with(json!({":p": {"S": "x"}}), json!({})),
+            names,
+            members,
+        );
+        if !null_name {
+            body.as_object_mut().expect("object").remove("ExpressionAttributeNames");
+            body["ExpressionAttributeValues"][":z"] = json!({"S": "a", "X": "1"});
+        }
+        (body, expected.clone())
+    }));
+}
+
+/// A start key with an unknown type descriptor beside a null name is left to
+/// the handler's deserializer, as on `main`, which answers its
+/// `SerializationException`. The check passes it; with an empty string as the
+/// name, the empty name answers.
+#[test]
+fn a_null_name_beside_an_unknown_start_key_descriptor_is_left_to_the_deserializer() {
+    let start = json!({"ExclusiveStartKey": {"pk": {"X": "1"}}});
+    let null = with_names(
+        body_with(json!({":p": {"S": "x"}}), json!({})),
+        r##"{"#a": null}"##,
+        &start,
+    );
+    assert!(validate_query_request_body(&null).is_ok());
+    let empty = with_names(
+        body_with(json!({":p": {"S": "x"}}), json!({})),
+        r##"{"#a": ""}"##,
+        &start,
+    );
+    assert_answers([(
+        empty,
+        "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a"
+            .to_owned(),
+    )]);
+}
