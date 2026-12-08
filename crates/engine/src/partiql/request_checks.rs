@@ -33,7 +33,7 @@ use extenddb_core::partiql::statement_length_refusal;
 
 use crate::int32_member;
 use crate::request_limits::{
-    AT_LEAST_ONE, MAX_CLIENT_REQUEST_TOKEN, length_constraint, validation_refusal,
+    AT_LEAST_ONE, MAX_CLIENT_REQUEST_TOKEN, NOT_NULL, length_constraint, validation_refusal,
 };
 
 use echo::{Echo, echo_list, write_batch_member, write_transaction_member};
@@ -48,9 +48,6 @@ const MAX_TRANSACTION_STATEMENTS: usize = 100;
 
 /// The longest `NextToken`, in code points.
 const MAX_NEXT_TOKEN: usize = 32768;
-
-/// The constraint a member the request does not carry fails.
-const NOT_NULL: &str = "Member must not be null";
 
 /// The values of `ReturnValuesOnConditionCheckFailure`, as the service lists
 /// them.
