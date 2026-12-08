@@ -15,6 +15,7 @@
 mod migrations_support;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use extenddb_core::expression::{self, ExpressionMaps};
 use extenddb_core::types::{
@@ -23,6 +24,7 @@ use extenddb_core::types::{
 };
 use extenddb_storage::migrations::MigrationId;
 use extenddb_storage::server_components::ServerComponentsOptions;
+use extenddb_storage_postgres::migrations::{SERVE_APPLICATION, ServingRegistration};
 use extenddb_storage_postgres::{PostgresConfig, PostgresEngine, PostgresStorageConfig};
 use migrations_support::{ACCOUNT, Scratch, base_conn, skip};
 use sqlx::{Connection, PgConnection, PgPool};
@@ -277,6 +279,34 @@ async fn every_store_writes_at_read_committed_under_a_repeatable_read_default() 
          data pool"
     );
 
+    catalog.close().await;
+    data.close().await;
+}
+
+/// The serving registration keeps its transaction open while the server
+/// runs. At READ COMMITTED that transaction holds no snapshot, so it does not
+/// hold back the rows VACUUM can remove (`backend_xmin` is null).
+#[tokio::test]
+async fn the_serving_registration_holds_no_snapshot_under_a_repeatable_read_default() {
+    let Some(base) = base_conn() else {
+        return skip("the_serving_registration_holds_no_snapshot_under_a_repeatable_read_default");
+    };
+    let (s, catalog, data) = repeatable_read_scratch(&base).await;
+    // No keepalive runs a statement while the test reads.
+    let serving = ServingRegistration::register_with(&s.options(), Duration::from_hours(1))
+        .await
+        .expect("register");
+    let xmin: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT backend_xmin::text FROM pg_stat_activity \
+         WHERE datname = $1 AND application_name = $2",
+    )
+    .bind(&s.catalog_name)
+    .bind(SERVE_APPLICATION)
+    .fetch_all(&catalog)
+    .await
+    .expect("read pg_stat_activity");
+    assert_eq!(xmin, [None], "the backend_xmin of the serving session");
+    serving.release().await;
     catalog.close().await;
     data.close().await;
 }

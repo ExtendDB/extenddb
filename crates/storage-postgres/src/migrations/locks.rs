@@ -533,7 +533,13 @@ async fn register_on(conn: &mut PgConnection, application: &str) -> Result<(), M
         ""
     };
     let fail = |e: sqlx::Error| MigrationError::store("register the server", e);
-    statement(conn, "BEGIN").await.map_err(fail)?;
+    // The transaction lasts as long as the server or the command runs. At
+    // READ COMMITTED it holds no snapshot between statements. At a REPEATABLE
+    // READ or SERIALIZABLE default it would hold its first snapshot, and
+    // VACUUM could not remove the rows that die after it.
+    statement(conn, "BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .map_err(fail)?;
     // Inside the transaction that holds the key, so a transaction-mode pooler
     // applies them to the backend the key lives on; they last as long as the
     // transaction, which is the registration's life.
