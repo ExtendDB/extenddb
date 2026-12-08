@@ -146,10 +146,11 @@ aws dynamodb get-item --endpoint-url https://127.0.0.1:18443 \
 
 Stop the server with `./target/release/extenddb stop`. To undo step 4, run `unset AWS_PROFILE AWS_REGION AWS_CA_BUNDLE AWS_PAGER`; the `extenddb` profile stays in `~/.aws/` until you delete it.
 
-On SQLite, PostgreSQL and MongoDB, `./target/release/extenddb destroy --yes` deletes the databases. It leaves `extenddb.toml`, the backup store and `~/.extenddb/`.
+On SQLite, PostgreSQL, MongoDB and Google Cloud Bigtable, `./target/release/extenddb destroy --yes` deletes the databases. It leaves `extenddb.toml`, the backup store and `~/.extenddb/`.
 
 - **SQLite:** `destroy` deletes `extenddb.sqlite` and its `-wal` and `-shm` files. It leaves the `.lock` file and the copies that `migrate --yes` makes, one for each run that applies a migration, named `extenddb.sqlite.pre-migration-<from>-to-<to>-<time>`. Each copy holds the whole database, the catalog included, and by default the key that the access key secrets are encrypted under. Delete the copies too.
 - **PostgreSQL:** `destroy` takes the same `--pg-user` and `EXTENDDB_PG_PASSWORD` as `init`, and it leaves the application role.
+- **Google Cloud Bigtable:** `destroy` deletes only the four ExtendDB system tables and the catalog-managed data and index tables; any other tables in the Bigtable instance are left untouched.
 - **Cassandra:** on a node with `PasswordAuthenticator`, `destroy` cannot sign in at this release. Sign in with `cqlsh` as in the [Cassandra Setup](docs/cassandra-setup.md#local-single-node-setup-docker) guide, list the keyspaces as in its [Verifying the Connection](docs/cassandra-setup.md#verifying-the-connection) section, and drop the catalog keyspace and each account keyspace; for the default prefix, `DROP KEYSPACE extenddb_catalog;` and `DROP KEYSPACE extenddb_account_<account id>;`. Leave the `extenddb` role unless no other deployment on the cluster uses it, because `init` reuses a role that exists.
 - **The next `init`:** because `extenddb.toml` stays, a new `init` in the same folder needs `--overwrite`. On SQLite, move `backups/` aside before that `init`: the kept store names the old catalog, so the new catalog's server leaves it unconfigured until `extenddb backup sync --adopt-store` takes it over.
 
