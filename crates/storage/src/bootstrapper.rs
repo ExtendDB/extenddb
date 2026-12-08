@@ -15,7 +15,7 @@ use crate::management_store::OpResult;
 ///
 /// These are the raw parameters needed to connect to the storage backend
 /// before any databases or schemas exist.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BootstrapConfig {
     pub host: String,
     pub port: u16,
@@ -27,8 +27,26 @@ pub struct BootstrapConfig {
     pub data_db: String,
 }
 
-/// Result of a bootstrap admin user creation.
-#[derive(Debug)]
+/// `Debug` prints no password.
+impl std::fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("admin_user", &self.admin_user)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("app_user", &self.app_user)
+            .field("app_password", &"<redacted>")
+            .field("catalog_db", &self.catalog_db)
+            .field("data_db", &self.data_db)
+            .finish()
+    }
+}
+
+/// Result of a bootstrap admin user creation. `Debug` prints no password.
 pub struct AdminBootstrapResult {
     /// The admin username that was created or already existed.
     pub username: String,
@@ -39,6 +57,20 @@ pub struct AdminBootstrapResult {
     pub already_existed: bool,
     /// Whether credentials came from environment variables.
     pub from_env: bool,
+}
+
+impl std::fmt::Debug for AdminBootstrapResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminBootstrapResult")
+            .field("username", &self.username)
+            .field(
+                "generated_password",
+                &self.generated_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("already_existed", &self.already_existed)
+            .field("from_env", &self.from_env)
+            .finish()
+    }
 }
 
 /// High-level bootstrap operations for storage backends.
