@@ -116,6 +116,8 @@ pub async fn handle_transact_write_items(
     //      with a ValidationError reason on the first offending item and None
     //      on every other; conditions are not evaluated when any item fails
     //      here), then an empty key value (top-level ValidationException),
+    //      then a bad secondary-index key the item supplies (see
+    //      `key_pass_failure`),
     //   5. duplicate targets (top-level ValidationException),
     //   6. a value an Update stores that is as deep as an item may not hold
     //      (ValidationError reason on that item).

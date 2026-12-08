@@ -57,6 +57,7 @@ never reported (U1a to U1c). Two empty literals of different kinds in one
 statement had no fixed order on the service, so no row here has that shape.
 
 Run with EXTENDDB_TEST_ENDPOINT unset to assert the same against the service.
+Rows X1 to X5 are not measured, and they skip against the service.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 COMPUTED_WORDING = "The update expression attempted to update the secondary index key to unsupported type"
 TYPE_WORDING = (
@@ -204,6 +205,11 @@ def members(table: str) -> dict:
         "set_sidx_sum_lit": _update(table, "r", "SET #s = :one + :one", {"#s": "sidx"}, {":one": {"N": "1"}}),
         # Update with Key {pk: N 1}: a wrong-typed table key.
         "bad_table_key": _update(table, {"N": "1"}, "SET #v = :v", {"#v": "v"}, {":v": {"S": "x"}}),
+        # Update bp SET pk = :v: a key attribute named in an Update.
+        "update_key_attr": _update(table, "bp", "SET #p = :v", {"#p": "pk"}, {":v": {"S": "z"}}),
+        # A Put and a Delete of d0: two members on one item.
+        "dup_put": _put(table, {"pk": {"S": "d0"}, "v": {"S": "x"}}),
+        "dup_del": {"Delete": {"TableName": table, "Key": {"pk": {"S": "d0"}}}},
         # Update b0 SET bidx = :e, :e = B "": an empty binary literal on an index key.
         "set_bidx_empty": _update(table, "b0", "SET #b = :e", {"#b": "bidx"}, {":e": {"B": b""}}),
         # Update r SET sidx = e: the stored empty string written to an index key.
@@ -407,6 +413,26 @@ def test_transaction_answers_as_the_service_does(dynamodb_client, table, row_id,
         got = [(r["Code"], r.get("Message")) for r in resp["CancellationReasons"]]
         assert got == list(expected)
     assert _items(dynamodb_client, table) == SEEDED
+
+
+# No record of the service covers these rows, so they run against ExtendDB
+# alone. A member's bad index key comes ahead of a pair of members on one item
+# (d0), and in X1, X3, X4 and X5 also ahead of a later member's key fault. The
+# engine's key pass answers the index key, ahead of the duplicate check that
+# follows that pass, as G6 ranks it ahead of the later key fault.
+EXTENDDB_ROWS = [
+    ("X1", ["put_empty", "bad_table_key", "dup_put", "dup_del"], EMPTY_ITEM_WORDING),
+    ("X2", ["put_empty", "dup_put", "dup_del"], EMPTY_ITEM_WORDING),
+    ("X3", ["put_wrong", "bad_table_key", "dup_put", "dup_del"], (VE_TYPE, NONE, NONE, NONE)),
+    ("X4", ["set_sidx_lit_n", "update_key_attr", "dup_put", "dup_del"], (VE_TYPE, NONE, NONE, NONE)),
+    ("X5", ["put_empty", "update_key_attr", "dup_put", "dup_del"], EMPTY_ITEM_WORDING),
+]
+
+
+@pytest.mark.skipif(_is_real_dynamodb(), reason="not measured on the service")
+@pytest.mark.parametrize("row_id, names, expected", EXTENDDB_ROWS, ids=[r[0] for r in EXTENDDB_ROWS])
+def test_transaction_answers_of_extenddb(dynamodb_client, table, row_id, names, expected):
+    test_transaction_answers_as_the_service_does(dynamodb_client, table, row_id, names, expected)
 
 
 SINGLE = [

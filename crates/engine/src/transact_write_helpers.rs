@@ -304,6 +304,20 @@ impl PreparedOp {
             }
         }
     }
+
+    /// The fault that the key checks of the storage layer
+    /// (`extenddb_storage::transact_op_key_checks`) find on this item, as its
+    /// internal cancellation reason. Past the item's table key checks, that is
+    /// a Put item's index key of the wrong type or empty, or an Update's
+    /// literal operand of the wrong type for an index key.
+    fn index_key_fault(&self) -> Result<(), CancellationReason> {
+        let key_info = self.key_info();
+        extenddb_storage::transact_op_key_checks(
+            &self.to_storage_op(),
+            &crate::batch_write_item::secondary_index_keys(key_info),
+            &key_info.attribute_definitions,
+        )
+    }
 }
 
 /// The key pass of `TransactWriteItems`, run once every table is known.
@@ -313,7 +327,14 @@ impl PreparedOp {
 /// a key attribute named in an `Update`, both returned as the cancellation
 /// reasons of the transaction (the failing item's reason, `None` for every
 /// other item), then an empty key value, returned as a top-level
-/// `ValidationException`.
+/// `ValidationException`. An item that supplies a bad secondary-index key
+/// (see `PreparedOp::index_key_fault`) fails too, and its fault decides
+/// ahead of a key fault on a later item (measured 2026-10-31: an empty index
+/// key on a Put ahead of a wrong-typed table key on an Update answers the
+/// empty key). `CancellationReason::resolve_key_faults` gives the answer of
+/// the backends: a wrong type as that item's reason, an empty key as a
+/// top-level `ValidationException`. Each backend runs the same check again
+/// on the index metadata it reads under its own lock.
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
@@ -336,6 +357,13 @@ pub(crate) fn key_pass_failure(
             ));
         }
         op.validate_key_value_not_empty()?;
+        if let Err(reason) = op.index_key_fault() {
+            let mut reasons = vec![CancellationReason::none(); prepared.len()];
+            reasons[index] = reason;
+            return CancellationReason::resolve_key_faults(reasons)
+                .map(Some)
+                .map_err(DynamoDbError::ValidationException);
+        }
     }
     Ok(None)
 }
