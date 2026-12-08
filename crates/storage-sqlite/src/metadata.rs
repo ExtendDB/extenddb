@@ -645,6 +645,35 @@ mod size_refresh_tests {
         assert_eq!(stored_counts(&engine, "t").await.0, 3);
     }
 
+    /// The refresh scans before it takes the write lock (#719). The pool of
+    /// the in-memory engine has one connection: while the test holds it, the
+    /// refresh waits to scan, and the write lock stays free.
+    #[tokio::test]
+    async fn the_refresh_waits_to_scan_without_the_write_lock() {
+        let engine = engine().await;
+        table_with_items(&engine, "t", 3).await;
+        let conn = engine.pool.acquire().await.expect("the one connection");
+        let e = engine.clone();
+        let task =
+            tokio::spawn(async move { MetadataEngine::refresh_table_size(&e, ACCOUNT, "t").await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !task.is_finished(),
+            "the refresh scanned with no connection"
+        );
+        assert!(
+            engine.write_lock.try_lock().is_ok(),
+            "the refresh holds the write lock while it waits to scan"
+        );
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the refresh did not finish after the connection was released")
+            .expect("task")
+            .expect("refresh");
+        assert_eq!(stored_counts(&engine, "t").await.0, 3);
+    }
+
     /// Counts scanned from a table that was then deleted, or deleted and
     /// created again under the same name, are not stored on the name's row.
     #[tokio::test]
