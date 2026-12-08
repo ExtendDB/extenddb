@@ -10,8 +10,11 @@ use serde::Deserialize;
 /// Deliberately does **not** derive `Serialize`: `connection_string` may carry
 /// `user:pass@` credentials, and a `Serialize` impl would let them leave the
 /// process on any serialize path. As in the postgres backend, `Debug` is
-/// written by hand so that it hides the connection string.
+/// written by hand so that it hides the connection string. The `cfg(test)`
+/// derive below exists for the sample-pinning test and is absent from the
+/// library build.
 #[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct MongoStorageConfig {
     /// `MongoDB` connection string (mongodb://...)
