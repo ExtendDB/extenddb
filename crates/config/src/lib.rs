@@ -470,8 +470,127 @@ pub fn load(config_path: &str) -> anyhow::Result<AppConfig> {
     let config = config::Config::builder()
         .add_source(config::File::with_name(config_path).required(false))
         .add_source(ProcessEnvironment)
-        .build()?;
+        .build()
+        .map_err(file_error)?;
     validated(config.try_deserialize()?)
+}
+
+/// A config file that does not parse, described without the text of the line:
+/// the `config` crate's message quotes it, and the line may hold a password or
+/// a connection string.
+fn file_error(error: config::ConfigError) -> anyhow::Error {
+    let config::ConfigError::FileParse { uri, cause } = &error else {
+        return error.into();
+    };
+    let content = uri
+        .as_deref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let detail = match cause.downcast_ref::<toml::de::Error>() {
+        Some(toml_error) => extenddb_storage::config::redact::toml_error_text(&content, toml_error),
+        None => uri
+            .as_deref()
+            .and_then(|path| syntax_error_text(path, &cause.to_string()))
+            .unwrap_or_else(|| "the file does not parse (the line is not shown)".to_owned()),
+    };
+    match uri {
+        Some(path) => anyhow::anyhow!("{detail} in {path}"),
+        None => anyhow::anyhow!("{detail}"),
+    }
+}
+
+/// The kind and position of a JSON, YAML or RON syntax error, from the text
+/// the parser's error prints, with nothing the parser took from the file.
+///
+/// The format is the file's extension, the one the `config` crate chose the
+/// parser by. `None` for any other format (JSON5 and INI quote the line) and
+/// for a message that does not have the shape described below, so a caller
+/// falls back to a text that names no position.
+fn syntax_error_text(path: &str, cause: &str) -> Option<String> {
+    let extension = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "json" => json_error_text(cause),
+        "yaml" | "yml" => yaml_error_text(cause),
+        "ron" => ron_error_text(cause),
+        _ => None,
+    }
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `<kind> at line L column C`, which names no text of the file.
+fn json_error_text(cause: &str) -> Option<String> {
+    let (kind, position) = cause.rsplit_once(" at line ")?;
+    let (line, column) = position.split_once(" column ")?;
+    (is_number(line) && is_number(column)).then(|| format!("{kind} at line {line} column {column}"))
+}
+
+/// `<kind> at byte B line L column C`. Two kinds repeat the file: an
+/// unexpected character, and a duplicated key with the key.
+fn yaml_error_text(cause: &str) -> Option<String> {
+    let (kind, position) = cause.rsplit_once(" at byte ")?;
+    let (byte, position) = position.split_once(" line ")?;
+    let (line, column) = position.split_once(" column ")?;
+    if !(is_number(byte) && is_number(line) && is_number(column)) {
+        return None;
+    }
+    let kind = if kind.ends_with(": duplicated key in mapping") {
+        "duplicated key in mapping"
+    } else if kind.starts_with("unexpected character") {
+        "unexpected character"
+    } else {
+        kind
+    };
+    Some(format!("{kind} at byte {byte} line {line} column {column}"))
+}
+
+/// What the RON parser says about a syntax error when the message holds no
+/// text of the file.
+const RON_KINDS: [&str; 22] = [
+    "Unexpected end of RON",
+    "Expected opening `[`",
+    "Expected closing `]`",
+    "Expected boolean",
+    "Expected comma",
+    "Expected char",
+    "Expected float",
+    "Unexpected underscore in float",
+    "Expected integer",
+    "Expected option",
+    "Expected closing `)`",
+    "Expected opening `{`",
+    "Expected colon",
+    "Expected closing `}`",
+    "Expected opening `(`",
+    "Expected unit",
+    "Expected string",
+    "Expected end of string",
+    "Expected identifier",
+    "Unclosed block comment",
+    "Unexpected leading underscore in an integer",
+    "Non-whitespace trailing characters",
+];
+
+/// `L:C: <kind>`. A kind that is not in [`RON_KINDS`] may quote the file (an
+/// unexpected byte, an identifier), so only the position is kept.
+fn ron_error_text(cause: &str) -> Option<String> {
+    let (line, rest) = cause.split_once(':')?;
+    let (column, kind) = rest.split_once(": ")?;
+    if !(is_number(line) && is_number(column)) {
+        return None;
+    }
+    if RON_KINDS.contains(&kind) {
+        Some(format!("{line}:{column}: {kind}"))
+    } else {
+        Some(format!(
+            "{line}:{column}: syntax error (the text is not shown)"
+        ))
+    }
 }
 
 /// The prefix and separator of setting variables: `EXTENDDB__SERVER__PORT` sets `server.port`.
