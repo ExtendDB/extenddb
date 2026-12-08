@@ -128,8 +128,8 @@ pub fn router() -> Router<Arc<ConsoleState>> {
         .route("/accounts/{id}", get(pages::account_detail))
         .route("/accounts/{id}/delete", post(pages::delete_account))
         // Users
-        .route("/accounts/{id}/users/new", get(pages::new_user_form))
-        .route("/accounts/{id}/users/new", post(pages::create_user))
+        .route("/accounts/{id}/new-user", get(pages::new_user_form))
+        .route("/accounts/{id}/new-user", post(pages::create_user))
         .route("/accounts/{id}/users/{name}", get(pages::user_detail))
         .route(
             "/accounts/{id}/users/{name}/delete",
@@ -145,8 +145,8 @@ pub fn router() -> Router<Arc<ConsoleState>> {
             post(pages::delete_access_key),
         )
         // Groups
-        .route("/accounts/{id}/groups/new", get(pages::new_group_form))
-        .route("/accounts/{id}/groups/new", post(pages::create_group))
+        .route("/accounts/{id}/new-group", get(pages::new_group_form))
+        .route("/accounts/{id}/new-group", post(pages::create_group))
         .route("/accounts/{id}/groups/{name}", get(pages::group_detail))
         .route(
             "/accounts/{id}/groups/{name}/delete",
@@ -161,8 +161,8 @@ pub fn router() -> Router<Arc<ConsoleState>> {
             post(pages::remove_group_member),
         )
         // Roles
-        .route("/accounts/{id}/roles/new", get(pages::new_role_form))
-        .route("/accounts/{id}/roles/new", post(pages::create_role))
+        .route("/accounts/{id}/new-role", get(pages::new_role_form))
+        .route("/accounts/{id}/new-role", post(pages::create_role))
         .route("/accounts/{id}/roles/{name}", get(pages::role_detail))
         .route(
             "/accounts/{id}/roles/{name}/delete",
