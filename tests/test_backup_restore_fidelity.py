@@ -2519,6 +2519,7 @@ _BAD_BACKUP_TYPE = (
 # {other} is the missing backup's ARN in another account.
 _ID_CASES = [
     ("RestoreTableFromBackup", " {arn}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "\u00a0{arn}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
     ("RestoreTableFromBackup", "\t{arn}", {"BillingModeOverride": "BAD"}, _INVALID_BACKUP_ARN),
     ("RestoreTableFromBackup", "{arn} ", {"TargetTableName": "bad name!"}, _BAD_TARGET_NAME),
     ("RestoreTableFromBackup", " {other}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),

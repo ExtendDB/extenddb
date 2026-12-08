@@ -567,6 +567,7 @@ mod tests {
         for padded in [
             format!(" {backup}"),
             format!("\t{}/backup/0170", table("ok")),
+            format!("\u{a0}{}/backup/0170", table("ok")),
         ] {
             assert_eq!(
                 message(check_backup_arn(&padded)).unwrap(),
