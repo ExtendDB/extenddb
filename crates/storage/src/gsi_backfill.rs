@@ -182,6 +182,22 @@ mod tests {
     }
 
     #[test]
+    fn only_the_second_phase_refusal_is_the_backfilling_refusal() {
+        for (error, backfilling) in [
+            (creating_read_refusal("gsi_slow", true), true),
+            (creating_read_refusal("gsi_slow", false), false),
+            (
+                StorageError::Validation(
+                    "The table does not have the specified index: gsi_slow".to_owned(),
+                ),
+                false,
+            ),
+        ] {
+            assert_eq!(is_backfilling_refusal(&error), backfilling, "{error:?}");
+        }
+    }
+
+    #[test]
     fn a_record_lasts_until_finish() {
         let running = GsiBackfills::default();
         assert!(!running.snapshot().contains("i1"));
