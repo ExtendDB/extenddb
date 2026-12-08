@@ -469,6 +469,35 @@ mod tests {
         );
     }
 
+    /// A name that starts with `_` in a filter and in a `PutItem` condition, in
+    /// the parse each runs, with Amazon `DynamoDB`'s answers (measured
+    /// 2026-11-14 and 2026-11-18). The condition of a single-item write counts
+    /// the refusal: `single_item_write_prefix` adds the count, as `PutItem`
+    /// does.
+    #[test]
+    fn a_name_that_starts_with_an_underscore_is_refused_as_the_service_refuses_it() {
+        use ExpressionKind::{Condition, Filter};
+        let limits = LimitsConfig::default();
+        let counted = "1 validation error detected: ";
+        let filter = parse_optional_filter(Some("attribute_exists(_x)"), &limits, false).map(drop);
+        let put = Some("attribute_not_exists(_x)");
+        let condition = resolve_condition(put, None, None, None, None, &limits)
+            .map(drop)
+            .map_err(single_item_write_prefix);
+        let rows = [
+            (filter, "", Filter, "(_x"),
+            (condition, counted, Condition, "(_x"),
+        ];
+        for (answer, count_text, kind, near) in rows {
+            let expected =
+                format!("{count_text}Invalid {kind}: Syntax error; token: \"_\", near: \"{near}\"");
+            assert!(
+                matches!(&answer, Err(DynamoDbError::ValidationException(m)) if *m == expected),
+                "got {answer:?}, expected {expected}"
+            );
+        }
+    }
+
     #[test]
     fn filter_over_size_limit_keeps_size_suffix_through_relabel() {
         // Filter relabels through Condition; the size suffix must survive.

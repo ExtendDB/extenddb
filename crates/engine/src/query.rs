@@ -6,8 +6,8 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::expression::PathElement;
+use extenddb_core::expression::{ExpressionKind, ExpressionMaps, tokenize_for};
 use extenddb_core::types::{
     IndexType, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
@@ -61,10 +61,19 @@ pub async fn handle_query(
     } = request_checks::check_request(body, &ctx.limits)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
-    let key_info = ctx
-        .table_key_info(&input.table_name)
-        .await
-        .map_err(storage_err_to_dynamo)?;
+    // The checks above run ahead of the lookup, but the filter check skips an
+    // empty FilterExpression. On a table that does not exist, Amazon DynamoDB
+    // answers an empty filter with the empty-expression error (measured
+    // 2026-12-03), which the tokenizer gives.
+    let key_info = match ctx.table_key_info(&input.table_name).await {
+        Ok(key_info) => key_info,
+        Err(err) => {
+            if input.filter_expression.as_deref() == Some("") {
+                tokenize_for("", ctx.limits.max_expression_tokens, ExpressionKind::Filter)?;
+            }
+            return Err(storage_err_to_dynamo(err));
+        }
+    };
 
     // GSI/LSI: resolve index metadata if querying a secondary index.
     // Uses table_id from pre-fetched key_info to skip redundant table lookup (P118 #4).
@@ -538,6 +547,10 @@ fn reject_empty_key_condition_expression(expr: Option<&str>) -> Result<(), Dynam
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "query_missing_table_tests.rs"]
+mod missing_table_tests;
 
 #[cfg(test)]
 mod empty_key_condition_tests {
