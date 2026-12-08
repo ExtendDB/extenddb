@@ -56,7 +56,15 @@ pub struct AppConfig {
 pub struct ImportExportPathConfig {
     /// Allowed directories. All file paths are canonicalized and must resolve
     /// under one of these roots. Symlinks escaping a root are rejected.
-    #[serde(default)]
+    ///
+    /// An environment override carries one string, so
+    /// `EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"` is split on commas,
+    /// each item trimmed and empty items dropped (issue #539); see
+    /// `extenddb_storage::config::string_coerce::string_list`.
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::string_coerce::string_list"
+    )]
     pub paths: Vec<String>,
 }
 
@@ -284,6 +292,11 @@ pub struct AuthConfig {
     /// apply when absent.
     #[serde(default)]
     pub cache: AuthCacheConfigToml,
+    /// Where the key that encrypts stored secrets comes from
+    /// (`[auth.encryption]`). Optional; without it the server uses the
+    /// catalog key.
+    #[serde(default)]
+    pub encryption: EncryptionConfig,
 }
 
 impl Default for AuthConfig {
@@ -291,6 +304,7 @@ impl Default for AuthConfig {
         Self {
             provider: default_provider(),
             cache: AuthCacheConfigToml::default(),
+            encryption: EncryptionConfig::default(),
         }
     }
 }
@@ -453,9 +467,19 @@ pub fn serves_tls(tls: &TlsConfig) -> bool {
 pub fn load(config_path: &str) -> anyhow::Result<AppConfig> {
     let config = config::Config::builder()
         .add_source(config::File::with_name(config_path).required(false))
-        .add_source(config::Environment::with_prefix("EXTENDDB").separator("__"))
+        .add_source(environment(None))
         .build()?;
     validated(config.try_deserialize()?)
+}
+
+/// The `EXTENDDB__*` variables as a configuration source, `__` between
+/// section names (`EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` sets
+/// `auth.encryption.key_file`). `vars` replaces the process environment in
+/// tests.
+fn environment(vars: Option<config::Map<String, String>>) -> config::Environment {
+    config::Environment::with_prefix("EXTENDDB")
+        .separator("__")
+        .source(vars)
 }
 
 /// The cross-field checks a deserialized config still has to pass, and the
@@ -494,7 +518,7 @@ pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
             &storage_section,
             config::FileFormat::Toml,
         ))
-        .add_source(config::Environment::with_prefix("EXTENDDB").separator("__"))
+        .add_source(environment(None))
         .build()?;
     validated(config.try_deserialize()?)
 }
@@ -545,46 +569,9 @@ pub fn pid_file_path_default(port: u16) -> PathBuf {
 
 pub mod backup;
 mod display;
+mod encryption;
 pub use display::{MASK, build_config_entries, should_redact};
+pub use encryption::EncryptionConfig;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_region_outside_the_arn_class_is_a_startup_warning() {
-        let mut server = ServerConfig::default();
-        assert!(server.startup_warnings().is_empty(), "default region");
-        server.region = "LOCAL".to_owned();
-        let warnings = server.startup_warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].title.contains("server.region"));
-    }
-
-    #[test]
-    fn expand_tilde_with_home() {
-        let home = std::env::var("HOME").unwrap();
-        assert_eq!(expand_tilde("~/foo/bar"), format!("{home}/foo/bar"));
-        assert_eq!(expand_tilde("~"), home);
-    }
-
-    #[test]
-    fn expand_tilde_no_tilde() {
-        assert_eq!(expand_tilde("/absolute/path"), "/absolute/path");
-        assert_eq!(expand_tilde("relative/path"), "relative/path");
-    }
-
-    #[test]
-    fn expand_tilde_not_home_prefix() {
-        // ~user should NOT be expanded (we only handle ~/...)
-        assert_eq!(expand_tilde("~user/foo"), "~user/foo");
-    }
-
-    #[test]
-    fn pid_file_path_formats_port() {
-        assert_eq!(
-            pid_file_path("/run/extenddb", 18443),
-            PathBuf::from("/run/extenddb/extenddb-18443.pid")
-        );
-    }
-}
+mod tests;

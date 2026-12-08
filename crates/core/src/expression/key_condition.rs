@@ -381,9 +381,12 @@ impl KeyCondition {
     /// [`Self::resolve_multipart_with`], which classifies every clause by name,
     /// applies the service's rules for such a schema and calls `value_check`
     /// where the service reports a value of the wrong type. On any other key
-    /// schema `value_check` runs on every clause first, which is where the
-    /// service reports it for such a schema (measured 2026-10-21), and then
-    /// [`Self::resolve_pk_sk`] picks the partition key clause.
+    /// schema `value_check` runs on every clause first, and then
+    /// [`Self::resolve_pk_sk`] picks the partition key clause. On a
+    /// single-attribute key schema the service reports a value of the wrong
+    /// type after the missing-key, filter, projection, unused-value and Select
+    /// checks (measured 2026-11-06), so the engine passes a `value_check` that
+    /// checks nothing there unless the request uses legacy `KeyConditions`.
     ///
     /// The engine reads a `Query` key condition through this, and so does
     /// authorization when it finds the partition key value for
@@ -807,12 +810,19 @@ fn parse_key_clause_inner(tokens: &[Token], pos: &mut usize) -> Result<RawClause
         ));
     }
 
-    // begins_with(path, :val)
+    // begins_with(path, :val). The name is matched as written. Any other
+    // identifier followed by `(` is refused with the text the service gives
+    // it, which depends on the name (see `key_condition_function_refusal`).
     if let Token::Ident(name) = &tokens[*pos]
-        && name.eq_ignore_ascii_case("begins_with")
         && *pos + 1 < tokens.len()
         && tokens[*pos + 1] == Token::LParen
     {
+        if name != "begins_with" {
+            return Err(validation_err(&format!(
+                "Invalid KeyConditionExpression: {}",
+                super::semantics::key_condition_function_refusal(name)
+            )));
+        }
         *pos += 1; // skip function name
         parser_common::expect_token(tokens, pos, &Token::LParen, "(", "KeyConditionExpression")?;
         let path = parse_key_operand_path(tokens, pos)?;
