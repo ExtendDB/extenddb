@@ -468,8 +468,7 @@ async fn wait_for_table_active(
 /// Log the file an import reads or an export writes. The table name and the
 /// path are Debug fields, which escape control characters, so a value that
 /// holds a line break or a terminal escape sequence stays inside this one log
-/// line. Both come from the request, and `ImportTable` logs the table name
-/// before it checks that name. Through the server only the path can hold
+/// line. Both come from the request. Through the server only the path can hold
 /// control characters, since the server checks the table name before the
 /// handler runs (#830). The escape of the table name covers a caller that
 /// reaches the handler without that check.
@@ -595,7 +594,7 @@ mod file_access_log_tests {
             "FileSource": {"Path": file.display().to_string()},
             "InputFormat": "DYNAMODB_JSON",
             "TableCreationParameters": {
-                "TableName": FORGED,
+                "TableName": "orders",
                 "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
                 "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
                 "BillingMode": "PAY_PER_REQUEST"
@@ -603,7 +602,7 @@ mod file_access_log_tests {
         });
         let (_, log) = logged(handle_import_table(request, &ctx)).await;
         let record = access_record(&log);
-        assert!(record.contains(r#"table_name="x\n2026-10-31"#), "{record}");
+        assert!(record.contains(r#"table_name="orders""#), "{record}");
         assert!(record.contains(r"/x\n2026-10-31"), "{record}");
     }
 
