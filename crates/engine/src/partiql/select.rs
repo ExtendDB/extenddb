@@ -151,6 +151,15 @@ pub(super) async fn run(
                     }),
                 ));
             }
+            // A GSI whose backfill has started is refused after a projected
+            // call and a strong read (measured 2026-12-08).
+            Err(e) if extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) => {
+                return Err(match &stmt.projection_error {
+                    Some(message) => DynamoDbError::ValidationException(message.clone()),
+                    None if req.consistent_read => gsi_strong_read_error(),
+                    None => storage_err_to_dynamo(e),
+                });
+            }
             Err(e) => return Err(storage_err_to_dynamo(e)),
         }
     } else {

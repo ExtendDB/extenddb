@@ -292,7 +292,9 @@ pub(super) async fn run(
 /// The error a read whose projection is a call (`COUNT(*)`) reports: the
 /// call's refusal, on an existing table or a missing one, unless the target's
 /// key has more than one HASH or RANGE attribute, whose refusal comes first
-/// (measured 2026-11-02 on an index with two HASH attributes).
+/// (measured 2026-11-02 on an index with two HASH attributes). The lookup of
+/// a GSI whose backfill has started returns no key schema, so that GSI gets
+/// the call's refusal, as an index with a one-attribute key does.
 async fn projected_call_error(
     ctx: &OperationContext,
     from: &FromSource,
@@ -311,7 +313,14 @@ async fn projected_call_error(
             .await
         {
             Ok(info) => info.key_schema,
-            Err(StorageError::IndexNotFound(_)) => return Ok(message),
+            // A missing index gets the call's refusal, and so does a GSI whose
+            // backfill has started (measured 2026-12-08).
+            Err(e)
+                if matches!(e, StorageError::IndexNotFound(_))
+                    || extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) =>
+            {
+                return Ok(message);
+            }
             Err(e) => return Err(storage_err_to_dynamo(e)),
         },
     };
@@ -377,11 +386,10 @@ async fn check_read(
                         "The table does not have the specified index".to_owned(),
                     ));
                 }
-                // A GSI whose backfill has started is refused per statement
-                // too, with the sentence `ExecuteStatement` gets.
-                Err(e) if extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) => {
-                    return untranslated(storage_err_to_dynamo(e));
-                }
+                // A GSI whose backfill has started gets the key message, as an
+                // ACTIVE index with a one-attribute key does (measured
+                // 2026-12-08).
+                Err(e) if extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) => {}
                 Err(e) => return Err(storage_err_to_dynamo(e)),
             }
         }

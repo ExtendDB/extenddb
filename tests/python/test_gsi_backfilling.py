@@ -12,17 +12,33 @@ two runs) with whole strings, both refusals ValidationException:
   ``Cannot read from backfilling global secondary index: gsi_slow``
 - ACTIVE: ``Backfilling`` is absent and both are served
 
-The CREATING description carries exactly the members in ``CREATING_MEMBERS``.
+Measured against the service on 2026-12-08 for PartiQL reads of the index:
 
-ExecuteStatement naming the index is sent in each phase as well. Its answers
-are ExtendDB's, derived from the same index lookup as Query and Scan: in the
-first phase the PartiQL text for an index the table does not have, which
-carries no index name, in the second the backfilling sentence. A
-BatchExecuteStatement of a read of the index and a read of a base item gets
-the same refusal for the first statement and the item for the second. Once
-the index is ACTIVE, the first statement gets the refusal of a batch read
-without the full primary key. The service's answer to a PartiQL read of a
-CREATING index is not measured.
+- In each phase, ``SELECT COUNT(*)`` is refused with ``Unexpected path
+  component at 1:8:5``, by ExecuteStatement and as its own statement in a
+  BatchExecuteStatement, whose read of a base item returns the item.
+- Once ``Backfilling`` is true, a SELECT with ``ConsistentRead`` gets the
+  refusal of a strong read of a GSI, and a SELECT in a BatchExecuteStatement
+  gets the refusal of a batch read without the full primary key, as on an
+  ACTIVE index.
+- Once ``Backfilling`` is true, the description of the index also lists
+  WarmThroughput, which ExtendDB does not report there. The test reads
+  IndexStatus and Backfilling from the description and compares no member
+  set.
+
+The other answers to a PartiQL read of a CREATING index are ExtendDB's,
+derived from the same index lookup as Query and Scan: in the first phase the
+PartiQL text for an index the table does not have, which carries no index
+name, and in the second the backfilling sentence for ExecuteStatement. A
+strong read in the first phase is not measured, so it has no row there. The
+order of the refusals of a projected call and a strong read (ExecuteStatement
+``SELECT COUNT(*)`` with ``ConsistentRead``) is ExtendDB's and not measured,
+and the test sends no such request.
+
+Once ``Backfilling`` is true, a SELECT of the index in a
+BatchExecuteStatement counts as a read, by the rule for an ACTIVE index, so a
+batch that also writes is refused as a whole. That answer is ExtendDB's and
+not measured in the backfilling phase.
 
 On the service the first phase lasted about 30 s and the second about 480 s.
 ExtendDB builds a three-item index in milliseconds, so the test sets the
@@ -51,19 +67,56 @@ BATCH_KEY_REQUIRED = (
     "where clause."
 )
 BACKFILLING = f"Cannot read from backfilling global secondary index: {GSI}"
-CREATING_MEMBERS = {
-    "Backfilling",
-    "IndexArn",
-    "IndexName",
-    "IndexSizeBytes",
-    "IndexStatus",
-    "ItemCount",
-    "KeySchema",
-    "Projection",
-    "ProvisionedThroughput",
-}
+PROJECTED_CALL = "Unexpected path component at 1:8:5"
+STRONG_READ = "Strongly consistent read is not supported on Global Secondary Indexes"
+MIXED = "Read and write requests together in the same batch is not supported."
+WRITE = "BatchExecuteStatement with a write"
 HOLD_MS = 2000
 ABSENT = "absent"
+
+
+def _refused(message):
+    return (400, "ValidationException", message)
+
+
+def _batch_of(index_answer):
+    """A BatchExecuteStatement answer: the statement on the index gets
+    ``index_answer``, and the read of a base item gets the item."""
+    return (200, [index_answer, ("ITEM", "p0")])
+
+
+# The answer to each request in each state DescribeTable reports. A request
+# with no row in a state is not measured in it.
+EXPECTED = {
+    ("CREATING", False): {
+        "Query": _refused(NOT_FOUND),
+        "Scan": _refused(NOT_FOUND),
+        "ExecuteStatement": _refused(NOT_FOUND_STATEMENT),
+        "ExecuteStatement COUNT(*)": _refused(PROJECTED_CALL),
+        "BatchExecuteStatement": _batch_of(("ValidationError", NOT_FOUND_STATEMENT)),
+        "BatchExecuteStatement COUNT(*)": _batch_of(("ValidationError", PROJECTED_CALL)),
+    },
+    ("CREATING", True): {
+        "Query": _refused(BACKFILLING),
+        "Scan": _refused(BACKFILLING),
+        "ExecuteStatement": _refused(BACKFILLING),
+        "ExecuteStatement COUNT(*)": _refused(PROJECTED_CALL),
+        "ExecuteStatement ConsistentRead": _refused(STRONG_READ),
+        "BatchExecuteStatement": _batch_of(("ValidationError", BATCH_KEY_REQUIRED)),
+        "BatchExecuteStatement COUNT(*)": _batch_of(("ValidationError", PROJECTED_CALL)),
+        WRITE: _refused(MIXED),
+    },
+    ("ACTIVE", ABSENT): {
+        "Query": (200, 3),
+        "Scan": (200, 3),
+        "ExecuteStatement": (200, 3),
+        "ExecuteStatement COUNT(*)": _refused(PROJECTED_CALL),
+        "ExecuteStatement ConsistentRead": _refused(STRONG_READ),
+        "BatchExecuteStatement": _batch_of(("ValidationError", BATCH_KEY_REQUIRED)),
+        "BatchExecuteStatement COUNT(*)": _batch_of(("ValidationError", PROJECTED_CALL)),
+        WRITE: _refused(MIXED),
+    },
+}
 
 _extenddb_only = pytest.mark.skipif(
     os.environ.get("EXTENDDB_VALIDATION_MODE", "").lower() == "true",
@@ -87,27 +140,70 @@ def _set_hold(endpoint: str, table: str, ms: int) -> None:
     assert response.ok, f"setting the phase hold failed: {response.status_code} {response.text}"
 
 
-def _outcome(call, **kwargs):
-    """``("OK", count)`` for a served read, ``(code, message)`` for a refusal."""
+def _answer(call, served, **kwargs):
+    """``(status, served(response))`` for an answered call, ``(status, code,
+    message)`` for a refused one."""
     try:
         response = call(**kwargs)
-        return ("OK", response["Count"] if "Count" in response else len(response["Items"]))
     except botocore.exceptions.ClientError as e:
-        return (e.response["Error"]["Code"], e.response["Error"]["Message"])
+        error = e.response["Error"]
+        return (e.response["ResponseMetadata"]["HTTPStatusCode"], error["Code"], error["Message"])
+    return (response["ResponseMetadata"]["HTTPStatusCode"], served(response))
 
 
-def _batch(client, table: str):
-    """Each answer of a BatchExecuteStatement of a read of the index and a
-    read of the item ``p0``: ``(code, message)`` or ``("ITEM", pk)``."""
-    responses = client.batch_execute_statement(Statements=[
-        {"Statement": f"SELECT * FROM \"{table}\".\"{GSI}\" WHERE g = 'v'"},
-        {"Statement": f"SELECT * FROM \"{table}\" WHERE pk = 'p0'"},
-    ])["Responses"]
+def _count(response):
+    return response["Count"] if "Count" in response else len(response["Items"])
+
+
+def _statements(response):
+    """Each statement's answer: ``(code, message)``, ``("ITEM", pk)``, or
+    ``("OK",)`` for a statement that ran and returned no item."""
     return [
         (r["Error"]["Code"], r["Error"]["Message"]) if "Error" in r
-        else ("ITEM", r["Item"]["pk"]["S"])
-        for r in responses
+        else ("ITEM", r["Item"]["pk"]["S"]) if "Item" in r
+        else ("OK",)
+        for r in response["Responses"]
     ]
+
+
+def _answers(client, table: str, state):
+    """The answer to each request of ``EXPECTED`` that names the index, in
+    ``state``, the state DescribeTable reported before the reads."""
+    index = f"\"{table}\".\"{GSI}\""
+    read = f"SELECT * FROM {index} WHERE g = 'v'"
+    count = f"SELECT COUNT(*) FROM {index}"
+    item = {"Statement": f"SELECT * FROM \"{table}\" WHERE pk = 'p0'"}
+    answers = {
+        "Query": _answer(
+            client.query,
+            _count,
+            TableName=table,
+            IndexName=GSI,
+            KeyConditionExpression="g = :v",
+            ExpressionAttributeValues={":v": {"S": "v"}},
+        ),
+        "Scan": _answer(client.scan, _count, TableName=table, IndexName=GSI),
+        "ExecuteStatement": _answer(client.execute_statement, _count, Statement=read),
+        "ExecuteStatement COUNT(*)": _answer(client.execute_statement, _count, Statement=count),
+        "ExecuteStatement ConsistentRead": _answer(
+            client.execute_statement, _count, Statement=read, ConsistentRead=True
+        ),
+        "BatchExecuteStatement": _answer(
+            client.batch_execute_statement, _statements, Statements=[{"Statement": read}, item]
+        ),
+        "BatchExecuteStatement COUNT(*)": _answer(
+            client.batch_execute_statement, _statements, Statements=[{"Statement": count}, item]
+        ),
+    }
+    # Only in a state whose row has it, so that the test writes no item
+    # before the backfill starts: on SQLite such a write waits for the build,
+    # and the loop can miss the second phase.
+    if WRITE in EXPECTED.get(state, {}):
+        write = {"Statement": f"INSERT INTO \"{table}\" VALUE {{'pk': 'w0'}}"}
+        answers[WRITE] = _answer(
+            client.batch_execute_statement, _statements, Statements=[{"Statement": read}, write]
+        )
+    return answers
 
 
 def _gsi(client, table: str):
@@ -151,52 +247,25 @@ def test_added_gsi_reports_backfilling_and_refuses_reads_by_phase(
     try:
         # Phases seen, in order: 1 is Backfilling false, 2 is true, 3 is ACTIVE.
         # A reading counts only when DescribeTable agrees before and after the
-        # two reads, so a phase change between them is read again.
+        # reads, so a phase change between them is read again.
         seen: list[int] = []
         deadline = time.monotonic() + 120
         while seen[-1:] != [3]:
             assert time.monotonic() < deadline, f"no ACTIVE state; seen {seen}"
             before = _gsi(dynamodb_client, table)
-            query = _outcome(
-                dynamodb_client.query,
-                TableName=table,
-                IndexName=GSI,
-                KeyConditionExpression="g = :v",
-                ExpressionAttributeValues={":v": {"S": "v"}},
+            state = None if before is None else (
+                before["IndexStatus"], before.get("Backfilling", ABSENT)
             )
-            scan = _outcome(dynamodb_client.scan, TableName=table, IndexName=GSI)
-            statement = _outcome(
-                dynamodb_client.execute_statement,
-                Statement=f"SELECT * FROM \"{table}\".\"{GSI}\" WHERE g = 'v'",
-            )
-            batch = _batch(dynamodb_client, table)
+            answers = _answers(dynamodb_client, table, state)
             after = _gsi(dynamodb_client, table)
             if before is None or before != after:
                 time.sleep(0.05)
                 continue
-            state = (before["IndexStatus"], before.get("Backfilling", ABSENT))
-            if state == ("CREATING", False):
-                assert set(before) == CREATING_MEMBERS, sorted(before)
-                assert query == ("ValidationException", NOT_FOUND), query
-                assert scan == ("ValidationException", NOT_FOUND), scan
-                assert statement == ("ValidationException", NOT_FOUND_STATEMENT), statement
-                assert batch == [("ValidationError", NOT_FOUND_STATEMENT), ("ITEM", "p0")], batch
-                phase = 1
-            elif state == ("CREATING", True):
-                assert set(before) == CREATING_MEMBERS, sorted(before)
-                assert query == ("ValidationException", BACKFILLING), query
-                assert scan == ("ValidationException", BACKFILLING), scan
-                assert statement == ("ValidationException", BACKFILLING), statement
-                assert batch == [("ValidationError", BACKFILLING), ("ITEM", "p0")], batch
-                phase = 2
-            elif state == ("ACTIVE", ABSENT):
-                assert query == ("OK", 3), query
-                assert scan == ("OK", 3), scan
-                assert statement == ("OK", 3), statement
-                assert batch == [("ValidationError", BATCH_KEY_REQUIRED), ("ITEM", "p0")], batch
-                phase = 3
-            else:
+            if state not in EXPECTED:
                 pytest.fail(f"a state the service does not report: {state}")
+            expected = EXPECTED[state]
+            assert {name: answers[name] for name in expected} == expected, state
+            phase = list(EXPECTED).index(state) + 1
             if seen[-1:] != [phase]:
                 assert not seen or seen[-1] < phase, f"phase {phase} after {seen}"
                 seen.append(phase)
