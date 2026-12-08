@@ -22,9 +22,7 @@ use extenddb_storage::error::StorageError;
 
 use crate::store::SqliteEngine;
 
-// Each item and module marked off wasm32 below uses `sqlx` API the wasm32
-// shim does not provide, or is used only by one that does. The wasm32 build
-// compiles `index_guard`, which `UpdateTable` calls.
+// Used only by the items below that are compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 use {
     extenddb_storage::{
@@ -39,15 +37,21 @@ use {
     std::time::{Duration, SystemTime},
 };
 
+// Calls `fetch_all` on `query`, which the wasm32 shim does not provide.
 #[cfg(not(target_arch = "wasm32"))]
 mod claim;
+// Calls items compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
+// Compiled on both builds: `UpdateTable` calls it.
 mod index_guard;
+// Calls `fetch_all` on `query`, which the wasm32 shim does not provide.
 #[cfg(not(target_arch = "wasm32"))]
 mod query;
+// Calls `fetch_optional` on `query`, which the wasm32 shim does not provide.
 #[cfg(not(target_arch = "wasm32"))]
 mod start;
+// Calls items compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod unreadable;
 
@@ -62,6 +66,7 @@ mod stall_tests;
 /// The `BulkOperationRecord` columns, in declaration order, for SELECTs.
 /// `client_token_hash` is deliberately absent: it exists only to carry the
 /// idempotency index and never leaves storage.
+// Used only by `claim`, `query`, `start` and `fetch_record`, compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 const RECORD_COLUMNS: &str = "account_id, operation_id, table_id, table_name, table_arn, \
      status, client_token, request_fingerprint, input_config, output_config, input_files, \
@@ -75,6 +80,7 @@ const RECORD_COLUMNS: &str = "account_id, operation_id, table_id, table_name, ta
 /// one row each in `bulk_operation_input_files` (see `files`); a row whose
 /// column holds anything else was not written by this build, and does not
 /// decode.
+// Used only by `start` and `record_from_row`, compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 const NO_INPUT_FILES: &str = "[]";
 
@@ -82,6 +88,7 @@ fn internal(e: impl std::fmt::Display) -> StorageError {
     StorageError::Internal(e.to_string())
 }
 
+// Used only by `claim` and `files`, compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_epoch_ms() -> i64 {
     i64::try_from(
@@ -93,11 +100,13 @@ fn now_epoch_ms() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
+// Used only by `claim` and `files`, compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 fn lease_ms(lease: Duration) -> i64 {
     i64::try_from(lease.as_millis()).unwrap_or(i64::MAX)
 }
 
+// Reads a `SqliteRow`, which the wasm32 shim does not provide.
 #[cfg(not(target_arch = "wasm32"))]
 fn record_from_row(row: &SqliteRow) -> Result<BulkOperationRecord, StorageError> {
     let json_col = |col: &str| -> Result<Value, StorageError> {
@@ -178,6 +187,7 @@ fn record_from_row(row: &SqliteRow) -> Result<BulkOperationRecord, StorageError>
     })
 }
 
+// Calls `fetch_optional` on `query`, which the wasm32 shim does not provide.
 #[cfg(not(target_arch = "wasm32"))]
 async fn fetch_record(
     conn: &mut sqlx::SqliteConnection,
@@ -201,6 +211,7 @@ async fn fetch_record(
     Ok(Some(record))
 }
 
+// Calls items compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 impl BulkOperationStore for SqliteEngine {
     /// The five-step start transaction.

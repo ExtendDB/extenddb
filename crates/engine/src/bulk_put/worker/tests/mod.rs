@@ -346,23 +346,23 @@ struct UnsupportedStore {
     claim_internal: bool,
 }
 
-fn unsupported<T>() -> BoxFuture<'static, Result<T, StorageError>> {
-    Box::pin(async {
-        Err(StorageError::Validation(
-            "Bulk operations are not supported on this storage backend".to_owned(),
-        ))
-    })
-}
+/// A store with only the trait's defaults, the refusals of a backend
+/// without bulk operations.
+struct NoBulkOperations;
+
+impl BulkOperationStore for NoBulkOperations {}
+
+static NO_BULK_OPERATIONS: NoBulkOperations = NoBulkOperations;
 
 // The other methods take the trait's refusing defaults.
 impl BulkOperationStore for UnsupportedStore {
     fn claim_runnable(
         &self,
-        _owner: &str,
-        _lease: Duration,
-        _max: usize,
-        _exclude_accounts: &[String],
-        _exclude_operations: &[String],
+        owner: &str,
+        lease: Duration,
+        max: usize,
+        exclude_accounts: &[String],
+        exclude_operations: &[String],
     ) -> BoxFuture<'_, Result<Vec<BulkOperationRecord>, StorageError>> {
         self.claims.fetch_add(1, Ordering::SeqCst);
         if self.claim_internal {
@@ -370,6 +370,6 @@ impl BulkOperationStore for UnsupportedStore {
                 Err(StorageError::Internal("injected claim failure".to_owned()))
             });
         }
-        unsupported()
+        NO_BULK_OPERATIONS.claim_runnable(owner, lease, max, exclude_accounts, exclude_operations)
     }
 }
