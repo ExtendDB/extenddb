@@ -13,12 +13,10 @@
 
 use std::collections::HashMap;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::{self, Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
-use crate::types::AttributeValue;
+use crate::types::{AttributeValue, decode_base64};
 
 /// Maximum placeholder key length in bytes, including the `#` / `:` prefix.
 const MAX_PLACEHOLDER_KEY_BYTES: usize = 255;
@@ -237,7 +235,7 @@ fn check_types(value: &Value) -> Result<(), String> {
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
-            ("B", Value::String(text)) => check_base64(text)?,
+            ("B", Value::String(text)) => drop(decode_base64(text)?),
             ("SS" | "NS", Value::Array(items)) => {
                 if items
                     .iter()
@@ -249,7 +247,7 @@ fn check_types(value: &Value) -> Result<(), String> {
             ("BS", Value::Array(items)) => {
                 for item in items {
                     match item {
-                        Value::String(text) => check_base64(text)?,
+                        Value::String(text) => drop(decode_base64(text)?),
                         Value::Null => {}
                         _ => return Err("BS member must be a base64 string".to_owned()),
                     }
@@ -282,13 +280,6 @@ fn wrong_payload(tag: &str) -> String {
         _ => "an array",
     };
     format!("{tag} value must be {expected}")
-}
-
-fn check_base64(text: &str) -> Result<(), String> {
-    BASE64
-        .decode(text)
-        .map(drop)
-        .map_err(|e| format!("invalid base64: {e}"))
 }
 
 /// The members of an attribute value the model reads: those it names whose
@@ -546,5 +537,21 @@ mod tests {
                 assert_eq!(msg, refusal, "{json}");
             }
         }
+    }
+
+    /// A `B` value or a `BS` member that does not decode gets the text of
+    /// `decode_base64`, which is the service's (measured 2026-11-20 and
+    /// 2026-11-25, `tests/test_binary_base64.py`), in
+    /// `ExpressionAttributeValues` and in a PartiQL parameter.
+    #[test]
+    fn a_value_that_does_not_decode_as_base64_gets_the_service_text() {
+        let length_2 = "Base64 encoded length is expected a multiple of 4 bytes but found: 2";
+        let msg = values_err(r#"{"values":{":v":{"B":"!!"}}}"#);
+        let msg = msg
+            .rsplit_once(" at line ")
+            .map_or(msg.as_str(), |(m, _)| m);
+        assert_eq!(msg, length_2);
+        let parameters = [serde_json::json!({"BS": ["YQ==", "!!"]})];
+        assert_eq!(check_parameter_types(&parameters), Err(length_2.to_owned()));
     }
 }
