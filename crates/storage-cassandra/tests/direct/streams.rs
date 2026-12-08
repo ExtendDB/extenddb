@@ -13,7 +13,7 @@ use extenddb_storage_cassandra::CassandraEngine;
 
 use crate::helpers::{TestTable, setup_engine};
 
-fn capture(view_type: StreamViewType) -> StreamCapture {
+pub(crate) fn capture(view_type: StreamViewType) -> StreamCapture {
     StreamCapture {
         view_type,
         user_identity: None,
@@ -107,6 +107,7 @@ pub(crate) async fn setup_stream_table(
         global_secondary_indexes: Vec::new(),
         local_secondary_indexes: Vec::new(),
         stream_specification: desc.stream_specification,
+        creation_date_time: 0.0,
     };
 
     (key_info, stream_label)

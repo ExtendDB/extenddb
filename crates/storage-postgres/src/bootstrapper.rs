@@ -153,7 +153,7 @@ impl Bootstrapper for PostgresBootstrapper {
             ));
         }
         let sql = format!("CREATE USER \"{user}\" WITH PASSWORD '{password}'");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(admin)
             .await
             .map_err(|e| OpError::Internal(format!("Create user: {e}")))?;
@@ -170,12 +170,15 @@ impl Bootstrapper for PostgresBootstrapper {
             "GRANT \"{}\" TO \"{}\"",
             self.config.app_user, self.config.admin_user
         );
-        sqlx::query(&grant_sql).execute(admin).await.map_err(|e| {
-            OpError::Internal(format!(
-                "Cannot grant {} to {}: {e}",
-                self.config.app_user, self.config.admin_user
-            ))
-        })?;
+        sqlx::query(sqlx::AssertSqlSafe(grant_sql))
+            .execute(admin)
+            .await
+            .map_err(|e| {
+                OpError::Internal(format!(
+                    "Cannot grant {} to {}: {e}",
+                    self.config.app_user, self.config.admin_user
+                ))
+            })?;
         Ok(())
     }
 
@@ -303,7 +306,7 @@ impl Bootstrapper for PostgresBootstrapper {
         env_password: Option<&str>,
     ) -> OpResult<AdminBootstrapResult> {
         let pool = self.app_pool(&self.config.catalog_db).await?;
-        let admin_name = env_user.filter(|s| !s.is_empty()).unwrap_or("admin");
+        let admin_name = env_user.unwrap_or("admin");
 
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_users WHERE admin_name = $1)")
@@ -324,8 +327,8 @@ impl Bootstrapper for PostgresBootstrapper {
 
         println!("--- Creating admin user '{admin_name}'...");
         let (password, from_env) = match env_password {
-            Some(p) if !p.is_empty() => (p.to_owned(), true),
-            _ => (generate_random_password(), false),
+            Some(p) => (p.to_owned(), true),
+            None => (generate_random_password(), false),
         };
         let hash = hash_password_async(password.clone()).await?;
 
@@ -385,7 +388,7 @@ impl Bootstrapper for PostgresBootstrapper {
         if !data_db.is_empty() {
             println!("--- Dropping data database '{data_db}'...");
             let sql = format!("DROP DATABASE IF EXISTS \"{data_db}\"");
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(admin)
                 .await
                 .map_err(|e| OpError::Internal(format!("Drop data database: {e}")))?;
@@ -394,7 +397,7 @@ impl Bootstrapper for PostgresBootstrapper {
         let catalog = &self.config.catalog_db;
         println!("--- Dropping catalog database '{catalog}'...");
         let sql = format!("DROP DATABASE IF EXISTS \"{catalog}\"");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(admin)
             .await
             .map_err(|e| OpError::Internal(format!("Drop catalog database: {e}")))?;
@@ -426,6 +429,7 @@ impl Bootstrapper for PostgresBootstrapper {
                 password: self.config.admin_password.clone(),
             }),
             data_connection: Some(self.app_connection_url(&self.config.data_db)),
+            ..Target::default()
         }
     }
 
@@ -460,7 +464,7 @@ async fn create_database(pool: &PgPool, name: &str, owner: &str) -> OpResult<()>
 
     // CREATE DATABASE doesn't support parameterized names.
     let sql = format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\"");
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await
         .map_err(|e| OpError::Internal(format!("Create database '{name}': {e}")))?;

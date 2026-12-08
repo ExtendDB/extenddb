@@ -18,7 +18,7 @@ use crate::console::html;
 use super::account_scope::require_account_session;
 use super::{CsrfOnly, identity_label, is_admin, op_error_message, require_csrf};
 
-/// GET /console/accounts/{id}/groups/new
+/// GET /console/accounts/{id}/new-group
 pub async fn new_group_form(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
@@ -44,7 +44,7 @@ pub async fn new_group_form(
     let content = format!(
         r#"{crumbs}<h1>Create Group</h1>
 <div class="card">
-<form method="post" action="/console/accounts/{eid}/groups/new">
+<form method="post" action="/console/accounts/{eid}/new-group">
 <label for="group_name">Group Name</label>
 <input id="group_name" name="group_name" type="text" required>
 <div style="margin-top:1rem">
@@ -64,7 +64,7 @@ pub async fn new_group_form(
     .into_response()
 }
 
-/// POST /console/accounts/{id}/groups/new
+/// POST /console/accounts/{id}/new-group
 #[derive(Deserialize)]
 pub struct CreateGroupForm {
     #[serde(rename = "_csrf", default)]
@@ -90,12 +90,12 @@ pub async fn create_group(
     }
 
     // Same name rule as the management API (`management::iam_group::create_group`).
-    if !crate::management::is_valid_iam_name(&form.group_name) {
+    if !crate::management::is_valid_path_name(&form.group_name) {
         let nav = html::nav_bar(&identity_label(&session.identity));
         let content = format!(
             "<h1>Create Group</h1>{}",
             html::alert_error(
-                "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at"
+                "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or .."
             )
         );
         return Html(html::layout_csrf(
@@ -184,7 +184,7 @@ pub async fn group_detail(
         let _ = write!(
             content,
             r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/delete"
-                onsubmit="return confirm('Delete group {egn}?')">
+                data-confirm="Delete group {egn}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete Group</button>
 </form>"#
         );
@@ -239,12 +239,7 @@ pub async fn group_detail(
     for pname in &detail.policies {
         let ep = html::escape(pname);
         let delete_btn = if is_admin(&session.identity) {
-            format!(
-                r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form>"#
-            )
+            super::policy_delete_form("group", &eid, &egn, pname)
         } else {
             String::new()
         };

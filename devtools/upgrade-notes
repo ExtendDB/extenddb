@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Check the upgrade notes, or move them into the upgrade manual for a release.
+
+    devtools/upgrade-notes check
+    devtools/upgrade-notes assemble X.Y.Z
+
+docs/manuals/upgrade-notes/README.md gives the format of a note, what `check`
+checks, and the release step. `assemble` refuses a version that is not three
+numbers separated by dots, the shape that devtools/freeze-migrations accepts,
+or that the manual has entries for. It writes nothing when a check fails.
+
+Exit 0 on success, 1 with one `FAIL:` line per problem otherwise.
+"""
+
+import argparse
+import pathlib
+import re
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+NOTES = pathlib.Path("docs/manuals/upgrade-notes")
+MANUAL = pathlib.Path("docs/manuals/07-upgrade-manual.md")
+SECTION = "## Behavior Changes by Release\n"
+NAME_RE = re.compile(r"[1-9][0-9]*-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
+# VERSION_RE of devtools/freeze-migrations, with ASCII digits only.
+VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+ENTRY_RE = re.compile(rf"### v({VERSION_RE.pattern}):")
+
+
+def read_notes(root):
+    """The notes as (path, title, body) in file name order, and the problems found."""
+    notes, problems = [], []
+    for path in sorted((root / NOTES).iterdir()):
+        if path.name == "README.md":
+            continue
+        if not NAME_RE.fullmatch(path.name):
+            # Not read: a file with another name is no note, and can be binary.
+            problems.append(f"{NOTES / path.name}: the file name is not <issue or PR number>-<slug>.md, "
+                            "in lowercase letters, digits and hyphens")
+            continue
+        text = path.read_text(encoding="utf-8")
+        first, _, body = text.partition("\n")
+        title = first[4:].strip() if first.startswith("### ") else ""
+        found = []
+        if not title:
+            found.append("the first line is not `### <title>`")
+        elif VERSION_RE.match(title.removeprefix("v")):
+            found.append("the title starts with a version; `assemble` adds it")
+        if not body.strip():
+            found.append("the body is empty")
+        if any(re.match("#{1,3} ", line) for line in body.splitlines()):
+            found.append("a `#`, `##` or `###` heading in the body; a note holds one entry")
+        if not text.endswith("\n") or text.endswith("\n\n"):
+            found.append("the file does not end with one newline")
+        problems += [f"{NOTES / path.name}: {problem}" for problem in found]
+        notes.append((path, title, body))
+    return notes, problems
+
+
+def unreleased_entries(root):
+    """A problem for each manual entry of a version above the workspace version."""
+    # The key that workspace_version of devtools/check-crate-packages reads.
+    cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    workspace = cargo["workspace"]["package"]["version"]
+    released = [int(part) for part in workspace.split(".")]
+    lines = (root / MANUAL).read_text(encoding="utf-8").splitlines()
+    return [
+        f"{MANUAL}:{number}: the v{entry[1]} entry is above the workspace version {workspace}; "
+        f"move it into a note file in {NOTES}"
+        for number, line in enumerate(lines, 1)
+        if (entry := ENTRY_RE.match(line)) and [int(part) for part in entry[1].split(".")] > released
+    ]
+
+
+def assemble(root, version):
+    """Move the notes into the manual as `### v<version>:` entries.
+
+    Returns the notes and the problems found. With a problem, nothing is written.
+    """
+    if not VERSION_RE.fullmatch(version):
+        return [], [f"{version!r} is not MAJOR.MINOR.PATCH"]
+    notes, problems = read_notes(root)
+    lines = (root / MANUAL).read_text(encoding="utf-8").splitlines(keepends=True)
+    if any(line.startswith(f"### v{version}:") for line in lines):
+        problems.append(f"{MANUAL} already has `### v{version}:` entries")
+    start = lines.index(SECTION) if SECTION in lines else len(lines)
+    at = next((i for i in range(start, len(lines)) if lines[i].startswith("### v")), None)
+    if at is None:
+        problems.append(f"{MANUAL} has no `### v` entry under `{SECTION.strip()}`")
+    if problems:
+        return notes, problems
+    entries = [f"### v{version}: {title}\n{body}\n" for _, title, body in notes]
+    (root / MANUAL).write_text("".join(lines[:at] + entries + lines[at:]), encoding="utf-8")
+    for path, _, _ in notes:
+        path.unlink()
+    return notes, []
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check", help="check the note files and the manual's entries")
+    release = commands.add_parser("assemble", help="move the notes into the upgrade manual")
+    release.add_argument("version", metavar="X.Y.Z", help="the version being released")
+    args = parser.parse_args(argv)
+    if args.command == "check":
+        notes, problems = read_notes(ROOT)
+        problems += unreleased_entries(ROOT)
+        done = f"ok: {len(notes)} upgrade notes in {NOTES}"
+    else:
+        notes, problems = assemble(ROOT, args.version)
+        done = f"ok: moved {len(notes)} upgrade notes into {MANUAL} as v{args.version} entries"
+    for problem in problems:
+        print(f"FAIL: {problem}", file=sys.stderr)
+    if problems:
+        return 1
+    print(done)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
