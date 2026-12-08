@@ -2457,6 +2457,11 @@ def _whitespace_cases():
             yield pytest.param(op, "", suffix, _NOT_FOUND, id=f"{op}-missing-{suffix!r}")
 
 
+def _missing(backup_arn):
+    """The same ARN with another hex suffix in its backup id, which names no backup."""
+    return backup_arn[:-8] + ("1" * 8 if backup_arn.endswith("0" * 8) else "0" * 8)
+
+
 @pytest.fixture(scope="module")
 def whitespace_backup(dynamodb_client):
     """A table and one AVAILABLE backup of it, shared by the whitespace cases:
@@ -2478,9 +2483,7 @@ def test_backup_arn_whitespace_as_the_service_reads_it(
 ):
     source, backup_arn = whitespace_backup
     if expected == _NOT_FOUND:
-        # The same ARN with another hex suffix in its backup id names no backup.
-        other = "1" * 8 if backup_arn.endswith("0" * 8) else "0" * 8
-        backup_arn = backup_arn[:-8] + other
+        backup_arn = _missing(backup_arn)
     spelled = prefix + backup_arn + suffix
     if operation == "ListBackups":
         body = {"TableName": source, "ExclusiveStartBackupArn": spelled}
@@ -2497,6 +2500,61 @@ def test_backup_arn_whitespace_as_the_service_reads_it(
     else:
         assert resp.status_code == 400, (spelled, resp.text)
         assert _error(resp) == ("ValidationException", expected), spelled
+
+
+# Which fault is answered first, and backup ids that are only whitespace or a
+# wildcard, measured on DynamoDB on 2026-12-08 in us-east-1 on a table and a
+# backup that did not exist. Each row was sent twice, with the same answer
+# each time. Every request here names a backup that does not exist.
+_BAD_TARGET_NAME = (
+    "1 validation error detected: Value 'bad name!' at 'targetTableName' failed to "
+    "satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+)
+# {other} is the missing backup's ARN in another account.
+_ID_CASES = [
+    ("RestoreTableFromBackup", " {arn}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "\t{arn}", {"BillingModeOverride": "BAD"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{arn} ", {"TargetTableName": "bad name!"}, _BAD_TARGET_NAME),
+    ("RestoreTableFromBackup", " {other}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/ ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/ ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/\t", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/\n\n", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/   ", {}, _ARN_NOT_VALID),
+    ("DescribeBackup", "{other_prefix}/ ", {}, ("AccessDeniedException", "Access is denied")),
+    ("DeleteBackup", "{prefix}/ ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/*", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/?", {}, _INVALID_BACKUP_ARN),
+]
+
+
+@pytest.mark.parametrize(
+    ("operation", "template", "members", "expected"),
+    _ID_CASES,
+    ids=[f"{op}-{template!r}" for op, template, _, _ in _ID_CASES],
+)
+def test_the_first_fault_and_blank_backup_ids_as_the_service_answers(
+    whitespace_backup, operation, template, members, expected
+):
+    source, backup_arn = whitespace_backup
+    missing = _missing(backup_arn)
+    # The other account is 123456789012, as measured, unless that is the caller's.
+    parts = missing.split(":")
+    parts[4] = "111111111111" if parts[4] == "123456789012" else "123456789012"
+    other = ":".join(parts)
+    spelled = template.format(
+        arn=missing,
+        prefix=missing.rsplit("/", 1)[0],
+        other=other,
+        other_prefix=other.rsplit("/", 1)[0],
+    )
+    body = {"BackupArn": spelled, **members}
+    if operation == "RestoreTableFromBackup":
+        body.setdefault("TargetTableName", f"{source}-x")
+    resp = _signed(operation, body)
+    assert resp.status_code == 400, (spelled, resp.text)
+    kind, text = expected if isinstance(expected, tuple) else ("ValidationException", expected)
+    assert _error(resp) == (kind, text), spelled
 
 
 def test_list_backups_cursor_and_time_range_are_checked(dynamodb_client):
