@@ -1,17 +1,15 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Query of a table that does not exist. Only the size checks and the
-//! tokenizer run ahead of the table lookup: `_g`, an empty key condition and
-//! a key condition over 4096 bytes get Amazon `DynamoDB`'s answers (measured
-//! 2026-11-18 and 2026-11-25), and so do a filter and a projection that the
-//! tokenizer refuses, in the service's order: the filter, then the key
-//! condition, then the projection (measured 2026-12-03). A filter or a
+//! Query of a table that does not exist. The expression checks of
+//! `handle_query` run ahead of the table lookup: `_g`, an empty key condition
+//! and a key condition over 4096 bytes get Amazon `DynamoDB`'s answers
+//! (measured 2026-11-18 and 2026-11-25), and so do a filter and a projection
+//! that the tokenizer refuses, in the service's order: the filter, then the
+//! key condition, then the projection (measured 2026-12-03). A filter or a
 //! projection over 4096 bytes gets the size error ahead of its syntax error,
 //! in the same order (measured 2026-12-04). The service reads `size` as a
-//! name, so `size = :v` gets the missing-table answer. The service also
-//! refuses a reserved word such as `status` ahead of the lookup (measured
-//! 2026-11-19), and the tokenizer does not check for it.
+//! name, so `size = :v` gets the missing-table answer.
 
 use serde_json::json;
 
@@ -19,7 +17,7 @@ use crate::partiql::test_context::context;
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one row per measured request
-async fn only_the_size_check_and_the_tokenizer_answer_ahead_of_the_table_lookup() {
+async fn the_expression_checks_answer_ahead_of_the_table_lookup() {
     let ctx = context(None).await;
     let refused = |message| ("ValidationException", message);
     let too_big = refused(
