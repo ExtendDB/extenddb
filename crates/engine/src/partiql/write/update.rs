@@ -257,9 +257,10 @@ pub(crate) async fn build_update_parts(
 /// false then and no nesting is checked. The overlap is looked for in this
 /// order: the `SET` targets, the attributes `set_add` and `set_delete`
 /// assign, then the `REMOVE` paths, and each is compared with the ones before
-/// it. Nothing is read or written (measured 2026-11-02: `SET q = 1, q = 2`, `SET q = 1 REMOVE q`, `set_add`
-/// twice on one set, a `SET` beside a `set_add` of the same attribute, and
-/// `SET m = {...}, m.a = 2`, with and without `RETURNING`; measured
+/// it. Nothing is read or written (measured 2026-11-02: `SET q = 1, q = 2`,
+/// `SET q = 1 REMOVE q`, `set_add` twice on one set, a `SET` beside a
+/// `set_add` of the same attribute, and `SET m = {...}, m.a = 2`, with and
+/// without `RETURNING`; measured
 /// 2026-11-03: `SET a.b = 1, a[0] = 2` on an item where a is a map, a list or
 /// absent, and on a missing item).
 ///
