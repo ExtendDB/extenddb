@@ -22,6 +22,11 @@
 //     comment outside a string literal; the value is the whole rest of the
 //     line.
 //   - Markdown links and code spans in comments pass through to the page.
+//   - A key's description and value may not contain `|` or a backslash. A `|`
+//     ends a table cell, even inside a code span. `escapeMdx` writes a
+//     backslash before `{`, `}` and `*`. A backslash already in front of one
+//     would make the pair a literal backslash and leave the character
+//     unescaped. The generator refuses both characters rather than escape them.
 //
 // Usage: node scripts/gen-config-reference.mjs [--check]
 //   --check  regenerate to a string and exit 1 when it differs from the
@@ -75,6 +80,7 @@ function parseSample(text) {
       if (hasInlineComment(value)) throw new Error(`${samplePath}:${lineNo}: key ${key[1]} has a trailing comment on its value line; put it in the description above`);
       let description = joinComment(pending);
       if (!description) throw new Error(`${samplePath}:${lineNo}: key ${key[1]} has no description`);
+      if (/[|\\]/.test(description + value)) throw new Error(`${samplePath}:${lineNo}: key ${key[1]} has a | or a backslash in its description or value. The generator escapes neither.`);
       const hasDefault = !NO_DEFAULT.test(description);
       if (!hasDefault) {
         description = description.replace(NO_DEFAULT, '');
@@ -135,9 +141,9 @@ function escapeMdx(text) {
     .join('`');
 }
 
-/** A table cell: one line, pipes escaped. */
+/** A table cell: one line. `parseSample` refuses a `|` or a backslash in the text. */
 function cell(text) {
-  return escapeMdx(text.replace(/\n\n/g, ' ')).replace(/\|/g, '\\|');
+  return escapeMdx(text.replace(/\n\n/g, ' '));
 }
 
 /** Section introduction prose. */
