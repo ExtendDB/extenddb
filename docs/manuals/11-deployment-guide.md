@@ -437,20 +437,29 @@ request a second per operation, they grow with the request rate. Above it, and
 with the table count or uptime, they do not grow.
 
 With `throttling_enabled = true` the throttle manager keeps a read and a write
-token bucket for each account, table name and first value. The first value is
-the value of the first attribute in the `Key` or `Item` of a GetItem, PutItem,
-UpdateItem or DeleteItem. That attribute comes first in name order, or in the
-request's order on a build with the MongoDB backend. So it can be the sort
-key, and on a PutItem it can be any attribute of the `Item`. The pair keeps
-the text of the value and drops its type, so `{"N": "5"}` and `{"S": "5"}`
-share a pair. A first value that is a map, a list, a set, a BOOL or a NULL
-keys its buckets on the empty string. An `S` of `""` keys them there too.
+token bucket for each account, table name and partition key value. The
+partition key value is the value of the table's partition key attribute in the
+`Key` or `Item` of a GetItem, PutItem, UpdateItem or DeleteItem. An `N` value
+is normalized, so `10`, `10.0` and `1E1` share a pair. An `S` or `B` value keys
+its pair by its text, so an `S` or `B` of `""` keys it on the empty string. A
+request takes no pair when its `Key` or `Item` leaves out a key attribute or
+gives one a type other than the declared type, or when its `Key` has another
+member. A request for a table that does not exist, or that names its table by
+ARN, takes no pair either.
 
-The table name is the `TableName` string as the request sends it. So a table
-ARN and the bare name of the same table key two pairs. The throttle manager
-adds a pair before dispatch, so a request that the engine then refuses still
-adds one. It never drops a bucket. Resident memory then grows with the number
-of accounts, table names and values those requests carry.
+The throttle manager adds a pair before dispatch, so a request that the engine
+then refuses for another reason still adds one. It never drops a pair, even
+when the table is deleted. Resident memory then grows with the number of
+accounts, tables and partition key values those requests carry. With the table
+name `orders` and a 10-character value, a pair took 229 bytes at 100,000 values
+and 349 bytes at a million, so 100,000 partition key values of one table hold
+about 23 MB, and a million about 350 MB. The figure for one pair moves with the
+map, which doubles its capacity as it grows. Each further character of the
+value adds one byte, as measured with a 36-character value, and each further
+character of the table name adds one byte, as the key holds a copy of the name.
+These figures are the bytes allocated, measured on a release build with a
+counting allocator on 8 December 2026. The process's resident size can be
+larger, by the allocator's own overhead.
 
 Every release through 1.0.0 kept one latency segment record per request that
 reaches dispatch in memory for 24 hours. The upgrade manual's

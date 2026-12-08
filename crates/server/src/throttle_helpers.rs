@@ -7,9 +7,9 @@
 //! request handling: classifying operations, extracting throughput from
 //! responses, and managing bucket lifecycle.
 
-use crate::leading_keys::{NumberForm, extract_typed_value};
+use crate::leading_keys::{NumberForm, hash_attr, pk_from_map};
 use extenddb_core::throttle::ThrottleManager;
-use extenddb_core::types::{KeyType, ScalarAttributeType, TableKeyInfo};
+use extenddb_core::types::{ScalarAttributeType, TableKeyInfo};
 use serde_json::Value;
 
 /// Convert a `TableDescription` to a `TableThroughput` for throttle registration.
@@ -124,6 +124,9 @@ pub(crate) fn extract_partition_value(
     };
     let key_info = key_info?;
     let members = map.as_object()?;
+    // A JSON copy of the core crate's `validate_key_shape_only`
+    // (`validate_item_keys` for PutItem): the throttle runs before the engine
+    // parses the body.
     let schema_matches = key_info.key_schema.iter().all(|e| {
         let declared = key_info
             .attribute_definitions
@@ -143,9 +146,9 @@ pub(crate) fn extract_partition_value(
     if !schema_matches || (operation != "PutItem" && members.len() != key_info.key_schema.len()) {
         return None;
     }
-    let pk = key_info
-        .key_schema
-        .iter()
-        .find(|e| e.key_type == KeyType::Hash)?;
-    extract_typed_value(members.get(&pk.attribute_name)?, NumberForm::Normalized)
+    pk_from_map(
+        map,
+        hash_attr(&key_info.key_schema)?,
+        NumberForm::Normalized,
+    )
 }

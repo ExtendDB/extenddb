@@ -4,7 +4,7 @@
 //! Unit tests for the per partition throttling key.
 
 use super::*;
-use extenddb_core::types::{AttributeDefinition, KeySchemaElement};
+use extenddb_core::types::{AttributeDefinition, KeySchemaElement, KeyType};
 use serde_json::json;
 
 use KeyType::{Hash, Range};
