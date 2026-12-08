@@ -339,6 +339,8 @@ async fn test_index_table_primary_key_structure() {
 
 #[tokio::test]
 async fn test_sync_indexes_insert_and_delete() {
+    use extenddb_storage_cassandra::cassandra_util::{self, PolicySession as _, Stmt};
+
     if crate::helpers::skip_without_cassandra() {
         return;
     }
@@ -427,7 +429,7 @@ async fn test_sync_indexes_insert_and_delete() {
     item.insert("data".to_owned(), AttributeValue::S("some_data".to_owned()));
 
     // Test sync_indexes for INSERT
-    let mut batch = cdrs_tokio::query::BatchQueryBuilder::new();
+    let mut batch = cassandra_util::batch();
     extenddb_storage_cassandra::data::index::sync_indexes(
         &mut batch,
         &account_keyspace,
@@ -448,7 +450,7 @@ async fn test_sync_indexes_insert_and_delete() {
     );
 
     // Execute the batch
-    engine.session().batch(built).await.unwrap();
+    engine.session().run_batch(built).await.unwrap();
 
     // Verify the row was inserted
     let idx_table = format!("index_{}", index_id.replace("-", "_"));
@@ -457,13 +459,17 @@ async fn test_sync_indexes_insert_and_delete() {
         account_keyspace, idx_table
     );
     println!("SELECT query: {}", query);
-    let result = engine.session().query(&query).await.unwrap();
+    let result = engine
+        .session()
+        .run(Stmt::Read, &query, cdrs_tokio::query_values!())
+        .await
+        .unwrap();
     let body = result.response_body().unwrap();
     let rows = body.into_rows().unwrap();
     assert_eq!(rows.len(), 1);
 
     // Test sync_indexes for DELETE
-    let mut batch = cdrs_tokio::query::BatchQueryBuilder::new();
+    let mut batch = cassandra_util::batch();
     extenddb_storage_cassandra::data::index::sync_indexes(
         &mut batch,
         &account_keyspace,
@@ -484,10 +490,14 @@ async fn test_sync_indexes_insert_and_delete() {
     );
 
     // Execute the batch
-    engine.session().batch(built).await.unwrap();
+    engine.session().run_batch(built).await.unwrap();
 
     // Verify the row was deleted
-    let result = engine.session().query(&query).await.unwrap();
+    let result = engine
+        .session()
+        .run(Stmt::Read, &query, cdrs_tokio::query_values!())
+        .await
+        .unwrap();
     let body = result.response_body().unwrap();
     let rows = body.into_rows().unwrap_or_default();
     assert_eq!(rows.len(), 0);
@@ -1002,7 +1012,7 @@ impl SyncIndexFixture {
         new: Option<&Item>,
         stamp: Option<i64>,
     ) -> cdrs_tokio::query::BatchQueryBuilder {
-        let mut batch = cdrs_tokio::query::BatchQueryBuilder::new();
+        let mut batch = extenddb_storage_cassandra::cassandra_util::batch();
         if let Some(stamp) = stamp {
             batch = batch.with_timestamp(stamp);
         }
@@ -1021,9 +1031,10 @@ impl SyncIndexFixture {
     }
 
     async fn apply(&self, batch: cdrs_tokio::query::BatchQueryBuilder) {
+        use extenddb_storage_cassandra::cassandra_util::PolicySession as _;
         self.engine
             .session()
-            .batch(batch.build().unwrap())
+            .run_batch(batch.build().unwrap())
             .await
             .unwrap();
     }
@@ -1031,6 +1042,7 @@ impl SyncIndexFixture {
     /// `data` of the index row for `gsi_pk`, if the row exists.
     async fn index_row_data(&self, gsi_pk: &str) -> Option<String> {
         use cdrs_tokio::types::IntoRustByName as _;
+        use extenddb_storage_cassandra::cassandra_util::{PolicySession as _, Stmt};
         let idx_table = format!("index_{}", self.index_id.replace('-', "_"));
         let cql = format!(
             "SELECT item_data FROM {}.{} WHERE pk = ? AND base_pk = ? AND base_sk_n = 1",
@@ -1039,7 +1051,7 @@ impl SyncIndexFixture {
         let result = self
             .engine
             .session()
-            .query_with_values(&cql, cdrs_tokio::query_values!(gsi_pk, "p"))
+            .run(Stmt::Read, &cql, cdrs_tokio::query_values!(gsi_pk, "p"))
             .await
             .unwrap();
         let rows = result
