@@ -642,7 +642,7 @@ def number_table_with_index(create_and_cleanup_table) -> str:
             {"AttributeName": "sk", "KeyType": "RANGE"},
         ],
         GlobalSecondaryIndexes=[{
-            "IndexName": "gi",
+            "IndexName": "gidx",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "g", "KeyType": "RANGE"},
@@ -677,7 +677,7 @@ class TestStartKeyNumberOutOfRange:
     def test_scan_index(self, dynamodb_client, number_table_with_index, value, text):
         _refused(lambda: dynamodb_client.scan(
             TableName=number_table_with_index,
-            IndexName="gi",
+            IndexName="gidx",
             ExclusiveStartKey={
                 "pk": {"S": "a"}, "sk": {"N": "1"}, "g": {"N": value},
             },
@@ -686,7 +686,7 @@ class TestStartKeyNumberOutOfRange:
     def test_query_index(self, dynamodb_client, number_table_with_index, value, text):
         _refused(lambda: dynamodb_client.query(
             TableName=number_table_with_index,
-            IndexName="gi",
+            IndexName="gidx",
             KeyConditionExpression="pk = :p",
             ExpressionAttributeValues={":p": {"S": "a"}},
             ExclusiveStartKey={
