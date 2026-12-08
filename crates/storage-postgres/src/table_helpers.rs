@@ -8,7 +8,10 @@ use extenddb_core::types::{
     ProvisionedThroughputDescription, SseDescription, SseType, TableDescription, TableStatus,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{index_arn, parse_warm_throughput_record, stream_arn};
+use extenddb_storage::util::{
+    index_arn, parse_warm_throughput_record, reported_status, stream_arn,
+    table_throughput_description,
+};
 use extenddb_storage::vector_catalog::{VectorIndexCatalogRow, vector_index_descriptions};
 
 use crate::PostgresEngine;
@@ -36,6 +39,9 @@ pub(crate) struct TableRow {
     pub sse_specification: Option<serde_json::Value>,
     pub on_demand_throughput: Option<serde_json::Value>,
     pub warm_throughput: Option<serde_json::Value>,
+    /// Seconds from `NOW()` to `status_transition_at`.
+    #[sqlx(default)]
+    pub transition_in_secs: Option<f64>,
 }
 
 /// Row type for index metadata queries.
@@ -143,7 +149,9 @@ impl PostgresEngine {
                       table_size_bytes, item_count, table_arn, table_id,
                       deletion_protection_enabled, stream_label,
                       table_class, sse_specification, on_demand_throughput,
-                      warm_throughput
+                      warm_throughput,
+                      EXTRACT(EPOCH FROM status_transition_at - NOW())::FLOAT8
+                          AS transition_in_secs
                FROM tables WHERE account_id = $1 AND table_name = $2",
         )
         .bind(account_id)
@@ -275,18 +283,16 @@ impl PostgresEngine {
             .transpose()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let (rcu, wcu) = match &row.provisioned_throughput {
-            Some(v) => {
-                let pt: extenddb_core::types::ProvisionedThroughput =
-                    serde_json::from_value(v.clone())
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
-                (pt.read_capacity_units, pt.write_capacity_units)
-            }
-            None => (0, 0),
-        };
+        let provisioned_throughput = table_throughput_description(
+            row.provisioned_throughput
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| StorageError::Internal(e.to_string()))?,
+        );
 
         // Fix #12: Unknown table_status is an error, not a silent fallback
-        let table_status = match row.table_status.as_str() {
+        let stored_status = match row.table_status.as_str() {
             "ACTIVE" => TableStatus::Active,
             "CREATING" => TableStatus::Creating,
             "DELETING" => TableStatus::Deleting,
@@ -297,6 +303,7 @@ impl PostgresEngine {
                 )));
             }
         };
+        let table_status = reported_status(stored_status, row.transition_in_secs, 0.0);
 
         let creation_epoch = row.creation_epoch.unwrap_or(0.0);
 
@@ -319,18 +326,12 @@ impl PostgresEngine {
             key_schema,
             attribute_definitions: attr_defs,
             table_status,
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: row.table_size_bytes,
             item_count: row.item_count,
             table_arn: row.table_arn,
             table_id: row.table_id,
-            provisioned_throughput: ProvisionedThroughputDescription {
-                read_capacity_units: rcu,
-                write_capacity_units: wcu,
-                number_of_decreases_today: 0,
-                last_increase_date_time: None,
-                last_decrease_date_time: None,
-            },
+            provisioned_throughput,
             billing_mode_summary,
             table_throughput_mode_summary: None,
             global_secondary_indexes: if gsis.is_empty() { None } else { Some(gsis) },

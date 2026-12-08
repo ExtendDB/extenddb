@@ -3003,7 +3003,7 @@ async fn test_migration_6_backfills_the_registrations_and_the_reconciler_removes
     assert_eq!(status.as_deref(), Some("DONE"));
     assert_eq!(kind.as_deref(), Some("legacy"));
     #[allow(clippy::cast_possible_truncation)]
-    let created_ms = (finished.creation_date_time * 1_000.0).round() as i64;
+    let created_ms = (finished.creation_date_time.expect("created") * 1_000.0).round() as i64;
     assert_eq!(
         completed,
         Some(created_ms),

@@ -70,6 +70,10 @@ mod restore_write_controls;
 mod roles;
 #[path = "direct/scan.rs"]
 mod scan;
+#[path = "direct/scan_rows_without_item.rs"]
+mod scan_rows_without_item;
+#[path = "direct/scan_sort_key_types.rs"]
+mod scan_sort_key_types;
 #[path = "direct/secret_rows.rs"]
 mod secret_rows;
 #[path = "direct/settings_store.rs"]
@@ -108,5 +112,8 @@ mod transact_write_stream_size_sweep;
 mod transact_write_stream_tables;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/update_item_retry.rs"]
+mod update_item_retry;
 #[path = "direct/users.rs"]
 mod users;

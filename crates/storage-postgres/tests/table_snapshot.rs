@@ -338,7 +338,7 @@ async fn snapshot_is_consistent_under_concurrent_writes(shared: bool) {
                 .expect("pump");
         },
         |table| async move {
-            sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = $1")
+            sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = $1")
                 .bind(table)
                 .execute(&catalog)
                 .await
@@ -521,6 +521,51 @@ async fn legacy_collation_table_streams_unordered_and_complete(shared: bool) {
     );
 }
 on_both_layouts!(legacy_collation_table_streams_unordered_and_complete);
+
+/// An item with U+0000 in an attribute name and U+0001 in a value is stored
+/// through the escape (`data::item_to_json`), and the stream yields it as it
+/// was written, not in its stored form.
+#[tokio::test]
+async fn an_item_with_control_characters_streams_as_written() {
+    use extenddb_core::expression::ExpressionMaps;
+    use extenddb_core::types::{AttributeValue, Item};
+    use extenddb_storage::DataEngine;
+    use futures::StreamExt;
+    if base_conn().is_none() {
+        eprintln!("SKIP an_item_with_control_characters_streams_as_written: no PostgreSQL");
+        return;
+    }
+    let s = scratch().await;
+    create_active(&s, plain_input("control")).await;
+    let item: Item = [
+        ("pk".to_owned(), AttributeValue::S("p".to_owned())),
+        (
+            "a\u{0}b".to_owned(),
+            AttributeValue::S("v\u{1}w".to_owned()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let ki = key_info(&s, "control").await;
+    s.engine
+        .put_item(
+            &ki,
+            item.clone(),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .expect("put");
+    let snapshot = s
+        .engine
+        .open_table_snapshot(ACCOUNT, "control")
+        .await
+        .expect("open");
+    let streamed: Vec<Item> = snapshot.items.map(|r| r.expect("item")).collect().await;
+    assert_eq!(streamed, vec![item]);
+}
 
 /// The snapshot bound is half the pool, with a separate data database or one
 /// shared pool: five snapshots holding their data connections on a
@@ -1073,7 +1118,7 @@ async fn snapshot_marker_and_key_order(shared: bool) {
     drop(snapshot);
 
     // A table that is not ACTIVE is refused before any data read.
-    sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = 'ordered'")
+    sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = 'ordered'")
         .execute(&s.catalog)
         .await
         .expect("flip status");
@@ -1824,8 +1869,8 @@ on_both_layouts!(concurrent_delete_tables_do_not_exhaust_the_pool);
 /// deletes wait on the row the open holds `FOR SHARE` with catalog
 /// connections while the open needs only a data connection, and the open
 /// then streams every item; the first delete finds the table in use and
-/// leaves it `DELETING`, and the other eight find it `DELETING` and return
-/// its description. On the shared layout the open holds no row lock and, at
+/// leaves it `DELETING`, and the other eight find it `DELETING` and are
+/// refused as the service refuses them. On the shared layout the open holds no row lock and, at
 /// this pause, no lock on the data table yet, so the first delete drops the
 /// table at once, the other eight find it gone, and the open reports
 /// `TableNotFound`.
@@ -1865,17 +1910,15 @@ async fn an_open_held_with_deletes_queued_completes(shared: bool) {
                 assert_eq!(d.table_status, extenddb_core::types::TableStatus::Deleting);
                 returned += 1;
             }
-            Err(extenddb_storage::error::StorageError::TableNotFound(_)) => {}
+            Err(extenddb_storage::error::StorageError::TableNotFound(_)) if shared => {}
+            Err(extenddb_storage::error::StorageError::IndexesInUse(m))
+                if !shared && m.ends_with("Table is being deleted: queued") => {}
             Err(e) => panic!("a queued DeleteTable failed: {e}"),
         }
     }
-    let (want, status) = if shared {
-        (1, None)
-    } else {
-        (9, Some("DELETING"))
-    };
+    let status = if shared { None } else { Some("DELETING") };
     assert_eq!(
-        returned, want,
+        returned, 1,
         "DeleteTables that returned the table's description"
     );
     assert_eq!(catalog_status(&s, "queued").await.as_deref(), status);
@@ -2545,7 +2588,11 @@ async fn an_open_needs_one_connection_per_pool(shared: bool) {
     assert!(items.iter().all(Result::is_ok));
     for result in results {
         match result {
+            // A delete that finds the table DELETING is refused, as on the
+            // service.
             Ok(_) | Err(extenddb_storage::error::StorageError::TableNotFound(_)) => {}
+            Err(extenddb_storage::error::StorageError::IndexesInUse(m))
+                if m.contains("Table is being deleted") => {}
             Err(e) => panic!("a queued DeleteTable failed: {e}"),
         }
     }
@@ -4078,10 +4125,10 @@ async fn create_table_is_not_held_up_by_deferred_drops(shared: bool) {
 on_both_layouts!(create_table_is_not_held_up_by_deferred_drops);
 
 /// `DeleteTable` of a table that is already `DELETING` (a retried or
-/// duplicated request while a reader holds it) returns the table's
-/// description with `TableStatus: DELETING`, as the service does, and
-/// changes nothing: the row and its scheduled removal stay as they were.
-async fn delete_table_of_a_deleting_table_returns_its_description(shared: bool) {
+/// duplicated request while a reader holds it) is refused with the service's
+/// `ResourceInUseException` message (measured 2026-11-30), and changes
+/// nothing: the row and its scheduled removal stay as they were.
+async fn delete_table_of_a_deleting_table_is_refused(shared: bool) {
     let s = scratch_with(shared).await;
     create_active(&s, snapshot_conformance::table_input("twice")).await;
     let relations = base_and_gsi_relations(&s, "twice").await;
@@ -4103,25 +4150,13 @@ async fn delete_table_of_a_deleting_table_returns_its_description(shared: bool) 
     let before = scheduled().await;
     assert!(before.starts_with("DELETING "), "precondition: {before}");
 
-    let second = delete_within_5s(&s, "twice")
+    let err = delete_within_5s(&s, "twice")
         .await
-        .expect("DeleteTable of a DELETING table returns its description");
-    assert_eq!(
-        second.table_status,
-        extenddb_core::types::TableStatus::Deleting
-    );
-    assert_eq!(second.table_arn, first.table_arn);
-    assert_eq!(second.table_id, first.table_id);
-    assert_eq!(second.key_schema, first.key_schema);
-    assert_eq!(
-        second
-            .global_secondary_indexes
-            .iter()
-            .flatten()
-            .map(|g| g.index_name.clone())
-            .collect::<Vec<_>>(),
-        ["gi"],
-        "the description lists the indexes"
+        .expect_err("DeleteTable of a DELETING table is refused");
+    assert!(
+        matches!(&err, extenddb_storage::error::StorageError::IndexesInUse(m) if m == "Attempt to change a resource \
+             which is still in use: Table is being deleted: twice"),
+        "{err:?}"
     );
     assert_eq!(
         scheduled().await,
@@ -4131,7 +4166,7 @@ async fn delete_table_of_a_deleting_table_returns_its_description(shared: bool) 
     release_relation(holder).await;
     pump_until_removed(&s, "twice", &relations).await;
 }
-on_both_layouts!(delete_table_of_a_deleting_table_returns_its_description);
+on_both_layouts!(delete_table_of_a_deleting_table_is_refused);
 
 /// A drop deferred by a reader is due at once, whatever
 /// `control_plane_delay_seconds` is (below 1, so `DeleteTable` tried to drop
