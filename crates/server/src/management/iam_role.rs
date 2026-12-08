@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::ManagementState;
 use super::auth::authenticate_admin;
-use super::is_valid_iam_name;
+use super::is_valid_path_name;
 use super::ops::{OpError, op_err_to_response};
 
 #[derive(Deserialize)]
@@ -61,9 +61,9 @@ pub async fn create_role(
         return e;
     }
 
-    if !is_valid_iam_name(&body.role_name) {
+    if !is_valid_path_name(&body.role_name) {
         return op_err_to_response(OpError::Validation(
-            "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at".to_owned(),
+            "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..".to_owned(),
         ));
     }
 
