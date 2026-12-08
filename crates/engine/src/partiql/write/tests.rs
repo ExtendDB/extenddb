@@ -223,3 +223,32 @@ fn a_write_key_with_two_values_is_refused_naming_the_key() {
         Err("Where clause does not contain a mandatory equality on all key attributes".to_owned())
     );
 }
+
+#[test]
+fn an_update_path_of_more_than_32_levels_is_refused_naming_its_levels() {
+    let path =
+        |levels: usize| (1..levels).fold("a".to_owned(), |path, step| format!("{path}.b{step}"));
+    let answer = |clauses: &str| overlap_answer(&format!("UPDATE \"t\" {clauses} WHERE pk = 'a'"));
+    let too_deep = |levels: usize| {
+        Some(format!(
+            "The document path has too many nesting levels; nesting levels: {levels}"
+        ))
+    };
+    assert_eq!(answer(&format!("SET {} = 1", path(32))), None);
+    assert_eq!(answer(&format!("REMOVE {}", path(32))), None);
+    assert_eq!(answer(&format!("SET {} = 1", path(33))), too_deep(33));
+    assert_eq!(answer(&format!("REMOVE {}", path(41))), too_deep(41));
+    // An index step is a level too.
+    assert_eq!(answer(&format!("SET {}[0][1] = 1", path(31))), too_deep(33));
+    assert_eq!(answer(&format!("SET {}[0] = 1", path(31))), None);
+    // The paths are taken in order: a deep path ahead of an overlap is refused
+    // for its levels, and one after it for the overlap.
+    assert_eq!(
+        answer(&format!("SET q = 1, {} = 1, q = 2", path(34))),
+        too_deep(34)
+    );
+    assert!(
+        answer(&format!("SET q = 1, q = 2, {} = 1", path(34)))
+            .is_some_and(|message| message.starts_with("Two document paths overlap"))
+    );
+}

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionMaps, UpdateAction};
+use extenddb_core::expression::{ExpressionMaps, UpdateAction, check_path_levels};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{
     Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
@@ -243,9 +243,14 @@ pub(crate) async fn build_update_parts(
     })
 }
 
-/// Refuse an `UPDATE` whose targets name one document path twice, a path and
-/// a path inside it, or one element both as a map member and as a list
-/// element. The targets are taken in this order: the `SET` targets, the
+/// Refuse an `UPDATE` whose targets name a document path of more than 32
+/// levels, or name one document path twice, a path and a path inside it, or
+/// one element both as a map member and as a list element. The service
+/// refuses the nesting of a path before it reads the item, and takes the
+/// paths in the order below, so a path with too many levels ahead of an
+/// overlap gets the nesting text and one after it gets the overlap text
+/// (measured 2026-12-07; the order of a path that is both too deep and
+/// overlapping was not measured). The targets are taken in this order: the `SET` targets, the
 /// attributes `set_add` and `set_delete` assign, then the `REMOVE` paths, and
 /// each is compared with the ones before it. Nothing is read or written
 /// (measured 2026-11-02: `SET q = 1, q = 2`, `SET q = 1 REMOVE q`, `set_add`
@@ -270,7 +275,11 @@ pub(crate) fn check_overlapping_paths(update: &UpdateStatement) -> Result<(), St
         .chain(update.set_members.iter().map(|action| &action.path))
         .chain(&update.removes)
         .collect();
-    first_overlap(&paths)
+    for (i, path) in paths.iter().enumerate() {
+        check_path_levels(1 + path.steps.len())?;
+        first_overlap(&paths[..=i])?;
+    }
+    Ok(())
 }
 
 /// Refuse the first of `paths` that names one document path with a path
