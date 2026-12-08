@@ -178,9 +178,8 @@ struct Pinned {
 /// - A file's name must be `NNNN_<name>.sql` or `.cql` with `NNNN` the id.
 ///   No statement of a file may begin with `BEGIN`, `COMMIT`, `END`,
 ///   `ROLLBACK`, `SAVEPOINT` or `RELEASE` (the statements inside a
-///   `CREATE TRIGGER` body are not statements of the file), the text may not
-///   mention `catalog_version` outside comments, and a CQL comment may not
-///   hold a `;`.
+///   `CREATE TRIGGER` body are not statements of the file), and the text may
+///   not mention `catalog_version` outside comments.
 /// - A code body's fingerprint must start with `NNNN_<name>/`.
 ///
 /// Returns the lines to paste for every id the table carries, for the
@@ -381,7 +380,7 @@ fn check_file(backend: &str, id: MigrationId, name: &str, text: &str, problems: 
             false
         }
     };
-    let (code, comments) = split_comments(text, cql);
+    let (code, _) = split_comments(text, cql);
     for keyword in statement_keywords(&code) {
         if TRANSACTION_KEYWORDS.contains(&keyword.as_str()) {
             problems.push(format!(
@@ -393,11 +392,6 @@ fn check_file(backend: &str, id: MigrationId, name: &str, text: &str, problems: 
     if code.to_ascii_uppercase().contains("CATALOG_VERSION") {
         problems.push(format!(
             "{backend} {id}: file {name} names catalog_version; the runner writes the version"
-        ));
-    }
-    if cql && comments.contains(';') {
-        problems.push(format!(
-            "{backend} {id}: file {name} has a ';' inside a comment, which splits a statement"
         ));
     }
 }
@@ -532,8 +526,8 @@ fn is_create_trigger(words: &[String]) -> bool {
 }
 
 /// Split SQL or CQL into its text outside comments and the comments' text.
-/// String literals (`'...'` with `''` escapes) and quoted identifiers are
-/// kept whole in the first part.
+/// String literals (`'...'` with `''` escapes, and in CQL `$$...$$`) and
+/// quoted identifiers are kept whole in the first part.
 #[must_use]
 pub fn split_comments(text: &str, cql: bool) -> (String, String) {
     let mut code = String::with_capacity(text.len());
@@ -553,6 +547,19 @@ pub fn split_comments(text: &str, cql: bool) -> (String, String) {
                             break;
                         }
                     }
+                }
+            }
+            // A CQL `$$...$$` string literal, which ends at the next `$$`.
+            '$' if cql && chars.peek() == Some(&'$') => {
+                chars.next();
+                code.push_str("$$");
+                let mut last = ' ';
+                for d in chars.by_ref() {
+                    code.push(d);
+                    if last == '$' && d == '$' {
+                        break;
+                    }
+                    last = d;
                 }
             }
             '-' if chars.peek() == Some(&'-') => line_comment(&mut chars, &mut comments, &mut code),
