@@ -92,7 +92,6 @@ See `docs/dynamodb-limits.md` for the full catalog. The following are the highes
 | L-3 | Batch/transaction aggregate request size | 4–16 MB | Low | P42 |
 | L-5 | Shard iterator lifetime | 15 minutes | Medium | P42 |
 | L-6 | Tag count per resource | 50 | Low | P42 |
-| L-7 | Tag key/value length limits | 128/256 chars | Low | P42 |
 | L-8 | LSI item collection size | 10 GB | Low | P42 |
 | L-9 | Provisioned capacity decrease limit | 27/day | Low | P42 |
 
@@ -147,7 +146,7 @@ Resolved (split in P94–P96):
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
