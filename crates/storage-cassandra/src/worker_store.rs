@@ -211,6 +211,11 @@ impl CassandraEngine {
         set: &str,
         mut values: Vec<cdrs_tokio::types::value::Value>,
     ) -> Result<bool, StorageError> {
+        if crate::test_hooks::creating_row_write_failed(account_id) {
+            return Err(StorageError::Internal(format!(
+                "test hook: the write to table {table_name} failed"
+            )));
+        }
         let update = format!(
             "UPDATE {}.tables SET {set} WHERE account_id = ? AND table_name = ? \
              IF table_status = 'CREATING' AND table_id = ?",
@@ -230,6 +235,7 @@ impl CassandraEngine {
 }
 
 /// The `SET` clause of [`CassandraEngine::update_creating_row`] that moves
-/// a table to ACTIVE. Its caller has waited for schema agreement, so every
-/// live node has the table's data and index tables (#1606).
+/// a table to ACTIVE. Its caller has created the table's data and index
+/// tables, or read that they exist, and has waited for schema agreement, so
+/// every live node has them (#1606).
 pub(crate) const ACTIVATE: &str = "table_status = 'ACTIVE', status_transition_at = null";

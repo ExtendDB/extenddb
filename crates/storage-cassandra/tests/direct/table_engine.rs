@@ -271,13 +271,13 @@ mod tests {
         (isolated, account.key_info.account_id)
     }
 
-    /// Start CreateTable of `name` in a task, and wait until it is paused
+    /// Start CreateTable of `input` in a task, and wait until it is paused
     /// after its DDL, before its schema agreement wait.
     #[cfg(feature = "test-hooks")]
     async fn create_table_paused(
         engine: &std::sync::Arc<CassandraEngine>,
         account_id: &str,
-        name: &str,
+        input: extenddb_core::types::CreateTableInput,
     ) -> (
         std::sync::Arc<extenddb_storage_cassandra::test_hooks::Pause>,
         tokio::task::JoinHandle<
@@ -289,44 +289,136 @@ mod tests {
             extenddb_storage_cassandra::test_hooks::pause_create_table_before_agreement(account_id);
         let task = {
             let engine = std::sync::Arc::clone(engine);
-            let (account_id, input) = (
-                account_id.to_owned(),
-                crate::update_item_retry::table_input(name),
-            );
+            let account_id = account_id.to_owned();
             tokio::spawn(async move { engine.create_table(&account_id, input).await })
         };
         pause.reached().await;
         (pause, task)
     }
 
-    /// #1606: CreateTable inserts its row CREATING and due 60 s past its
-    /// deadline, so a control-plane round after its DDL, before it waits for
-    /// schema agreement and makes the row due, leaves the table CREATING.
-    /// With a delay of 0 the deadline has passed.
+    /// #1606: a control-plane round while CreateTable is paused after its
+    /// data table DDL, before its index tables' DDL and its schema agreement
+    /// wait, then a round after CreateTable answers. The row is inserted
+    /// CREATING and due 60 s past its deadline. A case dates it back so the
+    /// first round finds it due, gives the table a GSI whose index table
+    /// does not exist yet at that round, fails CreateTable's agreement wait,
+    /// or fails its write to the row after the DDL. A round moves a due row
+    /// only when its data table and index tables exist. With a delay of 0,
+    /// CreateTable answers the row's status; with a delay, it answers
+    /// CREATING, as DynamoDB does.
     #[cfg(feature = "test-hooks")]
     #[tokio::test]
-    async fn a_round_during_create_table_leaves_the_table_creating() {
+    async fn create_table_and_a_round_during_it() {
         if crate::helpers::skip_without_cassandra() {
             return;
         }
-        use extenddb_core::types::TableStatus;
+        use extenddb_core::types::TableStatus::{Active, Creating};
+        use extenddb_storage::management_store::SettingsStore;
+        use extenddb_storage_cassandra::test_hooks::{
+            fail_control_plane_agreement, fail_creating_row_writes,
+        };
 
+        // What the test does while CreateTable is paused, the delay, whether
+        // the first round moves the row, CreateTable's answer, and whether
+        // a round after CreateTable moves the row.
+        let cases = [
+            ("nothing", "0", false, Active, false),
+            ("due", "0", true, Active, false),
+            ("due", "0.25", true, Creating, false),
+            ("due, with a GSI", "0.25", false, Creating, true),
+            ("no agreement", "0", false, Creating, true),
+            ("write fails", "0.25", false, Creating, false),
+        ];
         let (isolated, account_id) = engine_without_delay("cp_during").await;
         let engine = &isolated.engine;
-        let (pause, created) = create_table_paused(engine, &account_id, "t").await;
-        let moved = engine
-            .process_control_plane_transitions()
-            .await
-            .expect("round");
-        assert!(
-            moved.is_empty(),
-            "a round during CreateTable moved {moved:?}"
+        let status = async |name: &str| {
+            crate::stream_disable::describe_table(engine, &account_id, name)
+                .await
+                .table_status
+        };
+        let moves = |name: &str, moved: bool| -> Vec<(String, &'static str)> {
+            if moved {
+                vec![(name.to_owned(), "CREATING → active")]
+            } else {
+                Vec::new()
+            }
+        };
+        let active = |moved: bool| if moved { Active } else { Creating };
+        for (i, (step, delay, first, answer, second)) in cases.into_iter().enumerate() {
+            let name = format!("t{i}");
+            let case = format!("{step}, delay {delay}");
+            isolated
+                .settings()
+                .set_setting("control_plane_delay_seconds", delay)
+                .await
+                .expect("delay");
+            let input = if step.ends_with("GSI") {
+                crate::index_delay_reads::table_input(&name, true, false)
+            } else {
+                crate::update_item_retry::table_input(&name)
+            };
+            let (pause, created) = create_table_paused(engine, &account_id, input).await;
+            if step.starts_with("due") {
+                let table_id = crate::stream_disable::describe_table(engine, &account_id, &name)
+                    .await
+                    .table_id;
+                crate::backup_engine::apply(
+                    engine,
+                    &format!(
+                        "UPDATE {}.tables SET status_transition_at = toTimestamp(now()) \
+                         WHERE account_id = ? AND table_name = ? IF table_id = ?",
+                        engine.catalog_keyspace()
+                    ),
+                    cdrs_tokio::query_values!(
+                        account_id.as_str(),
+                        name.as_str(),
+                        table_id.as_str()
+                    ),
+                )
+                .await;
+            }
+            let moved = engine.process_control_plane_transitions().await;
+            assert_eq!(moved.expect("first round"), moves(&name, first), "{case}");
+            assert_eq!(status(&name).await, active(first), "{case}: during");
+            if step == "no agreement" {
+                fail_control_plane_agreement(&isolated.config.keyspace_prefix);
+            } else if step == "write fails" {
+                fail_creating_row_writes(&account_id, 1);
+            }
+            pause.release();
+            let created = created.await.expect("join").expect("CreateTable");
+            assert_eq!(created.table_status, answer, "{case}: CreateTable");
+            let moved_before = first || answer == Active;
+            assert_eq!(status(&name).await, active(moved_before), "{case}: after");
+            let moved = engine.process_control_plane_transitions().await;
+            assert_eq!(moved.expect("second round"), moves(&name, second), "{case}");
+            let after = active(moved_before || second);
+            assert_eq!(status(&name).await, after, "{case}: after the round");
+        }
+    }
+
+    /// #1606: two control-plane rounds at once, as on two servers, both
+    /// read a due CREATING table, and only the round whose write applied
+    /// records the move.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn two_rounds_at_once_record_one_move() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("cp_twice").await;
+        let engine = &isolated.engine;
+        let seed = crate::update_item_retry::table_input("t");
+        crate::helpers::isolated_account(&isolated, seed).await;
+        // Past the default delay of 0.25 s, so the table is due.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let (first, second) = tokio::join!(
+            engine.process_control_plane_transitions(),
+            engine.process_control_plane_transitions()
         );
-        let during = crate::stream_disable::describe_table(engine, &account_id, "t").await;
-        assert_eq!(during.table_status, TableStatus::Creating);
-        pause.release();
-        let created = created.await.expect("join").expect("CreateTable");
-        assert_eq!(created.table_status, TableStatus::Active);
+        let mut moved = first.expect("first round");
+        moved.extend(second.expect("second round"));
+        assert_eq!(moved, [("t".to_owned(), "CREATING → active")]);
     }
 
     /// #1606: CreateTable conditions its write after the DDL on its table
@@ -343,7 +435,8 @@ mod tests {
 
         let (isolated, account_id) = engine_without_delay("cp_later").await;
         let engine = &isolated.engine;
-        let (first_pause, first) = create_table_paused(engine, &account_id, "t").await;
+        let input = || crate::update_item_retry::table_input("t");
+        let (first_pause, first) = create_table_paused(engine, &account_id, input()).await;
         // The storage engine deletes a CREATING table (#603). #1329 refuses
         // that in the request layer and leaves this delete path as it is.
         engine
@@ -355,7 +448,7 @@ mod tests {
             )
             .await
             .expect("DeleteTable");
-        let (second_pause, second) = create_table_paused(engine, &account_id, "t").await;
+        let (second_pause, second) = create_table_paused(engine, &account_id, input()).await;
         let later = crate::stream_disable::describe_table(engine, &account_id, "t").await;
         first_pause.release();
         let first = first.await.expect("join").expect("the first CreateTable");

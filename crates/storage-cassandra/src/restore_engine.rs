@@ -409,9 +409,10 @@ impl CassandraEngine {
     /// one index table per GSI and LSI the catalog names for it are in
     /// `system_schema.tables`, and the number of those GSIs and LSIs. The
     /// table's row lands before its DDL, which creates the data table and
-    /// then each index table in its own statement, so a CreateTable or a
-    /// restore registration that fails or stops in between leaves a row
-    /// without some of them. Unquoted CQL identifiers are stored lowercased.
+    /// then each index table in its own statement, so a row can lack some
+    /// of them while its CreateTable or restore registration runs, or after
+    /// one that failed or stopped in between. Unquoted CQL identifiers are
+    /// stored lowercased.
     pub(crate) async fn tables_created(
         &self,
         account_id: &str,

@@ -123,9 +123,10 @@ impl CassandraEngine {
     /// is started: the engine owns the manifest restore's heartbeat through
     /// the [`extenddb_storage::backup_catalog::JobClaim`] this registration
     /// returns. The target's DDL that follows the insert is bounded by a
-    /// few schema statements and the schema agreement wait after them (at
-    /// most [`crate::migrations::AGREEMENT_TIMEOUT`]), inside the engine's
-    /// registration timeout.
+    /// few schema statements and the schema agreement wait after them
+    /// ([`crate::migrations::AGREEMENT_TIMEOUT`], and the version reads of
+    /// its last round, up to [`crate::migrations::REQUEST_TIMEOUT`] per live
+    /// node), inside the engine's registration timeout.
     pub(crate) async fn create_table_for_restore_manifest(
         &self,
         account_id: &str,
@@ -559,6 +560,8 @@ impl CassandraEngine {
         )
         .await?;
 
+        crate::test_hooks::create_table_before_agreement(account_id).await;
+
         // Create GSI data tables
         if let Some(gsis) = &input.global_secondary_indexes {
             for (i, gsi) in gsis.iter().enumerate() {
@@ -589,16 +592,17 @@ impl CassandraEngine {
             }
         }
 
-        crate::test_hooks::create_table_before_agreement(account_id).await;
-
         // A statement sent after this answer, or after the table is ACTIVE,
         // can reach any node, so every live node must have the tables above
         // first (#1606). With a delay of 0 the table is ACTIVE once they
         // agree. When they do not agree in time, the table stays CREATING
         // until a poller round finds them in agreement.
-        let agreed = crate::migrations::wait_for_agreement(
-            &self.session,
-            crate::migrations::AGREEMENT_TIMEOUT,
+        let agreed = crate::test_hooks::control_plane_agreement(
+            &self.keyspace_prefix,
+            crate::migrations::wait_for_agreement(
+                &self.session,
+                crate::migrations::AGREEMENT_TIMEOUT,
+            ),
         )
         .await
         .inspect_err(|e| tracing::warn!("CreateTable {}: {e}", input.table_name))
@@ -611,22 +615,30 @@ impl CassandraEngine {
             } else {
                 ("status_transition_at = ?", vec![Value::from(deadline)])
             };
+            // The tables exist, so CreateTable answers a failed write as a
+            // write that did not apply. The row is then due 60 s past its
+            // deadline at the latest.
             let applied = self
                 .update_creating_row(account_id, &input.table_name, &table_id, set, values)
-                .await?;
+                .await
+                .inspect_err(|e| tracing::warn!("CreateTable {}: {e}", input.table_name))
+                .unwrap_or(false);
             if !activate {
                 self.control_plane_notify.notify_one();
             }
             if applied && activate {
                 response_status = TableStatus::Active;
             } else if !applied
+                && delay_seconds == 0.0
                 && let Ok(current) = self
                     .build_table_description(account_id, &input.table_name)
                     .await
                 && current.table_id == table_id
             {
-                // Another request changed the row first: answer with its
-                // status, as DescribeTable does.
+                // With a delay of 0, a poller round can move the row to
+                // ACTIVE first: answer with its status, as DescribeTable
+                // does. With a delay, CreateTable answers CREATING, as
+                // DynamoDB does.
                 response_status = current.table_status;
             }
         }
