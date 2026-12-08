@@ -472,10 +472,13 @@ pub(super) fn flatten_and_lossy<'a>(expr: &'a WhereExpr, out: &mut Vec<&'a Where
 ///
 /// Per-statement failures inside a batch surface as short Codes without the
 /// `Exception` suffix, and the call itself stays HTTP 200. `TableName` is echoed
-/// only for an authorization refusal and the failures of the item operation a
-/// statement runs as (see [`StatementError::from_item_error`]); the errors of
-/// reading and translating a statement carry the `Error` object alone,
-/// matching the service. A conditional failure on a
+/// for an authorization refusal, for the failures of the item operation a
+/// statement runs as (see [`StatementError::from_item_error`]), and for every
+/// `TransactionConflict` entry, also one that [`StatementError::from_error`]
+/// makes from a `ServiceUnavailable` raised before the statement reaches its
+/// item. The service's answer for that last case is not measured. The other
+/// errors of reading and translating a statement carry the `Error` object
+/// alone, matching the service. A conditional failure on a
 /// statement that set `ReturnValuesOnConditionCheckFailure` to `ALL_OLD`
 /// carries the existing item on the `Error` itself, never on the entry
 /// (measured 2026-11-02).
