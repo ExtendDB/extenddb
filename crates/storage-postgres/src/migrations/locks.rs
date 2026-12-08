@@ -36,7 +36,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use extenddb_storage::migrations::{CatalogMigrations, MigrationError, Target, migrated};
+use extenddb_storage::migrations::{CatalogMigrations, MigrationError, Target, nothing_to_apply};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 use tokio::sync::watch;
@@ -260,12 +260,11 @@ impl MigrationLock {
 
     /// [`MigrationLock::acquire`] for a server that starts under
     /// `catalog_upgrade = "apply"`, on a session named
-    /// [`STARTUP_MIGRATION_APPLICATION`]. While another session holds the
-    /// migration key, the key is tried every [`POLL`], and the status of the
-    /// catalog `waiting` names is read with no lock whenever no session holds
-    /// the key before the next try. It is read again once the key is taken,
-    /// before the wait for running servers. `Ok(None)`, with no key held,
-    /// when a read finds the catalog migrated ([`migrated`]): the server then
+    /// [`STARTUP_MIGRATION_APPLICATION`]. The sessions that hold the
+    /// migration key are read every [`POLL`], and the key is tried only after
+    /// a read that finds none and a status read, with no lock, that finds the
+    /// catalog `waiting` names still behind. `Ok(None)`, with no key held,
+    /// when that status read finds the catalog migrated: the server then
     /// serves it, and the server that migrated it is not refused when it
     /// registers.
     ///
@@ -374,23 +373,38 @@ async fn take_migration_keys(
     take_serving_key(conn, timeout, deadline).await
 }
 
-/// [`take_migration_keys`] for [`MigrationLock::acquire_unless_migrated`]:
-/// `Ok(false)`, with the transaction rolled back, when a status read finds
-/// the catalog migrated before the wait for running servers.
+/// The takes of [`MigrationLock::acquire_unless_migrated`], whose doc gives
+/// the reads: `Ok(false)`, rolled back, when a read finds the catalog migrated.
 async fn take_keys_unless_migrated(
     conn: &mut PgConnection,
     timeout: Duration,
     deadline: Instant,
-    waiting: (&dyn CatalogMigrations, &Target),
+    (migrations, target): (&dyn CatalogMigrations, &Target),
 ) -> Result<bool, MigrationError> {
     begin_keys(conn).await?;
     let mut told = false;
     loop {
-        if try_key(conn, "pg_try_advisory_xact_lock", MIGRATION_KEY)
+        if holders(conn, MIGRATION_KEY)
             .await
-            .map_err(|e| MigrationError::store("take the migration lock", e))?
+            .unwrap_or_default()
+            .is_empty()
         {
-            break;
+            // After a failed read the key is tried, and the run reads the
+            // status again under the lock.
+            if migrations
+                .status(target)
+                .await
+                .is_ok_and(|status| nothing_to_apply(&status))
+            {
+                let _ = statement(conn, "ROLLBACK").await;
+                return Ok(false);
+            }
+            if try_key(conn, "pg_try_advisory_xact_lock", MIGRATION_KEY)
+                .await
+                .map_err(|e| MigrationError::store("take the migration lock", e))?
+            {
+                break;
+            }
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.as_millis() == 0 {
@@ -402,24 +416,6 @@ async fn take_keys_unless_migrated(
             told = true;
         }
         tokio::time::sleep(POLL.min(left)).await;
-        // The holder may have migrated the catalog and released the key: the
-        // status is read before the next try, so this server does not hold
-        // the key while that server registers.
-        if holders(conn, MIGRATION_KEY)
-            .await
-            .unwrap_or_default()
-            .is_empty()
-            && migrated(waiting.0, waiting.1).await
-        {
-            let _ = statement(conn, "ROLLBACK").await;
-            return Ok(false);
-        }
-    }
-    // Another process can have migrated the catalog since this server read
-    // its status, without holding the key when this server tried it.
-    if migrated(waiting.0, waiting.1).await {
-        let _ = statement(conn, "ROLLBACK").await;
-        return Ok(false);
     }
     take_serving_key(conn, timeout, deadline).await?;
     Ok(true)

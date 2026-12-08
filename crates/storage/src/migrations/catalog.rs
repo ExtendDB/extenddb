@@ -286,11 +286,11 @@ pub trait CatalogMigrations: Send + Sync {
     /// = "apply"` ([`WhenCurrent::Release`]), which serves a catalog that
     /// another process migrated while it waited: `Ok(None)`, with no lock
     /// held, when a status read finds the catalog `Current` or
-    /// `AheadCompatible` ([`nothing_to_apply`]). PostgreSQL, Cassandra and
-    /// MongoDB read the status once they hold the lock, before they wait for
-    /// running servers; PostgreSQL and SQLite also read it between their
-    /// attempts to take the lock ([`migrated`]). The default takes the lock
-    /// as [`lock`](Self::lock) does.
+    /// `AheadCompatible` ([`nothing_to_apply`]). PostgreSQL reads the status
+    /// before each attempt to take the lock, SQLite between its attempts, and
+    /// Cassandra and MongoDB once they hold the lock, before they wait for
+    /// running servers. The default takes the lock as [`lock`](Self::lock)
+    /// does.
     async fn lock_unless_migrated(
         &self,
         target: &Target,
