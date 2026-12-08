@@ -132,7 +132,7 @@ impl PostgresEngine {
     /// Insert the four open shards of stream `label`. Stream shards live in
     /// the data database for atomic writes with stream records and item data;
     /// one transaction creates all four.
-    async fn insert_stream_shards(
+    pub(crate) async fn insert_stream_shards(
         data_pool: &PgPool,
         table_id: &str,
         label: &str,
@@ -144,7 +144,7 @@ impl PostgresEngine {
         Ok(())
     }
 
-    /// Insert the four open shards of stream `label` in the caller's data
+    /// Insert the four open shards of stream `label` in the caller's
     /// transaction.
     pub(crate) async fn insert_stream_shards_in(
         data_tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

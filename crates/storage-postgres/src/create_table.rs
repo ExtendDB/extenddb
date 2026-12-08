@@ -531,19 +531,27 @@ impl PostgresEngine {
         // Commit catalog metadata first, then create data tables on data_pool.
         // If data DDL fails, the catalog entry is cleaned up (see below).
 
-        // Set the stream label in the catalog transaction. The shards are
-        // inserted with the data tables below, once this row is committed: on
-        // a layout where catalog and data share one database, `stream_shards`
-        // has a foreign key to `tables`, and holding a second connection from
-        // the same pool while this transaction is open can also exhaust it.
-        let stream_view = input
+        // Initialize stream shards and label if streams are enabled on this
+        // table. The shards exist no later than the label is visible: on a
+        // shared database they go in this transaction, as `stream_shards` has
+        // a foreign key to `tables` there; on a separate data database they
+        // commit there before this transaction does.
+        let stream_label = match input
             .stream_specification
             .as_ref()
             .filter(|s| s.stream_enabled)
-            .and_then(|s| s.stream_view_type);
-        let stream_label = match stream_view {
-            Some(_) => {
-                Some(Self::set_new_stream_label(&mut tx, account_id, &input.table_name).await?)
+            .and_then(|s| s.stream_view_type)
+        {
+            Some(view_type) => {
+                let label =
+                    Self::set_new_stream_label(&mut tx, account_id, &input.table_name).await?;
+                if self.shared_data_pool {
+                    Self::insert_stream_shards_in(&mut tx, &table_id, &label, view_type).await?;
+                } else {
+                    Self::insert_stream_shards(&self.data_pool, &table_id, &label, view_type)
+                        .await?;
+                }
+                Some(label)
             }
             None => None,
         };
@@ -608,12 +616,6 @@ impl PostgresEngine {
                 }
             }
 
-            // The shards share the data transaction, so a failure here rolls
-            // them back with the data tables and leaves no stream rows.
-            if let (Some(label), Some(view_type)) = (&stream_label, stream_view) {
-                Self::insert_stream_shards_in(&mut data_tx, &table_id, label, view_type).await?;
-            }
-
             data_tx
                 .commit()
                 .await
@@ -634,6 +636,13 @@ impl PostgresEngine {
                 .bind(&input.table_name)
                 .execute(&self.pool)
                 .await;
+            // On a shared database the foreign key's cascade removes the shards.
+            if stream_label.is_some() && !self.shared_data_pool {
+                let _ = sqlx::query("DELETE FROM stream_shards WHERE table_id = $1")
+                    .bind(&table_id)
+                    .execute(&self.data_pool)
+                    .await;
+            }
             return Err(e);
         }
 
