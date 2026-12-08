@@ -31,6 +31,24 @@ pub(crate) fn to_offset_dt(dt: BsonDateTime) -> time::OffsetDateTime {
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
 }
 
+/// The ARN `create_user` stores for a user. Every release that has the
+/// MongoDB backend (0.1.4 on) stores this form, and the lookups below read it,
+/// so a change to it needs a catalog migration of `iam_users`.
+fn user_arn(account_id: &str, user_name: &str) -> String {
+    format!("arn:aws:iam::{account_id}:user/{user_name}")
+}
+
+/// The filter that finds one `iam_users` document. `user_arn` carries the
+/// collection's unique index, so the lookup is an index scan; the other two
+/// fields keep it exact.
+pub(crate) fn user_filter(account_id: &str, user_name: &str) -> Document {
+    doc! {
+        "user_arn": user_arn(account_id, user_name),
+        "account_id": account_id,
+        "user_name": user_name,
+    }
+}
+
 fn now_bson() -> BsonDateTime {
     BsonDateTime::now()
 }
@@ -113,7 +131,17 @@ fn escape_regex(text: &str) -> String {
 }
 
 /// The filter of a principal's own document: `{account_id, <name_field>}`.
-fn principal_filter(account_id: &str, name_field: &str, principal_name: &str) -> Document {
+/// A user's is [`user_filter`], so that the delete reads the `user_arn` index
+/// as the lookups do.
+fn principal_filter(
+    account_id: &str,
+    name_field: &str,
+    principal_type: &str,
+    principal_name: &str,
+) -> Document {
+    if principal_type == "user" {
+        return user_filter(account_id, principal_name);
+    }
     let mut filter = doc! { "account_id": account_id };
     filter.insert(name_field, principal_name);
     filter
@@ -208,7 +236,12 @@ impl MongoCatalogStore {
         let result = self
             .catalog_db()
             .collection::<Document>(collection)
-            .delete_one(principal_filter(account_id, name_field, principal_name))
+            .delete_one(principal_filter(
+                account_id,
+                name_field,
+                principal_type,
+                principal_name,
+            ))
             .await
             .map_err(|e| {
                 tracing::error!("{what} failed: {e}");
@@ -243,7 +276,12 @@ impl MongoCatalogStore {
             let undo = self
                 .catalog_db()
                 .collection::<Document>(collection)
-                .delete_one(principal_filter(account_id, name_field, principal_name))
+                .delete_one(principal_filter(
+                    account_id,
+                    name_field,
+                    principal_type,
+                    principal_name,
+                ))
                 .await;
             if let Err(e) = undo {
                 tracing::error!(
@@ -584,7 +622,7 @@ impl ManagementStore for MongoCatalogStore {
         let user_name = user_name.to_owned();
         let password_hash = password_hash.map(std::borrow::ToOwned::to_owned);
         Box::pin(async move {
-            let user_arn = format!("arn:aws:iam::{account_id}:user/{user_name}");
+            let user_arn = user_arn(&account_id, &user_name);
 
             let mut user_doc = doc! {
                 "account_id": &account_id,
@@ -707,7 +745,7 @@ impl ManagementStore for MongoCatalogStore {
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let exists = coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("get_user_detail exists: {e}");
@@ -854,7 +892,7 @@ impl ManagementStore for MongoCatalogStore {
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let doc = coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("verify_iam_user_password: {e}");
@@ -887,7 +925,7 @@ impl ManagementStore for MongoCatalogStore {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let result = coll
                 .update_one(
-                    doc! { "account_id": &account_id, "user_name": &user_name },
+                    user_filter(&account_id, &user_name),
                     doc! { "$set": { "password_hash": &password_hash } },
                 )
                 .await
@@ -1956,7 +1994,7 @@ impl ManagementStore for MongoCatalogStore {
             // Check user exists (MongoDB has no FK constraints)
             let users_coll = self.catalog_db().collection::<Document>("iam_users");
             let user_exists = users_coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("create_access_key user check: {e}");
