@@ -760,6 +760,11 @@ mod tests {
                 "Transient",
             ),
             (
+                "Scan",
+                engine.scan(k, None, None, None, None, None).await.map(drop),
+                "Transient",
+            ),
+            (
                 "PutItem",
                 engine
                     .put_item(k, item.clone(), false, None, &maps, None)
