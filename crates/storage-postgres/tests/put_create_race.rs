@@ -164,9 +164,9 @@ async fn scratch_at(default_isolation: Option<&str>) -> Scratch {
         .await
         .expect("seed the account row");
     if let Some(level) = default_isolation {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER DATABASE \"{db_name}\" SET default_transaction_isolation = '{level}'"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("set the default isolation level");

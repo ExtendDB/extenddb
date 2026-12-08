@@ -72,9 +72,9 @@ async fn repeatable_read_scratch(base: &str) -> (Scratch, PgPool, PgPool) {
             .execute(pool)
             .await
             .expect("create the probe");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER DATABASE \"{name}\" SET default_transaction_isolation = 'repeatable read'"
-        ))
+        )))
         .execute(pool)
         .await
         .expect("set the default isolation level");
@@ -95,10 +95,10 @@ async fn repeatable_read_scratch(base: &str) -> (Scratch, PgPool, PgPool) {
 
 /// Record the isolation of each statement that writes `table`.
 async fn probe(pool: &PgPool, table: &str) {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE TRIGGER record_isolation AFTER INSERT OR UPDATE OR DELETE ON \"{table}\" \
          FOR EACH STATEMENT EXECUTE FUNCTION record_isolation()"
-    ))
+    )))
     .execute(pool)
     .await
     .expect("attach the probe");
