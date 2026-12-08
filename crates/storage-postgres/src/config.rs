@@ -6,6 +6,7 @@
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct PostgresStorageConfig {
     #[serde(
