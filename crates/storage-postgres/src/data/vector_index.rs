@@ -32,15 +32,15 @@
 use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement, ScalarAttributeType};
 use extenddb_core::validation::vector_item::{vector_components, vector_norm};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{
-    SortKeyValue, composite_pk_to_text, parse_sk, sk_column, sk_column_n,
-};
+use extenddb_storage::util::{SortKeyValue, sk_column, sk_column_n};
+
+use super::key_text::{composite_pk_to_text, parse_sk};
 use extenddb_storage::vector_lifecycle::{
     VectorApplyContext, VectorIndexMeta, item_is_indexable, item_partition, projected_payload,
 };
 use pgvector::Vector;
 
-use super::{all_sort_key_info, vector_table_name};
+use super::{all_sort_key_info, item_to_json, vector_table_name};
 use crate::catalog_json::from_catalog_json;
 
 /// Read the vector index metadata for a table from the catalog.
@@ -276,7 +276,8 @@ pub(crate) async fn apply_vector_index(
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!("DELETE FROM {vec_table} WHERE {where_clause}");
-        let mut query = sqlx::query(&sql).bind(composite_pk_to_text(source, base_key_schema)?);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(composite_pk_to_text(source, base_key_schema)?);
         for &(sk_name, sk_type) in &base_sks {
             if let Some(value) = source.get(sk_name) {
                 query = match parse_sk(value, sk_type)? {
@@ -404,8 +405,7 @@ impl<'a> VectorInsertPlan<'a> {
         // vector attribute are the shared payload rules, so a live-written row and a
         // backfilled one cannot differ in shape.
         let projected = projected_payload(item, base_key_schema, meta);
-        let item_json =
-            serde_json::to_value(&projected).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let item_json = item_to_json(&projected)?;
 
         // A plain INSERT, deliberately, where the GSI sibling upserts. Two callers reach
         // it and only one deletes first: the live write path through
@@ -422,7 +422,7 @@ impl<'a> VectorInsertPlan<'a> {
         //
         // As bytes: the column is BYTEA because the unscoped sentinel carries a NUL,
         // which PostgreSQL rejects in a text column.
-        let mut query = sqlx::query(&self.sql)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(self.sql.as_str()))
             .bind(part.into_bytes())
             .bind(composite_pk_to_text(item, base_key_schema)?);
         for &(sk_name, sk_type) in &self.base_sks {
@@ -619,7 +619,7 @@ impl extenddb_storage::vector_lifecycle::VectorIndexBuild for PostgresVectorBuil
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         if let Some(cursor) = &cursor {
             query = query.bind(cursor.pk.clone());
             for sk in &cursor.sort_keys {

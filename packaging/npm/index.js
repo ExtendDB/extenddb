@@ -278,7 +278,8 @@ function checkBinaryVersion(binary, env, cwd, deadline, timeoutMs) {
  * @param {number} [options.startupTimeoutMs]  The time budget of start(),
  *   shared by the binary's version check and the wait for the server to
  *   become healthy (default 15000). A health probe in flight at the deadline
- *   can add up to 1 s.
+ *   can add up to 1 s. When the server misses it, start() stops the
+ *   server it spawned before it rejects.
  * @param {boolean} [options.detached]  Leave the server running after the
  *   calling process exits. Its stderr then goes to the returned `log` file,
  *   and the returned `pid` names the process to stop.
@@ -320,6 +321,9 @@ async function start(options = {}) {
     ...(log && { detached: true, windowsHide: true }),
   });
   if (log) fs.closeSync(logFd);
+  // Best effort: do not outlive the caller, unless the caller asked for that.
+  const killOnExit = () => child.kill("SIGKILL");
+  if (!log) process.once("exit", killOnExit);
   let stderrTail = "";
   child.stderr?.on("data", (d) => {
     stderrTail = (stderrTail + d.toString()).slice(-4000);
@@ -339,13 +343,19 @@ async function start(options = {}) {
       reject(new Error(`extenddb exited during startup (code ${code}): ${tail}`));
     });
   });
-  // The health wait gets the time the version check left. A detached server
-  // that fails to start must not outlive the failed start.
-  await Promise.race([waitHealthy(endpoint, deadline, timeoutMs), spawned]).catch((err) => {
-    if (log) child.kill("SIGKILL");
+  // The health wait gets the time the version check left. A server that
+  // misses the deadline must not outlive the failed start, detached or not.
+  await Promise.race([waitHealthy(endpoint, deadline, timeoutMs), spawned]).catch(async (err) => {
+    process.off("exit", killOnExit);
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGKILL");
+      await exited;
+    }
     throw err;
   });
   child.removeAllListeners("exit");
+  child.once("exit", () => process.off("exit", killOnExit));
 
   let stopped = false;
   const stop = () =>
@@ -358,9 +368,7 @@ async function start(options = {}) {
       child.kill("SIGTERM");
       setTimeout(() => child.kill("SIGKILL"), 5000).unref();
     });
-  // Best effort: do not outlive the caller, unless the caller asked for that.
   if (log) child.unref();
-  else process.once("exit", () => child.kill("SIGKILL"));
 
   return {
     endpoint,

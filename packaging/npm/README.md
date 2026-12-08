@@ -59,6 +59,9 @@ process has exited. With `detached`, it also carries `pid`, the server's
 process ID, and `log`, the path of its log file. A process other than the
 caller stops a detached server with `process.kill(pid)`.
 
+When the server does not become healthy within `startupTimeoutMs`, `start()`
+stops the server it spawned before it rejects.
+
 `start()` runs only a binary of this package's release. It looks for the
 binary in the `binary` option, then `EXTENDDB_BINARY`, then the platform
 package, then `PATH`. Before it starts the server, it runs `extenddb version`
