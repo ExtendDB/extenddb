@@ -12,7 +12,9 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::SortKeyValue;
-use extenddb_storage::util::{parse_sk, pk_to_text, sk_info, string_prefix_upper_bound};
+use extenddb_storage::util::{sk_info, string_prefix_upper_bound};
+
+use super::key_text::{parse_sk, pk_to_text};
 
 /// Extra pagination bind values for index queries.
 ///
@@ -192,7 +194,7 @@ pub(crate) async fn execute_query_sql(
     pagination_binds: &PaginationBinds,
     pool: &sqlx::PgPool,
 ) -> Result<Vec<serde_json::Value>, StorageError> {
-    let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sql);
+    let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(sql));
     query = query.bind(pk_text.to_owned());
 
     // Bind sort key condition values
@@ -342,7 +344,7 @@ pub(crate) async fn execute_scan_sql(
     base_pk_attr_name: Option<&str>,
     pool: &sqlx::PgPool,
 ) -> Result<Vec<serde_json::Value>, StorageError> {
-    let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sql);
+    let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(sql));
 
     if let Some(start_key) = exclusive_start_key {
         // Bind index/table PK
