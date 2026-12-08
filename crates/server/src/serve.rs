@@ -295,13 +295,8 @@ pub async fn serve(params: ServeParams) -> anyhow::Result<()> {
     let log_target = params.log_target;
     let result = serve_inner(params, port).await;
     if let Err(ref e) = result {
-        // Only this process's own file: another running server may hold the
-        // path when the two share a port number on different addresses.
-        if let Some(ref path) = pid_path
-            && std::fs::read_to_string(path)
-                .is_ok_and(|s| s.trim() == std::process::id().to_string())
-        {
-            let _ = std::fs::remove_file(path);
+        if let Some(ref path) = pid_path {
+            remove_own_pid_file(path);
         }
         // P57 Bug 7: Log fatal errors where the operator will see them. After
         // daemonize, stderr is /dev/null so anyhow's error display is lost. Use
@@ -314,6 +309,15 @@ pub async fn serve(params: ServeParams) -> anyhow::Result<()> {
         }
     }
     result
+}
+
+/// Remove the PID file at `path` only when it names this process: another
+/// running server may hold the path when the two share a port number on
+/// different addresses.
+fn remove_own_pid_file(path: &std::path::Path) {
+    if std::fs::read_to_string(path).is_ok_and(|s| s.trim() == std::process::id().to_string()) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The PID file a server writes and the lock it keeps on it.
@@ -1335,7 +1339,7 @@ mod tests {
     use extenddb_storage::CancellationToken;
     use extenddb_storage::hooks::{Reregistration, ServingRegistrar};
 
-    use super::{BackgroundWorkers, SpawnWorkers, WorkerControl};
+    use super::{BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file};
 
     type Events = Arc<Mutex<Vec<&'static str>>>;
 
@@ -1593,5 +1597,19 @@ mod tests {
         shutdown.cancel();
         assert!(workers.stop().await);
         assert_eq!(stopped.load(Ordering::SeqCst), 2);
+    }
+
+    /// A server that fails at startup removes its own PID file, and keeps the
+    /// file of another server that shares its port number.
+    #[test]
+    fn a_failed_start_removes_only_its_own_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extenddb-18443.pid");
+        std::fs::write(&path, "424242\n").unwrap();
+        remove_own_pid_file(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "424242\n");
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        remove_own_pid_file(&path);
+        assert!(!path.exists());
     }
 }
