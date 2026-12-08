@@ -1101,9 +1101,8 @@ impl CassandraEngine {
 
     /// Execute ROLLBACK phase: clean up prepared items.
     ///
-    /// Every op is rolled back, even after one fails. The rollback of an op
-    /// fails, for example, when its read of the row stops waiting for another
-    /// transaction's marker, and the ops after it must not keep this
+    /// Every op is rolled back, even after the rollback of one fails, for
+    /// example on a database error, so that the ops after it do not keep this
     /// transaction's markers. If an op failed, the ledger entry stays for the
     /// recovery worker, whose statements apply only to a row that holds this
     /// transaction's marker, and the first error is returned.
@@ -2258,11 +2257,30 @@ impl CassandraEngine {
         let pk_text = composite_pk_to_text(key, &key_info.key_schema)?;
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
 
-        // We need to check if this item was created during PREPARE (created_to_prepare=true)
-        // or if it was an existing item. Fetch the item to check.
-        let existing = self
-            .fetch_item_for_transaction(key_info, key, Some(txn_id))
-            .await?;
+        // The statements below change the row only while it holds this
+        // transaction's marker. Every marker write needs a row with no marker
+        // or with the writer's own, and this transaction writes none after
+        // PREPARE, so a row that holds another marker has nothing to roll
+        // back: the read does not wait on it as PREPARE's read does.
+        let (sk, sk_col) = resolve_sk(key_info, key)?;
+        let row = select_by_pk(
+            &self.session,
+            &keyspace,
+            &ddb_table,
+            "item_data, prepared_txn_id",
+            pk_text.as_str(),
+            sk.as_ref(),
+            sk_col.as_deref(),
+        )
+        .await?;
+        let marker: Option<Uuid> = row
+            .as_ref()
+            .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten());
+        if marker.is_some_and(|marker| marker != txn_id) {
+            return Ok(());
+        }
+        let existing: Option<String> =
+            row.and_then(|row| row.get_by_name("item_data").ok().flatten());
 
         // If item doesn't exist, it's already been cleaned up (idempotent)
         if existing.is_none() {

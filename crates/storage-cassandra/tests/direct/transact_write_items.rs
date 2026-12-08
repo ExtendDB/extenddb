@@ -586,11 +586,11 @@ async fn test_idempotency_token_is_scoped_to_account() {
 
 /// The rollback continues past a key whose row another transaction holds.
 /// The first key of a transaction holds a marker that `claim_row` writes, the
-/// second is a new key. The transaction is cancelled, the rollback of the
-/// first key fails, and the second key must not keep the cancelled
-/// transaction's marker: a PutItem of it succeeds. The ledger entry stays for
-/// the recovery worker. The case runs on a table without a sort key and on a
-/// table with one.
+/// second is a new key. The transaction is cancelled, and the second key must
+/// not keep the cancelled transaction's marker: a PutItem of it succeeds. The
+/// rollback of the first key has nothing to clear and does not wait on the
+/// other marker, so every op rolls back and the ledger entry goes. The case
+/// runs on a table without a sort key and on a table with one.
 #[tokio::test]
 async fn test_transact_write_rollback_continues_past_a_held_key() {
     if crate::helpers::skip_without_cassandra() {
@@ -635,7 +635,7 @@ async fn test_transact_write_rollback_continues_past_a_held_key() {
             .unwrap_or_else(|e| panic!("sort key {has_sort_key}: PutItem of the new key: {e:?}"));
         assert_eq!(
             ledger_entries(&engine, &table.key_info).await,
-            1,
+            0,
             "sort key {has_sort_key}"
         );
     }
