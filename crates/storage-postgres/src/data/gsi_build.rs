@@ -6,7 +6,7 @@
 //! Three pieces, and the order they run in is the design:
 //!
 //! 1. `UpdateTable` creates the index data table, then commits the catalog row as
-//!    `CREATING`. From that commit on, every write that reads the catalog maintains
+//!    `CREATING` (on one shared database both are in one transaction). From that commit on, every write that reads the catalog maintains
 //!    the index the way it maintains an `ACTIVE` one, inline or through the queue.
 //! 2. It waits [`GRACE_PUBLISH`], takes a [`write_barrier`], and runs
 //!    [`backfill`], which writes the current state of every base item into the

@@ -2185,9 +2185,10 @@ async fn a_failed_update_table_gives_back_every_hold_it_took() {
     let id = table_id(&s.catalog, "t_hold_leak").await;
 
     // An ordinary client request that fails: one create paired with a delete of an
-    // index that does not exist. The create takes its hold first, and the hold is
-    // written to the data database, so the catalog rollback cannot undo it. Left
-    // behind, that hold stops the propagation queue claiming ANY row for this table,
+    // index that does not exist. The create takes its hold first. With a separate
+    // data database the hold is written outside the catalog transaction, so the
+    // rollback cannot undo it (this scratch is one database, where the rollback does;
+    // `table_snapshot` runs the separate layout). Left behind, that hold stops the propagation queue claiming ANY row for this table,
     // secondary index rows included, and nothing would ever release it because there
     // is no catalog row to finish or delete.
     let err = s

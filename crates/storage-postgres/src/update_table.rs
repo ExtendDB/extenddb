@@ -606,9 +606,10 @@ impl PostgresEngine {
         // leave the index CREATING for recovery rather than to publish it.
         // Wrapped so a failure anywhere in this block gives the holds back.
         //
-        // `take_hold` writes to the data database, a different database from the
-        // catalog, so it commits on its own and the catalog rollback cannot undo it.
-        // Any error between the first hold and the commit below would leave a hold
+        // With a separate data database, `take_hold` writes to a different database
+        // from the catalog, so it commits on its own and the catalog rollback cannot
+        // undo it; on one shared database it joins the catalog transaction and rolls
+        // back with it. Any error between the first hold and the commit below would leave a hold
         // with no catalog row to release it, and a hold stops the propagation queue
         // claiming anything for that table: an ordinary 400, such as one create
         // paired with a delete of an index that does not exist, would silently freeze
