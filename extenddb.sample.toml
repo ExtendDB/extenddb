@@ -908,12 +908,15 @@
 # paths = []
 
 # [bulk]
-# Bulk operations are disabled by default (secure default). With no [bulk]
-# section, `StartBulkPutItems` answers that bulk operations are disabled. The
-# bulk put operations read their input files and write their error reports
-# through one store, independent of [import] and [export]. The
-# administration guide's sections on the bulk operation store and the S3
-# store say what the server does with these keys.
+# Outside dev mode, bulk operations are disabled by default (secure default):
+# with no [bulk] section, `StartBulkPutItems` answers that bulk operations are
+# disabled. In dev mode with no [bulk] section, the filesystem store runs at
+# ./.extenddb/buckets under the directory `serve` was started in. The bulk put
+# operations read their input files and write their error reports through one
+# store, independent of [import] and [export]. The administration guide's
+# [Bulk operation store](./manuals/05-admin-guide.md#bulk-operation-store) and
+# [S3 store](./manuals/05-admin-guide.md#s3-store) sections say what the
+# server does with these keys.
 
 # Which store the section selects: "filesystem" or "s3", in any letter case.
 # store = "filesystem"

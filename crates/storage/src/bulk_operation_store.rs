@@ -318,11 +318,11 @@ pub(crate) fn unsupported<T>() -> BoxFuture<'static, Result<T, StorageError>> {
 
 /// The storage steps of a bulk operation's lifecycle. PostgreSQL and the
 /// native build of SQLite implement every method. A backend that runs no
-/// bulk operations (MongoDB,
-/// Cassandra, and the WebAssembly build of the SQLite backend) implements
-/// none: each default refuses with `StorageError::Validation`, which the
-/// engine answers as a `ValidationException`, except
-/// [`Self::count_non_terminal_for_table`], which answers zero.
+/// bulk operations (MongoDB, Cassandra, and the WebAssembly build of the
+/// SQLite backend) implements none: each default refuses with
+/// `StorageError::Validation`, which the engine answers as a
+/// `ValidationException`, except [`Self::count_non_terminal_for_table`],
+/// which answers zero.
 pub trait BulkOperationStore: Send + Sync {
     /// The start transaction. Besides the token, the per-table guard and
     /// the account's limit, it answers

@@ -363,8 +363,8 @@ S3-compatible service, or the filesystem store, one directory tree beneath a
 root on the server.
 
 The [Configuration](../configuration.md#bulk) page lists the keys of
-`[bulk]`, `[bulk.filesystem]` and `[bulk.s3]` and their defaults, and this
-section is what the server does with them.
+`[bulk]`, `[bulk.filesystem]` and `[bulk.s3]` and their defaults. This
+section says what the server does with them.
 
 `store = "s3"` with no `[bulk.s3]` section takes every default. A
 `[bulk.s3]` section is checked whatever `store` selects, so a credential key
