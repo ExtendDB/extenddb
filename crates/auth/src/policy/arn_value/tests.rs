@@ -9,7 +9,8 @@ use crate::policy::variables::arn_value_lacks_fields;
 
 /// Accepted by `CreatePolicy` (twice under each of `ArnEquals`, `ArnNotEquals`,
 /// `ArnLike`, `ArnNotLike`, `ForAnyValue:ArnLike`, `ArnNotLikeIfExists`) or
-/// by `PutRolePolicy`, 2026-10-30.
+/// by `PutRolePolicy`, 2026-10-30. The rows with 444455556666 and 4444 were
+/// sent with the account ID of the measured role (see `ROLE_ARN`).
 const IDENTITY_ACCEPTED: &[&str] = &[
     "*",
     "*:*",
@@ -92,7 +93,9 @@ const TRUST_REJECTED: &[&str] = &[
 const ROLE_ARN: &str = "arn:aws:iam::444455556666:role/extenddb-test-665-e1";
 
 /// `ArnEquals` on `aws:PrincipalArn` for a session of `ROLE_ARN`, measured
-/// twice per pattern with `DescribeTable` on 2026-10-30.
+/// twice per pattern with `DescribeTable` on 2026-10-30. The requests named
+/// the account ID of the measured role. These rows write its 12 digits as
+/// 444455556666 and its first four digits as 4444.
 const MATCH_MEASURED: &[(&str, bool)] = &[
     ("*", false),
     ("*:*", false),
