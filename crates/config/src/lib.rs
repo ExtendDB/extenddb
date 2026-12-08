@@ -57,7 +57,15 @@ pub struct AppConfig {
 pub struct ImportExportPathConfig {
     /// Allowed directories. All file paths are canonicalized and must resolve
     /// under one of these roots. Symlinks escaping a root are rejected.
-    #[serde(default)]
+    ///
+    /// An environment override carries one string, so
+    /// `EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"` is split on commas,
+    /// each item trimmed and empty items dropped (issue #539); see
+    /// `extenddb_storage::config::string_coerce::string_list`.
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::string_coerce::string_list"
+    )]
     pub paths: Vec<String>,
 }
 
@@ -621,149 +629,4 @@ pub use display::{MASK, build_config_entries, should_redact};
 pub use encryption::EncryptionConfig;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_region_outside_the_arn_class_is_a_startup_warning() {
-        let mut server = ServerConfig::default();
-        assert!(server.startup_warnings().is_empty(), "default region");
-        server.region = "LOCAL".to_owned();
-        let warnings = server.startup_warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].title.contains("server.region"));
-    }
-
-    #[test]
-    fn expand_tilde_with_home() {
-        let home = std::env::var("HOME").unwrap();
-        assert_eq!(expand_tilde("~/foo/bar"), format!("{home}/foo/bar"));
-        assert_eq!(expand_tilde("~"), home);
-    }
-
-    #[test]
-    fn expand_tilde_no_tilde() {
-        assert_eq!(expand_tilde("/absolute/path"), "/absolute/path");
-        assert_eq!(expand_tilde("relative/path"), "relative/path");
-    }
-
-    #[test]
-    fn expand_tilde_not_home_prefix() {
-        // ~user should NOT be expanded (we only handle ~/...)
-        assert_eq!(expand_tilde("~user/foo"), "~user/foo");
-    }
-
-    #[test]
-    fn pid_file_path_formats_port() {
-        assert_eq!(
-            pid_file_path("/run/extenddb", 18443),
-            PathBuf::from("/run/extenddb/extenddb-18443.pid")
-        );
-    }
-
-    /// `collect_vars` over an environment of `(name, value)` byte pairs in
-    /// order: the settings it reads, or the name (as the error prints it) of
-    /// the variable it refuses.
-    #[cfg(unix)]
-    #[test]
-    fn collect_vars_keeps_extenddb_variables_and_refuses_them_when_not_utf8() {
-        use std::os::unix::ffi::OsStringExt;
-        type Vars = &'static [(&'static [u8], &'static [u8])];
-        type Settings = &'static [(&'static str, &'static str)];
-        let cases: [(&str, Vars, Result<Settings, &str>); 13] = [
-            ("other value not UTF-8", &[(b"LANG_X", b"\xff")], Ok(&[])),
-            ("other name not UTF-8", &[(b"LANG_\xff", b"1")], Ok(&[])),
-            ("other variable", &[(b"LANG_X", b"C.UTF-8")], Ok(&[])),
-            (
-                "one underscore",
-                &[(b"EXTENDDB_SERVER__PORT", b"\xff")],
-                Ok(&[]),
-            ),
-            ("prefix inside", &[(b"XEXTENDDB__SERVER", b"\xff")], Ok(&[])),
-            (
-                "setting",
-                &[(b"EXTENDDB__SERVER__PORT", b"9000")],
-                Ok(&[("server.port", "9000")]),
-            ),
-            (
-                "setting in lowercase",
-                &[(b"extenddb__server__port", b"9000")],
-                Ok(&[("server.port", "9000")]),
-            ),
-            (
-                "setting value not UTF-8",
-                &[(b"EXTENDDB__SERVER__REGION", b"us-\xff")],
-                Err(r#""EXTENDDB__SERVER__REGION""#),
-            ),
-            (
-                "setting name not UTF-8",
-                &[(b"EXTENDDB__SERVER__\xff", b"1")],
-                Err(r#""EXTENDDB__SERVER__\xFF""#),
-            ),
-            (
-                "other variable not UTF-8, then a setting",
-                &[
-                    (b"LANG_\xff", b"\xff"),
-                    (b"EXTENDDB__SERVER__PORT", b"9000"),
-                ],
-                Ok(&[("server.port", "9000")]),
-            ),
-            (
-                "two settings",
-                &[
-                    (b"EXTENDDB__SERVER__PORT", b"1"),
-                    (b"EXTENDDB__SERVER__REGION", b"eu-west-1"),
-                ],
-                Ok(&[("server.port", "1"), ("server.region", "eu-west-1")]),
-            ),
-            (
-                "one setting in two letter cases",
-                &[
-                    (b"EXTENDDB__SERVER__PORT", b"1"),
-                    (b"extenddb__server__port", b"2"),
-                ],
-                Ok(&[("server.port", "2")]),
-            ),
-            (
-                "one setting with `.` and with `__`",
-                &[
-                    (b"EXTENDDB__SERVER.PORT", b"1"),
-                    (b"EXTENDDB__SERVER__PORT", b"2"),
-                ],
-                Ok(&[("server.port", "2")]),
-            ),
-        ];
-        for (row, vars, expected) in cases {
-            let vars = vars.iter().map(|(name, value)| {
-                (
-                    OsString::from_vec(name.to_vec()),
-                    OsString::from_vec(value.to_vec()),
-                )
-            });
-            let settings: Result<config::Map<String, config::ValueKind>, String> =
-                collect_vars(vars)
-                    .map(|settings| {
-                        settings
-                            .into_iter()
-                            .map(|(key, value)| (key, value.kind))
-                            .collect()
-                    })
-                    .map_err(|error| error.to_string());
-            let expected = expected
-                .map(|settings| {
-                    settings
-                        .iter()
-                        .map(|(key, value)| ((*key).to_owned(), (*value).into()))
-                        .collect()
-                })
-                .map_err(|name| {
-                    format!(
-                        "environment variable {name} is not valid UTF-8; every EXTENDDB__ \
-                         variable is a setting, and a setting must be UTF-8 text. Unset it, or \
-                         give it a UTF-8 name and value."
-                    )
-                });
-            assert_eq!(settings, expected, "{row}");
-        }
-    }
-}
+mod tests;
