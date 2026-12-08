@@ -406,14 +406,11 @@ impl ConsumedCapacity {
         lsi: HashMap<String, f64>,
         indexes: bool,
     ) -> Self {
-        let total = cu + gsi.values().sum::<f64>() + lsi.values().sum::<f64>();
+        let total = total_units(cu, &gsi, &lsi);
         let per_index = |units: HashMap<String, f64>| {
-            (indexes && !units.is_empty()).then(|| {
-                units
-                    .into_iter()
-                    .map(|(name, u)| (name, Capacity::transact_units(u)))
-                    .collect()
-            })
+            indexes
+                .then(|| map_or_none(units, Capacity::transact_units))
+                .flatten()
         };
         Self {
             table_name: table_name.to_owned(),
@@ -447,15 +444,23 @@ impl ConsumedCapacity {
         lsi: HashMap<String, f64>,
         breakdown: bool,
     ) -> Self {
-        let total = base_cu + gsi.values().sum::<f64>() + lsi.values().sum::<f64>();
+        let total = total_units(base_cu, &gsi, &lsi);
         Self {
             table_name: table_name.to_owned(),
             capacity_units: total,
             read_capacity_units: None,
             write_capacity_units: None,
             table: breakdown.then(|| Capacity::units(base_cu)),
-            global_secondary_indexes: if breakdown { map_or_none(gsi) } else { None },
-            local_secondary_indexes: if breakdown { map_or_none(lsi) } else { None },
+            global_secondary_indexes: if breakdown {
+                map_or_none(gsi, Capacity::units)
+            } else {
+                None
+            },
+            local_secondary_indexes: if breakdown {
+                map_or_none(lsi, Capacity::units)
+            } else {
+                None
+            },
             vector_indexes: None,
         }
     }
@@ -483,16 +488,24 @@ impl Capacity {
     }
 }
 
-/// Convert a per-index units map into `Some(map of Capacity)`, or `None` when
-/// empty so the field is omitted from the response.
-fn map_or_none(units: HashMap<String, f64>) -> Option<HashMap<String, Capacity>> {
+/// The total of a write: the table's units plus every global and local index's.
+fn total_units(table: f64, gsi: &HashMap<String, f64>, lsi: &HashMap<String, f64>) -> f64 {
+    table + gsi.values().sum::<f64>() + lsi.values().sum::<f64>()
+}
+
+/// Convert a per-index units map into `Some(map of Capacity)`, built with
+/// `make`, or `None` when empty so the field is omitted from the response.
+fn map_or_none(
+    units: HashMap<String, f64>,
+    make: fn(f64) -> Capacity,
+) -> Option<HashMap<String, Capacity>> {
     if units.is_empty() {
         None
     } else {
         Some(
             units
                 .into_iter()
-                .map(|(name, cu)| (name, Capacity::units(cu)))
+                .map(|(name, cu)| (name, make(cu)))
                 .collect(),
         )
     }
