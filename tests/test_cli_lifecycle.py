@@ -435,6 +435,53 @@ class TestCliLifecycle:
             cwd = os.readlink(f"/proc/{int(pid_file.read_text())}/cwd")
             assert cwd == os.path.realpath(tmp_path), cwd
 
+    def test_daemon_runs_in_root_when_serve_cannot_enter_its_start_directory(
+        self, cli_env, tmp_path
+    ):
+        """When serve cannot enter the directory it was started in, it warns and
+        the daemon runs in / as before. Every path in this configuration is
+        absolute, so the daemon serves. The fixture's teardown stops it."""
+        import platform
+        import re
+        import subprocess
+
+        if os.geteuid() == 0:
+            pytest.skip("root can enter a directory of mode 000")
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        config = open(cli_env["config_path"]).read()
+        config, n = re.subn(
+            r"(?m)^# run_dir = .*$", f'run_dir = "{cli_env["run_dir"]}"', config, count=1
+        )
+        assert n == 1
+        open(cli_env["config_path"], "w").write(config)
+        start_dir = tmp_path / "no-entry"
+        start_dir.mkdir()
+        try:
+            # The child takes the permissions of its start directory away
+            # after it enters it and before serve runs, as `chmod 000 .` in a
+            # shell would.
+            result = subprocess.run(
+                [cli_env["binary"], "serve", "--config", cli_env["config_path"]],
+                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                cwd=start_dir, preexec_fn=lambda: os.chmod(".", 0),
+            )
+        finally:
+            start_dir.chmod(0o755)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (
+            "WARNING: serve cannot enter the directory it was started in" in result.stderr
+        ), result.stderr
+        assert _wait_for_server(cli_env["port"]), "Server did not become healthy"
+        if platform.system() == "Linux":
+            pid_file = os.path.join(cli_env["run_dir"], f"extenddb-{cli_env['port']}.pid")
+            with open(pid_file) as f:
+                assert os.readlink(f"/proc/{int(f.read())}/cwd") == "/"
+
 
 class TestCliMultiInstance:
     """Test multi-instance isolation — two extenddb instances on different ports/databases."""
