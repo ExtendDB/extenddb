@@ -6,12 +6,17 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::CreateTableInput;
-use extenddb_core::validation::validate_create_table;
+use extenddb_core::validation::{validate_create_table, validate_index_name};
 
 /// CreateTable's checks on the table an import creates, with the answers
-/// ImportTable gives (measured 2026-12-04): a table name of the wrong length
-/// has its own sentence, a member constraint names the member under
-/// `tableCreationParameters`, and the other refusals are CreateTable's.
+/// ImportTable gives (measured 2026-12-04 and 2026-12-08): a table name of the
+/// wrong length has its own sentence, a member constraint names the member
+/// under `tableCreationParameters`, and the other refusals are CreateTable's.
+/// The service writes a refused value unchanged, so the checks whose clauses
+/// carry a request string, the table name and the index names, are run here
+/// with their import locations, in CreateTable's order. The prefix is then
+/// added only to model-form messages other than the key schema length clause,
+/// whose remaining values are numbers.
 pub(super) fn validate_table_creation_parameters(
     input: &CreateTableInput,
     limits: &LimitsConfig,
@@ -21,39 +26,36 @@ pub(super) fn validate_table_creation_parameters(
         "tableCreationParameters.tableName",
         (limits.min_table_name_length, limits.max_table_name_length),
     )?;
+    for (position, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
+        validate_index_name(
+            &gsi.index_name,
+            &format!(
+                "tableCreationParameters.globalSecondaryIndexes.{}.member.indexName",
+                position + 1
+            ),
+        )?;
+    }
     validate_create_table(input, limits).map_err(|e| match e {
-        DynamoDbError::ValidationException(m) if m.contains(" detected: Value '") => {
+        DynamoDbError::ValidationException(m)
+            if m.trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(" validation error")
+                && !m.ends_with(KEY_SCHEMA_LENGTH) =>
+        {
             DynamoDbError::ValidationException(prefix_member_locations(&m))
         }
         other => other,
     })
 }
 
+/// The end of CreateTable's key schema length clause, which carries the
+/// attribute names and which the service leaves at a bare `keySchema`
+/// (measured 2026-12-04).
+const KEY_SCHEMA_LENGTH: &str = "' at 'keySchema' failed to satisfy constraint: Member must have length less than or equal to 2";
+
 /// Puts `tableCreationParameters.` before the location of each clause of a
-/// model-form message, and nowhere inside a refused value. The service leaves
-/// the key schema length clause at a bare `keySchema` (measured 2026-12-04).
-// shortcut: a refused value that itself holds "' failed to satisfy constraint"
-// is not told apart from a clause end; revisit if a value can hold a quote.
+/// model-form message whose values hold no quote.
 fn prefix_member_locations(message: &str) -> String {
-    const AT: &str = "' at '";
-    const END: &str = "' failed to satisfy constraint";
-    let mut out = String::with_capacity(message.len() + 48);
-    let mut rest = message;
-    while let Some(end) = rest.find(END) {
-        let clause = &rest[..end];
-        match clause.rfind(AT).map(|at| at + AT.len()) {
-            Some(location) if &clause[location..] != "keySchema" => {
-                out.push_str(&clause[..location]);
-                out.push_str("tableCreationParameters.");
-                out.push_str(&clause[location..]);
-            }
-            _ => out.push_str(clause),
-        }
-        out.push_str(END);
-        rest = &rest[end + END.len()..];
-    }
-    out.push_str(rest);
-    out
+    message.replace(" at '", " at 'tableCreationParameters.")
 }
 
 #[cfg(test)]
@@ -137,19 +139,50 @@ mod tests {
              satisfy constraint: Member must satisfy regular expression pattern: \
              [a-zA-Z0-9_.-]+"
         );
+        // Measured 2026-12-08: the service writes a value that holds a whole
+        // clause unchanged, and prefixes only the real location.
+        for name in [
+            "a' at 'b' failed to satisfy constraint: c",
+            "x' at 'tableName' failed to satisfy constraint: Member must have length greater \
+             than or equal to 3",
+        ] {
+            assert_eq!(
+                refusal(on_demand("ok-table", serde_json::json!([index(name)]))),
+                format!(
+                    "1 validation error detected: Value '{name}' at \
+                     'tableCreationParameters.globalSecondaryIndexes.1.member.indexName' failed \
+                     to satisfy constraint: Member must satisfy regular expression pattern: \
+                     [a-zA-Z0-9_.-]+"
+                )
+            );
+        }
+        // A sentence that is not model form keeps a request string as it is.
+        let mut undefined = on_demand("ok-table", serde_json::json!(null));
+        undefined["KeySchema"] = serde_json::json!([
+            { "AttributeName": "k detected: Value 'v' at 'w", "KeyType": "HASH" }
+        ]);
+        let tcp = serde_json::from_value(undefined.clone()).expect("parameters");
+        let input = super::super::create_table_input_from_params(&tcp);
+        match validate_create_table(&input, &LimitsConfig::default()) {
+            Err(DynamoDbError::ValidationException(m)) => assert_eq!(refusal(undefined), m),
+            other => panic!("expected ValidationException, got {other:?}"),
+        }
         let mut three_keys = on_demand("ok-table", serde_json::json!(null));
         three_keys["AttributeDefinitions"] = serde_json::json!([
             { "AttributeName": "pk", "AttributeType": "S" },
             { "AttributeName": "b", "AttributeType": "S" },
-            { "AttributeName": "x' at 'y", "AttributeType": "S" }
+            { "AttributeName": "x' at 'y' failed to satisfy constraint: z", "AttributeType": "S" }
         ]);
         three_keys["KeySchema"] = serde_json::json!([
             { "AttributeName": "pk", "KeyType": "HASH" },
             { "AttributeName": "b", "KeyType": "RANGE" },
-            { "AttributeName": "x' at 'y", "KeyType": "RANGE" }
+            { "AttributeName": "x' at 'y' failed to satisfy constraint: z", "KeyType": "RANGE" }
         ]);
         let m = refusal(three_keys);
-        assert!(m.contains("attributeName=x' at 'y,"), "{m}");
+        assert!(
+            m.contains("attributeName=x' at 'y' failed to satisfy constraint: z,"),
+            "{m}"
+        );
         assert!(
             m.ends_with(
                 "' at 'keySchema' failed to satisfy constraint: Member must have length \

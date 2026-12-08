@@ -3,10 +3,10 @@
 """ImportTable refuses `TableCreationParameters` that CreateTable would refuse.
 
 The service checks the parameters before it reads the source and creates
-nothing. Each expected answer was measured in us-east-1 on 2026-12-04 with an
-`S3BucketSource` naming a bucket that does not exist, each request twice with
-the same answer. Here the source is a one-item file, which the import must not
-reach.
+nothing. Each expected answer was measured in us-east-1 on 2026-12-04 or
+2026-12-08 with an `S3BucketSource` naming a bucket that does not exist, each
+request twice with the same answer. Here the source is a one-item file, which
+the import must not reach.
 """
 
 from __future__ import annotations
@@ -54,6 +54,8 @@ MEASURED = [
     ("name-of-2", "ab", {}, LENGTH),
     ("empty-name", "", {}, LENGTH),
     ("name-of-256", "a" * 256, {}, LENGTH),
+    # The length counts UTF-16 code units: 128 U+1F600 are 256 of them.
+    ("name-of-128-emoji", "\U0001F600" * 128, {}, LENGTH),
     # The table name check before authorization answers this on main too.
     (
         "name-with-a-space",
@@ -96,6 +98,58 @@ MEASURED = [
         "[a-zA-Z0-9_.-]+",
     ),
     (
+        "index-name-holding-a-clause",
+        None,
+        {"AttributeDefinitions": G_DEFS,
+         "GlobalSecondaryIndexes": [gsi("a' at 'b' failed to satisfy constraint: c")]},
+        "1 validation error detected: Value 'a' at 'b' failed to satisfy constraint: c' at "
+        "'tableCreationParameters.globalSecondaryIndexes.1.member.indexName' "
+        "failed to satisfy constraint: Member must satisfy regular expression pattern: "
+        "[a-zA-Z0-9_.-]+",
+    ),
+    (
+        "index-name-holding-a-table-name-clause",
+        None,
+        {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [gsi(
+            "x' at 'tableName' failed to satisfy constraint: "
+            "Member must have length greater than or equal to 3")]},
+        "1 validation error detected: Value 'x' at 'tableName' failed to satisfy constraint: "
+        "Member must have length greater than or equal to 3' at "
+        "'tableCreationParameters.globalSecondaryIndexes.1.member.indexName' "
+        "failed to satisfy constraint: Member must satisfy regular expression pattern: "
+        "[a-zA-Z0-9_.-]+",
+    ),
+    (
+        "table-read-units-0",
+        None,
+        {"BillingMode": "PROVISIONED",
+         "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 5}},
+        "1 validation error detected: Value '0' at "
+        "'tableCreationParameters.provisionedThroughput.readCapacityUnits' failed to "
+        "satisfy constraint: Member must have value greater than or equal to 1",
+    ),
+    (
+        "table-read-units-minus-3",
+        None,
+        {"BillingMode": "PROVISIONED",
+         "ProvisionedThroughput": {"ReadCapacityUnits": -3, "WriteCapacityUnits": 5}},
+        "1 validation error detected: Value '-3' at "
+        "'tableCreationParameters.provisionedThroughput.readCapacityUnits' failed to "
+        "satisfy constraint: Member must have value greater than or equal to 1",
+    ),
+    (
+        "index-read-units-minus-3",
+        None,
+        {"AttributeDefinitions": G_DEFS, "BillingMode": "PROVISIONED",
+         "ProvisionedThroughput": THROUGHPUT,
+         "GlobalSecondaryIndexes": [gsi(ProvisionedThroughput={"ReadCapacityUnits": -3,
+                                                               "WriteCapacityUnits": 5})]},
+        "1 validation error detected: Value '-3' at "
+        "'tableCreationParameters.globalSecondaryIndexes.1.member.provisionedThroughput."
+        "readCapacityUnits' failed to satisfy constraint: Member must have value greater "
+        "than or equal to 1",
+    ),
+    (
         "duplicate-index-name",
         None,
         {"AttributeDefinitions": G_DEFS, "GlobalSecondaryIndexes": [gsi(), gsi()]},
@@ -128,19 +182,8 @@ MEASURED = [
 # CreateTable words these refusals differently from the service, and
 # ImportTable gives CreateTable's answer, so the two are compared.
 REFUSED = [
-    ("table-read-units-0", {"BillingMode": "PROVISIONED",
-                            "ProvisionedThroughput": {"ReadCapacityUnits": 0,
-                                                      "WriteCapacityUnits": 5}}),
-    ("table-read-units-minus-3", {"BillingMode": "PROVISIONED",
-                                  "ProvisionedThroughput": {"ReadCapacityUnits": -3,
-                                                            "WriteCapacityUnits": 5}}),
     ("provisioned-without-throughput", {"BillingMode": "PROVISIONED"}),
     ("no-billing-mode-without-throughput", {"BillingMode": None}),
-    ("index-read-units-minus-3", {
-        "AttributeDefinitions": G_DEFS, "BillingMode": "PROVISIONED",
-        "ProvisionedThroughput": THROUGHPUT,
-        "GlobalSecondaryIndexes": [gsi(ProvisionedThroughput={"ReadCapacityUnits": -3,
-                                                              "WriteCapacityUnits": 5})]}),
     ("unused-attribute-definition", {"AttributeDefinitions": G_DEFS}),
     ("two-hash-keys", {"AttributeDefinitions": G_DEFS,
                        "KeySchema": PK_HASH + [{"AttributeName": "g", "KeyType": "HASH"}]}),
@@ -197,6 +240,21 @@ def test_import_refuses_with_create_tables_wording(dynamodb_client, members):
     import_answer = refusal(parameters(name, **members))
     assert import_answer.startswith("ValidationException: ")
     assert import_answer == answer("CreateTable", parameters(name, **members))
+    assert_no_table(dynamodb_client, name)
+
+
+def test_a_name_of_three_code_units_and_two_characters_gets_the_model_clauses(dynamodb_client):
+    """U+1F600 and `a` are 3 UTF-16 code units, so the length sentence does not
+    apply, and 2 characters, so the model's length clause does. The service
+    gave the two clauses in either order across two samples."""
+    name = "\U0001F600a"
+    at = f"Value '{name}' at 'tableCreationParameters.tableName' failed to satisfy constraint: "
+    short = at + "Member must have length greater than or equal to 3"
+    pattern = at + "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    assert refusal(parameters(name)) in {
+        f"ValidationException: 2 validation errors detected: {a}; {b} (HTTP 400)"
+        for a, b in ((short, pattern), (pattern, short))
+    }
     assert_no_table(dynamodb_client, name)
 
 

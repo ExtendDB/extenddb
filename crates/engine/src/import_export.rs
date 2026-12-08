@@ -74,6 +74,7 @@ pub async fn handle_import_table(
 
 /// Refuse an `ImportTable` whose `TableCreationParameters.TableName` has a
 /// length outside the deployment's bounds, before the request is authorized.
+/// The length counts UTF-16 code units (measured 2026-12-08 with 128 U+1F600).
 /// DynamoDB answers a name of 0, 2 or 256 characters with its length sentence
 /// to a caller with no ImportTable permission too, and an `arn:` name inside
 /// the bounds with the authorization (measured 2026-12-04). A missing or
