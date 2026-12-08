@@ -38,7 +38,7 @@
 //! checks also come ahead of the `Select` enum and the table lookup (measured
 //! 2026-11-19 and 2026-11-23: `{"Select": "bad", "FilterExpression": "a =
 //! :undef"}` answers the undefined placeholder text). Here those checks stay
-//! in the handler, after the table lookup, beside the `Segment` pairing,
+//! in the handler, after the `Select` enum, beside the `Segment` pairing,
 //! `IndexName`, `ConsistentRead`, `Select` with `ProjectionExpression` and
 //! `ExclusiveStartKey` checks.
 //!
