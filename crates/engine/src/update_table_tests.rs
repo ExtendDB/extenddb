@@ -311,8 +311,8 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
     .unwrap();
     let mut raising_and_creating = creating("new");
     raising_and_creating.provisioned_throughput = raising.provisioned_throughput.clone();
-    let mut billing_and_creating = creating("new");
-    billing_and_creating.billing_mode = Some(BillingMode::PayPerRequest);
+    let mut on_demand_and_creating = creating("new");
+    on_demand_and_creating.billing_mode = Some(BillingMode::PayPerRequest);
     let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
     let iops = Some((
         "ResourceInUseException",
@@ -331,7 +331,7 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         (TableStatus::Updating, raising, iops),
         (TableStatus::Updating, creating("new"), index_in_use),
         (TableStatus::Updating, raising_and_creating, iops),
-        (TableStatus::Updating, billing_and_creating, iops),
+        (TableStatus::Updating, on_demand_and_creating, iops),
         (
             TableStatus::Active,
             creating("g"),
