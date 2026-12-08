@@ -149,13 +149,13 @@ impl Engine {
     /// operation that takes no parameters).
     #[must_use]
     pub async fn submit(&self, operation: &str, body_json: &str) -> String {
-        let value = match self.dispatch(operation, body_json).await {
-            Ok(body) => body,
-            Err(err) => error_document(&err),
-        };
-        serde_json::to_string(&value).unwrap_or_else(|_| {
-            String::from_utf8_lossy(extenddb_core::error::SERIALIZATION_FAILURE_BODY).into_owned()
-        })
+        match self.dispatch(operation, body_json).await {
+            Ok(body) => serde_json::to_string(&body).unwrap_or_else(|_| {
+                String::from_utf8_lossy(extenddb_core::error::SERIALIZATION_FAILURE_BODY)
+                    .into_owned()
+            }),
+            Err(err) => String::from_utf8_lossy(&error_document(&err)).into_owned(),
+        }
     }
 
     /// The response to a call whose `argument` (`"operation"` or `"body"`) is
@@ -166,9 +166,7 @@ impl Engine {
     #[must_use]
     pub fn non_string_argument(argument: &str) -> String {
         let err = DynamoDbError::ValidationException(format!("{argument} must be a string"));
-        serde_json::to_string(&error_document(&err)).unwrap_or_else(|_| {
-            String::from_utf8_lossy(extenddb_core::error::SERIALIZATION_FAILURE_BODY).into_owned()
-        })
+        String::from_utf8_lossy(&error_document(&err)).into_owned()
     }
 
     /// Apply the browser-build operation policy and the engine's pre-dispatch
@@ -338,5 +336,49 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    /// An error answer is the body the server sends: `__type` first, then
+    /// `Item` or `CancellationReasons`, then the message, and a cancellation
+    /// reason as `Code`, `Item`, `Message`. In name order, the `Message` of a
+    /// `SerializationException` would come before `__type`.
+    #[tokio::test]
+    async fn an_error_answer_writes_type_first() {
+        let engine = engine().await;
+        for (operation, body) in [
+            (
+                "CreateTable",
+                r#"{"TableName":"ErrorOrder","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"BillingMode":"PAY_PER_REQUEST"}"#,
+            ),
+            (
+                "PutItem",
+                r#"{"TableName":"ErrorOrder","Item":{"pk":{"S":"a"}}}"#,
+            ),
+        ] {
+            ok_value(&engine.submit(operation, body).await);
+        }
+        let cases = [
+            (
+                "ListTables",
+                "not json",
+                r#"{"__type":"com.amazon.coral.service#SerializationException","Message":"Start of structure or map found where not expected: expected ident at line 1 column 2"}"#,
+            ),
+            (
+                "PutItem",
+                r#"{"TableName":"ErrorOrder","Item":{"pk":{"S":"a"}},"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}"#,
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"a"}},"message":"The conditional request failed"}"#,
+            ),
+            (
+                "TransactWriteItems",
+                r#"{"TransactItems":[{"ConditionCheck":{"TableName":"ErrorOrder","Key":{"pk":{"S":"a"}},"ConditionExpression":"attribute_not_exists(pk)","ReturnValuesOnConditionCheckFailure":"ALL_OLD"}}]}"#,
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"a"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
+            ),
+        ];
+        let mut got = Vec::new();
+        for (operation, body, _) in cases {
+            got.push(engine.submit(operation, body).await);
+        }
+        let want: Vec<&str> = cases.iter().map(|(_, _, answer)| *answer).collect();
+        assert_eq!(got, want);
     }
 }

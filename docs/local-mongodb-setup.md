@@ -1,4 +1,8 @@
-# Local MongoDB Setup
+---
+description: "Set up a single-node MongoDB replica set on a development machine for building and testing ExtendDB."
+---
+
+# Local MongoDB setup (development)
 
 ## Prerequisites
 
@@ -158,7 +162,7 @@ ACCOUNT_ID=$(./target/release/extenddb manage --user admin \
 ```
 
 Then continue with `create-user`, `put-user-policy` and `create-access-key`
-as in step 3 of [Make your first request](../README.md#make-your-first-request),
+as in step 3 of [Make your first request](https://github.com/ExtendDB/extenddb/blob/main/README.md#make-your-first-request),
 and configure the AWS CLI as in its step 4.
 
 ## Config Mapping
@@ -186,7 +190,7 @@ export EXTENDDB__STORAGE__MONGODB__CONNECTION_STRING="mongodb://localhost:27017/
 ## Verifying the Connection
 
 Run these after steps 3 and 4 of
-[Make your first request](../README.md#make-your-first-request), which give
+[Make your first request](https://github.com/ExtendDB/extenddb/blob/main/README.md#make-your-first-request), which give
 the AWS CLI an ExtendDB key and the certificate:
 
 ```bash
@@ -224,7 +228,7 @@ brew services stop mongodb-community@7.0
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

@@ -21,7 +21,7 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::BackupSummary;
-use extenddb_core::validation::table_name_length::table_name_bounds;
+pub(crate) use extenddb_core::validation::table_name_length::table_name_bounds;
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::TimeBounds;
 use extenddb_storage::error::StorageError;
@@ -530,8 +530,11 @@ pub(crate) fn storage_err_to_dynamo(e: StorageError) -> DynamoDbError {
     }
 }
 
-mod pitr;
+// The restore in `crate::backup` reads its `TargetTableName` with
+// `pitr::table_name_member` and `pitr::check_restore_table_name`.
+pub(crate) mod pitr;
 
+pub use pitr::check_restore_table_name;
 pub use pitr::refuse_before_authorization as refuse_point_in_time_recovery;
 pub(crate) use pitr::{
     handle_describe_continuous_backups, handle_restore_table_to_point_in_time,

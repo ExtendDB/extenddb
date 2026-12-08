@@ -2611,7 +2611,7 @@
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str"
@@ -2620,7 +2620,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -4836,7 +4836,7 @@
       ]
     },
     {
-      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "GetShardIterator",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str",
@@ -4847,12 +4847,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
@@ -4861,7 +4861,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -6172,7 +6172,7 @@
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
         "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy1lYXN0LTE6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0="
@@ -6181,12 +6181,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Strm"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
         "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8fG5vdC1hbi1hcm4="
@@ -6195,7 +6195,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: not-an-arn"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
