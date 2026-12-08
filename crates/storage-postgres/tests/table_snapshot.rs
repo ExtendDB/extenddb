@@ -1863,6 +1863,55 @@ async fn concurrent_delete_tables_do_not_exhaust_the_pool(shared: bool) {
 }
 on_both_layouts!(concurrent_delete_tables_do_not_exhaust_the_pool);
 
+/// Twenty concurrent `UpdateTable`s, each adding a global secondary index to
+/// its own table, on an eight-connection engine all succeed within 5 s. Each
+/// holds one catalog connection while it creates the index's data table; on
+/// one shared pool that work must run on the same connection, or `pool_size`
+/// updates hold every connection, each waiting for a second, until the
+/// acquire timeout.
+async fn concurrent_gsi_adds_do_not_exhaust_the_pool(shared: bool) {
+    let s = scratch_with(shared).await;
+    let tables: Vec<String> = (0..20).map(|i| format!("gsi{i:02}")).collect();
+    for table in &tables {
+        create_active(&s, plain_input(table)).await;
+    }
+    let add_gsi = |table: &str| -> extenddb_core::types::UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": table,
+            "AttributeDefinitions": [{"AttributeName": "k", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "by_k",
+                "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }))
+        .expect("update input")
+    };
+    let started = std::time::Instant::now();
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        futures::future::join_all(
+            tables
+                .iter()
+                .map(|t| s.engine.update_table(ACCOUNT, add_gsi(t))),
+        ),
+    )
+    .await
+    .expect("twenty concurrent GSI adds finish within 5 s");
+    eprintln!("twenty GSI adds took {:?}", started.elapsed());
+    let failed: Vec<String> = tables
+        .iter()
+        .zip(results)
+        .filter_map(|(t, r)| r.err().map(|e| format!("{t}: {e}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of 20 GSI adds failed: {failed:?}",
+        failed.len()
+    );
+}
+on_both_layouts!(concurrent_gsi_adds_do_not_exhaust_the_pool);
+
 /// An open held at `AfterDefinition` while nine `DeleteTable`s of the same
 /// table are issued, then resumed: the open and every delete return, none
 /// waiting out the pool's acquire timeout. On the separate layout the

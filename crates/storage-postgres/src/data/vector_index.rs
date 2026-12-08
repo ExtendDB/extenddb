@@ -897,7 +897,7 @@ async fn sweep_orphan_holds(
 /// Inserted BEFORE the catalog's CREATING row commits, so no writer can enqueue
 /// against an index the queue does not yet know to hold.
 pub(crate) async fn take_hold(
-    data: &sqlx::PgPool,
+    data: impl sqlx::PgExecutor<'_>,
     table_id: &str,
     index_id: &str,
 ) -> Result<(), StorageError> {
