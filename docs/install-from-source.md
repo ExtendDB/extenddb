@@ -350,8 +350,8 @@ What `init` prints, abridged (the full output also names the certificate files i
     Applied migration 13 escape_control_chars in extenddb
 --- Generating AES-256-GCM encryption key...
     Encryption key stored.
---- Creating default account '123190565100'...
-    Account ID: 123190565100
+--- Creating default account '123456789012'...
+    Account ID: 123456789012
 --- Creating admin user 'admin'...
 --- Recording data database connection in catalog...
 
@@ -494,7 +494,7 @@ export EXTENDDB_PASSWORD='<admin password>'
 ```json
 [
   {
-    "account_id": "123190565100",
+    "account_id": "123456789012",
     "account_name": "default",
     "created_at": "2026-11-25T11:49:45.772244Z"
   }
