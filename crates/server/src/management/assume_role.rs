@@ -863,11 +863,13 @@ pub(crate) fn validate_trust_policy(trust_policy: &Value) -> Result<(), String> 
     // boolean is read as its text and rejected the same way. Each operator
     // entry is read on its own, because this check accepts operators the
     // evaluator does not parse, and IAM checks the Arn values beside them.
+    // The entries are read in name order, so a block with two faults reports
+    // the same one on every build.
     for stmt in &statements {
         let Some(block) = stmt.get("Condition").and_then(Value::as_object) else {
             continue;
         };
-        for (op, keys) in block {
+        for (op, keys) in by_name(block) {
             let entry = Value::Object(serde_json::Map::from_iter([(op.clone(), keys.clone())]));
             if let Ok(conds) = trust_conditions(&entry)
                 && let Some((key, value)) = invalid_trust_arn_value(&conds)
@@ -1821,6 +1823,30 @@ mod tests {
                     "{value}: {first} before {second}"
                 );
             }
+        }
+    }
+
+    /// Of two Arn condition values without the six fields of an ARN, the one
+    /// reported is under the operator whose name sorts first, in either order
+    /// of the document (#780).
+    #[test]
+    fn validate_reports_the_first_bad_arn_value_in_name_order() {
+        for condition in [
+            r#"{"ArnEquals":{"aws:PrincipalArn":"bad-a"},"ArnLike":{"aws:SourceArn":"bad-b"}}"#,
+            r#"{"ArnLike":{"aws:SourceArn":"bad-b"},"ArnEquals":{"aws:PrincipalArn":"bad-a"}}"#,
+        ] {
+            let doc: Value = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
+                "Principal":{{"AWS":"{CALLER}"}},"Action":"sts:AssumeRole",
+                "Condition":{condition}}}]}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                validate_trust_policy(&doc).unwrap_err(),
+                "Arn condition on aws:PrincipalArn holds \"bad-a\", which does not have \
+                 the six fields of an ARN",
+                "{condition}"
+            );
         }
     }
 
