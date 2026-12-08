@@ -19,12 +19,23 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# A push to main by the merge queue (github-merge-queue[bot]) lands the merge
+# group commit this workflow passed: the queue merges a group only after its
+# required checks succeed. On that push the jobs that only run tests are
+# skipped (their `if:` holds the condition), and so is the summary job that
+# checks their results. The jobs that build into target/ under
+# Swatinem/rust-cache still run, because a push to main is the only run that
+# saves the caches the other runs restore. run-rust-integration and
+# run-rust-integration-sqlite build only tests/rust, whose target/ rust-cache
+# does not save, so they are skipped too. A person's push to main, or a
+# person's re-run of the queue's push run, runs every job.
+
 jobs:
   # One release build per feature set. The jobs below download the binary
   # instead of each compiling the same one, so the cargo flags and features of
   # a test job live in the build job it needs.
   build-postgres:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -52,7 +63,7 @@ jobs:
           overwrite: true
 
   build-sqlite:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -80,13 +91,22 @@ jobs:
           overwrite: true
 
   run-integration:
-    # Dedicated ExtendDB runner group (4 vCPU / 16 GB, capped at 20 concurrent),
-    # pinned to Ubuntu 24.04. ubuntu-latest is an Amazon-wide pool of 1,000
-    # concurrent jobs shared first-come first-served across every org; our jobs
-    # sat queued 10–90 minutes behind other teams' load (2026-09-29/30). Pinned
-    # rather than "latest" because ubuntu-latest migrates to 26.04 in Oct–Nov
-    # 2026 and this compiles Rust; move to 26 deliberately.
-    runs-on: extenddb_ubuntu-2404_4-core
+    # Pull request jobs run on GitHub's standard ubuntu-24.04 runner (4 vCPU,
+    # 16 GB RAM, and a 145 GB root file system when measured on 2026-12-08).
+    # Merge group, push, scheduled and manual runs use the ExtendDB runner
+    # group extenddb_ubuntu-2404_4-core (4 vCPU, 16 GB RAM, 150 GB SSD). #379
+    # moved every job to the group because jobs on the shared hosted pool
+    # waited 10 to 90 minutes to start (2026-09-29/30). The merge queue's
+    # check timeout was 30 minutes then, and it expired before those jobs
+    # started. Merge group jobs stay on the group so that they do not wait for
+    # the hosted pool. The PR_RUNNER configuration variable replaces
+    # ubuntu-24.04 for pull requests from branches of this repository: set it
+    # to extenddb_ubuntu-2404_4-core to put them back on the group. The
+    # expression reads PR_RUNNER only when the head repository is this one,
+    # so it gives ubuntu-24.04 to pull requests from forks. The pull request
+    # label is ubuntu-24.04 because ubuntu-latest moves to 26.04 and this job
+    # compiles Rust. Move to 26 deliberately.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # On main's 25 Integration push runs of 18 to 25 Nov 2026, the 74
     # successful shard jobs took 20.0 to 27.9 minutes. 7.3 to 9.1 minutes of
     # each went to the backup store and job suites, which
@@ -95,6 +115,7 @@ jobs:
     # wire tests on #411's) and leaves room for a slow runner.
     timeout-minutes: 70
     needs: build-postgres
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     # Three shards by test file (devtools/test-shards); the integration job
     # checks that together they collected every test of the whole suite.
     strategy:
@@ -279,13 +300,14 @@ jobs:
   # --shard so does its CLI lifecycle list. run-integration-sqlite-s3 runs
   # the two files on the SQLite build.
   run-integration-backup:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # On main's 25 Integration push runs of 18 to 25 Nov 2026, the suites
     # took 7.3 to 9.1 minutes on each PostgreSQL shard. The steps before them
     # took 61 s in this job on run 42691010109. 25 leaves room for a slow
     # runner.
     timeout-minutes: 25
     needs: build-postgres
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     services:
       postgres:
         # The shards' image, so the suites' servers run against the same
@@ -348,7 +370,7 @@ jobs:
         run: cat moto.log || true
 
   run-integration-sqlite:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # On main's 25 Integration push runs of 18 to 25 Nov 2026, the 75 shard
     # jobs took 20.6 to 29.3 minutes. 5.9 to 7.5 minutes of each went to the
     # backup store and job suites run by name, and run-tests ran the store
@@ -358,6 +380,7 @@ jobs:
     # on #411's) and leaves room for a slow runner.
     timeout-minutes: 60
     needs: build-sqlite
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     strategy:
       fail-fast: false
       matrix:
@@ -497,9 +520,10 @@ jobs:
   # shards run neither file, so this job is where the SQLite build runs
   # them. The PostgreSQL build runs them in run-integration-backup.
   run-integration-sqlite-s3:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs: build-sqlite
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
@@ -607,7 +631,7 @@ jobs:
     # transaction authorization regression reached main: the build compiled, so
     # a feature-matrix check passed, while nothing ever issued a request against
     # a dev-mode server. This job starts one and exercises the data plane.
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -660,12 +684,13 @@ jobs:
         run: python3 -m pytest tests/test_dev_mode_authorization.py -v
 
   run-rust-integration:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # The job took 33 min 21 s on #740's merge queue run and 29 min 39 s on
     # #411's CI, before #740. A run with both should take about 36 min; 50
     # leaves room for a slow runner.
     timeout-minutes: 50
     needs: build-postgres
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -765,7 +790,7 @@ jobs:
   # need only the database, not a running server, so they run beside
   # run-rust-integration instead of after it.
   run-postgres-storage-tests:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     # For both test steps below.
     env:
@@ -840,7 +865,7 @@ jobs:
   # EXTENDDB_EXPECT_VECTORS flips to "1". Without this job the refusal surface
   # would stop being tested at exactly that point.
   run-rust-integration-postgres-novector:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs: build-postgres
     services:
@@ -936,9 +961,10 @@ jobs:
         if: failure()
         run: sudo journalctl -t extenddb --no-pager -n 500 || true
   run-rust-integration-sqlite:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs: build-sqlite
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -1020,7 +1046,7 @@ jobs:
         run: sudo journalctl -t extenddb --no-pager -n 500 || true
 
   integration:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs:
       [
@@ -1034,7 +1060,8 @@ jobs:
         run-rust-integration-postgres-novector,
         run-rust-integration-sqlite,
       ]
-    if: always()
+    # Every job must be in `needs`: merge-group-fail-fast.yml cancels on any failure.
+    if: always() && (github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]')
     steps:
       - run: |
           if [ "${{ needs.run-integration.result }}" != "success" ] || \

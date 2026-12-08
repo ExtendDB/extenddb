@@ -16,7 +16,7 @@ pub(super) fn validate_table_creation_parameters(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    crate::backup_requests::check_length_first_table_name(
+    crate::backup_requests::check_restore_table_name(
         &input.table_name,
         "tableCreationParameters.tableName",
         (limits.min_table_name_length, limits.max_table_name_length),
