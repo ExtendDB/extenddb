@@ -92,12 +92,19 @@ class TestTagging:
 
     def test_nul_tag_on_nonexistent_resource(self, table_factory, dynamodb_client):
         """A U+0000 in a tag is refused before the table ARN's region check
-        and before the table is looked up."""
+        and before the table is looked up, also on a stream ARN in this
+        region."""
         name = table_factory()
         arn = self._get_table_arn(dynamodb_client, name)
         region = arn.split(":")[3]
         other_region = "us-west-2" if region != "us-west-2" else "us-east-1"
-        for fake_arn in (arn + "zz", arn.replace(f":{region}:", f":{other_region}:")):
+        label = "/stream/2026-01-01T00:00:00.000"
+        for fake_arn in (
+            arn + "zz",
+            arn.replace(f":{region}:", f":{other_region}:"),
+            arn + label,
+            arn + "zz" + label,
+        ):
             self._assert_nul_tags_refused(dynamodb_client, fake_arn)
 
         # A stream ARN in another region is refused before the tags.
