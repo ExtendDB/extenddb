@@ -543,7 +543,7 @@ aws dynamodb create-table \
     --billing-mode PAY_PER_REQUEST
 ```
 
-The table is created in the `CREATING` state and becomes `ACTIVE` after the control-plane delay (0.25 s by default; the service takes several seconds). Wait for it before writing:
+The table is created in the `CREATING` state. The server looks for tables past their control-plane delay (0.25 s by default) once a second, or every 0.25 s on MongoDB. The table becomes `ACTIVE` within about 1 s. The service takes several seconds. Wait for the table before writing:
 
 ```bash
 aws dynamodb wait table-exists --table-name MyTable

@@ -55,7 +55,7 @@ aws dynamodb list-tables
 
 ## 3. Create a table and write to it
 
-Tables are created in the `CREATING` state and become `ACTIVE` after the control-plane delay (0.25 s by default; the service takes several seconds), so wait for the table before writing.
+Tables are created in the `CREATING` state. The server looks once a second for tables past their control-plane delay (0.25 s by default). A new table becomes `ACTIVE` about 1 s after the request. The service takes several seconds. Wait for the table before writing.
 
 ```bash
 aws dynamodb create-table \
