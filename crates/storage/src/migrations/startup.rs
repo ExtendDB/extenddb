@@ -157,6 +157,11 @@ fn served_ahead(status: &CatalogStatus) -> Prepared {
 }
 
 /// The run under the lock, with a line every heartbeat while it goes on.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "its only caller is `prepare_to_serve`, which `extenddb serve` runs before it binds \
+              its port; the wasm build runs no `serve`"
+)]
 async fn apply(
     migrations: &dyn CatalogMigrations,
     target: &Target,
