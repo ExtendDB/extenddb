@@ -322,8 +322,11 @@ async fn disable_closes_every_shard_and_re_enable_creates_a_new_stream() {
 /// that reads the stream as disabled. Of an enable and a disable, the enable
 /// is refused by `stream_change` when it reads the stream as enabled, and
 /// the disable applies; when the disable commits before the enable reads the
-/// table, both apply in that order (#1192). The table ends with one enabled
-/// stream of four open shards at most and every other shard closed.
+/// table, both apply in that order (#1192). Both applying is a known
+/// divergence from DynamoDB, which applies one change and answers the other
+/// with an error; #1091 tracks it. A stream change sets no UPDATING state
+/// that refuses a second stream change. Each round ends with at most one
+/// enabled stream, of exactly four open shards, and every other shard closed.
 #[tokio::test]
 async fn overlapping_stream_changes_apply_in_one_order() {
     if crate::helpers::skip_without_cassandra() {
@@ -415,7 +418,9 @@ async fn overlapping_stream_changes_apply_in_one_order() {
                 assert!(!stream_enabled(&table), "round {round}: {table:?}");
             }
             // The disable, then the enable: the old stream is closed and the
-            // enable started one new stream.
+            // enable started one new stream. DynamoDB never answers this way
+            // (known divergence, tracked by #1091); this arm stays until a
+            // fix for #1091 merges.
             (Some(_), 2) => {
                 assert!(
                     stream_enabled(&table),
@@ -436,9 +441,20 @@ async fn overlapping_stream_changes_apply_in_one_order() {
                 );
                 let old_arn = before.latest_stream_arn.as_deref().unwrap();
                 let old = describe_stream(&engine, &account, old_arn).await;
+                // `stream_status` reports DISABLED for any label that is not
+                // the table's current one, so the shards are checked too.
                 assert!(
-                    !matches!(old.stream_status, StreamStatus::Enabled),
-                    "round {round}: the disable closed the old stream: {old:?}"
+                    matches!(
+                        old.stream_status,
+                        StreamStatus::Disabling | StreamStatus::Disabled
+                    ),
+                    "round {round}: the old stream is disabled: {old:?}"
+                );
+                assert!(
+                    old.shards
+                        .iter()
+                        .all(|x| x.sequence_number_range.ending_sequence_number.is_some()),
+                    "round {round}: the disable closed every shard of the old stream: {old:?}"
                 );
             }
             _ => panic!("round {round}: {ok} changes applied: {ra:?} {rb:?}"),
@@ -469,11 +485,7 @@ async fn overlapping_stream_changes_apply_in_one_order() {
                 assert_eq!(open, 0, "a disabled stream has every shard closed");
             }
         }
-        let spec_enabled = table
-            .stream_specification
-            .as_ref()
-            .is_some_and(|s| s.stream_enabled);
-        assert_eq!(enabled, usize::from(spec_enabled));
+        assert_eq!(enabled, usize::from(stream_enabled(&table)));
         // Back to enabled for the next round.
         let _ = engine.update_table(&account, input(enable.clone())).await;
         activate(&engine).await;
