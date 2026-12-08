@@ -101,13 +101,14 @@ fn bind_key<'q, O>(
     }
 }
 
-/// Bind `pk`, the optional `sk`, and then `item_data` as the last parameter.
+/// The statement `sql` with `pk`, the optional `sk`, and then `item_data`
+/// bound as the last parameter.
 fn bind_key_and_item<'q>(
-    query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    sql: &str,
     key: &'q RowKey,
     item_json: &'q serde_json::Value,
 ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    let query = query.bind(key.pk_text.as_str());
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(key.pk_text.as_str());
     let query = match &key.sk {
         Some(SortKeyValue::S(s)) => query.bind(s),
         Some(SortKeyValue::N(n)) => query.bind(n),
@@ -276,14 +277,10 @@ impl PostgresEngine {
                     Err(e) => return Err(e),
                 }
                 // Row exists, condition passed: update in place.
-                bind_key_and_item(
-                    sqlx::query(sqlx::AssertSqlSafe(plan.update_sql.as_str())),
-                    &key,
-                    &item_json,
-                )
-                .execute(&mut **tx)
-                .await
-                .map_err(db_error)?;
+                bind_key_and_item(&plan.update_sql, &key, &item_json)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_error)?;
                 break;
             }
             // No existing item: the condition checks against an empty item.
@@ -295,14 +292,10 @@ impl PostgresEngine {
                 }
                 Err(e) => return Err(e),
             }
-            let result = bind_key_and_item(
-                sqlx::query(sqlx::AssertSqlSafe(plan.insert_sql.as_str())),
-                &key,
-                &item_json,
-            )
-            .execute(&mut **tx)
-            .await
-            .map_err(db_error)?;
+            let result = bind_key_and_item(&plan.insert_sql, &key, &item_json)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
             if result.rows_affected() == 1 {
                 break;
             }
@@ -440,14 +433,10 @@ impl PostgresEngine {
             ),
         };
         super::gsi_build::pause_before_autocommit_statement().await;
-        bind_key_and_item(
-            sqlx::query(sqlx::AssertSqlSafe(upsert_sql)),
-            &key,
-            &item_json,
-        )
-        .execute(&self.data_pool)
-        .await
-        .map_err(db_error)?;
+        bind_key_and_item(&upsert_sql, &key, &item_json)
+            .execute(&self.data_pool)
+            .await
+            .map_err(db_error)?;
         self.fix_up_autocommit(plan.stamp, key_info, item).await;
         Ok(None)
     }
