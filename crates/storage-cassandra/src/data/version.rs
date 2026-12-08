@@ -88,16 +88,22 @@ fn version_exhausted() -> StorageError {
     StorageError::Internal("the item's version has reached the largest bigint".to_owned())
 }
 
+/// Whether a warning last logged at the time `last` holds may be logged again
+/// at `now`, in microseconds: at most once a minute, by one of the callers
+/// that race. A `last` that starts at `i64::MIN` lets the first call log.
+pub(crate) fn once_a_minute(last: &AtomicI64, now: i64) -> bool {
+    let seen = last.load(Ordering::Relaxed);
+    now.saturating_sub(seen) >= 60_000_000
+        && last
+            .compare_exchange(seen, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
 /// Log that a row's version is ahead of this host's clock, at most once a
 /// minute.
 fn warn_version_ahead(next: i64, now: i64) {
     static LAST_WARNED: AtomicI64 = AtomicI64::new(i64::MIN);
-    let last = LAST_WARNED.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 60_000_000
-        || LAST_WARNED
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    if !once_a_minute(&LAST_WARNED, now) {
         return;
     }
     tracing::warn!(

@@ -145,9 +145,13 @@ impl ClaimedRowTimes {
             && item >= claim
         {
             let wait = item - claim + 1_000;
-            if wait > super::version::AHEAD_WARNING_MICROS {
+            static LAST_WARNED: std::sync::atomic::AtomicI64 =
+                std::sync::atomic::AtomicI64::new(i64::MIN);
+            if wait > super::version::AHEAD_WARNING_MICROS
+                && super::version::once_a_minute(&LAST_WARNED, super::version::now_micros())
+            {
                 tracing::warn!(
-                    ahead_micros = wait,
+                    ahead_micros = item - claim,
                     "a claimed delete's tombstones are more than 1 s ahead of its claim's ballot; \
                      it releases the claim after 1 s, and a transaction that follows can stay hidden"
                 );
