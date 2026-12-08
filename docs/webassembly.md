@@ -167,11 +167,10 @@ that names the build:
   `ExecuteTransaction`): "… the PartiQL surface is not part of the browser build."
   This build refuses them by name, before it parses the body, so every body
   gets the refusal: a body that does not parse, which a server answers with
-  `SerializationException` "Start of structure or map found where not
-  expected: …", and a body that parses and that the handler would refuse,
-  such as an `ExecuteStatement` with no `Statement` (on a server, "1 validation
-  error detected: Value null at 'statement' failed to satisfy constraint:
-  Member must not be null").
+  `SerializationException` with no message, and a body that parses and that
+  the handler would refuse, such as an `ExecuteStatement` with no `Statement`
+  (on a server, "1 validation error detected: Value null at 'statement' failed
+  to satisfy constraint: Member must not be null").
 - `DescribeEndpoints`: "… it is called in-process and has no network endpoint
   to report." It is refused by name too, so a body that does not parse gets the
   refusal, where a server answers `SerializationException`.
@@ -225,13 +224,16 @@ step does not see.
 Before the HTTP server passes a request to the engine, its request handler
 (`handle_request` in `crates/server/src/handler.rs`) and its authorization
 (`authorize_request` in `crates/server/src/request_helpers.rs`) check it. Both
-builds run the checks the engine owns, `parse_request` and
-`ParsedRequest::admit` in `crates/engine/src/pre_dispatch.rs`, except on the
-operations this build refuses by name before them, whatever the body (see
-"What it refuses"). This build makes none of the
-server's other checks: it passes the request to the engine's handler for the
-operation, so where a check below refuses a request, this build answers what
-the handler answers, and the two answers can differ.
+builds run the checks the engine owns in `crates/engine/src/pre_dispatch.rs`,
+the operation name check `check_operation` and `ParsedRequest::admit`, except
+on the operations this build refuses by name before them, whatever the body
+(see "What it refuses"). Between the two, this build parses the body with the
+engine's `parse_request`, and the server with its own parser
+(`crates/server/src/request_parse.rs`), so the two builds can answer a body
+differently; the table below does not list those answers. This build makes
+none of the server's other checks: it passes the request to the engine's
+handler for the operation, so where a check below refuses a request, this
+build answers what the handler answers, and the two answers can differ.
 
 The server makes the checks in the table for every caller, in developer mode
 too, except the IAM decision of **signature**, which it makes only outside
@@ -259,7 +261,7 @@ PostgreSQL backend registers again with its catalog, or the
 `AccessDeniedException` "User: is not authorized to perform this operation" it
 gives a request that passes its signature check and `admit` when its state has
 no catalog store, which `extenddb serve` never builds. The server's name checks
-of a `RestoreTableToPointInTime` never run: `parse_request` refuses one whose
+of a `RestoreTableToPointInTime` never run: the body parse refuses one whose
 body does not parse, the server's authentication one it does not accept, and
 `admit` every other one, first (this build authenticates nothing, so here
 `admit` refuses every one whose body parses). Nor do its **table names**,
@@ -348,7 +350,7 @@ someone edits it.
 | | the same, as the `ResourceArn` of `TagResource`, `UntagResource` and `ListTagsOfResource` | `ValidationException` "Invalid StreamArn" | for U+0000 in the label, the tag handler's answer for that ARN: `TagResource` and `UntagResource` answer `{}` and change its tags, and `ListTagsOfResource` lists them; for a table segment outside the pattern, `ResourceNotFoundException` "Requested resource not found: ResourceArn: &lt;arn&gt; not found" |
 | | a table ARN whose table segment is outside the pattern, as the `ResourceArn` of the same three operations | `ValidationException` "Invalid TableArn: Invalid ResourceArn provided as input &lt;arn&gt;" | `ResourceNotFoundException` "Requested resource not found: ResourceArn: &lt;arn&gt; not found" |
 | | a table ARN whose table segment is outside the pattern, as the `TableArn` of `ExportTableToPointInTime` | `ValidationException` "Invalid TableArn: Invalid Table ARN" | `ValidationException` "Export is disabled. Configure [export] paths in extenddb.toml to enable." |
-| **StreamArn kind** | a `StreamArn` of `DescribeStream` and `GetShardIterator` that is not a stream ARN (a table, index or backup ARN, `not-an-arn`) | `ValidationException` "Invalid StreamArn" | `ValidationException` "Invalid stream ARN format: &lt;value&gt;" |
+| **StreamArn kind** | a `StreamArn` of `DescribeStream` and `GetShardIterator` that is not a stream ARN (a table, index or backup ARN, `not-an-arn`) | `ValidationException` "Invalid StreamArn" | the same answer, from the handler |
 | | a stream ARN with an empty partition, service or account field | `ValidationException` "Invalid StreamArn" | the stream's description; an iterator for the stream |
 | **accounts** | a table, index, stream or backup ARN in another account (an account segment that is not 12 digits, where the **table ARNs** check does not refuse it first, counts as an account the server does not hold), as a `TableName`, a `RequestItems` key, a `TransactItems` member's `TableName`, a `StreamArn`, a tag operation's `ResourceArn`, a `BackupArn` or an export `TableArn`, and on the ten control-plane operations of **table ARNs** any `TableName` ARN of five fields whose account field is not the caller's (except an `UpdateContinuousBackups` that enables point-in-time recovery, which `admit` refuses first); on `GetItem`, `Query`, `Scan`, `SearchVectors`, `UpdateTable`, `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and `TransactWriteItems` | for an account the server does not hold, `AccessDeniedException` "The caller is not authorized to access the specified resource." on `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan` and `BatchGetItem`, and "Access is denied" on the others; for an account it holds, `ValidationException` "This action is only supported by accounts that match the resource owner’s account." on `CreateTable`, `DescribeTimeToLive`, `UpdateTimeToLive`, `DescribeContinuousBackups`, `UpdateContinuousBackups`, `CreateBackup`, `ListBackups`, `DescribeBackup`, `DeleteBackup`, `RestoreTableFromBackup` and `ExportTableToPointInTime`, and `AccessDeniedException` "User: &lt;principal&gt; is not authorized to perform: dynamodb:&lt;action&gt; on resource: &lt;arn&gt; because no resource-based policy allows the dynamodb:&lt;action&gt; action" on the others, where `<principal>` is the ARN of the calling IAM user or assumed-role session, `<action>` the operation and `<arn>` the ARN as sent, except: for a `Query`, `Scan` or `SearchVectors` with an `IndexName` that is a non-empty string, `<arn>` is its `TableName` followed by `/index/` and the `IndexName`; for a `BatchGetItem` or `BatchWriteItem`, `<arn>` is the first `RequestItems` key in the order given above the table; for a `TransactGetItems`, `<action>` is `GetItem` and `<arn>` the `TableName` of the first `TransactItems` member whose `Get` has a `TableName` that is a string; and for a `TransactWriteItems`, `<action>` and `<arn>` come from the first `Put`, `Delete`, `Update` or `ConditionCheck` with a `TableName` that is a string, in the order given above the table: `PutItem`, `DeleteItem`, `UpdateItem` or `ConditionCheckItem`, and that `TableName` (so a member is passed over when it has none of the four, as `{}` has none, or when none of its four has a `TableName` that is a string); on a control-plane operation, "Access is denied" in either case for an ARN that the server's ARN parser cannot read as a table resource (`…:foo/bar`, `…:table/`, `…:table/T/x`); for a batch or transaction whose tables are in more than one account (a name that is not an ARN, the empty one included, is in the caller's), `ValidationException` "Invalid request! All tables in the request must be from a single account." | `ResourceNotFoundException` "Requested resource not found" |
 | | the same on `PutItem`, `UpdateItem`, `DeleteItem`, `CreateTable`, `DescribeTable`, `DeleteTable`, `DescribeTimeToLive` and `UpdateTimeToLive` | as above | the engine's name check, as on these operations for **table ARNs** |
@@ -365,7 +367,7 @@ someone edits it.
 | | an iterator that does not decode, beside a member the handler cannot read (`"Limit":"5"`) | `ValidationException` "Invalid ShardIterator" | `SerializationException` `invalid type: string "5", expected i64` |
 | | any other iterator that does not decode, the empty string included | `ValidationException` "Invalid ShardIterator" | the same answer |
 | | an iterator from before iterators carried their stream ARN | `ExpiredIteratorException` "Shard iterator has expired" | the same answer |
-| **GetRecords iterator scope** | an iterator whose ARN field is not a stream ARN in the server's partition, service and region and the caller's account (a table, index or backup ARN, `not-an-arn`, a stream ARN in another region) | `ValidationException` "Invalid ShardIterator" | the handler's answer: `ExpiredIteratorException` "Shard iterator has expired" when the iterator's timestamp is more than 15 minutes old; otherwise, for a stream ARN, the records of the stream with that table name and label in the caller's account (this build issues such an iterator for a respelled `StreamArn`; see **StreamArn scope**), or `ResourceNotFoundException` "Requested resource not found: Stream does not exist" when that stream or its shard does not exist, and for any other value `ValidationException` "Invalid stream ARN format: &lt;value&gt;" |
+| **GetRecords iterator scope** | an iterator whose ARN field is not a stream ARN in the server's partition, service and region and the caller's account (a table, index or backup ARN, `not-an-arn`, a stream ARN in another region) | `ValidationException` "Invalid ShardIterator" | the handler's answer: `ExpiredIteratorException` "Shard iterator has expired" when the iterator's timestamp is more than 15 minutes old; otherwise, for a stream ARN, the records of the stream with that table name and label in the caller's account (this build issues such an iterator for a respelled `StreamArn`; see **StreamArn scope**), or `ResourceNotFoundException` "Requested resource not found: Stream does not exist" when that stream or its shard does not exist, and for any other value `ValidationException` "Invalid StreamArn" |
 | **throttling** | reads and writes past a table's provisioned throughput, when `throttling_enabled` is on (it is off by default) | `ProvisionedThroughputExceededException` | the request: it never throttles |
 
 ## Building it

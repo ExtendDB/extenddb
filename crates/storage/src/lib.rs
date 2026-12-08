@@ -13,6 +13,9 @@ pub mod backup_catalog;
 pub mod backup_definition;
 pub mod bootstrapper;
 pub mod config;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod config_secret_support;
 pub mod diagnostics;
 pub mod diagnostics_store;
 pub mod error;
