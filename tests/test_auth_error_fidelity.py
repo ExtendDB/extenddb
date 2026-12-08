@@ -345,6 +345,8 @@ class TestRequestChecks:
             pytest.param("PutItem", " , ,", id="space-and-space-part"),
             pytest.param("PutItem", ",\t,", id="tab-part"),
             pytest.param("PutItem", ", ,,", id="space-part-and-empty-part"),
+            pytest.param("PutItem", ", \t", id="space-and-tab"),
+            pytest.param("PutItem", ", , \t", id="space-part-space-and-tab"),
             *[
                 pytest.param(operation, ", ,", id=f"space-part-{operation}")
                 for operation in _ITEM_BODIES
@@ -356,11 +358,12 @@ class TestRequestChecks:
         # Measured against the service on 2026-12-07 (the first three rows, on
         # the nine item operations that read the parts by position) and on
         # 2026-12-08 (the `, ,` rows, on the nine item operations, and the
-        # other five forms, each on four item operations that the record does
-        # not name): the leading parts that are empty or hold only whitespace
-        # are skipped, so the request authenticates and the missing table
-        # answers. A space after a single leading comma is refused (the
-        # item-comma-and-space row of test_authorization_part_without_equal_sign).
+        # other forms, each on four item operations that the record does not
+        # name): the leading parts that are empty or hold only whitespace are
+        # skipped, so the request authenticates and the missing table answers.
+        # After them a tab immediately before the credential is accepted, and a
+        # space there is refused (the item-comma-and-space rows of
+        # test_authorization_part_without_equal_sign).
         resp = self._post(
             _ITEM_BODIES[operation], headers={"X-Amz-Target": f"DynamoDB_20120810.{operation}"}, lead=lead
         )
@@ -551,6 +554,8 @@ class TestRequestChecks:
             ("PutItem", f"{_CRED}, garbage, {_SH}, other", "other"),
             ("PutItem", f"{_CRED_TODAY}, {_SH}, {_SIG}, garbage", "unknown-key"),
             ("PutItem", f", {_CRED_TODAY}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f",\t {_CRED_TODAY}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f", ,\t {_CRED_TODAY}, {_SH}, {_SIG}", "other"),
             ("PutItem", f"Credential, {_SH}, {_SIG}", "equal-sign"),
             ("PutItem", f"{_CRED}, SignedHeaders, {_SIG}", "equal-sign"),
             ("PutItem", f"Signature, {_SH}, {_SIG}", "equal-sign"),
@@ -560,7 +565,8 @@ class TestRequestChecks:
         ids=[
             "alone", "first", "last", "middle", "key-only", "no-key", "unknown-key",
             "item-alone", "item-second", "item-third", "item-first-and-last", "item-first", "item-second-of-four",
-            "item-last-of-four", "item-after-signature", "item-comma-and-space", "item-credential-name",
+            "item-last-of-four", "item-after-signature", "item-comma-and-space", "item-comma-tab-and-space",
+            "item-space-part-tab-and-space", "item-credential-name",
             "item-signed-headers-name", "item-signature-name-first", "item-credential-name-second",
             "item-credential-name-after-credential",
         ],
@@ -575,9 +581,11 @@ class TestRequestChecks:
         # '=' is the last of the three or starts with a parameter name, except
         # Credential after the credential. A part after the signature is part
         # of the signature. The leading parts that are empty or hold only
-        # whitespace are skipped, and a space after a single leading comma is
-        # refused. With a body that is not a valid request, DynamoDB reads the
-        # parts by key (measured 2026-12-03), which ExtendDB does not do.
+        # whitespace are skipped. After them a space immediately before the
+        # first part is refused (measured 2026-12-07 for `, ` and 2026-12-08
+        # with a tab before the space). With a body that is not a valid
+        # request, DynamoDB reads the parts by key (measured 2026-12-03), which
+        # ExtendDB does not do.
         header = f"AWS4-HMAC-SHA256 {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
         u = urlparse(self.url)
         headers = [

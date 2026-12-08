@@ -72,23 +72,20 @@ pub fn parse_authorization(
     if by_position {
         // Measured 2026-12-02, 2026-12-03, 2026-12-07 and 2026-12-08 on the
         // item operations: DynamoDB skips the leading parts that are empty or
-        // hold only whitespace, and refuses `, Credential=...`, where a space
-        // follows the one leading comma. This parse refuses a space after the
-        // last leading comma in every form, of which only the one-comma form
-        // was measured. DynamoDB refuses a part with no '=' only when a
-        // parameter is missing and the part is the last of the three or starts
-        // with a parameter name, except `Credential` after the credential. The
-        // third part is the rest of the value, so a part after the signature is
-        // part of the signature.
+        // hold only whitespace. After them, a space immediately before the
+        // first part refuses the request, and a tab there does not. DynamoDB
+        // refuses a part with no '=' only when a parameter is missing and the
+        // part is the last of the three or starts with a parameter name, except
+        // `Credential` after the credential. The third part is the rest of the
+        // value, so a part after the signature is part of the signature.
         let mut skipped = rest;
         while let Some(after) = skipped.trim_start().strip_prefix(',') {
             skipped = after;
         }
-        let rest = if skipped.starts_with(' ') {
-            rest
-        } else {
-            skipped
-        };
+        let lead = skipped
+            .strip_suffix(skipped.trim_start())
+            .unwrap_or_default();
+        let rest = if lead.ends_with(' ') { rest } else { skipped };
         let slots: Vec<&str> = rest.splitn(3, ',').map(str::trim).collect();
         let slot = |index: usize, key: &str| slots.get(index).and_then(|p| p.strip_prefix(key));
         credential = slot(0, "Credential=");
@@ -292,8 +289,20 @@ mod tests {
             (format!(" , ,{cred2}, {sh}, {sig}"), true, None),
             (format!(",\t,{cred2}, {sh}, {sig}"), true, None),
             (format!(", ,,{cred2}, {sh}, {sig}"), true, None),
+            (format!(", \t{cred2}, {sh}, {sig}"), true, None),
+            (format!(", , \t{cred2}, {sh}, {sig}"), true, None),
             (
                 format!(", {cred2}, {sh}, {sig}"),
+                true,
+                missing("Credential"),
+            ),
+            (
+                format!(",\t {cred2}, {sh}, {sig}"),
+                true,
+                missing("Credential"),
+            ),
+            (
+                format!(", ,\t {cred2}, {sh}, {sig}"),
                 true,
                 missing("Credential"),
             ),
