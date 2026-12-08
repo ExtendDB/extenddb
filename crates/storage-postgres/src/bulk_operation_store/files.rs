@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The input files of a bulk operation, one row per file in
-//! `bulk_operation_input_files` (catalog migration 13). The runner
+//! `bulk_operation_input_files` (catalog migration 14). The runner
 //! records them on the operation's first claim, a checkpoint updates the
 //! rows of the files its cursor passes, and
 //! every full read of the record attaches them. The operation row's own

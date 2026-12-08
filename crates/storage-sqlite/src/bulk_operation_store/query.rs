@@ -69,13 +69,13 @@ pub(super) fn list_bulk_operations<'a>(
         // exists without a second query.
         let rows = match &after {
             Some(cursor) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {RECORD_COLUMNS} FROM bulk_operations \
                      WHERE account_id = ? \
                        AND (start_time_ms < ? \
                             OR (start_time_ms = ? AND operation_id < ?)) \
                      ORDER BY start_time_ms DESC, operation_id DESC LIMIT ?"
-                ))
+                )))
                 .bind(&account_id)
                 .bind(cursor.start_time_ms)
                 .bind(cursor.start_time_ms)
@@ -85,11 +85,11 @@ pub(super) fn list_bulk_operations<'a>(
                 .await
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {RECORD_COLUMNS} FROM bulk_operations \
                      WHERE account_id = ? \
                      ORDER BY start_time_ms DESC, operation_id DESC LIMIT ?"
-                ))
+                )))
                 .bind(&account_id)
                 .bind(page + 1)
                 .fetch_all(&engine.pool)

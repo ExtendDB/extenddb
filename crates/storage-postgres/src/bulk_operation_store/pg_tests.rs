@@ -57,9 +57,11 @@ impl Scratch {
         engine.pool.close().await;
         engine.data_pool.close().await;
         raw.close().await;
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-            .execute(&admin)
-            .await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await;
         admin.close().await;
     }
 }
@@ -83,7 +85,7 @@ async fn scratch(test: &str) -> Option<Scratch> {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
         .execute(&admin)
         .await
         .expect("create the scratch database");
@@ -105,7 +107,7 @@ async fn scratch(test: &str) -> Option<Scratch> {
         files.sort();
         for file in files {
             let sql = std::fs::read_to_string(&file).expect("read a migration file");
-            sqlx::raw_sql(&sql)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
                 .execute(&raw)
                 .await
                 .unwrap_or_else(|e| panic!("apply {}: {e}", file.display()));

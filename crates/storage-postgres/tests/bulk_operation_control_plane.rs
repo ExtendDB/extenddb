@@ -77,9 +77,9 @@ impl Scratch {
             _permit,
         } = self;
         pool.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -101,10 +101,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
 
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -124,7 +126,7 @@ async fn scratch() -> Scratch {
         files.sort();
         for file in files {
             let sql = std::fs::read_to_string(&file).expect("read a migration file");
-            sqlx::raw_sql(&sql)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
                 .execute(&pool)
                 .await
                 .unwrap_or_else(|e| panic!("apply {}: {e}", file.display()));

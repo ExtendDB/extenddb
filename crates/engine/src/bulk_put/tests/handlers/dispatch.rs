@@ -45,9 +45,10 @@ async fn put_item_reports_the_condition_message_when_the_key_is_also_missing() {
     // condition fields resolve before the item validates, so the
     // expression message wins when a row carries both faults. This is the
     // PutItem half of that parity, driven with the same sk-less item and
-    // unparseable expression the runner unit test uses.
+    // unparseable expression the runner unit test uses. `PutItem` wraps the
+    // shared core's message in `1 validation error detected: `.
     let h = Harness::new().await;
-    let expected = resolve_condition(
+    let fault = resolve_condition(
         Some("attribute_not_exists(("),
         None,
         None,
@@ -55,12 +56,12 @@ async fn put_item_reports_the_condition_message_when_the_key_is_also_missing() {
         None,
         &LimitsConfig::default(),
     )
-    .expect_err("the condition expression is invalid")
-    .to_string();
+    .expect_err("the condition expression is invalid");
     assert!(
-        expected.starts_with("Invalid ConditionExpression"),
-        "the shared core names the condition fault: {expected}"
+        fault.to_string().starts_with("Invalid ConditionExpression"),
+        "the shared core names the condition fault: {fault}"
     );
+    let expected = crate::expression_helpers::single_item_write_prefix(fault).to_string();
     let body = json!({
         "TableName": TABLE,
         "Item": {"pk": {"S": "a"}},

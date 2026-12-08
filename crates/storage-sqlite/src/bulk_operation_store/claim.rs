@@ -99,7 +99,8 @@ pub(super) fn claim_runnable<'a>(
                 {exclude_clause}\
                 {exclude_ops_clause})"
         );
-        let mut probe_query = sqlx::query_scalar::<_, bool>(&probe).bind(now);
+        let mut probe_query =
+            sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(probe.as_str())).bind(now);
         for account in &exclude {
             probe_query = probe_query.bind(account);
         }
@@ -134,7 +135,10 @@ pub(super) fn claim_runnable<'a>(
                   ORDER BY start_time_ms, operation_id LIMIT ?) \
              RETURNING {RECORD_COLUMNS}"
         );
-        let mut query = sqlx::query(&sql).bind(&owner).bind(lease_until).bind(now);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&owner)
+            .bind(lease_until)
+            .bind(now);
         for account in &exclude {
             query = query.bind(account);
         }

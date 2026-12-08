@@ -141,6 +141,9 @@ fn auth_identity(identity: &BulkIdentity) -> AuthIdentity {
             account_id: account_id.clone(),
             user_name: user_name.clone(),
         },
+        // `authorize` evaluates a role session with the session data the
+        // operation recorded at Start, which replaces the read by access
+        // key, so the identity carries no key.
         BulkIdentity::RoleSession {
             account_id,
             role_name,
@@ -149,6 +152,7 @@ fn auth_identity(identity: &BulkIdentity) -> AuthIdentity {
             account_id: account_id.clone(),
             role_name: role_name.clone(),
             session_name: session_name.clone(),
+            access_key_id: String::new(),
         },
     }
 }
@@ -234,13 +238,14 @@ pub(crate) async fn capture_principal(
             account_id,
             role_name,
             session_name,
+            access_key_id,
         } => (
             BulkIdentity::RoleSession {
                 account_id: account_id.clone(),
                 role_name: role_name.clone(),
                 session_name: session_name.clone(),
             },
-            Some(read_session(state, account_id, role_name, session_name).await?),
+            Some(read_session(state, account_id, role_name, access_key_id).await?),
         ),
     };
     Ok(BulkPrincipal {
@@ -252,14 +257,15 @@ pub(crate) async fn capture_principal(
     })
 }
 
-/// A role session's stored data, from the store the authorization cache
-/// reads: the cache keeps the session policy parsed, and the operation
-/// records the document text.
+/// A role session's stored data, read by the access key the request was
+/// signed with from the store the authorization cache reads: the cache keeps
+/// the session policy parsed, and the operation records the document text.
+/// `account_id` and `role_name` name the session in the log.
 async fn read_session(
     state: &AppState,
     account_id: &str,
     role_name: &str,
-    session_name: &str,
+    access_key_id: &str,
 ) -> Result<SessionSnapshot, DynamoDbError> {
     let internal = || DynamoDbError::InternalServerError("Internal server error".to_owned());
     let Some(catalog) = state.catalog_store.as_ref() else {
@@ -267,10 +273,7 @@ async fn read_session(
         return Err(internal());
     };
     let store: &dyn AuthorizationStore = catalog.as_ref();
-    match store
-        .fetch_session_data(account_id, role_name, session_name)
-        .await
-    {
+    match store.fetch_session_data(access_key_id).await {
         Ok(Some(data)) => Ok(SessionSnapshot {
             policy: data.session_policy,
             tags: data.session_tags.into_iter().collect(),

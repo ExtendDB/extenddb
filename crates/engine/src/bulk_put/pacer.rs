@@ -312,6 +312,7 @@ mod tests {
             )],
             stream_specification: None,
             vector_indexes: Vec::new(),
+            creation_date_time: 0.0,
         }
     }
 

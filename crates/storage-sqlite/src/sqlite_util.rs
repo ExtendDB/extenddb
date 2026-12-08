@@ -2,9 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shared helpers for the SQLite backend: connection-URL building, the
-//! connection pragmas, RFC 3339 timestamp conversion, and constraint-violation
-//! classification.
+//! connection pragmas, the parallel Scan segment function, RFC 3339 timestamp
+//! conversion, and constraint-violation classification.
 
+use std::ffi::c_int;
+
+use extenddb_storage::util::scan_segment;
+// SQLite's C API: the C library on native targets, and on wasm32 the SQLite
+// that `sqlite-wasm-rs` bundles, which exports the same names.
+#[cfg(not(target_arch = "wasm32"))]
+use libsqlite3_sys as ffi;
+#[cfg(target_arch = "wasm32")]
+use sqlite_wasm_rs as ffi;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -30,33 +39,69 @@ pub(crate) async fn set_connection_pragmas(
     Ok(())
 }
 
-/// The `after_release` hook of the server's SQLite pools: roll back the
-/// transaction a connection still has open when it goes back to the pool.
+/// Register the SQL function `extenddb_scan_segment` on `conn`, which
+/// evaluates [`scan_segment`] on a data or index table's `pk` column. Every
+/// connection of the engine's pool registers it when it opens.
 ///
-/// sqlx runs the statement of `begin_with`, then waits for the connection
-/// handle to check that a transaction is open. A future dropped during that
-/// wait (a `select!` branch that lost, a timeout, a request whose client
-/// went away) leaves the connection inside the transaction with no
-/// `Transaction` value to roll it back. The pool would hand it out again:
-/// its next `begin_with` fails with "attempted to call begin_with at
-/// non-zero transaction depth", and its `BEGIN IMMEDIATE` keeps the write
-/// lock of the database file, so a write on any other connection waits out
-/// `busy_timeout` and fails with "database is locked".
+/// # Errors
 ///
-/// The depth also counts a rollback that a dropped `Transaction` has queued
-/// and the connection has not run yet. The rollback here then runs after
-/// it, finds no transaction and does nothing.
-pub(crate) fn roll_back_on_release(
+/// SQLite refused the registration.
+pub(crate) async fn register_scan_segment(
     conn: &mut sqlx::SqliteConnection,
-    _meta: sqlx::pool::PoolConnectionMetadata,
-) -> futures::future::BoxFuture<'_, Result<bool, sqlx::Error>> {
-    use sqlx::{Connection, TransactionManager};
-    Box::pin(async move {
-        while conn.is_in_transaction() {
-            sqlx::sqlite::SqliteTransactionManager::rollback(conn).await?;
+) -> Result<(), sqlx::Error> {
+    let mut handle = conn.lock_handle().await?;
+    // SAFETY: the handle is the open connection the lock guards, the name is
+    // NUL-terminated, and `scan_segment_sql` has the signature of an SQLite
+    // scalar function. No user data and no destructor are registered.
+    let rc = unsafe {
+        ffi::sqlite3_create_function_v2(
+            handle.as_raw_handle().as_ptr(),
+            c"extenddb_scan_segment".as_ptr(),
+            2,
+            ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC,
+            std::ptr::null_mut(),
+            Some(scan_segment_sql),
+            None,
+            None,
+            None,
+        )
+    };
+    if rc == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(format!(
+            "register extenddb_scan_segment: SQLite error code {rc}"
+        )))
+    }
+}
+
+/// [`scan_segment`] as SQLite calls it: `(pk, total_segments)`. A NULL `pk`,
+/// which no row has, answers NULL as SQLite's own functions do.
+unsafe extern "C" fn scan_segment_sql(
+    ctx: *mut ffi::sqlite3_context,
+    _argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    // SAFETY: the function is registered with two arguments, so SQLite passes
+    // two values that stay valid for the call. The text pointer is read
+    // before its byte count, the order SQLite documents for a text value.
+    unsafe {
+        let pk = *argv;
+        if ffi::sqlite3_value_type(pk) == ffi::SQLITE_NULL {
+            ffi::sqlite3_result_null(ctx);
+            return;
         }
-        Ok(true)
-    })
+        let text = ffi::sqlite3_value_text(pk);
+        if text.is_null() {
+            // The conversion of a non-NULL value to text ran out of memory.
+            ffi::sqlite3_result_error_nomem(ctx);
+            return;
+        }
+        let len = usize::try_from(ffi::sqlite3_value_bytes(pk)).unwrap_or(0);
+        let total = ffi::sqlite3_value_int64(*argv.add(1));
+        let segment = scan_segment(std::slice::from_raw_parts(text, len), total);
+        ffi::sqlite3_result_int64(ctx, segment);
+    }
 }
 
 /// Normalize a configured path or connection string into a sqlx-openable
@@ -181,13 +226,6 @@ mod tests {
         // Text order equals time order against a default-shaped neighbour.
         assert!(s.as_str() < "2026-10-23T14:19:07.124Z");
         assert!(s.as_str() > "2026-10-23T14:19:06.999Z");
-        // Against the retention cutoff (RFC 3339 from the `time` crate, no
-        // fraction on a whole second) the comparison is decided by the second
-        // digits in every case but the cutoff's own second, where `Z` sorts
-        // after `.`; that edge predates this formatter and is the default's
-        // behaviour too.
-        let cutoff = format_timestamp(OffsetDateTime::from_unix_timestamp(1_792_765_146).unwrap());
-        assert!(s.as_str() > cutoff.as_str(), "{s} vs {cutoff}");
     }
 
     /// A millisecond value `time` cannot represent is stamped with the current

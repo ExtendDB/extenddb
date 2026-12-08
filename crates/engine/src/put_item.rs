@@ -13,6 +13,7 @@ use extenddb_core::types::{PutItemInput, PutItemOutput, ReturnValues, item_size_
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf};
+use crate::expression_helpers::single_item_write_prefix;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
@@ -91,9 +92,7 @@ pub async fn handle_put_item(
         {
             DynamoDbError::ValidationException(msg)
         } else {
-            DynamoDbError::SerializationException(format!(
-                "Start of structure or map found where not expected: {e}"
-            ))
+            crate::serialization_exception(msg)
         }
     })?;
 
@@ -147,13 +146,16 @@ pub async fn handle_put_item(
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
     extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
+    // The single-item write APIs name no expression in the values message and
+    // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
         input.expression_attribute_names.as_ref(),
         has_expression,
         input.expression_attribute_values.as_ref(),
         has_expression,
-        &[extenddb_core::expression::ExpressionKind::Condition],
-    )?;
+        &[],
+    )
+    .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
     extenddb_core::validation::validate_conditional_operator_usage(
@@ -176,7 +178,8 @@ pub async fn handle_put_item(
         input.expected.as_ref(),
         input.conditional_operator,
         &ctx.limits,
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     let key_info = ctx
         .table_key_info(&input.table_name)

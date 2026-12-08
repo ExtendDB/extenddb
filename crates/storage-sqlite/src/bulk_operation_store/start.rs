@@ -19,10 +19,10 @@ async fn fetch_record_by_token(
     token_hash: &str,
     since_ms: i64,
 ) -> Result<Option<BulkOperationRecord>, StorageError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RECORD_COLUMNS} FROM bulk_operations \
          WHERE account_id = ? AND client_token_hash = ? AND start_time_ms > ?"
-    ))
+    )))
     .bind(account_id)
     .bind(token_hash)
     .bind(since_ms)

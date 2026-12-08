@@ -24,7 +24,7 @@ use super::{REGION, base_conn, contract, scratch};
 /// Make the base table's second written row of each transaction run `act`
 /// (a PL/pgSQL statement) before the write.
 async fn act_at_the_second_row(pool: &PgPool, table_id: &str, act: &str) {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION eddb_second_row() RETURNS trigger LANGUAGE plpgsql AS $$ \
          DECLARE n int := coalesce(nullif(current_setting('eddb.rows', true), ''), '0')::int + 1; \
          BEGIN \
@@ -34,26 +34,28 @@ async fn act_at_the_second_row(pool: &PgPool, table_id: &str, act: &str) {
          END $$; \
          CREATE TRIGGER eddb_second_row BEFORE INSERT OR UPDATE ON \"_ddb_{table_id}\" \
              FOR EACH ROW EXECUTE FUNCTION eddb_second_row();"
-    ))
+    )))
     .execute(pool)
     .await
     .expect("install the trigger");
 }
 
 async fn drop_the_trigger(pool: &PgPool, table_id: &str) {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP TRIGGER eddb_second_row ON \"_ddb_{table_id}\"; DROP FUNCTION eddb_second_row();"
-    ))
+    )))
     .execute(pool)
     .await
     .expect("drop the trigger");
 }
 
 async fn rows_in(pool: &PgPool, table_id: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM \"_ddb_{table_id}\""))
-        .fetch_one(pool)
-        .await
-        .expect("count the table's rows")
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM \"_ddb_{table_id}\""
+    )))
+    .fetch_one(pool)
+    .await
+    .expect("count the table's rows")
 }
 
 /// The batch's backend terminates itself at the batch's second row, the

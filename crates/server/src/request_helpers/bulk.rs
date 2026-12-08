@@ -159,6 +159,7 @@ pub(crate) fn principal_arn(identity: &AuthIdentity) -> String {
             account_id,
             role_name,
             session_name,
+            ..
         } => format!("arn:aws:iam::{account_id}:assumed-role/{role_name}/{session_name}"),
     }
 }

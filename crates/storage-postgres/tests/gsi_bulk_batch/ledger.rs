@@ -103,10 +103,10 @@ async fn a_full_disk_on_the_ledger_insert_is_a_transient_fault() {
         error.is_transient_write_fault(),
         "a full disk on the ledger insert is transient: {error:?}"
     );
-    let written: i64 = sqlx::query_scalar(&format!(
+    let written: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM \"_ddb_{}\"",
         key_info.table_id
-    ))
+    )))
     .fetch_one(&s.db)
     .await
     .expect("count the items");

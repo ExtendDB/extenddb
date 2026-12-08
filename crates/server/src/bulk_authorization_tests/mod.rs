@@ -149,9 +149,7 @@ impl AuthorizationStore for CountingAuthzStore {
 
     fn fetch_session_data(
         &self,
-        _account_id: &str,
-        _role_name: &str,
-        _session_name: &str,
+        _access_key_id: &str,
     ) -> BoxFuture<'_, OpResult<Option<SessionData>>> {
         self.count();
         Box::pin(async { Ok(None) })

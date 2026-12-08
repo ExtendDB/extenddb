@@ -360,9 +360,10 @@ async fn a_key_fault_over_the_limit_only_through_repeats_carries_no_image() {
 
 /// U+0000 in a string value, an attribute name and a key value, the three
 /// shapes the service stored (measured 2026-11-19). `SQLite` stores each
-/// row and `GetItem` reads it back. PostgreSQL's `jsonb` cannot hold the
-/// character, so there each row fails alone with a fixed message, the
-/// storage write never sees it, and the row after them is written.
+/// row and `GetItem` reads it back. The PostgreSQL backend does not report
+/// `stores_nul_in_strings`, so there each row fails alone with a fixed
+/// message, the storage write never sees it, and the row after them is
+/// written.
 async fn rows_holding_nul_case(backend: Backend) {
     let h = Harness::on(backend).await;
     let rows = [

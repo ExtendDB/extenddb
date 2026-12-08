@@ -398,6 +398,13 @@ impl StreamEngine for BulkUnsupportedStorage {
     ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         unimplemented!()
     }
+    fn first_sequence_number_at_or_after(
+        &self,
+        _shard_id: &str,
+        _at_ms: i64,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        unimplemented!()
+    }
 }
 
 impl WorkerStore for BulkUnsupportedStorage {

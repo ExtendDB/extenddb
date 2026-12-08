@@ -73,9 +73,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -124,10 +124,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(4)
@@ -135,7 +137,7 @@ async fn scratch() -> Scratch {
         .await
         .expect("connect to the scratch database");
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -211,7 +213,7 @@ async fn seeded_table(s: &Scratch, table: &str, seed: u64) -> (TableKeyInfo, Str
     if seed > 0 {
         // One statement rather than thousands of writes. No index exists yet, so
         // no maintenance is due.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO \"_ddb_{tid}\" (pk, item_data) \
              SELECT 'k'||g, jsonb_build_object( \
                  'pk', jsonb_build_object('S', 'k'||g), \
@@ -219,7 +221,7 @@ async fn seeded_table(s: &Scratch, table: &str, seed: u64) -> (TableKeyInfo, Str
                  'pad', jsonb_build_object('S', repeat('x', 200))) \
              FROM generate_series(0, {}) g",
             seed - 1
-        ))
+        )))
         .execute(&s.db)
         .await
         .expect("seed the base table");
@@ -277,10 +279,10 @@ async fn gsi_index_id(db: &PgPool, tid: &str) -> String {
 /// `(pk, g1)` of every base row that carries `g1`: the keys-only projection the
 /// index must hold.
 async fn base_projection(db: &PgPool, tid: &str) -> BTreeSet<(String, String)> {
-    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_data->'pk'->>'S', item_data->'g1'->>'S' FROM \"_ddb_{tid}\" \
          WHERE item_data ? 'g1'"
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the base projection");
@@ -289,9 +291,9 @@ async fn base_projection(db: &PgPool, tid: &str) -> BTreeSet<(String, String)> {
 
 /// `(pk, g1)` of every index row.
 async fn index_rows(db: &PgPool, iid: &str) -> BTreeSet<(String, String)> {
-    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_data->'pk'->>'S', item_data->'g1'->>'S' FROM \"_ddb_{iid}\""
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the index rows");
@@ -550,10 +552,12 @@ async fn a_write_with_key_info_older_than_a_new_gsi_is_validated_against_its_def
         matches!(put, Err(StorageError::Validation(_))),
         "a put with a wrong-typed index key: {put:?}"
     );
-    let written: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM \"_ddb_{tid}\""))
-        .fetch_one(&s.db)
-        .await
-        .expect("count the base rows");
+    let written: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM \"_ddb_{tid}\""
+    )))
+    .fetch_one(&s.db)
+    .await
+    .expect("count the base rows");
     assert_eq!(written, 0, "the refused batch wrote nothing");
     s.cleanup().await;
 }

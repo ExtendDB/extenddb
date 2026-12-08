@@ -104,6 +104,9 @@ pub(crate) fn resolve_put_condition(
     )?;
     if expected.is_none_or(HashMap::is_empty) {
         let exprs: Vec<&Expr> = condition.iter().collect();
+        // The condition's references, functions, and operand types were
+        // checked by `resolve_condition`; the unused check follows them and
+        // runs ahead of the table lookup, as on the service.
         validate_unused_attributes(
             &maps.names,
             &maps.values,

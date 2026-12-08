@@ -23,11 +23,15 @@ use std::path::{Path, PathBuf};
 /// Documents whose version literals are historical rather than current.
 ///
 /// Each entry states why, because an unexplained exemption is how a check becomes
-/// decoration.
+/// decoration. A path that ends in `/` exempts every file under that directory.
 const EXEMPT: &[(&str, &str)] = &[
     (
         "docs/manuals/07-upgrade-manual.md",
         "documents past upgrades, so superseded catalog versions appear on purpose",
+    ),
+    (
+        "docs/manuals/upgrade-notes/",
+        "holds the upgrade manual's entries for the next release, which name versions on purpose",
     ),
     (
         "docs/backlog.md",
@@ -347,7 +351,10 @@ fn documentation_version_literals_match_the_compiled_version() {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        if EXEMPT.iter().any(|(path, _)| *path == rel) {
+        if EXEMPT
+            .iter()
+            .any(|(path, _)| *path == rel || (path.ends_with('/') && rel.starts_with(path)))
+        {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read a documentation file");

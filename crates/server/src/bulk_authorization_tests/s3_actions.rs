@@ -64,12 +64,7 @@ impl AuthorizationStore for Store {
         ready(self.boundary.clone())
     }
 
-    fn fetch_session_data(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-    ) -> BoxFuture<'_, OpResult<Option<SessionData>>> {
+    fn fetch_session_data(&self, _: &str) -> BoxFuture<'_, OpResult<Option<SessionData>>> {
         ready(self.live_session.clone())
     }
 
@@ -486,6 +481,7 @@ async fn start_records_a_role_sessions_stored_policy_and_tags() {
         account_id: ACCOUNT.to_owned(),
         role_name: "r".to_owned(),
         session_name: "s".to_owned(),
+        access_key_id: "ASIAS3ACTIONSTEST001".to_owned(),
     };
     let principal = capture_principal(&state, &identity, None, None)
         .await

@@ -977,6 +977,11 @@ impl JobPermit {
     /// it waits: the engine takes the permit last among a request's checks,
     /// before the backend opens a snapshot or a transaction. A free slot is
     /// taken at once, whatever `wait` is.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "its only caller is the engine's backup runtime, which the wasm build does not \
+                  compile"
+    )]
     pub async fn acquire_within(
         slots: &Arc<tokio::sync::Semaphore>,
         wait: Duration,
@@ -1667,6 +1672,11 @@ pub trait MaintenanceClaim: Send + Sync {
     /// default bounds the whole call; SQLite, whose beat queues behind its
     /// own process's engine write lock, measures the bound from the moment
     /// the beat holds that lock, as [`JobClaim::heartbeat_within`] does.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "its callers are the engine's backup maintenance claims, which the wasm build \
+                  does not compile"
+    )]
     fn heartbeat_within(
         &self,
         bound: Duration,
@@ -1706,6 +1716,11 @@ pub trait JobClaim: Send + Sync {
     /// takes) measures the bound from the moment the beat holds that lock,
     /// so a writer holding it past a period delays the beat and does not end
     /// the job: the queue is this process's, not a sign the claim is lost.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "its callers are the engine's backup job heartbeats, which the wasm build does \
+                  not compile"
+    )]
     fn heartbeat_within(
         &self,
         bound: Duration,
@@ -1752,11 +1767,15 @@ pub trait JobClaim: Send + Sync {
 /// deleted ones through [`Self::list_deleted`]), and ends with
 /// [`Self::replace_with_index_row`].
 ///
-/// Two parts are not frozen. A restore registers through the restore job
+/// Three parts are not frozen. A restore registers through the restore job
 /// fields (`kind = legacy`, the claim), so the reconciler finds a restore
-/// whose owner died as it finds any other. And
+/// whose owner died as it finds any other.
 /// [`Self::replace_with_index_row`] writes a catalog index row in the step
-/// that removes the in-catalog backup.
+/// that removes the in-catalog backup. And [`Self::items`] and the
+/// in-catalog restore decode each item through the backend's data path
+/// decode (`json_to_item` on PostgreSQL, `document_to_item` on MongoDB), so
+/// a stored name reads back through the escape of the release that reads
+/// it.
 pub trait LegacyBackupReader: Send + Sync {
     /// Create an in-catalog backup of a table, snapshotting all items. The
     /// permit is the job's slot, released when the create ends.

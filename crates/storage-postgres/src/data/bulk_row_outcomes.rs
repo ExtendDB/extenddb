@@ -3,7 +3,7 @@
 
 //! Row-outcome ledger for bulk put operations (`bulk_row_outcomes`) and
 //! the operation's write owner (`bulk_write_owners`), both created in the
-//! data database by migration 13.
+//! data database by migration 14.
 //!
 //! The catalog checkpoint cannot be atomic with a data write because the
 //! catalog and the data tables are separate databases, so the fact "this row
@@ -11,7 +11,9 @@
 //! transaction as the item write, the way `gsi_pending` rows do. Every row a
 //! bulk batch applies is recorded, with the size of the item it replaced and,
 //! when the runner asks, that item: a resumed run reads them back and
-//! accounts for the rows without writing them again.
+//! accounts for the rows without writing them again. The item goes into
+//! `old_image` through the escape `item_data` uses (`data::item_to_json`), so
+//! a replaced item that holds U+0000 is recorded as `item_data` holds it.
 //!
 //! The ledger key is `(account_id, operation_id, file_index, row_index)`:
 //! the catalog primary key permits the same `operation_id` in two accounts,
@@ -46,9 +48,7 @@ impl<'m> LedgerRow<'m> {
         let old_size = old.map(|item| i64::try_from(item_size_bytes(item)).unwrap_or(i64::MAX));
         let keep = marker.keep_old || outcome == RowOutcome::ConditionFailed;
         let old_image = match old {
-            Some(item) if keep => Some(
-                serde_json::to_value(item).map_err(|e| StorageError::Internal(e.to_string()))?,
-            ),
+            Some(item) if keep => Some(super::item_to_json(item)?),
             _ => None,
         };
         Ok(Self {
@@ -100,7 +100,7 @@ pub(crate) async fn insert_outcomes_in_tx(
 ) -> Result<(), StorageError> {
     for chunk in rows.chunks(LEDGER_ROWS_PER_STATEMENT) {
         let sql = insert_sql(chunk.len());
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for row in chunk {
             query = query
                 .bind(&row.marker.account_id)
@@ -259,10 +259,7 @@ impl PostgresEngine {
                     row_index,
                     outcome: parse_outcome(&outcome)?,
                     old_size,
-                    old_image: old_image
-                        .map(serde_json::from_value)
-                        .transpose()
-                        .map_err(|e| StorageError::Internal(e.to_string()))?,
+                    old_image: old_image.map(super::json_to_item).transpose()?,
                 })
             })
             .collect()

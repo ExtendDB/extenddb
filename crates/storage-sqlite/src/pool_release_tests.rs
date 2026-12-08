@@ -1,11 +1,12 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A `begin_with` future dropped after its `BEGIN IMMEDIATE` ran, while sqlx
-//! checks that the transaction is open, leaves the connection inside the
-//! transaction. The engine pool and the catalog pool roll it back when the
-//! connection comes back (`roll_back_on_release`), so the next `begin_with`
-//! works.
+//! A `begin_with` future dropped after its `BEGIN IMMEDIATE` ran, before it
+//! takes the answer, leaves no transaction open on the connection. sqlx
+//! 0.9.1 rolls back a `BEGIN` whose answer is not taken, and the dropped
+//! `Transaction` queues a rollback of its own. The engine pool and the
+//! catalog pool then hand the connection out with no transaction, so the
+//! next `begin_with` works and no connection keeps the write lock.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -60,15 +61,14 @@ async fn write_lock_free(probe: &mut SqliteConnection) -> bool {
     }
 }
 
-/// Poll `begin_with` on `pool` by hand and drop it while sqlx checks that
-/// the transaction is open. Each poll is followed by the wake of the step it
-/// waits on. Once the write lock is taken, its BEGIN IMMEDIATE has run and
-/// the connection has answered. One more poll takes the answer and starts
-/// the check of the open transaction, which waits for the connection
-/// handle. The future is dropped there. A wake can also come before the
-/// answer, and the check can then be done at that poll: the attempt rolls
-/// its transaction back and runs again.
-async fn drop_a_begin_inside_its_check(
+/// Poll `begin_with` on `pool` by hand and drop it after its BEGIN IMMEDIATE
+/// ran, before it takes the answer. Each poll is followed by the wake of the
+/// step it waits on. Once the write lock is taken, the BEGIN IMMEDIATE has
+/// run and the connection waits for the future to take the answer. The
+/// future is dropped there. The answer can also come between the probe and
+/// the next poll, which then takes it: the attempt rolls its transaction
+/// back and runs again.
+async fn drop_a_begin_before_its_answer(
     name: &str,
     pool: &SqlitePool,
     probe: &mut SqliteConnection,
@@ -78,25 +78,19 @@ async fn drop_a_begin_inside_its_check(
         let waker = Waker::from(Arc::clone(&woken));
         let mut cx = Context::from_waker(&waker);
         let mut begin = Box::pin(pool.begin_with("BEGIN IMMEDIATE"));
-        loop {
-            assert!(
-                begin.as_mut().poll(&mut cx).is_pending(),
-                "{name}: begin_with ended"
-            );
+        let tx = loop {
+            if let Poll::Ready(tx) = begin.as_mut().poll(&mut cx) {
+                break tx;
+            }
             woken.wait().await;
             if !write_lock_free(probe).await {
-                break;
-            }
-        }
-        match begin.as_mut().poll(&mut cx) {
-            Poll::Pending => {
                 drop(begin);
                 return;
             }
-            Poll::Ready(tx) => tx.expect("begin_with").rollback().await.expect("rollback"),
-        }
+        };
+        tx.expect("begin_with").rollback().await.expect("rollback");
     }
-    panic!("{name}: no begin_with was dropped while it waited for the connection handle");
+    panic!("{name}: no begin_with was dropped after its BEGIN IMMEDIATE ran");
 }
 
 #[tokio::test]
@@ -106,7 +100,9 @@ async fn a_begin_dropped_after_its_statement_ran_leaves_no_transaction_open() {
     let engine = SqliteEngine::new(path, 2, "us-east-1", 400 * 1024)
         .await
         .expect("engine");
-    let catalog = crate::catalog_pool(path).await.expect("catalog pool");
+    let catalog = crate::server_backend::catalog_pool(path)
+        .await
+        .expect("catalog pool");
     let mut probe = SqliteConnectOptions::new()
         .filename(path)
         .busy_timeout(Duration::ZERO)
@@ -115,7 +111,7 @@ async fn a_begin_dropped_after_its_statement_ran_leaves_no_transaction_open() {
         .expect("probe connection");
 
     for (name, pool) in [("engine", &engine.pool), ("catalog", &catalog)] {
-        drop_a_begin_inside_its_check(name, pool, &mut probe).await;
+        drop_a_begin_before_its_answer(name, pool, &mut probe).await;
         let tx = tokio::time::timeout(Duration::from_secs(30), pool.begin_with("BEGIN IMMEDIATE"))
             .await
             .unwrap_or_else(|_| panic!("{name}: the next begin_with answers"))

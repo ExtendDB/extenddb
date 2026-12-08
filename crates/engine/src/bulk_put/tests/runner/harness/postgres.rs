@@ -44,7 +44,7 @@ impl Drop for ScratchName {
             runtime.block_on(async {
                 let remove = async {
                     let mut conn = sqlx::PgConnection::connect(&format!("{base}/postgres")).await?;
-                    sqlx::query(&drop_statement(&db_name))
+                    sqlx::query(sqlx::AssertSqlSafe(drop_statement(&db_name)))
                         .execute(&mut conn)
                         .await?;
                     conn.close().await
@@ -139,10 +139,12 @@ impl Harness {
             .connect(&format!("{base}/postgres"))
             .await
             .expect("connect to the postgres maintenance database");
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&admin)
-            .await
-            .expect("create the scratch database");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{db_name}\""
+        )))
+        .execute(&admin)
+        .await
+        .expect("create the scratch database");
         let url = format!("{base}/{db_name}");
         let catalog = PgPoolOptions::new()
             .max_connections(2)
@@ -155,7 +157,7 @@ impl Harness {
         {
             let sql = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
-            sqlx::raw_sql(&sql)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
                 .execute(&catalog)
                 .await
                 .unwrap_or_else(|e| panic!("apply {}: {e}", file.display()));
@@ -220,7 +222,7 @@ impl Harness {
         let db_name = db_name.0.take().expect("only cleanup takes the name");
         drop(self.storage);
         catalog.close().await;
-        sqlx::query(&drop_statement(&db_name))
+        sqlx::query(sqlx::AssertSqlSafe(drop_statement(&db_name)))
             .execute(&admin)
             .await
             .expect("drop the scratch database");

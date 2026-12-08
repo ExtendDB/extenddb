@@ -89,6 +89,7 @@ fn info_with_indexes(gsi_projection: ProjectionType, lsi: bool) -> TableKeyInfo 
         },
         stream_specification: None,
         vector_indexes: Vec::new(),
+        creation_date_time: 0.0,
     }
 }
 
@@ -183,6 +184,7 @@ fn index_writes_land_in_the_index_maps_not_the_table_figure() {
         local_secondary_indexes: Vec::new(),
         stream_specification: None,
         vector_indexes: Vec::new(),
+        creation_date_time: 0.0,
     };
     let written = item(&[("pk", "a"), ("gsi_pk", "b")]);
 

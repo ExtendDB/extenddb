@@ -167,10 +167,10 @@ async fn fetch_record(
     account_id: &str,
     operation_id: &str,
 ) -> Result<Option<BulkOperationRecord>, StorageError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RECORD_COLUMNS} FROM bulk_operations \
          WHERE account_id = ? AND operation_id = ?"
-    ))
+    )))
     .bind(account_id)
     .bind(operation_id)
     .fetch_optional(&mut *conn)

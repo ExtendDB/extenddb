@@ -87,9 +87,9 @@ impl Scratch {
         } = self;
         drop(fixture);
         catalog.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -127,10 +127,12 @@ async fn scratch(test: &str) -> Option<Scratch> {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
 
     let url = format!("{base}/{db_name}");
     let catalog = PgPoolOptions::new()
@@ -145,7 +147,7 @@ async fn scratch(test: &str) -> Option<Scratch> {
     {
         let sql = std::fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
             .execute(&catalog)
             .await
             .unwrap_or_else(|e| panic!("apply {}: {e}", file.display()));
@@ -323,7 +325,7 @@ struct SqlEditor<'p> {
 
 impl SqlEditor<'_> {
     async fn edit(&self, sql: &str, account_id: &str, operation_id: &str) {
-        let updated = sqlx::query(sql)
+        let updated = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(account_id)
             .bind(operation_id)
             .execute(self.pool)

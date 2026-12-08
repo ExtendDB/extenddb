@@ -76,12 +76,14 @@ pub(crate) async fn authorize_action(
             account_id,
             role_name,
             session_name,
+            access_key_id,
         } => {
             super::check_role_authorization(
                 cache,
                 account_id,
                 role_name,
                 session_name,
+                access_key_id,
                 session,
                 action,
                 &target,
@@ -115,6 +117,7 @@ pub(crate) fn denial_is_explicit(
             account_id,
             role_name,
             session_name,
+            ..
         } => format!("arn:aws:iam::{account_id}:assumed-role/{role_name}/{session_name}"),
     };
     message == super::deny_message(&principal, action, resource_arn, true)
@@ -123,12 +126,13 @@ pub(crate) fn denial_is_explicit(
 /// The session policy, the role and session tags merged (session tags win on
 /// a key both carry, as on the live path) and the issue time, for a role
 /// session evaluation: from `snapshot` when one is given, the role's tags
-/// read live; otherwise all read live.
+/// read live; otherwise all read live, the session's data by
+/// `access_key_id`.
 pub(super) async fn session_and_tags(
     cache: &CachedAuthzStore,
     account_id: &str,
     role_name: &str,
-    session_name: &str,
+    access_key_id: &str,
     snapshot: Option<&SessionSnapshot>,
 ) -> Result<
     (
@@ -139,8 +143,13 @@ pub(super) async fn session_and_tags(
     DynamoDbError,
 > {
     let Some(snapshot) = snapshot else {
-        return super::fetch_session_data_and_tags(cache, account_id, role_name, session_name)
-            .await;
+        return super::fetch_session_data_and_tags_by_key(
+            cache,
+            account_id,
+            role_name,
+            access_key_id,
+        )
+        .await;
     };
     let role_tags = super::wrap_tags(cache.fetch_role_tags(account_id, role_name)).await?;
     let mut tags = (*role_tags).clone();
@@ -197,6 +206,7 @@ mod tests {
             account_id: ACCOUNT.to_owned(),
             role_name: "r".to_owned(),
             session_name: "s".to_owned(),
+            access_key_id: "ASIAEXAMPLEKEY".to_owned(),
         }
     }
 

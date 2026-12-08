@@ -112,10 +112,14 @@ migration_ids! {
     /// import stored a second key under an ID that a key already had.
     UniqueAccessKeyIds = 12, "unique_access_key_ids",
         "make every access key ID unique, which the MongoDB catalog did not enforce";
+    /// Re-encodes the strings a PostgreSQL store holds from an earlier
+    /// release into the escape that stores U+0000 (#364).
+    EscapeControlChars = 13, "escape_control_chars",
+        "re-encode the strings PostgreSQL stores so that they can hold U+0000";
     /// Adds the bulk put items tables: the operation records, their input
     /// files and their pending report records in the catalog, and the
     /// row-outcome ledger and the write owners beside the items they record.
-    BulkOperations = 13, "bulk_operations",
+    BulkOperations = 14, "bulk_operations",
         "add the bulk put items tables: operations, input files, report records, row outcomes and write owners";
 }
 

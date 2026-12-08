@@ -1,4 +1,8 @@
-# Design: MongoDB Storage Backend
+---
+description: "How the MongoDB backend implements the storage traits: collections, documents, indexes and transactions."
+---
+
+# Component design: MongoDB storage backend
 
 ## 1. Overview
 
@@ -133,7 +137,10 @@ document), `data_database_name`, and
   "created_at": ISODate
 }
 ```
-Unique index on `user_arn`.
+Unique index on `user_arn`. Every lookup, update and delete of one user filters on
+`user_arn` (`arn:aws:iam::{account_id}:user/{user_name}`, the form every release has stored)
+as well as `account_id` and `user_name`, so the index answers it. Changing that form needs a
+migration of `iam_users`.
 
 ### 3.8 `access_keys`
 ```json
@@ -1059,7 +1066,8 @@ The backend implements every trait in `extenddb-storage`:
   subset.
 - `StreamEngine` — session-scoped per-shard sequence numbers, four
   shards per stream, CRC32 pk routing, TRIM_HORIZON / LATEST /
-  AT_SEQUENCE_NUMBER / AFTER_SEQUENCE_NUMBER iterators, 24h retention.
+  AT_SEQUENCE_NUMBER / AFTER_SEQUENCE_NUMBER / AT_TIMESTAMP iterators,
+  24h retention.
 - `MetadataEngine` — TTL lifecycle, tags, table-size tracking.
 - `BackupEngine` — CreateBackup, RestoreTableFromBackup, DeleteBackup
   via server-side `$out` aggregation.

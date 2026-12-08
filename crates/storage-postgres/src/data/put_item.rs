@@ -7,11 +7,11 @@
 use extenddb_core::expression::{Expr, ExpressionMaps};
 use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{
-    SortKeyValue, composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info,
-};
+use extenddb_storage::util::{SortKeyValue, sk_column, sk_info};
 use extenddb_storage::vector_lifecycle::VectorIndexMeta;
 use extenddb_storage::{BatchRow, BatchRowResult, RowOutcome, StreamCapture};
+
+use super::key_text::{composite_pk_to_text, parse_sk, pk_to_text, refuse_nul_index_keys};
 
 use super::gsi_build::{GRACE_WRITE, WriteStamp, fix_up_stale_write};
 use super::index::{
@@ -20,7 +20,7 @@ use super::index::{
 };
 use super::query::check_condition;
 use super::tx_helpers::write_stream_record_in_tx;
-use super::{data_table_name, json_to_item};
+use super::{data_table_name, item_to_json, json_to_item};
 use crate::PostgresEngine;
 
 mod batch;
@@ -123,7 +123,7 @@ async fn fetch_locked(
     sql: &str,
     key: &RowKey,
 ) -> Result<Option<serde_json::Value>, StorageError> {
-    let row: Option<(serde_json::Value,)> = bind_key(sqlx::query_as(sql), key)
+    let row: Option<(serde_json::Value,)> = bind_key(sqlx::query_as(sqlx::AssertSqlSafe(sql)), key)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_error)?;
@@ -236,7 +236,8 @@ impl PostgresEngine {
             &index_refs,
             fresh_attr_defs(&plan.indexes, &key_info.attribute_definitions),
         )
-        .map_err(|e| StorageError::Validation(e.to_string()))
+        .map_err(|e| StorageError::Validation(e.to_string()))?;
+        refuse_nul_index_keys(item, &plan.indexes)
     }
 
     /// One row's write inside an open transaction: the locking read, the
@@ -259,8 +260,7 @@ impl PostgresEngine {
         stream: Option<&StreamCapture>,
     ) -> Result<RowWrite, StorageError> {
         let key = RowKey::of(item, key_info)?;
-        let item_json =
-            serde_json::to_value(item).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let item_json = item_to_json(item)?;
 
         let mut old = fetch_locked(tx, &plan.select_sql, &key).await?;
 
@@ -276,10 +276,14 @@ impl PostgresEngine {
                     Err(e) => return Err(e),
                 }
                 // Row exists, condition passed: update in place.
-                bind_key_and_item(sqlx::query(&plan.update_sql), &key, &item_json)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(db_error)?;
+                bind_key_and_item(
+                    sqlx::query(sqlx::AssertSqlSafe(plan.update_sql.as_str())),
+                    &key,
+                    &item_json,
+                )
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
                 break;
             }
             // No existing item: the condition checks against an empty item.
@@ -291,10 +295,14 @@ impl PostgresEngine {
                 }
                 Err(e) => return Err(e),
             }
-            let result = bind_key_and_item(sqlx::query(&plan.insert_sql), &key, &item_json)
-                .execute(&mut **tx)
-                .await
-                .map_err(db_error)?;
+            let result = bind_key_and_item(
+                sqlx::query(sqlx::AssertSqlSafe(plan.insert_sql.as_str())),
+                &key,
+                &item_json,
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
             if result.rows_affected() == 1 {
                 break;
             }
@@ -416,8 +424,7 @@ impl PostgresEngine {
         item: &Item,
     ) -> Result<Option<Item>, StorageError> {
         let key = RowKey::of(item, key_info)?;
-        let item_json =
-            serde_json::to_value(item).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let item_json = item_to_json(item)?;
         let ddb_table = &plan.ddb_table;
         let upsert_sql = match sk_info(&key_info.key_schema, &key_info.attribute_definitions) {
             Some((_, sk_type)) => {
@@ -433,10 +440,14 @@ impl PostgresEngine {
             ),
         };
         super::gsi_build::pause_before_autocommit_statement().await;
-        bind_key_and_item(sqlx::query(&upsert_sql), &key, &item_json)
-            .execute(&self.data_pool)
-            .await
-            .map_err(db_error)?;
+        bind_key_and_item(
+            sqlx::query(sqlx::AssertSqlSafe(upsert_sql)),
+            &key,
+            &item_json,
+        )
+        .execute(&self.data_pool)
+        .await
+        .map_err(db_error)?;
         self.fix_up_autocommit(plan.stamp, key_info, item).await;
         Ok(None)
     }
@@ -472,12 +483,16 @@ impl PostgresEngine {
             let sk = parse_sk(sk_value, sk_type)?;
             let sk_col = sk_column(sk_type);
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2");
-            let row: Option<(serde_json::Value,)> =
-                bind_sk_fetch_optional!(&sql, pk_text.as_ref(), &sk, &self.data_pool)?;
+            let row: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                sqlx::AssertSqlSafe(sql),
+                pk_text.as_ref(),
+                &sk,
+                &self.data_pool
+            )?;
             row.map(|(v,)| v)
         } else {
             let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1");
-            let row: Option<(serde_json::Value,)> = sqlx::query_as(&sql)
+            let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(pk_text.as_ref())
                 .fetch_optional(&self.data_pool)
                 .await

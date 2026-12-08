@@ -110,9 +110,11 @@ async fn a_write_with_key_info_older_than_a_new_gsi_is_validated_against_its_def
             .fetch_one(&engine.pool)
             .await
             .expect("table id");
-    let written: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM \"_ddb_{table_id}\""))
-        .fetch_one(&engine.pool)
-        .await
-        .expect("count the base rows");
+    let written: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM \"_ddb_{table_id}\""
+    )))
+    .fetch_one(&engine.pool)
+    .await
+    .expect("count the base rows");
     assert_eq!(written, 0, "the refused put and batch wrote nothing");
 }

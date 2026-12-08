@@ -282,9 +282,9 @@ async fn a_malformed_cancel_request_ends_an_unreadable_row_failed() {
             .await
             .expect("start");
         assert!(matches!(created, StartOutcome::Created(_)), "{value}");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE bulk_operations SET cancel_requested = {value} WHERE operation_id = ?"
-        ))
+        )))
         .bind(&operation_id)
         .execute(&engine.pool)
         .await

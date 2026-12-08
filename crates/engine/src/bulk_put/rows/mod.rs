@@ -288,7 +288,7 @@ pub(crate) fn parse_row(
         let message = e.to_string();
         if message.starts_with(VALUE_RULE_PREFIX) {
             RowError::Item(message)
-        } else if message.contains("base64") {
+        } else if extenddb_core::types::is_base64_refusal(&message) {
             RowError::Parse(BINARY_NOT_BASE64_MESSAGE.to_owned())
         } else {
             parse_error()

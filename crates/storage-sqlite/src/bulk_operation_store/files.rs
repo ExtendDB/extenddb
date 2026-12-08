@@ -30,7 +30,7 @@ pub(super) async fn insert_files(
                  (account_id, operation_id, file_index, path, size, row_count, etag, abandon) \
              VALUES {values}"
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for (offset, file) in chunk.iter().enumerate() {
             let index = chunk_index * INSERT_CHUNK_FILES + offset;
             query = query

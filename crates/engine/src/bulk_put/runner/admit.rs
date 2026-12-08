@@ -142,7 +142,9 @@ pub(super) fn admit_row(row: &Row, key_info: &TableKeyInfo, limits: &LimitsConfi
 /// first, as `handle_put_item` checks them ahead of the condition, with
 /// the standalone request's wording; `condition_fault_message` leaves that
 /// text as `PutItem` words it, because its `1 validation error detected: `
-/// opening is not one of the prefixes it strips. Then
+/// opening is not one of the prefixes it strips. The size of the condition
+/// is checked next with the byte count in the message, which the record
+/// keeps and `PutItem` drops (both measured on the service). Then
 /// `resolve_put_condition` runs `resolve_condition`, the unused-attribute
 /// check, and the nesting-depth check on the expression attribute values,
 /// in that order.
@@ -155,6 +157,11 @@ fn parse_row_condition(
         condition.values.as_ref(),
         limits,
         extenddb_core::validation::AttributeNameRequestForm::SingleItem,
+    )?;
+    extenddb_core::expression::check_expression_size(
+        &condition.expression,
+        extenddb_core::expression::ExpressionKind::Condition,
+        limits,
     )?;
     let (parsed, maps) = resolve_put_condition(
         Some(&condition.expression),

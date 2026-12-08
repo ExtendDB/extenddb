@@ -267,7 +267,7 @@ impl SqlEditor {
     }
 
     async fn edit(&self, sql: &str, account_id: &str, operation_id: &str) {
-        let updated = sqlx::query(sql)
+        let updated = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(account_id)
             .bind(operation_id)
             .execute(&self.pool)

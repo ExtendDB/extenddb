@@ -461,6 +461,15 @@ impl StreamEngine for FaultingStorage {
     ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         self.inner.latest_sequence_number(shard_id)
     }
+
+    fn first_sequence_number_at_or_after(
+        &self,
+        shard_id: &str,
+        at_ms: i64,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        self.inner
+            .first_sequence_number_at_or_after(shard_id, at_ms)
+    }
 }
 
 impl WorkerStore for FaultingStorage {
