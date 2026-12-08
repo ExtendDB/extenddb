@@ -38,7 +38,8 @@ pub struct ParsedAuthorization {
 /// header. With `by_position`, the first part is read as `Credential`, the
 /// second as `SignedHeaders` and the rest of the value, commas included, as
 /// `Signature`, as DynamoDB reads the header of an item operation whose body
-/// is a valid request.
+/// is a valid request. When a comma ends the algorithm and the read by
+/// position finds the three parts, the value is then read by key.
 ///
 /// Returns `MissingAuthenticationToken` if the value starts with neither
 /// `AWS4-` nor `Bearer` and a space, ignoring ASCII case, or if it is a
@@ -90,6 +91,7 @@ pub fn parse_authorization(
     let mut credential = None;
     let mut signed_headers = None;
     let mut signature = None;
+    let mut by_key = !by_position;
     let invalid_pair = |fault: &str| {
         incomplete(&format!(
             "Invalid key=value pair ({fault}) in Authorization header \
@@ -105,7 +107,8 @@ pub fn parse_authorization(
         // and a part with no '=' only when a parameter is missing and the part
         // is the last of the three or starts with a parameter name, except
         // `Credential` after the credential. The third part is the rest of the
-        // value, so a part after the signature is part of the signature.
+        // value, so a part after the signature is part of the signature, unless
+        // a comma ends the algorithm (see below).
         let skipped = rest.trim_start_matches([' ', '\t']).trim_start_matches(',');
         let rest = if skipped.starts_with(' ') {
             rest
@@ -130,7 +133,13 @@ pub fn parse_authorization(
         if !complete && (last.is_some_and(|slot| !slot.contains('=')) || slots.iter().any(named)) {
             return Err(invalid_pair("missing equal-sign"));
         }
-    } else {
+        // Measured 2026-12-08 with PutItem: after a comma-ended algorithm,
+        // DynamoDB reads the value by key when the three parts are found by
+        // position, so the signature ends at a comma or a space. The read by
+        // key also ends it at a tab, which was not measured there.
+        by_key = complete && header[algorithm.len()..].starts_with(',');
+    }
+    if by_key {
         // Measured 2026-11-21: DynamoDB splits the pairs at commas, spaces and
         // tabs.
         for part in rest.split([',', ' ', '\t']).filter(|part| !part.is_empty()) {
@@ -468,9 +477,9 @@ mod tests {
     }
 
     /// DynamoDB's answers on the item operations, measured on 2026-12-02 (scope
-    /// date 20261202), 2026-12-03 (scope date 20261203) and 2026-12-07 (scope
-    /// dates 20261202 and 20261207), where DynamoDB reads the parts by
-    /// position. `true` marks a request with an `X-Amz-Date` header. `None`
+    /// date 20261202), 2026-12-03 (scope date 20261203), 2026-12-07 (scope
+    /// dates 20261202 and 20261207) and 2026-12-08, where DynamoDB reads the
+    /// parts by position. `true` marks a request with an `X-Amz-Date` header. `None`
     /// marks a value the parse accepts: DynamoDB went on to the key lookup.
     #[test]
     fn item_operation_authorization_header() {
@@ -643,13 +652,40 @@ mod tests {
             assert_eq!(got, want, "{header} {has_date}");
         }
         // Measured 2026-12-03: a comma and a space, or two commas, after the
-        // algorithm end it, and DynamoDB went on to the key lookup.
-        for alg in ["AWS4-HMAC-SHA256, ", "AWS4-HMAC-SHA256,,"] {
-            let header = format!("{alg}{cred3}, {sh}, {sig}");
-            assert!(
-                parse_authorization(header.as_bytes(), true, true).is_ok(),
-                "{header}"
-            );
+        // algorithm end it, and DynamoDB went on to the key lookup. Measured
+        // 2026-12-08 with PutItem: after a comma-ended algorithm, the parts
+        // after the signature are read by key, and after a space they are part
+        // of the signature. DynamoDB refuses the last three values, and their
+        // text here is the parse's own, not measured. `Ok` holds what the
+        // signature has after its 64 zeros, and `{hash}` stands for the hash of
+        // the value.
+        let alg = "AWS4-HMAC-SHA256";
+        let parts = format!("{cred3}, {sh}, {sig}");
+        let five = "Credential must have exactly 5 slash-delimited elements, \
+                    e.g. keyid/date/region/service/term, got 'x'";
+        let missing = hashed(&[c, s, h], "{hash}").unwrap();
+        let rows = [
+            (format!("{alg}, {parts}"), Ok("")),
+            (format!("{alg},,{parts}"), Ok("")),
+            (format!("{alg},{parts},"), Ok("")),
+            (format!("{alg} {parts},"), Ok(",")),
+            (format!("{alg},{parts}, Credential=x"), Err(five.to_owned())),
+            (format!("{alg} {parts}, Credential=x"), Ok(", Credential=x")),
+            (format!("{alg},{parts} x"), Err(invalid_pair(eq, "{hash}"))),
+            (format!("{alg} {parts} x"), Ok(" x")),
+            (format!("{alg}, , {parts}"), Err(missing.clone())),
+            (format!("{alg},, {parts}"), Err(missing.clone())),
+            (format!("{alg},{sig}, {cred3}, {sh}"), Err(missing)),
+        ];
+        for (header, want) in rows {
+            let hash = BASE64.encode(Sha256::digest(&header));
+            let want = want
+                .map(|tail| format!("{}{tail}", "0".repeat(64)))
+                .map_err(|text| text.replace("{hash}", &hash));
+            let got = parse_authorization(header.as_bytes(), true, true)
+                .map(|parsed| parsed.signature)
+                .map_err(|e| e.message().to_owned());
+            assert_eq!(got, want, "{header}");
         }
     }
 

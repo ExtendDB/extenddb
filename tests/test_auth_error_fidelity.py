@@ -309,14 +309,16 @@ class TestRequestChecks:
         self.url = endpoint_url or f"https://dynamodb.{self.region}.amazonaws.com/"
 
     def _post(self, body: dict, *, headers: dict | None = None, region: str | None = None,
-              token: str | None = "env", lead: str = "") -> requests.Response:
+              token: str | None = "env", lead: str = "", separator: str = " ",
+              tail: str = "") -> requests.Response:
         """Sign and send one ListTables-style request with botocore's signer.
 
         ``headers`` are added before signing so they are covered. ``region``
         overrides the credential scope. ``token`` "env" uses the environment's
         session token, if any; None sends no token; a string sends that token.
         ``lead`` goes between the algorithm's space and the first part of the
-        Authorization value, which the signature does not cover.
+        Authorization value, which the signature does not cover. ``separator``
+        takes the place of that space, and ``tail`` goes after the value.
         """
         access_key, secret_key, env_token = _env_credentials()
         if token == "env":
@@ -330,7 +332,7 @@ class TestRequestChecks:
         aws_req = AWSRequest(method="POST", url=self.url, data=body_bytes, headers=hdrs)
         SigV4Auth(Credentials(access_key, secret_key, token), "dynamodb", region or self.region).add_auth(aws_req)
         sent = dict(aws_req.headers)
-        sent["Authorization"] = sent["Authorization"].replace(" ", " " + lead, 1)
+        sent["Authorization"] = sent["Authorization"].replace(" ", separator + lead, 1) + tail
         return requests.post(
             self.url,
             data=body_bytes,
@@ -726,6 +728,35 @@ class TestRequestChecks:
         assert status == 400, (status, payload)
         assert payload["__type"].endswith("#UnrecognizedClientException"), payload
         assert payload["message"] == "The security token included in the request is invalid.", payload
+
+    @pytest.mark.parametrize(
+        "separator,tail,want_type,want",
+        [
+            pytest.param(",", ",", "ResourceNotFoundException", "Requested resource not found",
+                         id="comma-trailing-comma"),
+            pytest.param(",", ", Credential=x", "IncompleteSignatureException",
+                         "Credential must have exactly 5 slash-delimited elements, "
+                         "e.g. keyid/date/region/service/term, got 'x'", id="comma-later-credential"),
+            pytest.param(",", " x", "IncompleteSignatureException", _EQ, id="comma-no-equal-sign"),
+            pytest.param(" ", ",", "InvalidSignatureException", None, id="space-trailing-comma"),
+            pytest.param(" ", ", Credential=x", "InvalidSignatureException", None, id="space-later-credential"),
+            pytest.param(" ", " x", "InvalidSignatureException", None, id="space-no-equal-sign"),
+        ],
+    )
+    def test_item_operation_parts_after_the_signature(self, separator, tail, want_type, want):
+        # Measured against the service on 2026-12-08 with PutItem and a valid
+        # signature, twice each: after a comma-ended algorithm the parts after
+        # the signature are read by key, and after a space they are part of the
+        # signature, which then does not match.
+        body = {"TableName": "no-such-table", "Item": {"pk": {"S": "x"}}}
+        resp = self._post(body, headers={"X-Amz-Target": "DynamoDB_20120810.PutItem"},
+                          separator=separator, tail=tail)
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith(f"#{want_type}"), resp.text
+        if want is not None:
+            value = resp.request.headers["Authorization"].strip(" \t")
+            digest = base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
+            assert resp.json()["message"] == want.format(hash=digest), resp.text
 
     def test_session_token_with_a_long_term_key_is_rejected(self):
         _, _, env_token = _env_credentials()
