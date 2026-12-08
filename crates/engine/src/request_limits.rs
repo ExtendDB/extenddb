@@ -1,8 +1,8 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Count limits of the batch and transaction operations, and the
-//! `ValidationException` each limit returns.
+//! Count limits of the batch and transaction operations, the length limit of a
+//! `ClientRequestToken`, and the `ValidationException` each limit returns.
 //!
 //! The handlers check these limits on the parsed request. The server checks
 //! them on the raw request body before authorization, through
@@ -33,6 +33,45 @@ pub(crate) const MAX_BATCH_GET_KEYS: usize = 100;
 pub(crate) const MAX_BATCH_WRITE_ITEMS: usize = 25;
 /// Maximum number of items in one `TransactGetItems` or `TransactWriteItems`.
 pub(crate) const MAX_TRANSACT_ITEMS: usize = 100;
+/// The most failed constraints one refusal lists; its count then says 10 too
+/// (measured 2026-11-02).
+pub(crate) const MAX_PARTS: usize = 10;
+
+/// The service's refusal of the failed constraints `parts`, which is not
+/// empty: "1 validation error detected: <part>" for one and "N validation
+/// errors detected: <part>; <part>" for more, with the first [`MAX_PARTS`].
+pub(crate) fn validation_refusal(mut parts: Vec<String>) -> DynamoDbError {
+    parts.truncate(MAX_PARTS);
+    DynamoDbError::ValidationException(match parts.as_slice() {
+        [part] => format!("1 validation error detected: {part}"),
+        parts => format!(
+            "{} validation errors detected: {}",
+            parts.len(),
+            parts.join("; ")
+        ),
+    })
+}
+
+/// The longest `ClientRequestToken`, in code points.
+pub(crate) const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
+
+/// The constraint an empty string or list fails.
+pub(crate) const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
+
+/// The constraint a value of 1 to `max` code points fails, if any. The
+/// `TransactWriteItems` token check and the PartiQL request checks share it.
+pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
+    let length = value.chars().count();
+    if length == 0 {
+        Some(AT_LEAST_ONE.to_owned())
+    } else if length > max {
+        Some(format!(
+            "Member must have length less than or equal to {max}"
+        ))
+    } else {
+        None
+    }
+}
 
 /// Check the item count of a transaction. `member` is `TransactGetItem` or
 /// `TransactWriteItem`. Over the limit, the message lists the member name once
@@ -57,8 +96,11 @@ pub(crate) fn check_transact_count(count: usize, member: &str) -> Result<(), Dyn
     Ok(())
 }
 
-/// The write-request list of one `BatchWriteItem` table as the service echoes
-/// it in a validation message, with each request printed as its type name.
+/// The write-request list of one `BatchWriteItem` table in a validation
+/// message, with each request printed as its type name. The service prints
+/// each request with its fields, or as object hashes on some sends (measured
+/// 2026-11-25 and 2026-12-02), so the count of requests matches and the text
+/// of each does not.
 fn write_requests_repr(count: usize) -> String {
     vec!["WriteRequest"; count].join(", ")
 }
@@ -136,23 +178,24 @@ pub(crate) fn check_batch_counts(
 /// returns one message for both bounds of a `BatchWriteItem` table and one
 /// message per bound for a `BatchGetItem` table (measured 2026-10-21).
 fn per_table_count_error(get: bool, table_name: &str, count: usize) -> DynamoDbError {
-    if get {
+    let clause = if get {
         let bound = if count == 0 {
             "greater than or equal to 1"
         } else {
             "less than or equal to 100"
         };
-        DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
-        ))
+        format!(
+            "Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
+        )
     } else {
-        DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{{{table_name}=[{}]}}' at 'requestItems' failed to satisfy constraint: \
+        format!(
+            "Value '{{{table_name}=[{}]}}' at 'requestItems' failed to satisfy constraint: \
              Map value must satisfy constraint: [Member must have length less than or equal to 25, \
              Member must have length greater than or equal to 1]",
             write_requests_repr(count)
-        ))
-    }
+        )
+    };
+    validation_refusal(vec![clause])
 }
 
 /// Refuse a batch or transaction request whose counts fall outside the
