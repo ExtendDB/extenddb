@@ -471,6 +471,9 @@ async fn api_browser_request_with_listed_host_is_served() {
 
 #[tokio::test]
 async fn console_rebinding_browser_request_gets_html_403() {
+    // The console router's layer gives this policy to every HTML page. The
+    // guard runs outside that router, so its page must carry the policy itself.
+    let policy = crate::console::html_policy(&Html("").into_response()).expect("a page policy");
     for method in ["GET", "POST"] {
         let resp = send(
             guarded_router(vec![]),
@@ -482,6 +485,11 @@ async fn console_rebinding_browser_request_gets_html_403() {
             ],
         )
         .await;
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY),
+            Some(&policy),
+            "{method}"
+        );
         let (status, content_type, body) = body_string(resp).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
         assert!(

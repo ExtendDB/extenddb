@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use extenddb_core::error::DynamoDbError;
@@ -332,15 +332,22 @@ async fn enforce(State(cfg): State<Arc<DevHostGuard>>, req: Request, next: Next)
 
 /// Build the 403 for a refused request, in the shape its surface uses: the
 /// console error page for a `/console` path, the `DynamoDB` JSON error for
-/// everything else.
+/// everything else. The guard runs outside the console router, whose layer
+/// sets the Content-Security-Policy, so the page gets the policy here from
+/// [`crate::console::html_policy`].
 fn reject_response(path: &str, reason: &RejectReason) -> Response {
     let message = reason.message();
     if path.starts_with("/console") {
-        (
+        let mut page = (
             StatusCode::FORBIDDEN,
             Html(crate::console::host_refused_page(&message)),
         )
-            .into_response()
+            .into_response();
+        if let Some(policy) = crate::console::html_policy(&page) {
+            page.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, policy);
+        }
+        page
     } else {
         let request_id = uuid::Uuid::new_v4().to_string();
         crate::response::error_response_with_status(

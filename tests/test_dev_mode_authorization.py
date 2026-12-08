@@ -401,3 +401,8 @@ class TestDevModeHostGuard:
         assert resp.headers.get("content-type", "").startswith("text/html")
         assert _GUARD_MESSAGE in resp.text
         _assert_security_headers(resp)
+        # The page carries the Content-Security-Policy of the console's pages.
+        login = requests.get(f"{_base(endpoint_url)}/console/login", timeout=10)
+        assert login.status_code == 200, login.text
+        policy = login.headers["Content-Security-Policy"]
+        assert resp.headers.get("Content-Security-Policy") == policy
