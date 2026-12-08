@@ -17,7 +17,7 @@ This guide covers deploying extenddb in various environments beyond local develo
 extenddb is a single Rust binary that connects to a storage backend. All durable state lives in the backend; extenddb keeps only short-lived credential, policy, and table-metadata caches in process. This means:
 
 - Multiple extenddb instances can share one backend catalog (with caveats — see Multi-Instance below)
-- The backend's own HA, backup, and replication tools provide durability
+- The backend's own HA, backup, and replication tools provide durability; with `[backup.store]` configured (file-backed SQLite has one by default), table backups go to the store on PostgreSQL, SQLite and MongoDB; without one, and always on Cassandra, they are in-catalog backups inside the database; the [Backup and Restore manual](14-backup-and-restore.md) covers both
 - extenddb can run anywhere the storage backend is reachable
 
 ## Deployment Models
@@ -73,8 +73,8 @@ ExtendDB runs in Docker or Kubernetes. The binary has no runtime dependencies be
 Example Dockerfile:
 
 ```dockerfile
-# Match rust-version in Cargo.toml
-FROM rust:1.95 AS builder
+# Match rust-version in Cargo.toml, and the Debian release of the runtime stage
+FROM rust:1.94.0-bookworm AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release
@@ -120,7 +120,13 @@ exec extenddb serve --foreground --config "$CONFIG"
 
 `extenddb stop` cannot stop a foreground server, because there is no PID file to
 read; stop the container instead, which delivers `SIGTERM` and triggers the same
-graceful shutdown. Outside a container, where you may want `stop` to work, add
+graceful shutdown. With a backup job running the shutdown takes up to 35
+seconds before the workers stop, and up to 76 seconds in all when the database
+is slow to answer (the admin guide's Stopping section); a runtime whose grace
+period is shorter (Docker's default is 10 s) kills the process during the job
+drain, and the reconciler resolves the job's row as it does after a crash. The
+repository's compose files set `stop_grace_period: 80s`, above that sum; a
+compose file of your own needs the same. Outside a container, where you may want `stop` to work, add
 `--write-pid-file` — it writes the PID file to the usual `run_dir` path, which
 then has to be writable.
 
@@ -137,7 +143,7 @@ There is no readiness endpoint yet, so do not expect a Kubernetes
 becomes unreachable. Until a readiness endpoint that probes the storage layer
 exists, treat backend failures as something clients retry through.
 
-For Kubernetes, run `extenddb init` as an init container or a one-time Job, then deploy extenddb as a Deployment with the generated `extenddb.toml` mounted as a ConfigMap or Secret.
+For Kubernetes, run `extenddb init` as an init container or a one-time Job, then deploy extenddb as a Deployment with the generated `extenddb.toml` mounted as a ConfigMap or Secret. A deployment that keeps its stored secrets under a key-encryption key (KEK) file (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section) mounts the KEK as a Secret volume with `defaultMode: 0400`, runs the pod with `securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}`, and points `EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` at the mounted file. kubelet gives the file to root with group 10001 at mode 0440, which the server accepts only when its effective group is 10001. The server cannot see who belongs to that group, and every member can read the file, so give group 10001 no other members. Without `fsGroup` the file belongs to group root and uid 10001 cannot open it. Secrets are unencrypted in etcd unless the cluster enables encryption at rest. The `extenddb encryption-key` commands that need every server stopped run as a Job that mounts the same Secret while the Deployment has 0 replicas.
 
 ### Air-Gapped
 
@@ -146,6 +152,7 @@ ExtendDB requires no internet connectivity. All functionality is self-contained 
 Requirements in the air-gapped environment:
 - A supported storage backend, reachable from the ExtendDB host
 - The `extenddb` binary (statically linked or with matching libc)
+- The KEK file, when the deployment encrypts its stored secrets under one (`[auth.encryption] key_file`), delivered by one of the routes in the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section, with a copy kept away from the host; no key source depends on a network key service
 
 ## Configuring PostgreSQL
 
@@ -204,7 +211,8 @@ extenddb init \
 - [ ] Set `auth.provider = "builtin"` in `extenddb.toml`
 - [ ] Change the admin password from the auto-generated one
 - [ ] Create named accounts and IAM users with least-privilege policies
-- [ ] Disable credential import if not needed: `extenddb settings set allow_credential_import false`
+- [ ] Leave credential import off unless you need it. The server refuses imports unless `allow_credential_import` is `true`. If you enabled it to import keys, turn it off again: `extenddb settings set allow_credential_import false`
+- [ ] Encrypt stored secrets under a KEK file: `extenddb encryption-key switch --key-file <path> --yes` with every server stopped, then set `[auth.encryption] key_file`, and keep a copy of the KEK away from the host (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section)
 
 ### Transport
 
@@ -216,19 +224,20 @@ extenddb init \
 
 - [ ] Set `bind_addr` to the appropriate interface (not `0.0.0.0` unless behind a load balancer)
 - [ ] Firewall: allow only necessary ports (extenddb port, storage backend port)
-- [ ] Consider a reverse proxy (nginx, HAProxy) for TLS termination, rate limiting, and access logging
+- [ ] Consider a reverse proxy (nginx, HAProxy) for TLS termination, rate limiting, and access logging. Unless the proxy preserves the client address, login limits count the proxy's address as the source for every caller behind it (see the security model manual).
 
 ### Database (PostgreSQL)
 
 - [ ] Use a dedicated PostgreSQL user for extenddb with minimal privileges
-- [ ] Configure PostgreSQL `max_connections` ≥ extenddb `pool_size` + 3
+- [ ] Configure PostgreSQL `max_connections` ≥ `2 * pool_size + catalog_pool_size + max_concurrent_jobs`, plus one per overlapping vector index build and one during a schema migration
 - [ ] Enable PostgreSQL TLS
-- [ ] Set up automated backups (pg_dump, WAL archiving, or managed service snapshots)
+- [ ] Set up automated backups that copy the catalog and data databases as one copy: a base backup with WAL archiving or managed service snapshots of the instance (either covers one instance, so only when both databases are on one PostgreSQL instance), or `pg_dump` of both with the server stopped, under `umask 077` (the admin guide's [Data Recovery](05-admin-guide.md#data-recovery) entry)
+- [ ] Configure `[backup.store]` (S3 for production) per the [Backup and Restore manual](14-backup-and-restore.md)
 - [ ] Monitor PostgreSQL disk usage, connection count, and query performance
 
 ### Monitoring
 
-- [ ] Poll `/metrics` for JSON snapshots and forward to your monitoring system (the response is custom JSON, not Prometheus exposition format; convert as needed)
+- [ ] Poll `/metrics` with an admin user's credentials (HTTP Basic auth) for JSON snapshots and forward to your monitoring system (the response is custom JSON, not Prometheus exposition format; convert as needed)
 - [ ] Forward syslog to a log aggregation service
 - [ ] Set up alerts on health check failures (`/health`)
 - [ ] Monitor extenddb process with systemd, supervisord, or equivalent
@@ -261,6 +270,23 @@ User=extenddb
 Group=extenddb
 Restart=on-failure
 RestartSec=5
+# The locked key store that holds the encryption key and the cached signing
+# keys needs about 640 KiB for the default [auth.cache] max_entries. Kernels
+# before 5.16 default the memlock limit to 64 KiB (the admin guide's Memory
+# locking section).
+# With upstream commit 97d34aa65c29, the memfd_secret pages of every process
+# that runs as the extenddb user count together against this limit.
+LimitMEMLOCK=16M
+# On a host that backs up tables of large items, one malloc arena keeps a
+# backup job's high-water mark at the pipeline's terms whatever the number of
+# large items it reads (the admin guide's [backup] max_concurrent_jobs row
+# gives the figures). It costs the request path a few percent (3.5 to 9.2%
+# on GetItem, Query and Scan on SQLite, about 2% on PostgreSQL (the scans,
+# 2.1%)), so the line is left to the operator. On SQLite it also lowers
+# the peak of a restore of tables whose items are larger than a few
+# hundred bytes, of any attribute types (the Backup and Restore manual
+# gives the figures):
+#Environment=MALLOC_ARENA_MAX=1
 
 [Install]
 WantedBy=multi-user.target
@@ -271,13 +297,31 @@ sudo systemctl enable extenddb
 sudo systemctl start extenddb
 ```
 
+To keep the stored secrets under a key-encryption key (KEK) file instead of the catalog key (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section), on a host with systemd 250 or later and a TPM 2.0 chip, seal the KEK to the TPM and let systemd decrypt it at each start of the unit. Keep a copy of the KEK away from the host first: the sealed file opens only with that TPM and is lost with the host.
+
+```bash
+systemd-creds encrypt --with-key=tpm2 --name=extenddb-kek kek /etc/credstore.encrypted/extenddb-kek
+```
+
+Then add two lines to the `[Service]` section above:
+
+```ini
+LoadCredentialEncrypted=extenddb-kek:/etc/credstore.encrypted/extenddb-kek
+Environment=EXTENDDB__AUTH__ENCRYPTION__KEY_FILE=%d/extenddb-kek
+```
+
+Run `extenddb encryption-key switch --key-file <path> --yes` with the unit stopped, through the admin guide's [`systemd-run` example](05-admin-guide.md#delivering-the-kek-file), which runs it as `extenddb` with the credential and gives the path under `/run/credentials/extenddb-keys.service/`, and then start the unit. The plaintext `kek` written under `umask 077` is root's at mode 0600, so the server's user cannot open it, and `/run/credentials/extenddb.service/` does not exist while the unit is stopped. systemd decrypts the credential into `/run/credentials/extenddb.service/` and unmounts that directory when the unit stops. On a ramfs the `extenddb` user owns the file at mode 0400; systemd 254 or later on Linux 6.4 or later uses a tmpfs, where root owns the file and an ACL entry lets the user read it. The server accepts both. With `LimitMEMLOCK=` in the unit the locked key store fits on every kernel; without `key_file` a server that cannot lock its memory warns and starts, with it the server refuses unless `require_locked_memory = false` is set.
+
+With this unit only the `extenddb` user and root can read export files: the server creates them with mode 0600, and the import and export roots and account directories it creates with mode 0700, which the daemon's umask (027) can only narrow; before v0.1.15 that umask gave the `extenddb` group read access (see [the v0.1.15 entry](07-upgrade-manual.md#v0115-export-files-are-created-0600-and-the-import-and-export-directories-the-server-creates-0700) of the upgrade manual). To give a group access to a root, for example to put import files into it, create the root before the first start with that group and the mode you want, since an existing directory keeps its mode; export files in it are still created 0600. Import files go under `<root>/<account id>`. When one directory is both an import and an export root (the deprecated `import_export_root`, or the same path under `[import]` and `[export]`), the first export of an account creates that directory 0700, so also create each `<root>/<account id>` beforehand with the group and mode you want, or use separate import and export roots. Keep each parent directory of a root writable by its owner only (root or `extenddb`): the server logs a warning at startup for a parent directory that group or others can write to without the sticky bit, since a user who can write to it could replace the root.
+
 ## Multi-Instance Considerations
 
 Run one extenddb instance per catalog. Multiple instances behind a load balancer are not supported in this release:
 
 - Credentials, policies, and table metadata are cached in each process (see the cache TTLs in the admin guide). Nothing invalidates a cache on another instance, so a key revoked or a policy changed through one instance stays in force on the others until the TTL expires.
 - Every instance runs every background worker (TTL expiry, GSI backfill, stream retention, control-plane transitions). The workers are safe to run twice, but the work is duplicated.
-- `/health` is a liveness check that does not query the database, so a load balancer cannot use it to take an instance with a broken database connection out of rotation.
+- `/health` is a liveness check that does not query the database, so a load balancer cannot use it to take an instance with a broken database connection out of rotation. It does report the backup store: `components.backup_store` is `unhealthy` and `status` is `degraded` while the configured store cannot be reached or fails its identity check, with HTTP 200 kept, so a store outage never drains a replica.
+- Instances that share a catalog must share one backup store root (`[backup.store]`: one S3 bucket and prefix, or one shared mount that supports hard links, which the store's conditional create needs; some CIFS and FUSE mounts refuse `link(2)` with `EPERM`, and the server then reports the store as having failed validation, with the `link` error in the log line). A host-local directory configured at the same path on each host is not one root: once the catalog has rows for the root, the second instance finds the root's identity file missing or the newest backup's manifest absent and starts with the store unhealthy. While the catalog has no rows for the root (a fresh deployment, or one whose backups were purged), nothing tells the two directories apart: each instance creates its own identity file and store id and both start healthy, and the first backups then split the rows between two ids, which the next check reports as an identity mismatch. `backup purge`, plain `backup sync` and `--prune-missing` all refuse while the store is unhealthy, and `--forget-store` refuses the one root label both directories share. To clear it, keep one directory: remove each row that carries the other directory's store id with `extenddb backup sync --forget-backup <arn>` (`backup list` prints each row's `store_id`; the command runs on the unhealthy store and deletes no object), copy that directory's account directories, without its `extenddb-store.json`, into the kept one as the server's user, keeping directories `0700` and files `0600` (`cp -rp` or `rsync -a`; `backup sync` exits 1 on a directory left `0755`), point every instance at the kept directory over a shared mount, and run plain `backup sync`, which adopts them; or restore the catalog from a copy taken before the split, keep the directory whose store id the restored rows carry, and copy the other directory's account directories into it the same way before `backup sync` (the backups that the other directory's instance took after the catalog's copy are otherwise unknown to it). The [Backup and Restore manual](14-backup-and-restore.md#configuration) gives both, with the case of a `DELETING` row among them. Point every instance at one root before the first backup. To change the root later without losing the backups, reconfigure every instance to the new root, copy the old root's tree there without its `extenddb-store.json` (the new root has its own once the instances restart) and run `extenddb backup sync --move-store <old root>` ([Moving a store to a new root](14-backup-and-restore.md#moving-a-store-to-a-new-root)). Each instance on a host needs its own `spool_path`; the spool's `.lock` refuses a second instance. An existing spool directory must be owned by the server's user with mode `0700`, as the root must; a spool created `0755` stops startup naming it.
 
 On SQLite this limit is enforced: `extenddb serve` holds an exclusive lock on `<database>.lock` and a second server on the same file refuses to start. On PostgreSQL, MongoDB, and Cassandra it is not enforced. On PostgreSQL, if you start a second instance anyway, size `pool_size × instance_count + 3 × instance_count ≤ PostgreSQL max_connections`.
 
@@ -296,7 +340,23 @@ pool_size = 50  # Increase for higher concurrency
 
 Ensure PostgreSQL `max_connections` accommodates the total pool size plus overhead.
 
-Backup and restore work is admitted against the pool so it cannot take every connection from ordinary requests. On PostgreSQL and MongoDB one server runs at most 4 `RestoreTableFromBackup` copies per account and `min(16, pool/2)` in total (PostgreSQL: `pool_size`; MongoDB: the engine's driver pool, `maxPoolSize` in the connection string or `max_connections`, default 10, so 5 restores); a restore that waits more than 30 seconds for a slot is refused with `LimitExceededException` and creates nothing. On SQLite one server runs at most `pool_size / 2 - 1` `CreateBackup` copies at once (between 1 and 16; 4 for the default `pool_size` of 10), each holding its snapshot connection for its duration, and refuses a backup that waited 30 seconds with `LimitExceededException`. A MongoDB restore request that is not registered within 60 seconds answers an internal error while the restore goes on in the background; the MongoDB driver does not enforce `waitQueueTimeoutMS`, so the admission bound is what keeps a flood of restores from holding every pooled connection.
+Backup and restore work is bounded per server by `[backup] max_concurrent_jobs` (default 4): `CreateBackup` and `RestoreTableFromBackup` jobs together, on every backend, and a request that finds every slot held waits up to 30 s for one, holding nothing meanwhile, and is then refused with `LimitExceededException` and creates nothing. On PostgreSQL each running job holds one pooled connection for its copy plus one dedicated connection outside the pool for its claim, and startup raises `pool_size` and `catalog_pool_size` to at least `2 * max_concurrent_jobs + 10` with a warning naming both numbers (the admin guide's `[backup]` table). On SQLite a `CreateBackup` also holds its snapshot connection for its duration, and a server admits at most `pool_size / 2 - 1` of them at once (between 1 and 16; 4 for the default `pool_size` of 10), so that half the pool stays free for ordinary requests, and raises a smaller `pool_size` to `2 * (max_concurrent_jobs + 1)`, at most 34, so that bound refuses no job `max_concurrent_jobs` admits (the admin guide's `max_concurrent_jobs` row; above 16 jobs the slot refuses the seventeenth); a `CreateBackup` over that bound is refused at once with the same `LimitExceededException`. A MongoDB restore request that is not registered within 60 seconds answers an internal error while the restore goes on in the background; the MongoDB driver does not enforce `waitQueueTimeoutMS`, so the admission bound is what keeps a flood of restores from holding every pooled connection.
+
+### Cassandra Connection Pool
+
+The Cassandra backend opens `max_connections` connections per node (default 10)
+and scatters requests across them:
+
+```toml
+[storage.cassandra]
+max_connections = 10  # connections per node
+```
+
+Keep this above 1. A single connection serializes every request's protocol
+stream id onto one socket and leaves no headroom if that socket drops. Spreading
+requests over several connections also divides the stream-id space, which eases a
+driver-level stream-id reuse hazard seen under sustained load with a slow
+statement in flight.
 
 ### PostgreSQL Tuning
 
@@ -305,7 +365,7 @@ Key PostgreSQL settings for extenddb workloads:
 - `shared_buffers`: 25% of available RAM
 - `effective_cache_size`: 75% of available RAM
 - `work_mem`: 64MB (for sort operations in Query/Scan)
-- `max_connections`: ≥ `2 * pool_size + catalog_pool_size`, plus one per vector index build you expect to overlap and one during a schema migration. `pool_size` sizes both the catalog and the data pool, and `max_connections` is per cluster, so the default pool sizes need 60 of PostgreSQL's default 100
+- `max_connections`: ≥ `2 * pool_size + catalog_pool_size + max_concurrent_jobs`, plus one per vector index build you expect to overlap and one during a schema migration. `pool_size` sizes both the catalog and the data pool, each backup or restore job holds one claim connection outside every pool, and `max_connections` is per cluster, so the default pool sizes and the default `max_concurrent_jobs` of 4 need 64 of PostgreSQL's default 100
 
 ### Monitoring Queries
 
@@ -323,6 +383,79 @@ FROM pg_stat_statements WHERE usename = 'extenddb'
 ORDER BY mean_exec_time DESC LIMIT 10;
 ```
 
+### Process Memory
+
+The memory the metrics hold does not grow with the number of requests served.
+Counter metrics are held for at most two minutes before they are flushed to the
+catalog. So the memory they occupy scales with the request rate and not with
+uptime. A GetItem adds five or seven 40-byte points (seven when it returns an
+item), held for 60 to 120 seconds.
+Per-operation latency segments are summed into time buckets per account and
+operation. A bucket is 64 bytes and covers one second of the last five minutes
+or one minute of the last day. A bucket exists only for a second or minute in
+which the account sent that operation. An operation the account sends every
+second holds the most buckets, 1,742, which is 111,488 bytes (109 KiB). An
+operation the account sends once a day holds two buckets. With its keys and
+map entries that is 286 to 429 bytes when the account sends 3 to 40
+operations. The cost steps up each time the account's map of operations grows.
+It is about 475 bytes with 2 operations, and about 810 bytes when the account
+sends only that operation. These figures come from a release build with a counting
+allocator and 1,000 accounts, on 24 November 2026. With the 40
+operations the server dispatches, an account that sends every operation every
+second holds about 4.46 MB (4.25 MiB) of buckets. An account that sends each
+operation once a day holds about 14 KB. The memory of an operation's buckets
+does not shrink when the account sends it less often. The operation keeps the
+largest allocation it reached, up to 111,488 bytes, until a day passes with no
+request for it. Then the five-minute metrics prune drops its buckets, and it
+drops the account once the account holds no operation. That happens 1,440 to
+about 1,446 minutes after the last request. The buckets return to the
+allocator. The process's resident size can
+stay at the high-water mark the allocator reached. So the segments grow with
+the number of accounts that sent a request in the last day. They also grow with
+the seconds and minutes in which each of those accounts was active. Below one
+request a second per operation, they grow with the request rate. Above it, and
+with the table count or uptime, they do not grow.
+
+With `throttling_enabled = true` the throttle manager keeps a read and a write
+token bucket for each account, table name and first value. The first value is
+the value of the first attribute in the `Key` or `Item` of a GetItem, PutItem,
+UpdateItem or DeleteItem. That attribute comes first in name order, or in the
+request's order on a build with the MongoDB backend. So it can be the sort
+key, and on a PutItem it can be any attribute of the `Item`. The pair keeps
+the text of the value and drops its type, so `{"N": "5"}` and `{"S": "5"}`
+share a pair. A first value that is a map, a list, a set, a BOOL or a NULL
+keys its buckets on the empty string. An `S` of `""` keys them there too.
+
+The table name is the `TableName` string as the request sends it. So a table
+ARN and the bare name of the same table key two pairs. The throttle manager
+adds a pair before dispatch, so a request that the engine then refuses still
+adds one. It never drops a bucket. Resident memory then grows with the number
+of accounts, table names and values those requests carry.
+
+Every release through 1.0.0 kept one latency segment record per request that
+reaches dispatch in memory for 24 hours. The upgrade manual's
+[v1.1.0 entry](07-upgrade-manual.md#v110-latency-segments-are-summed-into-time-buckets)
+lists what the change does to the `segments` that `/metrics` returns. A record
+takes about 190 bytes through 0.1.14, and about
+250 from 0.1.15 on, which also stores the account id. On those releases resident
+memory grows for the first 24 hours. It then holds at the level set by the
+busiest 24-hour window the process saw, and it does not come down short of a
+restart. To run one of those releases until you upgrade, size the memory limit
+as
+
+```
+limit >= baseline + bytes_per_request * requests_per_24h * 1.3
+```
+
+where `bytes_per_request` is 190 through 0.1.14 and 250 from 0.1.15 on. The
+factor 1.3 is a modelled allowance for allocator overhead, not a measured
+figure. At 274 requests per second, 23.7 million requests per day, the rule
+gives about 5.5 GiB plus baseline on 0.1.14. On 1.0.0 it gives about 7.2 GiB
+plus baseline. Or restart the process before the limit is reached.
+Stop with SIGTERM or `extenddb stop` so the last partial minute of counter
+metrics is flushed. Only the in-memory latency segments are lost on restart;
+counter metrics are in the catalog.
+
 ---
 
 ## License
@@ -330,6 +463,6 @@ ORDER BY mean_exec_time DESC LIMIT 10;
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
 See [LICENSE](../../LICENSE) for the full text.
 
-This software is provided "as is" without warranty of any kind. ExtendDB is not
-affiliated with, endorsed by, or sponsored by Amazon Web Services. "DynamoDB" is a trademark
-of Amazon.com, Inc.
+This software is provided "as is" without warranty of any kind. ExtendDB is an open
+source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
+"DynamoDB" is a trademark of Amazon.com, Inc. or its affiliates.

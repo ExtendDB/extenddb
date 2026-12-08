@@ -58,6 +58,12 @@ exact path is verified would make a recall regression indistinguishable from a
 scan defect. The partition predicate and the inline filters are evaluated in SQL
 so that `LIMIT` applies after filtering rather than before.
 
+Amended with ADR-0031: the partition predicate and the inline-filter equalities
+are still evaluated in SQL. A search condition they cannot express, a range,
+`IN`, `OR`, `NOT`, a function or a Number equality, is evaluated in ExtendDB on
+the rows the SQL returns in score order, page by page, until `top_k` rows match,
+so `top_k` still applies after filtering.
+
 **4. A score that PostgreSQL cannot compute is bounded in SQL, not in Rust.**
 
 pgvector accumulates distances in single precision, so for vectors of ordinary
@@ -110,11 +116,13 @@ operators, which costs a per-row unpack of every candidate and gives up any inde
 on the column. That trade is worse than the documented asymmetry for an input
 class no real embedding produces.
 
+---
+
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
 See [LICENSE](../../LICENSE) for the full text.
 
-This software is provided "as is" without warranty of any kind. ExtendDB is not
-affiliated with, endorsed by, or sponsored by Amazon Web Services. "DynamoDB" is
-a trademark of Amazon.com, Inc.
+This software is provided "as is" without warranty of any kind. ExtendDB is an open
+source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
+"DynamoDB" is a trademark of Amazon.com, Inc. or its affiliates.

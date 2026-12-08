@@ -70,7 +70,9 @@ pub trait Bootstrapper: Send + Sync {
     /// Create the default account. Idempotent — skips if any account exists.
     async fn bootstrap_default_account(&self) -> OpResult<()>;
 
-    /// Create the initial admin user.
+    /// Create the initial admin user. `init` passes `None` for an
+    /// `EXTENDDB_ADMIN_USER` or `EXTENDDB_ADMIN_PASSWORD` that is unset or
+    /// empty ([`write_bootstrap_rows`]).
     async fn bootstrap_admin_user(
         &self,
         env_user: Option<&str>,
@@ -151,7 +153,7 @@ pub async fn finishes_a_stopped_init(
 /// writes its row only when the catalog lacks it, so on a catalog an earlier
 /// `init` stopped in this writes the rows that `init` did not.
 /// `admin_user` and `admin_password` come from `EXTENDDB_ADMIN_USER` and
-/// `EXTENDDB_ADMIN_PASSWORD`.
+/// `EXTENDDB_ADMIN_PASSWORD`. An empty value is passed on as no value.
 ///
 /// # Errors
 ///
@@ -165,7 +167,10 @@ pub async fn write_bootstrap_rows(
     bootstrapper.bootstrap_default_account().await?;
     // REQ-AUTH-003
     bootstrapper
-        .bootstrap_admin_user(admin_user, admin_password)
+        .bootstrap_admin_user(
+            admin_user.filter(|s| !s.is_empty()),
+            admin_password.filter(|s| !s.is_empty()),
+        )
         .await
 }
 
@@ -238,6 +243,11 @@ pub mod helpers {
     ///
     /// bcrypt is CPU-intensive and should not block the async runtime.
     /// This function spawns a blocking task to perform the hash operation.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "its callers are the server's admin bootstrap and the backends' bootstrappers, \
+                  none of which the wasm build runs"
+    )]
     pub async fn hash_password_async(password: String) -> OpResult<String> {
         tokio::task::spawn_blocking(move || bcrypt::hash(password, bcrypt::DEFAULT_COST))
             .await
@@ -247,14 +257,20 @@ pub mod helpers {
 
     /// Generate a 256-bit AES-GCM encryption key and return it as base64.
     ///
-    /// Uses `aes_gcm::Aes256Gcm::generate_key` with `OsRng` for cryptographically
-    /// secure random key generation.
-    pub fn generate_encryption_key() -> String {
-        use aes_gcm::KeyInit;
+    /// The key bytes come from the shared crypto module's random source
+    /// (`extenddb_core::crypto::fill_random`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the random number generator fails. No key is
+    /// produced in that case.
+    pub fn generate_encryption_key() -> Result<String, String> {
         use base64::Engine;
 
-        let key = aes_gcm::Aes256Gcm::generate_key(&mut aes_gcm::aead::OsRng);
-        base64::engine::general_purpose::STANDARD.encode(key)
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        extenddb_core::crypto::fill_random(&mut key[..])
+            .map_err(|_| "generate encryption key: random number generator failed".to_owned())?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(&key[..]))
     }
 
     /// Check that a CLI arg, if provided, matches the config value.
@@ -426,7 +442,7 @@ pub mod helpers {
 
         #[test]
         fn test_generate_encryption_key_length() {
-            let key_b64 = generate_encryption_key();
+            let key_b64 = generate_encryption_key().expect("generate key");
 
             // Decode to verify it's valid base64 and correct length
             use base64::Engine;
@@ -443,8 +459,8 @@ pub mod helpers {
 
         #[test]
         fn test_generate_encryption_key_uniqueness() {
-            let key1 = generate_encryption_key();
-            let key2 = generate_encryption_key();
+            let key1 = generate_encryption_key().expect("generate key");
+            let key2 = generate_encryption_key().expect("generate key");
 
             // Multiple calls should produce different keys
             assert_ne!(key1, key2, "Encryption keys should be unique");

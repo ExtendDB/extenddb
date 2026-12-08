@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction};
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
     item_size_bytes,
@@ -20,7 +20,7 @@ use extenddb_core::types::{
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf};
-use crate::expression_helpers::resolve_condition;
+use crate::expression_helpers::{resolve_condition, single_item_write_prefix};
 use crate::serialize_output;
 use crate::stream_capture;
 use crate::{DispatchMetrics, DispatchResult};
@@ -36,6 +36,17 @@ use crate::{DispatchMetrics, DispatchResult};
 pub async fn handle_update_item(
     body: Value,
     ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    handle_update_item_with(body, ctx, false).await
+}
+
+/// [`handle_update_item`], sizing the update by its finished item alone when
+/// `finished_item_sizing` is set, as the service sizes a PartiQL `UPDATE`
+/// (see `validate_update_item_size`).
+pub(crate) async fn handle_update_item_with(
+    body: Value,
+    ctx: &OperationContext,
+    finished_item_sizing: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
     // Sequential rather than aggregated, deliberately: UpdateItem stops at the
     // FIRST invalid enum and reports one error, where PutItem and DeleteItem
@@ -61,6 +72,23 @@ pub async fn handle_update_item(
     let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
+    // A number the service cannot read in the key comes next, ahead of the
+    // parameter and expression checks, the table lookup and the key schema
+    // checks (measured 2026-10-27).
+    extenddb_core::validation::number::operations::update_item_key(&input)?;
+
+    // An attribute name over the size limit is input validation: it is
+    // reported ahead of the table lookup, the expressions, the condition and
+    // the index-key checks, whichever map the name arrives through.
+    extenddb_core::validation::validate_expression_attribute_name_sizes(
+        input.expression_attribute_names.as_ref(),
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+        extenddb_core::validation::AttributeNameRequestForm::SingleItem,
+    )?;
+    if let Some(updates) = &input.attribute_updates {
+        extenddb_core::validation::validate_attribute_updates_name_sizes(updates, &ctx.limits)?;
+    }
 
     // Validate Update/Condition expressions (and AttributeUpdates
     // desugaring) before the existence check; key, item-content nesting, and
@@ -88,10 +116,14 @@ pub async fn handle_update_item(
             ("ConditionExpression", has_condition),
         ],
     )?;
+    // A legacy Expected value's number is read ahead of the condition
+    // (measured 2026-11-11).
+    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
 
     // Desugar legacy AttributeUpdates into UpdateExpression if present.
     let (effective_update_expr, extra_expr_values, extra_expr_names) =
         if let Some(attr_updates) = &input.attribute_updates {
+            crate::attribute_updates::validate_action_value_types(attr_updates)?;
             desugar_attribute_updates(attr_updates)?
         } else {
             (
@@ -123,13 +155,16 @@ pub async fn handle_update_item(
     };
 
     let has_expr = has_update_expr || has_condition;
+    // The single-item write APIs name no expression in the values message and
+    // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
         input.expression_attribute_names.as_ref(),
         has_expr,
         input.expression_attribute_values.as_ref(),
         has_expr,
-        &[ExpressionKind::Update, ExpressionKind::Condition],
-    )?;
+        &[],
+    )
+    .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
     extenddb_core::validation::validate_conditional_operator_usage(
@@ -137,40 +172,37 @@ pub async fn handle_update_item(
         input.expected.as_ref().map_or(0, HashMap::len),
     )?;
 
-    let (condition, maps) = resolve_condition(
+    // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
+    // references, functions, and operand types) before it looks at the
+    // UpdateExpression: a request with a defect in each reports the
+    // condition's (measured 2026-10-14). `resolve_condition` runs that pass.
+    let (condition, mut maps) = resolve_condition(
         input.condition_expression.as_deref(),
         effective_expr_names.as_ref(),
         effective_expr_values.as_ref(),
         input.expected.as_ref(),
         input.conditional_operator,
         &ctx.limits,
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
+    // The storage layer sizes a desugared legacy update against the item limit
+    // the way the service sizes `AttributeUpdates`, not an expression.
+    maps.legacy_attribute_updates = input.attribute_updates.is_some();
+    maps.finished_item_sizing = finished_item_sizing;
 
     // No UpdateExpression and no AttributeUpdates: no-op upsert.
-    // Some("") still errors via parse_update_expr.
+    // Some("") still errors via parse_update_expr_checked. The checked parse
+    // runs the service's ordered walk over the parsed actions (function
+    // names, operand counts and types, undefined references, repeated
+    // sections) and then the overlapping-path rule, all ahead of the table
+    // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
-        crate::expression_helpers::parse_update_expr(update_expr, &ctx.limits)?
+        crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
+            .map_err(single_item_write_prefix)?
     } else {
         Vec::new()
     };
-
-    // Reject an undefined #name before the existence check
-    // (otherwise it is only raised later, during execution).
-    for action in &actions {
-        let path = match action {
-            UpdateAction::Set { path, .. }
-            | UpdateAction::Remove { path }
-            | UpdateAction::Add { path, .. }
-            | UpdateAction::Delete { path, .. } => path,
-        };
-        for el in path {
-            if let PathElement::Attribute(name) = el
-                && let Some(ref_name) = name.strip_prefix('#')
-            {
-                maps.resolve_name(ref_name)?;
-            }
-        }
-    }
+    let action_refs: Vec<&UpdateAction> = actions.iter().collect();
 
     if input.expected.is_none()
         || input
@@ -183,10 +215,11 @@ pub async fn handle_update_item(
             &maps.names,
             &maps.values,
             &exprs,
-            &actions.iter().collect::<Vec<_>>(),
+            &action_refs,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
-        )?;
+        )
+        .map_err(single_item_write_prefix)?;
     }
 
     let key_info = ctx
@@ -226,6 +259,30 @@ pub async fn handle_update_item(
 
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
+
+    // A literal operand assigned to a secondary-index key must carry the key's
+    // declared type. DynamoDB checks this on the statement itself, ahead of
+    // the condition and ahead of applying any action, so it is reported even
+    // when the condition would fail or another action could not be applied.
+    // A value computed from the existing item is checked by the storage layer
+    // on the written item instead.
+    {
+        let idx_refs: Vec<extenddb_core::validation::IndexKeyRef<'_>> = key_info
+            .global_secondary_indexes
+            .iter()
+            .chain(key_info.local_secondary_indexes.iter())
+            .map(|idx| extenddb_core::validation::IndexKeyRef {
+                index_name: &idx.index_name,
+                key_schema: &idx.key_schema,
+            })
+            .collect();
+        extenddb_core::validation::validate_index_key_literal_operands(
+            &actions,
+            &idx_refs,
+            &key_info.attribute_definitions,
+            &maps,
+        )?;
+    }
 
     let return_old = matches!(
         input.return_values,

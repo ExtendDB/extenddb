@@ -3,8 +3,7 @@
 
 //! `update_item` implementation for the Cassandra backend.
 
-use cdrs_tokio::consistency::Consistency;
-use cdrs_tokio::query::BatchQueryBuilder;
+use crate::cassandra_util::PolicySession as _;
 use extenddb_core::expression::{self, Expr, ExpressionMaps, UpdateAction};
 use extenddb_core::types::{Item, KeyType, TableKeyInfo};
 use extenddb_core::validation;
@@ -13,8 +12,10 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{parse_sk, pk_to_text, sk_column};
 
 use super::ddl::data_table_name;
+use super::delete_item::{ttl_claim_backoff, ttl_claim_window_ms};
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
+use crate::cassandra_util::{Stmt, batch};
 use crate::stream_util::stream_record_statement;
 
 // 400 KB limit from DynamoDB specification
@@ -22,10 +23,29 @@ const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 
 /// Maximum OCC retry attempts before giving up.
 const OCC_MAX_RETRIES: u32 = 20;
-/// Base sleep for OCC backoff in milliseconds.
-const OCC_BASE_DELAY_MS: u64 = 2;
-/// Exponent cap for OCC backoff (max sleep = base * 2^cap = 16ms).
-const OCC_EXP_CAP: u32 = 3;
+
+/// Sleep before the retry after zero-based attempt `attempt`, and return the
+/// window in milliseconds that the sleep is below. All three retry sites of
+/// `update_item_impl` sleep through this function, and it sleeps through
+/// `ttl_claim_backoff`, the function PutItem and DeleteItem use for their
+/// version check, so the windows cannot drift apart. UpdateItem keeps its own,
+/// larger attempt count.
+///
+/// The window was 2 ms doubling to 16 ms and added up to 286 ms over all
+/// retries. Then some of 50 concurrent `ADD` calls on one item used every
+/// attempt when five servers shared one Cassandra node (144 of 100,000 calls
+/// in the runs of #878). The windows of `ttl_claim_window_ms` add up to
+/// 3,836 ms.
+///
+/// A test that armed `record_update_item_sleeps` for `account_id` gets the
+/// window recorded and no sleep.
+async fn occ_backoff(account_id: &str, attempt: u32) -> u64 {
+    let window_ms = ttl_claim_window_ms(attempt);
+    if !crate::test_hooks::update_item_sleep_skipped(account_id, window_ms) {
+        ttl_claim_backoff(attempt).await;
+    }
+    window_ms
+}
 
 impl CassandraEngine {
     /// Implementation of `DataEngine::update_item`.
@@ -60,12 +80,9 @@ impl CassandraEngine {
             ),
             self.ttl_config_for_table(&key_info.account_id, &key_info.table_name),
         )?;
-        let sys_delay = if indexes.is_empty() {
-            0
-        } else {
-            self.gsi_default_delay_ms
-                .load(std::sync::atomic::Ordering::Relaxed)
-        };
+        // Read live, once per write call (not per OCC attempt), and only
+        // when some GSI follows the system setting.
+        let sys_delay = self.system_index_delay(&indexes).await;
         // Resolve sort key once — used in every iteration of the OCC loop.
         let (sk_opt, sk_col_opt) = if let Some(sk_elem) = key_info
             .key_schema
@@ -106,9 +123,7 @@ impl CassandraEngine {
                     if attempt == OCC_MAX_RETRIES {
                         return Err(StorageError::TransactionConflict(message));
                     }
-                    let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                    let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                    occ_backoff(&key_info.account_id, attempt).await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -153,6 +168,36 @@ impl CassandraEngine {
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
             validation::validate_item_size(&item, MAX_ITEM_SIZE_BYTES)
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+            // Secondary-index keys on the written item, once the condition has
+            // passed and the statement is applied. Literal operands were
+            // checked by the engine ahead of the condition; what remains here
+            // is a value computed from the existing item (an attribute
+            // reference, the fallback of if_not_exists) of the wrong type, and
+            // a key left empty. Without this the value reaches the index row
+            // write and the malformed row breaks later writes to the same item.
+            if !indexes.is_empty() {
+                let idx_refs = super::index::index_key_refs(&indexes);
+                validation::validate_index_key_types_after_update(
+                    &item,
+                    &idx_refs,
+                    &key_info.attribute_definitions,
+                )
+                .map_err(|e| StorageError::Validation(e.to_string()))?;
+                validation::validate_index_key_not_empty(
+                    &item,
+                    &idx_refs,
+                    validation::SecondaryIndexEmptyContext::UpdateExpression,
+                )
+                .map_err(|e| StorageError::Validation(e.to_string()))?;
+            }
+
+            // REMOVE and DELETE on a key that holds no item change nothing: the
+            // service writes no item and emits no stream record (issue #478).
+            // The actions were still applied above so that their validation
+            // errors surface the same way as on an existing item.
+            if !item_existed && expression::removes_only(actions) {
+                return Ok((None, None));
+            }
 
             let new_item = if return_new { Some(item.clone()) } else { None };
 
@@ -161,19 +206,23 @@ impl CassandraEngine {
             let item_json_str = item_json.to_string();
 
             let ttl_claim = if ttl_config.is_some() {
-                match self
-                    .acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
-                    .await
-                {
+                let claim_result =
+                    if crate::test_hooks::update_item_claim_lost(&key_info.account_id) {
+                        Err(StorageError::TransactionConflict(
+                            "Item is being modified by a concurrent operation".to_owned(),
+                        ))
+                    } else {
+                        self.acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
+                            .await
+                    };
+                match claim_result {
                     Ok(claim) => claim,
                     // Losing the claim is the same class of event as losing the
                     // OCC race: the image moved, so re-read and rebuild rather
                     // than failing the caller's write.
                     Err(StorageError::TransactionConflict(_)) => {
                         if attempt < OCC_MAX_RETRIES {
-                            let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                            let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                            tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                            occ_backoff(&key_info.account_id, attempt).await;
                         }
                         continue;
                     }
@@ -185,8 +234,10 @@ impl CassandraEngine {
             let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
 
             // --- WRITE (with OCC or TTL-claim guard) ---
-            let write_result = self
-                .occ_write(
+            let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
+                Ok(false)
+            } else {
+                self.occ_write(
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
@@ -206,7 +257,8 @@ impl CassandraEngine {
                     ttl_claim,
                     mutation_timestamp,
                 )
-                .await;
+                .await
+            };
             // On success the claimed path's batch cleared the claim columns at
             // its pinned timestamp; the detached exact release covers a
             // trailing local clock. A failed write may still hold the claim,
@@ -225,9 +277,7 @@ impl CassandraEngine {
 
             // Lost the race — back off and retry.
             if attempt < OCC_MAX_RETRIES {
-                let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                occ_backoff(&key_info.account_id, attempt).await;
             }
         }
 
@@ -250,14 +300,14 @@ impl CassandraEngine {
         sk: Option<&extenddb_storage::util::SortKeyValue>,
         sk_col: Option<&'static str>,
         ttl_enabled: bool,
-    ) -> Result<(Option<Item>, i64), StorageError> {
+    ) -> Result<(Option<Item>, Option<i64>), StorageError> {
         use cdrs_tokio::types::IntoRustByName as _;
 
         let row_opt = if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
             let q = format!(
                 "SELECT item_data, version, prepared_txn_id FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
             );
-            let result = query_with_pk_sk(&self.session, &q, pk_text, sk).await?;
+            let result = query_with_pk_sk(&self.session, &q, Stmt::Read, pk_text, sk).await?;
             result
                 .response_body()
                 .map_err(|e| StorageError::Internal(format!("occ_read response_body: {e}")))?
@@ -279,7 +329,7 @@ impl CassandraEngine {
         };
 
         let Some(row) = row_opt else {
-            return Ok((None, 0));
+            return Ok((None, None));
         };
 
         let prepared_txn_id: Option<uuid::Uuid> = row.get_by_name("prepared_txn_id").ok().flatten();
@@ -289,7 +339,7 @@ impl CassandraEngine {
 
         // Static partition metadata can produce a physical row with no logical item.
         let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-        let version: i64 = row.get_by_name("version").ok().flatten().unwrap_or(0);
+        let version: Option<i64> = row.get_by_name("version").ok().flatten();
 
         Ok((item_data.map(json_to_item).transpose()?, version))
     }
@@ -307,7 +357,7 @@ impl CassandraEngine {
         sk: Option<&extenddb_storage::util::SortKeyValue>,
         sk_col: Option<&'static str>,
         item_json_str: &str,
-        version: i64,
+        version: Option<i64>,
         item_existed: bool,
         indexes: &[super::index::IndexMeta],
         key_info: &TableKeyInfo,
@@ -333,7 +383,13 @@ impl CassandraEngine {
             )
         });
 
-        let next_version = version + 1;
+        // The version this write stores, and the write timestamp of the index
+        // rows it produces (see `data::version`). On the claimed path the clock
+        // reading is the mutation timestamp pinned right after the claim.
+        let next_version = super::version::next_row_version_at(
+            version,
+            mutation_timestamp.unwrap_or_else(super::version::now_micros),
+        )?;
 
         // Build the LWT statement used when no TTL claim owns the existing row.
         let (lwt_cql, lwt_qv) = if item_existed {
@@ -348,7 +404,7 @@ impl CassandraEngine {
                     next_version.into(),
                     cdrs_tokio::types::value::Value::from(pk_text),
                     super::index::sk_to_value(sk),
-                    version.into(),
+                    super::version::fence_value(version),
                 ];
                 (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
             } else {
@@ -360,29 +416,31 @@ impl CassandraEngine {
                     item_json_str.into(),
                     next_version.into(),
                     cdrs_tokio::types::value::Value::from(pk_text),
-                    version.into(),
+                    super::version::fence_value(version),
                 ];
                 (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
             }
         } else if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
             let cql = format!(
-                "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = 1 \
+                "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ? \
                  WHERE pk = ? AND {sk_col} = ? \
                  IF item_data = null AND prepared_txn_id = null"
             );
             let vals = vec![
                 item_json_str.into(),
+                next_version.into(),
                 cdrs_tokio::types::value::Value::from(pk_text),
                 super::index::sk_to_value(sk),
             ];
             (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
         } else {
             let cql = format!(
-                "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = 1 \
+                "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ? \
                  WHERE pk = ? IF item_data = null AND prepared_txn_id = null"
             );
             let vals = vec![
                 item_json_str.into(),
+                next_version.into(),
                 cdrs_tokio::types::value::Value::from(pk_text),
             ];
             (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
@@ -392,7 +450,7 @@ impl CassandraEngine {
             // Preserve f997485's Paxos linearization for ordinary writes.
             let result = self
                 .session
-                .query_with_values(&lwt_cql, lwt_qv)
+                .run(Stmt::Lwt, &lwt_cql, lwt_qv)
                 .await
                 .map_err(|e| StorageError::Internal(format!("occ_write lwt: {e}")))?;
             if !crate::cassandra_util::lwt_applied(&result)? {
@@ -405,12 +463,19 @@ impl CassandraEngine {
 
         // Cassandra cannot mix an LWT with non-LWT statements in one batch. For a
         // claimed row, the exact claim is the fence and the base write joins this
-        // LOGGED BATCH. For an unclaimed row, the LWT above commits first and this
-        // batch durably records all secondary effects and reconciliation work.
-        let mut batch = BatchQueryBuilder::new().with_consistency(Consistency::LocalQuorum);
+        // LOGGED BATCH at the pinned mutation timestamp: the claim cells it
+        // clears must not land above a later claim's Paxos timestamp, so the
+        // batch stays on the wall clock and the claim serializes the writers.
+        // For an unclaimed row, the LWT above commits first and this batch
+        // durably records all secondary effects and reconciliation work. Its
+        // index statements carry the version that LWT stored, so index rows
+        // resolve in base-row commit order, and its queue rows and stream
+        // record keep Cassandra's timestamp (`data::version`).
+        let mut batch = batch();
         if let Some(timestamp) = mutation_timestamp {
             batch = batch.with_timestamp(timestamp);
         }
+        let index_stamp = mutation_timestamp.is_none().then_some(next_version);
 
         if ttl_claim.is_some() {
             let (update_cql, update_qv) = if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
@@ -442,7 +507,7 @@ impl CassandraEngine {
         }
 
         if !indexes.is_empty() {
-            super::index::sync_indexes(
+            super::index::sync_indexes_at(
                 &mut batch,
                 data_keyspace,
                 &key_info.key_schema,
@@ -451,6 +516,7 @@ impl CassandraEngine {
                 pre_mutation_item,
                 Some(new_item),
                 sys_delay,
+                index_stamp,
             )?;
         }
 
@@ -466,6 +532,7 @@ impl CassandraEngine {
                 pre_mutation_item,
                 Some(new_item),
                 sys_delay,
+                next_version,
             )
             .await?
         };
@@ -500,7 +567,7 @@ impl CassandraEngine {
             .build()
             .map_err(|error| StorageError::Internal(error.to_string()))?;
         self.session
-            .batch(built)
+            .run_batch(built)
             .await
             .map_err(|error| StorageError::Internal(format!("occ_write batch: {error}")))?;
 
@@ -509,5 +576,28 @@ impl CassandraEngine {
         }
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OCC_MAX_RETRIES;
+    use crate::data::delete_item::ttl_claim_window_ms;
+
+    #[test]
+    fn window_starts_at_4_ms_and_stops_at_256_ms() {
+        assert_eq!(ttl_claim_window_ms(0), 4);
+        assert_eq!(ttl_claim_window_ms(6), 256);
+        assert_eq!(ttl_claim_window_ms(OCC_MAX_RETRIES), 256);
+    }
+
+    /// The loop sleeps after each lost attempt but the last, each sleep below
+    /// its window. With the old 16 ms cap the windows added up to 286 ms, and
+    /// some of 50 concurrent `ADD` calls on one item used every attempt in
+    /// the five-server runs.
+    #[test]
+    fn retry_windows_add_up_to_3836_ms() {
+        let windows: u64 = (0..OCC_MAX_RETRIES).map(ttl_claim_window_ms).sum();
+        assert_eq!(windows, 3_836);
     }
 }

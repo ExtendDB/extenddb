@@ -108,7 +108,7 @@ aws dynamodb create-table \
     }]'
 ```
 
-Tables transition through `CREATING` → `ACTIVE` status. The transition delay is configurable via the `control_plane_delay_seconds` runtime setting (default: 5 seconds). Poll with DescribeTable until `TableStatus` is `ACTIVE` before performing operations on the table.
+Tables transition through `CREATING` → `ACTIVE` status. The transition delay is configurable via the `control_plane_delay_seconds` runtime setting (default: 0.25 seconds). Poll with DescribeTable until `TableStatus` is `ACTIVE` before performing operations on the table.
 
 ### DeleteTable
 
@@ -388,8 +388,17 @@ aws dynamodbstreams describe-stream \
 aws dynamodbstreams get-shard-iterator \
     --endpoint-url https://127.0.0.1:18443 \
     --stream-arn "<stream-arn>" \
-    --shard-id "shard-0" \
+    --shard-id "<shard-id>" \
     --shard-iterator-type TRIM_HORIZON
+
+# Get a shard iterator positioned at the first record created at or after a
+# point in time (epoch seconds, fractional milliseconds allowed)
+aws dynamodbstreams get-shard-iterator \
+    --endpoint-url https://127.0.0.1:18443 \
+    --stream-arn "<stream-arn>" \
+    --shard-id "<shard-id>" \
+    --shard-iterator-type AT_TIMESTAMP \
+    --timestamp 1792764248.050
 
 # Read records
 aws dynamodbstreams get-records \
@@ -425,7 +434,15 @@ the declared number of dimensions. An item that omits it is stored and simply do
 not appear in that index, the same way a GSI ignores an item missing its key.
 
 `SearchVectors` returns the nearest items with a `Score` per hit, ordered nearest
-first, and takes an optional `TopK` up to 100.
+first, and takes a `TopK` from 1 to 100. A `SearchConditionExpression` takes up
+to 50 conditions, one `=` on the index's HASH attribute among them. A condition on
+an inline filter attribute takes `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`,
+`attribute_exists` or `attribute_not_exists`, and conditions combine with `AND`,
+`OR`, `NOT` and parentheses. The
+`search_inequality_filters` runtime setting can limit this grammar to a list of
+accounts, or turn it off. Without it, a condition is an AND of at most 19
+equalities, one per attribute, each written as `attribute = :value`, and a Number
+compares exactly.
 
 Four things are worth knowing before building on it.
 
@@ -571,7 +588,7 @@ extenddb reproduces DynamoDB error responses exactly. Common errors:
 | PartiQL | ✗ (not planned) |
 | DAX | ✗ (not applicable) |
 | Global Tables | ✗ (future) |
-| On-demand backups (CreateBackup / RestoreTableFromBackup) | ✓ |
+| On-demand backups (CreateBackup / RestoreTableFromBackup) | ✓: CreateBackup to the configured filesystem or S3 backup store on PostgreSQL, SQLite and MongoDB (in-catalog without one and on Cassandra); RestoreTableFromBackup from the store into every backend (a filesystem or S3 store; a backup taken on one backend restores into another once the target's catalog has a row for it: copy its prefix under the target's root and run `extenddb backup sync`, or adopt the source's root with `extenddb backup sync --adopt-store`, which moves the root to the target's catalog: stop the source's servers first, and they then report the store owned by another catalog), and of in-catalog backups |
 | Point-in-time recovery | ✗ (`UpdateContinuousBackups` refuses to enable it; see differences-from-dynamodb.md) |
 | Import/Export (local filesystem) | ✓ (FileSource instead of S3) |
 
@@ -582,6 +599,6 @@ extenddb reproduces DynamoDB error responses exactly. Common errors:
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
 See [LICENSE](../../LICENSE) for the full text.
 
-This software is provided "as is" without warranty of any kind. ExtendDB is not
-affiliated with, endorsed by, or sponsored by Amazon Web Services. "DynamoDB" is a trademark
-of Amazon.com, Inc.
+This software is provided "as is" without warranty of any kind. ExtendDB is an open
+source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
+"DynamoDB" is a trademark of Amazon.com, Inc. or its affiliates.

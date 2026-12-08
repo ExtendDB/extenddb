@@ -13,7 +13,7 @@ use extenddb_core::types::{PutItemInput, PutItemOutput, ReturnValues, item_size_
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf};
-use crate::expression_helpers::resolve_condition;
+use crate::expression_helpers::{resolve_condition, single_item_write_prefix};
 use crate::serialize_output;
 use crate::stream_capture;
 use crate::{DispatchMetrics, DispatchResult};
@@ -88,11 +88,35 @@ pub async fn handle_put_item(
         {
             DynamoDbError::ValidationException(msg)
         } else {
-            DynamoDbError::SerializationException(format!(
-                "Start of structure or map found where not expected: {e}"
-            ))
+            crate::serialization_exception(msg)
         }
     })?;
+
+    // An attribute name over the size limit is input validation: the service
+    // reports it ahead of the table lookup, so a request naming a missing
+    // table answers with the name refusal. A name that arrives only through
+    // the condition's ExpressionAttributeNames is refused the same way.
+    extenddb_core::validation::validate_attribute_name_sizes(
+        &input.item,
+        &ctx.limits,
+        extenddb_core::validation::AttributeNameRequestForm::SingleItem,
+    )?;
+    extenddb_core::validation::validate_expression_attribute_name_sizes(
+        input.expression_attribute_names.as_ref(),
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+        extenddb_core::validation::AttributeNameRequestForm::SingleItem,
+    )?;
+
+    // A number the service cannot read or a value nested too deep in the item
+    // is reported ahead of the mixed-parameter check, the expression checks,
+    // the table lookup and the key schema checks (measured 2026-10-27).
+    // Numbers come first, as before this check; the service's order follows
+    // the request body, which `Item` does not keep. An attribute name over
+    // the size limit comes before both: the service answered either fault for
+    // one item holding both (measured 2026-11-11).
+    // The later `validate_put_item` repeats both and cannot fail after this.
+    extenddb_core::validation::number::operations::put_item_item(&input)?;
 
     // Reject mixing legacy and expression parameters, then EAN/EAV supplied
     // without a referencing expression.
@@ -109,13 +133,25 @@ pub async fn handle_put_item(
         ],
         &[("ConditionExpression", has_expression)],
     )?;
+    // The ExpressionAttributeValues follow the mixed-parameter check and
+    // precede the other expression checks and the table lookup (measured
+    // 2026-10-27). A value nested too deep comes ahead of a malformed number,
+    // as before this check; the service answered either on two sends.
+    // The later nesting check repeats this one and cannot fail after it.
+    extenddb_core::validation::number::operations::put_item_values(&input)?;
+    // A legacy Expected value's number is read ahead of the condition
+    // (measured 2026-11-11).
+    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
+    // The single-item write APIs name no expression in the values message and
+    // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
         input.expression_attribute_names.as_ref(),
         has_expression,
         input.expression_attribute_values.as_ref(),
         has_expression,
-        &[extenddb_core::expression::ExpressionKind::Condition],
-    )?;
+        &[],
+    )
+    .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
     extenddb_core::validation::validate_conditional_operator_usage(
@@ -138,7 +174,8 @@ pub async fn handle_put_item(
         input.expected.as_ref(),
         input.conditional_operator,
         &ctx.limits,
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     if input.expected.is_none()
         || input
@@ -147,6 +184,9 @@ pub async fn handle_put_item(
             .is_some_and(std::collections::HashMap::is_empty)
     {
         let exprs: Vec<&extenddb_core::expression::Expr> = condition.iter().collect();
+        // The condition's references, functions, and operand types were
+        // checked by `resolve_condition`; the unused check follows them and
+        // runs ahead of the table lookup, as on the service.
         extenddb_core::expression::validate_unused_attributes(
             &maps.names,
             &maps.values,
@@ -154,7 +194,8 @@ pub async fn handle_put_item(
             &[],
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
-        )?;
+        )
+        .map_err(single_item_write_prefix)?;
     }
 
     let key_info = ctx

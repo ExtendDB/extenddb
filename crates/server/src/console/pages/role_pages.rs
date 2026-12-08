@@ -15,20 +15,21 @@ use serde::Deserialize;
 use crate::console::ConsoleState;
 use crate::console::html;
 
-use super::{CsrfOnly, identity_label, is_admin, op_error_message, require_csrf, require_session};
+use super::account_scope::require_account_session;
+use super::{CsrfOnly, identity_label, is_admin, op_error_message, require_csrf};
 
-/// GET /console/accounts/{id}/roles/new
+/// GET /console/accounts/{id}/new-role
 pub async fn new_role_form(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path(account_id): Path<String>,
 ) -> Response {
-    let session = match require_session(&headers, &state).await {
+    let session = match require_account_session(&headers, &state, &account_id).await {
         Ok(s) => s,
         Err(r) => return r,
     };
     if !is_admin(&session.identity) {
-        return Redirect::to(&format!("/console/accounts/{account_id}")).into_response();
+        return Redirect::to("/console").into_response();
     }
 
     let nav = html::nav_bar(&identity_label(&session.identity));
@@ -43,7 +44,7 @@ pub async fn new_role_form(
     let content = format!(
         r#"{crumbs}<h1>Create Role</h1>
 <div class="card">
-<form method="post" action="/console/accounts/{eid}/roles/new">
+<form method="post" action="/console/accounts/{eid}/new-role">
 <label for="role_name">Role Name</label>
 <input id="role_name" name="role_name" type="text" required>
 <label for="trust_policy">Trust Policy (JSON)</label>
@@ -72,7 +73,7 @@ pub async fn new_role_form(
     .into_response()
 }
 
-/// POST /console/accounts/{id}/roles/new
+/// POST /console/accounts/{id}/new-role
 #[derive(Deserialize)]
 pub struct CreateRoleForm {
     #[serde(rename = "_csrf", default)]
@@ -87,24 +88,24 @@ pub async fn create_role(
     Path(account_id): Path<String>,
     Form(form): Form<CreateRoleForm>,
 ) -> Response {
-    let session = match require_session(&headers, &state).await {
+    let session = match require_account_session(&headers, &state, &account_id).await {
         Ok(s) => s,
         Err(r) => return r,
     };
     if !is_admin(&session.identity) {
-        return Redirect::to(&format!("/console/accounts/{account_id}")).into_response();
+        return Redirect::to("/console").into_response();
     }
     if let Err(r) = require_csrf(&form.csrf, &session) {
         return r;
     }
 
     // Same name rule as the management API (`management::iam_role::create_role`).
-    if !crate::management::is_valid_iam_name(&form.role_name) {
+    if !crate::management::is_valid_path_name(&form.role_name) {
         let nav = html::nav_bar(&identity_label(&session.identity));
         let content = format!(
             "<h1>Create Role</h1>{}",
             html::alert_error(
-                "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at"
+                "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or .."
             )
         );
         return Html(html::layout_csrf(
@@ -188,10 +189,15 @@ pub async fn role_detail(
     headers: HeaderMap,
     Path((account_id, role_name)): Path<(String, String)>,
 ) -> Response {
-    let session = match require_session(&headers, &state).await {
+    let session = match require_account_session(&headers, &state, &account_id).await {
         Ok(s) => s,
         Err(r) => return r,
     };
+    // The page shows the role's trust policy, policies and tags, which the
+    // management API gives admins only.
+    if !is_admin(&session.identity) {
+        return Redirect::to("/console").into_response();
+    }
 
     let nav = html::nav_bar(&identity_label(&session.identity));
     let eid = html::escape(&account_id);
@@ -227,7 +233,7 @@ pub async fn role_detail(
         let _ = write!(
             content,
             r#"<form class="inline" method="post" action="/console/accounts/{eid}/roles/{ern}/delete"
-                onsubmit="return confirm('Delete role {ern}?')">
+                data-confirm="Delete role {ern}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete Role</button>
 </form>"#
         );
@@ -254,12 +260,7 @@ pub async fn role_detail(
     for pname in &detail.policies {
         let ep = html::escape(pname);
         let delete_btn = if is_admin(&session.identity) {
-            format!(
-                r#"<form class="inline" method="post" action="/console/accounts/{eid}/roles/{ern}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form>"#
-            )
+            super::policy_delete_form("role", &eid, &ern, pname)
         } else {
             String::new()
         };
@@ -296,12 +297,12 @@ pub async fn delete_role(
     Path((account_id, role_name)): Path<(String, String)>,
     Form(form): Form<CsrfOnly>,
 ) -> Response {
-    let session = match require_session(&headers, &state).await {
+    let session = match require_account_session(&headers, &state, &account_id).await {
         Ok(s) => s,
         Err(r) => return r,
     };
     if !is_admin(&session.identity) {
-        return Redirect::to(&format!("/console/accounts/{account_id}")).into_response();
+        return Redirect::to("/console").into_response();
     }
     if let Err(r) = require_csrf(&form.csrf, &session) {
         return r;

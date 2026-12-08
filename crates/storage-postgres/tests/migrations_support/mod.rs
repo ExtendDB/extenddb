@@ -146,10 +146,11 @@ impl Drop for Guard {
                     .await
                 {
                     for n in &names {
-                        let _ =
-                            sqlx::query(&format!("DROP DATABASE IF EXISTS \"{n}\" WITH (FORCE)"))
-                                .execute(&admin)
-                                .await;
+                        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "DROP DATABASE IF EXISTS \"{n}\" WITH (FORCE)"
+                        )))
+                        .execute(&admin)
+                        .await;
                     }
                     admin.close().await;
                 }
@@ -184,7 +185,7 @@ impl Scratch {
         names.extend(others.iter().map(|suffix| format!("{stem}{suffix}")));
         let admin = pool(&format!("{base}/postgres"), 1).await;
         for n in &names {
-            sqlx::query(&format!("CREATE DATABASE \"{n}\""))
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{n}\"")))
                 .execute(&admin)
                 .await
                 .expect("create a scratch database");
@@ -214,7 +215,17 @@ impl Scratch {
     }
 
     /// The runner's target, which writes the data connection rows as `init`.
+    /// The tests hold sessions of their own on the scratch databases (lock
+    /// holders, observers), so the target leaves out migration 13's check for
+    /// other sessions; [`Scratch::target_checking_sessions`] keeps it.
     pub fn target(&self) -> PostgresTarget {
+        self.target_checking_sessions()
+            .with_other_sessions_allowed()
+    }
+
+    /// [`Scratch::target`] with migration 13's check for other sessions, as
+    /// `extenddb migrate --yes` runs it.
+    pub fn target_checking_sessions(&self) -> PostgresTarget {
         PostgresTarget::new(self.options(), &self.data_name)
             .with_data_connection_row(self.data_url())
     }
@@ -240,7 +251,7 @@ impl Scratch {
             let sql = std::fs::read_to_string(dir.join(file))
                 .unwrap_or_else(|e| panic!("{state}/{file}: {e}"));
             let p = pool(&url, 1).await;
-            sqlx::raw_sql(&sql)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
                 .execute(&p)
                 .await
                 .unwrap_or_else(|e| panic!("load {state}/{file}: {e}"));
@@ -537,7 +548,7 @@ pub async fn legacy_rows(p: &PgPool) -> Vec<String> {
 }
 
 pub async fn count(p: &PgPool, sql: &str) -> i64 {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .fetch_one(p)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
@@ -565,4 +576,29 @@ pub fn note_steps(note: &str) -> Vec<(String, String)> {
         n += 1;
     }
     steps
+}
+
+/// Compare `actual` with `tests/fixtures/golden/<name>`, or write the file
+/// when `EXTENDDB_BLESS_EXPECTED=1`.
+pub fn golden(name: &str, actual: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/golden")
+        .join(name);
+    if bless() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert_eq!(actual, expected, "{name} differs from its golden file");
+}
+
+/// The ledger notes of migration `id` in the store `catalog` connects to.
+pub async fn notes(catalog: &PgPool, id: i32) -> String {
+    sqlx::query_scalar("SELECT notes FROM extenddb_migrations WHERE id = $1")
+        .bind(id)
+        .fetch_one(catalog)
+        .await
+        .unwrap()
 }
