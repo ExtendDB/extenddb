@@ -56,30 +56,29 @@ pub async fn handle_describe_time_to_live(
 /// Returns `InternalServerError` on storage failures.
 /// Gate an `UpdateTimeToLive` request on the table's current TTL state.
 ///
-/// A table mid-transition rejects further changes: the backfill and the queue
-/// drain are both keyed to the current generation, and admitting a toggle now
-/// would race them. The client retries once the transition lands (matching
-/// DynamoDB, which also refuses updates in ENABLING and DISABLING). Steady
-/// states reject only the idempotent no-op, as before.
+/// An enable on a table with TTL off and a disable on a table with TTL on
+/// pass. Every other request is answered by `conflict_answer`, the answer
+/// the same request gets when its write loses a race: the different-attribute
+/// text for an enable naming another attribute than the one in force,
+/// `already enabled` for the same attribute, `already disabled` for a disable
+/// on a table with TTL off. A backend that reports ENABLING or DISABLING
+/// (PostgreSQL, Cassandra) is read as the steady state it is moving to, as
+/// DynamoDB reports it. Only a request that cannot be answered as a repeat
+/// (an enable on a table that is DISABLING, a disable on one that is
+/// ENABLING) keeps the retry text, because the backfill and the queue drain
+/// are keyed to the current generation and a toggle now would race them.
 fn check_ttl_transition(
-    current: TimeToLiveStatus,
+    current: &TimeToLiveDescription,
     requested_enabled: bool,
+    requested_attribute: &str,
 ) -> Result<(), DynamoDbError> {
-    match current {
-        TimeToLiveStatus::Enabling | TimeToLiveStatus::Disabling => {
-            Err(DynamoDbError::ValidationException(
-                "Time to live is being updated for this table. Retry the request once the \
-                 current change completes."
-                    .to_owned(),
-            ))
-        }
-        TimeToLiveStatus::Enabled if requested_enabled => Err(DynamoDbError::ValidationException(
-            "TimeToLive is already enabled".to_owned(),
+    match (current.time_to_live_status, requested_enabled) {
+        (TimeToLiveStatus::Disabled, true) | (TimeToLiveStatus::Enabled, false) => Ok(()),
+        _ => Err(conflict_answer(
+            current,
+            requested_enabled,
+            requested_attribute,
         )),
-        TimeToLiveStatus::Disabled if !requested_enabled => Err(
-            DynamoDbError::ValidationException("TimeToLive is already disabled".to_owned()),
-        ),
-        _ => Ok(()),
     }
 }
 
@@ -165,8 +164,9 @@ pub async fn handle_update_time_to_live(
         .map_err(storage_to_dynamo)?;
 
     check_ttl_transition(
-        current.time_to_live_status,
+        &current,
         input.time_to_live_specification.enabled,
+        &input.time_to_live_specification.attribute_name,
     )?;
     check_disable_attribute(
         &current,
@@ -412,24 +412,39 @@ mod tests {
         assert!(validate_ttl_attribute_name(&max).is_ok());
     }
 
+    /// The first read answers a request that arrives after another request's
+    /// write the way `conflict_answer` does, and lets the two toggles through.
     #[test]
     fn transition_gate() {
         use TimeToLiveStatus::{Disabled, Disabling, Enabled, Enabling};
-        // Steady states admit the toggle and reject the no-op.
-        assert!(check_ttl_transition(Disabled, true).is_ok());
-        assert!(check_ttl_transition(Enabled, false).is_ok());
-        assert!(check_ttl_transition(Enabled, true).is_err());
-        assert!(check_ttl_transition(Disabled, false).is_err());
-        // Mid-transition rejects both directions.
-        for state in [Enabling, Disabling] {
-            for requested in [true, false] {
-                let error = check_ttl_transition(state, requested).unwrap_err();
-                assert!(
-                    format!("{error:?}").contains("being updated"),
-                    "expected transition rejection, got {error:?}"
-                );
-            }
+        let gate = |status, name, enables, requested| {
+            check_ttl_transition(&state(status, name), enables, requested)
+                .err()
+                .map(message)
+        };
+        // The two toggles pass.
+        assert_eq!(gate(Disabled, None, true, "ttl"), None);
+        assert_eq!(gate(Enabled, Some("ttl"), false, "ttl"), None);
+        // Repeats, and an enable naming another attribute, get the answer a
+        // loser of a race gets, whether the backend reports the steady state
+        // or the transition toward it.
+        for status in [Enabled, Enabling] {
+            assert_eq!(gate(status, Some("ttl"), true, "ttl").as_deref(), Some(ON));
+            assert_eq!(
+                gate(status, Some("ttl"), true, "expires").as_deref(),
+                Some(DIFFERENT)
+            );
         }
+        for status in [Disabled, Disabling] {
+            assert_eq!(gate(status, None, false, "ttl").as_deref(), Some(OFF));
+        }
+        // A request that is not a repeat of the state it is moving to keeps
+        // the retry text.
+        assert_eq!(gate(Disabling, None, true, "ttl").as_deref(), Some(RETRY));
+        assert_eq!(
+            gate(Enabling, Some("ttl"), false, "ttl").as_deref(),
+            Some(RETRY)
+        );
     }
 
     #[test]

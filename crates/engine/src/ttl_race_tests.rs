@@ -146,3 +146,22 @@ async fn a_disable_naming_another_attribute_is_refused() {
     assert_eq!(d["TimeToLiveStatus"], "ENABLED", "{d}");
     assert_eq!(d["AttributeName"], "ttl", "{d}");
 }
+
+/// An enable that finds TTL on for another attribute is refused with the
+/// different-attribute answer, never `already enabled`, and the attribute in
+/// force does not change. The same attribute gets `already enabled`.
+#[tokio::test]
+async fn an_enable_naming_another_attribute_is_refused() {
+    let ctx = context().await;
+    call(&ctx, "UpdateTimeToLive", spec(true, "ttl"))
+        .await
+        .expect("enable");
+    let r = call(&ctx, "UpdateTimeToLive", spec(true, "expires")).await;
+    assert_eq!(
+        refusal(&r),
+        "TimeToLive is active on a different AttributeName: current AttributeName is ttl"
+    );
+    let r = call(&ctx, "UpdateTimeToLive", spec(true, "ttl")).await;
+    assert_eq!(refusal(&r), "TimeToLive is already enabled");
+    assert_eq!(stored(&ctx).await["AttributeName"], "ttl");
+}

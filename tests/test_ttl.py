@@ -125,6 +125,38 @@ class TestUpdateTimeToLive:
         assert desc["TimeToLiveStatus"] in ("ENABLED", "ENABLING")
         assert desc["AttributeName"] == "expiry"
 
+    def test_enable_ttl_naming_another_attribute(self, dynamodb_client, ttl_table):
+        """An enable that names another attribute than the one TTL is on is
+        refused with the different-attribute text, and the same attribute
+        with `already enabled`. The attribute in force does not change."""
+        dynamodb_client.update_time_to_live(
+            TableName=ttl_table,
+            TimeToLiveSpecification={"Enabled": True, "AttributeName": "expiry"},
+        )
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_time_to_live(
+                TableName=ttl_table,
+                TimeToLiveSpecification={"Enabled": True, "AttributeName": "other"},
+            )
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "ValidationException"
+        assert err["Message"] == (
+            "TimeToLive is active on a different AttributeName: "
+            "current AttributeName is expiry"
+        )
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_time_to_live(
+                TableName=ttl_table,
+                TimeToLiveSpecification={"Enabled": True, "AttributeName": "expiry"},
+            )
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "ValidationException"
+        assert err["Message"] == "TimeToLive is already enabled"
+        desc = dynamodb_client.describe_time_to_live(TableName=ttl_table)[
+            "TimeToLiveDescription"
+        ]
+        assert desc["AttributeName"] == "expiry"
+
     def test_enable_ttl_nonexistent_table(self, dynamodb_client):
         with pytest.raises(ClientError) as exc_info:
             dynamodb_client.update_time_to_live(
