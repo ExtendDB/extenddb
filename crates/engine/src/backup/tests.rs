@@ -4471,7 +4471,7 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("{} ", arn(ACCOUNT)), NOT_VALID),
         // A backup id of one or two whitespace characters, also with one line
         // terminator after it, and an id of three spaces (the ids " ", "\t",
-        // "\n\n" and "   " measured on 2026-12-08).
+        // "\n\n", "  ", " \t" and "   " measured on 2026-12-08).
         (
             format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/ "),
             INVALID_ID,
@@ -4490,6 +4490,14 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         ),
         (
             format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/\t\n"),
+            INVALID_ID,
+        ),
+        (
+            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/  "),
+            INVALID_ID,
+        ),
+        (
+            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/ \t"),
             INVALID_ID,
         ),
         (
