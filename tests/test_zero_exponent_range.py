@@ -773,3 +773,53 @@ class TestLegacyAndExpressionFilters:
 
         assert count("n = :v") == 0
         assert count("n <> :v") == 3
+
+
+LONG_ZERO = "00000000000000E-131"
+
+
+@pytest.mark.parametrize("members", [["0", LONG_ZERO], [LONG_ZERO, "0"]])
+def test_put_item_and_update_item_refuse_a_long_zero_beside_a_zero_as_out_of_range(
+    dynamodb_client, string_table, members
+):
+    """The service answers `Number underflow`, not a duplicate (measured 2026-12-08)."""
+    _refused(lambda: dynamodb_client.put_item(
+        TableName=string_table, Item={"pk": {"S": "a"}, "s": {"NS": members}}), UNDERFLOW)
+    _refused(lambda: dynamodb_client.update_item(
+        TableName=string_table, Key={"pk": {"S": "a"}},
+        UpdateExpression="SET s = :v",
+        ExpressionAttributeValues={":v": {"NS": members}}), UNDERFLOW)
+    _refused(lambda: dynamodb_client.transact_write_items(TransactItems=[{"Put": {
+        "TableName": string_table,
+        "Item": {"pk": {"S": "a"}, "s": {"NS": members}}}}]), UNDERFLOW)
+
+
+def test_partiql_parameter_set_of_a_long_zero_and_zero_has_the_short_duplicates_text(
+    dynamodb_client, string_table
+):
+    with pytest.raises(ClientError) as ei:
+        dynamodb_client.execute_statement(
+            Statement=f'INSERT INTO "{string_table}" VALUE {{\'pk\': \'a\', \'s\': ?}}',
+            Parameters=[{"NS": ["0", LONG_ZERO]}],
+        )
+    err = ei.value.response["Error"]
+    assert err["Code"] == "ValidationException"
+    assert "Input collection contains duplicates" in err["Message"], err["Message"]
+    assert "[" not in err["Message"], err["Message"]
+
+
+def test_partiql_literal_set_of_a_long_zero_and_zero_lists_the_member_as_written(
+    dynamodb_client, string_table
+):
+    with pytest.raises(ClientError) as ei:
+        dynamodb_client.execute_statement(
+            Statement=(
+                f"INSERT INTO \"{string_table}\" VALUE "
+                f"{{'pk': 'a', 's': <<0, {LONG_ZERO}>>}}"
+            ),
+        )
+    err = ei.value.response["Error"]
+    assert err["Code"] == "ValidationException"
+    assert "Input collection [0, 0E-131] contains duplicates! under" in err["Message"], (
+        err["Message"]
+    )

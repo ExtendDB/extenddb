@@ -118,10 +118,12 @@ const LONG_ZERO_CHARS: usize = 19;
 /// `0.000000000000E-119`, `0.0000000000E-12345` and `0.` followed by 131
 /// zeros are stored as `0`, `0000000000000E-131` and `0.000000000000E140`
 /// are refused). The service's count is of the characters as sent; whether
-/// a sign counts was not measured, so this counts it. `BatchWriteItem` still
-/// answers `Number underflow` for `0E9223372036854775807` (measured
-/// 2026-11-11), where the exponent of the normalized form passes `i64::MAX`,
-/// so such a zero is not a long zero here.
+/// a sign counts was not measured, so this counts it. The exponent of the
+/// normalized form of `0E9223372036854775807` passes `i64::MAX`, so such a
+/// zero is not a long zero here. On `BatchWriteItem` the service answers
+/// `The parameter cannot be converted to a numeric value:
+/// 0E9223372036854775807` for it (measured 2026-12-08, us-east-1, each
+/// twice), and this check answers `Number underflow`; #1628 tracks that.
 #[must_use]
 pub fn is_long_zero(s: &str) -> bool {
     if s.chars().count() < LONG_ZERO_CHARS {

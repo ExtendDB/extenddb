@@ -373,6 +373,13 @@ fn a_number_set_with_two_equal_members_is_refused_at_its_path() {
             "0, 0.0",
             "root",
         ),
+        // A zero past the scale is listed as written (measured 2026-12-08:
+        // `<<0, 00000000000000E-131>>` lists `[0, 0E-131]`, as on main).
+        (
+            "UPDATE \"tbl\" SET v = <<0, 00000000000000E-131>> WHERE pk = 'h'",
+            "0, 0E-131",
+            "root",
+        ),
         (
             "UPDATE \"tbl\" SET v = <<-1, -1.0>> WHERE pk = 'h'",
             "-1, -1.0",

@@ -54,6 +54,9 @@ pub(super) struct SignedNumber {
     pub text: String,
     /// The `line:column:length` span of the number itself.
     pub at: String,
+    /// The text as written, with the signs folded in as in `text`, when the
+    /// lexer read the number as another text (see `number::literal_text`).
+    pub written: Option<String>,
     /// Whether the number is a zero written with a decimal point or an
     /// exponent and a minus sign is among the signs before it (see
     /// `number::is_zero_decimal`).
@@ -488,9 +491,11 @@ impl Parser {
             self.bump();
         }
         let at = self.span();
-        let TokenKind::Number(n) = self.bump().kind else {
+        let token = self.bump();
+        let TokenKind::Number(n) = token.kind else {
             unreachable!("the loop stops on a number");
         };
+        let written = token.written;
         for _ in 0..open {
             if !self.eat(&TokenKind::RParen) {
                 self.pos = start;
@@ -498,17 +503,20 @@ impl Parser {
             }
         }
         let negative_zero = minus && crate::partiql::number::is_zero_decimal(&n);
-        let text = if negative {
-            match n.strip_prefix('-') {
-                Some(positive) => positive.to_owned(),
-                None => format!("-{n}"),
+        let fold = |n: String| {
+            if negative {
+                match n.strip_prefix('-') {
+                    Some(positive) => positive.to_owned(),
+                    None => format!("-{n}"),
+                }
+            } else {
+                n
             }
-        } else {
-            n
         };
         Some(SignedNumber {
-            text,
+            text: fold(n),
             at,
+            written: written.map(fold),
             negative_zero,
         })
     }

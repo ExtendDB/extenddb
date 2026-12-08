@@ -490,6 +490,9 @@ fn batch_write_item_cannot_convert_a_zero_whose_scale_is_over_32_bits() {
         // An exponent that does not fit in 32 bits is read as on `PutItem`.
         assert_eq!(four_paths(n)[0], Err(UNDERFLOW.to_owned()), "PutItem {n}");
     }
+    // The head's answer. The service answers `The parameter cannot be
+    // converted to a numeric value: 0E-2147483649` on BatchWriteItem (measured
+    // 2026-12-08); #1628 tracks the difference.
     assert_eq!(four_paths("0E-2147483649")[1], Err(UNDERFLOW.to_owned()));
 }
 
@@ -942,4 +945,48 @@ fn import_row_accepts_what_the_service_imports() {
     ] {
         assert_eq!(import_row(&import_item(&row)), Ok(()), "{row}");
     }
+}
+
+// `BatchWriteItem` stores a zero of 19 or more characters as `0`, so a set
+// holding it and another zero is a duplicate there (measured 2026-12-08:
+// `Input collection contains duplicates`). `PutItem`, `UpdateItem` and
+// `TransactWriteItems` refuse the long zero as out of range instead.
+#[test]
+fn a_number_set_of_a_long_zero_and_a_zero_is_a_duplicate_only_on_batch_write_item() {
+    let long = "00000000000000E-131";
+    for members in [
+        json!(["0", long]),
+        json!([long, "0"]),
+        json!([long, "0".repeat(19)]),
+    ] {
+        let item = json!({"pk": {"S": "a"}, "s": {"NS": members}});
+        let batch: BatchWriteItemInput = serde_json::from_value(
+            json!({"RequestItems": {"t": [{"PutRequest": {"Item": item.clone()}}]}}),
+        )
+        .unwrap();
+        assert!(
+            refused(batch_write_item(&batch)).contains("contains duplicates"),
+            "{members}"
+        );
+        let put: PutItemInput =
+            serde_json::from_value(json!({"TableName": "t", "Item": item.clone()})).unwrap();
+        assert_eq!(
+            refused(put_item_item(&put)),
+            UNDERFLOW,
+            "{members}"
+        );
+        let transact: TransactWriteItem =
+            serde_json::from_value(json!({"Put": {"TableName": "t", "Item": item}})).unwrap();
+        assert_eq!(
+            refused(transact_write_item(&transact)),
+            UNDERFLOW,
+            "{members}"
+        );
+    }
+    // A set with one zero and a number is not a duplicate.
+    let ok: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+        {"PutRequest": {"Item": {"pk": {"S": "a"}, "s": {"NS": [long, "1"]}}}},
+    ]}}))
+    .unwrap();
+    batch_write_item(&ok).unwrap();
 }

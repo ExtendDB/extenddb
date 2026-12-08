@@ -118,12 +118,12 @@ fn a_zero_of_19_characters_is_read_as_a_zero_at_any_exponent() {
         assert_eq!(text.len(), 19);
         assert!(is_zero_past_the_scale(text), "{text}");
         assert_eq!(problem(text), None, "{text}");
-        assert_eq!(literal_text(text.to_owned()), "0.0", "{text}");
+        assert_eq!(literal_text(text.to_owned()).0, "0.0", "{text}");
     }
     // Without an exponent, at 130 and 131 fraction digits and beyond.
     for n in [130, 131, 140, 200] {
         assert!(is_zero_past_the_scale(&at(n)), "{n}");
-        assert_eq!(literal_text(at(n)), "0.0", "{n}");
+        assert_eq!(literal_text(at(n)).0, "0.0", "{n}");
     }
     assert!(is_zero_past_the_scale(&format!("-{}", at(140))));
     assert!(is_zero_past_the_scale(&format!(".{}", "0".repeat(131))));

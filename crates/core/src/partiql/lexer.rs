@@ -39,6 +39,9 @@ pub struct Token {
     pub line: usize,
     pub column: usize,
     pub length: usize,
+    /// For a number the lexer read as another text (see
+    /// [`super::number::literal_text`]), the text as written.
+    pub written: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,13 +161,13 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
         if c == '.' && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
             let len =
                 number_len(&chars, i).ok_or_else(|| malformed_number(start_line, start_col))?;
+            let (text, written) = super::number::literal_text(chars[i..i + len].iter().collect());
             tokens.push(Token {
-                kind: TokenKind::Number(super::number::literal_text(
-                    chars[i..i + len].iter().collect(),
-                )),
+                kind: TokenKind::Number(text),
                 line: start_line,
                 column: start_col,
                 length: len,
+                written,
             });
             advance(&mut i, &mut line, &mut col, len, &chars);
             continue;
@@ -204,6 +207,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     line: start_line,
                     column: start_col,
                     length: len,
+                    written: None,
                 });
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
@@ -240,18 +244,21 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     line: start_line,
                     column: start_col,
                     length: len,
+                    written: None,
                 });
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
             '0'..='9' => {
                 let len =
                     number_len(&chars, i).ok_or_else(|| malformed_number(start_line, start_col))?;
-                let text: String = chars[i..i + len].iter().collect();
+                let (text, written) =
+                    super::number::literal_text(chars[i..i + len].iter().collect());
                 tokens.push(Token {
-                    kind: TokenKind::Number(super::number::literal_text(text)),
+                    kind: TokenKind::Number(text),
                     line: start_line,
                     column: start_col,
                     length: len,
+                    written,
                 });
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
@@ -263,6 +270,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     line: start_line,
                     column: start_col,
                     length: len,
+                    written: None,
                 });
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
@@ -275,6 +283,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     line: start_line,
                     column: start_col,
                     length: len,
+                    written: None,
                 });
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
@@ -293,6 +302,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     line: start_line,
                     column: start_col,
                     length: len,
+                    written: None,
                 });
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
@@ -344,6 +354,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
                     line: start_line,
                     column: start_col,
                     length: len,
+                    written: None,
                 });
                 advance(&mut i, &mut line, &mut col, len, &chars);
             }
@@ -354,6 +365,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
         line,
         column: col,
         length: 0,
+        written: None,
     });
     Ok(tokens)
 }

@@ -43,7 +43,7 @@
 //! [`validate_and_normalize_number`]: super::validate_and_normalize_number
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{
     MAX_MAGNITUDE, MAX_SIGNIFICANT_DIGITS, MIN_MAGNITUDE, NumberFault, is_long_zero,
@@ -448,21 +448,48 @@ fn value_numbers(
 fn attribute_numbers(empty: EmptyText, value: &AttributeValue) -> Result<(), String> {
     match value {
         AttributeValue::N(n) => number_text(empty, n),
-        AttributeValue::NS(set) => set.iter().try_for_each(|n| number_text(empty, n)),
+        AttributeValue::NS(set) => {
+            if matches!(empty, EmptyText::BatchWrite) {
+                batch_write_zero_members(set)?;
+            }
+            set.iter().try_for_each(|n| number_text(empty, n))
+        }
         AttributeValue::L(list) => list.iter().try_for_each(|v| attribute_numbers(empty, v)),
         AttributeValue::M(map) => map.values().try_for_each(|v| attribute_numbers(empty, v)),
         _ => Ok(()),
     }
 }
 
+/// Refuse a number set of `BatchWriteItem` that holds two zeros once the zeros
+/// of 19 or more characters are read as `0` (see [`batch_write_zero`]):
+/// `["0", "00000000000000E-131"]` (measured 2026-12-08: `Input collection
+/// contains duplicates`). The deserializer cannot refuse it, as `PutItem`
+/// refuses the long zero as out of range instead. The message lists the
+/// members in set order.
+fn batch_write_zero_members(set: &BTreeSet<String>) -> Result<(), String> {
+    let zeros = set
+        .iter()
+        .filter(|n| is_long_zero(n) || normalize_number(n).is_ok_and(|n| n == "0"))
+        .count();
+    if zeros > 1 {
+        let repr = set.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "One or more parameter values were invalid: Input collection [{repr}] contains duplicates."
+        ));
+    }
+    Ok(())
+}
+
 /// One number's text, as the message the service gives when it cannot read
 /// it, with the operation's text for an empty value.
 fn number_text(empty: EmptyText, n: &str) -> Result<(), String> {
     if matches!(empty, EmptyText::BatchWrite) {
-        batch_write_zero(n)?;
+        // A zero of 19 or more characters is stored as `0` (see
+        // [`batch_write_zero`]), so it has no range to check.
         if is_long_zero(n) {
             return Ok(());
         }
+        batch_write_zero(n)?;
     }
     match empty {
         EmptyText::WithColon if n.is_empty() => Err(format!("{}: ", NumberFault::Empty.text())),
@@ -480,17 +507,16 @@ fn number_text(empty: EmptyText, n: &str) -> Result<(), String> {
 /// fit in 32 bits, with an exponent that does: `0E-2147483648`,
 /// `0.0E-2147483647` and `0.0E-2147483648` answer `The parameter cannot be
 /// converted to a numeric value: <v>`, where `PutItem` answers `Number
-/// underflow`. An exponent past 32 bits goes to the number check: `0E-2147483649`
-/// is a `Number underflow` (measured 2026-11-11). The overflow side
-/// (`0E2147483648`) was not measured and is left to the number check.
+/// underflow`. An exponent past 32 bits goes to the number check here. The
+/// service answers `The parameter cannot be converted to a numeric value:
+/// <v>` for `0E-2147483649`, `0E2147483648` and `0E9223372036854775807` too
+/// (measured 2026-12-08, us-east-1, each twice), where this check answers
+/// `Number underflow` or `Number overflow`. #1628 tracks that difference.
 ///
 /// # Errors
 ///
 /// Returns the message for a zero whose scale does not fit in 32 bits.
 fn batch_write_zero(n: &str) -> Result<(), String> {
-    if is_long_zero(n) {
-        return Ok(());
-    }
     let unsigned = n.strip_prefix(['+', '-']).unwrap_or(n);
     let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()),

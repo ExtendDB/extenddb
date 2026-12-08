@@ -42,7 +42,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::ast::{Operand, SetAction, SetMembersAction, Statement, UpdateStatement, WhereExpr};
 use super::lexer::{Token, TokenKind, lex};
-use super::number::literal_number_refusal;
+use super::number::{is_zero_past_the_scale, literal_number_refusal};
 use crate::types::AttributeValue;
 use crate::validation::number::validate_and_normalize_number;
 
@@ -213,8 +213,15 @@ fn number(text: &str, path: &str) -> Result<(), String> {
 /// list and in a call's argument).
 fn number_set(members: &BTreeSet<String>, path: &str) -> Result<(), String> {
     let mut values = HashSet::with_capacity(members.len());
+    // A zero past the scale is `0` in PartiQL; the parser leaves one as
+    // written when its set holds two zeros, so it is listed as written.
     let repeated = members.iter().any(|text| {
-        !values.insert(validate_and_normalize_number(text).unwrap_or_else(|_| text.clone()))
+        let value = if is_zero_past_the_scale(text) {
+            "0".to_owned()
+        } else {
+            validate_and_normalize_number(text).unwrap_or_else(|_| text.clone())
+        };
+        !values.insert(value)
     });
     if !repeated {
         return Ok(());

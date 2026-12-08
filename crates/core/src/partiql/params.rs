@@ -45,6 +45,8 @@
 //! reported can differ from the service's, which walks the request's order
 //! (measured 2026-11-02).
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -52,7 +54,7 @@ use super::number::{check_number, is_zero_past_the_scale, parameter_message};
 use crate::types::{AttributeValue, decode_base64};
 use crate::validation::MAX_ITEM_NESTING_DEPTH;
 pub use crate::validation::number::NUMBER_SET_DUPLICATES;
-use crate::validation::number::has_equal_numbers;
+use crate::validation::number::normalize_number;
 
 /// The service's nesting-depth message, the same for parameters as for items.
 pub const NESTING_MESSAGE: &str = "Nesting Levels have exceeded supported limits: \
@@ -204,6 +206,22 @@ pub fn modelled_value(value: &Value) -> Value {
     Value::Object(modelled.collect())
 }
 
+/// Whether two members of a number set parameter have one value. A zero past
+/// the scale is `0` (see [`is_zero_past_the_scale`]), so `["0",
+/// "00000000000000E-131"]` repeats a member where the item operations refuse
+/// the long zero as out of range. A member that is not a string is skipped.
+fn has_equal_parameter_numbers(items: &[Value]) -> bool {
+    let mut values = HashSet::with_capacity(items.len());
+    items.iter().filter_map(Value::as_str).any(|text| {
+        let value = if is_zero_past_the_scale(text) {
+            "0".to_owned()
+        } else {
+            normalize_number(text).unwrap_or_else(|_| text.to_owned())
+        };
+        !values.insert(value)
+    })
+}
+
 /// Check a statement's parameters (wire attribute values) in order, the
 /// second of the two passes (see the module documentation). The values passed
 /// [`check_parameter_types`].
@@ -261,7 +279,7 @@ fn check_value(value: &Value, depth: usize) -> Result<(), String> {
                     _ => return Err(NULL_NUMBER_SET_MEMBER.to_owned()),
                 }
             }
-            if has_equal_numbers(items) {
+            if has_equal_parameter_numbers(items) {
                 return Err(NUMBER_SET_DUPLICATES.to_owned());
             }
             content_refusal(tag, payload)?;

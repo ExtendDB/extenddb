@@ -234,12 +234,14 @@ pub(crate) fn is_zero_past_the_scale(text: &str) -> bool {
 
 /// The text of a number literal as the statement carries on: a zero past the
 /// scale is `0.0`, which keeps it a decimal zero for the negative zero check
-/// and is inside the item number range.
-pub(crate) fn literal_text(text: String) -> String {
+/// and is inside the item number range. The text as written comes back
+/// beside it when it was replaced, for the message of a number set that
+/// lists its members as written.
+pub(crate) fn literal_text(text: String) -> (String, Option<String>) {
     if is_zero_past_the_scale(&text) {
-        "0.0".to_owned()
+        ("0.0".to_owned(), Some(text))
     } else {
-        text
+        (text, None)
     }
 }
 

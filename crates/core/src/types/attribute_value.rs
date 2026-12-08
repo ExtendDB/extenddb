@@ -271,10 +271,12 @@ fn number_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
     }
     // A number that cannot be normalized keeps its spelling in the set, so
     // that the operation's number check refuses it. A zero of 19 or more
-    // characters is one of these, and `BatchWriteItem` stores it as `0`
-    // ([`crate::validation::number::is_long_zero`]): for the duplicate check
-    // it is `0`, so a set holding two zeros is refused as it is on every other
-    // path.
+    // characters is one of these. `PutItem`, `UpdateItem` and
+    // `TransactWriteItems` refuse it as out of range, also beside a `0`
+    // (measured 2026-12-08: `["0", "00000000000000E-131"]` is a `Number
+    // underflow`). `BatchWriteItem` and a PartiQL parameter read it as `0` and
+    // refuse the set as a duplicate; they check that themselves (see
+    // `batch_write_item` and `has_equal_parameter_numbers`).
     let set: BTreeSet<String> = arr
         .iter()
         .map(|v| {
@@ -283,11 +285,7 @@ fn number_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
                 .unwrap_or_else(|_| s.to_owned()))
         })
         .collect::<Result<_, String>>()?;
-    let zeros = set
-        .iter()
-        .filter(|m| *m == "0" || crate::validation::number::is_long_zero(m))
-        .count();
-    if set.len() != arr.len() || zeros > 1 {
+    if set.len() != arr.len() {
         let values: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
         let repr = values.join(", ");
         return Err(format!(
@@ -332,33 +330,35 @@ fn binary_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
 mod tests {
     use super::*;
 
-    // A zero of 19 or more characters is stored as `0` by `BatchWriteItem`, so
-    // a set holding two zeros is a duplicate there as it is on every other
-    // path. The set keeps the spelling, for the operation's number check.
+    // A zero of 19 or more characters is not read as `0` here: `PutItem`,
+    // `UpdateItem` and `TransactWriteItems` refuse it as out of range, also
+    // beside a `0` (measured 2026-12-08). The set keeps the spelling, for the
+    // operation's number check; `BatchWriteItem` and a PartiQL parameter
+    // refuse the set as a duplicate themselves.
     #[test]
-    fn a_number_set_of_two_zeros_is_a_duplicate_whatever_their_spelling() {
+    fn a_number_set_keeps_a_long_zero_beside_a_zero() {
         let long = "00000000000000E-131";
         let other = "0".repeat(19);
         for set in [
             serde_json::json!(["0", long]),
             serde_json::json!([long, "0"]),
             serde_json::json!([long, other]),
-            serde_json::json!(["0", "0E0"]),
-        ] {
-            let err = serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set }))
-                .unwrap_err();
-            assert!(
-                err.to_string().contains("contains duplicates"),
-                "{set}: {err}"
-            );
-        }
-        for set in [
             serde_json::json!([long]),
             serde_json::json!([long, "1"]),
             serde_json::json!(["0", "1"]),
         ] {
-            serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set })).unwrap();
+            let len = set.as_array().unwrap().len();
+            let value =
+                serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set }))
+                    .unwrap();
+            let AttributeValue::NS(members) = value else {
+                panic!("{set}");
+            };
+            assert_eq!(members.len(), len, "{set}");
         }
+        let err = serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": ["0", "0E0"] }))
+            .unwrap_err();
+        assert!(err.to_string().contains("contains duplicates"), "{err}");
     }
 
     #[test]
