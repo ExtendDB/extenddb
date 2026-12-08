@@ -314,6 +314,25 @@ async fn the_cleanup_stops_after_the_first_short_batch() {
     assert_eq!(sequence_numbers(&engine).await, sequence_range(26, 5));
 }
 
+/// A batch size of 0 deletes one record per statement. `LIMIT 0` would delete
+/// nothing, and the loop would never end.
+#[tokio::test]
+async fn a_batch_size_of_zero_deletes_one_record_per_statement() {
+    let engine = engine_at(":memory:").await;
+    let table_id = stream_table(&engine).await.table_id;
+    insert_records(&engine, &table_id, 1, 3, BEFORE_CUTOFF, RECORD_DATA).await;
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        engine.delete_stream_records_before(CUTOFF, 0),
+    )
+    .await
+    .expect("the cleanup ends")
+    .expect("cleanup");
+    assert_eq!(outcome, (3, 4), "batches of 1, 1, 1 and 0 records");
+    assert!(sequence_numbers(&engine).await.is_empty());
+}
+
 /// A statement that fails ends the cleanup with its error. The batches before
 /// it stay deleted, and a warning reports how many records they removed.
 #[tokio::test]
