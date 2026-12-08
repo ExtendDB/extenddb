@@ -222,11 +222,11 @@ def run(apply):
     creds = credentials()
     pushed = []
     for repo in plan:
-        before = last_updated(repo)
         try:
+            before = last_updated(repo)
             push_again(repo, creds, digests[repo], tags[repo])
             after = wait_for_move(repo, before)
-        except Stop as err:
+        except (Stop, OSError) as err:
             done = ", ".join(short(name) for name in pushed) or "none"
             raise Stop(f"{err} (pushed again before this: {done})") from None
         pushed.append(repo)
