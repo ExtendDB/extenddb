@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{AttributeValue, Condition, KeySchemaElement, KeyType};
+use extenddb_core::types::{
+    AttributeDefinition, AttributeValue, Condition, KeySchemaElement, KeyType, ScalarAttributeType,
+};
 use extenddb_core::validation::validate_query_key_sizes;
 
 use crate::expression_helpers::parse_key_condition_expr;
@@ -46,12 +48,12 @@ fn run(
     values: &[(&str, AttributeValue)],
 ) -> Result<(), DynamoDbError> {
     let limits = LimitsConfig::default();
-    let key_condition = parse_key_condition_expr(expr, &limits).expect("expression parses");
     let values: HashMap<String, AttributeValue> = values
         .iter()
         .map(|(name, value)| ((*name).to_owned(), value.clone()))
         .collect();
     let maps = ExpressionMaps::new(HashMap::new(), values);
+    let key_condition = parse_key_condition_expr(expr, &maps, &limits).expect("expression parses");
     validate_query_key_sizes(&key_condition, schema, &maps, &limits)
 }
 
@@ -87,9 +89,13 @@ fn legacy_key_conditions_are_checked_like_the_expression() {
         comparison_operator: "EQ".to_owned(),
         attribute_value_list: vec![value],
     };
-    let schema = [("pk".to_owned(), true), ("sk".to_owned(), false)];
+    let def = |name: &str| AttributeDefinition {
+        attribute_name: name.to_owned(),
+        attribute_type: ScalarAttributeType::S,
+    };
     let conditions = HashMap::from([("pk".to_owned(), eq(s(1))), ("sk".to_owned(), eq(s(1025)))]);
-    let (kc, maps) = desugar_key_conditions(&conditions, &schema).expect("desugars");
+    let (kc, maps) = desugar_key_conditions(&conditions, &base_schema(), &[def("pk"), def("sk")])
+        .expect("desugars");
     let result = validate_query_key_sizes(&kc, &base_schema(), &maps, &LimitsConfig::default());
     assert_eq!(refused(result), RANGE_MSG);
 }
