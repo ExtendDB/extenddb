@@ -46,6 +46,14 @@ impl<'de> Deserialize<'de> for CatalogUpgrade {
     }
 }
 
+/// The value as the config file spells it, since `ServerConfig` derives
+/// `Serialize` for the tests that pin `extenddb.sample.toml` to it.
+impl serde::Serialize for CatalogUpgrade {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// The longest `catalog_upgrade_lock_timeout`, a day, as `migrate`'s
 /// `--lock-timeout` allows.
 pub const MAX_CATALOG_UPGRADE_LOCK_TIMEOUT: u64 = 86_400;
