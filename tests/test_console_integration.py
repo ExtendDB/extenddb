@@ -28,6 +28,7 @@ import json
 import os
 import re
 import uuid
+from urllib.parse import quote
 
 import boto3
 import pytest
@@ -440,7 +441,7 @@ class TestConsoleRoles:
         self.console.post(f"/accounts/{self.account_id}/roles/{role}/delete")
 
     def test_create_role_with_the_form_default_trust_policy(self):
-        resp = self.console.get(f"/accounts/{self.account_id}/roles/new")
+        resp = self.console.get(f"/accounts/{self.account_id}/new-role")
         assert resp.status_code == 200
         m = re.search(
             r'<textarea id="trust_policy"[^>]*>(.*?)</textarea>', resp.text, re.S
@@ -452,7 +453,7 @@ class TestConsoleRoles:
         }
 
         role = f"df-{uuid.uuid4().hex[:8]}"
-        resp = self.console.post(f"/accounts/{self.account_id}/roles/new", {
+        resp = self.console.post(f"/accounts/{self.account_id}/new-role", {
             "role_name": role,
             "trust_policy": default_policy,
         })
@@ -463,6 +464,22 @@ class TestConsoleRoles:
         assert role in resp.text
 
         self.console.post(f"/accounts/{self.account_id}/roles/{role}/delete")
+
+    def test_new_role_form_escapes_the_account_id_in_the_default(self):
+        # The form takes any account ID from the path. Its default principal
+        # stays inside the trust policy box and decodes to the ARN of that ID.
+        for account_id in ['x"</textarea><script>alert(1)</script>', "a&amp;b"]:
+            resp = self.console.get(f"/accounts/{quote(account_id, safe='')}/new-role")
+            assert resp.status_code == 200
+            assert "<script>alert(1)</script>" not in resp.text
+            m = re.search(
+                r'<textarea id="trust_policy"[^>]*>(.*?)</textarea>', resp.text, re.S
+            )
+            assert m, "the New Role form has a trust policy box"
+            policy = json.loads(html.unescape(m.group(1)))
+            assert policy["Statement"][0]["Principal"] == {
+                "AWS": f"arn:aws:iam::{account_id}:root"
+            }, account_id
 
     def test_delete_role(self):
         role = f"dr-{uuid.uuid4().hex[:8]}"
