@@ -488,6 +488,8 @@ mod tests {
             }
             format!("[{v}]")
         };
+        const LENGTH_3: &str =
+            "Base64 encoded length is expected a multiple of 4 bytes but found: 3";
         for (json, message) in [
             ("[{\"BOOL\":\"x\"}]", "BOOL value must be a boolean"),
             ("[{\"NULL\":\"x\"}]", "NULL value must be a boolean"),
@@ -528,20 +530,18 @@ mod tests {
                 "BOOL value must be a boolean",
             ),
             (deep_bool.as_str(), "BOOL value must be a boolean"),
+            // A `B` value or a `BS` member the service cannot decode, with
+            // its text (measured 2026-11-20, 2026-11-21 and 2026-11-25).
+            ("[{\"B\":\"%%%\"}]", LENGTH_3),
+            ("[{\"BS\":[\"%%%\"]}]", LENGTH_3),
+            ("[{\"B\":\"AQ=\"}]", LENGTH_3),
+            ("[{\"B\":\"!!!!\"}]", ""),
         ] {
             assert_eq!(
                 check_parameter_types(&doc(json)),
                 Err(message.to_owned()),
                 "{json}"
             );
-        }
-        for json in [
-            "[{\"B\":\"%%%\"}]",
-            "[{\"BS\":[\"%%%\"]}]",
-            "[{\"B\":\"AQ=\"}]",
-        ] {
-            let refusal = check_parameter_types(&doc(json)).unwrap_err();
-            assert!(refusal.starts_with("invalid base64: "), "{json}: {refusal}");
         }
         let refusal = check_parameter_types(&doc("[\"a\"]")).unwrap_err();
         assert!(refusal.starts_with("invalid type: string"), "{refusal}");
