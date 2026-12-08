@@ -21,6 +21,7 @@ mod cache_metrics;
 pub(crate) mod crypto;
 mod iam_group;
 mod iam_policy;
+pub(crate) use iam_policy::require_principal;
 mod iam_role;
 mod iam_user;
 mod iam_user_self;
@@ -220,14 +221,24 @@ pub fn router() -> Router<Arc<ManagementState>> {
         .route("/cache/invalidate", post(cache_invalidate::invalidate))
 }
 
-/// Validate an IAM name: 1-128 chars, alphanumeric, hyphens, underscores, dots, plus, equals, at.
-/// Matches AWS IAM naming rules.
+/// Validate an IAM name the way the management API does: 1-128 ASCII bytes of
+/// alphanumerics and `-_.+=@`. IAM's own rules differ: it also allows a comma,
+/// and it caps role names at 64 characters.
 pub(crate) fn is_valid_iam_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'=' | b'@')
         })
+}
+
+/// Validate the name of a user, group, role or inline policy:
+/// `is_valid_iam_name`, and not `.` or `..`. The console puts these names in
+/// URL paths, and a browser resolves those dot segments: the page of such a
+/// principal could not be opened, and the delete form of a policy named `..`
+/// would post to its principal's delete.
+pub(crate) fn is_valid_path_name(name: &str) -> bool {
+    is_valid_iam_name(name) && name != "." && name != ".."
 }
 
 /// Reject a tag set with two keys that collide under ASCII case folding.
@@ -391,5 +402,36 @@ mod tag_validation_tests {
             ])
             .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod iam_name_tests {
+    use super::{is_valid_iam_name, is_valid_path_name};
+
+    #[test]
+    fn accepts_management_api_names() {
+        assert!(is_valid_iam_name("a"));
+        assert!(is_valid_iam_name("Role-1_2.3+4=5@6"));
+        assert!(is_valid_iam_name(&"x".repeat(128)));
+    }
+
+    #[test]
+    fn principal_names_refuse_dot_segments() {
+        assert!(is_valid_path_name("new"));
+        assert!(is_valid_path_name("..."));
+        assert!(!is_valid_path_name("."));
+        assert!(!is_valid_path_name(".."));
+    }
+
+    #[test]
+    fn rejects_empty_long_and_invalid_characters() {
+        assert!(!is_valid_iam_name(""));
+        assert!(!is_valid_iam_name(&"x".repeat(129)));
+        // The names the console accepted before #445: space, bang, star.
+        assert!(!is_valid_iam_name("bad role!*"));
+        assert!(!is_valid_iam_name("bad name!*"));
+        assert!(!is_valid_iam_name("a/b"));
+        assert!(!is_valid_iam_name("caf\u{00e9}"));
     }
 }

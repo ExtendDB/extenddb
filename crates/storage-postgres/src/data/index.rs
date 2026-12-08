@@ -13,9 +13,12 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::SortKeyValue;
-use extenddb_storage::util::{composite_pk_to_text, parse_sk, sk_column, sk_column_n};
+use extenddb_storage::util::{sk_column, sk_column_n};
 
-use super::{all_sort_key_info, index_table_name};
+use super::key_text::{composite_pk_to_text, parse_sk};
+
+use super::{all_sort_key_info, index_table_name, item_to_json};
+use crate::catalog_json::from_catalog_json;
 use crate::gsi_queue::{GsiApplyContext, GsiIndexDef, enqueue_gsi_pending};
 
 /// Map a `sqlx` error to `StorageError`, preserving the SQLSTATE code in the
@@ -137,16 +140,13 @@ where
 
     // Every row carries the same table definitions; parse them once.
     let attribute_definitions: Vec<AttributeDefinition> = match rows.first() {
-        Some(row) => serde_json::from_value(row.6.clone())
-            .map_err(|e| StorageError::Internal(e.to_string()))?,
+        Some(row) => from_catalog_json(row.6.clone())?,
         None => Vec::new(),
     };
     rows.into_iter()
         .map(|(id, index_name, idx_type, ks_json, proj_json, delay, _)| {
-            let key_schema: Vec<KeySchemaElement> = serde_json::from_value(ks_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let projection: Projection = serde_json::from_value(proj_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            let key_schema: Vec<KeySchemaElement> = from_catalog_json(ks_json)?;
+            let projection: Projection = from_catalog_json(proj_json)?;
             Ok(IndexMeta {
                 index_id: id,
                 index_name,
@@ -450,7 +450,7 @@ pub(crate) async fn delete_index_row_multi(
         "DELETE FROM {idx_table} WHERE {}",
         where_parts.join(" AND ")
     );
-    let mut query = sqlx::query(&sql).bind(base_pk_text);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(base_pk_text);
 
     for &(sk_name, sk_type) in base_sks {
         if let Some(sk_val) = item.get(sk_name) {
@@ -561,7 +561,7 @@ pub(crate) async fn insert_index_rows_multi(
         updates.join(", ")
     );
 
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for &(item, projected) in rows {
         query = query.bind(composite_pk_to_text(item, index_ks)?);
         for &(sk_name, sk_type) in idx_sks {
@@ -571,9 +571,7 @@ pub(crate) async fn insert_index_rows_multi(
         for &(sk_name, sk_type) in base_sks {
             query = bind_index_sk(query, idx_table, item, sk_name, sk_type)?;
         }
-        query = query.bind(
-            serde_json::to_value(projected).map_err(|e| StorageError::Internal(e.to_string()))?,
-        );
+        query = query.bind(item_to_json(projected)?);
     }
 
     query.execute(&mut **tx).await.map_err(db_error)?;

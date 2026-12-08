@@ -11,15 +11,17 @@ use extenddb_core::types::{
     SseDescription, SseType, TableDescription, TableStatus,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{index_arn, stream_arn};
+use extenddb_storage::util::{
+    TableThroughputRecord, index_arn, parse_warm_throughput_record, reported_status, stream_arn,
+};
 use extenddb_storage::vector_catalog::{VectorIndexCatalogRow, vector_index_descriptions};
 
 use crate::data;
 use crate::sqlite_util::parse_timestamp;
 use crate::store::SqliteEngine;
 
+sqlite_row_struct! {
 /// Catalog `tables` row (JSON columns as TEXT, timestamp as RFC 3339 TEXT).
-#[derive(sqlx::FromRow)]
 pub(crate) struct TableRow {
     pub table_name: String,
     pub key_schema: String,
@@ -38,10 +40,13 @@ pub(crate) struct TableRow {
     pub table_class: Option<String>,
     pub sse_specification: Option<String>,
     pub on_demand_throughput: Option<String>,
+    pub warm_throughput: Option<String>,
+    pub status_transition_at: Option<String>,
+}
 }
 
+sqlite_row_struct! {
 /// Catalog `indexes` row.
-#[derive(sqlx::FromRow)]
 pub(crate) struct IndexRow {
     pub index_name: String,
     #[allow(dead_code)]
@@ -51,14 +56,16 @@ pub(crate) struct IndexRow {
     pub projection: String,
     pub index_status: String,
     pub provisioned_throughput: Option<String>,
+    pub warm_throughput: Option<String>,
+}
 }
 
+sqlite_row_struct! {
 /// A `vector_indexes` catalog row, in `FromRow` field order.
 ///
 /// Decoding stops at this struct: the rules that turn it into a wire shape are
 /// shared with the other backends in `extenddb_storage::vector_catalog`. The JSON
 /// columns are text here, so the conversion parses them into values.
-#[derive(sqlx::FromRow)]
 pub(crate) struct VectorIndexRow {
     pub index_name: String,
     #[allow(dead_code)]
@@ -70,6 +77,7 @@ pub(crate) struct VectorIndexRow {
     pub projection: String,
     pub index_status: String,
     pub backfilling: Option<i64>,
+}
 }
 
 impl VectorIndexRow {
@@ -105,14 +113,28 @@ pub(crate) const TABLE_COLUMNS: &str = "table_name, key_schema, attribute_defini
      billing_mode, provisioned_throughput, stream_specification, table_status, \
      creation_date_time, table_size_bytes, item_count, table_arn, table_id, \
      deletion_protection_enabled, stream_label, table_class, sse_specification, \
-     on_demand_throughput";
+     on_demand_throughput, warm_throughput, status_transition_at";
 
 /// Columns selected for an `IndexRow`, in `FromRow` field order.
 pub(crate) const INDEX_COLUMNS: &str = "index_name, index_id, index_type, key_schema, \
-     projection, index_status, provisioned_throughput";
+     projection, index_status, provisioned_throughput, warm_throughput";
 
-fn parse_json<T: serde::de::DeserializeOwned>(s: &str, ctx: &str) -> Result<T, StorageError> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
+    s: &str,
+    ctx: &str,
+) -> Result<T, StorageError> {
     serde_json::from_str(s).map_err(|e| StorageError::Internal(format!("{ctx}: {e}")))
+}
+
+/// A stored `status_transition_at`. A value that does not parse is an error,
+/// as an unknown `table_status` is, and not a table outside an UPDATING window.
+pub(crate) fn parse_transition_at(
+    value: Option<&str>,
+) -> Result<Option<time::OffsetDateTime>, StorageError> {
+    value
+        .map(parse_timestamp)
+        .transpose()
+        .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))
 }
 
 /// A GSI's stored `provisioned_throughput`. Written as a
@@ -158,9 +180,9 @@ impl SqliteEngine {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
-        let row: Option<TableRow> = sqlx::query_as(&format!(
+        let row: Option<TableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TABLE_COLUMNS} FROM tables WHERE account_id = ? AND table_name = ?"
-        ))
+        )))
         .bind(account_id)
         .bind(table_name)
         .fetch_optional(&mut *conn)
@@ -169,17 +191,17 @@ impl SqliteEngine {
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
 
-        let index_rows: Vec<IndexRow> = sqlx::query_as(&format!(
+        let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let vector_rows: Vec<VectorIndexRow> = sqlx::query_as(&format!(
+        let vector_rows: Vec<VectorIndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {VECTOR_INDEX_COLUMNS} FROM vector_indexes WHERE table_id = ?"
-        ))
+        )))
         .bind(&row.table_id)
         .fetch_all(&mut *conn)
         .await
@@ -231,6 +253,10 @@ impl SqliteEngine {
                         &row.table_name,
                         &idx.index_name,
                     ),
+                    warm_throughput: None,
+                    warm_throughput_record: parse_warm_throughput_record(
+                        idx.warm_throughput.as_deref(),
+                    ),
                 });
             } else {
                 lsis.push(LsiDescription {
@@ -257,15 +283,20 @@ impl SqliteEngine {
             .map(|s| parse_json(s, "stream_specification"))
             .transpose()?;
 
-        let (rcu, wcu) = match &row.provisioned_throughput {
-            Some(s) => {
-                let pt: ProvisionedThroughput = parse_json(s, "provisioned_throughput")?;
-                (pt.read_capacity_units, pt.write_capacity_units)
-            }
-            None => (0, 0),
-        };
+        // One clock read for the throughput and the status, so both compare
+        // the end of an UPDATING window with the same instant.
+        let now = time::OffsetDateTime::now_utc();
+        let provisioned_throughput = row
+            .provisioned_throughput
+            .as_deref()
+            .map(|s| parse_json::<TableThroughputRecord>(s, "provisioned_throughput"))
+            .transpose()?
+            .map(|record| {
+                record.description((now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64())
+            })
+            .unwrap_or_default();
 
-        let table_status = match row.table_status.as_str() {
+        let stored_status = match row.table_status.as_str() {
             "ACTIVE" => TableStatus::Active,
             "CREATING" => TableStatus::Creating,
             "DELETING" => TableStatus::Deleting,
@@ -276,6 +307,11 @@ impl SqliteEngine {
                 )));
             }
         };
+        let table_status = reported_status(
+            stored_status,
+            parse_transition_at(row.status_transition_at.as_deref())?,
+            now,
+        );
 
         let creation_epoch = parse_timestamp(&row.creation_date_time)
             .map(|dt| dt.unix_timestamp() as f64)
@@ -315,18 +351,12 @@ impl SqliteEngine {
             key_schema,
             attribute_definitions: attr_defs,
             table_status,
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: row.table_size_bytes,
             item_count: row.item_count,
             table_arn: row.table_arn,
             table_id: row.table_id,
-            provisioned_throughput: ProvisionedThroughputDescription {
-                read_capacity_units: rcu,
-                write_capacity_units: wcu,
-                number_of_decreases_today: 0,
-                last_increase_date_time: None,
-                last_decrease_date_time: None,
-            },
+            provisioned_throughput,
             billing_mode_summary,
             table_throughput_mode_summary: None,
             global_secondary_indexes: (!gsis.is_empty()).then_some(gsis),
@@ -344,6 +374,7 @@ impl SqliteEngine {
                 .on_demand_throughput
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok()),
+            warm_throughput_record: parse_warm_throughput_record(row.warm_throughput.as_deref()),
             // Any core field this backend does not populate takes its default, so
             // adding one does not break this build.
             ..Default::default()
@@ -372,7 +403,7 @@ impl SqliteEngine {
         let sql = format!("SELECT item_data FROM {base_table} ORDER BY pk LIMIT ? OFFSET ?");
         let mut offset: i64 = 0;
         loop {
-            let rows: Vec<(String,)> = sqlx::query_as(&sql)
+            let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(BATCH)
                 .bind(offset)
                 .fetch_all(&mut **tx)
@@ -454,5 +485,132 @@ impl SqliteEngine {
                 restore_in_progress: *status == extenddb_core::types::TableStatus::Creating,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod stored_value_tests {
+    use crate::SqliteEngine;
+    use extenddb_core::types::DescribeTableInput;
+    use extenddb_storage::TableEngine;
+    use extenddb_storage::error::StorageError;
+    use serde_json::json;
+
+    const ACCOUNT: &str = "000000000000";
+
+    /// An engine with account `ACCOUNT` and no control-plane delay.
+    async fn engine() -> SqliteEngine {
+        let engine = SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
+            .await
+            .expect("engine");
+        crate::migrations::apply_for_tests(&engine.pool).await;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .execute(&engine.pool)
+        .await
+        .expect("delay");
+        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
+            .bind(ACCOUNT)
+            .execute(&engine.pool)
+            .await
+            .expect("account");
+        engine
+    }
+
+    /// An engine with table `t`, PROVISIONED 5/5 and ACTIVE, whose catalog
+    /// row then holds `value` in `column`.
+    async fn table_with(column: &str, value: &str) -> SqliteEngine {
+        let engine = engine().await;
+        let input = serde_json::from_value(json!({
+            "TableName": "t",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
+        }))
+        .expect("input");
+        engine
+            .create_table_impl(ACCOUNT, input, false)
+            .await
+            .expect("create table");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tables SET {column} = ? WHERE table_name = 't'"
+        )))
+        .bind(value)
+        .execute(&engine.pool)
+        .await
+        .expect("rewrite the row");
+        engine
+    }
+
+    /// A `status_transition_at` that does not parse is an error, as an
+    /// unknown `table_status` is, and not a table outside an UPDATING window.
+    #[tokio::test]
+    async fn a_status_transition_at_that_does_not_parse_is_an_error() {
+        let engine = table_with("status_transition_at", "soon").await;
+        let err = engine
+            .describe_table(
+                ACCOUNT,
+                DescribeTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+            .await
+            .expect_err("the row is reported");
+        assert!(
+            matches!(&err, StorageError::Internal(m)
+                if m == "Parse status_transition_at: the 'year' component could not be parsed"),
+            "{err:?}"
+        );
+    }
+
+    /// A `provisioned_throughput` that does not parse refuses an UpdateTable
+    /// before it writes, as the description refuses the row.
+    #[tokio::test]
+    async fn a_provisioned_throughput_that_does_not_parse_refuses_an_update() {
+        let engine = table_with("provisioned_throughput", r#"{"x":1}"#).await;
+        let update = serde_json::from_value(json!({
+            "TableName": "t",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 6, "WriteCapacityUnits": 6}
+        }))
+        .expect("update");
+        let err = engine
+            .update_table(ACCOUNT, update)
+            .await
+            .expect_err("the row is reported");
+        assert!(
+            matches!(&err, StorageError::Internal(m)
+                if m == "provisioned_throughput: missing field `ReadCapacityUnits` at line 1 column 7"),
+            "{err:?}"
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT provisioned_throughput FROM tables WHERE table_name = 't'")
+                .fetch_one(&engine.pool)
+                .await
+                .expect("the row");
+        assert_eq!(stored.as_deref(), Some(r#"{"x":1}"#));
+    }
+
+    /// The UPDATING window checks every backend runs
+    /// (`extenddb_storage::update_window_conformance`).
+    #[tokio::test]
+    async fn update_table_opens_one_window_for_changes_sent_together() {
+        let engine = engine().await;
+        let pool = engine.pool.clone();
+        let set_delay = move |value: &'static str| -> futures::future::BoxFuture<'static, ()> {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "UPDATE settings SET value = ? WHERE key = 'control_plane_delay_seconds'",
+                )
+                .bind(value)
+                .execute(&pool)
+                .await
+                .expect("delay");
+            })
+        };
+        extenddb_storage::update_window_conformance::run(&engine, ACCOUNT, "w", &set_delay).await;
     }
 }

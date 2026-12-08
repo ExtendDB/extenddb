@@ -4,6 +4,7 @@
 use super::*;
 use crate::expression::parser::parse_condition;
 use crate::expression::resolver::ExpressionMaps;
+use crate::expression::test_timeout::within_10_s;
 use crate::expression::tokenizer::tokenize;
 use std::collections::HashMap;
 
@@ -41,6 +42,29 @@ fn string_equality_false() {
     let mut values = HashMap::new();
     values.insert("v".into(), AttributeValue::S("Bob".into()));
     assert!(!eval("name = :v", &item, HashMap::new(), values).unwrap());
+}
+
+/// Live (eu-north-1, 2026-11-21, each Scan twice): a FilterExpression tells
+/// apart numbers that share a binary64 value. Only the SearchVectors inline
+/// filters compare at binary64.
+#[test]
+fn numbers_compare_exactly_past_binary64() {
+    for (price, bound) in [
+        (
+            "99999999999999999999999999999999999999",
+            "99999999999999999999999999999999999998",
+        ),
+        ("9007199254740993", "9007199254740992"),
+    ] {
+        let mut item = BTreeMap::new();
+        item.insert("Price".into(), AttributeValue::N(price.into()));
+        let values: HashMap<String, AttributeValue> =
+            [("v".to_owned(), AttributeValue::N(bound.into()))].into();
+        assert!(
+            eval("Price > :v", &item, HashMap::new(), values).unwrap(),
+            "{price} > {bound}"
+        );
+    }
 }
 
 #[test]
@@ -225,6 +249,41 @@ fn between_out_of_range() {
     values.insert("lo".into(), AttributeValue::N("31".into()));
     values.insert("hi".into(), AttributeValue::N("40".into()));
     assert!(!eval("age BETWEEN :lo AND :hi", &item, HashMap::new(), values).unwrap());
+}
+
+/// A Binary bound shows as `B:` and the base64 of its bytes, as DynamoDB
+/// shows it for ConditionExpression, FilterExpression and
+/// SearchConditionExpression (eu-north-1, 2026-11-25, each request twice:
+/// `Tag BETWEEN :a AND :b` with `:a` `{"B": "Ag=="}` and `:b` `{"B": "AQ=="}`,
+/// and with `:a` `{"B": "AQ=="}` and `:b` `{"S": "x"}`).
+#[test]
+fn between_bound_faults_show_binary_bounds_in_base64() {
+    let item = simple_item();
+    let bin = |b: &[u8]| AttributeValue::B(b.to_vec());
+    let cases = [
+        (
+            bin(&[2]),
+            bin(&[1]),
+            "Invalid ConditionExpression: The BETWEEN operator requires upper bound to be \
+             greater than or equal to lower bound; lower bound operand: AttributeValue: \
+             {B:Ag==}, upper bound operand: AttributeValue: {B:AQ==}",
+        ),
+        (
+            bin(&[1]),
+            AttributeValue::S("x".into()),
+            "Invalid ConditionExpression: The BETWEEN operator requires same data type for \
+             lower and upper bounds; lower bound operand: AttributeValue: {B:AQ==}, upper \
+             bound operand: AttributeValue: {S:x}",
+        ),
+    ];
+    for (lo, hi, want) in cases {
+        let values = HashMap::from([("a".to_owned(), lo), ("b".to_owned(), hi)]);
+        let err = eval("Tag BETWEEN :a AND :b", &item, HashMap::new(), values).unwrap_err();
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(m) if m == want),
+            "{err:?}"
+        );
+    }
 }
 
 #[test]
@@ -437,4 +496,109 @@ fn size_of_null_attribute_yields_no_value() {
     let mut values = HashMap::new();
     values.insert("zero".into(), AttributeValue::N("0".into()));
     assert!(!eval("size(nu) > :zero", &item, HashMap::new(), values).unwrap());
+}
+
+/// Evaluate `expr_str` on another thread and return its answer, or fail the
+/// test after 10 seconds.
+fn eval_within_10_s(
+    expr_str: &'static str,
+    item: BTreeMap<String, AttributeValue>,
+    values: HashMap<String, AttributeValue>,
+) -> Result<bool, DynamoDbError> {
+    within_10_s(&format!("`{expr_str}`"), move || {
+        eval(expr_str, &item, HashMap::new(), values)
+    })
+}
+
+/// A number with millions of digits, in a placeholder or in the item, is not
+/// parsed as written: bigdecimal's parse is quadratic in the digit count, and
+/// neither the placeholders nor a stored item are checked for numbers on
+/// every path before a comparison. Such a number is not one the service can
+/// store, and only `<>` is true for it.
+#[test]
+fn a_number_with_millions_of_digits_is_not_parsed() {
+    let long = format!("1{}", "0".repeat(2_000_000));
+    let item = BTreeMap::from([("n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let values = HashMap::from([("v".to_owned(), AttributeValue::N(long.clone()))]);
+    assert!(!eval_within_10_s("n < :v", item.clone(), values.clone()).unwrap());
+    assert!(eval_within_10_s("n <> :v", item, values).unwrap());
+
+    let item = BTreeMap::from([("n".to_owned(), AttributeValue::N(long))]);
+    let values = HashMap::from([("v".to_owned(), AttributeValue::N("1".to_owned()))]);
+    assert!(!eval_within_10_s("n > :v", item, values).unwrap());
+}
+
+/// A legacy `BETWEEN` bound with millions of trailing zeros is read through
+/// the number check, at its value, and not parsed as written.
+#[test]
+fn a_bound_with_millions_of_trailing_zeros_compares_at_its_value() {
+    let long = AttributeValue::N(format!("1.{}", "0".repeat(2_000_000)));
+    let one = AttributeValue::N("1".to_owned());
+    let order = within_10_s("a long bound", move || compare_orderable(&long, &one));
+    assert_eq!(order, Some(Ordering::Equal));
+}
+
+/// A placeholder refused when the maps are built stays refused: a filter
+/// does not read its text again for each item it compares.
+#[test]
+fn a_refused_placeholder_is_read_once_per_request() {
+    let long = format!("1{}", "0".repeat(2_000_000));
+    let matched = within_10_s("100 items against one refused placeholder", move || {
+        let tokens = tokenize("n < :v").unwrap();
+        let expr = parse_condition(&tokens).unwrap();
+        let values = HashMap::from([("v".to_owned(), AttributeValue::N(long))]);
+        let maps = ExpressionMaps::new(HashMap::new(), values);
+        // The refusal is recorded, whatever the build's speed.
+        assert_eq!(maps.get_parsed_numeric("v"), Some(ParsedNumber::Refused));
+        (0..100)
+            .map(|i| BTreeMap::from([("n".to_owned(), AttributeValue::N(i.to_string()))]))
+            .filter(|item| evaluate_condition(&expr, item, &maps).unwrap())
+            .count()
+    });
+    assert_eq!(matched, 0);
+}
+
+/// A stored number the service cannot store, as an older release could
+/// store it, compares as a value of another type does: only `<>` is true, so
+/// `<>` and `NOT (... = ...)` agree.
+#[test]
+fn a_stored_number_out_of_range_compares_only_as_not_equal() {
+    for stored in ["1E126", "12345678901234567890123456789012345678901", "abc"] {
+        let item = BTreeMap::from([("n".to_owned(), AttributeValue::N(stored.to_owned()))]);
+        for (expr, expected) in [
+            ("n = :v", false),
+            ("n <> :v", true),
+            ("NOT (n = :v)", true),
+            ("n > :v", false),
+            ("n < :v", false),
+            ("n IN (:v)", false),
+            ("n BETWEEN :v AND :v", false),
+        ] {
+            let values = HashMap::from([("v".to_owned(), AttributeValue::N("0".to_owned()))]);
+            assert_eq!(
+                eval(expr, &item, HashMap::new(), values).unwrap(),
+                expected,
+                "{expr}, n = {stored}"
+            );
+        }
+    }
+}
+
+/// A number the service can store still compares numerically, in any
+/// spelling.
+#[test]
+fn numbers_in_any_spelling_compare_by_value() {
+    let item = BTreeMap::from([("n".to_owned(), AttributeValue::N("150".to_owned()))]);
+    for (expr, v) in [
+        ("n = :v", "1.5E2"),
+        ("n = :v", "+150.00"),
+        ("n < :v", "1E125"),
+        ("n > :v", "1E-130"),
+    ] {
+        let values = HashMap::from([("v".to_owned(), AttributeValue::N(v.to_owned()))]);
+        assert!(
+            eval(expr, &item, HashMap::new(), values).unwrap(),
+            "{expr} with :v = {v}"
+        );
+    }
 }

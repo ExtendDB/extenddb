@@ -32,15 +32,16 @@
 use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement, ScalarAttributeType};
 use extenddb_core::validation::vector_item::{vector_components, vector_norm};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{
-    SortKeyValue, composite_pk_to_text, parse_sk, sk_column, sk_column_n,
-};
+use extenddb_storage::util::{SortKeyValue, sk_column, sk_column_n};
+
+use super::key_text::{composite_pk_to_text, parse_sk};
 use extenddb_storage::vector_lifecycle::{
     VectorApplyContext, VectorIndexMeta, item_is_indexable, item_partition, projected_payload,
 };
 use pgvector::Vector;
 
-use super::{all_sort_key_info, vector_table_name};
+use super::{all_sort_key_info, item_to_json, vector_table_name};
+use crate::catalog_json::from_catalog_json;
 
 /// Read the vector index metadata for a table from the catalog.
 ///
@@ -74,14 +75,14 @@ where
 
     let mut out = Vec::with_capacity(rows.len());
     for (index_id, dimensions, vector_attribute, search_schema, projection, index_status) in rows {
-        let attr: extenddb_core::types::VectorAttribute = serde_json::from_value(vector_attribute)
+        let attr: extenddb_core::types::VectorAttribute = from_catalog_json(vector_attribute)
             .map_err(|e| StorageError::Internal(format!("vector_attribute: {e}")))?;
         let search_schema: Vec<extenddb_core::types::SearchSchemaElement> = match search_schema {
-            Some(value) => serde_json::from_value(value)
+            Some(value) => from_catalog_json(value)
                 .map_err(|e| StorageError::Internal(format!("vector search_schema: {e}")))?,
             None => Vec::new(),
         };
-        let projection: extenddb_core::types::Projection = serde_json::from_value(projection)
+        let projection: extenddb_core::types::Projection = from_catalog_json(projection)
             .map_err(|e| StorageError::Internal(format!("vector projection: {e}")))?;
         let hash_attribute_name = search_schema
             .iter()
@@ -275,7 +276,8 @@ pub(crate) async fn apply_vector_index(
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!("DELETE FROM {vec_table} WHERE {where_clause}");
-        let mut query = sqlx::query(&sql).bind(composite_pk_to_text(source, base_key_schema)?);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(composite_pk_to_text(source, base_key_schema)?);
         for &(sk_name, sk_type) in &base_sks {
             if let Some(value) = source.get(sk_name) {
                 query = match parse_sk(value, sk_type)? {
@@ -403,8 +405,7 @@ impl<'a> VectorInsertPlan<'a> {
         // vector attribute are the shared payload rules, so a live-written row and a
         // backfilled one cannot differ in shape.
         let projected = projected_payload(item, base_key_schema, meta);
-        let item_json =
-            serde_json::to_value(&projected).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let item_json = item_to_json(&projected)?;
 
         // A plain INSERT, deliberately, where the GSI sibling upserts. Two callers reach
         // it and only one deletes first: the live write path through
@@ -421,7 +422,7 @@ impl<'a> VectorInsertPlan<'a> {
         //
         // As bytes: the column is BYTEA because the unscoped sentinel carries a NUL,
         // which PostgreSQL rejects in a text column.
-        let mut query = sqlx::query(&self.sql)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(self.sql.as_str()))
             .bind(part.into_bytes())
             .bind(composite_pk_to_text(item, base_key_schema)?);
         for &(sk_name, sk_type) in &self.base_sks {
@@ -618,7 +619,7 @@ impl extenddb_storage::vector_lifecycle::VectorIndexBuild for PostgresVectorBuil
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         if let Some(cursor) = &cursor {
             query = query.bind(cursor.pk.clone());
             for sk in &cursor.sort_keys {
@@ -1095,10 +1096,8 @@ pub async fn rebuild_stuck_vector_indexes(
             );
             continue;
         };
-        let base_key_schema: Vec<KeySchemaElement> =
-            serde_json::from_value(ks_json).map_err(|e| StorageError::Internal(e.to_string()))?;
-        let attribute_definitions: Vec<AttributeDefinition> =
-            serde_json::from_value(ad_json).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let base_key_schema: Vec<KeySchemaElement> = from_catalog_json(ks_json)?;
+        let attribute_definitions: Vec<AttributeDefinition> = from_catalog_json(ad_json)?;
         let dimensions = u32::try_from(dimensions)
             .map_err(|_| StorageError::Internal("vector dimensions out of range".to_owned()))?;
 
