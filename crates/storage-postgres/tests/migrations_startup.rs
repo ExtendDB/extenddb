@@ -19,11 +19,12 @@ use extenddb_storage::migrations::{
     prepare_to_serve, run_with_lock,
 };
 use extenddb_storage_postgres::migrations::{
-    Definitions, PostgresCatalogMigrations, ServerRegistration,
+    Definitions, MigrationLock, PostgresCatalogMigrations, ServerRegistration,
 };
 use migrations_support::{
     LATEST, Scratch, base_conn, describe_pool, ledger, settings, skip, step_count,
 };
+use sqlx::postgres::PgConnectOptions;
 
 /// The advisory keys of the migration lock and the serving registration,
 /// `NAMESPACE`, `MIGRATION_KEY` and `SERVING_KEY` in
@@ -275,6 +276,59 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     );
     catalog.close().await;
     assert_eq!(s.status().await, CatalogStatus::Current { version: LATEST });
+}
+
+/// A session that connects after a waiting server first read the holders
+/// of the migration key, and then takes the key, keeps that server waiting
+/// on a current catalog until it releases the key. In the transaction of
+/// the server's lock, PostgreSQL keeps the first view of
+/// `pg_stat_activity` unless the read of the holders clears it.
+#[tokio::test]
+async fn a_holder_that_connects_during_the_wait_keeps_the_server_waiting() {
+    let Some(base) = base_conn() else {
+        return skip("startup late holder");
+    };
+    let s = Scratch::new(&base, "pgs_late").await;
+    s.load("0.1.14").await;
+    s.migrate_through(extenddb_storage::migrations::MigrationId::LATEST)
+        .await;
+    let (first, target) = (s.catalog().await, Target::at(s.catalog_url()));
+    let mut held = first.begin().await.unwrap();
+    hold(&mut held, "pg_advisory_xact_lock", MIGRATION_KEY).await;
+    let catalog: PgConnectOptions = s.catalog_url().parse().unwrap();
+    let started = Instant::now();
+    let waiter = async {
+        let lock = MigrationLock::acquire_unless_migrated(
+            &catalog,
+            Duration::from_secs(30),
+            (&PostgresCatalogMigrations, &target),
+        )
+        .await;
+        (lock.map(|lock| lock.is_none()), started.elapsed())
+    };
+    let late = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let second = s.catalog().await;
+        let mut tx = second.begin().await.unwrap();
+        tokio::join!(
+            hold(&mut tx, "pg_advisory_xact_lock", MIGRATION_KEY),
+            async {
+                held.rollback().await.unwrap();
+            }
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let released = started.elapsed();
+        tx.rollback().await.unwrap();
+        second.close().await;
+        released
+    };
+    let ((served, returned), released) = tokio::join!(waiter, late);
+    assert!(matches!(served, Ok(true)), "{served:?}");
+    assert!(
+        returned >= released,
+        "it stopped waiting after {returned:?}; the key was held until {released:?}"
+    );
+    first.close().await;
 }
 
 /// Hold an advisory key of the catalog in `tx`, as another migrator

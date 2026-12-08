@@ -160,11 +160,16 @@ async fn try_key(conn: &mut PgConnection, function: &str, key: i32) -> Result<bo
 }
 
 /// The sessions holding a key in this database (advisory keys are per
-/// database), for messages: pid, application, client and connection time.
-/// PostgreSQL shows a role the client and connection time of another role's
-/// session only with `pg_read_all_stats`; such a session is named as one of
-/// that role whose details this role cannot see.
+/// database): pid, application, client and connection time. PostgreSQL
+/// shows a role the client and connection time of another role's session
+/// only with `pg_read_all_stats`; such a session is named as one of that
+/// role whose details this role cannot see.
 async fn holders(conn: &mut PgConnection, key: i32) -> Result<Vec<String>, sqlx::Error> {
+    // In a transaction PostgreSQL keeps the first view of pg_stat_activity,
+    // and the lock's transaction reads the holders again after each sleep.
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&mut *conn)
+        .await?;
     type Row = (i32, Option<String>, String, Option<String>, Option<String>);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT a.pid, a.usename::text, coalesce(a.application_name, ''), host(a.client_addr), \
