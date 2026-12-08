@@ -336,11 +336,22 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
 
 /// The deployment the runner works on: the connection string the server
 /// uses, and the two databases.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MongoTarget {
     pub connection_string: String,
     pub catalog: String,
     pub data: String,
+}
+
+/// The connection string may carry `user:pass@`, so `Debug` does not print it.
+impl std::fmt::Debug for MongoTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongoTarget")
+            .field("connection_string", &"<connection string>")
+            .field("catalog", &self.catalog)
+            .field("data", &self.data)
+            .finish()
+    }
 }
 
 impl MongoTarget {

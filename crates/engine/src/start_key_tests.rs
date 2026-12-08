@@ -460,6 +460,39 @@ fn index_start_key_faults_answer_as_dynamodb_does() {
     }
 }
 
+/// A table Scan with the start keys measured on 2026-11-19 and 2026-11-20:
+/// table A is keyed on `pk`, table B on `pk` and `sk`.
+#[test]
+fn table_scan_start_key_faults_answer_as_dynamodb_does() {
+    let (b, _, _) = measured_table();
+    let a = TableKeyInfo {
+        key_schema: schema("pk", None),
+        ..b.clone()
+    };
+    let invalid = Some("The provided starting key is invalid");
+    let set = AttributeValue::SS(["a".to_owned()].into());
+    let rows = [
+        (&a, start_key(&[("bad", s("p"))]), invalid),
+        (&a, start_key(&[]), invalid),
+        (&a, start_key(&[("pk", s("P")), ("sk", s("S"))]), invalid),
+        (&a, start_key(&[("pk", n("42"))]), invalid),
+        (
+            &b,
+            start_key(&[("pk", s("P")), ("sk", s("S")), ("extra", s("junk"))]),
+            invalid,
+        ),
+        (&b, start_key(&[("pk", n("42")), ("sk", s("S"))]), invalid),
+        (&b, start_key(&[("pk", s("a")), ("sk", set)]), invalid),
+        (&b, start_key(&[("pk", s("P"))]), invalid),
+        (&b, start_key(&[]), invalid),
+        (&b, start_key(&[("pk", s("P")), ("sk", s("S"))]), None),
+    ];
+    for (table, key, expected) in rows {
+        let result = validate_scan_exclusive_start_key(&key, table, None);
+        assert_eq!(message(result).as_deref(), expected, "{key:?}");
+    }
+}
+
 // --- A start key number the service cannot store (#1526) ---
 
 /// A table with a string partition key and a number sort key.
