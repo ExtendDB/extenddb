@@ -188,14 +188,20 @@ that names the build:
 
 The parity corpus (`crates/wasm-adapter/parity/corpus.json`) runs on the
 native build and on this one with the same expectations, except in the cases
-that carry an `onWasm` expectation for this build. Eight do. Two are for the
+that carry an `onWasm` expectation for this build. Twelve do. Two are for the
 vector-index refusal: "UpdateTable creating a vector index on VecT adds the
 index to the table" expects the refusal here, and "DescribeTable VecT after the
 vector-index create" expects the table to keep only the index it was created
-with. The other six are the backup cases whose body parses (one
-`CreateBackup`, three `DescribeBackup`, one `DeleteBackup` and one
-`RestoreTableFromBackup`), which expect the backup refusal here and the backup
-handlers' answers natively.
+with. Six are the backup cases whose body parses (one `CreateBackup`, three
+`DescribeBackup`, one `DeleteBackup` and one `RestoreTableFromBackup`), which
+expect the backup refusal here and the backup handlers' answers natively. The
+other four are one case for each bulk operation (`StartBulkPutItems`,
+`DescribeBulkOperation`, `ListBulkOperations` and `CancelBulkOperation`),
+which expect the same refusal here. Natively the adapter configures no bulk
+store, so `StartBulkPutItems` answers that bulk operations are disabled, and
+the other three read the SQLite catalog: `DescribeBulkOperation` and
+`CancelBulkOperation` answer `ResourceNotFoundException` for an operation that
+does not exist, and `ListBulkOperations` lists no operations.
 
 `ListBackups`, `DescribeContinuousBackups`, `UpdateContinuousBackups`,
 `ImportTable` and `ExportTableToPointInTime` run the engine's own handlers, as

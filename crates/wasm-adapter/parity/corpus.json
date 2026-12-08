@@ -2290,6 +2290,115 @@
       }
     },
     {
+      "name": "StartBulkPutItems answers that bulk operations are disabled natively and is refused on wasm32",
+      "op": "StartBulkPutItems",
+      "body": {
+        "TableName": "Products",
+        "ClientToken": "corpus-bulk-1",
+        "InputS3Configuration": {
+          "S3Bucket": "bulk-input",
+          "InputFormat": "DYNAMODB_JSON"
+        },
+        "OutputS3Configuration": {
+          "S3Bucket": "bulk-reports",
+          "OutputType": [
+            "ERROR"
+          ]
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Bulk operations are disabled. Configure [bulk] in extenddb.toml to enable."
+        }
+      ],
+      "onWasm": {
+        "error": "ValidationException",
+        "checks": [
+          {
+            "path": "/message",
+            "equals": "StartBulkPutItems is not supported by the ExtendDB WebAssembly build: the code that serves it is not compiled for wasm32."
+          }
+        ],
+        "reason": "the engine's bulk put subsystem is not compiled for wasm32, so on wasm32 the engine refuses the four bulk operations after the body parse"
+      }
+    },
+    {
+      "name": "DescribeBulkOperation of an operation that does not exist is not found natively and is refused on wasm32",
+      "op": "DescribeBulkOperation",
+      "body": {
+        "BulkOperationArn": "arn:aws:dynamodb:us-east-1:000000000000:bulk-operation/00000000000000-00000000"
+      },
+      "error": "ResourceNotFoundException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Bulk operation with arn: arn:aws:dynamodb:us-east-1:000000000000:bulk-operation/00000000000000-00000000 does not exist"
+        }
+      ],
+      "onWasm": {
+        "error": "ValidationException",
+        "checks": [
+          {
+            "path": "/message",
+            "equals": "DescribeBulkOperation is not supported by the ExtendDB WebAssembly build: the code that serves it is not compiled for wasm32."
+          }
+        ],
+        "reason": "the engine's bulk put subsystem is not compiled for wasm32, so on wasm32 the engine refuses the four bulk operations after the body parse"
+      }
+    },
+    {
+      "name": "ListBulkOperations lists no operations natively and is refused on wasm32",
+      "op": "ListBulkOperations",
+      "body": {},
+      "error": null,
+      "checks": [
+        {
+          "path": "/BulkOperationsSummaryList",
+          "equals": []
+        },
+        {
+          "path": "/NextToken",
+          "absent": true
+        }
+      ],
+      "onWasm": {
+        "error": "ValidationException",
+        "checks": [
+          {
+            "path": "/message",
+            "equals": "ListBulkOperations is not supported by the ExtendDB WebAssembly build: the code that serves it is not compiled for wasm32."
+          }
+        ],
+        "reason": "the engine's bulk put subsystem is not compiled for wasm32, so on wasm32 the engine refuses the four bulk operations after the body parse"
+      }
+    },
+    {
+      "name": "CancelBulkOperation of an operation that does not exist is not found natively and is refused on wasm32",
+      "op": "CancelBulkOperation",
+      "body": {
+        "BulkOperationArn": "arn:aws:dynamodb:us-east-1:000000000000:bulk-operation/00000000000000-00000000"
+      },
+      "error": "ResourceNotFoundException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Bulk operation with arn: arn:aws:dynamodb:us-east-1:000000000000:bulk-operation/00000000000000-00000000 does not exist"
+        }
+      ],
+      "onWasm": {
+        "error": "ValidationException",
+        "checks": [
+          {
+            "path": "/message",
+            "equals": "CancelBulkOperation is not supported by the ExtendDB WebAssembly build: the code that serves it is not compiled for wasm32."
+          }
+        ],
+        "reason": "the engine's bulk put subsystem is not compiled for wasm32, so on wasm32 the engine refuses the four bulk operations after the body parse"
+      }
+    },
+    {
       "name": "CreateBackup with a malformed body is SerializationException on both targets",
       "op": "CreateBackup",
       "rawBody": "{ not json",
