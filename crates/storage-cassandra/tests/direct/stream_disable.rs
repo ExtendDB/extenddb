@@ -534,6 +534,7 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
             "550e8400-e29b-41d4-a716-446655440000",
             None,
             Some((None, None)),
+            None,
         )
         .await
         .unwrap();
@@ -567,7 +568,15 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
     activate(&engine).await;
     let table_id = describe_table(&engine, &account, name).await.table_id;
     let applied = engine
-        .write_tables_row(&account, name, &set, &table_id, None, Some((None, None)))
+        .write_tables_row(
+            &account,
+            name,
+            &set,
+            &table_id,
+            None,
+            Some((None, None)),
+            None,
+        )
         .await
         .unwrap();
     assert!(applied, "the write did not apply to the table that exists");

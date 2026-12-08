@@ -7,6 +7,7 @@
 //! inputs, dispatches operations by name, and translates storage errors into
 //! `DynamoDB`-format error responses.
 
+mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm; on wasm32 `dispatch` refuses its four operations
@@ -28,6 +29,7 @@ mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
 mod create_table;
+mod decimal_digits;
 mod delete_item;
 mod delete_table;
 mod describe_endpoints;
@@ -49,8 +51,11 @@ mod legacy_filter;
 mod list_tables;
 #[cfg(feature = "partiql")]
 mod partiql;
+mod per_table_capacity;
 mod pre_dispatch;
-pub use pre_dispatch::{ParsedRequest, parse_request};
+#[cfg(test)]
+mod test_context;
+pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
 // `private_fs` creates the private directories the filesystem-backed
 // import/export use; it has no wasm32 consumer and uses unix/windows file
 // APIs, so it is compiled only off wasm.
@@ -58,10 +63,15 @@ pub use pre_dispatch::{ParsedRequest, parse_request};
 pub mod private_fs;
 mod put_item;
 mod query;
+#[cfg(test)]
+mod query_key_size_tests;
+pub mod query_key_values;
 mod read_helpers;
 mod request_limits;
 mod scan;
 mod search_vectors;
+mod search_vectors_extended;
+mod search_vectors_params;
 mod start_key;
 pub mod stream_capture;
 mod streams;
@@ -95,7 +105,12 @@ pub use put_item::handle_put_item;
 pub use query::handle_query;
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
-pub use search_vectors::handle_search_vectors;
+pub use search_vectors::{
+    CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
+    handle_search_vectors,
+};
+#[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
+pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
@@ -119,8 +134,8 @@ use extenddb_core::types::TableKeyInfo;
 ///
 /// Real `DynamoDB` validates the operation name before checking authentication.
 /// An unknown operation with no auth headers returns `UnknownOperationException`,
-/// not `MissingAuthenticationToken`. `parse_request` applies this check, and
-/// the server calls it before auth.
+/// not `MissingAuthenticationToken`. `check_operation` applies this check:
+/// the server calls it before auth, and `parse_request` calls it first.
 #[must_use]
 pub fn is_known_operation(operation: &str) -> bool {
     matches!(
@@ -229,7 +244,8 @@ pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<
 ///
 /// Enum validation errors (produced by custom Deserialize impls) contain
 /// "validation error detected" and should be returned as `ValidationException`.
-/// All other deserialization failures are `SerializationException`.
+/// All other deserialization failures are `SerializationException` (see
+/// [`serialization_exception`]).
 pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     let msg = e.to_string();
     if msg.contains("validation error detected")
@@ -245,8 +261,20 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     {
         DynamoDbError::ValidationException(msg)
     } else {
+        serialization_exception(msg)
+    }
+}
+
+/// The `SerializationException` for a deserializer's text. The text of a `B`
+/// value that does not decode is the service's own and goes out as it is, an
+/// empty one as no message (see `extenddb_core::types::decode_base64`). Any
+/// other text follows the service's prefix.
+pub(crate) fn serialization_exception(msg: String) -> DynamoDbError {
+    if extenddb_core::types::is_base64_refusal(&msg) {
+        DynamoDbError::SerializationException(msg)
+    } else {
         DynamoDbError::SerializationException(format!(
-            "Start of structure or map found where not expected: {e}"
+            "Start of structure or map found where not expected: {msg}"
         ))
     }
 }
