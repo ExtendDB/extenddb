@@ -319,8 +319,23 @@ pub async fn handle_tag_resource(
 
     let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
     validate_tags(&input.tags)?;
-    validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse).await?;
+    // The service refuses a key that folds to `aws:` ahead of a DELETING
+    // table's ResourceInUseException (measured 2026-12-08, three runs), and an
+    // absent table ahead of the key. The refusal of a DELETING table is the
+    // only ResourceInUseException this check returns, so it is returned after
+    // the key check.
+    let checked =
+        validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse)
+            .await;
+    let deleting = match checked {
+        Ok(()) => None,
+        Err(refusal @ DynamoDbError::ResourceInUseException(_)) => Some(refusal),
+        Err(other) => return Err(other),
+    };
     validate_folded_tag_prefix(&input.tags)?;
+    if let Some(refusal) = deleting {
+        return Err(refusal);
+    }
 
     ctx.storage
         .tag_resource(&input.resource_arn, &input.tags)

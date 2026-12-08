@@ -197,7 +197,9 @@ class TestDeletingWindowControlPlane:
         """TagResource and UntagResource while the table is DELETING are ResourceInUseException
         with the DELETING sentence, and ListTagsOfResource lists the tag the table had before
         DeleteTable (measured 2026-11-03). On the service these are the first answers after
-        DeleteTable, which hold for 0.6 to 2.3 s (measured 2026-11-20)."""
+        DeleteTable, which hold for 0.6 to 2.3 s (measured 2026-11-20). A TagResource whose key
+        folds to ``aws:`` gets the ValidationException of that key instead (measured 2026-12-08,
+        three runs)."""
         name = unique_name("del-window")
         lock = _open_window(dynamodb_client, is_extenddb, name)
         deleted = False
@@ -209,6 +211,9 @@ class TestDeletingWindowControlPlane:
             with pytest.raises(ClientError) as exc:
                 dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k2", "Value": "v2"}])
             _assert_in_use(exc.value, name)
+            with pytest.raises(ClientError) as exc:
+                dynamodb_client.tag_resource(ResourceArn=arn, Tags=[{"Key": "aw\u017f:foo", "Value": "v"}])
+            assert_validation(exc.value, "One or more parameter values were invalid")
             with pytest.raises(ClientError) as exc:
                 dynamodb_client.untag_resource(ResourceArn=arn, TagKeys=["k1"])
             _assert_in_use(exc.value, name)
