@@ -11,7 +11,7 @@ fn written(sql: &str) -> Result<(), String> {
 }
 
 fn condition_values(sql: &str) -> Result<(), String> {
-    check_condition_values(&parse(sql).expect("the statement parses"))
+    check_condition_values_in(&parse(sql).expect("the statement parses"), sql)
 }
 
 /// An UPDATE that sets `a` to `value`, which starts at column 22.
@@ -411,6 +411,30 @@ fn a_number_set_with_two_equal_members_is_refused_at_its_path() {
         written("UPDATE \"tbl\" SET v = <<1, 1.5, 10>> WHERE pk = 'h'"),
         Ok(())
     );
+}
+
+/// The members a number set refusal lists come in the order written, not in
+/// the order of their texts, as decimals, for a set that parses with two
+/// members of one value (measured 2026-12-07).
+#[test]
+fn a_number_set_refusal_lists_the_members_in_the_order_written() {
+    for (members, list) in [
+        ("<<1.50, 1.5>>", "1.50, 1.5"),
+        ("<<-1e2, -100>>", "-1E+2, -100"),
+        ("<<12e3, 12000>>", "1.2E+4, 12000"),
+        ("<<2, 1, 1.0>>", "2, 1, 1.0"),
+        ("<<0.0, -0>>", "0.0, 0"),
+    ] {
+        let sql = format!("UPDATE \"tbl\" SET v = {members} WHERE pk = 'h'");
+        assert_eq!(
+            written(&sql),
+            Err(format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under root"
+            )),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
