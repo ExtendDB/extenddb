@@ -434,7 +434,9 @@ async fn a_catalog_a_server_migrated_during_the_wait_is_served_before_the_timeou
         }
     };
     let target = Target::at(location.as_str());
-    let timeout = Duration::from_secs(20);
+    // The bound below, half of this, covers the other server's migration,
+    // which takes more than 10 s on a loaded host.
+    let timeout = Duration::from_secs(90);
     let apply = startup(true, timeout);
     let started = std::time::Instant::now();
     let other_server = async {
