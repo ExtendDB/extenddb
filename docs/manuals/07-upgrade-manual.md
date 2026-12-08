@@ -112,6 +112,8 @@ For releases that include catalog changes. An upgrade from 0.1.14 or an earlier 
 
    The exit status of `extenddb stop` does not show whether the server is down, so confirm with `extenddb status` before you back up, migrate or touch a file. The block below runs in a subshell, so it reports and stops without closing your shell when the server still answers. `extenddb status` connects to 127.0.0.1 on the port that the config file and the `EXTENDDB__` variables of your shell give. It reports `is not running` for a server that listens on another port. Such a server can be one started with `--port`, one whose `EXTENDDB__SERVER__PORT` variable your shell does not have, or a container that publishes another port. Give such a server's port with `--port`, which `extenddb stop` and `extenddb status` both take. For a server whose `bind_addr` is another address, or one on another host, confirm the stop through whatever runs it instead.
 
+   `extenddb status` sees only the listener. The server closes its listener when its shutdown starts, then keeps its database open while it drains requests, backup jobs and workers. A server of 0.1.15 or a later release takes up to 76 s for this. An earlier release sets no overall limit. So `is not running` can come while the process still runs, and the checks below wait on what the process holds.
+
 ```bash
 (
 extenddb stop --config extenddb.toml
@@ -120,13 +122,19 @@ extenddb stop --config extenddb.toml
 )
 ```
 
-   On PostgreSQL, also count the sessions of `<owner>` on the two databases. The count does not depend on the port, and it covers servers on other hosts. Go on only when the query prints `0`:
+   On PostgreSQL, also count the sessions of `<owner>` on the two databases. The count does not depend on the port, and it covers servers on other hosts. The block below repeats the count for up to 90 s. It exits 1 at once when `psql` fails, and after 90 s unless the count reaches `0`:
 
 ```bash
-psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres
+(
+n=; for i in $(seq 90); do
+  n=$(psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
+)
 ```
 
-   On SQLite, a server of 0.1.14 or a later release holds an exclusive lock on `<database>.lock` beside the database while it runs. The lock does not depend on its port, and the server leaves the file in place when it stops. On Linux, `test -e /path/to/extenddb.sqlite.lock && flock -n /path/to/extenddb.sqlite.lock true` exits 0 only when the file exists and no ExtendDB process holds the lock. It exits 1 while one does, and when the path names no lock file: check the path then. A server of 0.1.13 or an earlier release takes no lock, so this check does not apply to it.
+   On SQLite, a server of 0.1.14 or a later release holds an exclusive lock on `<database>.lock` beside the database while it runs. The lock does not depend on its port, and the server leaves the file in place when it stops. On Linux, run `test -e /path/to/extenddb.sqlite.lock && flock -w 90 /path/to/extenddb.sqlite.lock true`. It waits up to 90 s for the lock and exits 0 once no ExtendDB process holds it. It exits 1 when the wait ends with the lock still held, and when the path names no lock file: check the path then. A server of 0.1.13 or an earlier release takes no lock, so this check does not apply to it. For such a server, and on Cassandra and MongoDB, check through whatever runs the server that its process is gone, for example with `ps`. If you cannot, wait 90 s after the status check. A server of 0.1.14 or an earlier release can take longer.
 
 2. **Back up the databases** (PostgreSQL; for SQLite see [SQLite](#sqlite) below, for Cassandra see the [rollback procedure](#rollback-procedure))
 
@@ -309,6 +317,12 @@ The upgrade is not reversible in place: a 0.0.3 PostgreSQL or SQLite binary refu
 extenddb stop --config extenddb.toml
 { extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+# The server can run on after it closes its port: wait until it has no session (step 1)
+n=; for i in $(seq 90); do
+  n=$(psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
 umask 077
 pg_dump -h <host> -U <admin> <catalog-db> > catalog_backup_$(date +%Y%m%d).sql
 export EXTENDDB_PG_PASSWORD='<admin password>'
@@ -335,6 +349,7 @@ The database is one file plus its `-wal` and `-shm` files beside it. Stop the se
 extenddb stop --config extenddb.toml
 { extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+sleep 90   # a 0.0.3 binary takes no lock and can run on after it closes its port (step 1)
 mkdir pre-upgrade && cp -p /path/to/extenddb.sqlite* pre-upgrade/
 extenddb migrate --config extenddb.toml          # exit 3, prints the plan
 extenddb migrate --config extenddb.toml --yes
@@ -366,6 +381,7 @@ On startup the SQLite server ages every RUNNING restore record to the epoch, whi
 extenddb stop --config extenddb.toml
 { extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+sleep 90   # the server can run on after it closes its port (step 1)
 export EXTENDDB_CASSANDRA_PASSWORD='<password>'
 extenddb migrate --config extenddb.toml --cassandra-user <admin>          # exit 3
 extenddb migrate --config extenddb.toml --cassandra-user <admin> --yes    # applies V005
@@ -403,6 +419,12 @@ Upgrade sequence:
 extenddb stop --config extenddb.toml
 { extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+# The server can run on after it closes its port: wait until it has no session (step 1)
+n=; for i in $(seq 90); do
+  n=$(psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
 extenddb migrate --yes --config extenddb.toml
 # Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
 )
