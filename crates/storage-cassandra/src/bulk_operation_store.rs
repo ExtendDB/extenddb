@@ -4,10 +4,7 @@
 //! `BulkOperationStore` for the Cassandra backend.
 //!
 //! Bulk operations are not implemented on this backend in this version, so
-//! it takes the trait's defaults. They refuse with the unsupported-feature
-//! message, which the engine surfaces to the client as a
-//! `ValidationException`, matching how this backend reports other
-//! capabilities it does not carry, and count no operation on a table.
+//! it takes the trait's defaults.
 
 use extenddb_storage::BulkOperationStore;
 

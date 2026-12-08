@@ -307,10 +307,8 @@ pub struct ListCursor {
 pub type BulkOperationListResult =
     Result<(Vec<BulkOperationRecord>, Option<ListCursor>), StorageError>;
 
-/// What each default of [`BulkOperationStore`] answers, except the one of
-/// `count_non_terminal_for_table`. The engine surfaces it to the client as
-/// a `ValidationException`.
-fn unsupported<T>() -> BoxFuture<'static, Result<T, StorageError>> {
+/// The refusal of a storage backend that runs no bulk operations.
+pub(crate) fn unsupported<T>() -> BoxFuture<'static, Result<T, StorageError>> {
     Box::pin(async {
         Err(StorageError::Validation(
             "Bulk operations are not supported on this storage backend".to_owned(),
@@ -321,8 +319,8 @@ fn unsupported<T>() -> BoxFuture<'static, Result<T, StorageError>> {
 /// The storage steps of a bulk operation's lifecycle. PostgreSQL and SQLite
 /// implement every method. A backend that runs no bulk operations (MongoDB,
 /// Cassandra, and the WebAssembly build of the SQLite backend) implements
-/// none: each default answers `StorageError::Validation` with "Bulk
-/// operations are not supported on this storage backend", except
+/// none: each default refuses with `StorageError::Validation`, which the
+/// engine answers as a `ValidationException`, except
 /// [`Self::count_non_terminal_for_table`], which answers zero.
 pub trait BulkOperationStore: Send + Sync {
     /// The start transaction. Besides the token, the per-table guard and

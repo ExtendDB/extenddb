@@ -24,8 +24,7 @@ use crate::store::SqliteEngine;
 
 // Each item and module marked off wasm32 below uses `sqlx` API the wasm32
 // shim does not provide, or is used only by one that does. The wasm32 build
-// compiles `index_guard`, which `UpdateTable` calls, and takes the trait's
-// defaults (the end of this file).
+// compiles `index_guard`, which `UpdateTable` calls.
 #[cfg(not(target_arch = "wasm32"))]
 use {
     extenddb_storage::{

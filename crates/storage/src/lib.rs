@@ -496,11 +496,7 @@ pub trait DataEngine: Send + Sync {
         cursor: (i64, i64),
     ) -> BoxFuture<'_, Result<u32, StorageError>> {
         let _ = (account_id, operation_id, owner, cursor);
-        Box::pin(async {
-            Err(StorageError::Validation(
-                "bulk operations are not supported by this storage backend".to_owned(),
-            ))
-        })
+        bulk_operation_store::unsupported()
     }
 
     /// At most `limit` ledger rows of one input file of an operation at
@@ -517,11 +513,7 @@ pub trait DataEngine: Send + Sync {
         limit: i64,
     ) -> BoxFuture<'_, Result<Vec<RecordedRow>, StorageError>> {
         let _ = (account_id, operation_id, file_index, from_row, limit);
-        Box::pin(async {
-            Err(StorageError::Validation(
-                "bulk operations are not supported by this storage backend".to_owned(),
-            ))
-        })
+        bulk_operation_store::unsupported()
     }
 
     /// Delete every `bulk_row_outcomes` row for one operation. Returns the
