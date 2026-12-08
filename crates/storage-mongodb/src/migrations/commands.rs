@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use extenddb_storage::migrations::{
     CatalogMigrations, CatalogStatus, HeldLock, LedgerRow, Listed, LockedStores, MigrationError,
-    MigrationId, RunKind, RunReport, Runner, Target,
+    MigrationId, RunKind, RunReport, Runner, Target, nothing_to_apply,
 };
 
 use super::foreign::foreign_unless_a_catalog;
@@ -142,6 +142,35 @@ impl CatalogMigrations for MongoCatalogMigrations {
         })
     }
 
+    /// The status is read as the holder once the lock document is held,
+    /// before the wait for the servers: a server that migrated the catalog
+    /// while this one waited for the document is registered by then, and
+    /// the wait would last the whole timeout.
+    async fn lock_unless_migrated(
+        &self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<HeldLock>, MigrationError> {
+        let mongo = self.target(&target.location);
+        let creating = target.data_connection.is_some();
+        let (lock, started) = take(&mongo, creating, timeout, Timing::PRODUCTION).await?;
+        if status_holding(&mongo, &lock)
+            .await
+            .is_ok_and(|status| nothing_to_apply(&status))
+        {
+            lock.release().await;
+            return Ok(None);
+        }
+        let lock = wait_for_servers(lock, started, timeout).await?;
+        Ok(Some(HeldLock::new(
+            mongo.connection_string.clone(),
+            Held {
+                lock,
+                target: mongo,
+            },
+        )))
+    }
+
     async fn run(
         &self,
         lock: &HeldLock,
@@ -213,6 +242,19 @@ pub async fn lock(
     timeout: Duration,
     timing: Timing,
 ) -> Result<(MigrationLock, MongoTarget), MigrationError> {
+    let (lock, started) = take(target, creating, timeout, timing).await?;
+    let lock = wait_for_servers(lock, started, timeout).await?;
+    Ok((lock, target.clone()))
+}
+
+/// The checks and the take of [`lock`], without its wait for the servers,
+/// and the time the take started, from which that wait counts `timeout`.
+async fn take(
+    target: &MongoTarget,
+    creating: bool,
+    timeout: Duration,
+    timing: Timing,
+) -> Result<(MigrationLock, Instant), MigrationError> {
     if creating {
         let foreign = foreign_unless_a_catalog(target).await?;
         if !foreign.is_empty() {
@@ -234,6 +276,16 @@ pub async fn lock(
     }
     let started = Instant::now();
     let lock = MigrationLock::acquire(target, timeout, timing).await?;
+    Ok((lock, started))
+}
+
+/// The wait of [`lock`] for the servers, within `timeout` from `started`.
+/// The lock is released when a server outlasts it.
+async fn wait_for_servers(
+    lock: MigrationLock,
+    started: Instant,
+    timeout: Duration,
+) -> Result<MigrationLock, MigrationError> {
     if let Err(e) = lock
         .wait_for_servers(timeout.saturating_sub(started.elapsed()))
         .await
@@ -241,7 +293,7 @@ pub async fn lock(
         lock.release().await;
         return Err(e);
     }
-    Ok((lock, target.clone()))
+    Ok(lock)
 }
 
 #[cfg(test)]

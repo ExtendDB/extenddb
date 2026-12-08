@@ -279,9 +279,9 @@ async fn apply_waits_for_a_held_lock_and_exits_6() {
 /// Two `prepare_to_serve` runs under `apply` on a released catalog, both
 /// waiting for a lock another process holds, as the checks of two servers
 /// started together do after their first status read: once it is free, one
-/// migrates the catalog, and the other takes the lock after it and applies
-/// nothing. The servers are not started here; one of two servers started
-/// together can exit 6 when it registers while the other holds the lock.
+/// migrates the catalog, and the other applies nothing. The servers are not
+/// started here: a server holds the file's lock for its whole life, so one
+/// of two servers on one file exits 6 when its factory takes the lock.
 #[cfg(unix)]
 #[tokio::test]
 async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
@@ -309,13 +309,13 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     );
     let mut applied: Vec<usize> = [a.expect("first"), b.expect("second")]
         .iter()
-        .map(|p| p.run.as_ref().expect("each took the lock").applied.len())
+        .map(|p| p.run.as_ref().expect("each made a run").applied.len())
         .collect();
     applied.sort_unstable();
     assert_eq!(
         applied,
         [0, MigrationId::ALL.len()],
-        "one migrates, and the other takes the lock after it and applies nothing"
+        "one migrates, and the other applies nothing"
     );
     assert_eq!(copies(&db).len(), 1);
     assert_eq!(
@@ -413,6 +413,50 @@ async fn a_catalog_migrated_during_the_wait_is_served_with_nothing_written() {
         status(&db).await,
         CatalogStatus::Current { version: LATEST }
     );
+}
+
+/// Another process migrates the catalog while this one waits for the lock,
+/// and keeps the lock, as a server that migrated the catalog at startup and
+/// serves it does: this one reads the status between its attempts, finds
+/// the catalog migrated, and returns well before its lock timeout, with
+/// nothing written. Before that read, it waited out the whole timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_catalog_a_server_migrated_during_the_wait_is_served_before_the_timeout() {
+    let db = temp_db("startup-migrated-by-a-server");
+    load_dump(&db, DEV_0_1_14).await;
+    let location = db.to_string_lossy().into_owned();
+    let server = crate::serve_lock::ServeLock::acquire(&db).expect("the other server's lock");
+    let waiting = AtomicUsize::new(0);
+    let progress = |line: &str| {
+        if line.starts_with("taking the migration lock") {
+            waiting.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let target = Target::at(location.as_str());
+    let timeout = Duration::from_secs(20);
+    let apply = startup(true, timeout);
+    let started = std::time::Instant::now();
+    let other_server = async {
+        while waiting.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        super::file_database::migrate_holding(&location, RELEASE, &server)
+            .await
+            .expect("the other server migrates");
+        (bytes(&db), copies(&db))
+    };
+    let (prepared, (after_other, copies_after_other)) = tokio::join!(
+        prepare_to_serve(&SqliteCatalogMigrations, &target, &apply, &progress),
+        other_server,
+    );
+    let took = started.elapsed();
+    let report = prepared.expect("served").run.expect("a run");
+    assert!(report.applied.is_empty(), "{report:?}");
+    assert!(took < timeout / 2, "it returned after {took:?}");
+    assert_eq!(bytes(&db), after_other, "the waiting process wrote");
+    assert_eq!(copies(&db), copies_after_other);
+    drop(server);
 }
 
 /// A dev build's policy refuses, before the server starts, a file that
@@ -553,7 +597,7 @@ async fn a_dev_server_refuses_a_catalog_that_needs_attention() {
 async fn a_server_refuses_while_a_migration_holds_the_database() {
     let db = temp_db("serve-locked");
     let location = current_catalog(&db).await;
-    let lock = super::lock_for_migration(&location, Duration::ZERO)
+    let lock = super::lock_for_migration(&location, Duration::ZERO, None)
         .await
         .expect("the migration lock");
     let err = refusal(start(&location, false).await);
@@ -754,7 +798,7 @@ async fn the_lock_is_retried_and_times_out_with_exit_6() {
     run(&db).await.expect("fresh");
     let server = crate::serve_lock::ServeLock::acquire(&db).expect("server lock");
     let started = std::time::Instant::now();
-    let err = super::lock_for_migration(&db.to_string_lossy(), Duration::from_millis(600))
+    let err = super::lock_for_migration(&db.to_string_lossy(), Duration::from_millis(600), None)
         .await
         .expect_err("held");
     assert!(started.elapsed() >= Duration::from_millis(500), "it waited");
@@ -764,7 +808,7 @@ async fn the_lock_is_retried_and_times_out_with_exit_6() {
         tokio::time::sleep(Duration::from_millis(400)).await;
         drop(server);
     });
-    super::lock_for_migration(&db.to_string_lossy(), Duration::from_secs(5))
+    super::lock_for_migration(&db.to_string_lossy(), Duration::from_secs(5), None)
         .await
         .expect("taken after the server stops")
         .expect("a file database");

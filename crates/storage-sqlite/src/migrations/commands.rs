@@ -108,17 +108,19 @@ impl CatalogMigrations for SqliteCatalogMigrations {
     /// nothing, not even the lock file. `init` creates the file before it
     /// takes the lock.
     async fn lock(&self, target: &Target, timeout: Duration) -> Result<HeldLock, MigrationError> {
-        let location = target.location.as_str();
-        let file = crate::serve_lock::database_file(location)
-            .map_err(MigrationError::Store)?
-            .ok_or_else(in_memory_refusal)?;
-        if !file.exists() {
-            return Err(MigrationError::Status(CatalogStatus::Uninitialized));
-        }
-        let lock = lock_for_migration(location, timeout)
+        lock_file(target, timeout, None)
             .await?
-            .ok_or_else(in_memory_refusal)?;
-        Ok(HeldLock::new(location, lock))
+            .ok_or_else(in_memory_refusal)
+    }
+
+    /// A server holds the file's lock for its whole life, so the status is
+    /// read between the attempts ([`lock_for_migration`]).
+    async fn lock_unless_migrated(
+        &self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<HeldLock>, MigrationError> {
+        lock_file(target, timeout, Some((self, target))).await
     }
 
     async fn run(
@@ -186,6 +188,26 @@ fn locked_location(lock: &HeldLock) -> Result<&str, MigrationError> {
                 lock.location()
             ))
         })
+}
+
+/// The lock on the existing database file `target` names, as
+/// [`CatalogMigrations::lock`] takes it, or `Ok(None)` as
+/// [`lock_for_migration`] returns it with `waiting`.
+async fn lock_file(
+    target: &Target,
+    timeout: Duration,
+    waiting: Option<(&dyn CatalogMigrations, &Target)>,
+) -> Result<Option<HeldLock>, MigrationError> {
+    let location = target.location.as_str();
+    let file = crate::serve_lock::database_file(location)
+        .map_err(MigrationError::Store)?
+        .ok_or_else(in_memory_refusal)?;
+    if !file.exists() {
+        return Err(MigrationError::Status(CatalogStatus::Uninitialized));
+    }
+    Ok(lock_for_migration(location, timeout, waiting)
+        .await?
+        .map(|lock| HeldLock::new(location, lock)))
 }
 
 #[cfg(test)]

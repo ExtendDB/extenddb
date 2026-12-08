@@ -10,10 +10,12 @@
 //! binary is migrated first: the status notes `migrate --yes` checks before
 //! it takes the lock ([`before_lock`]), then the run `migrate --yes` makes
 //! ([`run_with_lock`]): the migration lock, which waits for another
-//! migration and for running servers, the status read again under it, so a
-//! catalog another process migrated meanwhile is served as it is without
-//! the backend's run, `detect` for every pending code body before the first
-//! write, the SQLite copy, the runner, and the release. Under `refuse`, and
+//! migration and for running servers, the status read again while the lock
+//! is taken ([`CatalogMigrations::lock_unless_migrated`]) and under it, so a
+//! catalog another process migrated meanwhile is served as it is, with the
+//! lock released before the wait for servers and without the backend's run,
+//! `detect` for every pending code body before the first write, the SQLite
+//! copy, the runner, and the release. Under `refuse`, and
 //! under `apply` for every other status, the server stops with the status's
 //! exit code: no setting serves a catalog this binary cannot use.
 //!

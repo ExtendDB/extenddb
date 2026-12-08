@@ -6,8 +6,8 @@
 //! written, one that needs a person exits 5 with nothing written, a held
 //! migration lock makes the server wait and then exit 6, a zero lock
 //! timeout tries each key once, the waits of a run share one timeout, and
-//! two `prepare_to_serve` runs that wait for the lock together migrate
-//! once. See `migrations_support` for the database these tests need.
+//! two servers that wait for the lock together migrate once and both
+//! register. See `migrations_support` for the database these tests need.
 
 mod migrations_support;
 
@@ -18,7 +18,9 @@ use extenddb_storage::migrations::{
     CatalogStatus, MigrationError, Prepared, RunKind, Startup, Target, WhenCurrent, exit,
     prepare_to_serve, run_with_lock,
 };
-use extenddb_storage_postgres::migrations::{Definitions, PostgresCatalogMigrations};
+use extenddb_storage_postgres::migrations::{
+    Definitions, PostgresCatalogMigrations, ServerRegistration,
+};
 use migrations_support::{
     LATEST, Scratch, base_conn, describe_pool, ledger, settings, skip, step_count,
 };
@@ -187,13 +189,16 @@ async fn apply_waits_for_a_held_migration_lock_and_exits_6() {
     );
 }
 
-/// Two `prepare_to_serve` runs under `apply` on a released catalog, both
-/// waiting for the migration lock another session holds, as the checks of
-/// two servers started together do after their first status read: once it
-/// is free, one migrates the catalog, and the other takes the lock after it
-/// and applies nothing. The servers are not started here; one of two
-/// servers started together can exit 6 when it registers while the other
-/// holds the lock.
+/// Two servers under `apply` on a released catalog, both waiting for the
+/// migration lock another session holds, as two servers started together
+/// do after their first status read, each registering as `serve` does when
+/// its run returns: once the lock is free, one migrates the catalog and
+/// registers, and the other reads the status while no session holds the
+/// migration key, finds the catalog migrated, and registers without taking
+/// the key, well before its lock timeout. Neither server exits 6, and nor
+/// does a server started 2 s after the first registration. Before the
+/// waiter read the status between its tries, it took the keys the moment
+/// the migrator released them, and the migrator's registration exited 6.
 #[tokio::test]
 async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     let Some(base) = base_conn() else {
@@ -205,6 +210,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     let mut tx = holder.begin().await.unwrap();
     hold(&mut tx, "pg_advisory_xact_lock", MIGRATION_KEY).await;
     let waiting = AtomicUsize::new(0);
+    let registered = AtomicUsize::new(0);
     let progress = |line: &str| {
         if line.starts_with("taking the migration lock") {
             waiting.fetch_add(1, Ordering::SeqCst);
@@ -221,20 +227,44 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
         // database, and the session of this pool is not a migrator's.
         holder.close().await;
     };
-    let (a, b, ()) = tokio::join!(
-        prepare_to_serve(&PostgresCatalogMigrations, &target, &apply, &progress),
-        prepare_to_serve(&PostgresCatalogMigrations, &target, &apply, &progress),
-        free,
-    );
+    let started = Instant::now();
+    let serve = || async {
+        let prepared =
+            prepare_to_serve(&PostgresCatalogMigrations, &target, &apply, &progress).await;
+        let took = started.elapsed();
+        let registration = ServerRegistration::register(&s.catalog_url()).await;
+        if registration.is_ok() {
+            registered.fetch_add(1, Ordering::SeqCst);
+        }
+        (prepared, took, registration)
+    };
+    let later = async {
+        while registered.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        ServerRegistration::register(&s.catalog_url()).await
+    };
+    let ((a, a_took, a_serves), (b, b_took, b_serves), (), later) =
+        tokio::join!(serve(), serve(), free, later);
     let mut applied: Vec<usize> = [a.expect("first"), b.expect("second")]
         .iter()
-        .map(|p| p.run.as_ref().expect("each took the lock").applied.len())
+        .map(|p| p.run.as_ref().map_or(0, |run| run.applied.len()))
         .collect();
     applied.sort_unstable();
     assert_eq!(
         applied,
         [0, step_count()],
-        "one migrates, and the other takes the lock after it and applies nothing"
+        "one migrates, and the other applies nothing"
+    );
+    for (registration, which) in [(a_serves, "first"), (b_serves, "second"), (later, "later")] {
+        if let Err(e) = registration {
+            panic!("the {which} server was refused: {e}");
+        }
+    }
+    assert!(
+        a_took.abs_diff(b_took) < Duration::from_secs(15),
+        "the servers' runs returned after {a_took:?} and {b_took:?}"
     );
     let catalog = s.catalog().await;
     assert_eq!(

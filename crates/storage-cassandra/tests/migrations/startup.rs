@@ -6,14 +6,15 @@
 //! legacy catalog is migrated through the lock `migrate --yes` takes, a
 //! current one is served with nothing written, one that needs a person
 //! exits 5 with nothing written, a held lock makes the server wait and then
-//! exit 6, and two `prepare_to_serve` runs that wait for the lock together,
-//! whose connection strings name the two nodes of a two-node cluster when
-//! the job has one, migrate once.
+//! exit 6, and two servers that wait for the lock together, whose
+//! connection strings name the two nodes of a two-node cluster when the job
+//! has one, migrate once and both register.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use extenddb_storage::hooks::ServingRegistrar;
 use extenddb_storage::management_store::{ManagementStore, SettingsStore};
 use extenddb_storage::migrations::{
     CatalogMigrations, CatalogStatus, LedgerRow, MigrationError, MigrationId, Prepared, Startup,
@@ -22,7 +23,8 @@ use extenddb_storage::migrations::{
 use extenddb_storage_cassandra::CassandraCatalogStore;
 use extenddb_storage_cassandra::cassandra_util::CassandraSession;
 use extenddb_storage_cassandra::migrations::{
-    CassandraCatalogMigrations, LeaseTimes, MigrationLock, catalog_status, run_baseline_unrecorded,
+    CassandraCatalogMigrations, LeaseTimes, MigrationLock, catalog_status, register_server,
+    run_baseline_unrecorded,
 };
 
 use super::{deployment, target_of};
@@ -233,16 +235,19 @@ async fn apply_waits_for_a_held_migration_lock_and_exits_6() {
     holder.release().await;
 }
 
-/// Two `prepare_to_serve` runs under `apply` on a legacy catalog, their
-/// connection strings naming different nodes when the job has two, both
-/// waiting for the lock another process holds, as the checks of two servers
-/// started together do after their first status read: once it is free, one
-/// migrates the catalog, and the other takes the lock after it and applies
-/// nothing. Each run's session reaches the cluster at the node its
-/// connection string names and then sends requests to both nodes in turn,
-/// as a server's session does. The servers are not started here; one of two
-/// servers started together can exit 6 when it registers while the other
-/// holds the lock.
+/// Two servers under `apply` on a legacy catalog, their connection strings
+/// naming different nodes when the job has two, both waiting for the lock
+/// another process holds, as two servers started together do after their
+/// first status read, each registering as `serve` does when its run
+/// returns: once the lock is free, one migrates the catalog and registers,
+/// and the other takes the lock after it, reads the status before it waits
+/// for running servers, finds the catalog migrated, and releases the lock.
+/// Each run's session reaches the cluster at the node its connection string
+/// names and then sends requests to both nodes in turn, as a server's
+/// session does. The second run returns soon after the first, and a server
+/// started 5 s after the first registration is not refused. Before that
+/// read, the waiter held the lock while it waited for the registered server
+/// for its whole timeout, and a server started meanwhile exited 6.
 #[tokio::test]
 async fn two_prepare_to_serve_runs_under_apply_migrate_a_legacy_catalog_once() {
     if helpers::skip_without_cassandra() {
@@ -260,6 +265,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_a_legacy_catalog_once() {
     .await
     .expect("another process's lock");
     let waiting = AtomicUsize::new(0);
+    let registered = AtomicUsize::new(0);
     let progress = |line: &str| {
         if line.starts_with("taking the migration lock") {
             waiting.fetch_add(1, Ordering::SeqCst);
@@ -275,20 +281,52 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_a_legacy_catalog_once() {
         }
         holder.release().await;
     };
-    let (a, b, ()) = tokio::join!(
-        prepare_to_serve(&CassandraCatalogMigrations, &first, &apply, &progress),
-        prepare_to_serve(&CassandraCatalogMigrations, &second, &apply, &progress),
+    let started = Instant::now();
+    let serve = |target: Target, host: &'static str| {
+        let (session, prefix, progress, apply, registered) =
+            (&session, &prefix, &progress, &apply, &registered);
+        async move {
+            let prepared =
+                prepare_to_serve(&CassandraCatalogMigrations, &target, apply, progress).await;
+            let took = started.elapsed();
+            let registration = register_server(session.clone(), prefix, host, "test").await;
+            if registration.is_ok() {
+                registered.fetch_add(1, Ordering::SeqCst);
+            }
+            (prepared, took, registration)
+        }
+    };
+    let later = async {
+        while registered.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        register_server(session.clone(), &prefix, "127.0.0.1:3", "test").await
+    };
+    let ((a, a_took, a_serves), (b, b_took, b_serves), (), later) = tokio::join!(
+        serve(first, "127.0.0.1:1"),
+        serve(second, "127.0.0.1:2"),
         free,
+        later,
     );
     let mut applied: Vec<usize> = [a.expect("first"), b.expect("second")]
         .iter()
-        .map(|p| p.run.as_ref().expect("each took the lock").applied.len())
+        .map(|p| p.run.as_ref().map_or(0, |run| run.applied.len()))
         .collect();
     applied.sort_unstable();
     assert!(
         applied[0] == 0 && applied[1] > 0,
-        "one migrates, and the other takes the lock after it and applies nothing: {applied:?}"
+        "one migrates, and the other applies nothing: {applied:?}"
     );
+    assert!(
+        a_took.abs_diff(b_took) < Duration::from_secs(15),
+        "the servers' runs returned after {a_took:?} and {b_took:?}"
+    );
+    let later = later.expect("a server started after the first registration");
+    for registration in [a_serves, b_serves].into_iter().flatten() {
+        registration.release().await;
+    }
+    later.release().await;
     assert_eq!(
         catalog_status(pinned_session(&second_contact_point()).await, &prefix)
             .await

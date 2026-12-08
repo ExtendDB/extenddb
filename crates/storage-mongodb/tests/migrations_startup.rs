@@ -5,8 +5,8 @@
 //! catalogs: under `apply` a catalog behind the binary is migrated through
 //! the lock `migrate --yes` takes, a current one is served with nothing
 //! written, one that needs a person exits 5 with nothing written, a held
-//! migration lock makes the server wait and then exit 6, and two
-//! `prepare_to_serve` runs that wait for the lock together migrate once.
+//! migration lock makes the server wait and then exit 6, and two servers
+//! that wait for the lock together migrate once and both register.
 
 mod migrations_support;
 
@@ -17,7 +17,7 @@ use bson::{Document, doc};
 use extenddb_storage::migrations::{
     CatalogStatus, MigrationError, MigrationId, Prepared, Startup, Target, exit, prepare_to_serve,
 };
-use extenddb_storage_mongodb::migrations::MongoCatalogMigrations;
+use extenddb_storage_mongodb::migrations::{MongoCatalogMigrations, Timing, register_and_check};
 use migrations_support::{Deployment, fixture, server};
 
 fn startup(apply: bool, lock_timeout: Duration) -> Startup<'static> {
@@ -214,13 +214,16 @@ async fn another_migrations_lock(d: &Deployment) {
         .expect("another migration's lock");
 }
 
-/// Two `prepare_to_serve` runs under `apply` on a released catalog, both
-/// waiting for the lock another migration holds, as the checks of two
-/// servers started together do after their first status read: once it is
-/// free, one migrates the catalog, and the other takes the lock after it
-/// and applies nothing. The servers are not started here; one of two
-/// servers started together can exit 6 when it registers while the other
-/// holds the lock.
+/// Two servers under `apply` on a released catalog, both waiting for the
+/// lock another migration holds, as two servers started together do after
+/// their first status read, each registering as `serve` does when its run
+/// returns: once the lock is free, one migrates the catalog and registers,
+/// and the other takes the lock after it, reads the status before it waits
+/// for running servers, finds the catalog migrated, and releases the lock,
+/// well before its lock timeout. A server started 2 s after the first
+/// registration is not refused. Before that read, the waiter held the lock
+/// while it waited for the registered server for its whole timeout, and a
+/// server started meanwhile exited 6.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     let Some(uri) = server() else { return };
@@ -230,6 +233,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     let migrations = MongoCatalogMigrations::with_databases(&d.target.catalog, &d.target.data);
     let target = Target::at(&d.target.connection_string);
     let waiting = AtomicUsize::new(0);
+    let registered = AtomicUsize::new(0);
     let progress = |line: &str| {
         if line.starts_with("taking the migration lock") {
             waiting.fetch_add(1, Ordering::SeqCst);
@@ -246,21 +250,44 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
             .await
             .expect("the other migration releases its lock");
     };
-    let (a, b, ()) = tokio::join!(
-        prepare_to_serve(&migrations, &target, &apply, &progress),
-        prepare_to_serve(&migrations, &target, &apply, &progress),
-        free,
-    );
+    let started = Instant::now();
+    let serve = || async {
+        let prepared = prepare_to_serve(&migrations, &target, &apply, &progress).await;
+        let took = started.elapsed();
+        let registration = register_and_check(&d.target, "1.0.0-test", Timing::PRODUCTION).await;
+        if registration.is_ok() {
+            registered.fetch_add(1, Ordering::SeqCst);
+        }
+        (prepared, took, registration)
+    };
+    let later = async {
+        while registered.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        register_and_check(&d.target, "1.0.0-test", Timing::PRODUCTION).await
+    };
+    let ((a, a_took, a_serves), (b, b_took, b_serves), (), later) =
+        tokio::join!(serve(), serve(), free, later);
     let mut applied: Vec<usize> = [a.expect("first"), b.expect("second")]
         .iter()
-        .map(|p| p.run.as_ref().expect("each took the lock").applied.len())
+        .map(|p| p.run.as_ref().map_or(0, |run| run.applied.len()))
         .collect();
     applied.sort_unstable();
     assert_eq!(
         applied,
         [0, 14],
-        "one migrates, and the other takes the lock after it and applies nothing"
+        "one migrates, and the other applies nothing"
     );
+    assert!(
+        a_took.abs_diff(b_took) < Duration::from_secs(15),
+        "the servers' runs returned after {a_took:?} and {b_took:?}"
+    );
+    let later = later.expect("a server started after the first registration");
+    for registration in [a_serves, b_serves].into_iter().flatten() {
+        registration.current().release().await;
+    }
+    later.current().release().await;
     assert_eq!(
         d.status().await,
         CatalogStatus::Current {

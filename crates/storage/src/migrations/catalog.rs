@@ -282,6 +282,23 @@ pub trait CatalogMigrations: Send + Sync {
     /// carries what [`CatalogMigrations::run`] needs of `target`.
     async fn lock(&self, target: &Target, timeout: Duration) -> Result<HeldLock, MigrationError>;
 
+    /// [`lock`](Self::lock) for a server that starts under `catalog_upgrade
+    /// = "apply"` ([`WhenCurrent::Release`]), which serves a catalog that
+    /// another process migrated while it waited: `Ok(None)`, with no lock
+    /// held, when a status read finds the catalog `Current` or
+    /// `AheadCompatible` ([`nothing_to_apply`]). PostgreSQL, Cassandra and
+    /// MongoDB read the status once they hold the lock, before they wait for
+    /// running servers; PostgreSQL and SQLite also read it between their
+    /// attempts to take the lock ([`migrated`]). The default takes the lock
+    /// as [`lock`](Self::lock) does.
+    async fn lock_unless_migrated(
+        &self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<HeldLock>, MigrationError> {
+        self.lock(target, timeout).await.map(Some)
+    }
+
     /// Run the migrations under a lock this backend took.
     async fn run(
         &self,
@@ -432,14 +449,8 @@ pub async fn before_lock(
     if refusing.is_empty() {
         return Ok(notes);
     }
-    if kind == RunKind::Migrate {
-        let status = migrations.status(target).await?;
-        if matches!(
-            status,
-            CatalogStatus::Current { .. } | CatalogStatus::AheadCompatible { .. }
-        ) {
-            return Ok(notes);
-        }
+    if kind == RunKind::Migrate && nothing_to_apply(&migrations.status(target).await?) {
+        return Ok(notes);
     }
     // One note per line, as the preview prints them, so the statements
     // each note ends with can be copied on their own.
@@ -484,8 +495,30 @@ pub enum WhenCurrent {
     Run,
     /// Release the lock without calling the backend's run, and return a
     /// report with no step: a server starting under `catalog_upgrade =
-    /// "apply"`, which serves the catalog as it is.
+    /// "apply"`, which serves the catalog as it is. The lock is taken with
+    /// [`CatalogMigrations::lock_unless_migrated`].
     Release,
+}
+
+/// Whether `status` leaves a `migrate` run nothing to apply: `Current`, or
+/// `AheadCompatible`, which this binary serves.
+#[must_use]
+pub fn nothing_to_apply(status: &CatalogStatus) -> bool {
+    matches!(
+        status,
+        CatalogStatus::Current { .. } | CatalogStatus::AheadCompatible { .. }
+    )
+}
+
+/// The read of [`CatalogMigrations::lock_unless_migrated`]: whether the
+/// status of the catalog at `target`, read with no lock, leaves a `migrate`
+/// run nothing to apply ([`nothing_to_apply`]). A read that fails answers
+/// `false`, so the wait goes on.
+pub async fn migrated(migrations: &dyn CatalogMigrations, target: &Target) -> bool {
+    migrations
+        .status(target)
+        .await
+        .is_ok_and(|status| nothing_to_apply(&status))
 }
 
 /// [`run_locked`], returning a report with no step instead of calling the
@@ -539,7 +572,9 @@ pub async fn run_with_status(
 /// ([`run_locked`]), and release it on every exit path. `migrate --yes`
 /// and a server starting under `catalog_upgrade = "apply"` both run this;
 /// `when_current` says what a `migrate` run does when the status under the
-/// lock leaves it nothing to apply.
+/// lock leaves it nothing to apply. Under [`WhenCurrent::Release`] the lock
+/// is taken with [`CatalogMigrations::lock_unless_migrated`], and a catalog
+/// it finds migrated returns a report with no step.
 ///
 /// # Errors
 ///
@@ -553,7 +588,14 @@ pub async fn run_with_lock(
     timeout: Duration,
     when_current: WhenCurrent,
 ) -> Result<RunReport, MigrationError> {
-    let lock = migrations.lock(target, timeout).await?;
+    let lock = if when_current == WhenCurrent::Release && kind == RunKind::Migrate {
+        match migrations.lock_unless_migrated(target, timeout).await? {
+            Some(lock) => lock,
+            None => return Ok(RunReport::default()),
+        }
+    } else {
+        migrations.lock(target, timeout).await?
+    };
     let report = locked_run(migrations, target, &lock, release, kind, when_current).await;
     migrations.release(lock).await;
     report
