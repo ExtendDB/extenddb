@@ -5,9 +5,10 @@
 
 DynamoDB range checks a zero on its exponent less its fraction digits, as it
 does any other number: `0E126` is a `Number overflow` and `0E-131` a `Number
-underflow`. The legacy `QueryFilter`, `ScanFilter` and the Scan
-`ExpressionAttributeValues` check no number on main (#562, #618) and are not
-covered here. The checks match the message by its first words, because the
+underflow`. The Scan `FilterExpression` value (`ExpressionAttributeValues`)
+checks no number (#562, #618) and is covered only for the rows it returns. The
+legacy `ScanFilter` and `QueryFilter` already check numbers, and now refuse an
+out-of-range zero as they refuse `1E126`. The checks match the message by its first words, because the
 prefix each operation puts ahead of it is covered by
 test_number_validation_all_ops.py.
 
@@ -617,3 +618,158 @@ def test_query_exclusive_start_key_with_a_number_out_of_range_is_refused(
         ExpressionAttributeValues={":p": {"S": "a"}},
         ExclusiveStartKey={"pk": {"S": "a"}, "sk": {"N": value}},
     ), text)
+
+
+START_KEYS = [
+    ("0E-99999", UNDERFLOW),
+    ("1E-99999", UNDERFLOW),
+    ("0E126", OVERFLOW),
+    ("1E126", OVERFLOW),
+    ("00000000000000E-131", UNDERFLOW),
+]
+
+
+@pytest.fixture()
+def number_table_with_index(create_and_cleanup_table) -> str:
+    return create_and_cleanup_table(
+        AttributeDefinitions=[
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "N"},
+            {"AttributeName": "g", "AttributeType": "N"},
+        ],
+        KeySchema=[
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+        GlobalSecondaryIndexes=[{
+            "IndexName": "gi",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "g", "KeyType": "RANGE"},
+            ],
+            "Projection": {"ProjectionType": "ALL"},
+        }],
+    )["TableDescription"]["TableName"]
+
+
+@pytest.mark.parametrize("value,text", START_KEYS)
+class TestStartKeyNumberOutOfRange:
+    """A start key number is refused before it reaches the storage layer.
+
+    On PostgreSQL a zero kept as written (`0E-99999`) cannot be bound as a
+    NUMERIC and answered a 500 for a Scan, as `1E-99999` already did on main.
+    """
+
+    def test_scan(self, dynamodb_client, number_table, value, text):
+        _refused(lambda: dynamodb_client.scan(
+            TableName=number_table,
+            ExclusiveStartKey={"pk": {"S": "a"}, "sk": {"N": value}},
+        ), text)
+
+    def test_scan_segment(self, dynamodb_client, number_table, value, text):
+        _refused(lambda: dynamodb_client.scan(
+            TableName=number_table,
+            Segment=0,
+            TotalSegments=2,
+            ExclusiveStartKey={"pk": {"S": "a"}, "sk": {"N": value}},
+        ), text)
+
+    def test_scan_index(self, dynamodb_client, number_table_with_index, value, text):
+        _refused(lambda: dynamodb_client.scan(
+            TableName=number_table_with_index,
+            IndexName="gi",
+            ExclusiveStartKey={
+                "pk": {"S": "a"}, "sk": {"N": "1"}, "g": {"N": value},
+            },
+        ), text)
+
+    def test_query_index(self, dynamodb_client, number_table_with_index, value, text):
+        _refused(lambda: dynamodb_client.query(
+            TableName=number_table_with_index,
+            IndexName="gi",
+            KeyConditionExpression="pk = :p",
+            ExpressionAttributeValues={":p": {"S": "a"}},
+            ExclusiveStartKey={
+                "pk": {"S": "a"}, "sk": {"N": "1"}, "g": {"N": value},
+            },
+        ), text)
+
+
+def test_a_scan_start_key_inside_the_range_still_pages(dynamodb_client, number_table):
+    for sk in ("0", "1", "2"):
+        dynamodb_client.put_item(
+            TableName=number_table, Item={"pk": {"S": "a"}, "sk": {"N": sk}}
+        )
+    page = dynamodb_client.scan(
+        TableName=number_table,
+        ExclusiveStartKey={"pk": {"S": "a"}, "sk": {"N": "0E125"}},
+    )
+    assert "Items" in page
+    page = dynamodb_client.scan(
+        TableName=number_table, Limit=1,
+    )
+    again = dynamodb_client.scan(
+        TableName=number_table, ExclusiveStartKey=page["LastEvaluatedKey"],
+    )
+    assert page["Count"] + again["Count"] == 3
+
+
+@pytest.mark.parametrize("members", [
+    ["0", "00000000000000E-131"],
+    ["00000000000000E-131", "0"],
+    ["00000000000000E-131", "0" * 19],
+])
+def test_batch_write_item_refuses_a_number_set_of_two_zeros(
+    dynamodb_client, string_table, members
+):
+    """BatchWriteItem stores a long zero as `0`, so two zeros are a duplicate."""
+    with pytest.raises(ClientError) as ei:
+        dynamodb_client.batch_write_item(RequestItems={string_table: [
+            {"PutRequest": {"Item": {"pk": {"S": "a"}, "s": {"NS": members}}}},
+        ]})
+    err = ei.value.response["Error"]
+    assert err["Code"] == "ValidationException"
+    assert "contains duplicates" in err["Message"], err["Message"]
+    assert "Item" not in _stored(dynamodb_client, string_table, {"pk": {"S": "a"}})
+
+
+class TestLegacyAndExpressionFilters:
+    """`ScanFilter` and `QueryFilter` check numbers; a `FilterExpression` value does not."""
+
+    @pytest.fixture()
+    def rows(self, dynamodb_client, number_table):
+        for sk, n in (("1", "0"), ("2", "5"), ("3", "7")):
+            dynamodb_client.put_item(TableName=number_table, Item={
+                "pk": {"S": "a"}, "sk": {"N": sk}, "n": {"N": n},
+            })
+        return number_table
+
+    @pytest.mark.parametrize("value,text", [
+        ("0E126", OVERFLOW), ("0E-131", UNDERFLOW), ("1E126", OVERFLOW),
+    ])
+    @pytest.mark.parametrize("op", ["EQ", "NE", "LT"])
+    def test_scan_filter_and_query_filter_refuse_the_number(
+        self, dynamodb_client, rows, value, text, op
+    ):
+        condition = {"AttributeValueList": [{"N": value}], "ComparisonOperator": op}
+        _refused(lambda: dynamodb_client.scan(
+            TableName=rows, ScanFilter={"n": condition}), text)
+        _refused(lambda: dynamodb_client.query(
+            TableName=rows,
+            KeyConditions={"pk": {
+                "AttributeValueList": [{"S": "a"}], "ComparisonOperator": "EQ"}},
+            QueryFilter={"n": condition}), text)
+
+    @pytest.mark.parametrize("value", ["0E126", "0E-131"])
+    def test_a_filter_expression_value_is_not_checked(
+        self, dynamodb_client, rows, value
+    ):
+        def count(expression: str) -> int:
+            return dynamodb_client.scan(
+                TableName=rows,
+                FilterExpression=expression,
+                ExpressionAttributeValues={":v": {"N": value}},
+            )["Count"]
+
+        assert count("n = :v") == 0
+        assert count("n <> :v") == 3
