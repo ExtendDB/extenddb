@@ -1,6 +1,10 @@
-# Upgrade Manual
+---
+description: "Upgrading an ExtendDB deployment from one version to the next, with the catalog migrations each release requires."
+---
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+# Upgrading
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Current Status
 
@@ -18,6 +22,8 @@ Migration 11 rewrites the attribute names that a PostgreSQL deployment stores in
 
 Migration 12, `unique_access_key_ids`, gives the MongoDB `access_keys` collection a unique index on the access key ID (see step 4 of the [general upgrade procedure](#general-upgrade-procedure)); it does not apply on the other backends.
 
+1.2.0 adds migration 13, `escape_control_chars`, which re-encodes the item documents that a PostgreSQL deployment stored before it, so that a document can hold U+0000, and runs only with every server of an earlier release stopped (see v1.2.0: U+0000 in strings on PostgreSQL and MongoDB in [Behavior Changes by Release](#behavior-changes-by-release)). It does not apply on the other backends, where `extenddb migrate --yes` records it as not applicable. A deployment on 0.1.15, 1.0.0 or 1.1.0 runs `extenddb migrate --yes` once for it, on every backend.
+
 Configure `[backup.store]` before the release that stops creating in-catalog backups. The [Backup and Restore manual](14-backup-and-restore.md) covers choosing and securing a store, the recovery figures, the restore drill, catalog-loss recovery and what to do with in-catalog backups. This section says what the upgrade changes. In this release, CreateBackup and RestoreTableFromBackup work as follows:
 
 - On PostgreSQL, SQLite and MongoDB, CreateBackup writes to the configured store. There it is asynchronous, as on the service. The response is `CREATING`, and the backup becomes `AVAILABLE` when the upload ends. So a client that creates a backup and then deletes it has to poll DescribeBackup first. 0.1.14 and earlier releases returned `AVAILABLE`.
@@ -32,7 +38,7 @@ An S3 store needs `spool_path` set on every backend except file-backed SQLite, w
 
 Migration 8 adds the `restore_progress` table to the PostgreSQL data database. Run `extenddb migrate --yes` before you start the new binary. If you restore the PostgreSQL data database from a dump taken before migration 8, run `extenddb migrate --yes` again. That dump has no data table for the target of a store-backed restore that was running. The reconciler marks such a restore `FAILED` and removes its target, so run the restore again.
 
-If a store-backed restore whose server stopped has no recorded progress, the reconciler starts it again from its first data file. It marks the restore `FAILED` as `target_not_empty` only when the target holds more items than the backup. To restore that backup again, run `extenddb backup remove-target --account <account> <table>`. It removes the target and its record (see the admin guide's [`[backup.store]`](05-admin-guide.md#backupstore) section). `backup remove-target` writes the catalog, so on SQLite stop the server for it, as for `purge`.
+If a store-backed restore whose server stopped has no recorded progress, the reconciler starts it again from its first data file. It marks the restore `FAILED` as `target_not_empty` only when the target holds more items than the backup. To restore that backup again, run `extenddb backup remove-target --account <account> <table>`. It removes the target and its record (see the admin guide's [backup store section](05-admin-guide.md#backup-store-and-the-extenddb-backup-commands)). `backup remove-target` writes the catalog, so on SQLite stop the server for it, as for `purge`.
 
 A rollback to 0.1.14 or an earlier release restores the catalog from the pre-upgrade backup (see [Migration 6](#migration-6-the-backup-catalog-index)), so a store-backed restore in flight loses its job record. A binary of those releases resumes no restore. Quiesce restores before a downgrade.
 
@@ -48,6 +54,8 @@ More than one server on one catalog is not supported in this release. Instances 
 A backup that 0.1.14 or an earlier release took can restore without its global and local secondary indexes: a SQLite backup taken by 0.1.14 records only the table's key schema and attribute definitions, and its restore creates the table with its items and no index. Take a new backup of each table after upgrading to 0.1.15 or later, and keep the earlier backups for their items only. `extenddb backup migrate-legacy` refuses these backups on their ids, which have the 13-digit shape that 0.1.14 and earlier releases issued, so a restore and a new backup is also their way into the store.
 
 The [general upgrade procedure](#general-upgrade-procedure) gives the sequence. The [version history](#version-history) records the catalog versions of 0.1.14 and earlier and what those binaries print, and [Behavior Changes by Release](#behavior-changes-by-release) what each release changes in behavior.
+
+This page covers a server built from source ([General Upgrade Procedure](#general-upgrade-procedure)) and a deployment running the published container images ([Upgrading a container deployment](#upgrading-a-container-deployment)). For installing either, see [Install from source](../install-from-source.md), [Docker Compose with PostgreSQL](../local-dev-docker-compose.md) and [Development image](../dev-image.md).
 
 ## How Catalog Upgrades Work
 
@@ -78,7 +86,7 @@ Exit status 6 means the migration lock, or a running server, was still held when
 
 `verify` also checks the connection to the data database. When that check fails, `verify` exits 1 on a Behind catalog instead of 3, because `migrate --yes` cannot apply the pending migrations while the data database cannot be reached. It still exits 4 or 5 for the statuses that need a person.
 
-A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 12 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, is not convergent: the repair skips it and prints a line that says so (see the v0.1.14 notes below).
+A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 13 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, migration 11, which rewrites stored attribute names on PostgreSQL, and migration 13, which re-encodes stored strings on PostgreSQL, are not convergent: the repair skips them and prints a line for each that says so (see the v0.1.14 notes below).
 
 ### Migration 6: the backup catalog index
 
@@ -98,7 +106,7 @@ A SQLite dev image of 0.1.15 or an earlier release started on a switched catalog
 
 ## Writing a New Migration
 
-Writing a catalog migration is contributor work. The procedure, with a worked example and the tests to run on each backend, is in the [catalog migration section](../../CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` in the repository root. `extenddb migrate --list` prints the migrations the binary carries, with each one's kind on its backend.
+Writing a catalog migration is contributor work. The procedure, with a worked example and the tests to run on each backend, is in the [catalog migration section](https://github.com/ExtendDB/extenddb/blob/main/CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` in the repository root. `extenddb migrate --list` prints the migrations the binary carries, with each one's kind on its backend.
 
 ## General Upgrade Procedure
 
@@ -206,6 +214,8 @@ On PostgreSQL `migrate --yes` can also print:
 
 On PostgreSQL one `--lock-timeout` bounds every wait of a run together: the wait for another migrator's lock, the wait for running servers, and the wait for an earlier migrator's statements. Each wait gets the time the earlier ones left, and its line prints the seconds left. With `--lock-timeout 0` a run makes one attempt at each: it exits 6 at once when another migrator or a running server holds its key, or when an earlier migrator's statement is still running.
 
+Exit 3 for a pending preview is the behaviour of a binary built from this tree. The published tags up to `0.1.14` print `Error: --yes is required to apply migrations. Pending: ...` and exit 1 instead; see [Upgrading a container deployment](#upgrading-a-container-deployment).
+
 5. **Verify**
 
 ```bash
@@ -221,6 +231,201 @@ extenddb serve --config extenddb.toml
 ```
 
 SQLite deployments follow the same sequence, backing up the database files as [SQLite](#sqlite) describes. MongoDB deployments track their own catalog version, and a release states whether it changes; the Behavior Changes section below still applies to them.
+
+## Upgrading a container deployment
+
+The published images carry the same binary as a source build, so the catalog rules above apply unchanged: `migrate` must run once per deployment before the new server starts, and an older binary refuses a newer catalog. What differs is where `migrate` runs and how the version is chosen: the version is the image tag, and the repository's Compose files run `migrate` for you in the `extenddb-bootstrap` service. That service runs the preview first (`extenddb migrate --config ...`, which takes no lock) and runs `migrate --yes` only when the preview exits 3, so an `up` on a current catalog exits 0 without taking the migration lock. A preview that exits with another status ends the service with that status, and the server does not start.
+
+Published tags are listed on Docker Hub for [`extenddb/extenddb-postgres`](https://hub.docker.com/r/extenddb/extenddb-postgres/tags), [`extenddb/extenddb-dev`](https://hub.docker.com/r/extenddb/extenddb-dev/tags) and [`extenddb/extenddb-mongodb`](https://hub.docker.com/r/extenddb/extenddb-mongodb/tags). `docker run --rm <image> version` prints the catalog version an image expects. The newest published tag, `1.0.0`, reports `catalog migration 12` and the name of its backend. `0.1.15` and `1.0.0` carry the migration ledger this page describes, with migrations 1 to 12. `0.1.14`, the last tag before the ledger, reports `catalog 0.0.3 (postgres)`, `catalog 0.0.3 (sqlite)` and `catalog 0.0.2 (mongodb)`. The PostgreSQL tags `0.1.5` to `0.1.10` report `catalog 0.0.2 (postgres)`, and every `extenddb-dev` tag up to `0.1.14` reports `catalog 0.0.3 (sqlite)`. The commands and output below were run on the PostgreSQL stack upgraded from `0.1.14` (catalog 0.0.3) to `1.0.0` (catalog migration 12), so they show a volume initialised before the migration ledger being migrated. <!-- version-literal-ok: names the measured tags -->
+
+### Docker Compose (PostgreSQL)
+
+This is the stack started as described in [Docker Compose with PostgreSQL](../local-dev-docker-compose.md): the repository's `docker-compose.yml`, run from the directory that holds it, with the image chosen by `EXTENDDB_IMAGE`. The catalog lives in the `postgres` container's `postgres-data` volume; the config file and TLS material live in the `extenddb-state` volume. Neither volume is touched by changing the image tag, so an upgrade keeps the tables, items, users and access keys.
+
+Every `docker compose` command below needs the same `EXTENDDB_IMAGE` the stack was started with, until the step that changes it. Setting it on each command works; so does putting `EXTENDDB_IMAGE=extenddb/extenddb-postgres:0.1.14` in a `.env` file beside the Compose file, which Compose reads on every command, in which case the upgrade is one edit to that file.
+
+1. **Back up the catalog and data databases.** `pg_dump` runs inside the `postgres` container; the PostgreSQL superuser is `PG_ADMIN_USER` (default `postgres`) and the database names are the Compose defaults.
+
+```bash
+docker compose exec -T postgres pg_dump -U postgres extenddb_catalog > catalog_backup_$(date +%Y%m%d).sql
+docker compose exec -T postgres pg_dump -U postgres extenddb > data_backup_$(date +%Y%m%d).sql
+```
+
+A catalog at 0.0.3 holding one table dumped to 780 non-empty lines; the dump's `settings` rows include `catalog_version\t0.0.3`, which is how to check what a dump holds.
+
+2. **Change the tag, pull, and start.** Compose compares the image of every service against the running containers, recreates `extenddb-volume-init`, `extenddb-bootstrap` and `extenddb` from the new image (which stops the server), runs the two bootstrap services to completion and starts the server. The server is stopped before `extenddb-bootstrap` starts, so `migrate` runs with no server on the catalog.
+
+```bash
+export EXTENDDB_IMAGE=extenddb/extenddb-postgres:1.0.0
+docker compose pull extenddb
+docker compose up -d
+```
+
+```
+ Container extenddb-postgres-dev-postgres-1  Running
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Recreate
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Recreated
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Recreate
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Recreated
+ Container extenddb-postgres-dev-extenddb-1  Recreate
+ Container extenddb-postgres-dev-extenddb-1  Recreated
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Started
+ Container extenddb-postgres-dev-postgres-1  Healthy
+ Container extenddb-postgres-dev-extenddb-volume-init-1  Exited
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Started
+ Container extenddb-postgres-dev-extenddb-bootstrap-1  Exited
+ Container extenddb-postgres-dev-extenddb-1  Started
+```
+
+Compose also prints `Starting` and `Waiting` lines, left out above.
+
+3. **Read the bootstrap log.** `extenddb-bootstrap` finds the config file written by the first start in `/var/lib/extenddb/extenddb.toml`, runs the preview `extenddb migrate --config /var/lib/extenddb/extenddb.toml`, and when that exits 3 runs `extenddb migrate --config /var/lib/extenddb/extenddb.toml --yes --pg-user $PG_ADMIN_USER`, with `EXTENDDB_PG_PASSWORD` taken from `PG_ADMIN_PASSWORD`. On a first start, when the file does not exist, the same service runs `extenddb init` instead.
+
+```bash
+docker compose logs extenddb-bootstrap
+```
+
+```
+bootstrap: existing config detected; running migrations
+=== extenddb migrate ===
+Config:           /var/lib/extenddb/extenddb.toml
+Catalog:          postgresql://extenddb_app:***@postgres:5432/extenddb_catalog (postgres)
+
+Stop every server that uses this catalog before applying: a server of a release before 0.1.15 is not detected while it runs.
+The catalog has no migration ledger (a release before 0.1.15 created it); this binary carries migrations 1 to 12.
+Pending:
+  1 baseline (catalog, breaking): create the catalog schema, or bring a released catalog to it
+  1 baseline (data, breaking): create the catalog schema, or bring a released catalog to it
+  ...
+  12 unique_access_key_ids (catalog, additive): make every access key ID unique, which the MongoDB catalog did not enforce
+Migration 2 rewrites no stored policy.
+
+Nothing was changed; back up both PostgreSQL databases, the catalog database extenddb_catalog and the data database extenddb, then run again with --yes to apply (exit status 3: migrations pending).
+=== extenddb migrate ===
+Config:           /var/lib/extenddb/extenddb.toml
+Catalog:          postgresql://extenddb_app:***@postgres:5432/extenddb_catalog (postgres)
+
+--- Taking the migration lock (waiting up to 60 s for a server or another migration)...
+  Applied 1 baseline in extenddb_catalog
+  Applied 1 baseline in extenddb
+  Applied 2 resource_tag_condition_keys in extenddb_catalog
+  ...
+  Applied 11 attribute_name_escape in extenddb
+  Recorded 12 unique_access_key_ids in extenddb_catalog as not applicable
+
+=== extenddb migrate complete ===
+Catalog: no ledger -> migration 12
+```
+
+The log is shortened to its first and last migration lines. On a volume whose catalog already matches the new image, the preview prints `Up to date: the catalog is at migration 12, the latest this binary carries. No migrations needed.` and the service exits 0 without running `migrate --yes`. The `pgvector` notice described under [Catalog 0.0.3](#catalog-003) appears in this log on the Compose stack, because the `postgres` image carries no `vector` extension.
+
+4. **Check the server.** `docker compose ps -a` shows `extenddb-bootstrap` as `Exited (0)` and `extenddb` as `(healthy)` after 10 to 20 seconds, both on the new image. The first lines of the server's log after the banner name the version and catalog it started with:
+
+```bash
+docker compose logs extenddb
+```
+
+```
+extenddb 1.0.0 (catalog migration 12) starting on 0.0.0.0:18443
+  storage: postgres (postgresql://extenddb_app:***@postgres:5432/extenddb_catalog)
+  backup store: none ([backup.store] is absent); CreateBackup writes in-catalog backups
+```
+
+A table created and an item written under `0.1.14` were listed and read back unchanged through the `1.0.0` server with the same access key; `select value from settings where key = 'catalog_version'` on the catalog database returned `12`, the catalog database's `extenddb_migrations` ledger listed migrations 1 to 12 and the data database's ledger 1, 4, 7, 8 and 11. The `schema_history` table of the older release keeps its three rows and is not read.
+
+#### Running migrate as a one-off step
+
+To see or apply the migration separately from starting the server, stop the server and run the bootstrap service on its own. It runs the preview and then, when the preview exits 3, the same `migrate --yes`, and exits with the exit status of `migrate`; `--rm` removes the one-off container.
+
+```bash
+docker compose stop extenddb
+EXTENDDB_IMAGE=extenddb/extenddb-postgres:1.0.0 docker compose run --rm extenddb-bootstrap
+echo $?
+```
+
+On a catalog at 0.0.3 this printed the plan, applied migrations 1 to 12, printed `Catalog: no ledger -> migration 12` and exited 0. To preview without applying, override the entrypoint and leave `--yes` off; a pending migration prints the plan and exits 3:
+
+```bash
+EXTENDDB_IMAGE=extenddb/extenddb-postgres:1.0.0 docker compose run --rm --entrypoint extenddb \
+  extenddb-bootstrap migrate --config /var/lib/extenddb/extenddb.toml --pg-user postgres
+```
+
+```
+Nothing was changed; back up both PostgreSQL databases, the catalog database extenddb_catalog and the data database extenddb, then run again with --yes to apply (exit status 3: migrations pending).
+```
+
+The Compose files of this release upgrade to `0.1.15` or later only. The `migrate` of a tag up to `0.1.14` exits 1 on a pending catalog, so with such a tag as the target the bootstrap service exits 1 and the server is not started. On a catalog that tag is already at, its preview exits 0 (`Everything is up to date (catalog version 0.0.3). No migrations needed.`) and the stack starts.
+
+`docker compose run --rm extenddb-bootstrap` does not stop a running server first: run while the `1.0.0` server was up on a current catalog, it printed `Up to date: the catalog is at migration 12, the latest this binary carries. No migrations needed.` and exited 0. Stop the server before a run that applies a migration, as step 1 of the general procedure does and as `docker compose up -d` does. After the one-off run, `docker compose up -d` recreates the server from the new image; its own `extenddb-bootstrap` run then reports nothing pending.
+
+#### What a downgrade shows
+
+Pointing `EXTENDDB_IMAGE` at the older tag and running `docker compose up -d` fails at the Compose level. The older image's `extenddb-bootstrap` runs its preview against the newer catalog, reads `Current version: 12`, and exits 1; the catalog is not changed. Compose stops there: `docker compose up -d` prints `service "extenddb-bootstrap" didn't complete successfully: exit 1` and exits 1, `docker compose ps -a` shows `extenddb-bootstrap` as `Exited (1)` and `extenddb` as `Created` on the older image, the server never starts, and the port answers nothing. The refusal is in the bootstrap's log, shown without its table key and resource-tag check lines:
+
+```bash
+docker compose logs extenddb-bootstrap
+```
+
+```
+bootstrap: existing config detected; running migrations
+=== extenddb migrate ===
+Config:           /var/lib/extenddb/extenddb.toml
+
+--- Loading defaults from /var/lib/extenddb/extenddb.toml
+--- Checking current catalog version...
+  Current version: 12
+--- Checking data migrations...
+  Data migrations up to date.
+Error: --yes is required to apply migrations. Pending: catalog 12 -> 0.0.3; record the resource-tag migration marker.
+```
+
+Setting `EXTENDDB_IMAGE` back to the newer tag and running `docker compose up -d` brought the server back with its data: the table and item written under `0.1.14` were listed and read back. To run the older version on the data written before the upgrade, follow [Rollback Procedure](#rollback-procedure) against the `postgres` container (`docker compose exec -T postgres psql -U postgres -d postgres -c ...` and `docker compose exec -T postgres psql -U postgres -d extenddb_catalog < catalog_backup_YYYYMMDD.sql`), then start the older image.
+
+### Docker Compose (MongoDB)
+
+`docker-compose.mongodb.yml` has the same `extenddb-bootstrap` service; its image variable is `EXTENDDB_MONGODB_IMAGE` and its `migrate` takes no admin flags. The upgrade is the same three commands with `-f docker-compose.mongodb.yml` and the MongoDB variable. Upgrading from `extenddb/extenddb-mongodb:0.1.14` to `1.0.0` applied migrations 1 to 12 in the bootstrap log (`Catalog: no ledger -> migration 12`; on MongoDB migrations 3, 4, 7, 8, 9 and 11 are recorded as not applicable) and the server started with `extenddb 1.0.0 (catalog migration 12) starting on 0.0.0.0:18443`. The table and item written under `0.1.14` were still there, but the access key created under `0.1.14` answered `UnrecognizedClientException` through the `1.0.0` server, and `manage list-accounts` listed no account. The account document that `init` writes on MongoDB has no `account_id` field, which this release's credential lookup and account listing read ([#643](https://github.com/ExtendDB/extenddb/issues/643)). Until that is fixed, set the field on the account documents after the upgrade, then check `manage list-accounts`:
+
+```bash
+docker compose -f docker-compose.mongodb.yml exec -T mongodb mongosh --quiet extenddb_catalog \
+  --eval 'db.accounts.find({account_id: {$exists: false}}).forEach(a => db.accounts.updateOne({_id: a._id}, {$set: {account_id: a._id}}))'
+```
+
+With the field set, `manage list-accounts` listed the account and the same `0.1.14` access key listed and read the table through the `1.0.0` server. A key that the server refused less than 5 seconds earlier stays refused until that time passes (`[auth.cache] negative_ttl_seconds`). The MongoDB container's notes are in [docker/README-mongodb.md](https://github.com/ExtendDB/extenddb/blob/main/docker/README-mongodb.md).
+
+### The development image
+
+`extenddb/extenddb-dev` (see [Development image](../dev-image.md)) has no bootstrap service and no config file: `serve` creates the SQLite database in `/var/lib/extenddb` on first start and opens it on later starts. Upgrading is replacing the container with one from the new tag on the same volume. With `docker run`:
+
+```bash
+docker pull extenddb/extenddb-dev:1.0.0
+docker rm -f <container>
+docker run -d -p 127.0.0.1:18080:18080 -v extenddb:/var/lib/extenddb extenddb/extenddb-dev:1.0.0
+```
+
+With the repository's `docker-compose.dev.yml`, where the image is `EXTENDDB_DEV_IMAGE`:
+
+```bash
+EXTENDDB_DEV_IMAGE=extenddb/extenddb-dev:1.0.0 docker compose -f docker-compose.dev.yml pull extenddb-dev
+EXTENDDB_DEV_IMAGE=extenddb/extenddb-dev:1.0.0 docker compose -f docker-compose.dev.yml up -d extenddb-dev
+```
+
+Both were run from `0.1.14` to `1.0.0`, with a table and an item written on the first version. The second start copies the database file aside (to `extenddb.sqlite.pre-migration-<from>-to-<to>-<time>` beside it), applies the pending catalog migrations, and logs the new version, the existing file and the backup store it defaults beside the file; the table was listed and the item read back afterwards, with the seeded key pair (the `DEVELOPER MODE` line is left out):
+
+```
+extenddb 1.0.0 (catalog migration 12) starting on 0.0.0.0:18080
+  storage: sqlite (/var/lib/extenddb/extenddb.sqlite)
+  backup store: filesystem /var/lib/extenddb/backups (the default beside the database file)
+--- Copying the database (319488 bytes) to /var/lib/extenddb/extenddb.sqlite.pre-migration-legacy-to-12-20261125T121450Z...
+--- Copied the database in 0.0 s
+```
+
+To see what a new tag will apply before you start it, run its preview against the volume; it reads `EXTENDDB__STORAGE__SQLITE__PATH` from the image and needs no config file:
+
+```bash
+docker run --rm -v extenddb:/var/lib/extenddb extenddb/extenddb-dev:1.0.0 migrate
+```
+
+It exits 3 and lists the pending migrations, or exits 0 when the volume is current (`Up to date: the catalog is at migration 12, the latest this binary carries. No migrations needed.`). To roll back, stop the container, remove `extenddb.sqlite-wal` and `extenddb.sqlite-shm`, put the copied file back in place of `extenddb.sqlite`, and start the older tag: run this way, the `0.1.14` image started on the volume and listed the table written before the upgrade.
 
 ## Rollback Procedure
 
@@ -391,82 +596,8 @@ The first release, so all 0.0.2 deployments were fresh installs.
 Catalog upgrades change the schema; behavior changes alter how the running server
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
-
-### v1.2.0: UpdateTable and DescribeTable answer `UPDATING` while a change applies, and UpdateTable refuses a second capacity change in that time
-
-**What changed** (#1093, closes #1043). Two answers change, as DynamoDB gives them (measured 2026-11-13, 2026-11-14 and 2026-11-17):
-
-- An UpdateTable that changes `ProvisionedThroughput`, `BillingMode`, `TableClass` or `StreamSpecification` answers `TableStatus` `UPDATING`. DescribeTable then reports `UPDATING` for `control_plane_delay_seconds` (the default is 0.25), and `ACTIVE` after it. v1.1.0 answered `ACTIVE` at once. A member equal to the table's stored value changes nothing, and the request answers `ACTIVE` as in v1.1.0. A `DeletionProtectionEnabled`, `OnDemandThroughput` or `WarmThroughput` change alone answers `ACTIVE`.
-- In that time, an UpdateTable that changes `ProvisionedThroughput` or `BillingMode` answers 400 `ResourceInUseException`, `Attempt to change a resource which is still in use: Table IOPS are currently being updated. Table: <name>`. v1.1.0 applied it. Of several such changes sent at one moment, one applies and the others get this 400.
-
-In that time the table serves item operations, Query, Scan, TTL, tags and backups as an `ACTIVE` table does. With a `control_plane_delay_seconds` of 0, the table stays `ACTIVE` and UpdateTable refuses no change.
-
-**Who is affected.** A client or script that sends a second capacity change right after the first one must wait until DescribeTable reports `ACTIVE`, as on DynamoDB. A deployment that sets `control_plane_delay_seconds` to 0 keeps the v1.1.0 answers. A tool that expects `ACTIVE` in the UpdateTable answer finds `UPDATING`. No catalog migration is required. Storage keeps the table `ACTIVE` and writes the end of the time to `status_transition_at`, so a rollback to v1.1.0 reads the same rows as `ACTIVE`.
-
-### v1.2.0: on Cassandra, a contended UpdateItem retries over a window that grows to 256 ms
-
-**What changed** (#878). On Cassandra, an UpdateItem that loses its version check to another writer on the same item, or finds the item held by another owner, sleeps a random time and tries again, up to 20 times. In 1.1.0 the sleeps were below a window that grew from 2 ms to 16 ms, 286 ms in all if every window were used. They are now below the window that PutItem and DeleteItem use, 4 ms doubling to 256 ms, 3,836 ms in all. PartiQL `UPDATE` and a TTL table take the same retries. The number of attempts, 21, does not change, and PutItem and DeleteItem, which make 9 attempts, behave as before. Two things change:
-
-- On a contended item one UpdateItem can now spend up to about 3.8 s asleep in the retries, plus the time of its 21 reads and writes. Under 1.1.0 the sleeps stopped at 286 ms. Fewer calls run out of attempts: in a test of 50 threads sending `ADD` to one item on a busy node, 144 of 100,000 calls used every attempt on 1.1.0 and none did here.
-- A call that still runs out of attempts answers 400 `TransactionConflictException`, and in one reviewer's runs it did so after 2.87 to 4.52 s. botocore does not retry that answer.
-
-**Who is affected.** Clients that send many UpdateItem calls to one item on Cassandra. A client with a request timeout near 2 s can time out on a contended call that 1.1.0 answered sooner. No catalog migration or configuration change is required.
-
-### v1.2.0: on MongoDB, a DELETING table keeps its tags for `aws:ResourceTag` until its catalog document goes
-
-**What changed** (#604). On MongoDB, DeleteTable removes a table's tags and its catalog document in one transaction, as its last step. 1.1.0 removed the tags before the stream cleanup and the catalog delete, so for that part of the `DELETING` window, and after a DeleteTable that stopped there, a request whose policy reads `aws:ResourceTag` (DescribeTable, a second DeleteTable) found none of the table's tags when the server read them from storage. 1.2.0 finds them until the document goes. ListTagsOfResource is not affected: it answers `ResourceNotFoundException` for a table that is not `ACTIVE`, as in 1.1.0.
-
-**Who is affected.** MongoDB deployments whose policies allow or deny on `aws:ResourceTag` for tables being deleted. No catalog migration or configuration change is required. PostgreSQL and SQLite already removed the tags and the catalog row together.
-
-### v1.2.0: `DeleteTable` refuses a table that is already DELETING, and a DELETING table is described without seven members
-
-**What changed** (#1411, fixes #602). Two answers change, as DynamoDB gives them (measured 2026-11-23 and 2026-11-30):
-
-- On PostgreSQL and SQLite, a `DeleteTable` on a table that is already `DELETING` answers 400 `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being deleted: <name>`. v1.1.0 answered 200 with the table's description. When several `DeleteTable` calls on one table run at once, one answers 200. With a `control_plane_delay_seconds` below 1 (the default is 0.25), SQLite, and PostgreSQL with one shared database when no reader holds the table, remove the table in that first call, and the others answer `ResourceNotFoundException`. Otherwise (a delay of 1 or more, a separate PostgreSQL data database, or a PostgreSQL drop deferred by a reader) the table is `DELETING`, and the others answer this 400. MongoDB and Cassandra do not change: a MongoDB table is `DELETING` only while a `DeleteTable` runs or after one that stopped part-way, and the next `DeleteTable` finishes it and answers 200. A Cassandra table is `DELETING` only when it is a restore target whose restore failed, while the restore reconciler removes it, and a `DeleteTable` then removes it and answers 200.
-- `DeleteTable`'s answer on every backend, and `DescribeTable` while a table is `DELETING`, no longer carry `KeySchema`, `AttributeDefinitions`, `CreationDateTime`, `WarmThroughput`, `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` and `VectorIndexes`. v1.1.0 sent them. The other members stay, and `TableStatus` is `DELETING` in `DeleteTable`'s answer on every backend (Cassandra answered `ACTIVE` in v1.1.0). A table that is not `DELETING` is described as before.
-
-**Who is affected.** A client or tool that reads `KeySchema`, `AttributeDefinitions` or `CreationDateTime` from the answer to `DeleteTable` or from a `DescribeTable` while the table is `DELETING` finds the member absent. A retry loop that treats a second 200 from `DeleteTable` as the sign that the delete is under way gets `ResourceInUseException`, and must treat it as the same sign or poll `DescribeTable` or `ListTables` until the table is gone. No catalog migration or configuration change is required.
-
-### v1.2.0: on PostgreSQL, a TTL disable bounds its index drop's lock wait
-
-**What changed** (#606). `UpdateTimeToLive` with `Enabled: false` drops the table's TTL index. The drop needs `ACCESS EXCLUSIVE`, and in 1.1.0 it waited with no timeout: behind a long reader, such as a table snapshot or an in-catalog backup, every later request on the table queued behind it until the reader finished. The drop now waits at most 1 s per attempt and retries for up to 5 s, so a reader stalls the table's other requests for at most 1 s at a time. The disable's answer changes in two ways:
-
-- The call can take up to about 5 s longer while a reader holds the table. An `UpdateTimeToLive` that enables TTL on the same table during that wait waits for it.
-- When the 5 s run out, the disable still answers 200 and logs `TTL index drop failed`. The index stays until the TTL worker's next pass (every 60 s) drops it, or an enable on another attribute replaces it. Until then, writes still evaluate the index's cast of the old attribute.
-
-**Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
-
-### v1.2.0: SQLite parallel Scan segments follow the partition key
-
-**What changed** (#1087). On SQLite, a parallel Scan puts an item in segment `crc32(partition key text) % TotalSegments`, the rule that the MongoDB backend uses. On a GSI, the rule uses the partition key of the index. 1.1.0 put a row in segment `rowid % TotalSegments`, so the items of one partition key could come back from two or more segments. ExtendDB now refuses a start key from another segment also when the item of the key no longer exists. 1.1.0 accepted such a key.
-
-**Who is affected.** A client that pages a parallel Scan of a SQLite deployment across the upgrade. The start keys that 1.1.0 returned follow the old rule. ExtendDB can refuse such a key as a key from another segment. When ExtendDB accepts it, the later pages follow the new rule, so the client can miss items or get items twice. Start such a Scan again after the upgrade. A Scan that pages across a rollback to 1.1.0 can get the same answers. PostgreSQL, MongoDB and Cassandra are not affected. No catalog migration or configuration change is required.
-
-### v1.2.0: a capacity figure below 1 is refused with the member and the value
-
-**What changed.** On a `PROVISIONED` table, a `ReadCapacityUnits` or
-`WriteCapacityUnits` below 1 is refused with Amazon DynamoDB's text, which
-names each member below 1 and its value, as in `1 validation error detected:
-Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy
-constraint: Member must have value greater than or equal to 1`. This covers
-`CreateTable` with a table `ProvisionedThroughput`, the table throughput of
-`UpdateTable`, and the `ProvisionedThroughputOverride` of
-`RestoreTableFromBackup`, which names
-`provisionedThroughputOverride.<member>`. `CreateTable` names the members of
-the table and of its global secondary indexes in one message, the indexes in
-position order first, as
-`globalSecondaryIndexes.<n>.member.provisionedThroughput.<member>`, and names
-at most 10. 1.1.0 answered `One or more parameter values were invalid:
-ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to
-1 for table` (`for index: <name>` for an index), and `UpdateTable` answered
-`...must each be at least 1` (#1147). A `GlobalSecondaryIndexOverride` below 1
-on a restore whose table is `PROVISIONED` now gets the `CreateTable` text for
-the restored definition, where 1.1.0 answered `for index: <name>`.
-`UpdateTable`'s index `Create` keeps the 1.1.0 text.
-
-**Who is affected.** Clients that read the text of this `ValidationException`.
-The error type and the HTTP status do not change. No catalog migration is
-required.
+The notes for the next release are in `docs/manuals/upgrade-notes/` and move
+into this section when the release is made.
 
 ### v1.2.0: TagResource and UntagResource refuse a U+0000 in a tag key or value
 
@@ -683,6 +814,12 @@ Under `off`, for an account the setting leaves out, and in a build without the `
 **What changed** (#1523). A request signed with a role session's credentials is authorized with the session policy, the session tags and the issue time (`aws:TokenIssueTime`) of the session whose access key signed it. Earlier releases read them by account, role and session name. AssumeRole stores a new session for every call, so once a session name had been used more than once, which session's data a request read could depend on row order.
 
 **Who is affected.** A deployment where a role has been assumed more than once under one session name, and a SQLite, PostgreSQL or MongoDB deployment that read a role session's data from the store for a request authenticated just before the session expired: there the read compared the session's expiry again, a moment after authentication had, and on PostgreSQL with the database's clock in place of the server's. No catalog migration or configuration change is required.
+
+### v1.1.0: `[storage.cassandra]` refuses unknown keys; every key has an environment form
+
+**What changed.** `[storage.cassandra]` refuses a key the struct does not have, as every other section already did. A hand-edited key such as `replication_factr` or `pasword`, or a variable such as `EXTENDDB__STORAGE__CASSANDRA__KEYSPACE`, started v1.0.0 with the default in force; `serve`, `verify`, `migrate` and `init` now stop with `unknown field` and the key named. Files `init` wrote carry only known keys and are unaffected. `import.paths`, `export.paths` and `storage.cassandra.contact_points` accept one comma-delimited string as well as an array, and `storage.sqlite.pool_size`, `storage.cassandra.replication_factor` and `storage.cassandra.max_connections` accept their string form, so each has an environment override. A value of the wrong type in a `[storage.<backend>]` table is reported with its key in front, on one line: `Failed to parse sqlite config: pool_size: invalid u32 value "-1": invalid digit found in string`.
+
+**Rollback.** The previous binary refuses a file that writes a list key as one string (`expected a sequence`) or one of the three numeric keys as a quoted number (`invalid type: string "4", expected u32`). Before a rollback, write those keys as an array or a bare integer again, and unset the matching `EXTENDDB__` variables.
 
 ### v1.0.0: Cassandra reads and writes at `LOCAL_QUORUM`
 
@@ -1077,7 +1214,7 @@ migration is required.
 
 ---
 
-### v0.1.14 LeadingKeys now enforced on Query, batch and transaction operations
+### v0.1.14: LeadingKeys enforced on Query, batch and transaction operations
 
 **What changed.** `dynamodb:LeadingKeys` is now evaluated on `Query`,
 `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and `TransactWriteItems`.
@@ -1239,12 +1376,12 @@ Request: BackupArn is not valid" on `DescribeBackup`, `DeleteBackup`, and
 (a listing of backups created under a valid region pages). The server starts
 with such a region and logs a warning naming the consequence at startup.
 
-### v0.1.6 — IAM: bare operators on multivalued condition keys are no-ops (BR-7085)
+### v0.1.6: IAM bare operators on multivalued condition keys are no-ops
 
 **What changed.** A **bare** condition operator (no `ForAnyValue:` / `ForAllValues:`
-qualifier) applied to a *multivalued* condition key — `dynamodb:Attributes` or
-`dynamodb:LeadingKeys` — now **never matches**, matching real AWS IAM exactly. Before
-v0.1.6, extenddb evaluated a bare operator as an implicit AND across the request's values,
+qualifier) applied to a *multivalued* condition key, `dynamodb:Attributes` or
+`dynamodb:LeadingKeys`, now **never matches**, matching AWS IAM exactly. Before
+v0.1.6, ExtendDB evaluated a bare operator as an implicit AND across the request's values,
 so such a condition could match and appear to enforce a restriction.
 
 **Who is affected.** Any deployment with an IAM policy that uses a bare operator (e.g.
@@ -1257,7 +1394,7 @@ denylist that *appeared* to protect an attribute:
 ```
 
 Under the old behavior this could deny a single-attribute request; after the upgrade it is a
-no-op (as it always was on real AWS). **This is a security-relevant change: policies relying
+no-op (as it always was on the DynamoDB service). **This is a security-relevant change: policies relying
 on the old semantics no longer restrict access.**
 
 **Migration.** Rewrite affected policies to use a set qualifier before upgrading:
@@ -1531,7 +1668,7 @@ DescribeStream and GetShardIterator now refuse a client-built `StreamArn` with t
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
