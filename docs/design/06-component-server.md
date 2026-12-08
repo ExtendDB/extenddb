@@ -305,13 +305,16 @@ GET /metrics → 200 OK (application/json)
 ```
 
 This is **not** Prometheus exposition format. The response is a custom JSON
-schema that uses DynamoDB CloudWatch-style metric names and dimensions.
+schema that uses DynamoDB CloudWatch-style metric names and dimensions, and
+ExtendDB's own `AccountId` dimension.
 
 **Query parameters** (`MetricsQuery` in `crates/core/src/metrics/types.rs`):
 
 - `window`: `LastMinute` | `Last5Minutes` | `LastHour` | `LastDay` | `AllTime`
 - `start`, `end`: ISO 8601 (custom range, alternative to `window`)
 - `granularity`: `1m` | `5m` | `15m` | `1h` (auto-selected if omitted)
+- `account_id`: only the metrics of this account (leaves out the metrics of
+  the whole deployment, which have no account)
 - `table_name`: filter by table
 - `metric`: filter by metric name
 
@@ -320,13 +323,15 @@ schema that uses DynamoDB CloudWatch-style metric names and dimensions.
 ```json
 {
   "metrics":  [ { "metric": "SuccessfulRequestLatency",
-                  "dimensions": [ { "TableName": "Users" },
+                  "dimensions": [ { "AccountId": "123456789012" },
+                                  { "TableName": "Users" },
                                   { "Operation":  "GetItem" } ],
                   "window": "Last5Minutes",
                   "sum": 26033.0, "count": 50, "min": 321.0, "max": 714.0 } ],
   "buckets": [ { "timestamp": "2026-05-29T00:02:00Z",
                   "metric": "SuccessfulRequestLatency",
-                  "dimensions": [ { "TableName": "Users" } ],
+                  "dimensions": [ { "AccountId": "123456789012" },
+                                  { "TableName": "Users" } ],
                   "sum": 1234.0, "count": 5, "min": 200.0, "max": 410.0 } ],
   "segments": [ { "operation": "GetItem", "count": 50,
                   "avg": { "auth_us": 12.0, "authz_us": 4.0,
@@ -341,6 +346,38 @@ schema that uses DynamoDB CloudWatch-style metric names and dimensions.
   (omitted in the in-memory fallback path).
 - `segments` (`Vec<OperationSegments>`): per-operation latency breakdown
   (auth / authz / throttle / dispatch / response in microseconds), in-memory only.
+  Requests are summed at record time into fixed time buckets per account and
+  operation (1-second buckets for the last 5 minutes, 1-minute buckets for the
+  last 24 hours), so a window covers at least its length and at most one bucket
+  width more, and the memory per account and operation is bounded whatever the
+  request count. `LastMinute`
+  and `Last5Minutes` read the 1-second buckets; `LastHour` and `LastDay` read
+  the 1-minute buckets; `AllTime` returns the whole 24-hour ring. With the
+  `account_id` filter the breakdown reads that account's buckets; without it,
+  every account's buckets are summed per operation. The table is not a
+  dimension of this breakdown. Operations with no request in the window are
+  omitted; results are sorted by operation name.
+  Each account's operation holds a 64-byte bucket per second of the last five
+  minutes and per minute of the last day with a request. That is at most 301
+  one-second and 1,441 one-minute buckets, 111,488 bytes. So the breakdown
+  holds at most `accounts x operations x 111,488` bytes of buckets, plus the
+  keys and map entries. A pair with one request a day holds two buckets. With
+  its keys and map entries it takes 286 to 429 bytes when its account sends 3
+  to 40 operations. The cost steps up each time the account's map of
+  operations grows. It is about 475 bytes with 2 operations. It is about 810
+  bytes when its account sends only that operation (release build, counting
+  allocator, 1,000 accounts, 24 November 2026). A ring's allocation
+  does not shrink: a pair keeps the largest allocation it reached until a day
+  passes with no request for it. With the 40 operations the server dispatches,
+  an account that sends every operation every second holds about 4.46 MB
+  (4.25 MiB). An account that sends each operation once a day holds about
+  14 KB. `accounts` counts the accounts that sent a request in the
+  last day. The metrics prune runs every five minutes. It drops the buckets of
+  an account's operation once its newest bucket left the 24-hour ring, 1,440 to
+  about 1,446 minutes after that request. It drops the account once it holds no
+  operation. The segments are recorded only for requests that reach dispatch. A
+  request refused by authentication, authorization, throttling or the
+  point-in-time recovery check adds none.
 - `source`: `"database"` when served from the persistent `MetricsStore`,
   `"memory"` when served from the in-process `MetricsCollector` fallback.
 
@@ -356,13 +393,31 @@ DynamoDB CloudWatch-aligned:
 - `TimeToLiveDeletedItemCount`, `TtlDeletionStaleness`
 
 ExtendDB-internal:
-- `RequestCount` (HTTP request count, dimension: `Operation`)
+- `RequestCount` (HTTP request count, dimensions: `AccountId`, `Operation`)
 - `StorageQueryCount`, `StorageQueryLatency` (dimensions: source, category)
 - `PoolActiveConnections`, `PoolIdleConnections`, `PoolAcquireLatency`
 - `WorkerLastSuccess`, `WorkerCycleLatency`, `WorkerErrorCount`
 
+`RequestCount` counts every request the server answers after authentication,
+except a throttled one, and `UserErrors` counts each of them answered with a
+4xx other than a failed condition (`ConditionalCheckFailedRequests`), with
+`SystemErrors` in place of `UserErrors` for a 5xx. That covers a request the
+engine refuses, a point-in-time recovery restore or enable, which is refused
+before authorization, and a request refused in the authorization step: a
+table name or ARN that breaks the rules, a batch outside its count limits, an
+IAM denial. A request refused before the account is known (a missing or
+failed signature, an unknown operation, a body that does not parse or is too
+large) records no metric. A throttled request records `ThrottledRequests` and
+`ReadThrottleEvents` or `WriteThrottleEvents` only.
+
 **Dimensions** (from the `Dimension` enum):
 
+- `AccountId(String)`, ExtendDB's own: the account of the request or table
+  the metric belongs to; absent on a metric of the whole deployment (pool,
+  worker, storage query and backup job metrics). Each stored row records it
+  (on SQLite, PostgreSQL and Cassandra as part of the key), so two accounts'
+  tables of the same name have their own rows. The `account_id` filter also
+  applies to `segments`.
 - `TableName(String)`
 - `GlobalSecondaryIndexName(String)`
 - `Operation(String)`
@@ -460,7 +515,7 @@ All management routes use `POST /management/<action>` with JSON request/response
 }
 ```
 
-> **Note:** The `SecretAccessKey` is returned only in this response and is not retrievable afterward. The storage layer stores the raw secret (not a hash) because SigV4 authentication requires the original secret key for HMAC computation. Secrets are encrypted at rest with AES-256-GCM using a per-catalog encryption key generated during `extenddb init`.
+> **Note:** The `SecretAccessKey` is returned only in this response and is not retrievable afterward. The storage layer stores the raw secret (not a hash) because SigV4 authentication requires the original secret key for HMAC computation. Secrets are encrypted at rest with AES-256-GCM. By default the key is a per-catalog encryption key generated during `extenddb init`; with `[auth.encryption] key_file` set, it is a data encryption key that a key-encryption key file wraps (the Security Model's Credential Storage section). The response holds the secret for the life of the request, and afterwards the server's credential cache keeps only the SigV4 signing key derived from it.
 
 **Assume Role:**
 ```json
@@ -623,6 +678,6 @@ The handler calls `core::capacity::calculator` to compute consumed RCU/WCU, then
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
 See [LICENSE](../../LICENSE) for the full text.
 
-This software is provided "as is" without warranty of any kind. ExtendDB is not
-affiliated with, endorsed by, or sponsored by Amazon Web Services. "DynamoDB" is a trademark
-of Amazon.com, Inc.
+This software is provided "as is" without warranty of any kind. ExtendDB is an open
+source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
+"DynamoDB" is a trademark of Amazon.com, Inc. or its affiliates.

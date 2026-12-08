@@ -7,6 +7,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     ListTagsOfResourceInput, ListTagsOfResourceOutput, TagResourceInput, UntagResourceInput,
 };
+use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -34,16 +35,50 @@ fn tag_subresource_not_table_or_stream(resource: &str) -> bool {
     !matches!(segs.next(), None | Some("") | Some("stream"))
 }
 
-/// Extract the table name from a `DynamoDB` table ARN, using the one shared
-/// resource parser ([`extenddb_core::arn::fields`]) so this layer splits an ARN
-/// the same way authorization and the engine stream resolver do.
+/// True for a `table/<name>/stream/<label>` resource.
+fn tag_subresource_is_stream(resource: &str) -> bool {
+    resource
+        .strip_prefix("table/")
+        .is_some_and(|tail| tail.split('/').nth(1) == Some("stream"))
+}
+
+/// The refusal for a tag operation's ARN whose partition, service or region is
+/// not this deployment's, or `None` when all three are. The rule is
+/// [`extenddb_core::arn::ArnFields::in_deployment`], the predicate the server's
+/// `StreamArn` scope check uses.
 ///
-/// Expected format: `arn:aws:dynamodb:{region}:{account}:table/{name}[/...]`
-fn extract_table_name_from_arn(arn: &str) -> Option<&str> {
-    let resource = extenddb_core::arn::fields(arn)?.resource;
-    let table_name = resource.strip_prefix("table/")?;
-    // Strip any sub-resource (e.g. /index/foo, /stream/label).
-    Some(table_name.split('/').next().unwrap_or(table_name))
+/// A stream ARN with another partition, service or region reaches this point
+/// for an authorized principal (the server authorizes a tag operation's stream
+/// ARN as sent, and refuses another account before authorization). The service
+/// answers "Invalid StreamArn" here (measured live 2026-10-23,
+/// ListTagsOfResource and TagResource for an admin and for a principal with
+/// Allow * plus a Deny on the canonical ARN). The service's table message
+/// differs (measured live).
+fn deployment_scope_error(
+    fields: &extenddb_core::arn::ArnFields<'_>,
+    arn: &str,
+    region: &str,
+) -> Option<DynamoDbError> {
+    if fields.in_deployment(region) {
+        return None;
+    }
+    if tag_subresource_is_stream(fields.resource) {
+        return Some(DynamoDbError::ValidationException(
+            "Invalid StreamArn".to_owned(),
+        ));
+    }
+    Some(DynamoDbError::ValidationException(format!(
+        "Invalid TableArn: Invalid ResourceArn provided as input {arn}"
+    )))
+}
+
+/// The table name of a `table/<name>[/<kind>/<id>]` resource, the shape
+/// [`validate_arn_shape_and_account`] leaves. The fields come from the one
+/// shared resource parser ([`extenddb_core::arn::fields`]), so this layer
+/// splits an ARN the same way authorization and the engine stream resolver do.
+fn table_name_of(resource: &str) -> &str {
+    let tail = resource.strip_prefix("table/").unwrap_or(resource);
+    tail.split('/').next().unwrap_or(tail)
 }
 
 /// Validate that the ARN refers to an existing table owned by the caller.
@@ -60,6 +95,7 @@ fn extract_table_name_from_arn(arn: &str) -> Option<&str> {
 /// | Table ARN naming an index or other sub-resource | `ValidationException` (only table or stream is accepted) |
 /// | Account differs from the caller's | `AccessDeniedException` |
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
+/// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
 ///
 /// Account is checked before the partition, service, and region, matching the
@@ -67,7 +103,27 @@ fn extract_table_name_from_arn(arn: &str) -> Option<&str> {
 /// fields are valid. For a table ARN, a no-permissions principal is denied by
 /// authorization before this runs; the partition, service, region, and
 /// existence errors therefore surface only for an authorized principal.
+///
+/// The two halves are called separately by the tag-writing handlers, because
+/// tag keys and values are checked between them: a request carrying an invalid
+/// tag key is refused for the tag on a cross-region table ARN and on an ARN
+/// naming no existing table, and denied on a cross-account ARN (measured). A
+/// stream ARN with another partition, service or region is refused in the
+/// first half, before the tags (measured 2026-11-20).
 async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), DynamoDbError> {
+    let fields = validate_arn_shape_and_account(arn, &ctx.account_id, &ctx.region)?;
+    validate_arn_region_and_table(fields, arn, ctx).await
+}
+
+/// First half of [`validate_resource_arn`]: the ARN prefix, its resource kind,
+/// the account, and the deployment scope of a stream ARN. Returns the parsed
+/// fields, whose resource is `table/<name>` or `table/<name>/stream/<label>`,
+/// for the second half.
+fn validate_arn_shape_and_account<'a>(
+    arn: &'a str,
+    account_id: &str,
+    region: &str,
+) -> Result<extenddb_core::arn::ArnFields<'a>, DynamoDbError> {
     if !arn.starts_with("arn:") {
         return Err(DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: ARNs must start with 'arn:': {arn}"
@@ -76,25 +132,19 @@ async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), 
 
     // A string that is not shaped like an ARN (fewer than the five
     // colon-separated fields) is denied rather than reported as malformed.
-    let Some(extenddb_core::arn::ArnFields {
-        partition,
-        service,
-        region,
-        account,
-        resource,
-    }) = extenddb_core::arn::fields(arn)
-    else {
+    let Some(fields) = extenddb_core::arn::fields(arn) else {
         return Err(DynamoDbError::AccessDeniedException(
             "Access is denied".to_owned(),
         ));
     };
+    let resource = fields.resource;
 
     if !resource.starts_with("table/") {
         // A DynamoDB ARN whose resource is not a table (a bare index, an
         // export, and so on) is reported as not a DynamoDB resource. An ARN for
         // another service is denied rather than reported as malformed, as the
         // service does.
-        if service == "dynamodb" {
+        if fields.service == "dynamodb" {
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: \
                  Provided Arn is not a DynamoDB resource arn: {arn}"
@@ -121,28 +171,35 @@ async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), 
         )));
     }
 
-    if account != ctx.account_id.as_ref() {
+    if fields.account != account_id {
         return Err(DynamoDbError::AccessDeniedException(
             "Access is denied".to_owned(),
         ));
     }
 
-    if partition != "aws" || service != "dynamodb" || region != ctx.region.as_ref() {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Invalid TableArn: Invalid ResourceArn provided as input {arn}"
-        )));
+    if tag_subresource_is_stream(resource)
+        && let Some(err) = deployment_scope_error(&fields, arn, region)
+    {
+        return Err(err);
     }
 
-    let table_name = extract_table_name_from_arn(arn).ok_or_else(|| {
-        DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: \
-             Provided Arn is not a DynamoDB resource arn: {arn}"
-        ))
-    })?;
+    Ok(fields)
+}
+
+/// Second half of [`validate_resource_arn`]: the partition, service and region,
+/// then the table's existence. `fields` is the first half's parse of `arn`.
+async fn validate_arn_region_and_table(
+    fields: extenddb_core::arn::ArnFields<'_>,
+    arn: &str,
+    ctx: &OperationContext,
+) -> Result<(), DynamoDbError> {
+    if let Some(err) = deployment_scope_error(&fields, arn, &ctx.region) {
+        return Err(err);
+    }
 
     // Verify the table exists via table_key_info (lightweight check).
     ctx.storage
-        .table_key_info(&ctx.account_id, table_name)
+        .table_key_info(&ctx.account_id, table_name_of(fields.resource))
         .await
         .map_err(|e| match e {
             extenddb_storage::error::StorageError::TableNotFound(_) => {
@@ -161,7 +218,8 @@ async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), 
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
-/// Returns `ValidationException` if the resource ARN is empty.
+/// Returns `ValidationException` if the resource ARN is empty or a tag key or
+/// value is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
     body: Value,
@@ -175,7 +233,10 @@ pub async fn handle_tag_resource(
         ));
     }
 
-    validate_resource_arn(&input.resource_arn, ctx).await?;
+    let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
+    validate_tags(&input.tags)?;
+    validate_arn_region_and_table(fields, &input.resource_arn, ctx).await?;
+    validate_folded_tag_prefix(&input.tags)?;
 
     ctx.storage
         .tag_resource(&input.resource_arn, &input.tags)
@@ -197,7 +258,8 @@ pub async fn handle_tag_resource(
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
-/// Returns `ValidationException` if the resource ARN is empty.
+/// Returns `ValidationException` if the resource ARN is empty or a tag key is
+/// outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_untag_resource(
     body: Value,
@@ -212,7 +274,9 @@ pub async fn handle_untag_resource(
         ));
     }
 
-    validate_resource_arn(&input.resource_arn, ctx).await?;
+    let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
+    validate_tag_keys(&input.tag_keys)?;
+    validate_arn_region_and_table(fields, &input.resource_arn, ctx).await?;
 
     ctx.storage
         .untag_resource(&input.resource_arn, &input.tag_keys)
@@ -264,7 +328,83 @@ pub async fn handle_list_tags_of_resource(
 
 #[cfg(test)]
 mod tests {
-    use super::{tag_subresource_not_dynamodb_resource, tag_subresource_not_table_or_stream};
+    use super::{
+        deployment_scope_error, table_name_of, tag_subresource_not_dynamodb_resource,
+        tag_subresource_not_table_or_stream, validate_arn_shape_and_account,
+    };
+    use extenddb_core::error::DynamoDbError;
+
+    #[test]
+    fn table_name_of_strips_the_sub_resource() {
+        assert_eq!(table_name_of("table/t"), "t");
+        assert_eq!(table_name_of("table/t/stream/2026-10-20T16:17:40.188"), "t");
+    }
+
+    /// The first half refuses an index ARN and an export ARN with the
+    /// service's texts. The server's gate answers both before the engine
+    /// runs, so no wire test reaches these two checks.
+    #[test]
+    fn the_first_half_refuses_an_index_and_an_export_arn() {
+        let table = "arn:aws:dynamodb:us-east-1:444455556666:table/T";
+        for (arn, reason) in [
+            (
+                format!("{table}/index/g"),
+                "Invalid resource arn provided, only table or stream is accepted. \
+                 Provided resource arn",
+            ),
+            (
+                format!("{table}/export/01700000000000-abcdef12"),
+                "Provided Arn is not a DynamoDB resource arn",
+            ),
+        ] {
+            match validate_arn_shape_and_account(&arn, "444455556666", "us-east-1") {
+                Err(DynamoDbError::ValidationException(m)) => assert_eq!(
+                    m,
+                    format!("One or more parameter values were invalid: {reason}: {arn}")
+                ),
+                other => panic!("{arn}: {other:?}"),
+            }
+        }
+    }
+
+    /// The tag handler refuses exactly the ARNs the shared predicate puts
+    /// outside this deployment, the predicate the server's StreamArn scope
+    /// check uses (`stream_arn_scope_uses_the_shared_predicate` in
+    /// `crates/server/src/authz_resource/stream_scope.rs`), with the
+    /// service's message for a stream and for a table.
+    #[test]
+    fn deployment_scope_uses_the_shared_predicate() {
+        const R: &str = "us-east-1";
+        let stream =
+            "arn:aws:dynamodb:us-east-1:444455556666:table/T/stream/2026-10-20T16:17:40.188";
+        let table = "arn:aws:dynamodb:us-east-1:444455556666:table/T";
+        for base in [stream, table] {
+            for arn in [
+                base.to_owned(),
+                base.replace("arn:aws:", "arn:aws-cn:"),
+                base.replace("arn:aws:", "arn:aws-us-gov:"),
+                base.replace(":dynamodb:", ":DynamoDB:"),
+                base.replace(":dynamodb:", ":DYNAMODB:"),
+                base.replace("us-east-1", "us-west-2"),
+                base.replace("us-east-1", "US-EAST-1"),
+                base.replace("us-east-1", ""),
+            ] {
+                let fields = extenddb_core::arn::fields(&arn).unwrap();
+                let err = deployment_scope_error(&fields, &arn, R);
+                assert_eq!(err.is_none(), fields.in_deployment(R), "{arn}");
+                let expected = if base == stream {
+                    "Invalid StreamArn".to_owned()
+                } else {
+                    format!("Invalid TableArn: Invalid ResourceArn provided as input {arn}")
+                };
+                match err {
+                    None => assert_eq!(arn, base, "only the canonical ARN passes"),
+                    Some(DynamoDbError::ValidationException(m)) => assert_eq!(m, expected),
+                    Some(_) => panic!("{arn}: expected ValidationException"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn tag_subresource_classification() {

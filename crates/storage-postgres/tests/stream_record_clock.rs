@@ -52,9 +52,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -99,10 +99,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(3)
@@ -110,7 +112,7 @@ async fn scratch() -> Scratch {
         .await
         .expect("connect to the scratch database");
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -217,12 +219,18 @@ async fn wait_for_lock_waiters(db: &PgPool, own_pid: i32, n: i64) {
 }
 
 /// Stored `(created_at, ApproximateCreationDateTime)` for every record in the
-/// scratch database, in sequence order.
-async fn stored_times(db: &PgPool) -> Vec<(time::OffsetDateTime, i64)> {
+/// scratch database, in sequence order. A write leaves its record in
+/// `stream_pending` until a read or the numbering worker numbers it (#808),
+/// so the records are numbered first, as the worker would.
+async fn stored_times(s: &Scratch) -> Vec<(time::OffsetDateTime, i64)> {
+    s.engine
+        .number_pending_stream_records_for_tests()
+        .await
+        .expect("number the pending stream records");
     let rows: Vec<(time::OffsetDateTime, serde_json::Value)> = sqlx::query_as(
         "SELECT created_at, record_data FROM stream_records ORDER BY sequence_number",
     )
-    .fetch_all(db)
+    .fetch_all(&s.db)
     .await
     .expect("read the stream records");
     rows.into_iter()
@@ -271,10 +279,12 @@ async fn created_at_matches_the_record_timestamp_when_the_write_waited() {
         .fetch_one(&mut *holder)
         .await
         .expect("read the backend pid");
-    sqlx::query(&format!("SELECT 1 FROM {table} WHERE pk = 'k' FOR UPDATE"))
-        .execute(&mut *holder)
-        .await
-        .expect("lock the row");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM {table} WHERE pk = 'k' FOR UPDATE"
+    )))
+    .execute(&mut *holder)
+    .await
+    .expect("lock the row");
 
     let write = s.engine.put_item(
         &key_info,
@@ -328,7 +338,7 @@ async fn created_at_matches_the_record_timestamp_when_the_write_waited() {
         .await
         .expect("the TTL-shaped delete succeeded");
 
-    let times = stored_times(&s.db).await;
+    let times = stored_times(&s).await;
     assert_eq!(times.len(), 3, "seed, late, and remove records: {times:?}");
     for (created_at, approx) in &times {
         assert_eq!(

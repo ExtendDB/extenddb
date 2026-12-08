@@ -7,12 +7,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use extenddb_storage::error::StorageError;
 use extenddb_storage::hooks::{Reregistration, ServingRegistrar};
 use extenddb_storage::migrations::{CatalogMigrations, CatalogStatus, MigrationError};
-use extenddb_storage_cassandra::cassandra_util::CassandraSession;
+use extenddb_storage_cassandra::cassandra_util::{self, CassandraSession};
 use extenddb_storage_cassandra::migrations::{
     CassandraCatalogMigrations, LeaseTimes, MigrationLock, RegistrationTimes, ServerRegistration,
-    ServingRegistration, register_server, schema_statement_bounds,
+    ServingRegistration, register_server, register_server_as, schema_statement_bounds,
 };
 
 use super::{deployment, target_of};
@@ -55,17 +56,43 @@ async fn the_lock_holds_for_three_ttls_and_a_killed_holder_frees_it_within_one_t
         holder.check().expect("the holder keeps its lease");
         tokio::time::sleep(Duration::from_millis(700)).await;
     }
+    assert!(
+        lock_row_exists(&other, &catalog).await,
+        "the holder's lock row is readable"
+    );
     holder.abandon();
+    // The bound measures the lapse of the lease, not the steps of acquire.
+    // The 2 s over the TTL are for a renewal that was in flight at the
+    // abandon, which starts the TTL again.
     let killed = Instant::now();
-    let next = MigrationLock::acquire(other.clone(), &catalog, times, times.ttl * 3)
+    loop {
+        let read_at = killed.elapsed();
+        if !lock_row_exists(&other, &catalog).await {
+            break;
+        }
+        assert!(
+            read_at <= times.ttl + Duration::from_secs(2),
+            "the lock row is still there {read_at:?} after the abandon"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let next = MigrationLock::acquire(other.clone(), &catalog, times, TIMEOUT)
         .await
         .expect("the lock is free once the row expires");
-    let waited = killed.elapsed();
-    assert!(
-        waited <= times.ttl + times.renew_every + Duration::from_secs(1),
-        "waited {waited:?}"
-    );
     next.release().await;
+}
+
+/// Whether the lock row of `catalog` exists, read at `LOCAL_SERIAL`. A read
+/// that fails counts as the row still there.
+async fn lock_row_exists(session: &Arc<CassandraSession>, catalog: &str) -> bool {
+    !cassandra_util::query_rows_serial::<StorageError>(
+        session,
+        &format!("SELECT key FROM {catalog}.settings WHERE key = 'migration_lock'"),
+        cdrs_tokio::query_values!(),
+        "read the lock row",
+    )
+    .await
+    .is_ok_and(|rows| rows.is_empty())
 }
 
 #[tokio::test]
@@ -195,6 +222,96 @@ async fn a_server_and_a_migration_refuse_each_other() {
         .into_rows()
         .unwrap_or_default();
     assert!(rows.is_empty(), "a released server leaves no row");
+}
+
+/// The `release` cells of the catalog's `extenddb_servers` rows.
+async fn server_releases(session: &CassandraSession, catalog: &str) -> Vec<String> {
+    use cdrs_tokio::types::IntoRustByName;
+    session
+        .query(format!("SELECT release FROM {catalog}.extenddb_servers"))
+        .await
+        .expect("read")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .unwrap_or_default()
+        .iter()
+        .map(|row| {
+            let release: Option<String> = row.get_by_name("release").expect("release");
+            release.unwrap_or_default()
+        })
+        .collect()
+}
+
+/// A command that opens the catalog as a server does (`extenddb backup
+/// list`) registers under its own name: the row's `release` carries it
+/// after the release, a migration's wait names the command where it names
+/// a server `extenddb serve`, the name is kept when the registration is taken
+/// again, and the command's refusal while a migration holds the lock names
+/// the holder without the server's advice to start the server.
+#[tokio::test]
+async fn a_command_registers_under_its_own_name() {
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    const COMMAND: &str = "extenddb backup list";
+    let session = session().await;
+    let (prefix, _drops) = new_prefix("command");
+    deployment(&session, &prefix).await;
+    let catalog = format!("{prefix}_catalog");
+    let registration = register_server_as(session.clone(), &prefix, "127.0.0.1:1", "test", COMMAND)
+        .await
+        .expect("register");
+    assert_eq!(
+        server_releases(&session, &catalog).await,
+        vec![format!("test as {COMMAND}")]
+    );
+    let migrations = CassandraCatalogMigrations;
+    match migrations
+        .lock(&target_of(&prefix), Duration::from_secs(2))
+        .await
+    {
+        Err(MigrationError::Locked(message)) => {
+            assert!(
+                message.contains(&format!("{COMMAND} test on 127.0.0.1:1")),
+                "{message}"
+            );
+            assert!(!message.contains("extenddb serve"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let again = registration.register_again().await;
+    assert!(matches!(again, Reregistration::Registered), "{again:?}");
+    assert!(
+        server_releases(&session, &catalog)
+            .await
+            .contains(&format!("test as {COMMAND}")),
+        "taken again under the command's name"
+    );
+    registration.release().await;
+
+    let lock = migrations
+        .lock(&target_of(&prefix), Duration::from_secs(5))
+        .await
+        .expect("no server is registered");
+    let refused = register_server_as(session.clone(), &prefix, "127.0.0.1:2", "test", COMMAND)
+        .await
+        .err()
+        .expect("a migration holds the lock");
+    assert_eq!(refused.exit_code(), 6);
+    let why = refused.to_string();
+    assert!(why.contains("holds the catalog's migration lock"), "{why}");
+    assert!(!why.contains("start the server"), "{why}");
+    let served = register_server(session.clone(), &prefix, "127.0.0.1:3", "test")
+        .await
+        .err()
+        .expect("a server is refused too");
+    assert!(served.to_string().contains("start the server"), "{served}");
+    migrations.release(lock).await;
+    assert!(
+        server_releases(&session, &catalog).await.is_empty(),
+        "a refused command leaves no row"
+    );
 }
 
 /// A code body's request to a node that stops answering fails at the request
@@ -495,7 +612,7 @@ async fn one_lock_timeout_bounds_the_waits_for_the_lock_and_the_servers() {
         let target = target.clone();
         tokio::spawn(async move {
             CassandraCatalogMigrations
-                .lock(&target, Duration::from_secs(4))
+                .lock(&target, Duration::from_secs(8))
                 .await
                 .map(drop)
         })
@@ -503,7 +620,7 @@ async fn one_lock_timeout_bounds_the_waits_for_the_lock_and_the_servers() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let started = Instant::now();
     let second = CassandraCatalogMigrations
-        .lock(&target, Duration::from_secs(6))
+        .lock(&target, Duration::from_secs(12))
         .await
         .map(drop);
     let waited = started.elapsed();
@@ -511,9 +628,13 @@ async fn one_lock_timeout_bounds_the_waits_for_the_lock_and_the_servers() {
         matches!(&second, Err(MigrationError::Locked(m)) if m.contains("for the lock and the servers")),
         "{second:?}"
     );
+    // B gives up at about 12 s. The 4 s over that are for the steps outside
+    // its deadline: the connect and the status reads before it, and the last
+    // read at ALL and the release after it. A wait for the servers that
+    // starts when B takes the lock, 7 s in, would give up at about 19 s.
     assert!(
-        waited < Duration::from_secs(8),
-        "B waited {waited:?} with a 6 s lock timeout"
+        waited < Duration::from_secs(16),
+        "B waited {waited:?} with a 12 s lock timeout"
     );
     let first = first.await.expect("join");
     assert!(
