@@ -377,12 +377,13 @@ mod tests {
     /// #650: CreateTable inserts its row before it creates the data table
     /// and then the index table, so a CreateTable that fails or stops in
     /// between leaves a CREATING row without them. Each case drops, after
-    /// CreateTable, the tables such a CreateTable did not create, and dates
-    /// the row's creation back. A control-plane round removes the row and
-    /// the tables it has once the row is 60 s old per CREATE TABLE its
-    /// CreateTable sends plus 60 s, so the table never becomes ACTIVE and its
-    /// name can be created again. A younger row stays CREATING: its
-    /// CreateTable may still be creating its tables.
+    /// CreateTable, the tables such a CreateTable did not create, or its
+    /// account's keyspace, and dates the row's creation back. A
+    /// control-plane round removes the row and the tables it has once the
+    /// row is 60 s old per CREATE TABLE its CreateTable sends plus 60 s, so
+    /// the table never becomes ACTIVE and its name can be created again. A
+    /// younger row stays CREATING: its CreateTable may still be creating its
+    /// tables.
     #[tokio::test]
     async fn a_round_removes_a_creating_table_whose_tables_were_not_created() {
         if crate::helpers::skip_without_cassandra() {
@@ -394,22 +395,32 @@ mod tests {
         use extenddb_storage::error::StorageError;
 
         // The case, whether it has a GSI (2 CREATE TABLE statements, else
-        // 1), whether its data table is dropped (its index table always is),
-        // its row's age in seconds, and whether the round removes it.
+        // 1), what it drops ("tables": all its tables; "index table"; or
+        // "keyspace": its account's keyspace), its row's age in seconds, and
+        // whether the round removes it.
         let cases = [
-            ("no_data_table", true, true, 181, true),
-            ("no_index_table", true, false, 181, true),
-            ("within_bound", true, false, 121, false),
-            ("no_gsi", false, true, 121, true),
-            ("no_gsi_within_bound", false, true, 61, false),
+            ("no_data_table", true, "tables", 181, true),
+            ("no_index_table", true, "index table", 181, true),
+            ("within_bound", true, "index table", 121, false),
+            ("no_gsi", false, "tables", 121, true),
+            ("no_gsi_within_bound", false, "tables", 61, false),
+            ("no_keyspace", true, "keyspace", 181, true),
         ];
         let isolated = crate::helpers::isolated_engine("cp_650").await;
         let engine = &isolated.engine;
         let account =
             crate::helpers::isolated_account(&isolated, table_input("seed", false, false)).await;
-        let account_id = account.key_info.account_id.as_str();
+        // An account whose keyspace the "keyspace" case drops. Its seed
+        // table loses its tables too, and is too young to be removed.
+        let gone =
+            crate::helpers::isolated_account(&isolated, table_input("gone", false, false)).await;
         let mut created_tables = Vec::new();
-        for (name, gsi, drop_data_table, age, removed) in cases {
+        for (name, gsi, dropped, age, removed) in cases {
+            let account_id = if dropped == "keyspace" {
+                gone.key_info.account_id.as_str()
+            } else {
+                account.key_info.account_id.as_str()
+            };
             let created = engine
                 .create_table(account_id, table_input(name, gsi, false))
                 .await
@@ -424,15 +435,22 @@ mod tests {
                     &index.index_id,
                 ));
             }
-            for table in &tables[usize::from(!drop_data_table)..] {
+            if dropped == "keyspace" {
                 engine
-                    .session()
-                    .query(format!(
-                        "DROP TABLE {}.{table}",
-                        engine.account_keyspace(account_id)
-                    ))
+                    .drop_keyspace(&engine.account_keyspace(account_id))
                     .await
-                    .expect("DROP TABLE");
+                    .expect("drop the account keyspace");
+            } else {
+                for table in &tables[usize::from(dropped == "index table")..] {
+                    engine
+                        .session()
+                        .query(format!(
+                            "DROP TABLE {}.{table}",
+                            engine.account_keyspace(account_id)
+                        ))
+                        .await
+                        .expect("DROP TABLE");
+                }
             }
             crate::backup_engine::apply(
                 engine,
@@ -449,7 +467,7 @@ mod tests {
                 ),
             )
             .await;
-            created_tables.push((name, gsi, removed, tables));
+            created_tables.push((name, gsi, dropped, removed, account_id, tables));
         }
         // Past the default delay of 0.25 s, so the rows are due.
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -466,7 +484,7 @@ mod tests {
         }
         expected.sort_unstable();
         assert_eq!(moved, expected);
-        for (name, gsi, removed, tables) in &created_tables {
+        for &(name, gsi, dropped, removed, account_id, ref tables) in &created_tables {
             let described = engine
                 .describe_table(
                     account_id,
@@ -493,10 +511,13 @@ mod tests {
                     "{name}: {table} is left"
                 );
             }
-            engine
-                .create_table(account_id, table_input(name, *gsi, false))
-                .await
-                .expect("CreateTable of the name again");
+            // An account without its keyspace cannot create a table.
+            if dropped != "keyspace" {
+                engine
+                    .create_table(account_id, table_input(name, gsi, false))
+                    .await
+                    .expect("CreateTable of the name again");
+            }
         }
     }
 }
