@@ -59,9 +59,10 @@ pub(super) fn ensure_single_attribute_keys(
 }
 
 /// The index `index` of the table `table_id`, or `None` when the table has no
-/// index of that name or the index is a GSI still backfilling. The service's
-/// answer to a PartiQL read of a backfilling index is not measured, so a
-/// statement naming one gets the answers for a missing index.
+/// index of that name or the index is a GSI still backfilling. A statement
+/// that names a backfilling index gets the answers for a missing index. A
+/// reviewer measured other answers on the service on 2026-11-27. The project
+/// has not reproduced them (see `docs/differences-from-dynamodb.md`).
 ///
 /// # Errors
 ///
