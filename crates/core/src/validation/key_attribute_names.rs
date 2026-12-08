@@ -18,7 +18,8 @@ pub const DUPLICATE_KEY_ATTRIBUTE: &str =
 /// attribute twice has more elements than the request has attribute
 /// definitions. Measured by a reviewer on 2026-12-08 for a table key schema,
 /// a GSI key schema and an `UpdateTable` index `Create`.
-pub const TOO_FEW_DEFINITIONS: &str = "Invalid KeySchema: Some index key attribute have no definition";
+pub const TOO_FEW_DEFINITIONS: &str =
+    "Invalid KeySchema: Some index key attribute have no definition";
 
 /// Whether a key schema names one attribute in two elements.
 ///
@@ -393,16 +394,12 @@ mod tests {
                 "KeySchema": [key("pk", "HASH"), key("sk", "RANGE")],
             });
             if !gsis.is_empty() {
-                body["GlobalSecondaryIndexes"] = gsis
-                    .iter()
-                    .map(|(n, k)| index_json(n, k.clone()))
-                    .collect();
+                body["GlobalSecondaryIndexes"] =
+                    gsis.iter().map(|(n, k)| index_json(n, k.clone())).collect();
             }
             if !lsis.is_empty() {
-                body["LocalSecondaryIndexes"] = lsis
-                    .iter()
-                    .map(|(n, k)| index_json(n, k.clone()))
-                    .collect();
+                body["LocalSecondaryIndexes"] =
+                    lsis.iter().map(|(n, k)| index_json(n, k.clone())).collect();
             }
             serde_json::from_value(body).unwrap()
         }
