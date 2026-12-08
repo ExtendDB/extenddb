@@ -30,16 +30,7 @@ impl CredentialStore for MockCredentialStore {
 pub(super) fn make_headers_with_auth(access_key: &str, token: Option<&str>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     // Use current time for the date to pass timestamp validation.
-    let now = time::OffsetDateTime::now_utc();
-    let date_str = format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        now.year(),
-        now.month() as u8,
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second(),
-    );
+    let date_str = sigv4::verify::basic_form(time::OffsetDateTime::now_utc());
     let date_short = &date_str[..8];
     // Signature is fake — these tests exercise error paths (expired token,
     // unknown key) that trigger before signature verification in

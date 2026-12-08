@@ -52,16 +52,8 @@ fn provider_without_credentials() -> BuiltinAuthProvider {
 /// date in the `Authorization` header to match.
 fn make_date_stale(headers: &mut HeaderMap) {
     let fresh = headers["x-amz-date"].to_str().unwrap().to_owned();
-    let stale = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
-    let stale_str = format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        stale.year(),
-        stale.month() as u8,
-        stale.day(),
-        stale.hour(),
-        stale.minute(),
-        stale.second(),
-    );
+    let stale_str =
+        sigv4::verify::basic_form(time::OffsetDateTime::now_utc() - time::Duration::hours(1));
     let auth = headers["authorization"]
         .to_str()
         .unwrap()
