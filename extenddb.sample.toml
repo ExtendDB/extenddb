@@ -20,9 +20,14 @@
 #   EXTENDDB__STORAGE__POSTGRES__CONNECTION_STRING="postgresql://..."
 #   EXTENDDB__AUTH__ENCRYPTION__KEY_FILE=/etc/extenddb/kek
 #   EXTENDDB__AUTH__ENCRYPTION__REQUIRE_LOCKED_MEMORY=true
-# Scalar keys accept this form. The list keys (import.paths, export.paths,
-# storage.cassandra.contact_points) and the numeric keys of [storage.sqlite]
-# and [storage.cassandra] are file only.
+#   EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"   (a list key takes one
+#   comma-delimited string)
+# Every key accepts this form, the numeric keys of the backend sections
+# included. A list key (import.paths, export.paths,
+# storage.cassandra.contact_points) takes one comma-delimited string. Items
+# are trimmed and empty items dropped, so an empty variable is an empty list.
+# An item that itself contains a comma can only be written as an array in
+# this file.
 # Precedence: environment variables, then this file, then the built-in
 # defaults. `extenddb serve --port` overrides server.port on top of all three.
 #
@@ -35,12 +40,11 @@
 
 # These keys sit at the top level and must appear before the first [section]
 # header of the file. A top-level key placed after a header lands inside that
-# section. Every section except [storage], [storage.cassandra] and the sections
-# of the other backends then refuses to start the server with "unknown field"
-# and the key named. [storage] reads only `backend` and the section of the
-# binary's own backend, and drops any other key without an error. A binary does
-# not read the sections of the other backends. [storage.cassandra] ignores a
-# key it does not know.
+# section. Every section except [storage] and the sections of the other
+# backends then refuses to start the server with "unknown field" and the key
+# named. [storage] reads only `backend` and the section of the binary's own
+# backend, and drops any other key without an error. A binary does not read
+# the sections of the other backends.
 
 # Path to the rendered documentation directory (HTML and PDF files) produced
 # by `python3 docs/build-docs.py`. When set, the web console serves the

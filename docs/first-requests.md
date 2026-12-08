@@ -65,7 +65,7 @@ aws dynamodb create-table \
     --billing-mode PAY_PER_REQUEST
 ```
 
-The table is created in the `CREATING` state and becomes `ACTIVE` after the control-plane delay (0.25 s by default; the service takes several seconds). Wait for it before writing:
+The table is created in the `CREATING` state. The server looks for tables past their control-plane delay (0.25 s by default) once a second, or every 0.25 s on MongoDB. The table becomes `ACTIVE` within about 1 s. The service takes several seconds. Wait for the table before writing:
 
 ```bash
 aws dynamodb wait table-exists --table-name MyTable
@@ -317,6 +317,8 @@ curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
 ```json
 {"components":{},"status":"healthy"}
 ```
+
+That is the body of a PostgreSQL build. A SQLite build has a default backup store, `backups/` beside its database file, and its body names that store: `{"components":{"backup_store":{"kind":"filesystem","status":"healthy"}},"status":"healthy"}`.
 
 For the development image the endpoint is `http://127.0.0.1:18080/health` with no certificate, and the body names its backup store: `{"components":{"backup_store":{"kind":"filesystem","status":"healthy"}},"status":"healthy"}`.
 
