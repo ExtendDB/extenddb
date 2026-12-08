@@ -526,9 +526,10 @@ def test_postgresql_refuses_nul_in_a_key_value(dynamodb_client):
 def test_postgresql_leaves_a_nul_index_key_out_of_the_backfill(dynamodb_client):
     """An item written before its GSI existed, whose key for the GSI holds NUL:
     the backfill leaves it out and indexes an item whose key does not hold
-    NUL, a later UpdateItem of another attribute gets NUL_IN_KEY, and a write
-    that sets the key without NUL adds the item to the index. The service
-    indexes the item and accepts the update."""
+    NUL, a later UpdateItem of another attribute gets NUL_IN_KEY, a
+    TransactWriteItems Update of it cancels with a ValidationError reason, and
+    a write that sets the key without NUL adds the item to the index. The
+    service indexes the item and accepts both updates."""
     from test_gsi_attribute_definitions import wait_for_gsi_active
 
     with scoped_table(dynamodb_client) as table:
@@ -563,6 +564,23 @@ def test_postgresql_leaves_a_nul_index_key_out_of_the_backfill(dynamodb_client):
                 ExpressionAttributeValues={":y": {"S": "y"}},
             )
         assert _error(exc) == (400, "ValidationException", NUL_IN_KEY)
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.transact_write_items(
+                TransactItems=[
+                    {
+                        "Update": {
+                            "TableName": table,
+                            "Key": key,
+                            "UpdateExpression": "SET y = :y",
+                            "ExpressionAttributeValues": {":y": {"S": "y"}},
+                        }
+                    }
+                ]
+            )
+        assert _error(exc)[:2] == (400, "TransactionCanceledException")
+        assert exc.value.response["CancellationReasons"] == [
+            {"Code": "ValidationError", "Message": NUL_IN_KEY}
+        ]
         dynamodb_client.update_item(
             TableName=table,
             Key=key,
