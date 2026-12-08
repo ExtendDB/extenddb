@@ -348,12 +348,15 @@ class TestCliLifecycle:
             env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
         )
         result = _run_extenddb("serve", "--port", "0", config=cli_env["config_path"], check=False)
-        started = re.search(r"server started \(pid (\d+), 127\.0\.0\.1:(\d+)\)", result.stdout)
-        assert result.returncode == 0 and started, result.stdout + result.stderr
-        pid, port = started.groups()
+        # The banner names the bound port before the fork, so the daemon is
+        # stopped on that port also when a check below fails.
+        port = re.search(r"starting on 127\.0\.0\.1:(\d+)", result.stdout).group(1)
         try:
+            started = re.search(r"server started \(pid (\d+), 127\.0\.0\.1:(\d+)\)", result.stdout)
+            assert result.returncode == 0 and started, result.stdout + result.stderr
+            pid = started.group(1)
             assert "has not answered /health" not in result.stderr, result.stderr
-            assert port != "0", result.stdout
+            assert started.group(2) == port != "0", result.stdout
             status = _run_extenddb("status", "--port", port, config=cli_env["config_path"])
             assert status.stdout == f"extenddb is running on port {port} (pid {pid})\n"
         finally:
