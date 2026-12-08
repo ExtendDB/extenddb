@@ -349,7 +349,13 @@ The database is one file plus its `-wal` and `-shm` files beside it. Stop the se
 extenddb stop --config extenddb.toml
 { extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
-sleep 90   # a 0.0.3 binary takes no lock and can run on after it closes its port (step 1)
+# The server can run on after it closes its port (step 1). 0.1.14 holds the lock;
+# 0.1.13 and earlier take none and leave no lock file, so wait 90 s for them.
+if [ -e /path/to/extenddb.sqlite.lock ]; then
+  flock -w 90 /path/to/extenddb.sqlite.lock true || { echo 'lock still held after 90 s' >&2; exit 1; }
+else
+  sleep 90
+fi
 mkdir pre-upgrade && cp -p /path/to/extenddb.sqlite* pre-upgrade/
 extenddb migrate --config extenddb.toml          # exit 3, prints the plan
 extenddb migrate --config extenddb.toml --yes
