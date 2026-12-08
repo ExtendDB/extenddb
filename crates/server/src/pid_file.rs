@@ -14,11 +14,12 @@
 //! takes the PID and the lock state from one descriptor, and [`hold`] writes a
 //! new file and renames it into place, so a reader sees either an old file no
 //! process holds or the server's file, complete and held. In a run directory
-//! the server cannot write, [`hold`] rewrites an existing file in place.
+//! the server cannot write, [`hold`] empties an existing file, locks it and
+//! writes the PID in place, so a reader that sees the lock never sees the old
+//! PID with it.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -82,7 +83,7 @@ pub fn hold(path: &Path) -> io::Result<Hold> {
             .create(true)
             .truncate(true)
             .open(&tmp)?;
-        try_lock(&file, libc::LOCK_EX)?;
+        file.try_lock()?;
         file.write_all(format!("{pid}\n").as_bytes())?;
         std::fs::rename(&tmp, path)?;
         Ok(file)
@@ -99,14 +100,15 @@ pub fn hold(path: &Path) -> io::Result<Hold> {
     }
 }
 
-/// Lock the existing file at `path` and replace its text with `pid`. A reader
-/// that read the old text can then remove the file this server holds, which
-/// the rename avoids, but only a process that can write the directory can
-/// remove a file in it.
+/// Empty the existing file at `path`, lock it and write `pid` to it. The old
+/// PID goes before the lock is taken: a reader that saw the lock with the old
+/// PID would signal that PID, which the system may have given to another
+/// process. A reader that read the old text can then remove the file this
+/// server holds, which the rename avoids, but only a process that can write
+/// the directory can remove a file in it.
 fn rewrite(path: &Path, pid: &str) -> io::Result<File> {
-    let mut file = OpenOptions::new().write(true).open(path)?;
-    try_lock(&file, libc::LOCK_EX)?;
-    file.set_len(0)?;
+    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    file.try_lock()?;
     file.write_all(format!("{pid}\n").as_bytes())?;
     Ok(file)
 }
@@ -119,18 +121,18 @@ fn rewrite(path: &Path, pid: &str) -> io::Result<File> {
 /// missing file is `NotFound`.
 pub fn read(path: &Path) -> io::Result<Contents> {
     let mut file = File::open(path)?;
-    let held = match try_lock(&file, libc::LOCK_SH) {
+    let held = match file.try_lock_shared() {
         Ok(()) => {
             // Free, so no server owns it. Release the shared lock at once. A
             // foreground server locks its new file before renaming it into
             // place, so it never meets this lock. `daemonize` opens the file
             // at its path and then locks it without waiting, so a daemon that
             // starts in the two calls this lock lasts fails to start.
-            unlock(&file)?;
+            file.unlock()?;
             false
         }
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
-        Err(e) => return Err(e),
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(e)) => return Err(e),
     };
     let mut text = String::new();
     file.read_to_string(&mut text)?;
@@ -164,33 +166,13 @@ pub fn remove_stale(path: &Path, contents: &Contents) -> io::Result<()> {
     }
 }
 
-fn try_lock(file: &File, operation: libc::c_int) -> io::Result<()> {
-    // SAFETY: `flock` reads only the descriptor, which `file` keeps open for
-    // the duration of the call.
-    if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn unlock(file: &File) -> io::Result<()> {
-    // SAFETY: as in `try_lock`.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
-    use super::{Hold, hold, read, remove_stale};
+    use super::{Hold, hold, read, remove_stale, rewrite};
 
     fn scratch(name: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
@@ -215,11 +197,7 @@ mod tests {
     fn locked_file(path: &PathBuf, text: &str) -> File {
         let file = File::create(path).unwrap();
         std::fs::write(path, text).unwrap();
-        // SAFETY: `file` keeps the descriptor open for the call.
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        file.try_lock().unwrap();
         file
     }
 
@@ -283,6 +261,23 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
         assert!(read(&path).unwrap().held);
         drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The in-place rewrite drops the old PID before it takes the lock, so no
+    /// reader sees the lock with the old PID. A lock held on another
+    /// descriptor stops the rewrite between the two steps, which shows their
+    /// order.
+    #[test]
+    fn the_rewrite_drops_the_old_pid_before_it_locks() {
+        let (dir, path) = scratch("rewrite-order");
+        let other = locked_file(&path, "1\n");
+        assert_eq!(
+            rewrite(&path, "2").unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        drop(other);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
