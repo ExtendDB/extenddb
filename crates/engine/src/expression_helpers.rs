@@ -11,8 +11,7 @@ use extenddb_core::expression::{
     UpdateAction, check_expression_size, check_expression_size_with, parse_condition_classified,
     parse_condition_from, parse_key_condition_from, parse_projection_from, parse_update_from,
     parse_update_sections, tokenize_for, tokenize_with_limit, validate_condition_semantics,
-    validate_no_reserved_words, validate_operator_count, validate_placeholders_and_operands,
-    validate_update_semantics,
+    validate_no_reserved_words, validate_operator_count, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -130,29 +129,6 @@ pub fn parse_condition_expr_with(
     tokenize_expression(expr, limits)
         .and_then(|tokens| parse_condition_from(&tokens, expr, limits.max_expression_depth))
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
-}
-
-/// Count the operators of a condition or filter that the semantic pass of
-/// [`parse_condition_checked`] passed, against
-/// `limits.max_expression_operators`. The count comes after the undefined
-/// reference and operand type checks of that pass, and before the unused
-/// placeholder check and the table lookup.
-///
-/// `TransactWriteItems` counts the same way on the service, but it does not
-/// call this check (measured 2026-11-19: a Put of 151, 200 or 300 `#v = :v`
-/// terms joined by OR answers 301, 399 or 599, a ConditionCheck of 151 terms
-/// answers 301, and a Put of 150 terms is evaluated).
-///
-/// # Errors
-///
-/// Returns `DynamoDbError::ValidationException` with the `Invalid <kind>:`
-/// prefix when the expression holds more operators than the cap.
-pub fn check_operator_count(
-    expr: &Expr,
-    kind: ExpressionKind,
-    limits: &LimitsConfig,
-) -> Result<(), DynamoDbError> {
-    validate_operator_count(expr, kind, limits.max_expression_operators)
 }
 
 /// Tokenize, reserved-word check, and parse an `UpdateExpression`, with the
@@ -322,11 +298,16 @@ pub fn resolve_condition(
     // The whole condition, syntax and semantics, is checked here before the
     // caller looks at any other expression, as the service does. The operator
     // count follows the semantic pass, before the unused placeholder check and
-    // the table lookup.
+    // the table lookup. TransactWriteItems has no count: it does not call this
+    // function, and the service counts it the same way (measured 2026-11-19).
     let condition = match condition_expression {
         Some(s) if !s.is_empty() => {
             let expr = parse_condition_checked(s, &maps, limits, false, ExpressionKind::Condition)?;
-            check_operator_count(&expr, ExpressionKind::Condition, limits)?;
+            validate_operator_count(
+                &expr,
+                ExpressionKind::Condition,
+                limits.max_expression_operators,
+            )?;
             Some(expr)
         }
         _ => None,
@@ -375,9 +356,8 @@ pub fn parse_projection_expr(
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax,
-/// reserved-word, or undefined-reference errors, and for an undefined
-/// placeholder or an operand type fault in a key condition over the operator
-/// cap.
+/// reserved-word, or undefined-reference errors, and for a fault of the
+/// semantic pass in a key condition over the operator cap.
 pub fn parse_key_condition_expr(
     expr: &str,
     maps: &ExpressionMaps,
@@ -403,9 +383,11 @@ pub fn parse_key_condition_expr(
         // one-condition-per-key check (measured 2026-10-25). A key condition
         // over the cap that also holds an undefined placeholder or an operand
         // of the wrong type answers that fault instead (measured 2026-11-20:
-        // `#x = :p AND` 150 terms answers the undefined `#x`). When the
-        // condition grammar refuses the text in another way, the key
-        // condition parser reports the error in its own words.
+        // `#x = :p AND` 150 terms answers the undefined `#x`). The semantic
+        // pass of a condition makes that check, so its function name and
+        // operand count faults come first too (not measured on a key
+        // condition). When the condition grammar refuses the text in another
+        // way, the key condition parser reports the error in its own words.
         match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
             Ok(condition) => {
                 if let Err(count) = validate_operator_count(
@@ -413,7 +395,7 @@ pub fn parse_key_condition_expr(
                     ExpressionKind::KeyCondition,
                     limits.max_expression_operators,
                 ) {
-                    validate_placeholders_and_operands(&condition, maps)?;
+                    validate_condition_semantics(&condition, maps, ExpressionKind::KeyCondition)?;
                     return Err(count);
                 }
             }

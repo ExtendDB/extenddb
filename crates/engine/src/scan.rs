@@ -170,7 +170,11 @@ pub async fn handle_scan(
     if filter_maps.is_none()
         && let Some(ref f) = filter
     {
-        crate::expression_helpers::check_operator_count(f, ExpressionKind::Filter, &ctx.limits)?;
+        extenddb_core::expression::validate_operator_count(
+            f,
+            ExpressionKind::Filter,
+            ctx.limits.max_expression_operators,
+        )?;
     }
 
     // Parse ProjectionExpression or desugar legacy AttributesToGet

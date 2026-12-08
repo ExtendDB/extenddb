@@ -15,7 +15,6 @@ mod evaluator;
 mod key_condition;
 mod key_condition_resolve;
 mod kind;
-mod operand_check;
 mod operator_count;
 mod parser;
 mod parser_common;
@@ -41,7 +40,6 @@ pub use key_condition::{
     parse_key_condition, parse_key_condition_from,
 };
 pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
-pub use operand_check::validate_placeholders_and_operands;
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
     ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,

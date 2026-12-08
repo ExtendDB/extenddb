@@ -131,10 +131,10 @@ pub async fn handle_query(
                     // placeholder check (measured 2026-10-25 and 2026-11-19).
                     // A legacy QueryFilter of 160 conditions is accepted
                     // (measured 2026-10-25), so it is not counted.
-                    crate::expression_helpers::check_operator_count(
+                    extenddb_core::expression::validate_operator_count(
                         &filter,
                         ExpressionKind::Filter,
-                        &ctx.limits,
+                        ctx.limits.max_expression_operators,
                     )?;
                     (Some(filter), None)
                 }
