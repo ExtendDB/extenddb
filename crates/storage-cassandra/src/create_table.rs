@@ -614,9 +614,14 @@ impl CassandraEngine {
             } else {
                 ("status_transition_at = ?", vec![Value::from(deadline)])
             };
+            // The tables exist, so CreateTable answers a failed write as a
+            // write that did not apply. The row is then due 60 s past its
+            // deadline at the latest.
             let applied = self
                 .update_creating_row(account_id, &input.table_name, &table_id, set, values)
-                .await?;
+                .await
+                .inspect_err(|e| tracing::warn!("CreateTable {}: {e}", input.table_name))
+                .unwrap_or(false);
             if !activate {
                 self.control_plane_notify.notify_one();
             }

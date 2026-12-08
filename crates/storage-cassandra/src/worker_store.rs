@@ -195,6 +195,11 @@ impl CassandraEngine {
         set: &str,
         mut values: Vec<cdrs_tokio::types::value::Value>,
     ) -> Result<bool, StorageError> {
+        if crate::test_hooks::creating_row_write_failed(account_id) {
+            return Err(StorageError::Internal(format!(
+                "test hook: the write to table {table_name} failed"
+            )));
+        }
         let update = format!(
             "UPDATE {}.tables SET {set} WHERE account_id = ? AND table_name = ? \
              IF table_status = 'CREATING' AND table_id = ?",

@@ -19,6 +19,8 @@
 //!   tables' DDL and its agreement wait, while its row is CREATING and not
 //!   yet due, so a test can run a control-plane round, or delete the table
 //!   and create it again, in that gap;
+//! * a failed write to a CREATING row of an account after the DDL, so a
+//!   test can see CreateTable answer for a table whose tables exist;
 //! * the heartbeat period of the jobs of one account, in place of
 //!   [`extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL`], so a test
 //!   can watch a short create or restore beat;
@@ -151,6 +153,7 @@ mod armed {
     pub(super) struct Hooks {
         pub(super) failed_control_plane_agreements: std::collections::HashSet<String>,
         pub(super) create_table_before_agreement: HashMap<String, Arc<Pause>>,
+        pub(super) failed_creating_row_writes: HashMap<String, usize>,
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
         pub(super) before_delete_claim: HashMap<String, Arc<Pause>>,
@@ -258,6 +261,31 @@ pub(crate) async fn create_table_before_agreement(account_id: &str) {
         pause.hold().await;
     }
     let _ = account_id;
+}
+
+/// Make the next `count` writes to a CREATING row of `account_id` after the
+/// DDL (`update_creating_row`) fail with an error, without running them.
+#[cfg(feature = "test-hooks")]
+pub fn fail_creating_row_writes(account_id: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .failed_creating_row_writes
+            .insert(account_id.to_owned(), count);
+    });
+}
+
+/// Whether a test armed a failure for the next write to a CREATING row of
+/// `account_id`; takes one of the armed failures.
+pub(crate) fn creating_row_write_failed(account_id: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| take_loss(&mut hooks.failed_creating_row_writes, account_id))
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        false
+    }
 }
 
 /// Make the jobs of `account_id` heartbeat every `interval` instead of

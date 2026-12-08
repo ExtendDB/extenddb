@@ -301,10 +301,11 @@ mod tests {
     /// wait, then a round after CreateTable answers. The row is inserted
     /// CREATING and due 60 s past its deadline. A case dates it back so the
     /// first round finds it due, gives the table a GSI whose index table
-    /// does not exist yet at that round, or fails CreateTable's agreement
-    /// wait. A round moves a due row only when its data table and index
-    /// tables exist. With a delay of 0, CreateTable answers the row's
-    /// status; with a delay, it answers CREATING, as DynamoDB does.
+    /// does not exist yet at that round, fails CreateTable's agreement wait,
+    /// or fails its write to the row after the DDL. A round moves a due row
+    /// only when its data table and index tables exist. With a delay of 0,
+    /// CreateTable answers the row's status; with a delay, it answers
+    /// CREATING, as DynamoDB does.
     #[cfg(feature = "test-hooks")]
     #[tokio::test]
     async fn create_table_and_a_round_during_it() {
@@ -313,7 +314,9 @@ mod tests {
         }
         use extenddb_core::types::TableStatus::{Active, Creating};
         use extenddb_storage::management_store::SettingsStore;
-        use extenddb_storage_cassandra::test_hooks::fail_control_plane_agreement;
+        use extenddb_storage_cassandra::test_hooks::{
+            fail_control_plane_agreement, fail_creating_row_writes,
+        };
 
         // What the test does while CreateTable is paused, the delay, whether
         // the first round moves the row, CreateTable's answer, and whether
@@ -324,6 +327,7 @@ mod tests {
             ("due", "0.25", true, Creating, false),
             ("due, with a GSI", "0.25", false, Creating, true),
             ("no agreement", "0", false, Creating, true),
+            ("write fails", "0.25", false, Creating, false),
         ];
         let (isolated, account_id) = engine_without_delay("cp_during").await;
         let engine = &isolated.engine;
@@ -378,6 +382,8 @@ mod tests {
             assert_eq!(status(&name).await, active(first), "{case}: during");
             if step == "no agreement" {
                 fail_control_plane_agreement(&isolated.config.keyspace_prefix);
+            } else if step == "write fails" {
+                fail_creating_row_writes(&account_id, 1);
             }
             pause.release();
             let created = created.await.expect("join").expect("CreateTable");
