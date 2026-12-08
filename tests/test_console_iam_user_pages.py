@@ -274,9 +274,9 @@ PAGES: dict[str, Callable[[World], str]] = {
     "missing-user": lambda w: f"/accounts/{w.account_id}/users/{w.missing_user}",
     "group": lambda w: f"/accounts/{w.account_id}/groups/{w.group}",
     "role": lambda w: f"/accounts/{w.account_id}/roles/{w.role}",
-    "new-user-form": lambda w: f"/accounts/{w.account_id}/users/new",
-    "new-group-form": lambda w: f"/accounts/{w.account_id}/groups/new",
-    "new-role-form": lambda w: f"/accounts/{w.account_id}/roles/new",
+    "new-user-form": lambda w: f"/accounts/{w.account_id}/new-user",
+    "new-group-form": lambda w: f"/accounts/{w.account_id}/new-group",
+    "new-role-form": lambda w: f"/accounts/{w.account_id}/new-role",
     "own-policy-form": lambda w: (
         f"/accounts/{w.account_id}/users/{w.viewer_name}/policies/new"),
     "owner-policy-form": lambda w: (
@@ -296,7 +296,7 @@ FORMS: dict[str, Callable[[World], tuple[str, dict[str, str]]]] = {
         "/accounts/new", {"account_id": "", "account_name": f"new-{w.account_name}"}),
     "delete-account": lambda w: (f"/accounts/{w.account_id}/delete", {}),
     "create-user": lambda w: (
-        f"/accounts/{w.account_id}/users/new", {"user_name": f"new-{w.peer}", "password": ""}),
+        f"/accounts/{w.account_id}/new-user", {"user_name": f"new-{w.peer}", "password": ""}),
     "delete-peer": lambda w: (f"/accounts/{w.account_id}/users/{w.peer}/delete", {}),
     "delete-self": lambda w: (
         f"/accounts/{w.account_id}/users/{w.viewer_name}/delete", {}),
@@ -305,7 +305,7 @@ FORMS: dict[str, Callable[[World], tuple[str, dict[str, str]]]] = {
     "delete-owner-key": lambda w: (
         f"/accounts/{w.account_id}/users/{w.owner}/access-keys/{w.owner_key}/delete", {}),
     "create-group": lambda w: (
-        f"/accounts/{w.account_id}/groups/new", {"group_name": f"new-{w.group}"}),
+        f"/accounts/{w.account_id}/new-group", {"group_name": f"new-{w.group}"}),
     "delete-group": lambda w: (f"/accounts/{w.account_id}/groups/{w.group}/delete", {}),
     "join-group": lambda w: (
         f"/accounts/{w.account_id}/groups/{w.group}/members/add",
@@ -313,7 +313,7 @@ FORMS: dict[str, Callable[[World], tuple[str, dict[str, str]]]] = {
     "remove-member": lambda w: (
         f"/accounts/{w.account_id}/groups/{w.group}/members/{w.owner}/remove", {}),
     "create-role": lambda w: (
-        f"/accounts/{w.account_id}/roles/new",
+        f"/accounts/{w.account_id}/new-role",
         {"role_name": f"new-{w.role}", "trust_policy": json.dumps(_trust_policy(w.account_id))}),
     "delete-role": lambda w: (f"/accounts/{w.account_id}/roles/{w.role}/delete", {}),
     "put-own-policy": lambda w: (

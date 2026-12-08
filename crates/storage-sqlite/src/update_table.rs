@@ -19,12 +19,12 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    StoredCapacity, answer_status, building_refuses, capacity_change_in_window, changes_capacity,
-    effective_attribute_definitions, enters_updating, warm_throughput_record_for_create,
-    warm_throughput_record_json,
+    StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
+    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
+    warm_throughput_record_for_create, warm_throughput_record_json,
 };
 
-use crate::sqlite_util::format_timestamp;
+use crate::sqlite_util::{format_timestamp, timestamp_epoch_seconds};
 use crate::store::SqliteEngine;
 
 /// Refuse a GSI Create, or a Delete of a GSI other than the one building, while
@@ -174,6 +174,11 @@ impl SqliteEngine {
             stored_table_class,
             stored_transition_at,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+        // A DELETING table has its own sentence on the service (measured
+        // 2026-10-24); every other non-ACTIVE status keeps the existing one.
+        if status == "DELETING" {
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
+        }
         if status != "ACTIVE" {
             return Err(StorageError::TableNotActive(input.table_name.clone()));
         }
@@ -257,20 +262,12 @@ impl SqliteEngine {
             }
         }
 
-        let cur: serde_json::Value = stored_throughput
+        // The description parses the same value. A value it cannot parse
+        // stops the request here, before any write.
+        let stored_throughput: Option<TableThroughputRecord> = stored_throughput
             .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        let cur_rcu = cur
-            .get("ReadCapacityUnits")
-            .or_else(|| cur.get("read_capacity_units"))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        let cur_wcu = cur
-            .get("WriteCapacityUnits")
-            .or_else(|| cur.get("write_capacity_units"))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
+            .map(|s| crate::table_helpers::parse_json(s, "provisioned_throughput"))
+            .transpose()?;
 
         // No-op rejection: same PROVISIONED throughput.
         if matches!(input.billing_mode, Some(BillingMode::Provisioned))
@@ -278,15 +275,22 @@ impl SqliteEngine {
         {
             let is_prov = stored_billing_mode.as_deref() == Some("PROVISIONED")
                 || stored_billing_mode.is_none();
-            if is_prov && cur_rcu == pt.read_capacity_units && cur_wcu == pt.write_capacity_units {
+            let cur = stored_throughput.unwrap_or_default();
+            if is_prov
+                && cur.read_capacity_units == pt.read_capacity_units
+                && cur.write_capacity_units == pt.write_capacity_units
+            {
                 return Err(StorageError::NoOpUpdate(format!(
                     "The provisioned throughput for the table will not change. \
                      The requested value equals the current value. \
-                     Current ReadCapacityUnits provisioned for the table: {cur_rcu}. \
+                     Current ReadCapacityUnits provisioned for the table: {}. \
                      Requested ReadCapacityUnits: {}. \
-                     Current WriteCapacityUnits provisioned for the table: {cur_wcu}. \
+                     Current WriteCapacityUnits provisioned for the table: {}. \
                      Requested WriteCapacityUnits: {}.",
-                    pt.read_capacity_units, pt.write_capacity_units
+                    cur.read_capacity_units,
+                    pt.read_capacity_units,
+                    cur.write_capacity_units,
+                    pt.write_capacity_units
                 )));
             }
         }
@@ -295,7 +299,8 @@ impl SqliteEngine {
         // same moment the first opens the window and the others are refused.
         let stored = StoredCapacity {
             pay_per_request: stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
-            units: (cur_rcu, cur_wcu),
+            units: stored_throughput
+                .map_or((0, 0), |r| (r.read_capacity_units, r.write_capacity_units)),
             table_class: stored_table_class.as_deref(),
         };
         let in_window = crate::table_helpers::parse_transition_at(stored_transition_at.as_deref())?
@@ -304,6 +309,19 @@ impl SqliteEngine {
             return Err(capacity_change_in_window(&input.table_name));
         }
         let opens_window = enters_updating(&input, &stored);
+
+        // The end of the UPDATING window this request opens, written to
+        // `status_transition_at` below.
+        let updating_until = if opens_window {
+            let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
+            (delay_secs > 0.0).then(|| {
+                format_timestamp(
+                    time::OffsetDateTime::now_utc() + time::Duration::seconds_f64(delay_secs),
+                )
+            })
+        } else {
+            None
+        };
 
         // The stream change is decided before any other column is written, so a
         // refused one writes nothing else. A disable of an already disabled
@@ -333,7 +351,14 @@ impl SqliteEngine {
             update_col(&mut tx, account_id, &input.table_name, "billing_mode", s).await?;
         }
         if let Some(pt) = &input.provisioned_throughput {
-            let j = serde_json::to_string(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
+            let record = TableThroughputRecord::for_update(
+                stored_throughput,
+                stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
+                pt,
+                updating_until.as_deref().map(timestamp_epoch_seconds),
+            );
+            let j = serde_json::to_string(&record)
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
             update_col(
                 &mut tx,
                 account_id,
@@ -736,21 +761,15 @@ impl SqliteEngine {
             ));
         }
 
-        if opens_window {
-            let delay_secs = Self::control_plane_delay_secs(&mut tx).await?;
-            if delay_secs > 0.0 {
-                let at = format_timestamp(
-                    time::OffsetDateTime::now_utc() + time::Duration::seconds_f64(delay_secs),
-                );
-                update_col(
-                    &mut tx,
-                    account_id,
-                    &input.table_name,
-                    "status_transition_at",
-                    &at,
-                )
-                .await?;
-            }
+        if let Some(at) = &updating_until {
+            update_col(
+                &mut tx,
+                account_id,
+                &input.table_name,
+                "status_transition_at",
+                at,
+            )
+            .await?;
         }
 
         tx.commit()

@@ -29,6 +29,11 @@ mod operations;
 mod password_hash_store;
 pub mod pushdown;
 mod restore_engine;
+#[cfg(test)]
+#[path = "../../config/src/sample_toml_support.rs"]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
 mod snapshot_engine;
 mod stream_at_timestamp;
 mod stream_engine;
@@ -275,10 +280,8 @@ pub fn backend() -> extenddb_storage::Backend {
             })
         },
         storage_config: |table| {
-            let config: MongoStorageConfig = table
-                .clone()
-                .try_into()
-                .map_err(|e: toml::de::Error| format!("Failed to parse mongodb config: {e}"))?;
+            let config: MongoStorageConfig =
+                extenddb_storage::config::parse_table(table, "mongodb")?;
             Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
         },
         operations: &operations::MongoOperationsEngine,

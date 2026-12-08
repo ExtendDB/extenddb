@@ -7,7 +7,6 @@
 //! dropped immediately; otherwise the table is marked DELETING with a scheduled
 //! transition that the control-plane worker completes.
 
-use extenddb_core::error::{ErrorMessageKey, error_message};
 use extenddb_core::types::{DeleteTableInput, TableDescription, TableStatus};
 use extenddb_storage::error::StorageError;
 
@@ -23,25 +22,37 @@ impl SqliteEngine {
     ) -> Result<TableDescription, StorageError> {
         Self::validate_account_id(account_id)?;
 
-        // A DELETING row is fetched too, so DeleteTable of a table that is
-        // already being deleted is refused as the service refuses it, not
-        // answered as a table that does not exist.
+        // The status lookup runs inside the write transaction, so two
+        // DeleteTable calls on one table are serialized: the second reads the
+        // row the first committed (DELETING, or gone) rather than the ACTIVE
+        // row both would otherwise read before either wrote. A DELETING row is
+        // fetched too, so DeleteTable of a table that is already being deleted
+        // is refused as the service refuses it, not answered as a table that
+        // does not exist.
+        let _writer = self.write_lock.lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+
         let row: Option<TableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TABLE_COLUMNS} FROM tables WHERE account_id = ? AND table_name = ? \
              AND table_status IN ('ACTIVE', 'CREATING', 'DELETING')"
         )))
         .bind(account_id)
         .bind(&input.table_name)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if row.table_status == "DELETING" {
             // Already scheduled for removal by the control-plane worker:
-            // nothing to change. The service's refusal and message (measured
-            // 2026-11-30).
-            return Err(deleting_refusal(&row.table_name));
+            // nothing to change. The service answers a DeleteTable of a table
+            // that is already being deleted as a table still in use (measured
+            // 2026-10-25, 2026-10-30 and 2026-11-30).
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
         if row.deletion_protection_enabled {
             return Err(StorageError::DeletionProtected(row.table_arn.clone()));
@@ -58,7 +69,7 @@ impl SqliteEngine {
                  AND table_status = 'CREATING' AND status_transition_at IS NULL)",
             )
             .bind(&row.table_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
             if restoring {
@@ -74,14 +85,14 @@ impl SqliteEngine {
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
         )))
         .bind(&row.table_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let delay_secs: f64 = sqlx::query_scalar::<_, String>(
             "SELECT value FROM settings WHERE key = 'control_plane_delay_seconds'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?
         .and_then(|v| v.parse::<f64>().ok())
@@ -92,12 +103,6 @@ impl SqliteEngine {
         let table_arn = row.table_arn.clone();
 
         if delay_secs < 1.0 {
-            let _writer = self.write_lock.lock().await;
-            let mut tx = self
-                .pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
             // A vector index with `backfilling` set is an UpdateTable build in
             // flight (the with-table path never sets the column), and the
             // service refuses to delete the table underneath one; the refusal
@@ -107,7 +112,6 @@ impl SqliteEngine {
             // on the write lock is still caught: the check and the cascade
             // delete are atomic against a concurrent UpdateTable.
             Self::refuse_if_index_build_in_flight(&mut tx, &row.table_id).await?;
-            Self::refuse_if_deleting_or_gone(&mut tx, &row.table_id, &row.table_name).await?;
             sqlx::query("DELETE FROM tags WHERE resource_arn = ?")
                 .bind(&table_arn)
                 .execute(&mut *tx)
@@ -138,18 +142,11 @@ impl SqliteEngine {
             let transition = format_timestamp(
                 time::OffsetDateTime::now_utc() + time::Duration::seconds_f64(delay_secs),
             );
-            let _writer = self.write_lock.lock().await;
-            let mut tx = self
-                .pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
             // Same in-flight-build refusal as the immediate branch, and inside
             // the transaction that flips the table to DELETING for the same
             // reason: without it, a build committing between an earlier check
             // and this flip would have its table deleted underneath it.
             Self::refuse_if_index_build_in_flight(&mut tx, &row.table_id).await?;
-            Self::refuse_if_deleting_or_gone(&mut tx, &row.table_id, &row.table_name).await?;
             sqlx::query(
                 "UPDATE tables SET table_status = 'DELETING', status_transition_at = ? \
                  WHERE account_id = ? AND table_name = ?",
@@ -175,30 +172,6 @@ impl SqliteEngine {
             table_status: TableStatus::Deleting,
             ..desc
         })
-    }
-
-    /// Re-read the table's status under the write lock. The status read before
-    /// the lock is stale once another DeleteTable has run in between, so
-    /// without this every concurrent DeleteTable would pass the DELETING
-    /// refusal and answer 200, where the service and PostgreSQL (`FOR UPDATE`)
-    /// let exactly one through. A row another call already removed is gone, not
-    /// in use. Must be called inside a `BEGIN IMMEDIATE` transaction.
-    async fn refuse_if_deleting_or_gone(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        table_id: &str,
-        table_name: &str,
-    ) -> Result<(), StorageError> {
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT table_status FROM tables WHERE table_id = ?")
-                .bind(table_id)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-        match status.as_deref() {
-            None => Err(StorageError::TableNotFound(table_name.to_owned())),
-            Some("DELETING") => Err(deleting_refusal(table_name)),
-            Some(_) => Ok(()),
-        }
     }
 
     /// Refuse the operation while any UpdateTable-created vector index build is
@@ -232,19 +205,11 @@ impl SqliteEngine {
     }
 }
 
-/// The service's refusal of DeleteTable on a DELETING table (measured
-/// 2026-11-30).
-fn deleting_refusal(table_name: &str) -> StorageError {
-    StorageError::IndexesInUse(error_message(
-        ErrorMessageKey::TableBeingDeleted,
-        &[table_name],
-    ))
-}
-
 #[cfg(test)]
 mod tests {
-    use extenddb_core::types::DeleteTableInput;
-    use extenddb_storage::TableEngine;
+    use extenddb_core::types::{DeleteTableInput, TimeToLiveStatus, UpdateTableInput};
+    use extenddb_storage::error::StorageError;
+    use extenddb_storage::{MetadataEngine, TableEngine};
     use serde_json::json;
 
     use crate::SqliteEngine;
@@ -289,8 +254,167 @@ mod tests {
         engine
     }
 
-    /// `CONCURRENT` DeleteTables on `t` at once; every one reads the table
-    /// before the first takes the write lock.
+    /// An engine with one ACTIVE table `t`, whose catalog row is then set to
+    /// DELETING directly: the window a slow data drop would hold open.
+    async fn engine_with_deleting_table() -> SqliteEngine {
+        let engine = engine_with_table("0").await;
+        sqlx::query("UPDATE tables SET table_status = 'DELETING' WHERE table_name = 't'")
+            .execute(&engine.pool)
+            .await
+            .expect("mark DELETING");
+        engine
+    }
+
+    /// A second DeleteTable during the window reports the table as being
+    /// deleted, not as absent, and leaves the row in place.
+    #[tokio::test]
+    async fn a_second_delete_table_during_the_window_is_table_being_deleted() {
+        let engine = engine_with_deleting_table().await;
+        let err = engine
+            .delete_table(
+                ACCOUNT,
+                DeleteTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+            .await
+            .expect_err("DeleteTable on a DELETING table");
+        assert!(
+            matches!(&err, StorageError::TableBeingDeleted(name) if name == "t"),
+            "expected TableBeingDeleted(\"t\"), got {err:?}"
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT table_status FROM tables WHERE table_name = 't'")
+                .fetch_one(&engine.pool)
+                .await
+                .expect("row still present");
+        assert_eq!(status, "DELETING");
+    }
+
+    /// UpdateTable during the window reports the table as being deleted,
+    /// not with the sentence for the other non-ACTIVE statuses.
+    #[tokio::test]
+    async fn update_table_during_the_window_is_table_being_deleted() {
+        let engine = engine_with_deleting_table().await;
+        let update: UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "DeletionProtectionEnabled": true
+        }))
+        .expect("update");
+        let err = engine
+            .update_table(ACCOUNT, update)
+            .await
+            .expect_err("UpdateTable on a DELETING table");
+        assert!(
+            matches!(&err, StorageError::TableBeingDeleted(name) if name == "t"),
+            "expected TableBeingDeleted(\"t\"), got {err:?}"
+        );
+    }
+
+    /// A CREATING table keeps the existing answer: the new sentence is for
+    /// DELETING only.
+    #[tokio::test]
+    async fn update_table_on_a_creating_table_keeps_table_not_active() {
+        let engine = engine_with_deleting_table().await;
+        sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = 't'")
+            .execute(&engine.pool)
+            .await
+            .expect("mark CREATING");
+        let update: UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "DeletionProtectionEnabled": true
+        }))
+        .expect("update");
+        let err = engine
+            .update_table(ACCOUNT, update)
+            .await
+            .expect_err("UpdateTable on a CREATING table");
+        assert!(
+            matches!(&err, StorageError::TableNotActive(name) if name == "t"),
+            "expected TableNotActive(\"t\"), got {err:?}"
+        );
+    }
+
+    /// UpdateTimeToLive by the status of `t`'s catalog row, each row on a fresh
+    /// engine. DELETING is admitted beside ACTIVE in both directions, the way
+    /// the service runs its ordinary TTL rules in the window (measured
+    /// 2026-10-25), and the write leaves the status alone. A CREATING table
+    /// keeps `TableNotActive` and a missing one `TableNotFound`, ExtendDB's
+    /// current answers: the service answers `ResourceNotFoundException` for a
+    /// CREATING table (measured 2026-11-20).
+    #[tokio::test]
+    async fn update_ttl_by_table_status() {
+        // (status of `t`, table named, the calls' `enabled` in order, the TTL
+        // description after them or the last call's error)
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static [bool],
+            Result<(TimeToLiveStatus, Option<&'static str>), &'static str>,
+        );
+        let rows: [Row; 4] = [
+            (
+                "DELETING",
+                "t",
+                &[true],
+                Ok((TimeToLiveStatus::Enabled, Some("ttl"))),
+            ),
+            (
+                "DELETING",
+                "t",
+                &[true, false],
+                Ok((TimeToLiveStatus::Disabled, None)),
+            ),
+            ("CREATING", "t", &[true], Err("TableNotActive(\"t\")")),
+            (
+                "DELETING",
+                "absent",
+                &[true],
+                Err("TableNotFound(\"absent\")"),
+            ),
+        ];
+        for (status, table, calls, expected) in rows {
+            let row = format!("{status} {table} {calls:?}");
+            let engine = engine_with_deleting_table().await;
+            sqlx::query("UPDATE tables SET table_status = ? WHERE table_name = 't'")
+                .bind(status)
+                .execute(&engine.pool)
+                .await
+                .expect("set the status");
+            let (last, earlier) = calls.split_last().expect("one call at least");
+            for &enabled in earlier {
+                engine
+                    .update_ttl(ACCOUNT, table, "ttl", enabled)
+                    .await
+                    .unwrap_or_else(|e| panic!("{row}: an earlier call failed: {e:?}"));
+            }
+            let result = engine.update_ttl(ACCOUNT, table, "ttl", *last).await;
+            match expected {
+                Ok(described) => {
+                    result.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                    let desc = engine
+                        .describe_ttl(ACCOUNT, table)
+                        .await
+                        .expect("the TTL description");
+                    assert_eq!(
+                        (desc.time_to_live_status, desc.attribute_name.as_deref()),
+                        described,
+                        "{row}"
+                    );
+                }
+                Err(error) => assert_eq!(format!("{:?}", result.expect_err(&row)), error, "{row}"),
+            }
+            let after: String =
+                sqlx::query_scalar("SELECT table_status FROM tables WHERE table_name = 't'")
+                    .fetch_one(&engine.pool)
+                    .await
+                    .expect("row still present");
+            assert_eq!(after, status, "{row}: the write must not change the status");
+        }
+    }
+
+    /// `CONCURRENT` DeleteTables on `t` at once; each takes the write lock
+    /// before it reads the table.
     async fn delete_concurrently(
         engine: &SqliteEngine,
     ) -> Vec<Result<extenddb_core::types::TableDescription, extenddb_storage::error::StorageError>>
@@ -317,8 +441,7 @@ mod tests {
         assert_eq!(ok, 1, "{} of {CONCURRENT} succeeded", ok);
         for r in results.iter().filter_map(|r| r.as_ref().err()) {
             assert!(
-                matches!(r, extenddb_storage::error::StorageError::IndexesInUse(m)
-                    if m.contains("Table is being deleted")),
+                matches!(r, StorageError::TableBeingDeleted(name) if name == "t"),
                 "{r:?}"
             );
         }

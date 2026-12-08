@@ -18,9 +18,10 @@ use extenddb_core::types::{
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    StoredCapacity, answer_status, capacity_change_in_window, changes_capacity,
-    effective_attribute_definitions, enters_updating, index_arn, merge_attribute_definitions,
-    reported_status, sk_info, stream_arn, table_arn,
+    StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
+    changes_capacity, effective_attribute_definitions, enters_updating, index_arn,
+    merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
+    table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -164,7 +165,12 @@ impl MongoEngine {
         let deletion_protection = input.deletion_protection_enabled.unwrap_or(false);
 
         let now = time::OffsetDateTime::now_utc();
-        let creation_epoch = now.unix_timestamp() as f64;
+        // Keep the sub-second part. bson::DateTime stores milliseconds, and
+        // the transaction ConsumedCapacity order sorts tables by this value,
+        // so whole seconds make two tables created in the same second tie and
+        // fall back to name order, which the service does not do.
+        let creation_millis = now.unix_timestamp() * 1000 + i64::from(now.millisecond());
+        let creation_epoch = creation_millis as f64 / 1000.0;
 
         // Build the table metadata document
         let key_schema_bson =
@@ -257,7 +263,7 @@ impl MongoEngine {
             "stream_specification": stream_bson.unwrap_or(bson::Bson::Null),
             "table_status": table_status,
             "status_transition_at": status_transition_at,
-            "creation_date_time": bson::DateTime::from_millis((creation_epoch * 1000.0) as i64),
+            "creation_date_time": bson::DateTime::from_millis(creation_millis),
             "table_size_bytes": 0_i64,
             "item_count": 0_i64,
             "table_arn": &table_arn_val,
@@ -697,6 +703,14 @@ impl MongoEngine {
             .describe_table_impl(account_id, &input.table_name)
             .await?;
 
+        // The document stays, marked DELETING, while the collections drop
+        // below. A second DeleteTable in that window is refused the way the
+        // service refuses it (measured 2026-10-24), before the deletion
+        // protection check, as the SQL backends order it.
+        if desc.table_status == TableStatus::Deleting {
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
+        }
+
         // Check deletion protection
         if desc.deletion_protection_enabled {
             return Err(StorageError::DeletionProtected(input.table_name.clone()));
@@ -713,31 +727,84 @@ impl MongoEngine {
             )));
         }
 
-        // Mark as DELETING. Matched by table_id too: if another DeleteTable
-        // removed the table read above and a CreateTable reused the name, this
-        // call must not mark (and so strand) the new table. The table it read
-        // is already gone, so it answers as the concurrent deletes do.
+        // Mark as DELETING, conditioned on the document still being the one
+        // described above and not yet DELETING. Two concurrent DeleteTable
+        // calls both read the ACTIVE document; only one update matches. The
+        // table id in the filter keeps a stalled call from marking a table
+        // created into the same name after this one was gone. The mark also
+        // sets the time from which the control plane finishes the delete if
+        // this call stops before it does (`worker_store.rs`).
         let tables_coll = self.catalog_db.collection::<Document>("tables");
         let marked = tables_coll
             .update_one(
                 doc! {
                     "_id": { "account_id": account_id, "table_name": &input.table_name },
                     "table_id": &desc.table_id,
+                    "table_status": { "$ne": "DELETING" },
                 },
-                doc! { "$set": { "table_status": "DELETING" } },
+                doc! { "$set": {
+                    "table_status": "DELETING",
+                    "status_transition_at": crate::worker_store::delete_finish_due(),
+                } },
             )
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         if marked.matched_count == 0 {
-            return Ok(TableDescription {
-                table_status: TableStatus::Deleting,
-                ..desc
-            });
+            // The document this call read is now DELETING or already removed,
+            // and only a concurrent DeleteTable does either: this call lost the
+            // race. The service answers the second of two concurrent calls on
+            // an ACTIVE table with the DELETING sentence (measured 2026-10-25,
+            // five rounds of five), whether or not the first has finished by
+            // the time the second looks again.
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
 
+        // The rest of the delete runs in a task of its own, which the request
+        // awaits. A client that gives up on the call (a read timeout, a closed
+        // connection) drops the request future, and dropping it detaches the
+        // task rather than cancelling it, so a delete stalled behind a lock
+        // still finishes once the lock is released. A step that fails, or a
+        // process that dies, leaves the document DELETING for the control
+        // plane to finish.
+        let engine = self.clone();
+        let (account, name) = (account_id.to_owned(), input.table_name.clone());
+        let (table_id, table_arn) = (desc.table_id.clone(), desc.table_arn.clone());
+        tokio::spawn(async move {
+            engine
+                .finish_table_delete(&account, &name, &table_id, &table_arn)
+                .await
+        })
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))??;
+
+        Ok(TableDescription {
+            table_status: TableStatus::Deleting,
+            ..desc
+        })
+    }
+
+    /// The steps of a `DeleteTable` after its document is marked `DELETING`:
+    /// drop the data and index collections, remove the stream state, then
+    /// remove the document and the tags together. `DeleteTable` runs them in
+    /// the request, and the control plane runs them for a document a
+    /// `DeleteTable` left `DELETING` (`worker_store.rs`). Two runs of one
+    /// delete can overlap: the request's task, still waiting on a drop when
+    /// the mark's due time passes, and a control-plane pass. Each step is
+    /// idempotent and keyed by the table id, except the tags, which are keyed
+    /// by the ARN and go only with this table id's `DELETING` document. A
+    /// second run, alongside the first or after a table was created into the
+    /// same name, removes what is left of this table and nothing of the new
+    /// one.
+    pub(crate) async fn finish_table_delete(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+        table_arn: &str,
+    ) -> Result<(), StorageError> {
         // Drop the data collection
-        let coll_name = data_collection_name(&desc.table_id);
-        self.drop_collection_if_exists(&coll_name).await?;
+        self.drop_collection_if_exists(&data_collection_name(table_id))
+            .await?;
 
         // The table is already DELETING, so data-plane readers are rejected;
         // unlike individual index deletion, physical cleanup can safely occur
@@ -746,108 +813,74 @@ impl MongoEngine {
         // metadata. The index documents are stored separately from the table
         // document, so dropping the base collection alone does not remove
         // `_ddb_<index_id>` collections.
-        self.drop_index_collections_for_table(&desc.table_id)
-            .await?;
+        self.drop_index_collections_for_table(table_id).await?;
 
-        self.gsi_cache_invalidate(&desc.table_id);
+        self.gsi_cache_invalidate(table_id);
 
         // Delete stream_shards, stream_records, and their sequence counters
         // for this table. Prevents a table recreated with the same name
         // (which will get a fresh table_id) from inheriting the deleted
         // table's stream history. RFC-0003 §8.2 (table-name reuse).
-        self.cleanup_stream_state_for_table(&desc.table_id).await?;
+        self.cleanup_stream_state_for_table(table_id).await?;
 
-        // Tags are keyed by the table ARN rather than table_id, so a table
-        // recreated with the same name would inherit any left behind. They
-        // go in one transaction with the table metadata, so authorization's
-        // `aws:ResourceTag` reads still see them while the table reads
-        // DELETING (#604). ListTagsOfResource is unaffected: its existence
-        // check refuses a table that is not ACTIVE. Nothing on MongoDB
-        // finishes a DeleteTable that stops before this step: the document,
-        // the tags and any collection not yet dropped stay until a client
-        // sends DeleteTable again, and until then a CreateTable into the
-        // name hits the document's `_id` and answers ResourceInUseException.
-        self.delete_tags_and_table_doc(
-            account_id,
-            &input.table_name,
-            &desc.table_id,
-            &desc.table_arn,
-        )
-        .await?;
-
-        Ok(TableDescription {
-            table_status: TableStatus::Deleting,
-            ..desc
-        })
+        // Remove the document and the tags in one transaction, so no tag
+        // outlives the document, and remove the tags only when this call
+        // removed this table id's DELETING document: tags are keyed by the
+        // ARN, which a table created into the same name shares. Until then
+        // authorization's `aws:ResourceTag` reads see the tags while the table
+        // reads DELETING (#604); ListTagsOfResource is unaffected, since its
+        // existence check refuses a table that is not ACTIVE. A write
+        // conflict aborts the transaction with nothing removed. The writer it
+        // met is another run of these steps, claiming or removing the
+        // document, so the document is left to that run, or to the control
+        // plane if it stays DELETING.
+        match self
+            .remove_deleting_document(account_id, table_name, table_id, table_arn)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if crate::data_engine::is_transient_write_conflict(&e) => Ok(()),
+            Err(e) => Err(StorageError::Internal(e.to_string())),
+        }
     }
 
-    /// DeleteTable's last step: the table's tags and its catalog document,
-    /// removed in one session transaction. A transaction that lost a write
-    /// conflict is re-run. The document is matched by this table's id and
-    /// DELETING status, not by name alone: a re-run that lands after another
-    /// DeleteTable finished and a CreateTable reused the name must not delete
-    /// the new table or its tags, which share the ARN. When no document
-    /// matches, another DeleteTable already removed it and its tags.
-    async fn delete_tags_and_table_doc(
+    /// The last step of [`Self::finish_table_delete`]: in one transaction,
+    /// delete this table id's `DELETING` document and, only when that
+    /// removed it, the tags of `table_arn`.
+    async fn remove_deleting_document(
         &self,
         account_id: &str,
         table_name: &str,
         table_id: &str,
         table_arn: &str,
-    ) -> Result<(), StorageError> {
-        use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
-        let internal = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
-        let tags = self.catalog_db.collection::<Document>("tags");
-        let tables = self.catalog_db.collection::<Document>("tables");
-        let mut session = self.client.start_session().await.map_err(internal)?;
-        let tx_options = self.write_transaction_options();
-        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
-            session
-                .start_transaction()
-                .with_options(tx_options.clone())
-                .await
-                .map_err(internal)?;
-            let body: Result<bool, TxErr> = async {
-                let removed = tables
-                    .delete_one(doc! {
-                        "_id": { "account_id": account_id, "table_name": table_name },
-                        "table_id": table_id,
-                        "table_status": "DELETING",
-                    })
-                    .session(&mut session)
-                    .await?;
-                if removed.deleted_count == 0 {
-                    return Ok(false);
-                }
-                tags.delete_many(doc! { "resource_arn": table_arn })
-                    .session(&mut session)
-                    .await?;
-                Ok(true)
-            }
-            .await;
-            match body {
-                Ok(false) => {
-                    let _ = session.abort_transaction().await;
-                    return Ok(());
-                }
-                Ok(true) => match self.commit_write_transaction(&mut session, None).await? {
-                    CommitOutcome::Committed => return Ok(()),
-                    CommitOutcome::RerunBody(_) => backoff_sleep(attempt).await,
-                },
-                Err(TxErr::Transient(_)) => {
-                    let _ = session.abort_transaction().await;
-                    backoff_sleep(attempt).await;
-                }
-                Err(TxErr::Fatal(e)) => {
-                    let _ = session.abort_transaction().await;
-                    return Err(e);
-                }
-            }
+    ) -> mongodb::error::Result<()> {
+        let mut session = self.client.start_session().await?;
+        session
+            .start_transaction()
+            .with_options(
+                mongodb::options::TransactionOptions::builder()
+                    .write_concern(crate::majority_write_concern(self.client.write_concern()))
+                    .build(),
+            )
+            .await?;
+        let removed = self
+            .catalog_db
+            .collection::<Document>("tables")
+            .delete_one(doc! {
+                "_id": { "account_id": account_id, "table_name": table_name },
+                "table_id": table_id,
+                "table_status": "DELETING",
+            })
+            .session(&mut session)
+            .await?;
+        if removed.deleted_count == 1 {
+            self.catalog_db
+                .collection::<Document>("tags")
+                .delete_many(doc! { "resource_arn": table_arn })
+                .session(&mut session)
+                .await?;
         }
-        Err(StorageError::Internal(format!(
-            "DeleteTable of {table_name} did not commit after {TRANSIENT_RETRY_ATTEMPTS} \
-             conflicting attempts"
-        )))
+        session.commit_transaction().await
     }
 
     pub(crate) async fn describe_table_impl(
@@ -1024,8 +1057,30 @@ impl MongoEngine {
             }
         }
 
+        // The end of the UPDATING window this request opens, written to
+        // `status_transition_at` below.
+        let updating_until = if opens_window {
+            let delay_secs = self.control_plane_delay_seconds().await;
+            (delay_secs > 0.0).then(|| {
+                bson::DateTime::from_millis(
+                    bson::DateTime::now().timestamp_millis() + (delay_secs * 1000.0) as i64,
+                )
+            })
+        } else {
+            None
+        };
+
         if let Some(pt) = &input.provisioned_throughput {
-            let pt_bson = bson::to_bson(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
+            let record = TableThroughputRecord::for_update(
+                table_doc
+                    .get("provisioned_throughput")
+                    .and_then(|b| bson::from_bson(b.clone()).ok()),
+                table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
+                pt,
+                updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+            );
+            let pt_bson =
+                bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);
         }
 
@@ -1075,12 +1130,8 @@ impl MongoEngine {
             }
         }
 
-        if opens_window {
-            let delay_secs = self.control_plane_delay_seconds().await;
-            if delay_secs > 0.0 {
-                let at = bson::DateTime::now().timestamp_millis() + (delay_secs * 1000.0) as i64;
-                update_doc.insert("status_transition_at", bson::DateTime::from_millis(at));
-            }
+        if let Some(at) = updating_until {
+            update_doc.insert("status_transition_at", at);
         }
 
         if !update_doc.is_empty() {
@@ -1397,9 +1448,11 @@ impl MongoEngine {
     }
 
     /// The table's catalog document. `TableNotFound` when no catalog document
-    /// matches `filter`, `TableNotActive` when one does but its
-    /// `table_status` is not `ACTIVE`. UpdateTable's guard; also used after a
-    /// conditional write matched nothing to report which of the two happened.
+    /// matches `filter`, `TableBeingDeleted` when one does and its
+    /// `table_status` is `DELETING`, `TableNotActive` when it is any other
+    /// status but `ACTIVE`. UpdateTable's guard; also used after a
+    /// conditional write matched nothing to report which of the three
+    /// happened.
     async fn require_active_table(
         &self,
         tables_coll: &mongodb::Collection<Document>,
@@ -1411,10 +1464,11 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
-        if table_doc.get_str("table_status").unwrap_or("ACTIVE") != "ACTIVE" {
-            return Err(StorageError::TableNotActive(table_name.to_owned()));
+        match table_doc.get_str("table_status").unwrap_or("ACTIVE") {
+            "ACTIVE" => Ok(table_doc),
+            "DELETING" => Err(StorageError::TableBeingDeleted(table_name.to_owned())),
+            _ => Err(StorageError::TableNotActive(table_name.to_owned())),
         }
-        Ok(table_doc)
     }
 
     pub(crate) async fn table_key_info_impl(
@@ -1533,6 +1587,10 @@ impl MongoEngine {
         let global_secondary_indexes = grouped.gsis;
         let local_secondary_indexes = grouped.lsis;
         let has_lsi = !local_secondary_indexes.is_empty();
+        let creation_date_time = table_doc
+            .get_datetime("creation_date_time")
+            .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+            .unwrap_or(0.0);
 
         let key_info = TableKeyInfo {
             table_name,
@@ -1545,6 +1603,7 @@ impl MongoEngine {
             global_secondary_indexes,
             local_secondary_indexes,
             stream_specification,
+            creation_date_time,
             // Fields for features this backend does not implement, vector
             // indexes today, take their defaults. Adding one to TableKeyInfo
             // then does not break this build.
@@ -1722,31 +1781,10 @@ impl MongoEngine {
             _ => BillingMode::Provisioned,
         };
 
-        let pt_desc = doc
-            .get("provisioned_throughput")
-            .and_then(|b| {
-                if b.as_null().is_some() {
-                    None
-                } else {
-                    bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(b.clone()).ok()
-                }
-            })
-            .map_or(
-                ProvisionedThroughputDescription {
-                    read_capacity_units: 0,
-                    write_capacity_units: 0,
-                    number_of_decreases_today: 0,
-                    last_increase_date_time: None,
-                    last_decrease_date_time: None,
-                },
-                |pt| ProvisionedThroughputDescription {
-                    read_capacity_units: pt.read_capacity_units,
-                    write_capacity_units: pt.write_capacity_units,
-                    number_of_decreases_today: 0,
-                    last_increase_date_time: None,
-                    last_decrease_date_time: None,
-                },
-            );
+        let pt_desc = table_throughput_description(
+            doc.get("provisioned_throughput")
+                .and_then(|b| bson::from_bson(b.clone()).ok()),
+        );
 
         let billing_summary = if billing_mode == BillingMode::PayPerRequest {
             Some(BillingModeSummary {
@@ -2144,6 +2182,10 @@ fn active_table_filter(filter: &Document) -> Document {
     active.insert("table_status", "ACTIVE");
     active
 }
+
+#[cfg(test)]
+#[path = "deleting_window_tests.rs"]
+mod deleting_window_tests;
 
 #[cfg(test)]
 mod tests {
