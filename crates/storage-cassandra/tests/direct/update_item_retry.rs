@@ -126,10 +126,11 @@ async fn table_fixture(
     (isolated, account)
 }
 
-/// `ADD n :one` on the item `hot`, returning the item it wrote.
+/// `ADD n :one` on the item `hot` at `key`, returning the item it wrote.
 async fn update_hot(
     isolated: &IsolatedEngine,
     account: &IsolatedAccount,
+    key: &Item,
 ) -> Result<(Option<Item>, Option<Item>), StorageError> {
     let actions = vec![UpdateAction::Add {
         path: vec![PathElement::Attribute("n".to_string())],
@@ -142,7 +143,7 @@ async fn update_hot(
         .engine
         .update_item(
             &account.key_info,
-            &key(),
+            key,
             &actions,
             false,
             true,
@@ -180,7 +181,7 @@ async fn lost_version_checks_sleep_in_the_shared_window() {
     test_hooks::record_update_item_sleeps(&account_id);
     test_hooks::lose_update_item_writes(&account_id, usize::MAX);
 
-    let result = update_hot(&isolated, &account).await;
+    let result = update_hot(&isolated, &account, &key()).await;
 
     test_hooks::clear_update_item_losses(&account_id);
     let windows = test_hooks::take_update_item_sleeps(&account_id);
@@ -198,7 +199,7 @@ async fn lost_ttl_claims_sleep_in_the_shared_window() {
     test_hooks::record_update_item_sleeps(&account_id);
     test_hooks::lose_update_item_claims(&account_id, usize::MAX);
 
-    let result = update_hot(&isolated, &account).await;
+    let result = update_hot(&isolated, &account, &key()).await;
 
     test_hooks::clear_update_item_losses(&account_id);
     let windows = test_hooks::take_update_item_sleeps(&account_id);
@@ -227,7 +228,7 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
         .expect("claim the item");
     test_hooks::record_update_item_sleeps(&account_id);
 
-    let result = update_hot(&isolated, &account).await;
+    let result = update_hot(&isolated, &account, &key()).await;
 
     let windows = test_hooks::take_update_item_sleeps(&account_id);
     assert_gave_up_after_the_windows(result, &windows);
@@ -257,13 +258,12 @@ async fn a_claim_taken_after_an_update_on_a_ttl_table_is_seen_by_the_next_claim(
     let (isolated, account) = fixture("uir4", true).await;
     let engine = &isolated.engine;
     let key_info = &account.key_info;
-    test_hooks::lead_update_item_timestamps(
-        &key_info.account_id,
-        std::time::Duration::from_millis(50),
-    );
+    test_hooks::lead_update_item_timestamps(&key_info.account_id, 50_000);
 
     for round in 0..50 {
-        let (_, written) = update_hot(&isolated, &account).await.expect("update_item");
+        let (_, written) = update_hot(&isolated, &account, &key())
+            .await
+            .expect("update_item");
         let image = written.expect("the written item");
         let first = engine
             .acquire_ttl_mutation_claim(key_info, &key(), Some(&image))
@@ -290,165 +290,337 @@ async fn a_claim_taken_after_an_update_on_a_ttl_table_is_seen_by_the_next_claim(
     test_hooks::clear_update_item_losses(&key_info.account_id);
 }
 
+/// What writes the item before the delete.
+#[derive(Clone, Copy, Debug)]
+enum Writer {
+    PutItem,
+    UpdateItem,
+    TransactWriteItems,
+}
+
+/// A TransactWriteItems Put of `item`.
+fn transaction_put<'a>(
+    key_info: &'a extenddb_core::types::TableKeyInfo,
+    item: &'a Item,
+    maps: &'a ExpressionMaps,
+) -> [TransactWriteOp<'a>; 1] {
+    [TransactWriteOp::Put {
+        key_info,
+        item,
+        condition: None,
+        maps,
+        return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+        stream: None,
+    }]
+}
+
+/// The `DeleteClaim` table, with the sort key `sk` when `sort_key` is set,
+/// and the key of the item `hot` (sort key `s`) on it.
+fn delete_table(sort_key: bool) -> (CreateTableInput, Item) {
+    let mut input = table_input("DeleteClaim");
+    let mut key = key();
+    if sort_key {
+        input.key_schema.push(KeySchemaElement {
+            attribute_name: "sk".to_string(),
+            key_type: KeyType::Range,
+        });
+        input.attribute_definitions.push(AttributeDefinition {
+            attribute_name: "sk".to_string(),
+            attribute_type: ScalarAttributeType::S,
+        });
+        key.insert("sk".to_string(), AttributeValue::S("s".to_string()));
+    }
+    (input, key)
+}
+
+/// One `#[tokio::test]` per row of a data table, named by the row, so a
+/// failing row hides no other.
+macro_rules! cases {
+    ($run:path { $($name:ident($($arg:expr),+);)* }) => {$(
+        #[tokio::test]
+        async fn $name() {
+            $run($($arg),+).await;
+        }
+    )*};
+}
+
 /// After a DeleteItem on a TTL table, with the application clock 50 ms ahead
-/// of the Cassandra coordinator's, the next claim on the key is seen by the
-/// claim after it and the key holds no row, and a TransactWriteItems Put of
-/// the key is stored (#1585).
+/// of the Cassandra coordinator's or 50 ms behind it, the next claim on the
+/// key is seen by the claim after it and the key holds no row, and a
+/// TransactWriteItems Put of the key is stored (#1585).
 ///
 /// The claimed delete used to remove the row with a tombstone at the pinned
 /// application clock. It covered the claim columns, so a claim whose Paxos
-/// ballot fell at or below it applied but stayed hidden. Cell deletes at that
-/// clock still hid the item a transaction committed right after the delete:
-/// the transaction answered success and the item was not there. The delete
-/// now removes each cell at its own write time, and the transaction cases
-/// write the item with an UpdateItem that the hook also leads, so its cells
-/// are ahead of the coordinator's clock until the delete waits that out.
-/// Each table shape also runs with items that TransactWriteItems wrote, whose
-/// row marker cell deletes leave. On a table with a sort key the hook leads
-/// the delete's `partition_max_delete_timestamp` and not the transaction's
-/// own timestamp, so the transaction is refused there on every build; a host
-/// whose clock leads leads both.
-#[tokio::test]
-async fn a_delete_on_a_ttl_table_hides_no_later_claim_or_transaction() {
-    #[derive(Clone, Copy, Debug)]
-    enum Writer {
-        PutItem,
-        UpdateItem,
-        TransactWriteItems,
-    }
-    fn put<'a>(
-        key_info: &'a extenddb_core::types::TableKeyInfo,
-        item: &'a Item,
-        maps: &'a ExpressionMaps,
-    ) -> [TransactWriteOp<'a>; 1] {
-        [TransactWriteOp::Put {
-            key_info,
-            item,
-            condition: None,
-            maps,
-            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
-            stream: None,
-        }]
-    }
+/// ballot fell at or below it applied but stayed hidden. The delete now
+/// leaves the claim columns to the release and removes the item's cells at
+/// the later of their write time and the pinned time. With a leading clock
+/// that time is ahead of the coordinator's, and a transaction committed
+/// right after the release stayed hidden until the delete waited that out.
+/// With a trailing clock the pinned time is below the item's cells, which a
+/// delete at the pinned time alone left in place. Each table shape also runs
+/// with items that TransactWriteItems wrote, whose row marker cell deletes
+/// leave. The hook leads or lags the delete, the UpdateItem and the
+/// transaction's start time, as a host whose clock is off would, and not
+/// PutItem.
+async fn delete_then_claims_or_transaction(
+    tag: &str,
+    sort_key: bool,
+    writer: Writer,
+    then_transaction: bool,
+    lead_micros: i64,
+) {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    // (the table has a sort key, what writes the item, a TransactWriteItems
-    // Put follows the delete instead of two claims)
-    let cases = [
-        (false, Writer::PutItem, false),
-        (false, Writer::TransactWriteItems, false),
-        (true, Writer::PutItem, false),
-        (true, Writer::TransactWriteItems, false),
-        (false, Writer::PutItem, true),
-        (false, Writer::UpdateItem, true),
-    ];
-    for (case, (sort_key, writer, then_transaction)) in cases.into_iter().enumerate() {
-        let mut input = table_input("DeleteClaim");
-        let mut key = key();
-        if sort_key {
-            input.key_schema.push(KeySchemaElement {
-                attribute_name: "sk".to_string(),
-                key_type: KeyType::Range,
-            });
-            input.attribute_definitions.push(AttributeDefinition {
-                attribute_name: "sk".to_string(),
-                attribute_type: ScalarAttributeType::S,
-            });
-            key.insert("sk".to_string(), AttributeValue::S("s".to_string()));
+    let (input, key) = delete_table(sort_key);
+    let (isolated, account) = table_fixture(tag, input, true).await;
+    let engine = &isolated.engine;
+    let key_info = &account.key_info;
+    let row_query = format!(
+        "SELECT pk FROM {}.items_{} WHERE pk = 'hot'{}",
+        account.keyspace,
+        key_info.table_id.replace('-', "_"),
+        if sort_key { " AND sk_s = 's'" } else { "" }
+    );
+    let maps = ExpressionMaps::default();
+    test_hooks::lead_update_item_timestamps(&key_info.account_id, lead_micros);
+
+    for round in 0..20 {
+        let label = format!(
+            "sort key {sort_key}, written by {writer:?}, then a transaction \
+             {then_transaction}, lead {lead_micros} us, round {round}"
+        );
+        // A PutItem, which the hook does not lead, written within the lead
+        // of the last round's delete would land below its tombstones, so
+        // each round starts after the lead.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        match writer {
+            Writer::PutItem => engine
+                .put_item(key_info, key.clone(), false, None, &maps, None)
+                .await
+                .map(drop),
+            Writer::UpdateItem => update_hot(&isolated, &account, &key).await.map(drop),
+            Writer::TransactWriteItems => engine
+                .transact_write_items(&transaction_put(key_info, &key, &maps), None)
+                .await
+                .map(drop),
         }
-        let (isolated, account) = table_fixture(&format!("uir5{case}"), input, true).await;
-        let engine = &isolated.engine;
-        let key_info = &account.key_info;
-        let row_query = format!(
-            "SELECT pk FROM {}.items_{} WHERE pk = 'hot'{}",
-            account.keyspace,
-            key_info.table_id.replace('-', "_"),
-            if sort_key { " AND sk_s = 's'" } else { "" }
-        );
-        let maps = ExpressionMaps::default();
-        test_hooks::lead_update_item_timestamps(
-            &key_info.account_id,
-            std::time::Duration::from_millis(50),
-        );
+        .unwrap_or_else(|e| panic!("{label}: the write: {e:?}"));
+        let deleted = engine
+            .delete_item(key_info, &key, true, None, &maps, None)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: DeleteItem: {e:?}"));
+        assert!(deleted.is_some(), "{label}: the delete removed no item");
 
-        for round in 0..20 {
-            let label = format!(
-                "sort key {sort_key}, written by {writer:?}, then a transaction \
-                 {then_transaction}, round {round}"
-            );
-            // A transaction's PREPARE refuses a timestamp at or below the
-            // static partition_max_delete_timestamp, which the last round's
-            // led delete wrote, so each round starts after the lead.
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-            match writer {
-                Writer::PutItem => engine
-                    .put_item(key_info, key.clone(), false, None, &maps, None)
-                    .await
-                    .map(drop),
-                Writer::UpdateItem => update_hot(&isolated, &account).await.map(drop),
-                Writer::TransactWriteItems => engine
-                    .transact_write_items(&put(key_info, &key, &maps), None)
-                    .await
-                    .map(drop),
-            }
-            .unwrap_or_else(|e| panic!("{label}: the write: {e:?}"));
-            let deleted = engine
-                .delete_item(key_info, &key, true, None, &maps, None)
-                .await
-                .unwrap_or_else(|e| panic!("{label}: DeleteItem: {e:?}"));
-            assert!(deleted.is_some(), "{label}: the delete removed no item");
-
-            if then_transaction {
-                let mut item = key.clone();
-                item.insert("v".to_string(), AttributeValue::S(round.to_string()));
-                engine
-                    .transact_write_items(&put(key_info, &item, &maps), None)
-                    .await
-                    .unwrap_or_else(|e| panic!("{label}: TransactWriteItems Put: {e:?}"));
-                let stored = engine
-                    .get_item(key_info, &key)
-                    .await
-                    .unwrap_or_else(|e| panic!("{label}: GetItem: {e:?}"));
-                assert_eq!(
-                    stored,
-                    Some(item),
-                    "{label}: the item a transaction stored right after the delete"
-                );
-                continue;
-            }
-            let first = engine
-                .acquire_ttl_mutation_claim(key_info, &key, None)
-                .await
-                .unwrap_or_else(|e| panic!("{label}: the first claim after the delete: {e:?}"));
-            let second = engine
-                .acquire_ttl_mutation_claim(key_info, &key, None)
-                .await;
-            let held = matches!(second, Err(StorageError::TransactionConflict(_)));
+        if then_transaction {
+            let mut item = key.clone();
+            item.insert("v".to_string(), AttributeValue::S(round.to_string()));
             engine
-                .release_ttl_mutation_claim(key_info, &key, first)
-                .await;
-            if let Ok(claim) = second {
-                engine
-                    .release_ttl_mutation_claim(key_info, &key, claim)
-                    .await;
-            }
-            assert!(
-                held,
-                "{label}: a second claim applied on the key a delete had just removed, \
-                 so the first claim was hidden"
-            );
-            let rows = engine
-                .session_arc()
-                .query(row_query.as_str())
+                .transact_write_items(&transaction_put(key_info, &item, &maps), None)
                 .await
-                .expect("read the base row")
-                .response_body()
-                .expect("the response body")
-                .into_rows()
-                .unwrap_or_default();
-            assert!(rows.is_empty(), "{label}: the delete left a row on the key");
+                .unwrap_or_else(|e| panic!("{label}: TransactWriteItems Put: {e:?}"));
+            let stored = engine
+                .get_item(key_info, &key)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: GetItem: {e:?}"));
+            assert_eq!(
+                stored,
+                Some(item),
+                "{label}: the item a transaction stored right after the delete"
+            );
+            continue;
         }
-        test_hooks::clear_update_item_losses(&key_info.account_id);
+        let first = engine
+            .acquire_ttl_mutation_claim(key_info, &key, None)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: the first claim after the delete: {e:?}"));
+        let second = engine
+            .acquire_ttl_mutation_claim(key_info, &key, None)
+            .await;
+        let held = matches!(second, Err(StorageError::TransactionConflict(_)));
+        engine
+            .release_ttl_mutation_claim(key_info, &key, first)
+            .await;
+        if let Ok(claim) = second {
+            engine
+                .release_ttl_mutation_claim(key_info, &key, claim)
+                .await;
+        }
+        assert!(
+            held,
+            "{label}: a second claim applied on the key a delete had just removed, \
+             so the first claim was hidden"
+        );
+        let rows = engine
+            .session_arc()
+            .query(row_query.as_str())
+            .await
+            .expect("read the base row")
+            .response_body()
+            .expect("the response body")
+            .into_rows()
+            .unwrap_or_default();
+        assert!(rows.is_empty(), "{label}: the delete left a row on the key");
     }
+    test_hooks::clear_update_item_losses(&key_info.account_id);
+}
+
+mod a_delete_on_a_ttl_table_hides_no_later_claim_or_transaction {
+    use super::Writer::{PutItem, TransactWriteItems, UpdateItem};
+
+    // (tag, the table has a sort key, what writes the item, a
+    // TransactWriteItems Put follows the delete instead of two claims, the
+    // hook's lead in microseconds)
+    cases!(super::delete_then_claims_or_transaction {
+        no_sort_key_put_then_claims("uir50", false, PutItem, false, 50_000);
+        no_sort_key_transaction_then_claims("uir51", false, TransactWriteItems, false, 50_000);
+        sort_key_put_then_claims("uir52", true, PutItem, false, 50_000);
+        sort_key_transaction_then_claims("uir53", true, TransactWriteItems, false, 50_000);
+        no_sort_key_put_then_transaction("uir54", false, PutItem, true, 50_000);
+        no_sort_key_update_then_transaction("uir55", false, UpdateItem, true, 50_000);
+        sort_key_put_then_transaction("uir56", true, PutItem, true, 50_000);
+        no_sort_key_clock_behind_put_then_claims("uir57", false, PutItem, false, -50_000);
+        sort_key_clock_behind_put_then_claims("uir58", true, PutItem, false, -50_000);
+    });
+}
+
+/// A claimed write on a TTL table that stalls past its claim, against a
+/// DeleteItem of the same key (#1585). The test takes the stalled request's
+/// claim away, as its expiry would, and runs the other request in the gap.
+/// A put that resumes after the delete writes at the time it pinned before
+/// the delete claimed, so the delete's tombstones must cover it. A delete
+/// that resumes after a put finds its claim gone and starts over from a
+/// fresh read, so it answers the put's item. The key holds no item after
+/// both.
+async fn a_write_that_stalls_past_its_claim_meets_a_delete(
+    tag: &str,
+    sort_key: bool,
+    delete_stalls: bool,
+) {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (input, key) = delete_table(sort_key);
+    let (isolated, account) = table_fixture(tag, input, true).await;
+    let engine = &isolated.engine;
+    let key_info = &account.key_info;
+    let maps = ExpressionMaps::default();
+    let label = format!("sort key {sort_key}, the delete stalls {delete_stalls}");
+    let version = |v: &str| {
+        let mut item = key.clone();
+        item.insert("v".to_string(), AttributeValue::S(v.to_string()));
+        item
+    };
+    let (old, new) = (version("0"), version("1"));
+    engine
+        .put_item(key_info, old.clone(), false, None, &maps, None)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: the first PutItem: {e:?}"));
+    // A Paxos write, as the expiry of the claim leaves the row to the next
+    // claim.
+    let expire = format!(
+        "UPDATE {}.items_{} SET prepared_txn_id = null, prepared_txn_timestamp = null \
+         WHERE pk = 'hot'{} IF EXISTS",
+        account.keyspace,
+        key_info.table_id.replace('-', "_"),
+        if sort_key { " AND sk_s = 's'" } else { "" }
+    );
+
+    let pause = test_hooks::pause_after_ttl_claim(&key_info.account_id);
+    let put = engine.put_item(key_info, new.clone(), false, None, &maps, None);
+    let delete = engine.delete_item(key_info, &key, true, None, &maps, None);
+    let (stalled, other) = if delete_stalls {
+        (delete, put)
+    } else {
+        (put, delete)
+    };
+    let (stalled, other) = tokio::join!(stalled, async {
+        pause.reached().await;
+        engine
+            .session_arc()
+            .query(expire.as_str())
+            .await
+            .expect("take the claim away");
+        let other = other.await;
+        pause.release();
+        other
+    });
+    let (put, deleted) = if delete_stalls {
+        (other, stalled)
+    } else {
+        (stalled, other)
+    };
+
+    put.unwrap_or_else(|e| panic!("{label}: PutItem: {e:?}"));
+    let deleted = deleted.unwrap_or_else(|e| panic!("{label}: DeleteItem: {e:?}"));
+    assert_eq!(
+        deleted,
+        Some(if delete_stalls { new } else { old }),
+        "{label}: the item the delete answered"
+    );
+    let stored = engine
+        .get_item(key_info, &key)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: GetItem: {e:?}"));
+    assert_eq!(stored, None, "{label}: the item after both requests");
+}
+
+mod a_write_that_stalls_past_its_claim_meets_a_delete {
+    // (tag, the table has a sort key, the delete stalls instead of the put)
+    cases!(super::a_write_that_stalls_past_its_claim_meets_a_delete {
+        no_sort_key_put_stalls("uir60", false, false);
+        sort_key_put_stalls("uir61", true, false);
+        no_sort_key_delete_stalls("uir62", false, true);
+        sort_key_delete_stalls("uir63", true, true);
+    });
+}
+
+/// A DeleteItem on a TTL table whose caller gives up while the delete waits
+/// out its tombstones still releases its claim (#1632). The hook leads the
+/// UpdateItem that writes the item and the delete 200 ms, so the delete waits
+/// about 200 ms after its batch, and the caller gives up after 100 ms; 300 ms
+/// later a claim on the key must apply.
+async fn a_delete_whose_caller_gives_up_releases_its_claim(tag: &str, sort_key: bool) {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (input, key) = delete_table(sort_key);
+    let (isolated, account) = table_fixture(tag, input, true).await;
+    let engine = &isolated.engine;
+    let key_info = &account.key_info;
+    let maps = ExpressionMaps::default();
+    test_hooks::lead_update_item_timestamps(&key_info.account_id, 200_000);
+
+    for round in 0..5 {
+        let label = format!("sort key {sort_key}, round {round}");
+        update_hot(&isolated, &account, &key)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: UpdateItem: {e:?}"));
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            engine.delete_item(key_info, &key, false, None, &maps, None),
+        )
+        .await;
+        assert!(
+            answered.is_err(),
+            "{label}: the delete answered within 100 ms"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let claim = engine
+            .acquire_ttl_mutation_claim(key_info, &key, None)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: the key is held after the caller gave up: {e:?}"));
+        engine
+            .release_ttl_mutation_claim(key_info, &key, claim)
+            .await;
+    }
+    test_hooks::clear_update_item_losses(&key_info.account_id);
+}
+
+mod a_delete_whose_caller_gives_up_releases_its_claim {
+    // (tag, the table has a sort key)
+    cases!(super::a_delete_whose_caller_gives_up_releases_its_claim {
+        no_sort_key("uir70", false);
+        sort_key("uir71", true);
+    });
 }

@@ -476,6 +476,7 @@ impl CassandraEngine {
         let mut batch = batch();
         if let Some(timestamp) = mutation_timestamp {
             batch = batch.with_timestamp(timestamp);
+            crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
         }
         let index_stamp = mutation_timestamp.is_none().then_some(next_version);
 

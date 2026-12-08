@@ -438,7 +438,8 @@ impl CassandraEngine {
 
         // Generate unique transaction ID
         let txn_id = Uuid::new_v4();
-        let started_at = crate::cassandra_util::now_millis();
+        let started_at = crate::cassandra_util::now_millis()
+            + crate::test_hooks::update_item_timestamp_lead_micros(first_account) / 1_000;
 
         // Build initial ledger ops (pk/sk known; item_data for UPDATE filled in after PREPARE)
         let mut ledger_ops = Self::initial_ledger_ops(ops)?;

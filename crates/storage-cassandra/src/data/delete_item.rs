@@ -84,16 +84,17 @@ pub(crate) fn concurrent_owner_error(ttl_enabled: bool) -> StorageError {
     }])
 }
 
-/// The write times of a claimed delete's base row, in microseconds
-/// (`claimed_row_times`).
+/// The times, in microseconds, at which a claimed delete removes the cells of
+/// its base row (`claimed_row_times`).
 ///
-/// The delete removes each cell at its own write time and leaves the claim
-/// columns to the conditional release, so its tombstones cover the cells it
-/// read and no cell a later writer stores (#1585). A tombstone at the pinned
-/// request time would cover the claim columns and a later Paxos write below
-/// it when this host's clock leads the coordinator's.
+/// The delete leaves the claim columns to the conditional release, so its
+/// tombstones cover no claim a later writer takes (#1585). A put or update
+/// that stalled past its claim writes at the time it pinned before this
+/// request claimed, so the item's cells go no lower than this request's
+/// pinned time, and that write stays deleted.
 struct ClaimedRowTimes {
-    /// The later write time of `item_data` and `version`.
+    /// The latest of the write times of `item_data` and `version` and the
+    /// request's pinned time; none when the row holds neither cell.
     item: Option<i64>,
     /// The write time of `created_to_prepare`. Only transactions write it, at
     /// their Paxos ballot, so it is below this request's claim. A row that a
@@ -102,7 +103,7 @@ struct ClaimedRowTimes {
     /// The write time of `partition_max_delete_timestamp` on a table without
     /// a sort key, where it is a column of the row.
     partition_delete: Option<i64>,
-    /// The write time of this request's claim: the coordinator's clock.
+    /// The write time of this request's claim: the claim's Paxos ballot.
     claim: Option<i64>,
 }
 
@@ -132,17 +133,30 @@ impl ClaimedRowTimes {
         batch
     }
 
-    /// Hold the claim until the coordinator's clock has passed the item's
-    /// write time, at most `AHEAD_WARNING_MICROS`. A write stamped by a host
-    /// clock ahead of the coordinator's, or in the same millisecond as this
-    /// claim, is above the claim's ballot. Without the wait, a Paxos write
-    /// after the release could land below the tombstone and stay hidden.
-    async fn wait_for_coordinator(&self) {
+    /// Hold the claim until the coordinator's clock has passed the time the
+    /// item's cells are deleted at, counted from `pinned_at`, the instant the
+    /// request pinned its time after the claim answered, and at most
+    /// `AHEAD_WARNING_MICROS`. That time is at or above the claim's ballot
+    /// when this host's clock leads the coordinator's, or when it falls in the
+    /// millisecond of the ballot. Without the wait, a Paxos write after the
+    /// release could land below the tombstone and stay hidden.
+    async fn wait_for_coordinator(&self, pinned_at: tokio::time::Instant) {
         if let (Some(item), Some(claim)) = (self.item, self.claim)
             && item >= claim
         {
-            let wait = (item - claim + 1_000).min(super::version::AHEAD_WARNING_MICROS);
-            tokio::time::sleep(std::time::Duration::from_micros(wait.unsigned_abs())).await;
+            let wait = item - claim + 1_000;
+            if wait > super::version::AHEAD_WARNING_MICROS {
+                tracing::warn!(
+                    ahead_micros = wait,
+                    "a claimed delete's tombstones are more than 1 s ahead of its claim's ballot; \
+                     it releases the claim after 1 s, and a transaction that follows can stay hidden"
+                );
+            }
+            let wait = wait.min(super::version::AHEAD_WARNING_MICROS);
+            tokio::time::sleep_until(
+                pinned_at + std::time::Duration::from_micros(wait.unsigned_abs()),
+            )
+            .await;
         }
     }
 }
@@ -446,6 +460,8 @@ impl CassandraEngine {
             };
             let mutation_timestamp = chrono::Utc::now().timestamp_micros()
                 + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id);
+            let pinned_at = tokio::time::Instant::now();
+            crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
 
             // Delete the item (with index updates if needed).
             let delete_cql =
@@ -502,9 +518,10 @@ impl CassandraEngine {
                     sk_to_value(&sk),
                 ]);
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch stays at the pinned mutation
-                // timestamp for the same reason as the claimed write path; the
-                // queue entries carry the version-domain stamp for the worker.
+                // took the fence above). The batch carries the pinned mutation
+                // timestamp, as the claimed write path's does, and the base
+                // row's deletes carry their own (`ClaimedRowTimes`); the queue
+                // entries carry the version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -521,6 +538,7 @@ impl CassandraEngine {
                         &pk_text,
                         Some((&sk, sk_col)),
                         ttl_claim,
+                        mutation_timestamp,
                     )
                     .await
                 {
@@ -609,14 +627,8 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                let written = self.session.run_batch(built).await;
-                // A batch that timed out can still land, so it waits too.
-                times.wait_for_coordinator().await;
-                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                    .await;
-                if let Err(error) = written {
-                    return Err(StorageError::Internal(format!("Batch execution: {error}")));
-                }
+                self.commit_claimed_delete(built, times, pinned_at, key_info, key, ttl_claim)
+                    .await?;
 
                 if async_enqueued > 0 {
                     self.gsi_queue.notify_workers();
@@ -748,12 +760,15 @@ impl CassandraEngine {
                 return Ok(if return_old { Some(old_item) } else { None });
             };
             // Pinned here, immediately after the claim and before any further
-            // await. The base row's tombstones carry the write times of the
-            // cells they remove, read while the claim is still held
-            // (`claimed_row_times`); a request suspended past its claim
-            // lifetime finds it gone there and starts over from a fresh read.
+            // await. The item's tombstones go no lower than this time, which is
+            // above the pinned time of a request whose claim lapsed before this
+            // one; the write times are read while the claim is still held
+            // (`claimed_row_times`), and a request suspended past its own claim
+            // finds it gone there and starts over from a fresh read.
             let mutation_timestamp = chrono::Utc::now().timestamp_micros()
                 + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id);
+            let pinned_at = tokio::time::Instant::now();
+            crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
 
             // Delete the item (with index updates if needed).
             let delete_cql = format!("DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
@@ -807,9 +822,10 @@ impl CassandraEngine {
                     cdrs_tokio::types::value::Value::from(pk_text.as_str()),
                 ]);
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch stays at the pinned mutation
-                // timestamp for the same reason as the claimed write path; the
-                // queue entries carry the version-domain stamp for the worker.
+                // took the fence above). The batch carries the pinned mutation
+                // timestamp, as the claimed write path's does, and the base
+                // row's deletes carry their own (`ClaimedRowTimes`); the queue
+                // entries carry the version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -822,7 +838,14 @@ impl CassandraEngine {
                 // Read after the partition_max_delete_timestamp write, which is a
                 // column of this row on a table without a sort key.
                 let times = match self
-                    .claimed_row_times(&data_keyspace, &ddb_table, &pk_text, None, ttl_claim)
+                    .claimed_row_times(
+                        &data_keyspace,
+                        &ddb_table,
+                        &pk_text,
+                        None,
+                        ttl_claim,
+                        mutation_timestamp,
+                    )
                     .await
                 {
                     Ok(times) => times,
@@ -910,14 +933,8 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                let written = self.session.run_batch(built).await;
-                // A batch that timed out can still land, so it waits too.
-                times.wait_for_coordinator().await;
-                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                    .await;
-                if let Err(error) = written {
-                    return Err(StorageError::Internal(format!("Batch execution: {error}")));
-                }
+                self.commit_claimed_delete(built, times, pinned_at, key_info, key, ttl_claim)
+                    .await?;
 
                 if async_enqueued > 0 {
                     self.gsi_queue.notify_workers();
@@ -1462,9 +1479,10 @@ impl CassandraEngine {
     }
 
     /// The write times of the base row's cells, read while the delete holds
-    /// `claim`, so no other writer changes them before its batch (#1585).
-    /// A claim that expired while the request stalled answers the retryable
-    /// conflict: another owner can have written the row since.
+    /// `claim`, so no other writer changes them before its batch (#1585), with
+    /// the item's raised to the request's `pinned` time. A claim that expired
+    /// while the request stalled answers the retryable conflict: another
+    /// owner can have written the row since.
     async fn claimed_row_times(
         &self,
         keyspace: &str,
@@ -1472,6 +1490,7 @@ impl CassandraEngine {
         pk: &str,
         sk: Option<(&extenddb_storage::util::SortKeyValue, &str)>,
         claim: Option<uuid::Uuid>,
+        pinned: i64,
     ) -> Result<ClaimedRowTimes, StorageError> {
         let columns = if sk.is_some() {
             "prepared_txn_id, WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at, \
@@ -1499,11 +1518,41 @@ impl CassandraEngine {
         };
         let at = |name: &str| -> Option<i64> { row.get_by_name(name).ok().flatten() };
         Ok(ClaimedRowTimes {
-            item: at("item_at").max(at("version_at")),
+            item: at("item_at").max(at("version_at")).map(|at| at.max(pinned)),
             marker: at("marker_at"),
             partition_delete: at("partition_delete_at"),
             claim: at("claim_at"),
         })
+    }
+
+    /// Run a claimed delete's batch, wait out its tombstones and release the
+    /// claim in a task of its own, which the request awaits. A client that
+    /// gives up drops the request and not the task, so the claim does not
+    /// hold the key until it expires (#1632).
+    async fn commit_claimed_delete(
+        &self,
+        batch: cdrs_tokio::query::QueryBatch,
+        times: ClaimedRowTimes,
+        pinned_at: tokio::time::Instant,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        claim: Option<uuid::Uuid>,
+    ) -> Result<(), StorageError> {
+        let engine = self.clone();
+        let (key_info, key) = (key_info.clone(), key.clone());
+        let written = tokio::spawn(async move {
+            let written = engine.session.run_batch(batch).await.map(drop);
+            // A batch that timed out can still land, so it waits too.
+            times.wait_for_coordinator(pinned_at).await;
+            engine
+                .release_ttl_mutation_claim(&key_info, &key, claim)
+                .await;
+            written.map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|written| written);
+        written.map_err(|error| StorageError::Internal(format!("Batch execution: {error}")))
     }
 
     pub(crate) async fn release_ttl_claim(

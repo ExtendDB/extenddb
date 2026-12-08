@@ -179,6 +179,7 @@ mod armed {
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
         pub(super) update_item_timestamp_lead: HashMap<String, i64>,
+        pub(super) after_ttl_claim: HashMap<String, Arc<Pause>>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -1113,16 +1114,43 @@ pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
 }
 
 /// Stamp the claimed batch of every `update_item_impl` and `delete_item_impl`
-/// call on tables of `account_id` `lead` ahead of the clock reading it pins,
-/// until [`clear_update_item_losses`].
+/// call on tables of `account_id`, and the start time of every
+/// `transact_write_items_impl` call in the account, `lead_micros` ahead of
+/// the clock reading it pins (behind it when negative), until
+/// [`clear_update_item_losses`].
 #[cfg(feature = "test-hooks")]
-pub fn lead_update_item_timestamps(account_id: &str, lead: Duration) {
+pub fn lead_update_item_timestamps(account_id: &str, lead_micros: i64) {
     armed::with_hooks(|hooks| {
-        hooks.update_item_timestamp_lead.insert(
-            account_id.to_owned(),
-            i64::try_from(lead.as_micros()).expect("a lead below 292,000 years"),
-        );
+        hooks
+            .update_item_timestamp_lead
+            .insert(account_id.to_owned(), lead_micros);
     });
+}
+
+/// Pause the next claimed write on tables of `account_id` right after it
+/// pins its mutation timestamp: a put or update before its batch, a delete
+/// before it reads the row's write times. A test takes the claim away in the
+/// gap, as its expiry would, and lets another writer in. Taken once, then
+/// disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_ttl_claim(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_ttl_claim
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause after the TTL claim of a write on
+/// tables of `account_id`.
+pub(crate) async fn after_ttl_claim(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.after_ttl_claim.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
 }
 
 /// Disarm the lost writes, lost claims and timestamp lead armed for
@@ -1176,8 +1204,8 @@ fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: 
 }
 
 /// The microseconds a test asked `update_item_impl` and `delete_item_impl` on
-/// `account_id` to add to the timestamp they pin for their claimed batch; 0
-/// when none is armed.
+/// `account_id` to add to the timestamp they pin for their claimed batch, and
+/// `transact_write_items_impl` to its start time; 0 when none is armed.
 pub(crate) fn update_item_timestamp_lead_micros(account_id: &str) -> i64 {
     #[cfg(feature = "test-hooks")]
     {
