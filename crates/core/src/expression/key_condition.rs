@@ -1081,10 +1081,7 @@ fn single_attribute_path(token: &Token) -> Option<Vec<PathElement>> {
 const NE_UNSUPPORTED: &str =
     "Invalid KeyConditionExpression: Unsupported operator on KeyCondition: NE";
 
-/// The refusal of a clause with no comparison operator, and of a `contains`
-/// clause. A second condition on the same attribute is reported ahead of
-/// `contains` (measured 2026-11-11: `pk = :a AND contains(pk, :b)` answers
-/// the one-condition-per-key message).
+/// The refusal of a clause with no comparison operator.
 const EXPECTED_COMPARISON_OPERATOR: &str =
     "Invalid KeyConditionExpression: expected comparison operator";
 
