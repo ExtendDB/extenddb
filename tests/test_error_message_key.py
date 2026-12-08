@@ -9,9 +9,18 @@ and ``message`` on ConditionalCheckFailedException and ValidationException
 (raw bodies measured in us-east-1 on 2026-10-29, 2026-11-03 and 2026-11-19).
 It also sends ``Message`` on TransactionInProgressException,
 AccessDeniedException and SerializationException. REQ-ERR-002 in
-docs/design/01-requirements.md lists the errors measured. botocore reads
+docs/design/01-requirements.md lists the errors measured. DynamoDB writes
+``__type`` first in each of these bodies (2026-11-20), so the tests read the
+keys in the order of the raw bytes. botocore reads
 either key, so these tests read the raw body from botocore's ``before-parse``
 event before it normalizes it.
+
+With ``ReturnValuesOnConditionCheckFailure`` set to ``ALL_OLD``, DynamoDB
+wrote ``__type``, ``Item``, ``message`` for a PutItem whose condition failed,
+and ``__type``, ``CancellationReasons``, ``Message`` for a TransactWriteItems
+whose ConditionCheck failed, with ``Code``, ``Item``, ``Message`` in the
+reason (us-east-1, 2026-11-20, each request twice). These two requests need
+a table, so they were not measured again for these tests.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -39,9 +48,10 @@ def hash_table(dynamodb_client):
         yield name
 
 
-def _error_code_and_keys(client, operation: str, call) -> tuple[str, list[str], int]:
-    """Run ``call``, which must fail, and return the error code, the sorted
-    top-level keys of the raw response body and the HTTP status."""
+def _error_code_and_body(client, operation: str, call) -> tuple[str, dict, int]:
+    """Run ``call``, which must fail, and return the error code, the raw
+    response body with its members in the order of the bytes, and the HTTP
+    status."""
     raw: list[bytes] = []
 
     def capture(response_dict, **_kwargs):
@@ -57,13 +67,25 @@ def _error_code_and_keys(client, operation: str, call) -> tuple[str, list[str], 
     response = exc_info.value.response
     return (
         response["Error"]["Code"],
-        sorted(json.loads(raw[-1])),
+        json.loads(raw[-1]),
         response["ResponseMetadata"]["HTTPStatusCode"],
     )
 
 
-def test_transaction_canceled_carries_message_under_capital_m(dynamodb_client, hash_table):
-    code, keys, _ = _error_code_and_keys(
+@pytest.mark.parametrize(
+    "return_values, reason_keys",
+    [
+        ({}, ["Code", "Message"]),
+        ({"ReturnValuesOnConditionCheckFailure": "ALL_OLD"}, ["Code", "Item", "Message"]),
+    ],
+    ids=["NONE", "ALL_OLD"],
+)
+def test_transaction_canceled_carries_message_under_capital_m(
+    dynamodb_client, hash_table, return_values, reason_keys
+):
+    pk = f"held-{uuid.uuid4().hex}"
+    dynamodb_client.put_item(TableName=hash_table, Item={"pk": {"S": pk}})
+    code, body, _ = _error_code_and_body(
         dynamodb_client,
         "TransactWriteItems",
         lambda: dynamodb_client.transact_write_items(
@@ -71,15 +93,17 @@ def test_transaction_canceled_carries_message_under_capital_m(dynamodb_client, h
                 {
                     "ConditionCheck": {
                         "TableName": hash_table,
-                        "Key": {"pk": {"S": f"missing-{uuid.uuid4().hex}"}},
-                        "ConditionExpression": "attribute_exists(pk)",
+                        "Key": {"pk": {"S": pk}},
+                        "ConditionExpression": "attribute_not_exists(pk)",
+                        **return_values,
                     }
                 }
             ]
         ),
     )
     assert code == "TransactionCanceledException"
-    assert keys == ["CancellationReasons", "Message", "__type"]
+    assert list(body) == ["__type", "CancellationReasons", "Message"]
+    assert [list(reason) for reason in body["CancellationReasons"]] == [reason_keys]
 
 
 def test_idempotent_parameter_mismatch_carries_message_under_capital_m(
@@ -97,11 +121,11 @@ def test_idempotent_parameter_mismatch_carries_message_under_capital_m(
         )
 
     put("first")
-    code, keys, _ = _error_code_and_keys(
+    code, body, _ = _error_code_and_body(
         dynamodb_client, "TransactWriteItems", lambda: put("second")
     )
     assert code == "IdempotentParameterMismatchException"
-    assert keys == ["Message", "__type"]
+    assert list(body) == ["__type", "Message"]
 
 
 # Raw bodies measured in us-east-1 on 2026-11-20, each request sent twice,
@@ -135,32 +159,45 @@ def test_serialization_error_carries_message_under_capital_m(
 ):
     client = dynamodb_client_no_validation
     call = getattr(client, xform_name(operation))
-    code, keys, status = _error_code_and_keys(client, operation, lambda: call(**params))
+    code, body, status = _error_code_and_body(client, operation, lambda: call(**params))
     # The texts are not asserted: ExtendDB's texts differ from DynamoDB's (#1012, #884).
     assert status == 400
     assert code == "SerializationException"
-    assert keys == ["Message", "__type"]
+    assert list(body) == ["__type", "Message"]
 
 
-def test_conditional_check_failed_carries_message_under_lower_case(dynamodb_client, hash_table):
-    code, keys, _ = _error_code_and_keys(
+@pytest.mark.parametrize(
+    "return_values, keys",
+    [
+        ({}, ["__type", "message"]),
+        ({"ReturnValuesOnConditionCheckFailure": "ALL_OLD"}, ["__type", "Item", "message"]),
+    ],
+    ids=["NONE", "ALL_OLD"],
+)
+def test_conditional_check_failed_carries_message_under_lower_case(
+    dynamodb_client, hash_table, return_values, keys
+):
+    pk = f"held-{uuid.uuid4().hex}"
+    dynamodb_client.put_item(TableName=hash_table, Item={"pk": {"S": pk}})
+    code, body, _ = _error_code_and_body(
         dynamodb_client,
         "PutItem",
         lambda: dynamodb_client.put_item(
             TableName=hash_table,
-            Item={"pk": {"S": f"missing-{uuid.uuid4().hex}"}},
-            ConditionExpression="attribute_exists(pk)",
+            Item={"pk": {"S": pk}},
+            ConditionExpression="attribute_not_exists(pk)",
+            **return_values,
         ),
     )
     assert code == "ConditionalCheckFailedException"
-    assert keys == ["__type", "message"]
+    assert list(body) == keys
 
 
 def test_validation_error_carries_message_under_lower_case(dynamodb_client, hash_table):
-    code, keys, _ = _error_code_and_keys(
+    code, body, _ = _error_code_and_body(
         dynamodb_client,
         "GetItem",
         lambda: dynamodb_client.get_item(TableName=hash_table, Key={"pk": {"N": "1"}}),
     )
     assert code == "ValidationException"
-    assert keys == ["__type", "message"]
+    assert list(body) == ["__type", "message"]
