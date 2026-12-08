@@ -290,6 +290,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -374,6 +375,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -469,6 +471,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -567,6 +570,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -786,28 +790,12 @@ pub async fn isolated_queue_keyspace(isolated: &IsolatedEngine) -> String {
     keyspace
 }
 
-/// The account keyspaces on `isolated`'s prefix, in the order the GSI
-/// workers read them (`system_schema` order).
+/// The account keyspaces on `isolated`'s prefix, in the order the GSI workers
+/// read them (`system_schema` order).
 pub async fn isolated_account_keyspaces(isolated: &IsolatedEngine) -> Vec<String> {
-    use cdrs_tokio::types::IntoRustByName as _;
-    let prefix = format!("{}_account_", isolated.config.keyspace_prefix);
-    isolated
-        .engine
-        .session()
-        .query("SELECT keyspace_name FROM system_schema.keyspaces")
+    extenddb_storage_cassandra::workers::list_account_keyspaces_for_tests(&isolated.engine)
         .await
         .unwrap()
-        .response_body()
-        .unwrap()
-        .into_rows()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|row| {
-            let name: Result<String, _> = row.get_r_by_name("keyspace_name");
-            name.ok()
-        })
-        .filter(|name| name.starts_with(&prefix))
-        .collect()
 }
 
 /// Create a migrated account on `isolated`'s prefix, registered in its
@@ -866,6 +854,7 @@ pub async fn isolated_account(
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         },
     }
 }
@@ -881,6 +870,76 @@ pub fn create_catalog_store(
         config.datacenter.clone(),
         config.replication_factor,
     )
+}
+
+/// [`create_catalog_store`] with a new catalog key, for the tests that
+/// create access keys or store sessions.
+pub fn create_keyed_catalog_store(
+    engine: &CassandraEngine,
+    config: &CassandraStorageConfig,
+) -> CassandraCatalogStore {
+    let key = extenddb_storage::bootstrapper::helpers::generate_encryption_key().expect("a key");
+    let keys = extenddb_storage::secret_keys::SecretKeys::catalog_key(&key).expect("a key holder");
+    create_catalog_store(engine, config).with_secret_keys(Some(Arc::new(keys)))
+}
+
+/// Whether the cluster has one node. `system.paxos` is local to each node,
+/// so a test that reads it needs a cluster of one node.
+pub async fn is_one_node_cluster(engine: &CassandraEngine) -> bool {
+    extenddb_storage_cassandra::cassandra_util::system_read::<extenddb_storage::error::StorageError>(
+        &engine.session_arc(),
+        "SELECT peer FROM system.peers",
+        cdrs_tokio::query_values!(),
+        "count the peers",
+    )
+    .await
+    .expect("read system.peers")
+    .is_empty()
+}
+
+/// The id of the last Paxos commit that the node saved for partition `pk` of
+/// `keyspace.table`. The result is `None` when the node holds no Paxos state
+/// for that partition.
+///
+/// An LWT on the partition saves a new id. A plain write does not change it.
+/// The row in `system.paxos` is found by table id and partition key, so rows
+/// that other tests write do not change the result. Use it on a one-node
+/// cluster only (see [`is_one_node_cluster`]).
+pub async fn paxos_last_commit(
+    engine: &CassandraEngine,
+    keyspace: &str,
+    table: &str,
+    pk: &str,
+) -> Option<uuid::Uuid> {
+    use cdrs_tokio::types::IntoRustByName as _;
+    use extenddb_storage::error::StorageError;
+    use extenddb_storage_cassandra::cassandra_util::{get_column, system_read};
+
+    let session = engine.session_arc();
+    let ids = system_read::<StorageError>(
+        &session,
+        "SELECT id FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
+        cdrs_tokio::query_values!(keyspace, table),
+        "table id",
+    )
+    .await
+    .expect("read the table id");
+    let table_id: uuid::Uuid =
+        get_column::<_, StorageError>(&ids[0], "id", "table id").expect("the table id");
+    // `(text)` picks one of two `textAsBlob` overloads, as Cassandra needs.
+    let rows = system_read::<StorageError>(
+        &session,
+        "SELECT most_recent_commit_at FROM system.paxos \
+         WHERE row_key = textAsBlob((text) ?) AND cf_id = ?",
+        cdrs_tokio::query_values!(pk, table_id),
+        "last Paxos commit",
+    )
+    .await
+    .expect("read system.paxos");
+    rows.first().and_then(|row| {
+        row.get_by_name("most_recent_commit_at")
+            .expect("read most_recent_commit_at")
+    })
 }
 
 /// Helper: insert an item then manually set its `prepared_txn_id` via raw CQL,
@@ -985,4 +1044,187 @@ pub fn skip_without_cassandra() -> bool {
         );
     }
     !reachable
+}
+
+/// The key of an item of a test table: `id`, and `sort` on a table with a
+/// sort key.
+pub fn key(
+    id: &str,
+    sort: Option<extenddb_core::types::AttributeValue>,
+) -> extenddb_core::types::Item {
+    let mut key = std::collections::BTreeMap::from([(
+        "id".to_string(),
+        extenddb_core::types::AttributeValue::S(id.to_string()),
+    )]);
+    if let Some(sort) = sort {
+        key.insert("sort".to_string(), sort);
+    }
+    key
+}
+
+/// Puts the item with the key `key` and one more attribute, `v = "x"`.
+pub async fn put(engine: &CassandraEngine, table: &TestTable, key: extenddb_core::types::Item) {
+    use extenddb_storage::DataEngine;
+
+    let mut item = key;
+    item.insert(
+        "v".to_string(),
+        extenddb_core::types::AttributeValue::S("x".to_string()),
+    );
+    engine
+        .put_item(
+            &table.key_info,
+            item,
+            false,
+            None,
+            &Default::default(),
+            None,
+        )
+        .await
+        .expect("put_item");
+}
+
+/// The CQL name of `table`'s data table: `<keyspace>.items_<table id>`.
+pub fn data_table(engine: &CassandraEngine, table: &TestTable) -> String {
+    format!(
+        "{}.items_{}",
+        engine.account_keyspace(&table.key_info.account_id),
+        table.key_info.table_id.replace('-', "_")
+    )
+}
+
+/// The column that holds `table`'s sort key: `sk_s`, `sk_n` or `sk_b`.
+fn sort_key_column(table: &TestTable) -> &'static str {
+    let (_, sk_type) = extenddb_storage::util::sk_info(
+        &table.key_info.key_schema,
+        &table.key_info.attribute_definitions,
+    )
+    .expect("a table with a sort key");
+    extenddb_storage::util::sk_column(sk_type)
+}
+
+/// Writes with CQL the row a TTL claim on the absent key `pk` (and `sk`, on
+/// a table with a sort key) leaves: `prepared_txn_id` and
+/// `prepared_txn_timestamp` set, and no `item_data`.
+pub async fn claim_row(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    pk: &str,
+    sk: Option<cdrs_tokio::types::value::Value>,
+) {
+    let set = format!(
+        "UPDATE {} SET prepared_txn_id = uuid(), prepared_txn_timestamp = 1 WHERE pk = ?",
+        data_table(engine, table)
+    );
+    let session = engine.session_arc();
+    match sk {
+        Some(sk) => {
+            let cql = format!("{set} AND {} = ?", sort_key_column(table));
+            session
+                .query_with_values(cql, cdrs_tokio::query_values!(pk, sk))
+                .await
+        }
+        None => {
+            session
+                .query_with_values(set, cdrs_tokio::query_values!(pk))
+                .await
+        }
+    }
+    .expect("claim row");
+}
+
+/// Writes with CQL partition `pk` as DeleteItem leaves it on a table with a
+/// sort key once its items are gone: the static delete timestamp, and a
+/// deleted row for each sort key in `deleted`.
+pub async fn emptied_partition(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    pk: &str,
+    deleted: &[cdrs_tokio::types::value::Value],
+) {
+    use cdrs_tokio::types::value::Value;
+
+    let (t, col) = (data_table(engine, table), sort_key_column(table));
+    let mut cql = format!(
+        "BEGIN UNLOGGED BATCH UPDATE {t} SET partition_max_delete_timestamp = 1 WHERE pk = ?; "
+    );
+    let mut values = vec![Value::from(pk)];
+    for sk in deleted {
+        cql.push_str(&format!("DELETE FROM {t} WHERE pk = ? AND {col} = ?; "));
+        values.extend([Value::from(pk), sk.clone()]);
+    }
+    cql.push_str("APPLY BATCH");
+    engine
+        .session_arc()
+        .query_with_values(cql, cdrs_tokio::query::QueryValues::SimpleValues(values))
+        .await
+        .expect("emptied partition");
+}
+
+/// `column` of `system_views.<view>` for `table`'s data table: one of
+/// Cassandra's read metrics of that table, such as the `count` of
+/// `local_scan_latency` or the `max` of `tombstones_per_read`. `None` before
+/// the table's first read.
+pub async fn data_table_metric<T>(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    view: &str,
+    column: &str,
+) -> Option<T>
+where
+    cdrs_tokio::types::rows::Row: cdrs_tokio::types::IntoRustByName<T>,
+{
+    use cdrs_tokio::types::IntoRustByName;
+
+    let keyspace = engine.account_keyspace(&table.key_info.account_id);
+    let name = format!("items_{}", table.key_info.table_id.replace('-', "_"));
+    let rows = engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "SELECT {column} FROM system_views.{view} \
+                 WHERE keyspace_name = ? AND table_name = ?"
+            ),
+            cdrs_tokio::query_values!(keyspace.as_str(), name.as_str()),
+        )
+        .await
+        .expect(view)
+        .response_body()
+        .expect(view)
+        .into_rows()
+        .unwrap_or_default();
+    rows.first()
+        .and_then(|row| IntoRustByName::<T>::get_by_name(row, column).expect(column))
+}
+
+/// Pages a Scan of `table` (or of one `(segment, total segments)` of it)
+/// with `limit` to the end, and returns the items in the order read.
+pub async fn scan_all(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    limit: Option<i64>,
+    segment: Option<(i64, i64)>,
+) -> Vec<extenddb_core::types::Item> {
+    use extenddb_storage::DataEngine;
+
+    let (mut all, mut start) = (Vec::new(), None);
+    for _ in 0..3000 {
+        let (items, last_key) = engine
+            .scan(
+                &table.key_info,
+                limit,
+                start.as_ref(),
+                segment.map(|(s, _)| s),
+                segment.map(|(_, t)| t),
+                None,
+            )
+            .await
+            .expect("scan");
+        all.extend(items);
+        match last_key {
+            Some(k) => start = Some(k),
+            None => return all,
+        }
+    }
+    panic!("more than 3000 pages");
 }

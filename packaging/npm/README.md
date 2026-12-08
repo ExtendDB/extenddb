@@ -56,6 +56,9 @@ The returned object carries `endpoint`, `port`, `credentials`, `region`,
 `storage`, and `stop()`, which shuts the server down and resolves when the
 process has exited.
 
+When the server does not become healthy within `startupTimeoutMs`, `start()`
+stops the server it spawned before it rejects.
+
 `start()` runs only a binary of this package's release. It looks for the
 binary in the `binary` option, then `EXTENDDB_BINARY`, then the platform
 package, then `PATH`. Before it starts the server, it runs `extenddb version`

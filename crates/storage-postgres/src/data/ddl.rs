@@ -32,13 +32,15 @@ use crate::catalog_json::from_catalog_json;
 const TEXT_KEY: &str = "TEXT COLLATE \"C\"";
 use crate::PostgresEngine;
 
-/// Row shape returned by the table-info query: (`key_schema`, `attr_defs`, status, `table_id`, `stream_spec`).
+/// Row shape returned by the table-info query: (`key_schema`, `attr_defs`,
+/// status, `table_id`, `stream_spec`, creation epoch seconds).
 type TableInfoRow = (
     serde_json::Value,
     serde_json::Value,
     String,
     String,
     Option<serde_json::Value>,
+    f64,
 );
 
 impl PostgresEngine {
@@ -113,7 +115,7 @@ impl PostgresEngine {
             )
         };
 
-        sqlx::query(&ddl)
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
             .execute(&mut **tx)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -200,7 +202,7 @@ impl PostgresEngine {
             pk_cols.join(", ")
         );
 
-        sqlx::query(&ddl)
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
             .execute(&mut **tx)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -221,7 +223,7 @@ impl PostgresEngine {
                 order_cols.push(col);
             }
             let order_idx = format!("CREATE INDEX ON {idx_table} ({})", order_cols.join(", "));
-            sqlx::query(&order_idx)
+            sqlx::query(sqlx::AssertSqlSafe(order_idx))
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -243,7 +245,7 @@ impl PostgresEngine {
                 "CREATE INDEX \"{idx_name}\" ON {idx_table} ({})",
                 base_key_cols.join(", ")
             );
-            sqlx::query(&base_key_idx)
+            sqlx::query(sqlx::AssertSqlSafe(base_key_idx))
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -323,7 +325,7 @@ impl PostgresEngine {
             col_defs.join(",\n    "),
             pk_cols.join(", ")
         );
-        sqlx::query(&ddl)
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
             .execute(&mut **tx)
             .await
             .map_err(crate::vector::map_vector_sql_error)?;
@@ -333,7 +335,7 @@ impl PostgresEngine {
         // Left unnamed, as the GSI tables' ordering index is: a name built from the
         // ids would be truncated at PostgreSQL's 63-byte identifier limit.
         let part_idx = format!("CREATE INDEX ON {vec_table} (part)");
-        sqlx::query(&part_idx)
+        sqlx::query(sqlx::AssertSqlSafe(part_idx))
             .execute(&mut **tx)
             .await
             .map_err(crate::vector::map_vector_sql_error)?;
@@ -350,10 +352,12 @@ impl PostgresEngine {
         index_id: &str,
     ) -> Result<(), StorageError> {
         let vec_table = vector_table_name(index_id);
-        sqlx::query(&format!("DROP TABLE IF EXISTS {vec_table}"))
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS {vec_table}"
+        )))
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
         Ok(())
     }
 
@@ -374,7 +378,7 @@ impl PostgresEngine {
     ) -> Result<TableKeyInfo, StorageError> {
         let row: Option<TableInfoRow> = sqlx::query_as(
             "SELECT key_schema, attribute_definitions, table_status, table_id, \
-             stream_specification \
+             stream_specification, EXTRACT(EPOCH FROM creation_date_time)::FLOAT8 \
              FROM tables \
              WHERE account_id = $1 AND table_name = $2",
         )
@@ -384,7 +388,7 @@ impl PostgresEngine {
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let (ks_json, ad_json, status, table_id, stream_spec_json) =
+        let (ks_json, ad_json, status, table_id, stream_spec_json, creation_date_time) =
             row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
 
         match status.as_str() {
@@ -435,6 +439,7 @@ impl PostgresEngine {
             // new core field should break this site and force a decision about
             // whether the write path needs it, rather than silently defaulting.
             vector_indexes,
+            creation_date_time,
         };
         // Catalog metadata that cannot describe its own sort key would make the
         // keyed read paths fall back to a partition-only lookup and return the
@@ -455,14 +460,15 @@ impl PostgresEngine {
         &self,
         table_id: &str,
     ) -> Result<Vec<extenddb_core::types::VectorIndexKeyInfo>, StorageError> {
-        let rows: Vec<crate::table_helpers::VectorIndexRow> = sqlx::query_as(&format!(
-            "SELECT {} FROM vector_indexes WHERE table_id = $1 ORDER BY index_name",
-            crate::table_helpers::VECTOR_INDEX_COLUMNS
-        ))
-        .bind(table_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let rows: Vec<crate::table_helpers::VectorIndexRow> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {} FROM vector_indexes WHERE table_id = $1 ORDER BY index_name",
+                crate::table_helpers::VECTOR_INDEX_COLUMNS
+            )))
+            .bind(table_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         extenddb_storage::vector_catalog::vector_index_key_info(
             rows.into_iter().map(Into::into).collect(),
@@ -706,9 +712,11 @@ pub(crate) async fn drop_table_relations(
 ) -> Result<(), sqlx::Error> {
     for relation in table_storage_relations(table_id, index_ids, vector_index_ids) {
         set_lock_timeout_until(conn, deadline).await?;
-        sqlx::query(&format!("DROP TABLE IF EXISTS {relation}"))
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS {relation}"
+        )))
+        .execute(&mut *conn)
+        .await?;
     }
     set_lock_timeout_until(conn, deadline).await?;
     sqlx::query("DELETE FROM vector_index_holds WHERE table_id = $1")
@@ -721,6 +729,19 @@ pub(crate) async fn drop_table_relations(
     Ok(())
 }
 
+/// Set `conn`'s transaction-local `lock_timeout` to `timeout`, and to 1 ms when
+/// `timeout` is shorter (`0` would disable the timeout).
+pub(crate) async fn set_lock_timeout(
+    conn: &mut sqlx::PgConnection,
+    timeout: std::time::Duration,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", timeout.as_millis().max(1)))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Set `conn`'s transaction-local `lock_timeout` to the time left until
 /// `deadline`, and to 1 ms once it has passed (`0` would disable the
 /// timeout).
@@ -728,12 +749,11 @@ async fn set_lock_timeout_until(
     conn: &mut sqlx::PgConnection,
     deadline: std::time::Instant,
 ) -> Result<(), sqlx::Error> {
-    let left = deadline.saturating_duration_since(std::time::Instant::now());
-    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-        .bind(format!("{}ms", left.as_millis().max(1)))
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
+    set_lock_timeout(
+        conn,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    )
+    .await
 }
 
 /// SQLSTATE `lock_not_available` (55P03), which `lock_timeout` raises.
@@ -747,6 +767,12 @@ pub(crate) const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 /// missing privilege, a lost connection) is not one.
 pub(crate) fn lock_not_available(e: &sqlx::Error) -> bool {
     sqlstate_is(e, &[SQLSTATE_LOCK_NOT_AVAILABLE])
+}
+
+/// Whether `e` is SQLSTATE `undefined_table` (42P01): the relation the
+/// statement names does not exist.
+pub(crate) fn undefined_table(e: &sqlx::Error) -> bool {
+    sqlstate_is(e, &["42P01"])
 }
 
 /// The SQLSTATEs that end a drop's lock wait without anything being wrong

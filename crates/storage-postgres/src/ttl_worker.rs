@@ -27,6 +27,10 @@ pub(crate) async fn ttl_cleanup_worker(
     let region_arc: Arc<str> = Arc::from(storage.region.as_str());
 
     while sleep_or_shutdown(&token, SCAN_INTERVAL).await {
+        // Retry the drops of disables whose bounded drop gave up.
+        if let Err(e) = storage.drop_leftover_ttl_indexes().await {
+            tracing::warn!("TTL worker: dropping leftover TTL indexes failed: {e}");
+        }
         retry_pending_indexes(&storage).await;
         sweep_expired_items(&storage, &metrics, &region_arc).await;
     }
