@@ -470,6 +470,37 @@ async fn api_browser_request_with_listed_host_is_served() {
 }
 
 #[tokio::test]
+async fn only_console_paths_get_the_html_403() {
+    for (path, html) in [
+        ("/console", true),
+        ("/console/", true),
+        ("/consolex", false),
+        ("/console-old/login", false),
+    ] {
+        let resp = send(
+            guarded_router(vec![]),
+            "GET",
+            path,
+            &[
+                ("host", "rebind.example:1"),
+                ("origin", "http://rebind.example:1"),
+            ],
+        )
+        .await;
+        let (status, content_type, _) = body_string(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        if html {
+            assert!(
+                content_type.starts_with("text/html"),
+                "{path}: {content_type}"
+            );
+        } else {
+            assert_eq!(content_type, "application/x-amz-json-1.0", "{path}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn console_rebinding_browser_request_gets_html_403() {
     // The console router's layer gives this policy to every HTML page. The
     // guard runs outside that router, so its page must carry the policy itself.

@@ -331,13 +331,13 @@ async fn enforce(State(cfg): State<Arc<DevHostGuard>>, req: Request, next: Next)
 }
 
 /// Build the 403 for a refused request, in the shape its surface uses: the
-/// console error page for a `/console` path, the `DynamoDB` JSON error for
-/// everything else. The guard runs outside the console router, whose layer
-/// sets the Content-Security-Policy, so the page gets the policy here from
-/// [`crate::console::html_policy`].
+/// console error page for `/console` and a path under `/console/`, the
+/// `DynamoDB` JSON error for everything else. The guard runs outside the
+/// console router, whose layer sets the Content-Security-Policy, so the page
+/// gets the policy here from [`crate::console::html_policy`].
 fn reject_response(path: &str, reason: &RejectReason) -> Response {
     let message = reason.message();
-    if path.starts_with("/console") {
+    if path == "/console" || path.starts_with("/console/") {
         let mut page = (
             StatusCode::FORBIDDEN,
             Html(crate::console::host_refused_page(&message)),
