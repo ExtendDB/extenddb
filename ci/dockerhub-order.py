@@ -4,11 +4,14 @@
 """Keep the extenddb repositories on Docker Hub in a fixed listing order.
 
 Docker Hub has no setting for the order in which it lists a namespace's
-repositories. It lists them by last update, newest first, and each image push
-sets that date, so every publish moves its image to the top. This script puts
-the list back in ORDER by pushing the manifest that each repository's `latest`
-tag already points to, byte for byte. The digest stays the same, so the image,
-its signature and every pinned pull stay the same.
+repositories. It lists them by last update, newest first, and a push to any
+tag sets that date, so every publish moves its image to the top. This script
+puts the list back in ORDER. For each repository it finds the release tag
+(X.Y.Z) that carries the same digest as `latest`, and pushes that tag's
+manifest again, byte for byte. The digest stays the same, so the image, its
+signature and every pinned pull stay the same. It never writes `latest`:
+another workflow can move `latest` while this script runs, and a push of the
+old `latest` manifest would move it back.
 
 It pushes only what is out of order: it finds the lowest repository that is
 not newer than the one below it, then pushes that one and each one above it,
@@ -31,6 +34,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -42,6 +46,7 @@ NAMESPACE = "extenddb"
 # The listing order, top first.
 ORDER = ["extenddb-postgres", "extenddb-dev", "extenddb-cassandra", "extenddb-mongodb"]
 TAG = "latest"
+RELEASE_TAG = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 HUB = "https://hub.docker.com/v2"
 AUTH = "https://auth.docker.io/token"
 REGISTRY = "https://registry-1.docker.io/v2"
@@ -93,6 +98,17 @@ def tag_digest(repo):
     return tag["digest"] if tag else None
 
 
+def release_tag(repo, digest):
+    """Return the newest X.Y.Z tag that carries `digest`."""
+    page = get_json(f"{HUB}/namespaces/{NAMESPACE}/repositories/{repo}/tags"
+                    "?page_size=100&ordering=last_updated")
+    names = [t["name"] for t in page["results"]
+             if t.get("digest") == digest and RELEASE_TAG.fullmatch(t["name"])]
+    if not names:
+        raise Stop(f"{repo}: no X.Y.Z tag carries the {TAG} digest {digest}")
+    return max(names, key=lambda name: tuple(int(part) for part in name.split(".")))
+
+
 def listed_order():
     page = get_json(f"{HUB}/namespaces/{NAMESPACE}/repositories?page_size=100&ordering=last_updated")
     return [r["name"] for r in page["results"]]
@@ -128,12 +144,12 @@ def registry_token(repo, creds=None):
     return reply.get("token") or reply["access_token"]
 
 
-def manifest_url(repo):
-    return f"{REGISTRY}/{NAMESPACE}/{repo}/manifests/{TAG}"
+def manifest_url(repo, tag):
+    return f"{REGISTRY}/{NAMESPACE}/{repo}/manifests/{tag}"
 
 
-def fetch_manifest(repo, token, expected):
-    status, headers, body = request("GET", manifest_url(repo), {
+def fetch_manifest(repo, token, expected, tag):
+    status, headers, body = request("GET", manifest_url(repo, tag), {
         "Authorization": f"Bearer {token}", "Accept": MANIFEST_TYPES})
     if status != 200:
         raise Stop(f"{repo}: GET manifest returned {status}: {body[:200]!r}")
@@ -144,17 +160,17 @@ def fetch_manifest(repo, token, expected):
     return headers["Content-Type"], body
 
 
-def push_again(repo, creds, expected):
+def push_again(repo, creds, expected, tag):
     token = registry_token(repo, creds)
-    content_type, body = fetch_manifest(repo, token, expected)
-    status, _, reply = request("PUT", manifest_url(repo), {
+    content_type, body = fetch_manifest(repo, token, expected, tag)
+    status, _, reply = request("PUT", manifest_url(repo, tag), {
         "Authorization": f"Bearer {token}", "Content-Type": content_type}, body)
     if status not in (200, 201):
         raise Stop(f"{repo}: PUT manifest returned {status}: {reply[:200]!r}")
-    _, headers, _ = request("HEAD", manifest_url(repo), {
+    _, headers, _ = request("HEAD", manifest_url(repo, tag), {
         "Authorization": f"Bearer {token}", "Accept": MANIFEST_TYPES})
     if headers.get("Docker-Content-Digest") != expected:
-        raise Stop(f"{repo}: {TAG} now resolves to {headers.get('Docker-Content-Digest')}, "
+        raise Stop(f"{repo}: {tag} now resolves to {headers.get('Docker-Content-Digest')}, "
                    f"expected {expected}")
 
 
@@ -192,21 +208,29 @@ def run(apply):
         if digests[repo] is None:
             raise Stop(f"{repo} has no {TAG} tag yet, so it cannot move up "
                        "until its first image is published")
+    tags = {repo: release_tag(repo, digests[repo]) for repo in plan}
     show("Push order:", plan)
 
     if not apply:
         for repo in plan:
-            fetch_manifest(repo, registry_token(repo), digests[repo])
-            print(f"  {short(repo):<10} {TAG} is {digests[repo]}, and the bytes match it")
+            fetch_manifest(repo, registry_token(repo), digests[repo], tags[repo])
+            print(f"  {short(repo):<10} {TAG} and {tags[repo]} are {digests[repo]}, "
+                  "and the bytes match it")
         print("Dry run. Run again with --apply to push.")
         return
 
     creds = credentials()
+    pushed = []
     for repo in plan:
         before = last_updated(repo)
-        push_again(repo, creds, digests[repo])
-        after = wait_for_move(repo, before)
-        print(f"  {short(repo):<10} pushed {TAG} again, same digest, "
+        try:
+            push_again(repo, creds, digests[repo], tags[repo])
+            after = wait_for_move(repo, before)
+        except Stop as err:
+            done = ", ".join(short(name) for name in pushed) or "none"
+            raise Stop(f"{err} (pushed again before this: {done})") from None
+        pushed.append(repo)
+        print(f"  {short(repo):<10} pushed {tags[repo]} again, same digest, "
               f"last updated {after:%Y-%m-%d %H:%M:%S} UTC")
 
     deadline = time.monotonic() + 60
