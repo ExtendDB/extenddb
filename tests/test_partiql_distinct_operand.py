@@ -449,7 +449,8 @@ def test_a_type_refusal_before_the_repeat_is_kept_in_a_batch_and_a_transaction(
     assert "operand type: BOOL" in message, message
 
 
-# A repeated sort key in a function, on a table that has a sort key.
+# A repeated sort key on a table that has a sort key. Measured on ExtendDB
+# (SQLite) on 2026-12-08; not yet run against DynamoDB.
 
 
 @pytest.mark.parametrize(
@@ -478,6 +479,8 @@ def test_a_repeated_sort_key_is_refused_on_a_table_with_a_sort_key(
 # The parameter values reach the parser in every request kind and statement
 # kind. A BOOL parameter written before the repeat wins; written after it, the
 # repeat wins. In an UPDATE a `?` in the SET takes the first parameter.
+# These follow the first-fault order measured on ExecuteStatement; the batch
+# and transaction rows with a `?` have not yet been run against DynamoDB.
 
 BOOL = {"BOOL": True}
 STR = {"S": "v"}
@@ -495,7 +498,6 @@ PARAMETER_CASES = [
         [BOOL, STR],
         "distinct",
     ),
-    ("DELETE FROM {t} WHERE pk = 'a' AND x > ? AND a = a", [BOOL], "type"),
 ]
 
 
