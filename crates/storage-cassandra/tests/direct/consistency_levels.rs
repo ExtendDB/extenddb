@@ -613,15 +613,56 @@ mod tests {
         crate::helpers::flush_pending_drops(&session).await;
     }
 
+    /// The input of a test table `name` with the hash key `id` (S), and the
+    /// sort key `sort` (S) if `sorted`.
+    fn table_input(name: &str, sorted: bool) -> extenddb_core::types::CreateTableInput {
+        use extenddb_core::types::{
+            AttributeDefinition, CreateTableInput, KeySchemaElement, KeyType, ScalarAttributeType,
+        };
+
+        let keys: &[(&str, KeyType)] = if sorted {
+            &[("id", KeyType::Hash), ("sort", KeyType::Range)]
+        } else {
+            &[("id", KeyType::Hash)]
+        };
+        CreateTableInput {
+            table_name: name.to_owned(),
+            key_schema: keys
+                .iter()
+                .map(|&(attribute_name, key_type)| KeySchemaElement {
+                    attribute_name: attribute_name.to_owned(),
+                    key_type,
+                })
+                .collect(),
+            attribute_definitions: keys
+                .iter()
+                .map(|&(attribute_name, _)| AttributeDefinition {
+                    attribute_name: attribute_name.to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                })
+                .collect(),
+            ..CreateTableInput::default()
+        }
+    }
+
+    /// Wait until every node has the schema `session` changed, so a test
+    /// passes on more than one node.
+    async fn agreed(session: &CassandraSession) {
+        extenddb_storage_cassandra::migrations::wait_for_schema_agreement(session)
+            .await
+            .expect("wait for schema agreement");
+    }
+
     /// A request whose first read no replica can run fails with an error that
     /// the client can retry (#593): `Transient`, which the engine answers with
     /// 503, and 503 from the credential lookup. The test gives the account
-    /// keyspace, and then the catalog, the replication of
-    /// [`TestKeyspace::under_replicated`]. Both are on a prefix of their own,
+    /// keyspaces, and then the catalog, the replication of
+    /// [`TestKeyspace::under_replicated`]. They are on a prefix of their own,
     /// so the GSI workers of other tests do not read them.
     /// TransactWriteItems writes its ledger row first, with a lightweight
     /// transaction, and an Unavailable error does not tell whether a Paxos
-    /// round committed, so that error stays `Internal`.
+    /// round committed, so that error stays `Internal`. BatchGetItem and
+    /// BatchWriteItem send one GetItem, PutItem or DeleteItem per request.
     #[tokio::test]
     async fn a_request_that_no_replica_can_read_can_be_retried() {
         use extenddb_auth::CredentialStore as _;
@@ -629,34 +670,20 @@ mod tests {
         use extenddb_core::expression::{
             Expr, ExpressionMaps, KeyCondition, PathElement, UpdateAction,
         };
-        use extenddb_core::types::{
-            AttributeDefinition, AttributeValue, CreateTableInput, KeySchemaElement, KeyType,
-            ReturnValuesOnConditionCheckFailure, ScalarAttributeType,
-        };
-        use extenddb_storage::{DataEngine as _, TransactWriteOp};
+        use extenddb_core::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
+        use extenddb_storage::{DataEngine as _, TransactGetOp, TransactWriteOp};
 
         if crate::helpers::skip_without_cassandra() {
             return;
         }
         let isolated = crate::helpers::isolated_engine("unavailable").await;
         let engine = &isolated.engine;
-        let account = crate::helpers::isolated_account(
-            &isolated,
-            CreateTableInput {
-                table_name: "Unavailable".to_owned(),
-                key_schema: vec![KeySchemaElement {
-                    attribute_name: "id".to_owned(),
-                    key_type: KeyType::Hash,
-                }],
-                attribute_definitions: vec![AttributeDefinition {
-                    attribute_name: "id".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                }],
-                ..CreateTableInput::default()
-            },
-        )
-        .await;
+        let account =
+            crate::helpers::isolated_account(&isolated, table_input("Unavailable", false)).await;
+        let sorted =
+            crate::helpers::isolated_account(&isolated, table_input("UnavailableSort", true)).await;
         let session = engine.session_arc();
+        agreed(&session).await;
         let replicas = no_quorum_replicas(&session).await;
         let without_quorum = |keyspace: String| {
             let session = Arc::clone(&session);
@@ -671,9 +698,11 @@ mod tests {
                 )
                 .await
                 .expect("raise the replication");
+                agreed(&session).await;
             }
         };
         without_quorum(account.keyspace.clone()).await;
+        without_quorum(sorted.keyspace.clone()).await;
 
         let key = crate::helpers::key("a", None);
         let mut maps = ExpressionMaps::default();
@@ -704,10 +733,30 @@ mod tests {
             stream: None,
         }];
         let k = &account.key_info;
+        let sorted_key = crate::helpers::key("a", Some(AttributeValue::S("b".to_owned())));
         for (operation, result, class) in [
             (
                 "GetItem",
                 engine.get_item(k, &key).await.map(drop),
+                "Transient",
+            ),
+            (
+                "GetItem with a sort key",
+                engine
+                    .get_item(&sorted.key_info, &sorted_key)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "TransactGetItems",
+                engine
+                    .transact_get_items(&[TransactGetOp {
+                        key_info: k,
+                        key: &key,
+                    }])
+                    .await
+                    .map(drop),
                 "Transient",
             ),
             (

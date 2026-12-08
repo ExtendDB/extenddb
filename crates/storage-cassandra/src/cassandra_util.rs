@@ -1093,25 +1093,38 @@ mod tests {
     }
 
     /// A node that is bootstrapping refuses a read before it contacts a
-    /// replica. A one-node cluster cannot produce that error.
+    /// replica. A one-node cluster cannot produce that error, and on one node
+    /// cdrs-tokio 9.0.2 turns Unavailable into [`super::NO_NODES`].
     #[test]
     fn only_a_read_that_no_replica_ran_is_transient() {
         use super::FromDbError as _;
+        use cdrs_tokio::consistency::Consistency;
         use cdrs_tokio::error::Error;
-        use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType};
+        use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType, UnavailableError};
         use extenddb_storage::error::StorageError;
 
-        let bootstrapping = || Error::Server {
+        let refused = |ty| Error::Server {
             body: ErrorBody {
                 message: String::new(),
-                ty: ErrorType::IsBootstrapping,
+                ty,
             },
             addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9042)),
         };
+        let unavailable = || {
+            refused(ErrorType::Unavailable(UnavailableError {
+                cl: Consistency::LocalQuorum,
+                required: 3,
+                alive: 2,
+            }))
+        };
+        let no_nodes = || Error::General(super::NO_NODES.to_owned());
         for (kind, error, transient) in [
-            (Stmt::Read, bootstrapping(), true),
-            (Stmt::Write, bootstrapping(), false),
-            (Stmt::Read, Error::General(super::NO_NODES.to_owned()), true),
+            (Stmt::Read, unavailable(), true),
+            (Stmt::Write, unavailable(), false),
+            (Stmt::Read, refused(ErrorType::IsBootstrapping), true),
+            (Stmt::Write, refused(ErrorType::IsBootstrapping), false),
+            (Stmt::Read, no_nodes(), true),
+            (Stmt::Write, no_nodes(), false),
             (
                 Stmt::Read,
                 Error::General("No active connections".to_owned()),
