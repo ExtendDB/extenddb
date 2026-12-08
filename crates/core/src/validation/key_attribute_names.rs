@@ -3,6 +3,8 @@
 
 //! The check that a key schema names each attribute once.
 
+use std::collections::HashSet;
+
 use crate::error::DynamoDbError;
 use crate::types::KeySchemaElement;
 
@@ -12,12 +14,36 @@ use crate::types::KeySchemaElement;
 pub const DUPLICATE_KEY_ATTRIBUTE: &str =
     "The KeySchema contains multiple key attributes with the same name";
 
-/// Refuse a key schema that names one attribute in two elements.
+/// The sentence the service answers when a key schema that names one
+/// attribute twice has more elements than the request has attribute
+/// definitions. Measured by a reviewer on 2026-12-08 for a table key schema,
+/// a GSI key schema and an `UpdateTable` index `Create`.
+pub const TOO_FEW_DEFINITIONS: &str = "Invalid KeySchema: Some index key attribute have no definition";
+
+/// Whether a key schema names one attribute in two elements.
 ///
 /// A schema of exactly two elements with different key types, in either
 /// order, on the same name is left to the separate rule for that case, which
 /// has its own sentence. The service answers that sentence for
-/// `[a HASH, a RANGE]` and for `[a RANGE, a HASH]`.
+/// `[a HASH, a RANGE]` and for `[a RANGE, a HASH]`. The scan is linear in the
+/// number of elements: an `UpdateTable` index `Create` reaches it before
+/// anything bounds the key schema.
+#[must_use]
+pub fn repeats_a_key_attribute(key_schema: &[KeySchemaElement]) -> bool {
+    if let [first, second] = key_schema
+        && first.key_type != second.key_type
+    {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(key_schema.len());
+    key_schema
+        .iter()
+        .any(|element| !seen.insert(element.attribute_name.as_str()))
+}
+
+/// Refuse a key schema that names one attribute in two elements.
+///
+/// See [`repeats_a_key_attribute`] for the schemas it leaves alone.
 ///
 /// # Errors
 ///
@@ -25,22 +51,33 @@ pub const DUPLICATE_KEY_ATTRIBUTE: &str =
 pub fn validate_distinct_key_attributes(
     key_schema: &[KeySchemaElement],
 ) -> Result<(), DynamoDbError> {
-    if let [first, second] = key_schema
-        && first.key_type != second.key_type
-    {
-        return Ok(());
-    }
-    for (position, element) in key_schema.iter().enumerate() {
-        if key_schema[position + 1..]
-            .iter()
-            .any(|later| later.attribute_name == element.attribute_name)
-        {
-            return Err(DynamoDbError::ValidationException(
-                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
-            ));
-        }
+    if repeats_a_key_attribute(key_schema) {
+        return Err(DynamoDbError::ValidationException(
+            DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+        ));
     }
     Ok(())
+}
+
+/// [`validate_distinct_key_attributes`] for a table, a GSI or an `UpdateTable`
+/// index `Create`: a schema that repeats a name and has more elements than
+/// the request has attribute definitions is answered with
+/// [`TOO_FEW_DEFINITIONS`] first.
+///
+/// # Errors
+///
+/// `ValidationException` with [`TOO_FEW_DEFINITIONS`] or
+/// [`DUPLICATE_KEY_ATTRIBUTE`].
+pub fn validate_distinct_key_attributes_defined(
+    key_schema: &[KeySchemaElement],
+    definition_count: usize,
+) -> Result<(), DynamoDbError> {
+    if repeats_a_key_attribute(key_schema) && key_schema.len() > definition_count {
+        return Err(DynamoDbError::ValidationException(
+            TOO_FEW_DEFINITIONS.to_owned(),
+        ));
+    }
+    validate_distinct_key_attributes(key_schema)
 }
 
 #[cfg(test)]
@@ -94,6 +131,27 @@ mod tests {
         assert!(validate_distinct_key_attributes(&[]).is_ok());
     }
 
+    /// An `UpdateTable` index `Create` reaches the scan before anything
+    /// bounds its key schema. 100,000 elements took 29.7 s with a scan of
+    /// every pair (measured by a reviewer); the set scan answers at once.
+    #[test]
+    fn a_large_key_schema_is_scanned_in_linear_time() {
+        use KeyType::Hash;
+        let mut elements: Vec<(String, KeyType)> =
+            (0..100_000).map(|i| (format!("a{i}"), Hash)).collect();
+        let started = std::time::Instant::now();
+        let pairs: Vec<(&str, KeyType)> = elements.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        assert!(validate_distinct_key_attributes(&schema(&pairs)).is_ok());
+        elements.push(("a0".to_owned(), Hash));
+        let pairs: Vec<(&str, KeyType)> = elements.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        assert!(refused(&pairs));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
     // Rows of the table in #1509, measured in us-east-1 on 2026-11-25.
     mod create_table {
         use super::super::*;
@@ -136,10 +194,12 @@ mod tests {
 
         #[test]
         fn a_table_key_schema_naming_pk_twice_gets_the_sentence() {
+            // An unused definition beside `pk`: with only `pk` defined the
+            // service answers the count sentence (see the count test).
             let input = table(
                 json!([key("pk", "HASH"), key("pk", "HASH")]),
                 Value::Null,
-                &["pk"],
+                &["pk", "x"],
             );
             assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
         }
@@ -265,6 +325,200 @@ mod tests {
                     answer(&input)
                 );
             }
+        }
+
+        // Rows measured by a reviewer against the service on 2026-12-08
+        // (2 of 2 each). Table `[pk HASH]`, GSI `[g HASH, g HASH]`.
+        const UNDEFINED_PK: &str = "Some index key attributes are not defined in \
+                                    AttributeDefinitions. Keys: [pk], AttributeDefinitions: [";
+
+        #[test]
+        fn a_table_key_with_no_definition_is_answered_before_the_gsi_rule() {
+            for definitions in [&["g"][..], &["g", "x"], &["g", "x", "y"]] {
+                let input = table(
+                    json!([key("pk", "HASH")]),
+                    json!([key("g", "HASH"), key("g", "HASH")]),
+                    definitions,
+                );
+                let message = answer(&input);
+                assert!(message.contains(UNDEFINED_PK), "{definitions:?}: {message}");
+                assert!(
+                    message.ends_with(&format!("[{}]", definitions.join(", "))),
+                    "{message}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_undefined_table_sort_key_is_answered_before_the_gsi_rule() {
+            let input = table(
+                hash_range(["pk", "sk"]),
+                json!([key("g", "HASH"), key("g", "HASH")]),
+                &["pk", "g"],
+            );
+            let message = answer(&input);
+            assert!(
+                message.contains("Keys: [sk], AttributeDefinitions: [pk, g]"),
+                "{message}"
+            );
+        }
+
+        fn defs(names: &[&str]) -> Value {
+            Value::Array(
+                names
+                    .iter()
+                    .map(|n| json!({ "AttributeName": n, "AttributeType": "S" }))
+                    .collect(),
+            )
+        }
+
+        fn index_json(name: &str, keys: Value) -> Value {
+            json!({
+                "IndexName": name,
+                "KeySchema": keys,
+                "Projection": { "ProjectionType": "KEYS_ONLY" },
+            })
+        }
+
+        /// Table `[pk HASH, sk RANGE]` with the given GSIs and LSIs.
+        fn with_indexes(
+            definitions: &[&str],
+            gsis: &[(&str, Value)],
+            lsis: &[(&str, Value)],
+        ) -> CreateTableInput {
+            let mut body = json!({
+                "TableName": "t1509",
+                "BillingMode": "PAY_PER_REQUEST",
+                "AttributeDefinitions": defs(definitions),
+                "KeySchema": [key("pk", "HASH"), key("sk", "RANGE")],
+            });
+            if !gsis.is_empty() {
+                body["GlobalSecondaryIndexes"] = gsis
+                    .iter()
+                    .map(|(n, k)| index_json(n, k.clone()))
+                    .collect();
+            }
+            if !lsis.is_empty() {
+                body["LocalSecondaryIndexes"] = lsis
+                    .iter()
+                    .map(|(n, k)| index_json(n, k.clone()))
+                    .collect();
+            }
+            serde_json::from_value(body).unwrap()
+        }
+
+        #[test]
+        fn another_gsis_undefined_key_is_answered_after_the_rule() {
+            // Table keys defined; the key `h` of the second index is not.
+            let input = with_indexes(
+                &["pk", "sk", "g"],
+                &[
+                    ("gsi1", json!([key("g", "HASH"), key("g", "HASH")])),
+                    ("gsi2", json!([key("h", "HASH")])),
+                ],
+                &[],
+            );
+            assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
+        }
+
+        #[test]
+        fn an_lsi_repeating_a_name_gets_the_sentence_before_its_shape_checks() {
+            // Table `[pk HASH, sk RANGE]`; LSI `[pk HASH, pk HASH]` and
+            // `[s HASH, s HASH]` (the HASH-match check would answer first).
+            for keys in [
+                json!([key("pk", "HASH"), key("pk", "HASH")]),
+                json!([key("s", "HASH"), key("s", "HASH")]),
+            ] {
+                let input = with_indexes(&["pk", "sk", "s"], &[], &[("lsi1", keys.clone())]);
+                assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE, "{keys}");
+            }
+        }
+
+        #[test]
+        fn a_gsi_repeating_a_name_gets_the_sentence_before_its_shape_checks() {
+            let rows = [
+                json!([key("g", "RANGE"), key("g", "RANGE")]),
+                json!([key("a", "RANGE"), key("b", "HASH"), key("a", "HASH")]),
+                json!([key("a", "HASH"), key("b", "RANGE"), key("a", "HASH")]),
+                json!([
+                    key("a", "HASH"),
+                    key("b", "HASH"),
+                    key("c", "HASH"),
+                    key("d", "HASH"),
+                    key("a", "HASH")
+                ]),
+            ];
+            for keys in rows {
+                let input = with_indexes(
+                    &["pk", "sk", "a", "b", "c", "d", "g"],
+                    &[("gsi1", keys.clone())],
+                    &[],
+                );
+                assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE, "{keys}");
+            }
+        }
+
+        #[test]
+        fn the_order_runs_index_by_index() {
+            let names = ["pk", "sk", "g", "h"];
+            let repeated = json!([key("g", "HASH"), key("g", "HASH")]);
+            let shape = json!([key("h", "RANGE")]);
+            // The repeated name first: the sentence.
+            let input = with_indexes(
+                &names,
+                &[("gsi1", repeated.clone()), ("gsi2", shape.clone())],
+                &[],
+            );
+            assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
+            // The shape fault first: its own sentence.
+            let input = with_indexes(&names, &[("gsi1", shape), ("gsi2", repeated)], &[]);
+            assert!(
+                answer(&input).contains("first KeySchemaElement is not a HASH type"),
+                "{}",
+                answer(&input)
+            );
+        }
+
+        #[test]
+        fn a_schema_with_more_elements_than_definitions_gets_the_count_sentence() {
+            // Table `[pk, pk]` with no definitions and with only `pk`, and
+            // GSI `[g, g]` with only `pk` defined.
+            let none = table(
+                json!([key("pk", "HASH"), key("pk", "HASH")]),
+                Value::Null,
+                &[],
+            );
+            assert_eq!(answer(&none), TOO_FEW_DEFINITIONS);
+            let one = table(
+                json!([key("pk", "HASH"), key("pk", "HASH")]),
+                Value::Null,
+                &["pk"],
+            );
+            assert_eq!(answer(&one), TOO_FEW_DEFINITIONS);
+            let gsi = table(
+                json!([key("pk", "HASH")]),
+                json!([key("g", "HASH"), key("g", "HASH")]),
+                &["pk"],
+            );
+            assert_eq!(answer(&gsi), TOO_FEW_DEFINITIONS);
+        }
+
+        #[test]
+        fn the_multipart_table_branch_refuses_a_repeated_name() {
+            let input = table(
+                json!([key("pk", "HASH"), key("pk", "HASH")]),
+                Value::Null,
+                &["pk", "x"],
+            );
+            let limits = LimitsConfig {
+                allow_multipart_table_keys: true,
+                ..LimitsConfig::default()
+            };
+            assert!(matches!(
+                validate_create_table(&input, &limits),
+                Err(DynamoDbError::ValidationException(m)) if m == DUPLICATE_KEY_ATTRIBUTE
+            ));
+            assert!(validate_recorded_table(&input, &limits).is_ok());
         }
 
         #[test]

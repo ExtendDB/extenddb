@@ -231,8 +231,23 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
                         .to_owned(),
                 ));
             }
-            extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
+            // A repeated name answers before the definitions are read, but a
+            // request with no `AttributeDefinitions` at all, and one with
+            // fewer definitions than the schema has elements, get their own
+            // sentences first (measured by a reviewer on 2026-12-08).
+            if extenddb_core::validation::repeats_a_key_attribute(&create.key_schema)
+                && input.attribute_definitions.is_none()
+            {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "AttributeDefinitions is not specified for index: {}",
+                    create.index_name
+                )));
+            }
             let attr_defs = input.attribute_definitions.as_deref().unwrap_or(&[]);
+            extenddb_core::validation::validate_distinct_key_attributes_defined(
+                &create.key_schema,
+                attr_defs.len(),
+            )?;
             for ks in &create.key_schema {
                 if !attr_defs
                     .iter()
@@ -536,7 +551,7 @@ mod tests {
             (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "x"]),
             (
                 vec![key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")],
-                vec!["a", "b"],
+                vec!["pk", "a", "b"],
             ),
             (
                 vec![key("g", "HASH"), key("h", "HASH"), key("g", "RANGE")],
@@ -562,6 +577,41 @@ mod tests {
                 "{keys:?} {definitions:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_repeated_name_with_too_few_definitions_gets_the_count_sentence() {
+        // Rows measured by a reviewer on 2026-12-08: `[g HASH, g HASH]` with
+        // `g` defined, with `[]`, and with no `AttributeDefinitions` at all.
+        let mut c = create("gix");
+        c["Create"]["KeySchema"] = json!([
+            { "AttributeName": "g", "KeyType": "HASH" },
+            { "AttributeName": "g", "KeyType": "HASH" },
+        ]);
+        for defined in [
+            json!([{ "AttributeName": "g", "AttributeType": "S" }]),
+            json!([]),
+        ] {
+            let request: UpdateTableInput = serde_json::from_value(json!({
+                "TableName": "t",
+                "AttributeDefinitions": defined,
+                "GlobalSecondaryIndexUpdates": [c.clone()],
+            }))
+            .unwrap();
+            assert_eq!(
+                message(validate_gsi_updates(&request)),
+                extenddb_core::validation::TOO_FEW_DEFINITIONS
+            );
+        }
+        let request: UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [c],
+        }))
+        .unwrap();
+        assert_eq!(
+            message(validate_gsi_updates(&request)),
+            "AttributeDefinitions is not specified for index: gix"
+        );
     }
 
     #[test]

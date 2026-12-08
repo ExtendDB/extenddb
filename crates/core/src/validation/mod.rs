@@ -8,7 +8,10 @@ pub mod tag;
 pub mod vector_item;
 pub mod warm_throughput;
 
-pub use key_attribute_names::{DUPLICATE_KEY_ATTRIBUTE, validate_distinct_key_attributes};
+pub use key_attribute_names::{
+    DUPLICATE_KEY_ATTRIBUTE, TOO_FEW_DEFINITIONS, repeats_a_key_attribute,
+    validate_distinct_key_attributes, validate_distinct_key_attributes_defined,
+};
 pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
@@ -167,8 +170,10 @@ pub fn validate_create_table(
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
 /// It applies the rules of [`validate_create_table`] except the one that
-/// refuses a key schema naming an attribute twice: an earlier UpdateTable
-/// accepted such a global secondary index, and its backup must restore.
+/// refuses a key schema naming an attribute twice: 1.0.0's CreateTable
+/// accepted three such global secondary index rows and an UpdateTable index
+/// `Create` accepted them too, so the backup of such a table must restore.
+/// The table's own repeated-name rule is skipped as well.
 ///
 /// # Errors
 ///
@@ -241,28 +246,23 @@ fn validate_create_table_definition_with(
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    // Order measured by the service (us-east-1, 2026-12-05): a billing fault
-    // answers before a GSI key schema that repeats a name, before a key with
-    // no definition and before an unused definition. The table's billing
-    // check is in `validate_create_table_constraints`, which runs first. So
-    // each GSI's billing check and then its repeated-name rule run before the
-    // definition checks. The table's own rule runs inside `validate_key_schema`,
-    // after the length checks and before the second-element check, where main
-    // runs the table's shape checks; where the table billing check belongs
-    // relative to them is #595's change.
+    // Order of the new rule, from rows measured against the service
+    // (us-east-1, 2026-12-05 and 2026-12-08): the table's billing check is
+    // in `validate_create_table_constraints`, which runs first. Then comes the
+    // table's own rule, inside `validate_key_schema`. Each index follows in
+    // turn, and an index whose key schema repeats a name answers the rule
+    // before its own shape checks: the GSI billing checks, then the table's
+    // key definitions, then the rule. The other definition checks, and the
+    // shape checks of an index that does not repeat a name, keep main's
+    // place.
     validate_key_schema(
         input,
         limits.allow_multipart_table_keys,
         refuse_repeated_key_attribute,
     )?;
-    validate_gsi_key_schemas(input)?;
-    validate_lsi_key_schemas(input)?;
+    validate_gsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
     validate_gsi_provisioned_throughput(input)?;
-    if refuse_repeated_key_attribute {
-        for gsi in input.global_secondary_indexes.iter().flatten() {
-            validate_distinct_key_attributes(&gsi.key_schema)?;
-        }
-    }
     validate_attribute_definitions(input)?;
     validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
@@ -938,7 +938,10 @@ fn validate_key_schema(
     if allow_multipart {
         validate_multipart_key_schema(&input.key_schema, "table")?;
         if refuse_repeated_key_attribute {
-            validate_distinct_key_attributes(&input.key_schema)?;
+            validate_distinct_key_attributes_defined(
+                &input.key_schema,
+                input.attribute_definitions.len(),
+            )?;
         }
     } else {
         // Standard DynamoDB: 1 HASH + optional 1 RANGE
@@ -950,7 +953,10 @@ fn validate_key_schema(
             )));
         }
         if refuse_repeated_key_attribute {
-            validate_distinct_key_attributes(&input.key_schema)?;
+            validate_distinct_key_attributes_defined(
+                &input.key_schema,
+                input.attribute_definitions.len(),
+            )?;
         }
         if input.key_schema.len() == 2 {
             if input.key_schema[1].key_type != KeyType::Range {
@@ -1020,11 +1026,22 @@ fn validate_multipart_key_schema(
 
 /// Validate GSI key schemas: 1–4 HASH elements followed by 0–4 RANGE elements.
 /// Multi-part keys are always allowed on GSIs.
-fn validate_gsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+fn validate_gsi_key_schemas(
+    input: &CreateTableInput,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
     let Some(gsis) = &input.global_secondary_indexes else {
         return Ok(());
     };
     for gsi in gsis {
+        if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
+            validate_gsi_provisioned_throughput(input)?;
+            validate_table_key_definitions(input)?;
+            validate_distinct_key_attributes_defined(
+                &gsi.key_schema,
+                input.attribute_definitions.len(),
+            )?;
+        }
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: No defined key schema for index: {}",
@@ -1044,12 +1061,19 @@ fn validate_gsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbErro
 /// Validate LSI key schemas: each must have exactly 2 elements, HASH key must match
 /// the table's HASH key, second element must be RANGE.
 /// LSIs do not support multi-part keys (same as real `DynamoDB`).
-fn validate_lsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+fn validate_lsi_key_schemas(
+    input: &CreateTableInput,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
     let Some(lsis) = &input.local_secondary_indexes else {
         return Ok(());
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
     for lsi in lsis {
+        if refuse_repeated_key_attribute && repeats_a_key_attribute(&lsi.key_schema) {
+            validate_gsi_provisioned_throughput(input)?;
+            validate_distinct_key_attributes(&lsi.key_schema)?;
+        }
         match lsi.key_schema.as_slice() {
             [hash, range] => {
                 if hash.key_type != KeyType::Hash {
@@ -1080,6 +1104,27 @@ fn validate_lsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbErro
                     lsi.index_name
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Every key attribute of the table has a definition. The service answers
+/// this before a global secondary index's repeated-name rule (measured
+/// 2026-12-08); [`validate_attribute_definitions`] repeats it with the
+/// other indexes' keys.
+fn validate_table_key_definitions(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    for key in &input.key_schema {
+        if !input
+            .attribute_definitions
+            .iter()
+            .any(|ad| ad.attribute_name == key.attribute_name)
+        {
+            return Err(DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Some index key attributes are not defined in AttributeDefinitions. Keys: [{}], AttributeDefinitions: [{}]",
+                key.attribute_name,
+                format_attr_defs(&input.attribute_definitions)
+            )));
         }
     }
     Ok(())
