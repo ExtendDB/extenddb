@@ -337,6 +337,8 @@ jobs:
             echo "::error::could not obtain a Docker Hub access token"
             exit 1
           fi
+          # The secrets action masks the stored credential, not values derived from it.
+          echo "::add-mask::${TOKEN}"
 
           jq -n --rawfile full "$FILE" --arg short "$SHORT" \
               '{full_description:$full, description:$short}' \
