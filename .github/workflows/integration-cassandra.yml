@@ -47,9 +47,9 @@ concurrency:
 jobs:
   cassandra-storage:
     # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
-    # runner group. The PR_RUNNER and CODEBUILD_PROJECT repository variables
-    # change the label. See integration.yml.
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    # runner group. PR_RUNNER changes the label of pull requests from branches
+    # of this repository. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     services:
       cassandra:
@@ -129,7 +129,7 @@ jobs:
 
   # One release build shared by the jobs that test it; see integration.yml.
   build-cassandra:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -153,7 +153,7 @@ jobs:
           overwrite: true
 
   cassandra-pytest:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # With the PartiQL wire tests the job took up to 42 min 10 s on #411's CI,
     # near the old 45-minute bound; on main it took 30 to 40 min. A run with a
     # cold build cache should take about 44 min; 60 leaves room for a slow
@@ -254,7 +254,7 @@ jobs:
           overwrite: true
 
   cassandra-rust:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     needs: build-cassandra
     if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
@@ -320,7 +320,7 @@ jobs:
         run: devtools/run-cassandra-tests -- --rust-integration
 
   cassandra-production-build:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -338,7 +338,7 @@ jobs:
   # The current schema, serve and migrate on one catalog, and the v0.1.14
   # release against catalogs this binary created and migrated.
   cassandra-catalog-checks:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 60
     needs: build-cassandra
     env:
@@ -474,7 +474,7 @@ jobs:
   # node that did not coordinate it (#637), and two migrators reach the
   # catalog through different coordinators.
   cassandra-two-nodes:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -533,7 +533,7 @@ jobs:
   # init, migrate, serve and CreateAccount with the application role init
   # creates, on a node that enforces permissions.
   cassandra-authorizer:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     needs: build-cassandra
     if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
@@ -589,7 +589,7 @@ jobs:
           ${{ job.services.cassandra.id }} 127.0.0.1:9042 18456
 
   cassandra-integration:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 75
     needs:
       - cassandra-storage

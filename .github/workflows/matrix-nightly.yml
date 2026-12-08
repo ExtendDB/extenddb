@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   matrix:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: extenddb_ubuntu-2404_4-core
     timeout-minutes: 120
     services:
       postgres:
@@ -207,7 +207,7 @@ jobs:
   # with the exact base and GSI counts, except the tampered-file point
   # (`restore_between_failed_and_removal`), whose target is removed.
   restore-kill-points-sqlite:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: extenddb_ubuntu-2404_4-core
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -247,7 +247,7 @@ jobs:
           if-no-files-found: ignore
 
   restore-kill-points-postgres:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: extenddb_ubuntu-2404_4-core
     timeout-minutes: 90
     services:
       postgres:
@@ -315,7 +315,7 @@ jobs:
           if-no-files-found: ignore
 
   restore-kill-points-mongodb:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: extenddb_ubuntu-2404_4-core
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -387,7 +387,7 @@ jobs:
         run: docker rm -f kill-point-mongo >/dev/null 2>&1 || true
 
   restore-kill-points-cassandra:
-    runs-on: ${{ github.event_name == 'pull_request' && (vars.PR_RUNNER || 'ubuntu-24.04') || (github.event_name == 'merge_group' && vars.CODEBUILD_PROJECT && format('codebuild-{0}-{1}-{2}', vars.CODEBUILD_PROJECT, github.run_id, github.run_attempt) || 'extenddb_ubuntu-2404_4-core') }}
+    runs-on: extenddb_ubuntu-2404_4-core
     timeout-minutes: 90
     services:
       cassandra:
