@@ -1,6 +1,10 @@
-# Upgrade Manual
+---
+description: "Upgrading an ExtendDB deployment from one version to the next, with the catalog migrations each release requires."
+---
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+# Upgrading
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Current Status
 
@@ -17,6 +21,8 @@ Migration 10, `account_metrics`, replaces the catalog's `metrics` table (on Mong
 Migration 11 rewrites the attribute names that a PostgreSQL deployment stores in its catalog, so that a name can hold U+0000. It does not apply to the other backends (see step 4 of the [general upgrade procedure](#general-upgrade-procedure)).
 
 Migration 12, `unique_access_key_ids`, gives the MongoDB `access_keys` collection a unique index on the access key ID (see step 4 of the [general upgrade procedure](#general-upgrade-procedure)); it does not apply on the other backends.
+
+1.2.0 adds migration 13, `escape_control_chars`, which re-encodes the item documents that a PostgreSQL deployment stored before it, so that a document can hold U+0000, and runs only with every server of an earlier release stopped (see v1.2.0: U+0000 in strings on PostgreSQL and MongoDB in [Behavior Changes by Release](#behavior-changes-by-release)). It does not apply on the other backends, where `extenddb migrate --yes` records it as not applicable. A deployment on 0.1.15, 1.0.0 or 1.1.0 runs `extenddb migrate --yes` once for it, on every backend.
 
 Configure `[backup.store]` before the release that stops creating in-catalog backups. The [Backup and Restore manual](14-backup-and-restore.md) covers choosing and securing a store, the recovery figures, the restore drill, catalog-loss recovery and what to do with in-catalog backups. This section says what the upgrade changes. In this release, CreateBackup and RestoreTableFromBackup work as follows:
 
@@ -78,7 +84,7 @@ Exit status 6 means the migration lock, or a running server, was still held when
 
 `verify` also checks the connection to the data database. When that check fails, `verify` exits 1 on a Behind catalog instead of 3, because `migrate --yes` cannot apply the pending migrations while the data database cannot be reached. It still exits 4 or 5 for the statuses that need a person.
 
-A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 12 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, is not convergent: the repair skips it and prints a line that says so (see the v0.1.14 notes below).
+A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 13 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, migration 11, which rewrites stored attribute names on PostgreSQL, and migration 13, which re-encodes stored strings on PostgreSQL, are not convergent: the repair skips them and prints a line for each that says so (see the v0.1.14 notes below).
 
 ### Migration 6: the backup catalog index
 
@@ -98,7 +104,7 @@ A SQLite dev image of 0.1.15 or an earlier release started on a switched catalog
 
 ## Writing a New Migration
 
-Writing a catalog migration is contributor work. The procedure, with a worked example and the tests to run on each backend, is in the [catalog migration section](../../CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` in the repository root. `extenddb migrate --list` prints the migrations the binary carries, with each one's kind on its backend.
+Writing a catalog migration is contributor work. The procedure, with a worked example and the tests to run on each backend, is in the [catalog migration section](https://github.com/ExtendDB/extenddb/blob/main/CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` in the repository root. `extenddb migrate --list` prints the migrations the binary carries, with each one's kind on its backend.
 
 ## General Upgrade Procedure
 
@@ -391,15 +397,8 @@ The first release, so all 0.0.2 deployments were fresh installs.
 Catalog upgrades change the schema; behavior changes alter how the running server
 interprets existing data or configuration. Review these before upgrading a live
 deployment, even when no catalog migration is required.
-
-### v1.2.0: on PostgreSQL, a TTL disable bounds its index drop's lock wait
-
-**What changed** (#606). `UpdateTimeToLive` with `Enabled: false` drops the table's TTL index. The drop needs `ACCESS EXCLUSIVE`, and in 1.1.0 it waited with no timeout: behind a long reader, such as a table snapshot or an in-catalog backup, every later request on the table queued behind it until the reader finished. The drop now waits at most 1 s per attempt and retries for up to 5 s, so a reader stalls the table's other requests for at most 1 s at a time. The disable's answer changes in two ways:
-
-- The call can take up to about 5 s longer while a reader holds the table. An `UpdateTimeToLive` that enables TTL on the same table during that wait waits for it.
-- When the 5 s run out, the disable still answers 200 and logs `TTL index drop failed`. The index stays until the TTL worker's next pass (every 60 s) drops it, or an enable on another attribute replaces it. Until then, writes still evaluate the index's cast of the old attribute.
-
-**Who is affected.** PostgreSQL deployments that disable TTL on tables with long readers. No catalog migration or configuration change is required. The other backends are not affected.
+The notes for the next release are in `docs/manuals/upgrade-notes/` and move
+into this section when the release is made.
 
 ### v1.1.0: latency `segments` are summed into time buckets
 
@@ -596,6 +595,12 @@ Under `off`, for an account the setting leaves out, and in a build without the `
 **What changed** (#1523). A request signed with a role session's credentials is authorized with the session policy, the session tags and the issue time (`aws:TokenIssueTime`) of the session whose access key signed it. Earlier releases read them by account, role and session name. AssumeRole stores a new session for every call, so once a session name had been used more than once, which session's data a request read could depend on row order.
 
 **Who is affected.** A deployment where a role has been assumed more than once under one session name, and a SQLite, PostgreSQL or MongoDB deployment that read a role session's data from the store for a request authenticated just before the session expired: there the read compared the session's expiry again, a moment after authentication had, and on PostgreSQL with the database's clock in place of the server's. No catalog migration or configuration change is required.
+
+### v1.1.0: `[storage.cassandra]` refuses unknown keys; every key has an environment form
+
+**What changed.** `[storage.cassandra]` refuses a key the struct does not have, as every other section already did. A hand-edited key such as `replication_factr` or `pasword`, or a variable such as `EXTENDDB__STORAGE__CASSANDRA__KEYSPACE`, started v1.0.0 with the default in force; `serve`, `verify`, `migrate` and `init` now stop with `unknown field` and the key named. Files `init` wrote carry only known keys and are unaffected. `import.paths`, `export.paths` and `storage.cassandra.contact_points` accept one comma-delimited string as well as an array, and `storage.sqlite.pool_size`, `storage.cassandra.replication_factor` and `storage.cassandra.max_connections` accept their string form, so each has an environment override. A value of the wrong type in a `[storage.<backend>]` table is reported with its key in front, on one line: `Failed to parse sqlite config: pool_size: invalid u32 value "-1": invalid digit found in string`.
+
+**Rollback.** The previous binary refuses a file that writes a list key as one string (`expected a sequence`) or one of the three numeric keys as a quoted number (`invalid type: string "4", expected u32`). Before a rollback, write those keys as an array or a bare integer again, and unset the matching `EXTENDDB__` variables.
 
 ### v1.0.0: Cassandra reads and writes at `LOCAL_QUORUM`
 
@@ -990,7 +995,7 @@ migration is required.
 
 ---
 
-### v0.1.14 LeadingKeys now enforced on Query, batch and transaction operations
+### v0.1.14: LeadingKeys enforced on Query, batch and transaction operations
 
 **What changed.** `dynamodb:LeadingKeys` is now evaluated on `Query`,
 `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and `TransactWriteItems`.
@@ -1152,12 +1157,12 @@ Request: BackupArn is not valid" on `DescribeBackup`, `DeleteBackup`, and
 (a listing of backups created under a valid region pages). The server starts
 with such a region and logs a warning naming the consequence at startup.
 
-### v0.1.6 — IAM: bare operators on multivalued condition keys are no-ops (BR-7085)
+### v0.1.6: IAM bare operators on multivalued condition keys are no-ops
 
 **What changed.** A **bare** condition operator (no `ForAnyValue:` / `ForAllValues:`
-qualifier) applied to a *multivalued* condition key — `dynamodb:Attributes` or
-`dynamodb:LeadingKeys` — now **never matches**, matching real AWS IAM exactly. Before
-v0.1.6, extenddb evaluated a bare operator as an implicit AND across the request's values,
+qualifier) applied to a *multivalued* condition key, `dynamodb:Attributes` or
+`dynamodb:LeadingKeys`, now **never matches**, matching AWS IAM exactly. Before
+v0.1.6, ExtendDB evaluated a bare operator as an implicit AND across the request's values,
 so such a condition could match and appear to enforce a restriction.
 
 **Who is affected.** Any deployment with an IAM policy that uses a bare operator (e.g.
@@ -1170,7 +1175,7 @@ denylist that *appeared* to protect an attribute:
 ```
 
 Under the old behavior this could deny a single-attribute request; after the upgrade it is a
-no-op (as it always was on real AWS). **This is a security-relevant change: policies relying
+no-op (as it always was on the DynamoDB service). **This is a security-relevant change: policies relying
 on the old semantics no longer restrict access.**
 
 **Migration.** Rewrite affected policies to use a set qualifier before upgrading:
@@ -1444,7 +1449,7 @@ DescribeStream and GetShardIterator now refuse a client-built `StreamArn` with t
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

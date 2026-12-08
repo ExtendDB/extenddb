@@ -1,4 +1,8 @@
-# extenddb — Component Design: HTTP Server
+---
+description: "The HTTP server: routing, the middleware pipeline, response formatting and how the crates are wired into a service."
+---
+
+# Component design: HTTP server
 
 **Version:** 1.0
 **Date:** 2026-04-03
@@ -364,9 +368,9 @@ ExtendDB's own `AccountId` dimension.
   keys and map entries. A pair with one request a day holds two buckets. With
   its keys and map entries it takes 286 to 429 bytes when its account sends 3
   to 40 operations. The cost steps up each time the account's map of
-  operations grows. It is 475 bytes with 2 operations. It is 810 bytes when its
-  account sends only that operation (release build, counting allocator, 1,000
-  accounts, 24 November 2026). A ring's allocation
+  operations grows. It is about 475 bytes with 2 operations. It is about 810
+  bytes when its account sends only that operation (release build, counting
+  allocator, 1,000 accounts, 24 November 2026). A ring's allocation
   does not shrink: a pair keeps the largest allocation it reached until a day
   passes with no request for it. With the 40 operations the server dispatches,
   an account that sends every operation every second holds about 4.46 MB
@@ -397,6 +401,18 @@ ExtendDB-internal:
 - `StorageQueryCount`, `StorageQueryLatency` (dimensions: source, category)
 - `PoolActiveConnections`, `PoolIdleConnections`, `PoolAcquireLatency`
 - `WorkerLastSuccess`, `WorkerCycleLatency`, `WorkerErrorCount`
+
+`RequestCount` counts every request the server answers after authentication,
+except a throttled one, and `UserErrors` counts each of them answered with a
+4xx other than a failed condition (`ConditionalCheckFailedRequests`), with
+`SystemErrors` in place of `UserErrors` for a 5xx. That covers a request the
+engine refuses, a point-in-time recovery restore or enable, which is refused
+before authorization, and a request refused in the authorization step: a
+table name or ARN that breaks the rules, a batch outside its count limits, an
+IAM denial. A request refused before the account is known (a missing or
+failed signature, an unknown operation, a body that does not parse or is too
+large) records no metric. A throttled request records `ThrottledRequests` and
+`ReadThrottleEvents` or `WriteThrottleEvents` only.
 
 **Dimensions** (from the `Dimension` enum):
 
@@ -664,7 +680,7 @@ The handler calls `core::capacity::calculator` to compute consumed RCU/WCU, then
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
