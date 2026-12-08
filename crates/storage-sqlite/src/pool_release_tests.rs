@@ -6,7 +6,9 @@
 //! 0.9.1 rolls back a `BEGIN` whose answer is not taken, and the dropped
 //! `Transaction` queues a rollback of its own. The engine pool and the
 //! catalog pool then hand the connection out with no transaction, so the
-//! next `begin_with` works and no connection keeps the write lock.
+//! next `begin_with` works and no connection keeps the write lock. Neither
+//! pool registers a release hook that rolls a transaction back, so this
+//! test pins the sqlx 0.9.1 rollback that both pools depend on.
 
 use std::future::Future;
 use std::sync::Arc;
