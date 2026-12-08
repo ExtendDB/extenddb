@@ -562,9 +562,11 @@ pub fn split_comments(text: &str, cql: bool) -> (String, String) {
                     last = d;
                 }
             }
-            '-' if chars.peek() == Some(&'-') => line_comment(&mut chars, &mut comments, &mut code),
+            '-' if chars.peek() == Some(&'-') => {
+                line_comment(&mut chars, &mut comments, &mut code, cql);
+            }
             '/' if cql && chars.peek() == Some(&'/') => {
-                line_comment(&mut chars, &mut comments, &mut code);
+                line_comment(&mut chars, &mut comments, &mut code, cql);
             }
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
@@ -584,14 +586,17 @@ pub fn split_comments(text: &str, cql: bool) -> (String, String) {
     (code, comments)
 }
 
+/// A line comment runs to `\n`, and in CQL also to a bare `\r`, where
+/// Cassandra and the Cassandra runner end it.
 fn line_comment(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     comments: &mut String,
     code: &mut String,
+    cql: bool,
 ) {
     for d in chars.by_ref() {
-        if d == '\n' {
-            code.push('\n');
+        if d == '\n' || (cql && d == '\r') {
+            code.push(d);
             break;
         }
         comments.push(d);

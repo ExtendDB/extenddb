@@ -247,6 +247,21 @@ fn the_checksum_helper_checks_file_names_and_contents() {
         ),
         ""
     );
+    // The runner and Cassandra also end a line comment at a bare `\r`.
+    assert!(
+        file_problems(
+            "0001_baseline.cql",
+            "-- note\rINSERT INTO settings (key, value) VALUES ('catalog_version', '9');"
+        )
+        .contains("names catalog_version")
+    );
+    assert_eq!(
+        file_problems(
+            "0001_baseline.cql",
+            "-- note\rINSERT INTO a (k, v) VALUES (1, $$\nBEGIN; x$$);"
+        ),
+        ""
+    );
 }
 
 /// Every statement that commits, ends or nests in the runner's transaction
