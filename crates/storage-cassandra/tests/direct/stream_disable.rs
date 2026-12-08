@@ -454,7 +454,7 @@ async fn overlapping_stream_changes_apply_in_one_order() {
                     old.shards
                         .iter()
                         .all(|x| x.sequence_number_range.ending_sequence_number.is_some()),
-                    "round {round}: the disable closed every shard of the old stream: {old:?}"
+                    "round {round}: every shard of the old stream is closed: {old:?}"
                 );
             }
             _ => panic!("round {round}: {ok} changes applied: {ra:?} {rb:?}"),
