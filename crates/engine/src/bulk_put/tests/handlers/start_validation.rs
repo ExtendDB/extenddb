@@ -346,12 +346,7 @@ async fn an_inconsistent_output_encryption_pair_is_rejected() {
     let h = Harness::new().await;
     let key = "arn:aws:kms:us-east-1:111111111111:key/00000000-0000-0000-0000-000000000000";
     for (algorithm, key_id, expected) in [
-        (
-            Some("KMS"),
-            None,
-            "Invalid Request: OutputS3Configuration.S3SseKmsKeyId cannot be empty for when \
-             OutputS3Configuration.S3SseAlgorithm is 'KMS'",
-        ),
+        (Some("KMS"), None, KMS_WITHOUT_KEY),
         (
             Some("AES256"),
             Some(key),

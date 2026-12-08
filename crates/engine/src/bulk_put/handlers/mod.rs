@@ -12,12 +12,13 @@
 //! transaction. The order is part of the wire contract because each step
 //! has its own error; a request wrong at two steps gets the earlier step's
 //! message. A missing table is answered before any `Invalid Request:`
-//! check, as the service answers it (measured). The input is listed by the
-//! runner on the operation's first claim, not here. The other three
-//! handlers share the three-layer operation ARN validation: shape, id
-//! shape, then existence in the caller's account. A foreign-account or
-//! foreign-region ARN answers the third layer without consulting storage,
-//! so the caller cannot learn whether the foreign operation exists.
+//! check, and a table in DELETING after them, as the service answers both
+//! (measured). The input is listed by the runner on the operation's first
+//! claim, not here. The other three handlers share the three-layer
+//! operation ARN validation: shape, id shape, then existence in the
+//! caller's account. A foreign-account or foreign-region ARN answers the
+//! third layer without consulting storage, so the caller cannot learn
+//! whether the foreign operation exists.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};

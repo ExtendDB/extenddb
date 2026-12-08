@@ -10,6 +10,7 @@
 use super::*;
 
 use crate::bulk_put::run_context::RecordedRunContext;
+use crate::bulk_put::store::BulkStore;
 
 mod config;
 use config::{resolved_input_configuration, resolved_output_configuration};
@@ -164,8 +165,17 @@ pub async fn handle_start_bulk_put_items(
     // not found, measured both immediately after DeleteTable and three
     // seconds later. CREATING and UPDATING were not
     // measured that day: UPDATING is accepted and CREATING keeps the
-    // in-use answer below.
+    // in-use answer below. On a table in DELETING the `Invalid Request:`
+    // checks of step 6 answer first, and only a request that passes them
+    // gets the not-found text (measured on the service 2026-11-24 with an
+    // empty OutputType, a one-character output prefix, a two-character
+    // input bucket, the input bucket `10.20.30.40`, an output with no
+    // S3Bucket, and KMS with no key id). The checks include the filesystem
+    // store's path rules and the climb rule of `prefix::check_prefixes`, so
+    // a prefix that one of them refuses gets that refusal here, where the
+    // service, which has neither rule, answers the not-found text.
     if table.table_status == TableStatus::Deleting {
+        check_invalid_request(ctx, store, &input)?;
         return Err(DynamoDbError::ValidationException(
             TABLE_DELETING_MESSAGE.to_owned(),
         ));
@@ -212,52 +222,8 @@ pub async fn handle_start_bulk_put_items(
     // the not-found text of step 5 whatever these checks would find
     // (measured on the service with a 1,025-character token, no token, each
     // inconsistent encryption pair, an empty OutputType and a one-character
-    // output prefix, twice each). Their order among themselves is kept as
-    // it was, since it is unmeasured, except that the token checks come
-    // before the output encryption pair: a request with no ClientToken and
-    // a bad pair answers the missing token (measured on the service, six
-    // times). SDKs fill the token in from the model's idempotency trait, so
-    // only a raw request can arrive without one. The length is counted in
-    // characters, as the service counts it.
-    let Some(token) = &input.client_token else {
-        return Err(DynamoDbError::ValidationException(
-            "Invalid Request: 1 validation error detected: Value null at 'clientToken' failed \
-             to satisfy constraint: Member must not be null"
-                .to_owned(),
-        ));
-    };
-    let cap = ctx.limits.max_bulk_client_token_chars;
-    if token.chars().count() > cap {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Invalid Request: 1 validation error detected: Value '{token}' at 'clientToken' \
-             failed to satisfy constraint: Member must have length less than or equal to {cap}"
-        )));
-    }
-    if input.output_s3_configuration.output_type.is_empty() {
-        return Err(DynamoDbError::ValidationException(
-            "Invalid Request: OutputS3Configuration.OutputType cannot be empty".to_owned(),
-        ));
-    }
-    validate_bucket_service(
-        &input.input_s3_configuration.s3_bucket,
-        "inputS3Configuration.s3Bucket",
-        INPUT_BUCKET_MEMBER,
-    )?;
-    // The output bucket's presence is checked at Start: an output
-    // configuration whose OutputType is set with no S3Bucket answers this
-    // message (measured on the service). Its existence and its owner
-    // are still decided when the first report record is produced. A
-    // present bucket with no S3KeyPrefix is accepted.
-    let Some(output_bucket) = &input.output_s3_configuration.s3_bucket else {
-        return Err(bucket_is_invalid(OUTPUT_BUCKET_MEMBER));
-    };
-    validate_bucket_service(
-        output_bucket,
-        "outputS3Configuration.s3Bucket",
-        OUTPUT_BUCKET_MEMBER,
-    )?;
-    prefix::check_prefixes(store, &input)?;
-    validate_output_encryption(&input.output_s3_configuration)?;
+    // output prefix, twice each).
+    check_invalid_request(ctx, store, &input)?;
 
     // The request identity. The fingerprint hashes the
     // request as submitted, except for the service defaults a retry may add
@@ -342,4 +308,57 @@ pub async fn handle_start_bulk_put_items(
         );
     }
     start_response(outcome, &ctx.region, account_limit)
+}
+
+/// Step 6, the service's own `Invalid Request:` checks. Their order among
+/// themselves is kept as it was, since it is unmeasured, except that the
+/// token checks come before the output encryption pair: a request with no
+/// ClientToken and a bad pair answers the missing token (measured on the
+/// service, six times). SDKs fill the token in from the model's idempotency
+/// trait, so only a raw request can arrive without one. The length is
+/// counted in characters, as the service counts it.
+fn check_invalid_request(
+    ctx: &OperationContext,
+    store: &BulkStore,
+    input: &StartBulkPutItemsInput,
+) -> Result<(), DynamoDbError> {
+    let Some(token) = &input.client_token else {
+        return Err(DynamoDbError::ValidationException(
+            "Invalid Request: 1 validation error detected: Value null at 'clientToken' failed \
+             to satisfy constraint: Member must not be null"
+                .to_owned(),
+        ));
+    };
+    let cap = ctx.limits.max_bulk_client_token_chars;
+    if token.chars().count() > cap {
+        return Err(DynamoDbError::ValidationException(format!(
+            "Invalid Request: 1 validation error detected: Value '{token}' at 'clientToken' \
+             failed to satisfy constraint: Member must have length less than or equal to {cap}"
+        )));
+    }
+    if input.output_s3_configuration.output_type.is_empty() {
+        return Err(DynamoDbError::ValidationException(
+            "Invalid Request: OutputS3Configuration.OutputType cannot be empty".to_owned(),
+        ));
+    }
+    validate_bucket_service(
+        &input.input_s3_configuration.s3_bucket,
+        "inputS3Configuration.s3Bucket",
+        INPUT_BUCKET_MEMBER,
+    )?;
+    // The output bucket's presence is checked at Start: an output
+    // configuration whose OutputType is set with no S3Bucket answers this
+    // message (measured on the service). Its existence and its owner
+    // are still decided when the first report record is produced. A
+    // present bucket with no S3KeyPrefix is accepted.
+    let Some(output_bucket) = &input.output_s3_configuration.s3_bucket else {
+        return Err(bucket_is_invalid(OUTPUT_BUCKET_MEMBER));
+    };
+    validate_bucket_service(
+        output_bucket,
+        "outputS3Configuration.s3Bucket",
+        OUTPUT_BUCKET_MEMBER,
+    )?;
+    prefix::check_prefixes(store, input)?;
+    validate_output_encryption(&input.output_s3_configuration)
 }

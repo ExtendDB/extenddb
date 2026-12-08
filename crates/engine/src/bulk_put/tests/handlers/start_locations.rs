@@ -33,9 +33,7 @@ async fn a_two_character_input_bucket_fails_the_service_minimum() {
     let message = expect_validation(start(&base_ctx(&h), body).await);
     assert_eq!(
         message,
-        "Invalid Request: 1 validation error detected: Value 'ab' at \
-         'inputS3Configuration.s3Bucket' failed to satisfy constraint: Member must have \
-         length greater than or equal to 3"
+        service_minimum_message("ab", "inputS3Configuration.s3Bucket")
     );
 }
 
@@ -53,7 +51,7 @@ async fn an_output_configuration_without_a_bucket_is_refused_at_start() {
         .remove("S3Bucket");
     assert_eq!(
         expect_validation(start(&base_ctx(&h), body).await),
-        "Invalid Request: OutputS3Configuration.S3Bucket is invalid"
+        BAD_OUTPUT_BUCKET
     );
 }
 
@@ -91,7 +89,7 @@ async fn a_dotted_ip_input_bucket_is_refused() {
     let body = with_input(start_body(), "S3Bucket", json!("10.20.30.40"));
     assert_eq!(
         expect_validation(start(&base_ctx(&h), body).await),
-        "Invalid Request: InputS3Configuration.S3Bucket is invalid"
+        BAD_INPUT_BUCKET
     );
 }
 
@@ -104,7 +102,7 @@ async fn a_dotted_ip_output_bucket_is_refused() {
     let body = with_output(start_body(), "S3Bucket", json!("10.20.30.40"));
     assert_eq!(
         expect_validation(start(&base_ctx(&h), body).await),
-        "Invalid Request: OutputS3Configuration.S3Bucket is invalid"
+        BAD_OUTPUT_BUCKET
     );
 }
 
@@ -141,11 +139,7 @@ async fn a_short_or_empty_input_prefix_fails_the_service_minimum() {
         let message = expect_validation(start(&base_ctx(&h), body).await);
         assert_eq!(
             message,
-            format!(
-                "Invalid Request: 1 validation error detected: Value '{prefix}' at \
-                 'inputS3Configuration.s3KeyPrefix' failed to satisfy constraint: Member must \
-                 have length greater than or equal to 3"
-            )
+            service_minimum_message(prefix, "inputS3Configuration.s3KeyPrefix")
         );
     }
     let body = with_input(start_body(), "S3KeyPrefix", json!("abc"));

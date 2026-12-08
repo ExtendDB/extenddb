@@ -264,12 +264,16 @@ async fn a_table_that_is_not_active_answers_the_in_use_error() {
     );
 }
 
+/// A start against a table in DELETING answers 400 ValidationException
+/// `Invalid Request: Table not found`, both immediately after DeleteTable
+/// and three seconds later, not the in-use error a CREATING table gets
+/// (measured on the service). The `Invalid Request:` checks of step 6 run
+/// first on such a table: each shape below answers its own text, and only
+/// the valid request gets the not-found text (measured on the service
+/// 2026-11-24). A missing table answers before those checks
+/// (`a_missing_table_is_rejected_before_every_invalid_request_check`).
 #[tokio::test]
-async fn a_table_being_deleted_answers_the_table_not_found_validation() {
-    // Measured on the service: a start against a table in DELETING
-    // answers 400 ValidationException with this text, both immediately
-    // after DeleteTable and three seconds later, not the in-use error a
-    // CREATING table gets.
+async fn a_table_being_deleted_answers_each_invalid_request_check_before_not_found() {
     let h = Harness::new().await;
     Harness::create_table(&h.storage, "going").await;
     // A delay of a second or more leaves the delete at DELETING with a
@@ -298,11 +302,51 @@ async fn a_table_being_deleted_answers_the_table_not_found_validation() {
         extenddb_core::types::TableStatus::Deleting,
         "the delay must leave the table DELETING"
     );
-    let body = with_top(start_body(), "TableName", json!("going"));
-    assert_eq!(
-        expect_validation(start(&base_ctx(&h), body).await),
-        "Invalid Request: Table not found"
-    );
+    let ctx = base_ctx(&h);
+    for (shape, body, expected) in [
+        (
+            "empty OutputType",
+            with_output(start_body(), "OutputType", json!([])),
+            EMPTY_OUTPUT_TYPE,
+        ),
+        (
+            "output prefix of one character",
+            with_output(start_body(), "S3KeyPrefix", json!("o")),
+            service_minimum_message("o", "outputS3Configuration.s3KeyPrefix").as_str(),
+        ),
+        (
+            "input bucket of two characters",
+            with_input(start_body(), "S3Bucket", json!("ab")),
+            service_minimum_message("ab", "inputS3Configuration.s3Bucket").as_str(),
+        ),
+        (
+            "input bucket 10.20.30.40",
+            with_input(start_body(), "S3Bucket", json!("10.20.30.40")),
+            BAD_INPUT_BUCKET,
+        ),
+        (
+            "output with no S3Bucket",
+            start_without_output_member("S3Bucket"),
+            BAD_OUTPUT_BUCKET,
+        ),
+        (
+            "KMS with no key",
+            with_output(start_body(), "S3SseAlgorithm", json!("KMS")),
+            KMS_WITHOUT_KEY,
+        ),
+        (
+            "a valid request",
+            start_body(),
+            "Invalid Request: Table not found",
+        ),
+    ] {
+        let body = with_top(body, "TableName", json!("going"));
+        assert_eq!(
+            expect_validation(start(&ctx, body).await),
+            expected,
+            "{shape}"
+        );
+    }
 }
 
 /// The two quotas on the listing end the run before the files are

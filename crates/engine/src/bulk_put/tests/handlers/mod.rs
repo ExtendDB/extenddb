@@ -46,6 +46,10 @@ const BAD_ID: &str = "Invalid Request: Bulk operation ARN is invalid.";
 const ION_REFUSED: &str = "InputFormat ION is not supported by this server";
 const BAD_PREFIX: &str = "S3KeyPrefix contains an invalid path component";
 const EMPTY_OUTPUT_TYPE: &str = "Invalid Request: OutputS3Configuration.OutputType cannot be empty";
+const BAD_INPUT_BUCKET: &str = "Invalid Request: InputS3Configuration.S3Bucket is invalid";
+const BAD_OUTPUT_BUCKET: &str = "Invalid Request: OutputS3Configuration.S3Bucket is invalid";
+const KMS_WITHOUT_KEY: &str = "Invalid Request: OutputS3Configuration.S3SseKmsKeyId cannot be \
+                               empty for when OutputS3Configuration.S3SseAlgorithm is 'KMS'";
 const CONFIG_TOO_BIG: &str = "S3 configuration exceeds 8192 bytes";
 const BULK_DISABLED: &str =
     "Bulk operations are disabled. Configure [bulk] in extenddb.toml to enable.";
@@ -54,6 +58,15 @@ const TABLE_BUSY: &str = "Table has ongoing bulk operations, please wait and try
 const IDEMPOTENT_MISMATCH: &str = "Specified idempotent token was already used with different \
                                    request parameters within the idempotency window";
 const TABLE_NOT_FOUND: &str = "Requested resource not found";
+
+/// The service's `Invalid Request:` text for a bucket name or key prefix
+/// under three characters.
+fn service_minimum_message(value: &str, path: &str) -> String {
+    format!(
+        "Invalid Request: 1 validation error detected: Value '{value}' at '{path}' failed to \
+         satisfy constraint: Member must have length greater than or equal to 3"
+    )
+}
 
 // Context and request plumbing.
 
@@ -172,6 +185,16 @@ fn with_output(mut body: Value, key: &str, value: Value) -> Value {
 
 fn with_top(mut body: Value, key: &str, value: Value) -> Value {
     body[key] = value;
+    body
+}
+
+/// `start_body` with one member removed from `OutputS3Configuration`.
+fn start_without_output_member(key: &str) -> Value {
+    let mut body = start_body();
+    body["OutputS3Configuration"]
+        .as_object_mut()
+        .unwrap()
+        .remove(key);
     body
 }
 

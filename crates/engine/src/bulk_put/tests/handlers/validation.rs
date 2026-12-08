@@ -182,16 +182,6 @@ fn start_without_input_member(key: &str) -> Value {
     body
 }
 
-/// `start_body` with one member removed from `OutputS3Configuration`.
-fn start_without_output_member(key: &str) -> Value {
-    let mut body = start_body();
-    body["OutputS3Configuration"]
-        .as_object_mut()
-        .unwrap()
-        .remove(key);
-    body
-}
-
 #[tokio::test]
 async fn start_missing_input_configuration_answers_the_null_member_validation() {
     let h = Harness::new().await;
