@@ -49,12 +49,11 @@ pub(super) async fn import_table(
     // orphaned destination table behind.
     let source_path = validate_path(&input.file_source.path, &ctx.import_paths, &ctx.account_id)?;
 
-    tracing::info!(
-        account_id = %ctx.account_id,
-        operation = "ImportTable",
-        table_name = %tcp.table_name,
-        resolved_path = %source_path.display(),
-        "import/export file access"
+    log_file_access(
+        &ctx.account_id,
+        "ImportTable",
+        &tcp.table_name,
+        &source_path,
     );
 
     // Check file size against limit.
@@ -312,12 +311,11 @@ pub(super) async fn export_table(
         })?;
     }
 
-    tracing::info!(
-        account_id = %ctx.account_id,
-        operation = "ExportTableToPointInTime",
-        table_name = %table_name,
-        resolved_path = %output_path.display(),
-        "import/export file access"
+    log_file_access(
+        &ctx.account_id,
+        "ExportTableToPointInTime",
+        &table_name,
+        &output_path,
     );
 
     let mut file = create_export_file(&output_path).await?;
@@ -467,6 +465,24 @@ async fn wait_for_table_active(
     )))
 }
 
+/// Log the file an import reads or an export writes. The table name and the
+/// path are Debug fields, which escape control characters, so a value that
+/// holds a line break or a terminal escape sequence stays inside this one log
+/// line. Both come from the request, and `ImportTable` logs the table name
+/// before it checks that name. Through the server only the path can hold
+/// control characters, since the server checks the table name before the
+/// handler runs (#830). The escape of the table name covers a caller that
+/// reaches the handler without that check.
+fn log_file_access(account_id: &str, operation: &str, table_name: &str, path: &Path) {
+    tracing::info!(
+        account_id = %account_id,
+        operation,
+        table_name = ?table_name,
+        resolved_path = ?path,
+        "import/export file access"
+    );
+}
+
 fn epoch_seconds() -> f64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -507,5 +523,122 @@ mod import_warm_throughput_tests {
         assert_eq!(gsis[0].index_name, "gsi");
         assert_eq!(gsis[0].warm_throughput, None);
         assert!(gsis[0].provisioned_throughput.is_some());
+    }
+}
+
+#[cfg(test)]
+mod file_access_log_tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use tracing::instrument::WithSubscriber;
+
+    use crate::{handle_create_table, handle_export_table, handle_import_table};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A line feed, a forged log line, a carriage return and escape sequences.
+    const FORGED: &str = "x\n2026-10-31T23:59:59.000000Z  INFO forged line\r\n\x1b[31mred\x1b[0m";
+
+    /// The answer of `request` and what it logs, in the text format `serve`
+    /// uses, without colours.
+    async fn logged<F: std::future::Future>(request: F) -> (F::Output, String) {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let answer = request.with_subscriber(subscriber).await;
+        let log = String::from_utf8(capture.0.lock().expect("capture lock").clone());
+        (answer, log.expect("a UTF-8 log"))
+    }
+
+    /// The access record of `log`. A field logged with Display would end the
+    /// record at the forged line feed, and the forged line, the carriage
+    /// return and the escapes would reach the log.
+    fn access_record(log: &str) -> &str {
+        assert!(!log.contains('\r') && !log.contains('\x1b'), "{log:?}");
+        let forged: Vec<&str> = log.lines().filter(|l| l.contains("forged line")).collect();
+        assert_eq!(forged.len(), 1, "the lines with the forged text: {log:?}");
+        assert!(forged[0].contains("import/export file access"), "{log:?}");
+        forged[0]
+    }
+
+    /// `ImportTable` logs the table name and the path of the request.
+    #[tokio::test]
+    async fn the_import_handler_keeps_its_access_record_on_one_line() {
+        let dir = tempfile::TempDir::new().expect("a scratch directory");
+        let mut ctx = crate::test_context::catalog_context(&dir).await;
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("the scratch path")
+            .join("imports");
+        let file = root.join(&*ctx.account_id).join(format!("{FORGED}.json"));
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("the account directory");
+        std::fs::write(&file, "").expect("the import file");
+        ctx.import_paths = Arc::from(vec![Arc::new(root)]);
+        let request = json!({
+            "FileSource": {"Path": file.display().to_string()},
+            "InputFormat": "DYNAMODB_JSON",
+            "TableCreationParameters": {
+                "TableName": FORGED,
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }
+        });
+        let (_, log) = logged(handle_import_table(request, &ctx)).await;
+        let record = access_record(&log);
+        assert!(record.contains(r#"table_name="x\n2026-10-31"#), "{record}");
+        assert!(record.contains(r"/x\n2026-10-31"), "{record}");
+    }
+
+    /// `ExportTableToPointInTime` logs the path of the request.
+    #[tokio::test]
+    async fn the_export_handler_keeps_its_access_record_on_one_line() {
+        let dir = tempfile::TempDir::new().expect("a scratch directory");
+        let mut ctx = crate::test_context::catalog_context(&dir).await;
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("the scratch path")
+            .join("exports");
+        std::fs::create_dir(&root).expect("the export root");
+        ctx.export_paths = Arc::from(vec![Arc::new(root.clone())]);
+        handle_create_table(
+            json!({
+                "TableName": "orders",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+            &ctx,
+        )
+        .await
+        .expect("CreateTable");
+        let file = root.join(&*ctx.account_id).join(format!("{FORGED}.json"));
+        let request = json!({
+            "TableArn": format!("arn:aws:dynamodb:{}:{}:table/orders", ctx.region, ctx.account_id),
+            "FilePath": file.display().to_string(),
+        });
+        let (answer, log) = logged(handle_export_table(request, &ctx)).await;
+        answer.expect("ExportTableToPointInTime");
+        let record = access_record(&log);
+        assert!(record.contains(r#"table_name="orders""#), "{record}");
+        assert!(record.contains(r"/x\n2026-10-31"), "{record}");
     }
 }
