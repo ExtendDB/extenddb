@@ -217,13 +217,15 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tx.rollback().await.unwrap();
+        // Migration 13 runs only when no other session holds the catalog
+        // database, and the session of this pool is not a migrator's.
+        holder.close().await;
     };
     let (a, b, ()) = tokio::join!(
         prepare_to_serve(&PostgresCatalogMigrations, &target, &apply, &progress),
         prepare_to_serve(&PostgresCatalogMigrations, &target, &apply, &progress),
         free,
     );
-    holder.close().await;
     let mut applied: Vec<usize> = [a.expect("first"), b.expect("second")]
         .iter()
         .map(|p| p.run.as_ref().expect("each took the lock").applied.len())
