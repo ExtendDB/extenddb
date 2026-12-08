@@ -28,6 +28,7 @@ from lifecycle_helpers import (
     _patch_config_port,
     _pg_args,
     _run_extenddb,
+    _set_run_dir,
     _wait_for_server,
 )
 
@@ -367,7 +368,9 @@ class TestCliLifecycle:
         """With port = 0 in the configuration, the PID file is named for the
         port the system picked. catalog-check reads the configuration's port, so
         it looks at every PID file in the run directory and refuses to run
-        beside the daemon."""
+        beside the daemon. The test gives the daemon a run directory of its
+        own, because the default one also holds the PID files of other
+        servers, such as the shared test server."""
         import re
 
         _run_extenddb(
@@ -376,6 +379,7 @@ class TestCliLifecycle:
             env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
         )
         _patch_config_port(cli_env["config_path"], 0)
+        _set_run_dir(cli_env["config_path"], cli_env["run_dir"])
         result = _run_extenddb("serve", config=cli_env["config_path"], check=False)
         port = re.search(r"starting on 127\.0\.0\.1:(\d+)", result.stdout).group(1)
         try:

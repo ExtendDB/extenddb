@@ -121,6 +121,24 @@ def _patch_config_port(config_path, port):
         f.write(new_content)
 
 
+def _set_run_dir(config_path, run_dir):
+    """Pin the server's PID-file directory to the test's isolated run_dir."""
+    with open(config_path) as f:
+        content = f.read()
+    if re.search(r"^\s*#?\s*run_dir\s*=", content, re.M):
+        content = re.sub(
+            r"^\s*#?\s*run_dir\s*=.*$", f'run_dir = "{run_dir}"', content, count=1, flags=re.M
+        )
+    else:
+        content = content.replace(
+            'bind_addr = "127.0.0.1"',
+            f'bind_addr = "127.0.0.1"\nrun_dir = "{run_dir}"',
+            1,
+        )
+    with open(config_path, "w") as f:
+        f.write(content)
+
+
 def _init_args(cli_env):
     """Return CLI args for extenddb init including all connection details."""
     args = list(_pg_args())
