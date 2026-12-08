@@ -392,6 +392,12 @@ fn take_pid_file(pid_file: Option<PathBuf>) -> anyhow::Result<PidFileGuard> {
     })
 }
 
+/// Whether to skip the clock skew check: only in dev mode, which prints the
+/// banner and warning that say it is off.
+fn skips_clock_skew_check(ignore_clock_skew: bool, dev_mode: bool) -> bool {
+    ignore_clock_skew && dev_mode
+}
+
 /// Inner serve function — separated so [`serve`] can clean up the PID file on
 /// any error path.
 async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
@@ -679,7 +685,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     });
     let auth: Arc<dyn extenddb_auth::AuthProvider> = Arc::new(
         extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone())
-            .with_ignore_clock_skew(ignore_clock_skew && dev_mode),
+            .with_ignore_clock_skew(skips_clock_skew_check(ignore_clock_skew, dev_mode)),
     );
 
     // Phase 3: Build the authorization cache.
@@ -1383,7 +1389,9 @@ mod tests {
     use extenddb_storage::CancellationToken;
     use extenddb_storage::hooks::{Reregistration, ServingRegistrar};
 
-    use super::{BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file};
+    use super::{
+        BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file, skips_clock_skew_check,
+    };
 
     type Events = Arc<Mutex<Vec<&'static str>>>;
 
@@ -1687,5 +1695,11 @@ mod tests {
         std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
         remove_own_pid_file(&path);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn ignore_clock_skew_needs_dev_mode() {
+        assert!(!skips_clock_skew_check(true, false));
+        assert!(skips_clock_skew_check(true, true));
     }
 }

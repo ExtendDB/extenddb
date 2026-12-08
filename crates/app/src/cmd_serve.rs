@@ -171,14 +171,9 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         // `tracing::warn!` here would print nothing: no subscriber is installed
         // until `serve_inner` runs.
     }
-    let ignore_clock_skew = cfg!(feature = "dev-mode") && {
-        use extenddb_server::dev_credentials::{ENV_IGNORE_CLOCK_SKEW, read_switch};
-        read_switch(
-            ENV_IGNORE_CLOCK_SKEW,
-            "turn off the X-Amz-Date clock skew check",
-            std::env::var_os(ENV_IGNORE_CLOCK_SKEW),
-        )?
-    };
+    let ignore_clock_skew = ignore_clock_skew(std::env::var_os(
+        extenddb_server::dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+    ))?;
 
     let bind_addr = format!("{}:{}", app_config.server.bind_addr, port);
 
@@ -472,6 +467,18 @@ fn render_startup_warnings(warnings: &[extenddb_storage::config::StartupWarning]
     out
 }
 
+/// Read `EXTENDDB_DEV_IGNORE_CLOCK_SKEW` from `value`. Only a dev-mode build
+/// reads it; any other build keeps the clock skew check on.
+fn ignore_clock_skew(value: Option<std::ffi::OsString>) -> anyhow::Result<bool> {
+    use extenddb_server::dev_credentials::{ENV_IGNORE_CLOCK_SKEW, read_switch};
+    Ok(cfg!(feature = "dev-mode")
+        && read_switch(
+            ENV_IGNORE_CLOCK_SKEW,
+            "turn off the X-Amz-Date clock skew check",
+            value,
+        )?)
+}
+
 /// True for a bind address that only this host can reach.
 fn is_loopback_host(host: &str) -> bool {
     host == "localhost"
@@ -619,7 +626,10 @@ fn dev_mode_banner_lines(
 
 #[cfg(test)]
 mod tests {
-    use super::{ServeArgs, dev_mode_banner_lines, is_loopback_host, render_startup_warnings};
+    use super::{
+        ServeArgs, dev_mode_banner_lines, ignore_clock_skew, is_loopback_host,
+        render_startup_warnings,
+    };
     use clap::Parser;
     use extenddb_server::dev_credentials::{
         DevCredential, ENV_DISABLE_EXAMPLE, ENV_IGNORE_CLOCK_SKEW, EXAMPLE_ACCESS_KEY_ID,
@@ -757,6 +767,15 @@ mod tests {
                 "  Note: dev_allowed_hosts entry 'bad host' was ignored: list a bare host name \
                  with no port, scheme or wildcard, such as app.test.",
             ]
+        );
+    }
+
+    /// The Test job builds without dev mode, so this fails if the `cfg!` goes.
+    #[test]
+    fn only_a_dev_mode_build_ignores_clock_skew() {
+        assert_eq!(
+            ignore_clock_skew(Some("1".into())).unwrap(),
+            cfg!(feature = "dev-mode")
         );
     }
 
