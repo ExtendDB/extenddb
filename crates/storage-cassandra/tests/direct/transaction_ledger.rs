@@ -304,14 +304,15 @@ async fn test_read_nonexistent_ledger_entry() {
 // COMMITTING recovery and secondary-index rows.
 // ---------------------------------------------------------------------------
 
-/// Read the base row's `version` and `prepared_txn_id` for key `pk` and string sort key `sk`.
+/// Read the base row's `version` and `prepared_txn_id` for key `pk` and string
+/// sort key `sk`, or `None` when the key has no row.
 async fn base_row_state(
     engine: &extenddb_storage_cassandra::CassandraEngine,
     keyspace: &str,
     table_id: &str,
     pk: &str,
     sk: Option<&str>,
-) -> (Option<i64>, Option<Uuid>) {
+) -> Option<(Option<i64>, Option<Uuid>)> {
     use cdrs_tokio::types::IntoRustByName as _;
     let table = format!("items_{}", table_id.replace('-', "_"));
     let sk = sk.map_or(String::new(), |sk| format!(" AND sk_s = '{sk}'"));
@@ -324,11 +325,11 @@ async fn base_row_state(
     )
     .await
     .unwrap();
-    let row = rows.into_iter().next().expect("row");
-    (
+    let row = rows.into_iter().next()?;
+    Some((
         row.get_by_name("version").ok().flatten(),
         row.get_by_name("prepared_txn_id").ok().flatten(),
-    )
+    ))
 }
 
 /// GSI keys of every index row for item `id`, read straight from the index table.
@@ -454,8 +455,9 @@ async fn test_committing_recovery_leaves_a_row_a_later_writer_owns_alone() {
         .put_item(&table.key_info, k3.clone(), false, None, &maps, None)
         .await
         .unwrap();
-    let (version_before, prepared) =
-        base_row_state(&engine, &keyspace, &table_id, "rec", None).await;
+    let (version_before, prepared) = base_row_state(&engine, &keyspace, &table_id, "rec", None)
+        .await
+        .expect("the row of rec");
     assert!(prepared.is_none());
     assert_eq!(
         gsi_rows_for(&engine, &keyspace, &table_id, "GsiIdx", "rec").await,
@@ -477,7 +479,9 @@ async fn test_committing_recovery_leaves_a_row_a_later_writer_owns_alone() {
         .unwrap();
     engine.recover_transaction(&keyspace, txn_id).await.unwrap();
 
-    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "rec", None).await;
+    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "rec", None)
+        .await
+        .expect("the row of rec");
     assert_eq!(
         version_after, version_before,
         "recovery rewrote a row it does not own"
@@ -518,7 +522,9 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_row_it_commits() {
         .put_item(&table.key_info, k1.clone(), false, None, &maps, None)
         .await
         .unwrap();
-    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "own", None).await;
+    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "own", None)
+        .await
+        .expect("the row of own");
 
     let txn_id = Uuid::new_v4();
     let data_table = format!("items_{}", table_id.replace('-', "_"));
@@ -550,8 +556,9 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_row_it_commits() {
         .unwrap();
     engine.recover_transaction(&keyspace, txn_id).await.unwrap();
 
-    let (version_after, prepared) =
-        base_row_state(&engine, &keyspace, &table_id, "own", None).await;
+    let (version_after, prepared) = base_row_state(&engine, &keyspace, &table_id, "own", None)
+        .await
+        .expect("the row of own");
     assert!(prepared.is_none(), "recovery left the fence in place");
     assert!(
         version_after.is_some() && version_after > version_before,
@@ -594,7 +601,9 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_commit_that_landed
         .put_item(&table.key_info, k1.clone(), false, None, &maps, None)
         .await
         .unwrap();
-    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "landed", None).await;
+    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "landed", None)
+        .await
+        .expect("the row of landed");
     let committed_version = version_before.unwrap() + 10;
     let txn_timestamp = 1_700_000_000_000_i64;
     let data_table = format!("items_{}", table_id.replace('-', "_"));
@@ -639,7 +648,9 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_commit_that_landed
         vec!["K2"],
         "recovery left the index rows of the landed commit unrepaired"
     );
-    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "landed", None).await;
+    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "landed", None)
+        .await
+        .expect("the row of landed");
     assert_eq!(
         version_after,
         Some(committed_version),
@@ -752,9 +763,11 @@ async fn test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was() {
             let after = engine.get_item(&table.key_info, &key).await.unwrap();
             assert_eq!(after, before, "{case}");
             if held == DeletedKey::OtherMarker {
-                let (_, left) =
-                    base_row_state(&engine, &keyspace, &table.key_info.table_id, &pk, sk_val).await;
-                assert_eq!(left, Some(marker), "{case}: the other marker");
+                let left =
+                    base_row_state(&engine, &keyspace, &table.key_info.table_id, &pk, sk_val)
+                        .await
+                        .map(|(_, left)| left);
+                assert_eq!(left, Some(Some(marker)), "{case}: the other marker");
                 continue;
             }
             let put = [TransactWriteOp::Put {

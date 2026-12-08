@@ -2001,7 +2001,8 @@ impl CassandraEngine {
     /// marks a row that exists only because a PREPARE planted it, and rollback
     /// deletes such a row: `rollback_single_operation` and `recover_rollback_op`
     /// run `DELETE .. IF prepared_txn_id = ? AND created_to_prepare = true`
-    /// before they fall back to clearing `prepared_txn_id`. A committed row that
+    /// before they fall back to clearing the marker: `prepared_txn_id`, and in
+    /// `recover_rollback_op` also `prepared_txn_timestamp`. A committed row that
     /// kept the flag would match that DELETE when a later transaction that
     /// touched the key was cancelled, and the committed item would be lost.
     /// Clearing the flag here makes the DELETE skip the row.
@@ -2817,7 +2818,8 @@ impl CassandraEngine {
         // CHECK falls through to the generic logic below: a created_to_prepare
         // marker (planted when the checked item was absent) is deleted; a
         // pre-existing checked item was never prepared, so neither the DELETE nor
-        // the prepared_txn_id-clear UPDATE below applies to it — both are no-ops.
+        // the UPDATE below that clears both marker columns applies to it, and
+        // both are no-ops.
         let table = data_table_name(&op.table_id);
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
         let sk = ledger_sk(op)?;
