@@ -1,0 +1,31 @@
+# Runs devtools/check-account-ids; its docstring says which account IDs pass.
+name: Account IDs
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+# Same grouping as fmt.yml: a new push to a pull request supersedes its
+# in-flight run, and every other run gets a group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  account-ids:
+    # The runner group of the required checks, so that this check does not
+    # wait on the shared ubuntu-latest pool if it becomes a required one.
+    runs-on: extenddb_ubuntu-2404_4-core
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Run the check's self-test
+        run: python3 devtools/check-account-ids --selftest
+      - name: Check that every account ID is an example ID
+        run: python3 devtools/check-account-ids

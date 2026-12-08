@@ -1,4 +1,8 @@
-# extenddb — Requirements Document
+---
+description: "What ExtendDB must do: the DynamoDB API surface, SDK compatibility, storage independence, and the non-goals."
+---
+
+# Requirements
 
 **Version:** 1.0
 **Date:** 2026-04-03
@@ -97,7 +101,7 @@ Error responses must be byte-for-byte compatible with DynamoDB:
 
 **Requirements:**
 - REQ-ERR-001: Error JSON must contain `__type` field with `com.amazonaws.dynamodb.v20120810#` prefix
-- REQ-ERR-002: Error JSON must contain a message field with descriptive text, under the key DynamoDB uses for that error. Raw bodies measured in us-east-1 between 2026-10-29 and 2026-11-19 carry `Message` on `TransactionCanceledException`, `IdempotentParameterMismatchException`, `TransactionInProgressException`, `AccessDeniedException` and `SerializationException`. They carry `message` on `ValidationException`, `ConditionalCheckFailedException`, `ResourceNotFoundException`, `ResourceInUseException`, `TableNotFoundException`, `BackupNotFoundException`, `PointInTimeRecoveryUnavailableException`, `TransactionConflictException`, `LimitExceededException`, `ProvisionedThroughputExceededException`, `InternalServerError`, `UnrecognizedClientException`, `InvalidSignatureException`, `MissingAuthenticationTokenException` and `IncompleteSignatureException`
+- REQ-ERR-002: Error JSON must contain a message field with descriptive text, under the key DynamoDB uses for that error. Raw bodies measured in us-east-1 between 2026-10-29 and 2026-11-19 carry `Message` on `TransactionCanceledException`, `IdempotentParameterMismatchException`, `TransactionInProgressException`, `AccessDeniedException` and `SerializationException`. They carry `message` on `ValidationException`, `ConditionalCheckFailedException`, `ResourceNotFoundException`, `ResourceInUseException`, `TableNotFoundException`, `BackupNotFoundException`, `PointInTimeRecoveryUnavailableException`, `TransactionConflictException`, `LimitExceededException`, `ProvisionedThroughputExceededException`, `InternalServerError`, `UnrecognizedClientException`, `InvalidSignatureException`, `MissingAuthenticationTokenException` and `IncompleteSignatureException`. A `SerializationException` for a body that does not parse as JSON, or that nests past the parser's ceiling, has no message field, as on the service
 - REQ-ERR-003: HTTP status codes must match DynamoDB exactly (see error catalog below)
 - REQ-ERR-004: SDK retry behavior must work identically (throttling errors return 400, not 429)
 
@@ -666,7 +670,7 @@ DynamoDB SDKs support optional endpoint discovery via the `DescribeEndpoints` op
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

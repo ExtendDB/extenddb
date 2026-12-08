@@ -95,12 +95,12 @@ class TestConsoleContentSecurityPolicy:
         # A create redirects (303); the access key page shows the secret (200).
         steps = [
             ("/accounts/new", {"account_id": a, "account_name": f"csp-{a}"}, 303),
-            (f"/accounts/{a}/users/new", user, 303),
+            (f"/accounts/{a}/new-user", user, 303),
             (f"/accounts/{a}/users/u1/access-keys/new", {}, 200),
             (f"/accounts/{a}/users/u1/policies/new", policy, 303),
-            (f"/accounts/{a}/groups/new", {"group_name": "g1"}, 303),
+            (f"/accounts/{a}/new-group", {"group_name": "g1"}, 303),
             (f"/accounts/{a}/groups/g1/policies/new", policy, 303),
-            (f"/accounts/{a}/roles/new", role, 303),
+            (f"/accounts/{a}/new-role", role, 303),
             (f"/accounts/{a}/roles/r1/policies/new", policy, 303),
         ]
         try:
