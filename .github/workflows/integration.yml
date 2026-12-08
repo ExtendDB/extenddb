@@ -92,19 +92,20 @@ jobs:
 
   run-integration:
     # Pull request jobs run on GitHub's standard ubuntu-24.04 runner (4 vCPU,
-    # 16 GB RAM, 14 GB SSD). Merge group, push, scheduled and manual runs use
-    # the ExtendDB runner group extenddb_ubuntu-2404_4-core (4 vCPU, 16 GB RAM,
-    # 150 GB SSD). #379 moved every job to the group because jobs on the
-    # shared hosted pool waited 10 to 90 minutes to start (2026-09-29/30). The
-    # merge queue's check timeout was 30 minutes then, and it expired before
-    # those jobs started. Merge group jobs stay on the group so that they do
-    # not wait for the hosted pool. The PR_RUNNER configuration variable
-    # replaces ubuntu-24.04 for pull requests from branches of this
-    # repository: set it to extenddb_ubuntu-2404_4-core to put them back on
-    # the group. The expression reads PR_RUNNER only when the head repository
-    # is this one, so it gives ubuntu-24.04 to pull requests from forks.
-    # The pull request label is ubuntu-24.04 because ubuntu-latest moves to
-    # 26.04 and this job compiles Rust. Move to 26 deliberately.
+    # 16 GB RAM, and a 145 GB root file system when measured on 2026-12-08).
+    # Merge group, push, scheduled and manual runs use the ExtendDB runner
+    # group extenddb_ubuntu-2404_4-core (4 vCPU, 16 GB RAM, 150 GB SSD). #379
+    # moved every job to the group because jobs on the shared hosted pool
+    # waited 10 to 90 minutes to start (2026-09-29/30). The merge queue's
+    # check timeout was 30 minutes then, and it expired before those jobs
+    # started. Merge group jobs stay on the group so that they do not wait for
+    # the hosted pool. The PR_RUNNER configuration variable replaces
+    # ubuntu-24.04 for pull requests from branches of this repository: set it
+    # to extenddb_ubuntu-2404_4-core to put them back on the group. The
+    # expression reads PR_RUNNER only when the head repository is this one,
+    # so it gives ubuntu-24.04 to pull requests from forks. The pull request
+    # label is ubuntu-24.04 because ubuntu-latest moves to 26.04 and this job
+    # compiles Rust. Move to 26 deliberately.
     runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # On main's 25 Integration push runs of 18 to 25 Nov 2026, the 74
     # successful shard jobs took 20.0 to 27.9 minutes. 7.3 to 9.1 minutes of
