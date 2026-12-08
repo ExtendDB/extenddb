@@ -228,7 +228,9 @@ async fn a_request_after_the_data_drop_is_table_not_found() {
 /// the table not found, as main answered and as the service answers index
 /// reads late in its window (measured 2026-11-27). With the row ACTIVE, the
 /// missing index table is a GSI delete that committed after the read resolved
-/// the index, and the answer stays IndexNotFound.
+/// the index, and the answer stays IndexNotFound. With the row gone and the
+/// name created again, the answer is the table not found: the row is read by
+/// the table id of the key info, and the new table has another id.
 #[tokio::test]
 async fn an_index_read_after_the_drop_is_table_not_found() {
     if base_conn().is_none() {
@@ -264,13 +266,29 @@ async fn an_index_read_after_the_drop_is_table_not_found() {
 
     let (mut condition, maps) = query_pk("x");
     condition.pk_path = vec![PathElement::Attribute("gk".to_owned())];
-    for (status, table_gone) in [("DELETING", true), ("ACTIVE", false)] {
-        sqlx::query("UPDATE tables SET table_status = $1 WHERE table_id = $2")
-            .bind(status)
-            .bind(&key_info.table_id)
-            .execute(&s.catalog)
-            .await
-            .expect("set the status");
+    for (status, table_gone) in [("DELETING", true), ("ACTIVE", false), ("gone", true)] {
+        if status == "gone" {
+            // The read resolved gsi1 before the row went, so the index row
+            // stays for it: this scratch catalog drops the cascade first.
+            sqlx::query("ALTER TABLE indexes DROP CONSTRAINT indexes_table_id_fkey")
+                .execute(&s.catalog)
+                .await
+                .expect("keep the index row of the removed table");
+            sqlx::query("DELETE FROM tables WHERE table_id = $1")
+                .bind(&key_info.table_id)
+                .execute(&s.catalog)
+                .await
+                .expect("remove the row");
+            set_delay(&s.catalog, "0").await;
+            create_table_with_gsi(&s).await;
+        } else {
+            sqlx::query("UPDATE tables SET table_status = $1 WHERE table_id = $2")
+                .bind(status)
+                .bind(&key_info.table_id)
+                .execute(&s.catalog)
+                .await
+                .expect("set the status");
+        }
         let query = s
             .engine
             .query(
