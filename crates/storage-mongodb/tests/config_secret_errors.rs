@@ -11,49 +11,7 @@
 
 use extenddb_storage_mongodb::{MongoBootstrapper, MongoStorageConfig, backend};
 
-/// A secret that sits in a quoted string.
-const SECRET: &str = "sentinel-secret-1441";
-/// A secret that TOML reads as a number.
-const NUMBER: &str = "7771441";
-
-/// A config file that is removed when the test ends.
-struct ConfigFile(std::path::PathBuf);
-
-impl ConfigFile {
-    fn new(name: &str, content: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("extenddb-1441-{}-{name}.toml", std::process::id()));
-        std::fs::write(&path, content).expect("write config");
-        Self(path)
-    }
-
-    fn path(&self) -> &str {
-        self.0.to_str().expect("utf-8 path")
-    }
-}
-
-impl Drop for ConfigFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Both forms of the error, as `init` prints (`Display`) and as a log line
-/// with `{:?}` prints it.
-fn both(error: &impl std::fmt::Display, debug: &impl std::fmt::Debug) -> String {
-    format!("{error} / {debug:?}")
-}
-
-fn assert_clean(message: &str) {
-    assert!(
-        !message.contains(SECRET),
-        "the error carries the secret: {message}"
-    );
-    assert!(
-        !message.contains(NUMBER),
-        "the error carries the number: {message}"
-    );
-}
+use extenddb_storage::config_secret_support::{ConfigFile, NUMBER, SECRET, assert_clean, both};
 
 const SECTION: &str = "[storage.mongodb]\n";
 
