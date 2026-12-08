@@ -61,6 +61,7 @@ mod tests {
             tags: None,
             deletion_protection_enabled: None,
             table_class: None,
+            warm_throughput: None,
         };
 
         engine
@@ -148,5 +149,41 @@ mod tests {
             .index_info_by_table_id(&table.key_info.table_id, "NoSuchIndex")
             .await;
         assert!(missing.is_err(), "unknown index should return an error");
+    }
+
+    /// The UPDATING window checks every backend runs
+    /// (`extenddb_storage::update_window_conformance`).
+    #[tokio::test]
+    async fn update_table_opens_one_window_for_changes_sent_together() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use extenddb_storage::management_store::SettingsStore;
+        let isolated = crate::helpers::isolated_engine("upd_window").await;
+        let seed = serde_json::from_value(serde_json::json!({
+            "TableName": "seed",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .expect("seed table");
+        let account = crate::helpers::isolated_account(&isolated, seed).await;
+        let settings = std::sync::Arc::new(isolated.settings());
+        let set_delay = move |value: &'static str| -> futures::future::BoxFuture<'static, ()> {
+            let settings = std::sync::Arc::clone(&settings);
+            Box::pin(async move {
+                settings
+                    .set_setting("control_plane_delay_seconds", value)
+                    .await
+                    .expect("delay");
+            })
+        };
+        extenddb_storage::update_window_conformance::run(
+            &*isolated.engine,
+            &account.key_info.account_id,
+            "w",
+            &set_delay,
+        )
+        .await;
     }
 }

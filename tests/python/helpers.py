@@ -15,6 +15,7 @@ import uuid
 
 import boto3
 import botocore.config
+from botocore.exceptions import ClientError
 
 
 def make_dynamodb_client(endpoint_url: str | None):
@@ -68,6 +69,19 @@ def wait_for_deleted(client, table_name: str, timeout: float = 60.0) -> None:
     raise TimeoutError(f"Table {table_name} was not deleted within {timeout}s")
 
 
+def list_streams(client, **params):
+    """ListStreams, sent again after a ThrottlingException (the service's rate
+    for this operation is low)."""
+    for attempt in range(5):
+        try:
+            return client.list_streams(**params)
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ThrottlingException" or attempt == 4:
+                raise
+            time.sleep(2 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def unique_name(prefix: str = "test") -> str:
     """Generate a unique name for test isolation."""
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
@@ -83,3 +97,51 @@ def describe_stream_not_found_message(stream_arn: str) -> str:
     """What DescribeStream answers for a stream ARN that names no stream of the
     caller's account (measured 2026-10-24): the ARN, and no trailing period."""
     return f"Requested resource not found: Stream: {stream_arn} not found"
+
+
+def make_raw_client(endpoint_url: str | None, service_name: str = "dynamodb"):
+    """A boto3 client with SDK parameter validation off and retries off, so the
+    service, not the SDK, decides what a request is answered with. Used by the
+    tests that send names and ARNs the SDK's model would refuse client-side."""
+    kwargs: dict = {
+        "service_name": service_name,
+        "region_name": os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
+        "config": botocore.config.Config(
+            parameter_validation=False, retries={"max_attempts": 0}
+        ),
+    }
+    if endpoint_url:
+        kwargs["endpoint_url"] = endpoint_url
+        if endpoint_url.startswith("https://"):
+            ca_cert = os.environ.get("EXTENDDB_CA_CERT", "")
+            kwargs["verify"] = ca_cert if ca_cert else False
+    return boto3.client(**kwargs)
+
+
+MEMBER_PATTERN = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+
+
+def assert_validation(exc, message: str, code: str = "ValidationException") -> None:
+    """A 400 with this error code, ValidationException by default, and
+    exactly this message."""
+    resp = exc.response
+    assert resp["ResponseMetadata"]["HTTPStatusCode"] == 400, resp
+    assert resp["Error"]["Code"] == code, resp["Error"]
+    assert resp["Error"]["Message"] == message, resp["Error"]["Message"]
+
+
+# The message of every refused point-in-time recovery request on ExtendDB.
+PITR_REFUSAL = "Point-in-time recovery is not supported by this storage backend"
+
+
+def assert_member_pattern(exc, location: str, value: str) -> None:
+    """The service's one-constraint member pattern sentence, byte for byte.
+
+    The offending value is rendered inside ``Value '...'`` with a U+0000 as the
+    raw character (the JSON body carries ``\\u0000``, which the SDK decodes).
+    """
+    assert_validation(
+        exc,
+        f"1 validation error detected: Value '{value}' at '{location}' "
+        f"failed to satisfy constraint: {MEMBER_PATTERN}",
+    )

@@ -9,6 +9,7 @@
 
 pub mod authorization_store;
 pub mod backend;
+pub mod backup_catalog;
 pub mod backup_definition;
 pub mod bootstrapper;
 pub mod config;
@@ -16,34 +17,65 @@ pub mod diagnostics;
 pub mod diagnostics_store;
 pub mod error;
 pub mod hooks;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod iam_leftovers_conformance;
+pub mod key_commands;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod key_conformance;
+pub mod key_pass;
+pub mod key_ring;
+#[cfg(test)]
+mod key_tests;
 pub mod management_store;
 pub mod management_store_factory;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod metrics_conformance;
 pub mod migrations;
 pub mod operations;
 pub mod password;
 pub mod policy_migration;
+pub mod restore_engine;
 pub mod secret_cipher;
+pub mod secret_keys;
 pub mod server_components;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod session_data_conformance;
 pub mod settings_store;
 pub mod snapshot;
 #[doc(hidden)]
 #[cfg(feature = "test-hooks")]
 pub mod snapshot_conformance;
+pub mod stream_lineage;
 #[doc(hidden)]
 #[cfg(feature = "test-hooks")]
 pub mod test_pause;
 pub mod transact;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod update_window_conformance;
 pub mod vector_catalog;
+pub mod vector_filter;
 pub mod vector_lifecycle;
 
 pub use backend::{Backend, BackendAlreadySet, backend_name, set_backend, try_backend};
-pub use backup_definition::{BackupRestoreSource, RestoreRequest, RestoreTableOverrides};
+pub use backup_catalog::{
+    BackupCatalog, JobClaim, JobPermit, LegacyBackupReader, MaintenanceClaim,
+};
+pub use backup_definition::{
+    BackupRestoreSource, RestoreRequest, RestoreSource, RestoreTableOverrides,
+};
+pub use restore_engine::{BulkLoadFile, Finished, RestoreEngine};
 pub use snapshot::{SnapshotEngine, SnapshotInfo, TableSnapshot};
 
 pub use transact::{IdempotencyKey, TransactGetOp, TransactWriteOp};
+pub use vector_filter::VectorItemFilter;
 
 pub use server_components::{
-    BackendError, ServerComponents, ServerComponentsFactory, create_server_components,
+    BackendError, KeySource, ServerComponents, ServerComponentsFactory, create_server_components,
 };
 
 pub use hooks::{CancellationToken, ServerRuntimeHooks, WorkerContext, sleep_or_shutdown};
@@ -161,15 +193,18 @@ pub struct VectorSearch<'a> {
     /// on every search against such an index. Backends may therefore treat
     /// `Some` as a mandatory predicate rather than a hint.
     pub hash_key: Option<(&'a str, &'a AttributeValue)>,
-    /// Equality filters over the index's inline-filter attributes, combined
-    /// with logical AND. Empty means no additional filtering.
+    /// Equalities on String and Binary values over the index's inline-filter
+    /// attributes, combined with logical AND, which the backend applies in
+    /// its own query. Empty means no additional filtering.
     ///
-    /// Equality only, deliberately. The wire surface accepts a filter
-    /// expression, which the engine parses and lowers to these pairs; that is
-    /// lossless today because only exact-match conditions are supported, and
-    /// range or function conditions are rejected before reaching a backend. If
-    /// the service ever admits range conditions this type must widen.
+    /// Every other condition of a search condition, a range, `IN`, `OR`,
+    /// `NOT`, a function or a Number equality, arrives as `item_filter`.
     pub filters: &'a [(&'a str, &'a AttributeValue)],
+    /// A condition each returned item must satisfy, for a search condition
+    /// that `filters` cannot express; the `top_k` cut applies to the items
+    /// that satisfy it. `None` means no
+    /// condition beyond `hash_key` and `filters`. See [`VectorItemFilter`].
+    pub item_filter: Option<std::sync::Arc<dyn VectorItemFilter>>,
 }
 /// TTL table info: `(account_id, table_name, ttl_attribute)`.
 pub type TtlTableInfo = (String, String, String);
@@ -399,18 +434,12 @@ pub trait DataEngine: Send + Sync {
     /// scan, under this backend's own segment-assignment function.
     ///
     /// Segment assignment is backend-private (Postgres hashes the partition
-    /// key with `hashtext`, MongoDB with CRC32, SQLite partitions by rowid),
-    /// so only the backend can answer this. The engine owns the rule and the
+    /// key with `hashtext`, MongoDB and SQLite with CRC32), so only the
+    /// backend can answer this. The engine owns the rule and the
     /// error: a `Scan` whose `ExclusiveStartKey` reports `false` here is
     /// refused before storage is asked to scan, because resuming a segment
     /// with another segment's key would otherwise return a silently wrong
     /// (truncated or fabricated) page.
-    ///
-    /// `Ok(true)` means "cannot be proven foreign" rather than "proven local":
-    /// a backend whose assignment depends on storage identity rather than key
-    /// content (SQLite's rowid) MUST return `true` for a key it cannot resolve,
-    /// because DynamoDB permits an `ExclusiveStartKey` that no longer exists
-    /// and refusing it would reject legitimate resumptions after a delete.
     ///
     /// Required, not defaulted: a new backend must decide its answer
     /// explicitly, since returning a constant `true` silently disables the
@@ -625,8 +654,10 @@ pub trait StreamEngine: Send + Sync {
     /// Cassandra after reading the table), and return `StorageError::TableNotFound`
     /// with the message `Requested resource not found: Stream does not exist` when the
     /// stream does not exist for that account or the shard is not one of that stream's
-    /// shards. A shard of another table, another account, or an earlier stream label on
-    /// the same table therefore yields no records.
+    /// shards (`util::shard_in_stream`). A shard of another table, another account, or
+    /// another stream of the same table therefore yields no records; a closed stream's
+    /// shards keep reading under the closed stream's ARN after the table has a newer
+    /// stream.
     fn get_stream_records(
         &self,
         account_id: &str,
@@ -696,6 +727,19 @@ pub trait StreamEngine: Send + Sync {
         &self,
         shard_id: &str,
     ) -> BoxFuture<'_, Result<Option<String>, StorageError>>;
+
+    /// Sequence number of the first record in the shard whose creation time
+    /// is at or after `at_ms` (milliseconds since the Unix epoch), or `None`
+    /// when no stored record qualifies.
+    ///
+    /// Used by `GetShardIterator` with `AT_TIMESTAMP`. The comparison is
+    /// against the stored `created_at`, which every backend takes from the
+    /// same clock read as the record's `ApproximateCreationDateTime`.
+    fn first_sequence_number_at_or_after(
+        &self,
+        shard_id: &str,
+        at_ms: i64,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>>;
 }
 
 /// Background worker operations that require storage access.
@@ -711,105 +755,6 @@ pub trait WorkerStore: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<(String, &'static str)>, StorageError>>;
 }
 
-/// Backup operations.
-///
-/// Point-in-time recovery is deliberately absent: no backend implements it, so
-/// the engine answers `DescribeContinuousBackups`, `UpdateContinuousBackups`,
-/// and `RestoreTableToPointInTime` itself without consulting storage.
-pub trait BackupEngine: Send + Sync {
-    /// Create a backup of a table, snapshotting all items.
-    fn create_backup(
-        &self,
-        account_id: &str,
-        table_name: &str,
-        backup_name: &str,
-    ) -> BoxFuture<'_, Result<extenddb_core::types::BackupDetails, StorageError>>;
-
-    /// Describe a backup by ARN, scoped to the owning account.
-    ///
-    /// Backups belong to an account, so implementations must match on both
-    /// `account_id` and `backup_arn` and report a missing backup when the ARN
-    /// belongs to another account — consistent with `list_backups`, which is
-    /// already account-scoped.
-    fn describe_backup(
-        &self,
-        account_id: &str,
-        backup_arn: &str,
-    ) -> BoxFuture<'_, Result<extenddb_core::types::BackupDescription, StorageError>>;
-
-    /// List the account's backups, optionally only those of `table_name`.
-    ///
-    /// Returns every matching backup in any order; the engine sorts, applies
-    /// `Limit` and `ExclusiveStartBackupArn`, and sets
-    /// `LastEvaluatedBackupArn`. Each summary carries the source table's
-    /// `TableId`.
-    fn list_backups(
-        &self,
-        account_id: &str,
-        table_name: Option<&str>,
-    ) -> BoxFuture<'_, Result<Vec<extenddb_core::types::BackupSummary>, StorageError>>;
-
-    /// Delete a backup by ARN, scoped to the owning account.
-    ///
-    /// Same scoping requirement as `describe_backup`: an ARN owned by another
-    /// account must be reported as missing rather than deleted.
-    fn delete_backup(
-        &self,
-        account_id: &str,
-        backup_arn: &str,
-    ) -> BoxFuture<'_, Result<extenddb_core::types::BackupDescription, StorageError>>;
-
-    /// The backup's recorded source, for an AVAILABLE backup owned by
-    /// `account_id`.
-    ///
-    /// The engine resolves the restore target and runs every refusal from
-    /// this, and fills DescribeBackup's `SourceTableFeatureDetails` and
-    /// `SourceTableDetails.ProvisionedThroughput` from it. `definition` is the
-    /// stored [`backup_definition::BackupTableDefinition`] (with
-    /// `time_to_live` and `stream_specification` as captured at
-    /// CreateBackup), or `None` for a backup recorded without one.
-    ///
-    /// # Errors
-    ///
-    /// `StorageError::Validation("Backup not found: <arn>")` if the backup is
-    /// missing, owned by another account, or not AVAILABLE.
-    /// `StorageError::Unsupported` for a stored definition this build cannot
-    /// read ([`backup_definition::BackupTableDefinition::from_json`]).
-    fn backup_restore_source(
-        &self,
-        account_id: &str,
-        backup_arn: &str,
-    ) -> BoxFuture<'_, Result<BackupRestoreSource, StorageError>>;
-
-    /// Restore `request.input.table_name` from `request.backup_arn`.
-    ///
-    /// `request.input` is resolved and validated by the engine; create exactly
-    /// that table, CREATING. In the same atomic step that re-checks the backup
-    /// is still AVAILABLE, register the restore (source backup ARN, source
-    /// table ARN, `restore_date_time`) so DescribeTable can report
-    /// `RestoreSummary`, DeleteBackup refuses the source, and DeleteTable
-    /// refuses the target while it is being restored. Then return the CREATING
-    /// description at once.
-    ///
-    /// The item copy runs in a detached task (`tokio::spawn`) that owns its
-    /// own clones, so the request future being dropped (a client timeout) does
-    /// not stop it. The task flips the target ACTIVE when the copy completes,
-    /// or removes the target on failure.
-    ///
-    /// # Errors
-    ///
-    /// Returned synchronously, before the copy starts:
-    /// `StorageError::Validation("Backup not found: <arn>")` if the backup is
-    /// not AVAILABLE at registration; `StorageError::TableAlreadyExists(name)`
-    /// if the name is taken; `StorageError::LimitExceeded` if the backend's
-    /// restore capacity is exhausted.
-    fn restore_table_from_backup(
-        &self,
-        account_id: &str,
-        request: RestoreRequest,
-    ) -> BoxFuture<'_, Result<TableDescription, StorageError>>;
-}
-
 /// Supertrait combining all `DynamoDB` operation traits.
 ///
 /// All storage backends must implement this to provide a complete
@@ -820,7 +765,9 @@ pub trait StorageEngine:
     + DataEngine
     + MetadataEngine
     + StreamEngine
-    + BackupEngine
+    + BackupCatalog
+    + LegacyBackupReader
+    + RestoreEngine
     + SnapshotEngine
     + WorkerStore
     + Send
@@ -828,13 +775,15 @@ pub trait StorageEngine:
 {
 }
 
-// Blanket implementation: any type implementing all 7 traits is a StorageEngine
+// Blanket implementation: any type implementing all 9 traits is a StorageEngine
 impl<T> StorageEngine for T where
     T: TableEngine
         + DataEngine
         + MetadataEngine
         + StreamEngine
-        + BackupEngine
+        + BackupCatalog
+        + LegacyBackupReader
+        + RestoreEngine
         + SnapshotEngine
         + WorkerStore
         + Send
@@ -849,6 +798,7 @@ impl<T> StorageEngine for T where
 pub trait CatalogStore:
     management_store::ManagementStore
     + management_store::AdminStore
+    + management_store::PasswordHashStore
     + management_store::SettingsStore
     + management_store::MetricsStore
     + management_store::RateLimitStore
@@ -856,12 +806,15 @@ pub trait CatalogStore:
     + Send
     + Sync
 {
-    /// Get the cached encryption key (if available).
+    /// The key holder that this store and its credential store share, or
+    /// `None` for a store built with no key. AssumeRole encrypts the session
+    /// secret with it before [`management_store::ManagementStore::store_session`].
     ///
-    /// Returns None if encryption key is not cached. This is used by
-    /// `cmd_serve` to construct the auth provider without re-querying
-    /// the settings table.
-    fn cached_encryption_key(&self) -> Option<String>;
+    /// The default is `None`; every backend that serves returns its key
+    /// holder.
+    fn secret_keys(&self) -> Option<&secret_keys::SecretKeys> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1035,6 +988,7 @@ mod vector_opt_out_tests {
                 top_k: 10,
                 hash_key: None,
                 filters: &[],
+                item_filter: None,
             })
             .await
             .expect("a participating backend answers a search");

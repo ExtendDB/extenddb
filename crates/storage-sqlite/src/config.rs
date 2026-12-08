@@ -21,20 +21,31 @@ use serde::Deserialize;
 /// of 10, and 1 for every `pool_size` of 5 or less; this is the one statement
 /// of the formula, `backup::backup_server_slot_count` computes it), shared by
 /// backups and table snapshots: each running backup and each open snapshot
-/// stream (file-backed or in-memory) holds one. A snapshot that finds no slot
-/// free is refused at once; a `CreateBackup` waits 30 s for one and then
-/// answers `LimitExceededException`, with no backup running if snapshots hold
-/// every slot. With one slot, one held snapshot blocks every `CreateBackup`
-/// for as long as it is open. Running backups hold one connection each for
-/// their read snapshot plus one shared writer (`n` backups hold `n + 1`), so
-/// from `pool_size` 4 up a flood of backups leaves at least half the pool to
-/// other requests; with 2 or 3 the one admitted backup holds two of them.
+/// stream (file-backed or in-memory) holds one. A snapshot or a `CreateBackup`
+/// that finds no slot free is refused at once with `LimitExceededException`,
+/// so no backup runs while snapshots hold every slot. With one slot, one held
+/// snapshot refuses every `CreateBackup` for as long as it is open. A server
+/// with `backup.max_concurrent_jobs` over the slot count raises a file-backed
+/// `pool_size` to `2 * (max_concurrent_jobs + 1)` (10 at the default of 4,
+/// which is the default pool; 34 at most, where the 16-slot cap is reached),
+/// logging a warning that names both numbers, so the slot never refuses a job
+/// the engine's permit admitted (`backup::pool_size_for_jobs` computes it);
+/// an in-memory database has one connection and one slot whatever the jobs.
+/// Running backups hold one connection each for their read snapshot plus one
+/// shared writer (`n` backups hold `n + 1`), so from `pool_size` 4 up a flood
+/// of backups leaves at least half the pool to other requests; with 2 or 3
+/// the one admitted backup holds two of them.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqliteConfig {
     #[serde(default = "default_path")]
     pub path: String,
-    #[serde(default = "default_pool_size")]
+    // Environment overrides (EXTENDDB__STORAGE__SQLITE__POOL_SIZE=4) reach
+    // this deserializer as strings; accept both forms (issue #539).
+    #[serde(
+        default = "default_pool_size",
+        deserialize_with = "extenddb_storage::config::string_coerce::u32"
+    )]
     pub pool_size: u32,
 }
 
@@ -69,6 +80,14 @@ impl StorageConfig for SqliteConfig {
         &self.path
     }
 
+    fn database_file(&self) -> Option<std::path::PathBuf> {
+        crate::serve_lock::database_file(&self.path).ok().flatten()
+    }
+
+    fn database_location(&self) -> Result<Option<std::path::PathBuf>, String> {
+        crate::serve_lock::database_file(&self.path)
+    }
+
     fn max_connections(&self) -> u32 {
         self.pool_size
     }
@@ -89,10 +108,7 @@ impl StorageConfig for SqliteConfig {
 
 /// Deserialize a `[storage.sqlite]` TOML table into a boxed `StorageConfig`.
 pub fn deserialize_config(table: &toml::Table) -> Result<Box<dyn StorageConfig>, String> {
-    let mut config: SqliteConfig = table
-        .clone()
-        .try_into()
-        .map_err(|e: toml::de::Error| format!("Failed to parse sqlite config: {e}"))?;
+    let mut config: SqliteConfig = extenddb_storage::config::parse_table(table, "sqlite")?;
     config.path = resolve_path(config.path);
     Ok(Box::new(config))
 }
@@ -156,5 +172,28 @@ mod tests {
         let mut t = toml::Table::new();
         t.insert("bogus".into(), toml::Value::Integer(1));
         assert!(deserialize_config(&t).is_err());
+    }
+
+    /// Issue #539: `EXTENDDB__STORAGE__SQLITE__POOL_SIZE=4` arrives in the
+    /// `[storage.sqlite]` table as the string "4".
+    #[test]
+    fn deserialize_accepts_pool_size_in_string_form() {
+        let mut t = toml::Table::new();
+        t.insert("path".into(), toml::Value::String(":memory:".into()));
+        t.insert("pool_size".into(), toml::Value::String("4".into()));
+        let boxed = deserialize_config(&t).expect("string-valued pool_size must parse");
+        assert_eq!(boxed.max_connections(), 4);
+    }
+
+    #[test]
+    fn deserialize_rejects_a_pool_size_that_is_not_a_number() {
+        let mut t = toml::Table::new();
+        t.insert("pool_size".into(), toml::Value::String("four".into()));
+        let err = deserialize_config(&t).expect_err("non-numeric pool_size must be rejected");
+        assert_eq!(
+            err,
+            "Failed to parse sqlite config: pool_size: invalid u32 value \"four\": invalid digit \
+             found in string"
+        );
     }
 }

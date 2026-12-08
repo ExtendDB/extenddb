@@ -10,8 +10,8 @@ Cassandra, `cqlsh` or a Java runtime.
 > validate it against your workload before you rely on it.
 
 Provide Apache Cassandra 4.1 or newer separately. `docs/cassandra-setup.md`
-covers the cluster requirements (password authentication, the `datacenter1`
-datacenter name, replication factor) and the backend's known limitations.
+covers the cluster requirements (password authentication, the datacenter
+name, replication factor) and the backend's known limitations.
 
 ## Image contents and security defaults
 
@@ -51,9 +51,10 @@ docker build \
 
 ## Connect to an existing Cassandra cluster
 
-The cluster must run `PasswordAuthenticator`, and its local datacenter must be
-named `datacenter1`; `docs/cassandra-setup.md` explains why. The contact point
-must be resolvable and reachable from the ExtendDB container.
+The cluster must run `PasswordAuthenticator`. Pass `init` its local
+datacenter's name with `--datacenter` when it is not `datacenter1`;
+`docs/cassandra-setup.md` explains why. The contact point must be resolvable
+and reachable from the ExtendDB container.
 
 **Run `CassandraAuthorizer`.** Under it, `init` grants the application role
 only what ExtendDB needs: SELECT, MODIFY, CREATE and ALTER on the catalog
@@ -64,7 +65,7 @@ default, `init` grants nothing, because every login role, including the
 application role, can then read and drop any keyspace and change any role's
 password, the superuser's included; use such a cluster for ExtendDB alone.
 Anyone who can read `extenddb.toml` holds the application role's password.
-A deployment created before 1.0 under `CassandraAuthorizer` needs the GRANT
+A deployment created before 0.1.15 under `CassandraAuthorizer` needs the GRANT
 statements in `docs/manuals/07-upgrade-manual.md` before it is upgraded.
 
 Run `extenddb init` once against a writable state volume. It connects as a
@@ -82,8 +83,9 @@ Pass the passwords through the environment rather than as arguments:
   or check its password and writes the value you supplied into the config, so
   a wrong value surfaces only when `serve` fails to connect.
 * `EXTENDDB_ADMIN_USER` and `EXTENDDB_ADMIN_PASSWORD`: the first ExtendDB
-  administrator. Set both; with only the password set, `init` prints that
-  password in its output, and so in the container's logs.
+  administrator, named `admin` when `EXTENDDB_ADMIN_USER` is unset or empty.
+  Without `EXTENDDB_ADMIN_PASSWORD`, `init` generates a password and prints it
+  in its output, and so in the container's logs.
 
 `init` writes only the first of the `--cassandra-contact-points` into
 `extenddb.toml`; add the others to `contact_points` there afterwards. The file
@@ -137,12 +139,15 @@ docker run --rm -v extenddb-state:/v:ro --entrypoint cat \
 
 ### Replication factor
 
-`init` creates its keyspaces with replication factor 1 and has no flag to
-change that. On a multi-node cluster, follow "Keyspace replication" in
-[`docs/cassandra-setup.md`](../docs/cassandra-setup.md#keyspace-replication):
-set `replication_factor` in `extenddb.toml` and restart the serving
-container, raise the replication of `system_auth` and of the keyspaces `init`
-created, then repair. The config edit, with the volume and image from above:
+`init` creates its keyspaces with `--replication-factor` (default 1) and
+writes it to `extenddb.toml`. On a multi-node cluster, pass
+`--replication-factor 3` to `init`, then follow "Keyspace replication" in
+[`docs/cassandra-setup.md`](../docs/cassandra-setup.md#keyspace-replication)
+to raise the replication of `system_auth` and repair. To raise it after an
+`init` at replication factor 1: set `replication_factor` in `extenddb.toml`
+and restart the serving container, raise the replication of `system_auth` and
+of the keyspaces `init` created, then repair. The config edit, with the
+volume and image from above:
 
 ```bash
 docker run --rm -v extenddb-state:/v --entrypoint sed \

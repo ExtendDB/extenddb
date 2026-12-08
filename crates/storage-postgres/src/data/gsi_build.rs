@@ -58,14 +58,16 @@ use extenddb_core::types::{
     TableKeyInfo,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{composite_pk_to_text, parse_sk, sk_column_n};
+use extenddb_storage::util::sk_column_n;
 use sqlx::Row as _;
 
 use super::index::{
     IndexMeta, db_error, delete_index_row_multi, fetch_indexes_for_table, insert_index_row_multi,
     project_item_for_index,
 };
+use super::key_text::{composite_pk_to_text, parse_sk};
 use super::{all_sort_key_info, data_table_name, index_table_name, json_to_item};
+use crate::catalog_json::from_catalog_json;
 use crate::gsi_queue::{GsiApplyContext, GsiIndexDef, PendingApplyContext, enqueue_gsi_pending};
 
 /// How long a write may take, from just before its catalog read to just before
@@ -280,12 +282,15 @@ fn params(start: usize, n: usize) -> String {
 }
 
 /// Whether an item belongs in the index: every key attribute present, of the
-/// declared type, and not empty.
+/// declared type, and not empty, and no string key holding U+0000, which the
+/// key columns cannot hold.
 ///
 /// An item that fails is left out of the index rather than failing the build or
 /// stalling a queue partition. It can only be an item written before the index
 /// existed, or by a writer that had not yet seen the index's attribute
-/// definitions; the service skips such items in a backfill too.
+/// definitions; the service skips such items in a backfill too. A write that
+/// sees the index refuses an item whose key for it holds U+0000
+/// (`key_text::refuse_nul_index_keys`).
 pub(crate) fn indexable(
     item: &Item,
     index_ks: &[KeySchemaElement],
@@ -300,7 +305,9 @@ pub(crate) fn indexable(
             .find(|ad| ad.attribute_name == ks.attribute_name)
             .map(|ad| ad.attribute_type);
         match (declared, value) {
-            (Some(ScalarAttributeType::S), AttributeValue::S(s)) => !s.is_empty(),
+            (Some(ScalarAttributeType::S), AttributeValue::S(s)) => {
+                !s.is_empty() && !s.contains('\0')
+            }
             (Some(ScalarAttributeType::N), AttributeValue::N(n)) => {
                 n.parse::<sqlx::types::BigDecimal>().is_ok()
             }
@@ -375,7 +382,7 @@ async fn delete_if_absent(
         "SELECT ctid::text FROM {idx_table} WHERE {} FOR UPDATE",
         idx_where.join(" AND ")
     );
-    let locked: Vec<String> = bind_key(sqlx::query(&lock), key)
+    let locked: Vec<String> = bind_key(sqlx::query(sqlx::AssertSqlSafe(lock)), key)
         .fetch_all(&mut **tx)
         .await
         .map_err(db_error)?
@@ -392,7 +399,7 @@ async fn delete_if_absent(
         base_cols.len() + 1,
         base_where.join(" AND ")
     );
-    bind_key(sqlx::query(&sql), key)
+    bind_key(sqlx::query(sqlx::AssertSqlSafe(sql)), key)
         .bind(locked)
         .execute(&mut **tx)
         .await
@@ -468,10 +475,12 @@ pub(crate) async fn write_barrier(data: &sqlx::PgPool, table_id: &str) -> Result
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-            sqlx::query(&format!("LOCK TABLE {base_table} IN SHARE MODE"))
-                .execute(&mut *tx)
-                .await
-                .map_err(db_error)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "LOCK TABLE {base_table} IN SHARE MODE"
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
             tx.commit().await.map_err(db_error)
         }
         .await;
@@ -565,7 +574,7 @@ pub(crate) async fn backfill(
         "SELECT {selected} FROM {base_table} ORDER BY {} LIMIT 1",
         descending.join(", ")
     );
-    let last = sqlx::query(&last_sql)
+    let last = sqlx::query(sqlx::AssertSqlSafe(last_sql))
         .fetch_optional(data)
         .await
         .map_err(db_error)?
@@ -587,7 +596,7 @@ pub(crate) async fn backfill(
              LIMIT {BACKFILL_BATCH}",
             conds.join(" AND ")
         );
-        let mut q = sqlx::query(&keys_sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(keys_sql));
         if let Some(c) = &cursor {
             q = bind_key(q, c);
         }
@@ -711,7 +720,7 @@ async fn write_page(
     );
 
     let mut tx = data.begin().await.map_err(db_error)?;
-    let mut q = sqlx::query(&lock_sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(lock_sql));
     if let Some(c) = lower {
         q = bind_key(q, c);
     }
@@ -782,7 +791,7 @@ async fn resync_key(
         "SELECT item_data FROM {base_table} WHERE {} FOR SHARE",
         where_parts.join(" AND ")
     );
-    let current = bind_key(sqlx::query(&sql), key)
+    let current = bind_key(sqlx::query(sqlx::AssertSqlSafe(sql)), key)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_error)?;
@@ -829,7 +838,10 @@ async fn sweep_orphans(
         idx_cols.join(", "),
         join.join(" AND ")
     );
-    let rows = sqlx::query(&sql).fetch_all(data).await.map_err(db_error)?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(data)
+        .await
+        .map_err(db_error)?;
     for row in &rows {
         let key = read_key(row, base_sks)?;
         with_retries(|| async {
@@ -934,7 +946,7 @@ pub(crate) struct GsiBuild {
 pub(crate) async fn drop_gsi_tables(data: &sqlx::PgPool, builds: &[GsiBuild]) {
     for b in builds {
         let t = index_table_name(&b.def.index_id);
-        if let Err(e) = sqlx::query(&format!("DROP TABLE IF EXISTS {t}"))
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {t}")))
             .execute(data)
             .await
         {
@@ -1235,12 +1247,12 @@ async fn reconcile_pass(
                 continue;
             }
         }
-        let parse = || -> Result<_, serde_json::Error> {
+        let parse = || -> Result<_, StorageError> {
             Ok((
-                serde_json::from_value::<Vec<KeySchemaElement>>(idx_ks.clone())?,
-                serde_json::from_value::<extenddb_core::types::Projection>(idx_proj.clone())?,
-                serde_json::from_value::<Vec<KeySchemaElement>>(base_ks.clone())?,
-                serde_json::from_value::<Vec<AttributeDefinition>>(attr_defs.clone())?,
+                from_catalog_json::<Vec<KeySchemaElement>>(idx_ks.clone())?,
+                from_catalog_json::<extenddb_core::types::Projection>(idx_proj.clone())?,
+                from_catalog_json::<Vec<KeySchemaElement>>(base_ks.clone())?,
+                from_catalog_json::<Vec<AttributeDefinition>>(attr_defs.clone())?,
             ))
         };
         let (key_schema, projection, base_ks, attr_defs) = match parse() {
@@ -1428,6 +1440,13 @@ mod tests {
         assert!(indexable(&item, &index_ks, &defs));
         item.insert("g".into(), AttributeValue::S(String::new()));
         assert!(!indexable(&item, &index_ks, &defs), "empty string key");
+        item.insert("g".into(), AttributeValue::S("a\u{0}".into()));
+        assert!(
+            !indexable(&item, &index_ks, &defs),
+            "U+0000 in a string key"
+        );
+        item.insert("g".into(), AttributeValue::S("a\u{1}".into()));
+        assert!(indexable(&item, &index_ks, &defs), "U+0001 in a string key");
     }
 
     #[test]

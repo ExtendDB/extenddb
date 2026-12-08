@@ -15,19 +15,33 @@ pub fn validation_error(value: &str, field: &str, constraint: &str) -> String {
 /// Format multiple validation constraint errors in `DynamoDB`'s exact format.
 #[must_use]
 pub fn validation_errors(errors: &[(&str, &str, &str)]) -> String {
-    let count = errors.len();
     let details: Vec<String> = errors
         .iter()
         .map(|(value, field, constraint)| {
             format!("Value '{value}' at '{field}' failed to satisfy constraint: {constraint}")
         })
         .collect();
+    validation_errors_detected(&details)
+}
+
+/// The service's envelope for one or more constraint clauses: `N validation
+/// error(s) detected: ` and the clauses joined by `; `.
+#[must_use]
+pub fn validation_errors_detected(clauses: &[String]) -> String {
+    let count = clauses.len();
     format!(
         "{count} validation error{} detected: {}",
         if count == 1 { "" } else { "s" },
-        details.join("; ")
+        clauses.join("; ")
     )
 }
+
+/// The service's answer to a `StreamArn` that is not a stream ARN of the
+/// right shape (`DescribeStream` and `GetShardIterator`, measured 2026-10-23,
+/// us-east-1), and to a `GetShardIterator` whose `StreamArn` is absent, null
+/// or empty (measured 2026-11-23). The server checks the shape before
+/// authorization; the `GetShardIterator` handler checks the presence.
+pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
 
 /// Keys for error message templates. Compile-time checked — no stringly-typed lookups.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +54,9 @@ pub enum ErrorMessageKey {
     TableNotFound,
     TableAlreadyExists,
     TableInUse,
+    /// A second `DeleteTable` of a table that is `DELETING` (measured on the
+    /// service 2026-11-30).
+    TableBeingDeleted,
     MissingKeySchema,
     KeySchemaTooMany,
     KeySchemaFirstNotHash,
@@ -81,6 +98,12 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
         }
         ErrorMessageKey::TableInUse => {
             format!("Table is being created, updated, or deleted: {}", args[0])
+        }
+        ErrorMessageKey::TableBeingDeleted => {
+            format!(
+                "Attempt to change a resource which is still in use: Table is being deleted: {}",
+                args[0]
+            )
         }
         ErrorMessageKey::MissingKeySchema => {
             "1 validation error detected: Value null at 'keySchema' failed to satisfy constraint: \

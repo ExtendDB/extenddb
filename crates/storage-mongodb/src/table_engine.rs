@@ -18,8 +18,10 @@ use extenddb_core::types::{
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    effective_attribute_definitions, index_arn, merge_attribute_definitions, sk_info, stream_arn,
-    table_arn,
+    StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
+    changes_capacity, effective_attribute_definitions, enters_updating, index_arn,
+    merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
+    table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -129,15 +131,21 @@ impl MongoEngine {
             .await
     }
 
-    /// Create a restore target with provenance present in its first catalog
-    /// document, so backup deletion cannot observe an ownerless target.
+    /// Create a restore target with its provenance and its RUNNING job
+    /// record in its first catalog document, so nothing ever observes an
+    /// unregistered or unowned target. When the registration carries a
+    /// session, the document is inserted in that session's transaction and
+    /// the transaction is committed right after the insert, before the
+    /// target's collections and indexes are created; a transaction the
+    /// server aborted for a write conflict is reported as `Transient`, with
+    /// nothing created, so the caller re-runs it.
     pub(crate) async fn create_table_for_restore(
         &self,
         account_id: &str,
         input: CreateTableInput,
-        provenance: &crate::backup_engine::RestoreProvenance<'_>,
+        registration: &mut crate::backup_engine::RestoreRegistration<'_>,
     ) -> Result<TableDescription, StorageError> {
-        self.create_table_impl_inner(account_id, input, true, Some(provenance))
+        self.create_table_impl_inner(account_id, input, true, Some(registration))
             .await
     }
 
@@ -146,9 +154,10 @@ impl MongoEngine {
         account_id: &str,
         input: CreateTableInput,
         defer_active: bool,
-        restore: Option<&crate::backup_engine::RestoreProvenance<'_>>,
+        restore: Option<&mut crate::backup_engine::RestoreRegistration<'_>>,
     ) -> Result<TableDescription, StorageError> {
         Self::validate_account_id(account_id)?;
+        let input = extenddb_storage::stream_lineage::without_disabled_specification(input);
 
         let table_id = uuid::Uuid::new_v4().to_string();
         let table_arn_val = table_arn(&self.region, account_id, &input.table_name);
@@ -156,7 +165,12 @@ impl MongoEngine {
         let deletion_protection = input.deletion_protection_enabled.unwrap_or(false);
 
         let now = time::OffsetDateTime::now_utc();
-        let creation_epoch = now.unix_timestamp() as f64;
+        // Keep the sub-second part. bson::DateTime stores milliseconds, and
+        // the transaction ConsumedCapacity order sorts tables by this value,
+        // so whole seconds make two tables created in the same second tie and
+        // fall back to name order, which the service does not do.
+        let creation_millis = now.unix_timestamp() * 1000 + i64::from(now.millisecond());
+        let creation_epoch = creation_millis as f64 / 1000.0;
 
         // Build the table metadata document
         let key_schema_bson =
@@ -218,6 +232,12 @@ impl MongoEngine {
         // table return ResourceNotFound, matching DynamoDB and the postgres
         // backend.
         let delay_secs = self.control_plane_delay_seconds().await;
+        // WarmThroughput as sent, reported back and acted on by nothing.
+        // UPDATING for the same delay the CREATING to ACTIVE flip takes.
+        let (warm_record, warm_bson) = crate::warm_throughput::warm_record_bson_for_create(
+            input.warm_throughput.as_ref(),
+            delay_secs,
+        )?;
         let (table_status, status_transition_at): (&str, bson::Bson) = if defer_active {
             // Restore path: enter CREATING with no scheduled transition. The
             // caller flips the table to ACTIVE (or schedules the transition)
@@ -243,7 +263,7 @@ impl MongoEngine {
             "stream_specification": stream_bson.unwrap_or(bson::Bson::Null),
             "table_status": table_status,
             "status_transition_at": status_transition_at,
-            "creation_date_time": bson::DateTime::from_millis((creation_epoch * 1000.0) as i64),
+            "creation_date_time": bson::DateTime::from_millis(creation_millis),
             "table_size_bytes": 0_i64,
             "item_count": 0_i64,
             "table_arn": &table_arn_val,
@@ -254,29 +274,102 @@ impl MongoEngine {
             "table_class": table_class_bson,
             "sse_specification": sse_spec_bson,
             "on_demand_throughput": on_demand_bson,
+            "warm_throughput": warm_bson,
         };
-        if let Some(provenance) = restore {
-            provenance.insert_into(&mut table_doc);
+        if let Some(registration) = restore.as_deref() {
+            registration.insert_into(&mut table_doc);
         }
 
         let tables_coll = self.catalog_db.collection::<Document>("tables");
-        if let Err(e) = tables_coll.insert_one(table_doc).await {
-            if !e.to_string().contains("E11000") {
+        let for_restore = restore.is_some();
+        let mut restore = restore;
+        let inserted = match restore
+            .as_deref_mut()
+            .and_then(|registration| registration.session.as_deref_mut())
+        {
+            Some(session) => tables_coll.insert_one(table_doc).session(session).await,
+            None => tables_coll.insert_one(table_doc).await,
+        };
+        // A manifest record's first heartbeat is rewritten with the server's
+        // clock in the same transaction (nothing for a legacy one).
+        let inserted = match inserted {
+            Ok(_) => match restore.as_deref_mut() {
+                Some(registration) => {
+                    registration
+                        .stamp_server_clock(&tables_coll, &table_id)
+                        .await
+                }
+                None => Ok(()),
+            },
+            Err(e) => Err(e),
+        };
+        let mut session = restore.and_then(|registration| registration.session.as_deref_mut());
+        if let Err(e) = inserted {
+            if let Some(session) = session {
+                let _ = session.abort_transaction().await;
+            }
+            if crate::data_engine::is_duplicate_key(&e) {
+                return Err(self
+                    .name_taken_error(&tables_coll, account_id, &input.table_name, for_restore)
+                    .await);
+            }
+            if crate::data_engine::is_transient_write_conflict(&e) {
+                return Err(StorageError::Transient(format!(
+                    "the registration of {} lost a write conflict: {e}",
+                    input.table_name
+                )));
+            }
+            return Err(StorageError::Internal(e.to_string()));
+        }
+        // The registration's first heartbeat on the server's clock: an insert
+        // cannot carry `$$NOW`, so the inserted record holds the process's
+        // clock for the length of this transaction and this pipeline update,
+        // in the same transaction, replaces it before anything commits. Every
+        // heartbeat the reconciler ever reads is therefore on the database's
+        // clock, and a host whose clock is behind the server's by more than
+        // `stale_job_after_secs` cannot make another server list its new
+        // restore dead.
+        if for_restore {
+            let stamped = {
+                let update = tables_coll.update_one(
+                    doc! {
+                        "_id": { "account_id": account_id, "table_name": &input.table_name },
+                        "table_id": &table_id,
+                    },
+                    vec![doc! { "$set": {
+                        crate::backup_catalog::RESTORE_JOB_HEARTBEAT: "$$NOW",
+                    } }],
+                );
+                match session.as_deref_mut() {
+                    Some(session) => update.session(session).await,
+                    None => update.await,
+                }
+            };
+            if let Err(e) = stamped {
+                if let Some(session) = session {
+                    let _ = session.abort_transaction().await;
+                }
+                if crate::data_engine::is_transient_write_conflict(&e) {
+                    return Err(StorageError::Transient(format!(
+                        "the registration of {} lost a write conflict: {e}",
+                        input.table_name
+                    )));
+                }
                 return Err(StorageError::Internal(e.to_string()));
             }
-            return Err(self
-                .name_taken_error(
-                    &tables_coll,
-                    account_id,
-                    &input.table_name,
-                    restore.is_some(),
-                )
-                .await);
         }
-        // A restore releases its backup claim as soon as the target document,
-        // which carries the provenance, exists.
-        if let Some(inserted) = restore.and_then(|provenance| provenance.inserted) {
-            inserted.notify_one();
+        // The registration's transaction ends here, before any collection is
+        // created, so an aborted one leaves nothing behind.
+        if let Some(session) = session {
+            match self.commit_write_transaction(session, None).await? {
+                crate::data_engine::CommitOutcome::Committed => {}
+                crate::data_engine::CommitOutcome::RerunBody(_) => {
+                    return Err(StorageError::Transient(format!(
+                        "the registration of {} was aborted at commit",
+                        input.table_name
+                    )));
+                }
+            }
         }
 
         // Create the data collection with appropriate indexes
@@ -323,10 +416,16 @@ impl MongoEngine {
         }
 
         // Initialize stream shards if streaming is enabled. shard_id is
-        // derived from table_id (UUID), never table_name — see
-        // stream_engine::build_shard_id for the security rationale.
-        if stream_label_opt.is_some() {
-            self.init_stream_shards(&table_id).await?;
+        // derived from table_id (UUID), never table_name, and names the
+        // stream's label and view type (`extenddb_storage::stream_lineage`).
+        if let (Some(label), Some(view_type)) = (
+            stream_label_opt.as_deref(),
+            input
+                .stream_specification
+                .as_ref()
+                .and_then(|s| s.stream_view_type),
+        ) {
+            self.init_stream_shards(&table_id, label, view_type).await?;
         }
 
         // Handle GSI creation
@@ -351,6 +450,11 @@ impl MongoEngine {
 
                 let index_status = if defer_active { "CREATING" } else { "ACTIVE" };
                 let backfill_mode = if defer_active { Some("restore") } else { None };
+                let (gsi_warm_record, gsi_warm_bson) =
+                    crate::warm_throughput::warm_record_bson_for_create(
+                        gsi.warm_throughput.as_ref(),
+                        delay_secs,
+                    )?;
                 let mut index_doc = doc! {
                     "_id": { "table_id": &table_id, "index_name": &gsi.index_name },
                     "index_id": &index_id,
@@ -359,6 +463,7 @@ impl MongoEngine {
                     "projection": projection_bson,
                     "index_status": index_status,
                     "provisioned_throughput": index_pt_bson.unwrap_or(bson::Bson::Null),
+                    "warm_throughput": gsi_warm_bson,
                 };
                 if let Some(mode) = backfill_mode {
                     index_doc.insert("backfill_mode", mode);
@@ -395,6 +500,8 @@ impl MongoEngine {
                     index_size_bytes: 0,
                     item_count: 0,
                     index_arn: index_arn_val,
+                    warm_throughput: None,
+                    warm_throughput_record: gsi_warm_record,
                 });
             }
             Some(descs)
@@ -504,6 +611,24 @@ impl MongoEngine {
             }
         }
 
+        // A restore target's DDL is complete here: the data collection, its
+        // unique key index and every GSI and LSI metadata document and data
+        // collection exist. The record was committed before any of them (the
+        // registration's transaction ends at the catalog insert), so the
+        // record carries `restore_job.ddl_done = false` until this write,
+        // and the reconciler's resume refuses a record left unmarked by an
+        // owner that died in between (`restore_target_ready`), rather than
+        // resuming into a target that is missing its indexes.
+        if for_restore {
+            tables_coll
+                .update_one(
+                    doc! { "table_id": &table_id },
+                    doc! { "$set": { crate::backup_catalog::RESTORE_JOB_DDL_DONE: true } },
+                )
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+        }
+
         // Derive the SSEDescription from the SSESpecification, mirroring the
         // postgres backend (table_helpers.rs:329-346). The specification's
         // `Enabled: true` becomes a KMS-status ENABLED description with a
@@ -540,7 +665,7 @@ impl MongoEngine {
             } else {
                 TableStatus::Active
             },
-            creation_date_time: creation_epoch,
+            creation_date_time: Some(creation_epoch),
             table_size_bytes: 0,
             item_count: 0,
             table_arn: table_arn_val,
@@ -557,6 +682,7 @@ impl MongoEngine {
             sse_description,
             table_class_summary,
             on_demand_throughput: input.on_demand_throughput,
+            warm_throughput_record: warm_record,
             // Fields for features this backend does not implement, vector
             // indexes today, take their defaults. Adding one to
             // TableDescription then does not break this build.
@@ -592,15 +718,27 @@ impl MongoEngine {
             )));
         }
 
-        // Mark as DELETING
+        // Mark as DELETING. Matched by table_id too: if another DeleteTable
+        // removed the table read above and a CreateTable reused the name, this
+        // call must not mark (and so strand) the new table. The table it read
+        // is already gone, so it answers as the concurrent deletes do.
         let tables_coll = self.catalog_db.collection::<Document>("tables");
-        tables_coll
+        let marked = tables_coll
             .update_one(
-                doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
+                doc! {
+                    "_id": { "account_id": account_id, "table_name": &input.table_name },
+                    "table_id": &desc.table_id,
+                },
                 doc! { "$set": { "table_status": "DELETING" } },
             )
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if marked.matched_count == 0 {
+            return Ok(TableDescription {
+                table_status: TableStatus::Deleting,
+                ..desc
+            });
+        }
 
         // Drop the data collection
         let coll_name = data_collection_name(&desc.table_id);
@@ -616,15 +754,6 @@ impl MongoEngine {
         self.drop_index_collections_for_table(&desc.table_id)
             .await?;
 
-        // Tags are keyed by the table ARN rather than table_id. Remove them
-        // before deleting the table metadata so a table recreated with the
-        // same name cannot inherit the previous table's tags.
-        self.catalog_db
-            .collection::<Document>("tags")
-            .delete_many(doc! { "resource_arn": &desc.table_arn })
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
         self.gsi_cache_invalidate(&desc.table_id);
 
         // Delete stream_shards, stream_records, and their sequence counters
@@ -633,18 +762,97 @@ impl MongoEngine {
         // table's stream history. RFC-0003 §8.2 (table-name reuse).
         self.cleanup_stream_state_for_table(&desc.table_id).await?;
 
-        // Delete the table metadata
-        tables_coll
-            .delete_one(
-                doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
-            )
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // Tags are keyed by the table ARN rather than table_id, so a table
+        // recreated with the same name would inherit any left behind. They
+        // go in one transaction with the table metadata, so authorization's
+        // `aws:ResourceTag` reads still see them while the table reads
+        // DELETING (#604). ListTagsOfResource is unaffected: its existence
+        // check refuses a table that is not ACTIVE. Nothing on MongoDB
+        // finishes a DeleteTable that stops before this step: the document,
+        // the tags and any collection not yet dropped stay until a client
+        // sends DeleteTable again, and until then a CreateTable into the
+        // name hits the document's `_id` and answers ResourceInUseException.
+        self.delete_tags_and_table_doc(
+            account_id,
+            &input.table_name,
+            &desc.table_id,
+            &desc.table_arn,
+        )
+        .await?;
 
         Ok(TableDescription {
             table_status: TableStatus::Deleting,
             ..desc
         })
+    }
+
+    /// DeleteTable's last step: the table's tags and its catalog document,
+    /// removed in one session transaction. A transaction that lost a write
+    /// conflict is re-run. The document is matched by this table's id and
+    /// DELETING status, not by name alone: a re-run that lands after another
+    /// DeleteTable finished and a CreateTable reused the name must not delete
+    /// the new table or its tags, which share the ARN. When no document
+    /// matches, another DeleteTable already removed it and its tags.
+    async fn delete_tags_and_table_doc(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+        table_arn: &str,
+    ) -> Result<(), StorageError> {
+        use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
+        let internal = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
+        let tags = self.catalog_db.collection::<Document>("tags");
+        let tables = self.catalog_db.collection::<Document>("tables");
+        let mut session = self.client.start_session().await.map_err(internal)?;
+        let tx_options = self.write_transaction_options();
+        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+            session
+                .start_transaction()
+                .with_options(tx_options.clone())
+                .await
+                .map_err(internal)?;
+            let body: Result<bool, TxErr> = async {
+                let removed = tables
+                    .delete_one(doc! {
+                        "_id": { "account_id": account_id, "table_name": table_name },
+                        "table_id": table_id,
+                        "table_status": "DELETING",
+                    })
+                    .session(&mut session)
+                    .await?;
+                if removed.deleted_count == 0 {
+                    return Ok(false);
+                }
+                tags.delete_many(doc! { "resource_arn": table_arn })
+                    .session(&mut session)
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            match body {
+                Ok(false) => {
+                    let _ = session.abort_transaction().await;
+                    return Ok(());
+                }
+                Ok(true) => match self.commit_write_transaction(&mut session, None).await? {
+                    CommitOutcome::Committed => return Ok(()),
+                    CommitOutcome::RerunBody(_) => backoff_sleep(attempt).await,
+                },
+                Err(TxErr::Transient(_)) => {
+                    let _ = session.abort_transaction().await;
+                    backoff_sleep(attempt).await;
+                }
+                Err(TxErr::Fatal(e)) => {
+                    let _ = session.abort_transaction().await;
+                    return Err(e);
+                }
+            }
+        }
+        Err(StorageError::Internal(format!(
+            "DeleteTable of {table_name} did not commit after {TRANSIENT_RETRY_ATTEMPTS} \
+             conflicting attempts"
+        )))
     }
 
     pub(crate) async fn describe_table_impl(
@@ -746,8 +954,31 @@ impl MongoEngine {
         // write is refused there. The index inserts, the index collection
         // creation and the stream shard creation are not conditioned on the
         // table's status; only this first check guards them.
-        self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+        let table_doc = self
+            .require_active_table(&tables_coll, &table_filter, &input.table_name)
             .await?;
+        // A capacity change is refused inside a window it reads here, and its
+        // write below matches only the `status_transition_at` it read, so of
+        // changes sent at the same moment one applies.
+        let stored_units = table_doc
+            .get("provisioned_throughput")
+            .and_then(|b| {
+                bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(b.clone()).ok()
+            })
+            .map_or((0, 0), |pt| {
+                (pt.read_capacity_units, pt.write_capacity_units)
+            });
+        let stored = StoredCapacity {
+            pay_per_request: table_doc.get_str("billing_mode").ok() == Some("PAY_PER_REQUEST"),
+            units: stored_units,
+            table_class: table_doc.get_str("table_class").ok(),
+        };
+        let transition_read = table_doc.get_datetime("status_transition_at").ok().copied();
+        let capacity_change = changes_capacity(&input, &stored);
+        if capacity_change && transition_read.is_some_and(|at| at > bson::DateTime::now()) {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        let opens_window = enters_updating(&input, &stored);
 
         // Reject ProvisionedThroughput when the effective billing mode is
         // PAY_PER_REQUEST. The effective mode is the requested billing_mode
@@ -798,8 +1029,30 @@ impl MongoEngine {
             }
         }
 
+        // The end of the UPDATING window this request opens, written to
+        // `status_transition_at` below.
+        let updating_until = if opens_window {
+            let delay_secs = self.control_plane_delay_seconds().await;
+            (delay_secs > 0.0).then(|| {
+                bson::DateTime::from_millis(
+                    bson::DateTime::now().timestamp_millis() + (delay_secs * 1000.0) as i64,
+                )
+            })
+        } else {
+            None
+        };
+
         if let Some(pt) = &input.provisioned_throughput {
-            let pt_bson = bson::to_bson(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
+            let record = TableThroughputRecord::for_update(
+                table_doc
+                    .get("provisioned_throughput")
+                    .and_then(|b| bson::from_bson(b.clone()).ok()),
+                table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
+                pt,
+                updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+            );
+            let pt_bson =
+                bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);
         }
 
@@ -816,68 +1069,95 @@ impl MongoEngine {
             update_doc.insert("on_demand_throughput", odt_bson);
         }
 
+        // A stream change is decided on the specification and label the table
+        // document carries, and written only if they are still those values:
+        // this backend has no transaction around UpdateTable, so of two
+        // overlapping stream changes the one whose write finds the document
+        // changed re-reads it and is refused by `stream_change` as a request
+        // arriving after the other's commit would be.
+        let mut pending_stream = None;
+        let mut stream_guard = Document::new();
         if let Some(ss) = &input.stream_specification {
-            let ss_bson = bson::to_bson(ss).map_err(|e| StorageError::Internal(e.to_string()))?;
-            update_doc.insert("stream_specification", ss_bson);
-            if ss.stream_enabled {
-                let table_doc = tables_coll
-                    .find_one(doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } })
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?
-                    .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-                let table_id = table_doc
-                    .get_str("table_id")
-                    .map_err(|_| StorageError::Internal("missing table_id".to_string()))?;
-
-                // Idempotent re-enable: if shards already exist for this
-                // table, reuse them and preserve the existing
-                // stream_label. Otherwise a repeat UpdateTable would
-                // insert duplicate shards (DescribeStream would then
-                // report N × k) and rotate stream_label, invalidating
-                // stream ARNs previously handed out to consumers.
-                let shards_coll = self.data_db.collection::<Document>("stream_shards");
-                let existing_shard = shards_coll
-                    .find_one(doc! { "table_id": table_id })
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-                if existing_shard.is_none() {
-                    let label = extenddb_storage::util::format_stream_label(
-                        time::OffsetDateTime::now_utc(),
-                    );
-                    update_doc.insert("stream_label", &label);
-                    self.init_stream_shards(table_id).await?;
-                } else if table_doc
-                    .get_str("stream_label")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                {
-                    // Shards exist but the label was cleared by a
-                    // previous disable — restore a fresh label so the
-                    // ARN resolves again.
-                    let label = extenddb_storage::util::format_stream_label(
-                        time::OffsetDateTime::now_utc(),
-                    );
-                    update_doc.insert("stream_label", &label);
-                }
+            let table_doc = tables_coll
+                .find_one(
+                    doc! { "_id": { "account_id": account_id, "table_name": &input.table_name } },
+                )
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+            pending_stream = Some(
+                self.prepare_stream_update_or_close(
+                    &mut update_doc,
+                    &table_doc,
+                    &input.table_name,
+                    ss,
+                )
+                .await?,
+            );
+            for field in ["stream_specification", "stream_label"] {
+                stream_guard.insert(
+                    field,
+                    table_doc.get(field).cloned().unwrap_or(bson::Bson::Null),
+                );
             }
+        }
+
+        if let Some(at) = updating_until {
+            update_doc.insert("status_transition_at", at);
         }
 
         if !update_doc.is_empty() {
+            let mut filter = active_table_filter(&table_filter);
+            filter.extend(stream_guard);
+            if capacity_change {
+                filter.insert(
+                    "status_transition_at",
+                    transition_read.map_or(bson::Bson::Null, bson::Bson::DateTime),
+                );
+            }
             let result = tables_coll
-                .update_one(
-                    active_table_filter(&table_filter),
-                    doc! { "$set": &update_doc },
-                )
+                .update_one(filter, doc! { "$set": &update_doc })
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             if result.matched_count == 0 {
-                // Deleted or left ACTIVE since the check above; report which.
-                self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+                // Deleted or left ACTIVE since the check above, or the stream
+                // fields changed under a stream change; report which. A stream
+                // change the re-read state would still accept (a disable that
+                // overlapped an enable) is reported as not ACTIVE, the nearest
+                // of ExtendDB's answers to the service's in-progress refusal.
+                let current = self
+                    .require_active_table(&tables_coll, &table_filter, &input.table_name)
                     .await?;
+                let current_at = current.get_datetime("status_transition_at").ok().copied();
+                if capacity_change && current_at.is_some() && current_at != transition_read {
+                    return Err(capacity_change_in_window(&input.table_name));
+                }
+                if let Some(ss) = &input.stream_specification {
+                    let table_doc = tables_coll
+                        .find_one(doc! {
+                            "_id": { "account_id": account_id, "table_name": &input.table_name }
+                        })
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?
+                        .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+                    let _would_apply = Self::prepare_stream_update(
+                        &mut Document::new(),
+                        &table_doc,
+                        &input.table_name,
+                        ss,
+                    )?;
+                }
                 return Err(StorageError::TableNotActive(input.table_name.clone()));
             }
         }
+        if let Some(pending) = pending_stream {
+            pending.apply(self, account_id, &input.table_name).await?;
+        }
+
+        // WarmThroughput on the table and on updated indexes: stored as sent,
+        // nothing acts on it. Validated by the engine against the current values.
+        self.store_warm_throughput_updates(account_id, &input)
+            .await?;
 
         if clear_provisioned_throughput {
             let table_doc = tables_coll
@@ -977,6 +1257,10 @@ impl MongoEngine {
                     // Live writes during the backfill window sync through
                     // sync_indexes (upserts) so the eventual state is
                     // convergent regardless of interleaving.
+                    let (_, gsi_warm_bson) = crate::warm_throughput::warm_record_bson_for_create(
+                        create.warm_throughput.as_ref(),
+                        self.control_plane_delay_seconds().await,
+                    )?;
                     let index_doc = doc! {
                         "_id": { "table_id": &desc.table_id, "index_name": &create.index_name },
                         "index_id": &index_id,
@@ -985,6 +1269,7 @@ impl MongoEngine {
                         "projection": projection_bson,
                         "index_status": "CREATING",
                         "provisioned_throughput": pt_bson.unwrap_or(bson::Bson::Null),
+                        "warm_throughput": gsi_warm_bson,
                     };
 
                     self.catalog_db
@@ -1098,8 +1383,11 @@ impl MongoEngine {
             }
         }
 
-        self.describe_table_impl(account_id, &input.table_name)
-            .await
+        let mut desc = self
+            .describe_table_impl(account_id, &input.table_name)
+            .await?;
+        answer_status(&mut desc, opens_window);
+        Ok(desc)
     }
 
     /// The error for a CreateTable or restore whose catalog insert hit the
@@ -1131,16 +1419,16 @@ impl MongoEngine {
         StorageError::TableAlreadyExists(table_name.to_owned())
     }
 
-    /// `TableNotFound` when no catalog document matches `filter`,
-    /// `TableNotActive` when one does but its `table_status` is not
-    /// `ACTIVE`. UpdateTable's guard; also used after a conditional write
-    /// matched nothing to report which of the two happened.
+    /// The table's catalog document. `TableNotFound` when no catalog document
+    /// matches `filter`, `TableNotActive` when one does but its
+    /// `table_status` is not `ACTIVE`. UpdateTable's guard; also used after a
+    /// conditional write matched nothing to report which of the two happened.
     async fn require_active_table(
         &self,
         tables_coll: &mongodb::Collection<Document>,
         filter: &Document,
         table_name: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Document, StorageError> {
         let table_doc = tables_coll
             .find_one(filter.clone())
             .await
@@ -1149,7 +1437,7 @@ impl MongoEngine {
         if table_doc.get_str("table_status").unwrap_or("ACTIVE") != "ACTIVE" {
             return Err(StorageError::TableNotActive(table_name.to_owned()));
         }
-        Ok(())
+        Ok(table_doc)
     }
 
     pub(crate) async fn table_key_info_impl(
@@ -1163,7 +1451,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "_id": { "account_id": account_id, "table_name": table_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_name.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, true).await
@@ -1184,7 +1472,7 @@ impl MongoEngine {
         let table_doc = tables_coll
             .find_one(doc! { "table_id": table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::TableNotFound(table_id.to_string()))?;
 
         self.table_key_info_from_doc(&table_doc, false).await
@@ -1252,12 +1540,12 @@ impl MongoEngine {
         let mut idx_cursor = indexes_coll
             .find(doc! { "_id.table_id": &table_id })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?;
         let mut infos = Vec::new();
         while let Some(idx_doc) = idx_cursor
             .try_next()
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
         {
             infos.push(index_info_from_doc(&idx_doc)?);
         }
@@ -1268,6 +1556,10 @@ impl MongoEngine {
         let global_secondary_indexes = grouped.gsis;
         let local_secondary_indexes = grouped.lsis;
         let has_lsi = !local_secondary_indexes.is_empty();
+        let creation_date_time = table_doc
+            .get_datetime("creation_date_time")
+            .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+            .unwrap_or(0.0);
 
         let key_info = TableKeyInfo {
             table_name,
@@ -1280,6 +1572,7 @@ impl MongoEngine {
             global_secondary_indexes,
             local_secondary_indexes,
             stream_specification,
+            creation_date_time,
             // Fields for features this backend does not implement, vector
             // indexes today, take their defaults. Adding one to TableKeyInfo
             // then does not break this build.
@@ -1315,7 +1608,7 @@ impl MongoEngine {
         let index_doc = indexes_coll
             .find_one(doc! { "_id": { "table_id": table_id, "index_name": index_name } })
             .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| crate::error_class::catalog_read_err(&e))?
             .ok_or_else(|| StorageError::IndexNotFound(index_name.to_string()))?;
 
         let index_id = index_doc
@@ -1397,13 +1690,18 @@ impl MongoEngine {
             .to_string();
 
         let status_str = doc.get_str("table_status").unwrap_or("ACTIVE");
-        let table_status = match status_str {
+        let stored_status = match status_str {
             "CREATING" => TableStatus::Creating,
             "ACTIVE" => TableStatus::Active,
             "DELETING" => TableStatus::Deleting,
             "UPDATING" => TableStatus::Updating,
             _ => TableStatus::Active,
         };
+        let table_status = reported_status(
+            stored_status,
+            doc.get_datetime("status_transition_at").ok().copied(),
+            bson::DateTime::now(),
+        );
 
         let creation_dt = doc
             .get_datetime("creation_date_time")
@@ -1442,31 +1740,10 @@ impl MongoEngine {
             _ => BillingMode::Provisioned,
         };
 
-        let pt_desc = doc
-            .get("provisioned_throughput")
-            .and_then(|b| {
-                if b.as_null().is_some() {
-                    None
-                } else {
-                    bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(b.clone()).ok()
-                }
-            })
-            .map_or(
-                ProvisionedThroughputDescription {
-                    read_capacity_units: 0,
-                    write_capacity_units: 0,
-                    number_of_decreases_today: 0,
-                    last_increase_date_time: None,
-                    last_decrease_date_time: None,
-                },
-                |pt| ProvisionedThroughputDescription {
-                    read_capacity_units: pt.read_capacity_units,
-                    write_capacity_units: pt.write_capacity_units,
-                    number_of_decreases_today: 0,
-                    last_increase_date_time: None,
-                    last_decrease_date_time: None,
-                },
-            );
+        let pt_desc = table_throughput_description(
+            doc.get("provisioned_throughput")
+                .and_then(|b| bson::from_bson(b.clone()).ok()),
+        );
 
         let billing_summary = if billing_mode == BillingMode::PayPerRequest {
             Some(BillingModeSummary {
@@ -1582,6 +1859,10 @@ impl MongoEngine {
                         index_size_bytes: 0,
                         item_count: 0,
                         index_arn: idx_arn,
+                        warm_throughput: None,
+                        warm_throughput_record: crate::warm_throughput::warm_record_from_doc(
+                            idx_doc,
+                        ),
                     });
                 }
                 "LSI" => {
@@ -1660,7 +1941,7 @@ impl MongoEngine {
             key_schema,
             attribute_definitions,
             table_status,
-            creation_date_time: creation_dt,
+            creation_date_time: Some(creation_dt),
             table_size_bytes,
             item_count,
             table_arn: table_arn_val,
@@ -1678,6 +1959,7 @@ impl MongoEngine {
             table_class_summary,
             on_demand_throughput,
             restore_summary,
+            warm_throughput_record: crate::warm_throughput::warm_record_from_doc(doc),
             // Fields for features this backend does not implement, vector
             // indexes today, take their defaults. Adding one to
             // TableDescription then does not break this build.
@@ -1863,7 +2145,7 @@ fn active_table_filter(filter: &Document) -> Document {
 
 #[cfg(test)]
 mod tests {
-    use super::active_table_filter;
+    use super::{StorageError, active_table_filter};
     use mongodb::bson::doc;
 
     #[test]
@@ -1873,5 +2155,29 @@ mod tests {
         assert_eq!(active.get_str("table_status"), Ok("ACTIVE"));
         assert_eq!(active.get_document("_id"), filter.get_document("_id"));
         assert_eq!(active.len(), 2);
+    }
+
+    /// The `indexes` read of `table_key_info_from_doc`. Through the lookups
+    /// the closed-port engine fails at the `tables` read before it, so this
+    /// test hands the function a catalog document as `create_table` writes
+    /// one, and the index list is then the first read that reaches the driver.
+    #[tokio::test]
+    async fn an_unreachable_deployment_makes_the_index_list_read_transient() {
+        let engine = crate::error_class::engine_on_a_closed_port().await;
+        let table_doc = doc! {
+            "_id": { "account_id": "444455556666", "table_name": "t" },
+            "table_id": "t-id",
+            "table_status": "ACTIVE",
+            "key_schema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "attribute_definitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+        };
+        let err = engine
+            .table_key_info_from_doc(&table_doc, true)
+            .await
+            .expect_err("no server is listening on port 1");
+        assert!(
+            matches!(err, StorageError::Transient(_)),
+            "the index list read must report an unreachable deployment as Transient, got {err:?}"
+        );
     }
 }
