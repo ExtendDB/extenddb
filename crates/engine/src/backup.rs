@@ -53,7 +53,7 @@ use crate::backup_requests::{
     canonical_backup_arn, check_backup_arn, create_backup_table_name, required_str,
     storage_err_to_dynamo,
 };
-use crate::{OperationContext, serialize_output};
+use crate::{OperationContext, is_missing_table, serialize_output};
 
 /// Resolve the `BackupArn` field to the ARNs the engine tries, in order.
 ///
@@ -493,7 +493,7 @@ fn check_store_prefix_fits(
 /// backend's payload, which differs by backend.
 fn create_backup_storage_err_to_dynamo(e: StorageError, table_name: &str) -> DynamoDbError {
     match e {
-        StorageError::TableNotFound(_) | StorageError::TableNotActive(_) => {
+        e if is_missing_table(&e) || matches!(e, StorageError::TableNotActive(_)) => {
             DynamoDbError::TableNotFoundException(format!("Table not found: {table_name}"))
         }
         other => storage_err_to_dynamo(other),
@@ -1529,7 +1529,7 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
                 None => StorageError::TableAlreadyExists(target_table_name.to_owned()),
             }))
         }
-        Err(StorageError::TableNotFound(_)) => Ok(()),
+        Err(e) if is_missing_table(&e) => Ok(()),
         Err(e) => Err(storage_err_to_dynamo(e)),
     }
 }

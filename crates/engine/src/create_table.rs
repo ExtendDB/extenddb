@@ -233,6 +233,24 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
     }
 }
 
+/// Whether `e` says the table is missing: the engine's own `TableNotFound`, or
+/// a backend's `ResourceNotFoundException` inside `Service`. A read whose
+/// answer for a missing table is not the mapping's answer asks this, so that
+/// a backend's not-found gets the answer of a missing table there. These
+/// reads are the server's key schema read and the PartiQL catalog snapshot,
+/// which both come before the IAM decision, and the table checks of
+/// `CreateBackup`, of a restore's target name and of the continuous backups
+/// operations.
+#[must_use]
+pub fn is_missing_table(e: &extenddb_storage::error::StorageError) -> bool {
+    use extenddb_storage::error::StorageError;
+    matches!(
+        e,
+        StorageError::TableNotFound(_)
+            | StorageError::Service(DynamoDbError::ResourceNotFoundException(_))
+    )
+}
+
 /// The client error inside a [`StorageError::Service`], as every mapping in
 /// the engine returns it. The backend already classified the failure and
 /// chose the message, so the error keeps its variant and message, and it is

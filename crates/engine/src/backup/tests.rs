@@ -149,6 +149,8 @@ struct Fake {
     snapshots: Mutex<HashMap<String, SnapshotFixture>>,
     /// When set, `open_table_snapshot` fails with it (once).
     snapshot_error: Mutex<Option<StorageError>>,
+    /// When set, `describe_table` fails with it (once).
+    describe_error: Mutex<Option<StorageError>>,
     /// Snapshots opened, by table name.
     snapshots_opened: Mutex<Vec<String>>,
     /// What `describe_ttl` answers; disabled when unset.
@@ -3657,6 +3659,9 @@ impl TableEngine for Fake {
             .lock()
             .unwrap()
             .push(input.table_name.clone());
+        if let Some(e) = self.describe_error.lock().unwrap().take() {
+            return Box::pin(async move { Err(e) });
+        }
         let found = self.tables.lock().unwrap().get(&input.table_name).cloned();
         Box::pin(async move {
             found.ok_or_else(|| {
@@ -6626,6 +6631,10 @@ fn create_backup_on_a_missing_or_creating_table_is_table_not_found() {
         StorageError::TableNotFound("Table not found: Music".to_owned()),
         StorageError::TableNotFound("Music".to_owned()),
         StorageError::TableNotActive("Music".to_owned()),
+        // A backend's own not-found.
+        StorageError::Service(DynamoDbError::ResourceNotFoundException(
+            "Requested resource not found: Table: Music not found".to_owned(),
+        )),
     ] {
         let what = format!("{storage:?}");
         let err = create_backup_storage_err_to_dynamo(storage, "Music");
@@ -8374,24 +8383,31 @@ async fn restore_checks_the_target_name_after_the_backup_and_before_the_permit()
         );
     }
 
-    // A free name: the check passes and the restore reaches the backend.
-    let runtime = BackupRuntime::new(1);
-    let fake = restorable();
-    restore_table_from_backup(
-        &fake,
-        &runtime,
-        ACCOUNT,
-        REGION,
-        &LimitsConfig::default(),
-        &restore_body(json!({})),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        fake.table_reads.lock().unwrap().as_slice(),
-        ["MusicRestored"]
-    );
-    assert_eq!(fake.restores().len(), 1);
+    // A free name: the check passes and the restore reaches the backend, also
+    // when the backend answers its own not-found for the name.
+    let backend_not_found = StorageError::Service(DynamoDbError::ResourceNotFoundException(
+        "Requested resource not found".to_owned(),
+    ));
+    for read_error in [None, Some(backend_not_found)] {
+        let runtime = BackupRuntime::new(1);
+        let fake = restorable();
+        *fake.describe_error.lock().unwrap() = read_error.clone();
+        restore_table_from_backup(
+            &fake,
+            &runtime,
+            ACCOUNT,
+            REGION,
+            &LimitsConfig::default(),
+            &restore_body(json!({})),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{read_error:?}: {e:?}"));
+        assert_eq!(
+            fake.table_reads.lock().unwrap().as_slice(),
+            ["MusicRestored"]
+        );
+        assert_eq!(fake.restores().len(), 1);
+    }
 }
 
 /// A request over `max_concurrent_jobs` waits for a slot up to the runtime's

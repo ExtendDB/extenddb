@@ -154,10 +154,7 @@ fn key_info_for_authz(
 ) -> Result<Option<extenddb_core::types::TableKeyInfo>, DynamoDbError> {
     match result {
         Ok(info) => Ok(Some(info)),
-        Err(
-            StorageError::TableNotFound(_)
-            | StorageError::Service(DynamoDbError::ResourceNotFoundException(_)),
-        ) => Ok(None),
+        Err(e) if extenddb_engine::is_missing_table(&e) => Ok(None),
         Err(e) => Err(extenddb_engine::storage_err_to_dynamo(e)),
     }
 }

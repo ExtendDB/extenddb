@@ -61,10 +61,17 @@ Two answers outside these functions depend on the error's class. In a
 `BatchExecuteStatement` response, the entry of a statement that failed with a
 throttle, an item collection size limit or an internal error carries the code
 that the API Reference lists for that class (`BatchStatementError`).
-The server reads a table's key schema before the IAM decision, which needs it
-for `dynamodb:LeadingKeys`, so that read treats a `ResourceNotFoundException`
-as a missing table: a caller the IAM decision refuses gets the refusal, not the
-backend's not-found.
+A read whose answer for a missing table is not the mapping's answer treats a
+backend's `ResourceNotFoundException` as a missing table
+(`create_table::is_missing_table`). Two of these reads come before the IAM
+decision: the server's read of a table's key schema, which the decision needs
+for `dynamodb:LeadingKeys`, and the PartiQL operations' read of each
+statement's table. So a caller the IAM decision refuses gets the refusal, not
+the backend's not-found, and a `BatchExecuteStatement` statement on a missing
+table gets its own entry. The other reads are the table checks of
+`CreateBackup` and the continuous backups operations, which answer
+`TableNotFoundException`, and the check of a restore's target name, which a
+missing table passes.
 
 ## Rationale
 
