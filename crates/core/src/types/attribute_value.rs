@@ -345,13 +345,18 @@ mod tests {
             serde_json::json!([long, other]),
             serde_json::json!(["0", "0E0"]),
         ] {
-            let err = serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set })).unwrap_err();
+            let err = serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set }))
+                .unwrap_err();
             assert!(
                 err.to_string().contains("contains duplicates"),
                 "{set}: {err}"
             );
         }
-        for set in [serde_json::json!([long]), serde_json::json!([long, "1"]), serde_json::json!(["0", "1"])] {
+        for set in [
+            serde_json::json!([long]),
+            serde_json::json!([long, "1"]),
+            serde_json::json!(["0", "1"]),
+        ] {
             serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set })).unwrap();
         }
     }
