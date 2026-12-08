@@ -187,9 +187,10 @@ class TestDeleteTable:
         self, create_and_cleanup_table, dynamodb_client, unique_table_name
     ):
         """DeleteTable of a table that is already DELETING is refused with
-        ResourceInUseException, as the service refuses it (measured 2026-11-30;
-        the API reference says no error is returned), and leaves the table as
-        it was.
+        ResourceInUseException, as the service refuses it (measured 2026-10-25
+        and 2026-10-30, empty tables and tables of 300 items, 0 to 3 s into
+        the window, and 2026-11-30; the API reference says no error is
+        returned), and leaves the table as it was.
 
         On ExtendDB the DELETING state is written into the catalog directly: on
         PostgreSQL a reader or writer holding the table leaves it there, and on
