@@ -83,6 +83,18 @@ tests the code for `wasm32-unknown-unknown`. `devtools/run-wasm-step <step>`
 runs one of its steps locally, as the script's header describes. The README's
 "Experimental: WebAssembly build" says what that build is.
 
+In the workflows that use the ExtendDB runner group
+`extenddb_ubuntu-2404_4-core`, pull request jobs run on GitHub's standard
+`ubuntu-24.04` runner. Merge group, push, scheduled and manual runs stay on the
+group. The `PR_RUNNER` configuration variable, set on the repository or the
+organization, replaces `ubuntu-24.04` for pull requests from branches of this
+repository: set it to `extenddb_ubuntu-2404_4-core` to put them back on the
+group. A value that names no runner leaves the jobs queued. For a pull request
+from a fork, the expression gives `ubuntu-24.04` whatever `PR_RUNNER` holds,
+because it reads `PR_RUNNER` only when the head repository is this one. The
+comment above `runs-on` in `.github/workflows/integration.yml` gives the
+hardware of both runners and the reason for each label.
+
 ### Code Style
 
 All contributions must pass:

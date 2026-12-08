@@ -16,7 +16,7 @@ jobs:
   # command, so a step starts it. PostgreSQL is the backend, as in
   # run-integration.
   run-integration-s3:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     services:
       postgres:
