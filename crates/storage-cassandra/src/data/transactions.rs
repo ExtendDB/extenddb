@@ -1051,11 +1051,7 @@ impl CassandraEngine {
         txn_id: Uuid,
         txn_timestamp: i64,
     ) -> Result<(), StorageError> {
-        if let Some(error) =
-            crate::test_hooks::read_after_write_error(transact_write_op_account_id(&ops[0]))
-        {
-            return Err(error);
-        }
+        crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(()), Err)?;
 
         // Capture the pre-commit image of every item on a TTL-enabled table.
         // Reconciliation needs it to retire the expiration entry the item had

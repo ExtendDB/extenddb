@@ -424,8 +424,7 @@ pub(crate) async fn enqueue_async_indexes(
             )
             .await
             .and_then(|rows| {
-                crate::test_hooks::read_after_write_error(&key_info.account_id)
-                    .map_or(Ok(rows), Err)
+                crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(rows), Err)
             })
             // An unclaimed write commits its base row before this read.
             .map_err(crate::cassandra_util::written)?;

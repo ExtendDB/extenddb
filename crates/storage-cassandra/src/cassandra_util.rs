@@ -465,8 +465,9 @@ pub trait FromDbError: Sized {
     /// took ([`NO_NODES`]), [`FromDbError::db_error`] otherwise. ExtendDB
     /// marks no statement idempotent, so the driver's default retry policy
     /// sends a statement to the next node only after these two refusals. It
-    /// resends a read that timed out to the same node once. A timeout does
-    /// not prove that no replica ran the statement.
+    /// resends a read that timed out to the same node once, when enough
+    /// replicas answered. A timeout does not prove that no replica ran the
+    /// statement.
     ///
     /// Writes keep [`FromDbError::db_error`]: Cassandra 4.1 checks the live
     /// replicas again for the commit of a lightweight transaction, after a

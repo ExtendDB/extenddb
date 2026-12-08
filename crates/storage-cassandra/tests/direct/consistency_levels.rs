@@ -892,7 +892,8 @@ mod tests {
         }];
         let key = |id: &str| crate::helpers::key(id, None);
 
-        test_hooks::fail_reads_after_write(&k.account_id, 4);
+        let keyspace = engine.account_keyspace(&k.account_id);
+        test_hooks::fail_reads_after_write(&keyspace, 4);
         for (operation, result) in [
             (
                 "PutItem",
@@ -926,7 +927,7 @@ mod tests {
                 "{operation}: {error:?}"
             );
         }
-        test_hooks::fail_reads_after_write(&k.account_id, 0);
+        test_hooks::fail_reads_after_write(&keyspace, 0);
 
         let read = |id: &'static str| async move {
             engine.get_item(k, &key(id)).await.expect("read an item")
@@ -940,6 +941,62 @@ mod tests {
             "UpdateItem did not apply"
         );
         assert!(read("deleted").await.is_none(), "DeleteItem did not apply");
+
+        drop(isolated);
+        crate::helpers::flush_pending_drops(&session).await;
+    }
+
+    /// The TTL audit skips an item whose repair answers `Transient`, the error
+    /// of expiration work that holds the entry. A repair whose read fails
+    /// after it wrote the bucket registration ends the pass with `Internal`
+    /// instead, so the worker logs that the audit failed. The item is written
+    /// before TTL is enabled and the backfill does not run, so the audit
+    /// repairs it.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_ttl_audit_whose_read_after_a_write_fails_reports_the_error() {
+        use extenddb_core::expression::ExpressionMaps;
+        use extenddb_core::types::AttributeValue;
+        use extenddb_storage::{DataEngine as _, MetadataEngine as _};
+        use extenddb_storage_cassandra::test_hooks;
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("ttlaudit").await;
+        let engine = &isolated.engine;
+        let account =
+            crate::helpers::isolated_account(&isolated, table_input("TtlAudit", false)).await;
+        let session = engine.session_arc();
+        agreed(&session).await;
+        crate::stream_disable::activate(engine).await;
+        let k = &account.key_info;
+        let mut item = crate::helpers::key("expiring", None);
+        let tomorrow = chrono::Utc::now().timestamp() + 86_400;
+        item.insert(
+            "expires_at".to_owned(),
+            AttributeValue::N(tomorrow.to_string()),
+        );
+        engine
+            .put_item(k, item, false, None, &ExpressionMaps::default(), None)
+            .await
+            .expect("put an item");
+        engine
+            .update_ttl(&k.account_id, &k.table_name, "expires_at", true)
+            .await
+            .expect("enable TTL");
+
+        let keyspace = engine.account_keyspace(&k.account_id);
+        test_hooks::fail_reads_after_write(&keyspace, 1);
+        let metrics = extenddb_core::metrics::MetricsCollector::new();
+        let audit = engine
+            .audit_ttl_queue_for_table(&k.account_id, &k.table_name, "expires_at", &metrics)
+            .await;
+        test_hooks::fail_reads_after_write(&keyspace, 0);
+        assert!(
+            matches!(audit, Err(StorageError::Internal(_))),
+            "the audit: {audit:?}"
+        );
 
         drop(isolated);
         crate::helpers::flush_pending_drops(&session).await;
