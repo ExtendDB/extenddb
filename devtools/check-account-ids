@@ -11,9 +11,12 @@ The check runs on the whole git work tree that holds the given directory
 (the current directory by default). It reads each file that `git ls-files
 --cached --others --exclude-standard` lists, so a new file counts before it
 is committed. It
-skips a file that is not UTF-8 text, and the data files (.sql, .json, .txt)
-under crates/*/tests/fixtures/released/ and crates/*/tests/fixtures/golden/:
-released builds and migration runs wrote these, with random account IDs.
+skips a binary file (one that holds a NUL byte), and the data files (.sql,
+.json, .txt) under crates/*/tests/fixtures/released/ and
+crates/*/tests/fixtures/golden/: released builds and migration runs wrote
+these, with random account IDs. It reads each other file as UTF-8 and puts a
+replacement character in place of a byte that is not UTF-8, so such a byte
+does not hide an account ID on another line.
 
 An account ID here is a run of exactly 12 digits with no letter or digit
 directly before or after it, or 12 digits in three groups of four with one
@@ -26,6 +29,9 @@ An account ID passes when it is one of these:
   - twelve of one digit, three groups of four equal digits (the other example
     IDs of the AWS documentation have this form), or six leading zeros;
   - PROJECT_ACCOUNT, in a file under .github/workflows/.
+
+The check skips a line that holds NOT_AN_ID. Put it in a comment on the line
+of a 12-digit number that is not an account ID, such as 2^39.
 
 For each other ID the check prints the file, line and column and only the
 last four digits, so a CI log does not repeat the ID.
@@ -55,6 +61,7 @@ EXAMPLE_FORMS = re.compile(r"(\d)\1{11}|(\d)\2{3}(\d)\3{3}(\d)\4{3}|0{6}\d{6}")
 # halves so that the check does not find it in this file.
 PROJECT_ACCOUNT = "975306" + "274793"
 WORKFLOWS = ".github/workflows/"
+NOT_AN_ID = "account-ids: not an account ID"
 FIXTURE_DATA = re.compile(r"crates/[^/]+/tests/fixtures/(released|golden)/.*\.(sql|json|txt)")
 
 ACCOUNT_ID = re.compile(r"(?<![0-9A-Za-z])[0-9]{12}(?![0-9A-Za-z])")
@@ -72,19 +79,21 @@ def tracked_files(top: str) -> list:
 
 
 def read_text(root: str, path: str):
-    """The file's text, or None for a binary or non-UTF-8 file, a directory
-    (a submodule or a link to one), or a file that the work tree no longer has."""
+    """The file's text, or None for a binary file, a directory (a submodule or
+    a link to one), or a file that the work tree no longer has."""
     try:
         with open(os.path.join(root, path), "rb") as f:
             data = f.read()
-        return None if b"\0" in data else data.decode("utf-8")
-    except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError):
+        return None if b"\0" in data else data.decode("utf-8", "replace")
+    except (FileNotFoundError, IsADirectoryError):
         return None
 
 
 def account_ids(text: str):
     """(line, column, ID) for each account ID in the text."""
     for number, line in enumerate(text.splitlines(), 1):
+        if NOT_AN_ID in line:
+            continue
         line = UUID.sub(lambda m: "-" * len(m.group(0)), line)
         for m in ACCOUNT_ID.finditer(line):
             yield number, m.start() + 1, m.group(0)
@@ -137,7 +146,9 @@ def main(argv: list) -> int:
         print("\n".join(findings))
         what = "account ID is not an example ID" if len(findings) == 1 else "account IDs are not example IDs"
         print(f"{len(findings)} {what}. Use an example ID such as 123456789012 or 444455556666 "
-              "(see EXAMPLE_IDS and EXAMPLE_FORMS in devtools/check-account-ids).")
+              "(see EXAMPLE_IDS and EXAMPLE_FORMS in devtools/check-account-ids). "
+              f"For a 12-digit number that is not an account ID, put \"{NOT_AN_ID}\" "
+              "in a comment on its line.")
         return 1
     print("Every account ID is an example ID.")
     return 0
@@ -212,6 +223,16 @@ class SelfTest(unittest.TestCase):
     def test_a_binary_file_is_skipped(self):
         self.assertEqual(self.run_check({"blob.bin": b"\0" + OTHER.encode(), "a.md": "text\n"}), [])
 
+    def test_a_byte_that_is_not_utf8_does_not_hide_an_id_on_another_line(self):
+        self.assertEqual(self.run_check({"a.txt": b"caf\xe9\n" + f'"{OTHER}"\n'.encode()}),
+                         ["a.txt:2:2: account ID ending in 9135 is not an example ID"])
+
+    def test_the_marker_skips_its_own_line_only(self):
+        self.assertEqual(self.run_check({"a.rs": (
+            f"const BITS: u64 = {OTHER}; // {NOT_AN_ID}\n"
+            f'let id = "{OTHER}";\n')}),
+            ["a.rs:2:11: account ID ending in 9135 is not an example ID"])
+
     def test_the_command_exits_with_the_code_of_the_check(self):
         with tempfile.TemporaryDirectory() as top, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -220,7 +241,10 @@ class SelfTest(unittest.TestCase):
             write_tree(top, {"a.rs": '"123456789012"\n'})
             self.assertEqual(main(["check", top]), 0)
             write_tree(top, {"b.rs": f'"{OTHER}"\n'})
-            self.assertEqual(main(["check", top]), 1)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["check", top]), 1)
+            self.assertIn(f'put "{NOT_AN_ID}" in a comment on its line', out.getvalue())
             self.assertEqual(main(["check", os.path.join(top, "missing")]), 2)
             self.assertEqual(main(["check", "--root"]), 2)
 
