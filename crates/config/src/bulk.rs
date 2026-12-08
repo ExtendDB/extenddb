@@ -41,6 +41,7 @@ fn absolute(cwd: &Path, path: &str) -> String {
 /// service. The store is independent of the `[import]` and `[export]`
 /// sections.
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct BulkConfig {
     /// Store implementation, `filesystem` (the default) or `s3`.
@@ -72,6 +73,7 @@ impl BulkConfig {
 
 /// Store implementation selector for `[bulk] store`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum BulkStoreKind {
     /// Local filesystem store rooted at `[bulk.filesystem] path`.
@@ -83,6 +85,7 @@ pub enum BulkStoreKind {
 
 /// Settings for the filesystem bulk store (`[bulk.filesystem]` section).
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct BulkFilesystemConfig {
     /// The store root. Inputs are read and reports are written beneath

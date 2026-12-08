@@ -16,6 +16,7 @@ use crate::s3_client::{S3_CREDENTIAL_KEYS, S3ClientSection};
 /// them with a message that names the chain instead of the generic
 /// unknown-key error.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct BulkS3Config {
     /// The signing region and the first region a bucket is tried in.
@@ -35,17 +36,17 @@ pub struct BulkS3Config {
     /// S3-compatible services need it. Default: false.
     #[serde(default)]
     pub force_path_style: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     access_key_id: Option<IgnoredAny>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     secret_access_key: Option<IgnoredAny>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     session_token: Option<IgnoredAny>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     aws_access_key_id: Option<IgnoredAny>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     aws_secret_access_key: Option<IgnoredAny>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     aws_session_token: Option<IgnoredAny>,
 }
 
