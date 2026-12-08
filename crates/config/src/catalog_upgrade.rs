@@ -9,8 +9,7 @@ use serde::Deserialize;
 /// `[server] catalog_upgrade`: what `serve` does with a catalog that is
 /// behind this binary. Every other status a server cannot serve is refused
 /// under both values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogUpgrade {
     /// Exit 3, printing the pending migrations and the command that
     /// applies them.
@@ -28,6 +27,22 @@ impl CatalogUpgrade {
             Self::Refuse => "refuse",
             Self::Apply => "apply",
         }
+    }
+}
+
+/// The value as written, so that a wrong one gets an error that names the
+/// key and its two values, and so that the case of the value counts.
+impl<'de> Deserialize<'de> for CatalogUpgrade {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        [Self::Refuse, Self::Apply]
+            .into_iter()
+            .find(|upgrade| upgrade.as_str() == value)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "[server] catalog_upgrade must be \"refuse\" or \"apply\", not \"{value}\""
+                ))
+            })
     }
 }
 
@@ -121,14 +136,28 @@ mod tests {
         assert_eq!(server.catalog_upgrade, CatalogUpgrade::Apply);
     }
 
+    /// Any other value is refused, in another case too, with an error that
+    /// names the key and its two values.
     #[test]
     fn catalog_upgrade_refuses_any_other_value() {
-        let error =
-            server_from("[server]\ncatalog_upgrade = \"ignore\"\n", &[]).expect_err("not a value");
-        assert!(error.contains("ignore"), "{error}");
-        let error = server_from("", &[("EXTENDDB__SERVER__CATALOG_UPGRADE", "always")])
-            .expect_err("not a value");
-        assert!(error.contains("always"), "{error}");
+        for (file, env, value) in [
+            ("[server]\ncatalog_upgrade = \"ignore\"\n", None, "ignore"),
+            ("[server]\ncatalog_upgrade = \"Apply\"\n", None, "Apply"),
+            ("", Some("always"), "always"),
+            ("", Some("REFUSE"), "REFUSE"),
+            ("", Some(""), ""),
+        ] {
+            let env: Vec<_> = env
+                .map(|v| ("EXTENDDB__SERVER__CATALOG_UPGRADE", v))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                server_from(file, &env).expect_err(value),
+                format!(
+                    "[server] catalog_upgrade must be \"refuse\" or \"apply\", not \"{value}\""
+                ),
+            );
+        }
         assert_eq!(CatalogUpgrade::Refuse.as_str(), "refuse");
         assert_eq!(CatalogUpgrade::Apply.as_str(), "apply");
     }
