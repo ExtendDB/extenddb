@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::ManagementState;
 use super::auth::authenticate_admin;
-use super::is_valid_iam_name;
+use super::is_valid_path_name;
 use super::ops::{OpError, op_err_to_response};
 
 #[derive(Serialize)]
@@ -21,6 +21,43 @@ struct PolicyEntry {
     policy_name: String,
     policy_document: Value,
     created_at: String,
+}
+
+/// `NotFound` unless the principal exists, as IAM answers `NoSuchEntity` for a
+/// policy or boundary put on a principal it does not have.
+///
+/// Inline policies and boundaries are stored by principal name, so a put on a
+/// name with no principal would wait there and belong to the next principal
+/// created with that name. Its create removes such rows too, which covers a
+/// put that races a delete.
+pub(crate) async fn require_principal(
+    store: &dyn extenddb_storage::CatalogStore,
+    account_id: &str,
+    principal_type: &str,
+    principal_name: &str,
+) -> Result<(), extenddb_storage::management_store::OpError> {
+    let exists = match principal_type {
+        "user" => store
+            .get_user_detail(account_id, principal_name)
+            .await?
+            .is_some(),
+        "group" => store
+            .get_group_detail(account_id, principal_name)
+            .await?
+            .is_some(),
+        "role" => store
+            .get_role_detail(account_id, principal_name)
+            .await?
+            .is_some(),
+        other => unreachable!("principal type {other}"),
+    };
+    if exists {
+        Ok(())
+    } else {
+        Err(extenddb_storage::management_store::OpError::NotFound(
+            format!("IAM {principal_type} not found"),
+        ))
+    }
 }
 
 pub async fn put_user_policy(
@@ -185,9 +222,9 @@ async fn put_policy(
         return e;
     }
 
-    if !is_valid_iam_name(policy_name) {
+    if !is_valid_path_name(policy_name) {
         return op_err_to_response(OpError::Validation(
-            "policy_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at".to_owned(),
+            "policy_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..".to_owned(),
         ));
     }
 
@@ -209,6 +246,17 @@ async fn put_policy(
             )
                 .into_response();
         }
+    }
+
+    if let Err(e) = require_principal(
+        &*state.catalog_store,
+        account_id,
+        principal_type,
+        principal_name,
+    )
+    .await
+    {
+        return op_err_to_response(OpError::from_storage(e));
     }
 
     match state

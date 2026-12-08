@@ -30,9 +30,24 @@ pub struct ExpressionMaps {
     /// and was desugared into an update expression. The service sizes that
     /// form against the item limit differently from an expression.
     pub legacy_attribute_updates: bool,
-    /// Pre-parsed `BigDecimal` values for numeric placeholders.
+    /// Set by the engine for an update translated from a PartiQL `UPDATE`.
+    /// The service sizes that statement by its finished item alone, as it
+    /// sizes a transacted Update, and not by the statement as it sizes
+    /// `UpdateItem`.
+    pub finished_item_sizing: bool,
+    /// Pre-parsed `BigDecimal` values for numeric placeholders, `None` for a
+    /// placeholder whose `N` is not a number the service can store.
     /// Populated eagerly by `new()` and refreshed by `pre_parse_numerics()`.
-    parsed_numerics: HashMap<String, bigdecimal::BigDecimal>,
+    parsed_numerics: HashMap<String, Option<bigdecimal::BigDecimal>>,
+}
+
+/// A numeric placeholder as [`ExpressionMaps`] pre-parsed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedNumber<'a> {
+    /// The placeholder's `N` is a number the service can store.
+    Number(&'a bigdecimal::BigDecimal),
+    /// The placeholder's `N` is not a number the service can store.
+    Refused,
 }
 
 impl ExpressionMaps {
@@ -45,6 +60,7 @@ impl ExpressionMaps {
             names,
             values,
             legacy_attribute_updates: false,
+            finished_item_sizing: false,
             parsed_numerics: HashMap::new(),
         };
         maps.pre_parse_numerics();
@@ -93,26 +109,45 @@ impl ExpressionMaps {
     /// Pre-parse all numeric placeholder values into `BigDecimal`.
     ///
     /// Call once per request before evaluating filter expressions against
-    /// multiple items. Invalid numeric strings are silently skipped — they
-    /// will produce `false` comparisons at evaluation time, matching the
-    /// existing behavior.
+    /// multiple items. A value that is not a number the service can store is
+    /// recorded as refused (see [`number_value`]), so a filter does not read
+    /// it again for each item.
     pub fn pre_parse_numerics(&mut self) {
         for (key, value) in &self.values {
-            if let AttributeValue::N(n) = value
-                && let Ok(d) = n.parse::<bigdecimal::BigDecimal>()
-            {
-                self.parsed_numerics.insert(key.clone(), d);
+            if let AttributeValue::N(n) = value {
+                self.parsed_numerics.insert(key.clone(), number_value(n));
             }
         }
     }
 
-    /// Look up a pre-parsed `BigDecimal` for a numeric placeholder.
-    ///
-    /// Returns `None` if the placeholder was not numeric or failed to parse.
+    /// Look up a numeric placeholder as it was pre-parsed, or `None` when the
+    /// placeholder is not an `N` in these maps.
     #[must_use]
-    pub fn get_parsed_numeric(&self, placeholder: &str) -> Option<&bigdecimal::BigDecimal> {
-        self.parsed_numerics.get(placeholder)
+    pub(crate) fn get_parsed_numeric(&self, placeholder: &str) -> Option<ParsedNumber<'_>> {
+        self.parsed_numerics.get(placeholder).map(|parsed| {
+            parsed
+                .as_ref()
+                .map_or(ParsedNumber::Refused, ParsedNumber::Number)
+        })
     }
+}
+
+/// A number in an expression as a decimal, or `None` when `n` is not a number
+/// the service can store.
+///
+/// The decimal is parsed from the number check's normalized text, which is
+/// at most 170 characters for every number the service accepts. Parsing the
+/// text as written takes time quadratic in its length: a million digits took
+/// about a second (bigdecimal 0.4.10, release build), and a request body can
+/// carry 16 MiB. `UpdateItem` and `TransactWriteItems` build their
+/// `ExpressionMaps` before they check numbers, `Query` and `Scan` do not check
+/// them (#544, #562), and a stored item can hold a number an older release
+/// stored without the check (#618).
+pub(crate) fn number_value(n: &str) -> Option<bigdecimal::BigDecimal> {
+    crate::validation::number::validate_and_normalize_number(n)
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// Resolve a `#name` reference or return the bare name.
@@ -205,21 +240,22 @@ pub fn resolve_element_name<'a>(
 }
 
 /// Reject `ExpressionAttributeNames`/`Values` supplied with no expression that
-/// can reference them. Matches Amazon `DynamoDB`:
+/// can reference them:
 ///
 /// - names: `ExpressionAttributeNames can only be specified when using expressions`
 ///   (no suffix), for every API.
 /// - values: `ExpressionAttributeValues can only be specified when using
-///   expressions: <params> is/are null`, listing the value-capable expression
-///   parameter(s) of the API.
+///   expressions`, followed by `: <param> is null` or `: <a> and <b> are null`
+///   when `value_expr_params` is not empty.
 ///
 /// `name_expr_present` is true when any expression that can carry a `#name` is
 /// present (projection, condition, filter, key condition, update).
 /// `value_expr_present` is true when any expression that can carry a `:value` is
 /// present (condition, filter, key condition, update; not projection).
-/// `value_expr_params` is the API's static list of value-capable expression
-/// parameter kinds, used to build the values suffix. An empty list yields no
-/// suffix (matching Query).
+/// `value_expr_params` lists the expression parameters the values message names
+/// as null. Query and Scan pass an empty list, because the service's message for
+/// them has no suffix when the request's AttributeValues parse. GetItem and
+/// BatchGetItem, which take no values, also pass an empty list.
 ///
 /// # Errors
 ///
@@ -278,31 +314,77 @@ pub fn validate_unused_attributes(
         collect_action_refs(action, &mut used_names, &mut used_values);
     }
 
-    for key in names.keys() {
-        if !used_names.contains(key.strip_prefix('#').unwrap_or(key)) {
-            let display_key = if key.starts_with('#') {
+    // The service lists every unused key in one set (`keys: {:x, :y, :z}`).
+    // Its order is a hash artifact no client can depend on; the keys are
+    // sorted here so the message is the same on every backend and process.
+    let mut unused_names: Vec<String> = names
+        .keys()
+        .filter(|key| !used_names.contains(key.strip_prefix('#').unwrap_or(key)))
+        .map(|key| {
+            if key.starts_with('#') {
                 key.clone()
             } else {
                 format!("#{key}")
-            };
-            return Err(DynamoDbError::ValidationException(format!(
-                "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{display_key}}}"
-            )));
-        }
+            }
+        })
+        .collect();
+    if !unused_names.is_empty() {
+        unused_names.sort();
+        return Err(DynamoDbError::ValidationException(format!(
+            "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{}}}",
+            unused_names.join(", ")
+        )));
     }
-    for key in values.keys() {
-        if !used_values.contains(key.strip_prefix(':').unwrap_or(key)) {
-            let display_key = if key.starts_with(':') {
+    let mut unused_values: Vec<String> = values
+        .keys()
+        .filter(|key| !used_values.contains(key.strip_prefix(':').unwrap_or(key)))
+        .map(|key| {
+            if key.starts_with(':') {
                 key.clone()
             } else {
                 format!(":{key}")
-            };
-            return Err(DynamoDbError::ValidationException(format!(
-                "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{display_key}}}"
-            )));
-        }
+            }
+        })
+        .collect();
+    if !unused_values.is_empty() {
+        unused_values.sort();
+        return Err(DynamoDbError::ValidationException(format!(
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{}}}",
+            unused_values.join(", ")
+        )));
     }
     Ok(())
+}
+
+/// Reject an update expression whose actions name overlapping document paths.
+///
+/// Amazon DynamoDB refuses two actions whose paths are equal or where one is a
+/// prefix of the other, across all four sections, after `#name` resolution:
+/// `SET a = :v, a = :w`, `SET m = :v, m.x = :w`, `SET a.b = :v REMOVE a`, and
+/// `SET #l[1] = :v, #l[1].x = :w` with `#l` bound to `lst` all fail. Siblings
+/// (`m.x` and `m.y`) are fine. The first offending pair in expression order is
+/// named, rendered as the service renders it: `[lst, [1]]`.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the `Invalid
+/// UpdateExpression:` prefix.
+pub fn validate_update_paths_disjoint(
+    actions: &[super::ast::UpdateAction],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    use super::ast::UpdateAction;
+    let paths: Vec<Vec<PathElement>> = actions
+        .iter()
+        .map(|action| match action {
+            UpdateAction::Set { path, .. }
+            | UpdateAction::Remove { path }
+            | UpdateAction::Add { path, .. }
+            | UpdateAction::Delete { path, .. } => path.clone(),
+        })
+        .collect();
+    let resolved = super::projection::resolve_paths(&paths, maps)?;
+    super::projection::check_overlap_for(&resolved, super::ExpressionKind::Update)
 }
 
 fn collect_expr_refs(
@@ -495,7 +577,7 @@ pub fn validate_begins_with_operands(
 
 /// Return the DynamoDB type code for an AttributeValue (S, N, B, BOOL, NULL,
 /// L, M, SS, NS, BS). Used in operand-type validation messages.
-pub(crate) fn attribute_type_code(val: &AttributeValue) -> &'static str {
+pub fn attribute_type_code(val: &AttributeValue) -> &'static str {
     match val {
         AttributeValue::S(_) => "S",
         AttributeValue::N(_) => "N",
@@ -852,5 +934,39 @@ mod tests {
         let mut out = Vec::new();
         collect_value_placeholders(&expr, &mut out);
         assert!(out.is_empty());
+    }
+
+    // The service lists every unused key in one set, in an order that is a hash
+    // artifact. ExtendDB sorts the keys so the message is the same on every
+    // backend and process; this is ExtendDB's own choice, not a measurement.
+    // Each round builds fresh maps, which iterate in a fresh random order, so a
+    // missing sort cannot pass by luck.
+    #[test]
+    fn unused_keys_are_listed_sorted() {
+        let none = std::collections::HashSet::new();
+        let unused = |names: &HashMap<String, String>, values: &HashMap<String, AttributeValue>| {
+            match validate_unused_attributes(names, values, &[], &[], &none, &none) {
+                Err(DynamoDbError::ValidationException(msg)) => msg,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        for _ in 0..20 {
+            let names: HashMap<String, String> = ["#z", "#a", "#m"]
+                .iter()
+                .map(|k| ((*k).to_owned(), "x".to_owned()))
+                .collect();
+            let values: HashMap<String, AttributeValue> = [":z", ":a", ":m"]
+                .iter()
+                .map(|k| ((*k).to_owned(), AttributeValue::N("1".to_owned())))
+                .collect();
+            assert_eq!(
+                unused(&HashMap::new(), &values),
+                "Value provided in ExpressionAttributeValues unused in expressions: keys: {:a, :m, :z}"
+            );
+            assert_eq!(
+                unused(&names, &HashMap::new()),
+                "Value provided in ExpressionAttributeNames unused in expressions: keys: {#a, #m, #z}"
+            );
+        }
     }
 }

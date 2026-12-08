@@ -252,9 +252,9 @@ PAGES: dict[str, Callable[[Account], str]] = {
     "user": lambda a: f"/accounts/{a.id}/users/{a.owner}",
     "group": lambda a: f"/accounts/{a.id}/groups/{a.group}",
     "role": lambda a: f"/accounts/{a.id}/roles/{a.role}",
-    "new-user-form": lambda a: f"/accounts/{a.id}/users/new",
-    "new-group-form": lambda a: f"/accounts/{a.id}/groups/new",
-    "new-role-form": lambda a: f"/accounts/{a.id}/roles/new",
+    "new-user-form": lambda a: f"/accounts/{a.id}/new-user",
+    "new-group-form": lambda a: f"/accounts/{a.id}/new-group",
+    "new-role-form": lambda a: f"/accounts/{a.id}/new-role",
     "user-policy-form": lambda a: f"/accounts/{a.id}/users/{a.owner}/policies/new",
     "group-policy-form": lambda a: f"/accounts/{a.id}/groups/{a.group}/policies/new",
     "role-policy-form": lambda a: f"/accounts/{a.id}/roles/{a.role}/policies/new",
@@ -266,21 +266,21 @@ PAGES: dict[str, Callable[[Account], str]] = {
 FORMS: dict[str, Callable[[Account], tuple[str, dict[str, str]]]] = {
     "delete-account": lambda a: (f"/accounts/{a.id}/delete", {}),
     "create-user": lambda a: (
-        f"/accounts/{a.id}/users/new", {"user_name": f"new-{a.owner}", "password": ""}),
+        f"/accounts/{a.id}/new-user", {"user_name": f"new-{a.owner}", "password": ""}),
     "delete-user": lambda a: (f"/accounts/{a.id}/users/{a.peer}/delete", {}),
     "create-access-key": lambda a: (
         f"/accounts/{a.id}/users/{a.owner}/access-keys/new", {}),
     "delete-access-key": lambda a: (
         f"/accounts/{a.id}/users/{a.owner}/access-keys/{a.owner_key}/delete", {}),
     "create-group": lambda a: (
-        f"/accounts/{a.id}/groups/new", {"group_name": f"new-{a.group}"}),
+        f"/accounts/{a.id}/new-group", {"group_name": f"new-{a.group}"}),
     "delete-group": lambda a: (f"/accounts/{a.id}/groups/{a.group}/delete", {}),
     "add-group-member": lambda a: (
         f"/accounts/{a.id}/groups/{a.group}/members/add", {"user_name": a.peer}),
     "remove-group-member": lambda a: (
         f"/accounts/{a.id}/groups/{a.group}/members/{a.owner}/remove", {}),
     "create-role": lambda a: (
-        f"/accounts/{a.id}/roles/new",
+        f"/accounts/{a.id}/new-role",
         {"role_name": f"new-{a.role}", "trust_policy": json.dumps(_trust_policy(a.id))}),
     "delete-role": lambda a: (f"/accounts/{a.id}/roles/{a.role}/delete", {}),
     "put-user-policy": lambda a: (
@@ -403,15 +403,14 @@ def test_iam_user_manages_its_own_access_keys(world: World) -> None:
     assert key_id not in world.mgmt.list_access_keys(b.id, user).text
 
 
-def test_iam_user_reads_its_own_account_page_and_user_page(world: World) -> None:
-    # #731 tracks which pages of its own account an IAM-user session should
-    # read, so the pages of the account's other users, groups and roles are
-    # not checked here either way.
+def test_iam_user_reads_its_own_user_page_and_not_its_account_page(world: World) -> None:
+    # tests/test_console_iam_user_pages.py checks every page of the user's
+    # own account; here the account page stands for them.
     b, user = world.b, world.viewer_name
     resp = world.viewer.get(PAGES["account"](b))
-    assert resp.status_code == 200, resp.status_code
-    assert "location" not in resp.headers
-    assert b.name in resp.text
+    assert resp.status_code == 303, resp.status_code
+    assert resp.headers.get("location") == "/console"
+    assert b.name not in resp.text
 
     resp = world.viewer.get(f"/accounts/{b.id}/users/{user}")
     assert resp.status_code == 200, resp.status_code
@@ -443,7 +442,7 @@ def test_home_page_shows_deployment_counts_to_admins_only(world: World) -> None:
     assert page.status_code == 200, page.status_code
     assert "Admin Users" not in page.text
     assert "<p>Accounts</p>" not in page.text
-    assert f'<a href="/console/accounts/{world.b.id}">' in page.text
+    assert f'<a href="/console/accounts/{world.b.id}/users/{world.viewer_name}">' in page.text
     for name in world.a.names() + [world.a.id]:
         assert name not in page.text, name
 

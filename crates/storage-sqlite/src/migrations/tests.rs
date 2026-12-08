@@ -5,9 +5,9 @@
 //! protocol, the copy, the entry points and the in-memory case. The lock
 //! is in `serve_tests`, beside the server's refusal while a migration
 //! holds it.
-//! Released catalogs are in `released_tests`, migrations 2 to 4 in
-//! `golden_tests`, refusals and rollbacks in `refusal_tests`, and the killed
-//! migrator in `crash_tests`.
+//! Released catalogs and migration 10 are in `released_tests`, migrations 2
+//! to 4, 6 and 9 in `golden_tests`, refusals and rollbacks in
+//! `refusal_tests`, and the killed migrator in `crash_tests`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -73,7 +73,10 @@ pub(super) async fn plain_pool(db: &Path) -> SqlitePool {
 /// Execute a released dump into a new file with the mode a server gives it.
 pub(super) async fn load_dump(db: &Path, dump: &str) {
     let pool = plain_pool(db).await;
-    sqlx::raw_sql(dump).execute(&pool).await.expect("load dump");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(dump))
+        .execute(&pool)
+        .await
+        .expect("load dump");
     sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL")
         .execute(&pool)
         .await
@@ -88,13 +91,16 @@ pub(super) async fn load_dump(db: &Path, dump: &str) {
 
 pub(super) async fn exec(db: &Path, sql: &str) {
     let pool = plain_pool(db).await;
-    sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .expect(sql);
     pool.close().await;
 }
 
 pub(super) async fn scalar(db: &Path, sql: &str) -> Option<String> {
     let pool = plain_pool(db).await;
-    let value: Option<String> = sqlx::query_scalar(sql)
+    let value: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .fetch_optional(&pool)
         .await
         .expect(sql);
@@ -104,7 +110,10 @@ pub(super) async fn scalar(db: &Path, sql: &str) -> Option<String> {
 
 pub(super) async fn count(db: &Path, sql: &str) -> i64 {
     let pool = plain_pool(db).await;
-    let n: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.expect(sql);
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&pool)
+        .await
+        .expect(sql);
     pool.close().await;
     n
 }
@@ -264,20 +273,37 @@ async fn a_fresh_database_is_current_after_one_run_and_seeds_nothing() {
         status(&db).await,
         CatalogStatus::Current { version: LATEST }
     );
+    // An id that does not apply on SQLite is recorded as not_applicable.
+    let applies = MigrationId::ALL
+        .into_iter()
+        .filter(|id| !migration(*id).bodies().is_empty())
+        .count();
     assert_eq!(
         count(
             &db,
             "SELECT COUNT(*) FROM extenddb_migrations WHERE outcome = 'applied'"
         )
         .await,
-        i64::from(LATEST)
+        i64::try_from(applies).unwrap()
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM extenddb_migrations WHERE outcome = 'not_applicable'"
+        )
+        .await,
+        i64::from(LATEST) - i64::try_from(applies).unwrap()
     );
     assert_eq!(version_row(&db).await, Some(LATEST.to_string()));
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM settings").await,
-        1,
-        "only the version row"
+        2,
+        "the version row and the catalog id migration 6 writes"
     );
+    let catalog_id = scalar(&db, "SELECT value FROM settings WHERE key = 'catalog_id'")
+        .await
+        .expect("a catalog id");
+    assert!(uuid::Uuid::parse_str(&catalog_id).is_ok(), "{catalog_id}");
     assert!(run(&db).await.expect("again").applied.is_empty());
 }
 
@@ -340,7 +366,7 @@ impl CodeBody<SqliteStores> for RebuildTables {
     }
     async fn run(&self, stores: &SqliteStores) -> Result<Done, MigrationError> {
         let sql = rebuild_tables_sql(&stores.pool).await;
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
             .execute(&stores.pool)
             .await
             .map_err(|e| MigrationError::store("rebuild", e))?;
@@ -431,16 +457,18 @@ async fn a_rebuild_of_tables_keeps_its_index_shard_and_stream_rows() {
     load_dump(&control, DEV_0_1_14).await;
     let pool = plain_pool(&control).await;
     let sql = rebuild_tables_sql(&pool).await;
-    sqlx::raw_sql(&format!("PRAGMA foreign_keys = ON; BEGIN; {sql} COMMIT;"))
-        .execute(&pool)
-        .await
-        .expect("rebuild with foreign keys on");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PRAGMA foreign_keys = ON; BEGIN; {sql} COMMIT;"
+    )))
+    .execute(&pool)
+    .await
+    .expect("rebuild with foreign keys on");
     pool.close().await;
     assert_eq!(children(&control).await, (0, 0, 0));
 }
 
 /// The copy is owner-only whatever the database's mode: 0644 is the mode of
-/// a catalog that 0.1.x `init` created and no server opened.
+/// a catalog that the `init` of 0.1.14 or earlier created and no server opened.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_copy_is_owner_only_and_has_a_name_no_run_reuses() {
