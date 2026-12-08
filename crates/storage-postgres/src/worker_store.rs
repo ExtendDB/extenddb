@@ -25,8 +25,11 @@ impl WorkerStore for PostgresEngine {
 
 /// How long a lock holder on a `DELETING` table's relations must last for the
 /// control plane to skip the drop. A client request served in the window
-/// holds them for one short transaction. A snapshot, the backup, an index
-/// build or `VACUUM` holds them for as long as it runs.
+/// holds them for its own transaction. A snapshot, the backup, an index
+/// build or `VACUUM` holds them for as long as it runs. A request whose
+/// transaction lasts longer than this, such as a `TransactWriteItems` of 100
+/// items or a long `Scan`, also makes a pass skip the drop, so a stream of
+/// such requests can delay the drop by seconds.
 const HOLDER_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// What one pass of [`PostgresEngine::control_plane_pass`] did.
@@ -224,12 +227,14 @@ impl PostgresEngine {
         // many other tables are held.
         //
         // The client requests served while the row is `DELETING` lock the
-        // relations too, one short transaction each, and a steady stream of
+        // relations too, each for its own transaction, and a steady stream of
         // them holds a lock at every instant. So a holder skips the drop only
         // when the second probe, `HOLDER_RECHECK` after the first, finds the
-        // same transaction. Otherwise the drop is tried: it waits for the
-        // requests in flight, and the requests after it queue behind its
-        // lock and then find the table gone.
+        // same transaction. A request whose transaction spans both probes
+        // skips it as well, so requests longer than `HOLDER_RECHECK` can
+        // delay the drop by seconds, to a later pass. Otherwise the drop is
+        // tried: it waits for the requests in flight, and the requests after
+        // it queue behind its lock and then find the table gone.
         let relations = crate::data::table_storage_relations(table_id, index_ids, vector_index_ids);
         let first = self.storage_holders(tx, &relations).await?;
         if !first.is_empty() {

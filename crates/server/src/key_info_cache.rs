@@ -179,8 +179,10 @@ impl CachedTableKeyInfoStore {
 /// server during the window named the removed table's id there after another
 /// server removed the table and created the name again, so that server
 /// refused the new table until the entry expired. That probe is one
-/// `describe_table` per load (a hard miss, or a refresh after `soft_ttl`),
-/// not per request.
+/// `describe_table` per load (a hard miss, or a refresh after `soft_ttl`).
+/// While a table is `DELETING`, `get` drops its entry after each read, so
+/// the requests on that table miss the cache and load its key info again,
+/// with the probe. The entries of the other tables stay.
 ///
 /// Caching the `CREATING` answer as a negative entry made reads on a
 /// restored table fail for up to `negative_ttl` after `DescribeTable` reported
