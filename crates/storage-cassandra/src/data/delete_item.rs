@@ -84,6 +84,69 @@ pub(crate) fn concurrent_owner_error(ttl_enabled: bool) -> StorageError {
     }])
 }
 
+/// The write times of a claimed delete's base row, in microseconds
+/// (`claimed_row_times`).
+///
+/// The delete removes each cell at its own write time and leaves the claim
+/// columns to the conditional release, so its tombstones cover the cells it
+/// read and no cell a later writer stores (#1585). A tombstone at the pinned
+/// request time would cover the claim columns and a later Paxos write below
+/// it when this host's clock leads the coordinator's.
+struct ClaimedRowTimes {
+    /// The later write time of `item_data` and `version`.
+    item: Option<i64>,
+    /// The write time of `created_to_prepare`. Only transactions write it, at
+    /// their Paxos ballot, so it is below this request's claim. A row that a
+    /// transaction created has a row marker no newer than it.
+    marker: Option<i64>,
+    /// The write time of `partition_max_delete_timestamp` on a table without
+    /// a sort key, where it is a column of the row.
+    partition_delete: Option<i64>,
+    /// The write time of this request's claim: the coordinator's clock.
+    claim: Option<i64>,
+}
+
+impl ClaimedRowTimes {
+    /// Add the base row's deletes to `batch`. `table` is `keyspace.table`,
+    /// `key` the WHERE clause that `values` bind.
+    fn delete_base_row(
+        &self,
+        mut batch: cdrs_tokio::query::BatchQueryBuilder,
+        table: &str,
+        key: &str,
+        values: &cdrs_tokio::query::QueryValues,
+    ) -> cdrs_tokio::query::BatchQueryBuilder {
+        let deletes = [
+            ("item_data, version", self.item),
+            ("partition_max_delete_timestamp", self.partition_delete),
+            ("", self.marker),
+        ];
+        for (cells, at) in deletes {
+            if let Some(at) = at {
+                batch = batch.add_query(
+                    format!("DELETE {cells} FROM {table} USING TIMESTAMP {at} WHERE {key}"),
+                    values.clone(),
+                );
+            }
+        }
+        batch
+    }
+
+    /// Hold the claim until the coordinator's clock has passed the item's
+    /// write time, at most `AHEAD_WARNING_MICROS`. A write stamped by a host
+    /// clock ahead of the coordinator's, or in the same millisecond as this
+    /// claim, is above the claim's ballot. Without the wait, a Paxos write
+    /// after the release could land below the tombstone and stay hidden.
+    async fn wait_for_coordinator(&self) {
+        if let (Some(item), Some(claim)) = (self.item, self.claim)
+            && item >= claim
+        {
+            let wait = (item - claim + 1_000).min(super::version::AHEAD_WARNING_MICROS);
+            tokio::time::sleep(std::time::Duration::from_micros(wait.unsigned_abs())).await;
+        }
+    }
+}
+
 impl CassandraEngine {
     /// Implementation of `DataEngine::delete_item`.
     ///
@@ -381,7 +444,8 @@ impl CassandraEngine {
                 }
                 return Ok(if return_old { Some(old_item) } else { None });
             };
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros();
+            let mutation_timestamp = chrono::Utc::now().timestamp_micros()
+                + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id);
 
             // Delete the item (with index updates if needed).
             let delete_cql =
@@ -450,8 +514,29 @@ impl CassandraEngine {
                             return Err(error);
                         }
                     };
-                let mut batch = batch().with_timestamp(mutation_timestamp);
-                batch = batch.add_query(delete_cql, delete_qv);
+                let times = match self
+                    .claimed_row_times(
+                        &data_keyspace,
+                        &ddb_table,
+                        &pk_text,
+                        Some((&sk, sk_col)),
+                        ttl_claim,
+                    )
+                    .await
+                {
+                    Ok(times) => times,
+                    Err(error) => {
+                        self.release_ttl_mutation_claim(key_info, key, ttl_claim)
+                            .await;
+                        return Err(error);
+                    }
+                };
+                let mut batch = times.delete_base_row(
+                    batch().with_timestamp(mutation_timestamp),
+                    &format!("{data_keyspace}.{ddb_table}"),
+                    &format!("pk = ? AND {sk_col} = ?"),
+                    &delete_qv,
+                );
 
                 if !indexes.is_empty()
                     && let Err(error) = super::index::sync_indexes(
@@ -524,15 +609,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
+                let written = self.session.run_batch(built).await;
+                // A batch that timed out can still land, so it waits too.
+                times.wait_for_coordinator().await;
+                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
+                    .await;
+                if let Err(error) = written {
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
                 }
-                // The row tombstone carries the pinned timestamp, which
-                // releases the claim whenever the local clock is not behind the
-                // coordinator's; the detached exact release covers the residue.
-                self.spawn_release_ttl_claim(key_info, key, ttl_claim);
 
                 if async_enqueued > 0 {
                     self.gsi_queue.notify_workers();
@@ -664,11 +748,12 @@ impl CassandraEngine {
                 return Ok(if return_old { Some(old_item) } else { None });
             };
             // Pinned here, immediately after the claim and before any further
-            // await, so it is strictly newer than the image this request owns
-            // yet strictly older than anything a later owner commits. A request
-            // suspended past its claim lifetime therefore loses to that later
-            // owner instead of overwriting it.
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros();
+            // await. The base row's tombstones carry the write times of the
+            // cells they remove, read while the claim is still held
+            // (`claimed_row_times`); a request suspended past its claim
+            // lifetime finds it gone there and starts over from a fresh read.
+            let mutation_timestamp = chrono::Utc::now().timestamp_micros()
+                + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id);
 
             // Delete the item (with index updates if needed).
             let delete_cql = format!("DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
@@ -734,8 +819,25 @@ impl CassandraEngine {
                             return Err(error);
                         }
                     };
-                let mut batch = batch().with_timestamp(mutation_timestamp);
-                batch = batch.add_query(delete_cql, delete_qv);
+                // Read after the partition_max_delete_timestamp write, which is a
+                // column of this row on a table without a sort key.
+                let times = match self
+                    .claimed_row_times(&data_keyspace, &ddb_table, &pk_text, None, ttl_claim)
+                    .await
+                {
+                    Ok(times) => times,
+                    Err(error) => {
+                        self.release_ttl_mutation_claim(key_info, key, ttl_claim)
+                            .await;
+                        return Err(error);
+                    }
+                };
+                let mut batch = times.delete_base_row(
+                    batch().with_timestamp(mutation_timestamp),
+                    &format!("{data_keyspace}.{ddb_table}"),
+                    "pk = ?",
+                    &delete_qv,
+                );
 
                 if !indexes.is_empty()
                     && let Err(error) = super::index::sync_indexes(
@@ -808,15 +910,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
+                let written = self.session.run_batch(built).await;
+                // A batch that timed out can still land, so it waits too.
+                times.wait_for_coordinator().await;
+                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
+                    .await;
+                if let Err(error) = written {
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
                 }
-                // The row tombstone carries the pinned timestamp, which
-                // releases the claim whenever the local clock is not behind the
-                // coordinator's; the detached exact release covers the residue.
-                self.spawn_release_ttl_claim(key_info, key, ttl_claim);
 
                 if async_enqueued > 0 {
                     self.gsi_queue.notify_workers();
@@ -1360,83 +1461,49 @@ impl CassandraEngine {
         crate::cassandra_util::lwt_applied(&result)
     }
 
-    /// Fire the exact conditional release off the request's latency path.
-    ///
-    /// A claimed delete's batch already wrote the row tombstone at its pinned
-    /// timestamp, which releases the claim whenever the pinned clock is not
-    /// behind the coordinator clock that stamped the claim cells. Clock
-    /// synchronization bounds that skew but does not order two clocks at
-    /// microsecond precision, so a trailing application clock could leave the
-    /// claim cells in place and the key unwritable until the claim's TTL. This
-    /// detached exact release closes that residue without putting a Paxos
-    /// round back on the request; if the tombstone already won, the condition
-    /// simply does not match. A claimed put or update keeps its claim cells
-    /// out of its batch and releases through [`Self::release_ttl_mutation_claim`]
-    /// instead (#1541).
-    pub(crate) fn spawn_release_ttl_claim(
+    /// The write times of the base row's cells, read while the delete holds
+    /// `claim`, so no other writer changes them before its batch (#1585).
+    /// A claim that expired while the request stalled answers the retryable
+    /// conflict: another owner can have written the row since.
+    async fn claimed_row_times(
         &self,
-        key_info: &TableKeyInfo,
-        key: &Item,
+        keyspace: &str,
+        table: &str,
+        pk: &str,
+        sk: Option<(&extenddb_storage::util::SortKeyValue, &str)>,
         claim: Option<uuid::Uuid>,
-    ) {
-        let Some(claim) = claim else { return };
-        let keyspace = self.account_keyspace(&key_info.account_id);
-        let table = data_table_name(&key_info.table_id);
-        let Ok(pk) = composite_pk_to_text(key, &key_info.key_schema) else {
-            return;
-        };
-        let claim_bytes = cdrs_tokio::types::value::Bytes::new(claim.as_bytes().to_vec());
-        let (query, values) = if let Some((sk_name, sk_type)) =
-            sk_info(&key_info.key_schema, &key_info.attribute_definitions)
-        {
-            let Some(sk_value) = key.get(sk_name) else {
-                return;
-            };
-            let Ok(sk) = parse_sk(sk_value, sk_type) else {
-                return;
-            };
-            (
-                format!(
-                    "UPDATE {keyspace}.{table} SET prepared_txn_id = null, \
-                     prepared_txn_timestamp = null WHERE pk = ? AND {} = ? \
-                     IF prepared_txn_id = ?",
-                    sk_column(sk_type)
-                ),
-                cdrs_tokio::query::QueryValues::SimpleValues(vec![
-                    cdrs_tokio::types::value::Value::from(pk.as_str()),
-                    super::index::sk_to_value(&sk),
-                    cdrs_tokio::types::value::Value::from(claim_bytes),
-                ]),
-            )
+    ) -> Result<ClaimedRowTimes, StorageError> {
+        let columns = if sk.is_some() {
+            "prepared_txn_id, WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at, \
+             WRITETIME(created_to_prepare) AS marker_at, WRITETIME(prepared_txn_id) AS claim_at"
         } else {
-            (
-                format!(
-                    "UPDATE {keyspace}.{table} SET prepared_txn_id = null, \
-                     prepared_txn_timestamp = null WHERE pk = ? IF prepared_txn_id = ?"
-                ),
-                cdrs_tokio::query::QueryValues::SimpleValues(vec![
-                    cdrs_tokio::types::value::Value::from(pk.as_str()),
-                    cdrs_tokio::types::value::Value::from(claim_bytes),
-                ]),
-            )
+            "prepared_txn_id, WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at, \
+             WRITETIME(created_to_prepare) AS marker_at, WRITETIME(prepared_txn_id) AS claim_at, \
+             WRITETIME(partition_max_delete_timestamp) AS partition_delete_at"
         };
-        // Bounded: if the fleet of in-flight releases is saturated (degraded
-        // LWT latency), drop this one rather than queueing without limit. The
-        // claim's own TTL bounds the residue, so dropping is safe.
-        let Ok(permit) = self.ttl_release_permits.clone().try_acquire_owned() else {
-            return;
+        let row = super::select_by_pk(
+            &self.session,
+            keyspace,
+            table,
+            columns,
+            pk,
+            sk.map(|(value, _)| value),
+            sk.map(|(_, col)| col),
+        )
+        .await?;
+        let Some(row) = row.filter(|row| {
+            let owner: Option<uuid::Uuid> = row.get_by_name("prepared_txn_id").ok().flatten();
+            claim.is_some() && owner == claim
+        }) else {
+            return Err(concurrent_owner_error(true));
         };
-        let session = self.session_arc();
-        tokio::spawn(async move {
-            // Failure is benign: either the in-batch nulls already released, or
-            // the claim's own TTL bounds the residue.
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                crate::cassandra_util::query_lwt(&session, &query, values),
-            )
-            .await;
-            drop(permit);
-        });
+        let at = |name: &str| -> Option<i64> { row.get_by_name(name).ok().flatten() };
+        Ok(ClaimedRowTimes {
+            item: at("item_at").max(at("version_at")),
+            marker: at("marker_at"),
+            partition_delete: at("partition_delete_at"),
+            claim: at("claim_at"),
+        })
     }
 
     pub(crate) async fn release_ttl_claim(

@@ -46,7 +46,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use extenddb_storage::error::StorageError;
 
 /// How far ahead of the writer's clock a stored version may be before the
-/// write logs a warning: one second, in microseconds.
+/// write logs a warning: one second, in microseconds. A claimed delete also
+/// caps its wait for the coordinator's clock at this bound
+/// (`ClaimedRowTimes::wait_for_coordinator` in `delete_item.rs`).
 pub const AHEAD_WARNING_MICROS: i64 = 1_000_000;
 
 /// Microseconds since the Unix epoch, the domain of Cassandra write timestamps.
