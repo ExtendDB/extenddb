@@ -314,10 +314,10 @@ async fn update_table_applies_after_a_concurrent_row_update_under_a_repeatable_r
     };
     let s = scratch().await;
     active_table(&s).await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "ALTER DATABASE \"{}\" SET default_transaction_isolation = 'repeatable read'",
         s.db_name
-    ))
+    )))
     .execute(&s.admin)
     .await
     .expect("set the scratch database's default isolation");
