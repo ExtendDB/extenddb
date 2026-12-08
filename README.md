@@ -182,7 +182,7 @@ steps:
   - run: pytest
 ```
 
-The later steps get `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL_DYNAMODB_STREAMS`, the example key and the region, so an AWS SDK or the AWS CLI that reads `AWS_ENDPOINT_URL_DYNAMODB` sends its DynamoDB requests to the server. A session token that an earlier step set becomes an empty `AWS_SESSION_TOKEN`. In a job whose later steps also call AWS, set `export-env: false` and give the action's outputs to the steps that need them. [`action.yml`](action.yml) lists the inputs and the outputs.
+The later steps get `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL_DYNAMODB_STREAMS`, the example key and the region, so an AWS SDK or the AWS CLI that reads `AWS_ENDPOINT_URL_DYNAMODB` sends its DynamoDB requests to the server. A session token that an earlier step set becomes an empty `AWS_SESSION_TOKEN`. The server refuses a request with an empty `X-Amz-Security-Token` header (400 `UnrecognizedClientException`), so an SDK that sends the empty value as that header needs the action's outputs as its credentials. In a job whose later steps also call AWS, set `export-env: false` and give the action's outputs to the steps that need them. [`action.yml`](action.yml) lists the inputs and the outputs.
 
 ## Supported operations
 

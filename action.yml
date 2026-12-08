@@ -20,8 +20,11 @@ inputs:
       AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION and
       AWS_DEFAULT_REGION for the later steps of the job. A session token that
       an earlier step set in AWS_SESSION_TOKEN or AWS_SECURITY_TOKEN becomes
-      an empty value. Set it to "false" in a job whose later steps also call
-      AWS: the outputs carry the same values.
+      an empty value. The server refuses a request with an empty
+      X-Amz-Security-Token header, so an SDK that sends the empty value as
+      that header needs the outputs as its credentials. Set it to "false" in
+      a job whose later steps also call AWS: the outputs carry the same
+      values.
     default: "true"
   binary:
     description: >-
