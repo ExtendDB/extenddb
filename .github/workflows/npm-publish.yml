@@ -247,10 +247,11 @@ jobs:
               echo "::error::packaging/npm/package.json on origin/main says ${PKG_VERSION}, expected ${VERSION} (bump it with the workspace version)"
               exit 1
             fi
-            # The platform list is the launcher's optionalDependencies, the
-            # single source of truth; the publish loop and the verify legs
-            # both check themselves against it.
-            PLATFORMS=$(jq -r '.optionalDependencies | keys[] | ltrimstr("@extenddb/")' packaging/npm/package.json | tr '\n' ' ')
+            # The platform list is the launcher's optionalDependencies at the
+            # tagged commit, the manifest the publish job checks out (the
+            # working tree here is main); the publish loop and the verify
+            # legs both check themselves against it.
+            PLATFORMS=$(git show "${SHA}:packaging/npm/package.json" | jq -r '.optionalDependencies | keys[] | ltrimstr("@extenddb/")' | tr '\n' ' ')
             # npm never accepts a version number twice, so a re-dispatch for a
             # published version would build on five runners and spend an
             # approval before failing at the publish. Refuse it here instead
