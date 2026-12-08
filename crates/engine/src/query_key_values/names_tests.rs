@@ -228,6 +228,63 @@ fn a_null_name_beside_an_unreadable_value_answers_the_empty_name() {
     }));
 }
 
+/// An `ExclusiveStartKey` with an empty AttributeValue beside a null name
+/// answers that value's text, as `main` does and as the service does (the
+/// reviewers of #1617, 2026-12-08), in either member order; the check of a
+/// body without a null name is unchanged. A null name and a number fault in
+/// the values answer the number, which comes first.
+#[test]
+fn a_null_name_beside_an_invalid_start_key_answers_the_start_key() {
+    let empty = "Supplied AttributeValue is empty, must contain exactly one of the supported \
+                 datatypes";
+    let empty_name =
+        "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
+    let wrapped = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :n");
+    let rows = [
+        (
+            r##"{"#a": null}"##,
+            json!({"ExclusiveStartKey": {"pk": {}}}),
+            empty.to_owned(),
+        ),
+        (
+            r##"{"#a": null}"##,
+            json!({"ExclusiveStartKey": {"pk": {"S": "x"}}}),
+            empty_name.to_owned(),
+        ),
+        (
+            r##"{"#a": null}"##,
+            json!({":n": {"N": "bob"}, "ExclusiveStartKey": {"pk": {}}}),
+            wrapped,
+        ),
+        (
+            r##"{"#a": null}"##,
+            json!({"Select": "bad", "ExclusiveStartKey": {"pk": {}}}),
+            one_error(SELECT_BAD),
+        ),
+        (
+            r##"{"#a": ""}"##,
+            json!({"ExclusiveStartKey": {"pk": {}}}),
+            empty_name.to_owned(),
+        ),
+    ];
+    // Each row with the names written ahead of the other members and after them
+    // (the order matters in the build with `serde_json/preserve_order`).
+    assert_answers(rows.iter().flat_map(|(names, members, expected)| {
+        let body = body_with(json!({":p": {"S": "x"}}), json!({}));
+        let names_first = with_names(body.clone(), names, members);
+        let mut names_last = with_names(body, "{}", members);
+        names_last
+            .as_object_mut()
+            .expect("a body is an object")
+            .remove("ExpressionAttributeNames");
+        names_last["ExpressionAttributeNames"] = serde_json::from_str(names).expect("JSON");
+        [
+            (names_first, expected.clone()),
+            (names_last, expected.clone()),
+        ]
+    }));
+}
+
 /// The placeholder named for several empty or null names, in both member
 /// orders (and, in the MongoDB build, with `serde_json/preserve_order`, the
 /// order written). Measured by the reviewers of #1617 on 2026-12-07 and

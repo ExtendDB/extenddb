@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::types::QueryInput;
 use serde_json::{Map, Value};
 
 use super::{
@@ -215,7 +216,32 @@ pub(super) fn unreadable_value_checks(
             )));
         }
     }
+    // Beside a null name, a fault in `ExclusiveStartKey` is reported ahead of
+    // the empty name, as `main` did (measured 2026-12-08 on DynamoDB by the
+    // reviewers of #1617: `{"pk": {}}` beside `{"#a": null}`). An empty string
+    // as a name keeps the empty name text, as on `main`.
+    if has_null_name(body)
+        && let Some(fault) = start_key_fault(body)
+    {
+        return Err(fault);
+    }
     empty_name_fault(body)
+}
+
+/// The deserializer's `ValidationException` for the `ExclusiveStartKey` of
+/// `body` read on its own (an AttributeValue with no type descriptor, for
+/// one), under a table name that is not the body's, so a fault of the table
+/// name does not answer here.
+fn start_key_fault(body: &Value) -> Option<DynamoDbError> {
+    let start_key = body.get("ExclusiveStartKey")?;
+    let one = Value::Object(Map::from_iter([
+        ("TableName".to_owned(), Value::from("table")),
+        ("ExclusiveStartKey".to_owned(), start_key.clone()),
+    ]));
+    match serde_json::from_value::<QueryInput>(one).map_err(crate::deserialize_error) {
+        Err(fault @ DynamoDbError::ValidationException(_)) => Some(fault),
+        _ => None,
+    }
 }
 
 /// Whether `ExpressionAttributeNames` holds a null name.
@@ -241,7 +267,7 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
 /// and sorted order each fail some of these, and the MongoDB build keeps
 /// document order (`serde_json/preserve_order`). The order used here is the
 /// bucket of the Java `String.hashCode` of the placeholder in a table of 8,
-/// then the placeholder, which fits all six bodies. It is a fit to those
+/// then the placeholder, which fits all five bodies. It is a fit to those
 /// bodies, not a known rule of the service.
 fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
     match empty_names(body)

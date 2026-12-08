@@ -472,3 +472,26 @@ class TestWhichEmptyNameIsNamed:
         body = {"TableName": ss_table, "KeyConditionExpression": "pk = :p",
                 "ExpressionAttributeValues": {":p": SX}, "ExpressionAttributeNames": dict(pair)}
         _assert_validation(*client_post(dynamodb_client, "Query", body), EMPTY_NAME + named)
+
+
+class TestNullNameBesideAnInvalidStartKey:
+    """An ExclusiveStartKey with an empty AttributeValue answers its own text
+    beside a null name, not the empty name (measured by the reviewers of #1617
+    on 2026-12-08). The service words it "The provided starting key is
+    invalid: Supplied AttributeValue is empty, ..."; extenddb answers the
+    deserializer's text without the first part, so the row matches the part
+    both share."""
+
+    @pytest.mark.parametrize("names_first", [True, False], ids=["names first", "names last"])
+    def test_start_key(self, dynamodb_client, ss_table, names_first):
+        rest = {"KeyConditionExpression": "pk = :p", "ExpressionAttributeValues": {":p": SX},
+                "ExclusiveStartKey": {"pk": {}}}
+        names_member = {"ExpressionAttributeNames": {"#a": None}}
+        body = {"TableName": ss_table,
+                **(names_member | rest if names_first else rest | names_member)}
+        status, payload = client_post(dynamodb_client, "Query", body)
+        assert status == 400, payload
+        assert payload.get("__type", "").endswith("ValidationException"), payload
+        message = payload.get("message", payload.get("Message"))
+        assert EMPTY_AV in message, payload
+        assert "Empty attribute name" not in message, payload
