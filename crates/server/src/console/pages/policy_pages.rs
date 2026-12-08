@@ -269,12 +269,12 @@ async fn put_policy(
     }
 
     // Same name rule as the management API (`management::iam_policy::put_policy`).
-    if !crate::management::is_valid_iam_name(&form.policy_name) {
+    if !crate::management::is_valid_path_name(&form.policy_name) {
         let nav = html::nav_bar(&identity_label(&session.identity));
         let content = format!(
             "<h1>Add Policy</h1>{}",
             html::alert_error(
-                "policy_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at"
+                "policy_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or .."
             )
         );
         return Html(html::layout_csrf(
@@ -326,17 +326,29 @@ async fn put_policy(
         .into_response();
     }
 
-    match state
-        .catalog_store
-        .put_policy(
-            account_id,
-            principal_type,
-            principal_name,
-            &form.policy_name,
-            &doc,
-        )
-        .await
+    let stored = match crate::management::require_principal(
+        &*state.catalog_store,
+        account_id,
+        principal_type,
+        principal_name,
+    )
+    .await
     {
+        Ok(()) => {
+            state
+                .catalog_store
+                .put_policy(
+                    account_id,
+                    principal_type,
+                    principal_name,
+                    &form.policy_name,
+                    &doc,
+                )
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    match stored {
         Ok(()) => {
             invalidate_policy_caches(state, account_id, principal_type, principal_name).await;
             Redirect::to(redirect_url).into_response()

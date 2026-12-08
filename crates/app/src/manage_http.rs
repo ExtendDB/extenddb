@@ -68,19 +68,6 @@ pub fn resolve_endpoint(
     Ok((format!("{addr}:{}", app_config.server.port), use_tls, cert))
 }
 
-/// Resolve the password from: CLI arg or `EXTENDDB_PASSWORD` env var.
-///
-/// Never reads from stdin. Errors if no password source is available.
-pub fn resolve_password(cli_password: Option<String>) -> anyhow::Result<String> {
-    if let Some(pw) = cli_password {
-        return Ok(pw);
-    }
-    if let Ok(pw) = std::env::var("EXTENDDB_PASSWORD") {
-        return Ok(pw);
-    }
-    anyhow::bail!("No password provided. Use --password VALUE or set EXTENDDB_PASSWORD.")
-}
-
 /// Build a Basic auth header value.
 pub fn basic_auth(user: &str, password: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
@@ -290,7 +277,7 @@ pub fn dispatch(
             c.req("DELETE", &format!("/management/accounts/{account_id}"), None),
         M::CreateUser { account_id, user_name, user_password } => {
             if user_password.is_none() {
-                eprintln!("Warning: No console password set — this user cannot log into the management console.");
+                eprintln!("Warning: No console password set, so this user cannot log in to the management console.");
             }
             let mut b = serde_json::json!({ "user_name": user_name });
             if let Some(pw) = user_password { b["password"] = serde_json::Value::String(pw); }

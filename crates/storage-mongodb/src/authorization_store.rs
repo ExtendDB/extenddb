@@ -11,6 +11,7 @@ use extenddb_storage::authorization_store::{AuthorizationStore, SessionData};
 use extenddb_storage::management_store::{OpError, OpResult};
 
 use crate::catalog_store::MongoCatalogStore;
+use crate::management_store::user_filter;
 
 impl AuthorizationStore for MongoCatalogStore {
     fn fetch_user_policies(
@@ -52,7 +53,7 @@ impl AuthorizationStore for MongoCatalogStore {
         &self,
         account_id: &str,
         user_name: &str,
-    ) -> BoxFuture<'_, OpResult<Vec<String>>> {
+    ) -> BoxFuture<'_, OpResult<Vec<(String, String)>>> {
         let account_id = account_id.to_owned();
         let user_name = user_name.to_owned();
         Box::pin(async move {
@@ -101,9 +102,10 @@ impl AuthorizationStore for MongoCatalogStore {
             Ok(docs
                 .into_iter()
                 .filter_map(|d| {
+                    let group = d.get_str("principal_name").ok()?.to_owned();
                     let bson_val = d.get("policy_document")?;
                     let json_val: serde_json::Value = bson::from_bson(bson_val.clone()).ok()?;
-                    Some(json_val.to_string())
+                    Some((group, json_val.to_string()))
                 })
                 .collect())
         })
@@ -206,23 +208,15 @@ impl AuthorizationStore for MongoCatalogStore {
 
     fn fetch_session_data(
         &self,
-        account_id: &str,
-        role_name: &str,
-        session_name: &str,
+        access_key_id: &str,
     ) -> BoxFuture<'_, OpResult<Option<SessionData>>> {
-        let account_id = account_id.to_owned();
-        let role_name = role_name.to_owned();
-        let session_name = session_name.to_owned();
+        let access_key_id = access_key_id.to_owned();
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("iam_sessions");
-            let now_bson = mongodb::bson::DateTime::now();
+            // `access_key_id` has a unique index, so this reads one session's
+            // document.
             let doc = coll
-                .find_one(doc! {
-                    "account_id": &account_id,
-                    "role_name": &role_name,
-                    "session_name": &session_name,
-                    "expires_at": { "$gt": now_bson },
-                })
+                .find_one(doc! { "access_key_id": &access_key_id })
                 .await
                 .map_err(|e| {
                     tracing::error!("fetch_session_data: {e}");
@@ -372,7 +366,7 @@ impl AuthorizationStore for MongoCatalogStore {
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let doc = coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("fetch_user_created_at: {e}");

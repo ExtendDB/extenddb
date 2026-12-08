@@ -131,9 +131,11 @@ fn strip_prefix_ci<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
 ///
 /// Two places read the set, through `is_unresolvable_key`. A condition fails
 /// closed when its key is listed, or when one of its values names a listed key
-/// through a `${key}` or `${key, 'default'}` variable
-/// (`condition::evaluate_condition_match`). A `Resource` or `NotResource`
-/// pattern whose variable names a listed key fails closed in the same way
+/// through a `${key}` or `${key, 'default'}` variable in a `2012-10-17`
+/// document under a string or ARN operator, where the value is expanded
+/// (`condition::evaluate_condition_match`); a value that is not expanded
+/// reads no key. A `Resource` or `NotResource` pattern whose variable names a
+/// listed key fails closed in the same way
 /// (`variables::resource_pattern_is_unresolvable`). In both, a default written
 /// beside a listed key is not used, because the service would have a value
 /// for the key.
@@ -175,6 +177,11 @@ pub struct RequestParams {
     /// Attribute names being read/written (for `dynamodb:Attributes`).
     /// `None` when not applicable.
     pub attributes: Option<Vec<String>>,
+    /// Whether the service leaves `dynamodb:Attributes` absent on this request
+    /// as ExtendDB does, so that a bare negated operator over the absent key
+    /// matches as it does in IAM. `true` for `SearchVectors`, which sets no
+    /// value for the key on the service.
+    pub attributes_absent_on_service: bool,
     /// The Select parameter value (for `dynamodb:Select`).
     pub select: Option<String>,
     /// The `ReturnValues` parameter value (for `dynamodb:ReturnValues`).
@@ -183,6 +190,10 @@ pub struct RequestParams {
     pub return_consumed_capacity: Option<String>,
     /// The enclosing operation for batch/transact sub-operations.
     pub enclosing_operation: Option<String>,
+    /// `dynamodb:FullTableScan` for a request that is not a scan
+    /// (`RequestContext::build` sets it to `true` for one). `None` leaves the
+    /// key absent; a PartiQL read by key sets `false`.
+    pub full_table_scan: Option<bool>,
     /// The caller ARN (`aws:PrincipalArn`), when known.
     pub principal_arn: Option<String>,
     /// The caller's account id (`aws:PrincipalAccount`), when known.
@@ -243,6 +254,9 @@ pub struct RequestContext {
     pub leading_keys: Option<Vec<String>>,
     /// Attribute names being read/written.
     pub attributes: Option<Vec<String>>,
+    /// Whether the service leaves `dynamodb:Attributes` absent on this
+    /// request (see [`RequestParams::attributes_absent_on_service`]).
+    pub attributes_absent_on_service: bool,
     /// The Select parameter value.
     pub select: Option<String>,
     /// The `ReturnValues` parameter value.
@@ -299,7 +313,8 @@ impl RequestContext {
     /// Build context for a `DynamoDB` operation.
     ///
     /// `principal_tags` and `resource_tags` come from the identity and target
-    /// table respectively. `is_scan` should be true for Scan operations.
+    /// table respectively. `is_scan` should be true for Scan operations; for
+    /// any other request `params.full_table_scan` gives the key.
     /// `params` carries operation-specific request parameters.
     #[must_use]
     pub fn build(
@@ -314,10 +329,15 @@ impl RequestContext {
             resource_tags,
             leading_keys: params.leading_keys,
             attributes: params.attributes,
+            attributes_absent_on_service: params.attributes_absent_on_service,
             select: params.select,
             return_values: params.return_values,
             return_consumed_capacity: params.return_consumed_capacity,
-            full_table_scan: if is_scan { Some(true) } else { None },
+            full_table_scan: if is_scan {
+                Some(true)
+            } else {
+                params.full_table_scan
+            },
             enclosing_operation: params.enclosing_operation,
             principal_arn: params.principal_arn,
             principal_account: params.principal_account,
@@ -463,17 +483,27 @@ impl ConditionContext for RequestContext {
 
     fn bare_negated_matches_absent_multivalued_key(&self, key: &str) -> bool {
         // IAM matches a bare negated operator on any absent multivalued key.
-        // ExtendDB applies that only to `aws:TagKeys`, which it populates on
+        // ExtendDB applies that to `aws:TagKeys`, which it populates on
         // exactly the three operations the AWS service authorization reference
         // lists it for (TagResource, UntagResource, CreateTable with Tags), so
-        // its absence here is the service's absence. `dynamodb:Attributes` is
-        // left absent on writes, on reads that project with `AttributesToGet`
-        // and on batch and transaction targets, and `dynamodb:LeadingKeys` on
-        // query shapes the extractor cannot pin to a partition value, where the
-        // service populates both; for those two an absent key keeps the
-        // no-match rule, so an Allow gated on a bare negated operator over them
-        // grants nothing, as the service grants nothing for the present key.
-        super::casefold::case_fold(key) == "aws:tagkeys"
+        // its absence here is the service's absence. It applies it to
+        // `dynamodb:Attributes` on a `SearchVectors`, where the service sets
+        // no value for the key whatever the projection and the condition name
+        // (measured 2026-11-21: a Deny gated on `Null` `true` refused every
+        // search, a projected one included), and ExtendDB sets none either.
+        // `dynamodb:LeadingKeys` is left absent on query shapes the extractor
+        // cannot pin to a partition value, where the service populates it.
+        // `dynamodb:Attributes` is otherwise absent only on a table that does
+        // not exist, on a `GetItem`, transaction `Get` or `BatchGetItem` that
+        // names no attribute outside its keys, a `Query` whose key condition
+        // the key condition parser refuses and that names none elsewhere, and
+        // a `Scan` that names none. On the service the key is present on a
+        // `Scan` that names no attribute, and an Allow gated on a bare
+        // `StringNotEquals` over it grants no `Scan` (measured 2026-11-01).
+        // For those cases an absent key keeps the no-match rule, so an Allow
+        // gated on a bare negated operator over them grants nothing.
+        let key = super::casefold::case_fold(key);
+        key == "aws:tagkeys" || (key == "dynamodb:attributes" && self.attributes_absent_on_service)
     }
 }
 
@@ -994,6 +1024,25 @@ mod tests {
         assert_eq!(
             ctx.resolve_key("dynamodb:FullTableScan"),
             Some(vec!["true"])
+        );
+    }
+
+    #[test]
+    fn request_context_full_table_scan_set_by_the_request() {
+        // A PartiQL read by key carries "false" (measured 2026-11-03); a
+        // request that sets nothing leaves the key absent unless it is a scan.
+        let ctx = RequestContext::build(
+            HashMap::new(),
+            HashMap::new(),
+            false,
+            RequestParams {
+                full_table_scan: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            ctx.resolve_key("dynamodb:FullTableScan"),
+            Some(vec!["false"])
         );
     }
 

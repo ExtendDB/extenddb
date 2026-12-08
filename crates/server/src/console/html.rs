@@ -65,23 +65,6 @@ pub fn layout_full_with_url(
         Some(t) => format!(r#"<meta name="csrf-token" content="{}">"#, escape(t)),
         None => String::new(),
     };
-    let csrf_script = if csrf_token.is_some() {
-        r#"<script>
-document.addEventListener('DOMContentLoaded',function(){
-var t=document.querySelector('meta[name="csrf-token"]');
-if(!t)return;
-var v=t.getAttribute('content');
-document.querySelectorAll('form').forEach(function(f){
-if(f.method&&f.method.toLowerCase()==='post'){
-var i=document.createElement('input');
-i.type='hidden';i.name='_csrf';i.value=v;
-f.appendChild(i);
-}});
-});
-</script>"#
-    } else {
-        ""
-    };
     let tls_line = match listen_url {
         Some(url) => format!(
             r"Self-signed TLS certificate bound to <strong>{}</strong>",
@@ -151,7 +134,7 @@ label{{display:block;margin:0.5rem 0 0.2rem;font-weight:500;font-size:0.9rem}}
 {content}
 </main>
 {footer}
-{csrf_script}
+<script src="/console/assets/console.js"></script>
 </body>
 </html>"#,
         title = escape(title),
@@ -159,7 +142,6 @@ label{{display:block;margin:0.5rem 0 0.2rem;font-weight:500;font-size:0.9rem}}
         content = content,
         footer = footer,
         csrf_meta = csrf_meta,
-        csrf_script = csrf_script,
     )
 }
 
@@ -173,21 +155,22 @@ pub struct NavIdentity {
 /// The navigation links to the admin-only pages. Each of these pages
 /// redirects an IAM-user session to the console dashboard.
 const ADMIN_LINKS: &str = concat!(
+    "\n<a href=\"/console/accounts\">Accounts</a>",
     "\n<a href=\"/console/metrics\">Metrics</a>",
     "\n<a href=\"/console/settings\">Settings</a>",
     "\n<a href=\"/console/cache\">Cache</a>",
 );
 
-/// Build the navigation bar for an authenticated session. The Metrics,
-/// Settings and Cache links are left out for IAM users, because those pages
-/// are admin only.
+/// Build the navigation bar for an authenticated session. The Accounts,
+/// Metrics, Settings and Cache links are left out for IAM users, because
+/// those pages are admin only. An IAM-user session reaches its own user page
+/// from the console dashboard.
 pub fn nav_bar(identity: &NavIdentity) -> String {
     let admin_links = if identity.is_admin { ADMIN_LINKS } else { "" };
     format!(
         r#"<nav>
 <span class="brand">extenddb Console</span>
-<a href="/console">Dashboard</a>
-<a href="/console/accounts">Accounts</a>{admin_links}
+<a href="/console">Dashboard</a>{admin_links}
 <span class="spacer"></span>
 <span>{identity}</span>
 <form class="inline" method="post" action="/console/logout">

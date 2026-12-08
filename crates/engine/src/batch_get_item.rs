@@ -3,7 +3,7 @@
 
 //! `BatchGetItem` operation handler.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -150,11 +150,30 @@ pub async fn handle_batch_get_item(
         table_projections.insert(table_name.clone(), projection);
     }
 
+    // A number the service cannot read in a key is checked after every
+    // table's projection and duplicate checks, and before the table lookups,
+    // with tables in name order so that a request answers the same way each
+    // time. Measured 2026-10-27, the service answered a duplicate key in the
+    // first table of the request body ahead of a malformed number in the
+    // second, which this pass follows, and a malformed number in the first
+    // table ahead of a duplicate key in the second, where this pass reports
+    // the duplicate, as before this check.
+    let mut table_names: Vec<&String> = input.request_items.keys().collect();
+    table_names.sort();
+    for table_name in table_names {
+        let keys = &input.request_items[table_name].keys;
+        extenddb_core::validation::number::operations::batch_get_keys(keys)?;
+    }
+
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     let mut total_rcu: f64 = 0.0;
     let mut total_pre_proj_bytes: usize = 0;
     let mut returned_count: u64 = 0;
-    let mut per_table_rcu: HashMap<String, f64> = HashMap::new();
+    // Keyed by table name so ConsumedCapacity lists the tables in a stable
+    // order. The service's order is not stable: twelve calls over three
+    // tables returned all six orders, and one request order came back in two
+    // different orders (measured 2026-10-24).
+    let mut per_table_rcu: BTreeMap<String, f64> = BTreeMap::new();
 
     for (table_name, ka) in &input.request_items {
         let key_info = ctx
@@ -165,30 +184,36 @@ pub async fn handle_batch_get_item(
         let projection = table_projections.get(table_name).and_then(Option::as_ref);
 
         let mut table_items: Vec<Item> = Vec::new();
+        let strongly_consistent = ka.consistent_read == Some(true);
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
 
-            if let Some(item) = ctx
+            let item = ctx
                 .storage
                 .get_item(&key_info, key)
                 .await
-                .map_err(storage_err_to_dynamo)?
-            {
-                let size = item_size_bytes(&item);
-                let strongly_consistent = ka.consistent_read == Some(true);
-                let item_rcu = capacity_helpers::read_capacity_units(size, strongly_consistent);
-                total_rcu += item_rcu;
-                *per_table_rcu.entry(table_name.clone()).or_default() += item_rcu;
-                total_pre_proj_bytes += size;
-                returned_count += 1;
-                let item = if let Some(projection) = projection {
-                    projection.apply(&item)
-                } else {
-                    item
-                };
-                table_items.push(item);
-            }
+                .map_err(storage_err_to_dynamo)?;
+            // An absent key is charged the minimum read (0.5 eventually
+            // consistent, 1.0 strongly consistent) and keeps its table in
+            // ConsumedCapacity, as GetItem does (measured 2026-10-24: one
+            // absent key 0.5, two 1.0, one hundred 50.0, ConsistentRead 1.0
+            // each).
+            let size = item.as_ref().map_or(0, item_size_bytes);
+            let item_rcu = capacity_helpers::read_capacity_units(size, strongly_consistent);
+            total_rcu += item_rcu;
+            *per_table_rcu.entry(table_name.clone()).or_default() += item_rcu;
+            let Some(item) = item else {
+                continue;
+            };
+            total_pre_proj_bytes += size;
+            returned_count += 1;
+            let item = if let Some(projection) = projection {
+                projection.apply(&item)
+            } else {
+                item
+            };
+            table_items.push(item);
         }
         responses.insert(table_name.clone(), table_items);
     }

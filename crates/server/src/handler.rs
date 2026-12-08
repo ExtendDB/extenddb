@@ -10,14 +10,18 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
 use crate::AppState;
-use crate::request_helpers::{authorize_request, extract_operation, extract_table_name};
-use crate::response::{error_response, record_error_metrics, success_response};
+use crate::request_helpers::{
+    authorize_request, extract_operation, extract_table_name, metric_table_name,
+};
+use crate::response::{
+    error_response, record_error_metrics, record_refused_request, success_response,
+};
 use crate::throttle_helpers::{
     classify_data_operation, extract_partition_value, table_description_to_throughput,
     update_throttle_buckets,
@@ -48,14 +52,31 @@ pub(crate) async fn handle_request(
     }
     let request_id = uuid::Uuid::new_v4().to_string();
 
-    // SP-WIRE-007: body limit exceeded → 413
-    let Ok(body) = body else {
-        return error_response(
-            &DynamoDbError::RequestEntityTooLargeException(
-                "Request size has exceeded the maximum allowed size".to_owned(),
-            ),
-            &request_id,
-        );
+    // A repeated `host` or `authorization` header was refused before routing
+    // (see `repeated_headers`), so each is read as one value from here on.
+
+    // SP-WIRE-007: body limit exceeded → 413. Any other failure to read the
+    // body is the body timeout (the client stopped sending) → 408.
+    let body = match body {
+        Ok(body) => body,
+        Err(axum::extract::rejection::BytesRejection::FailedToBufferBody(
+            axum::extract::rejection::FailedToBufferBody::LengthLimitError(_),
+        )) => {
+            return error_response(
+                &DynamoDbError::RequestEntityTooLargeException(
+                    "Request size has exceeded the maximum allowed size".to_owned(),
+                ),
+                &request_id,
+            );
+        }
+        Err(_) => {
+            return (
+                axum::http::StatusCode::REQUEST_TIMEOUT,
+                [(axum::http::header::CONNECTION, "close")],
+                "request body was not received within the server's request timeout",
+            )
+                .into_response();
+        }
     };
 
     // Extract operation from X-Amz-Target
@@ -66,27 +87,36 @@ pub(crate) async fn handle_request(
 
     // --- Pre-auth operation validation ---
     // Real DynamoDB validates the operation name before checking authentication.
-    // An unknown operation returns UnknownOperationException even without auth headers.
-    if !extenddb_engine::is_known_operation(&operation) {
-        return error_response(
-            &DynamoDbError::UnknownOperationException(String::new()),
-            &request_id,
-        );
-    }
+    // An unknown operation returns UnknownOperationException even without auth
+    // headers. `extenddb_engine::check_operation` is the first of the engine's
+    // two steps, and `admit` below is the second; the module doc of
+    // extenddb-engine's `src/pre_dispatch.rs` says which checks belong in the
+    // engine rather than here.
+    let known_operation = match extenddb_engine::check_operation(&operation) {
+        Ok(known_operation) => known_operation,
+        Err(e) => return error_response(&e, &request_id),
+    };
 
     // --- Pre-auth body validation ---
-    // Real DynamoDB validates request format (empty body, invalid JSON) before
-    // authentication. Malformed requests get 400 regardless of auth state.
-    let input: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            return error_response(
-                &DynamoDbError::SerializationException(format!(
-                    "Start of structure or map found where not expected: {e}"
-                )),
-                &request_id,
-            );
+    // The service checks the request's JSON syntax before authentication at
+    // every depth but refuses an over deep body only after it (measured
+    // 2026-11-19: unsigned, a 20000 wrapper PutItem is
+    // MissingAuthenticationTokenException, and the same body without its last
+    // byte SerializationException). A body within serde_json's default depth
+    // is parsed here, as it always was. A deeper one only has its syntax
+    // checked, by a walk that does not recurse, until the caller is
+    // authenticated, so no unauthenticated request makes this thread recurse
+    // past that depth (see request_parse).
+    let depth = crate::request_parse::nesting_depth(&body);
+    let pre_auth_input = if depth <= crate::request_parse::UNAUTHENTICATED_PARSE_DEPTH {
+        match crate::request_parse::parse_request_value(&body, depth) {
+            Ok(v) => Some(v),
+            Err(e) => return error_response(&e, &request_id),
         }
+    } else if let Err(e) = crate::request_parse::check_request_syntax(&body, depth) {
+        return error_response(&e, &request_id);
+    } else {
+        None
     };
 
     // --- Auth segment ---
@@ -98,6 +128,16 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let auth_us = auth_start.elapsed().as_micros() as f64;
 
+    // A body deeper than the pre-auth depth is parsed now, on a thread whose
+    // stack `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
+    let input: Value = match pre_auth_input {
+        Some(v) => v,
+        None => match crate::request_parse::parse_request_value(&body, depth) {
+            Ok(v) => v,
+            Err(e) => return error_response(&e, &request_id),
+        },
+    };
+
     let account_id: Arc<str> = match &identity {
         extenddb_auth::AuthIdentity::User { account_id, .. }
         | extenddb_auth::AuthIdentity::RoleSession { account_id, .. } => {
@@ -105,9 +145,87 @@ pub(crate) async fn handle_request(
         }
     };
 
+    // Point-in-time recovery is not in this release: `admit` refuses a restore
+    // and an enable here, for every caller and before any table is read, where
+    // the service would authorize them first. The point-in-time refusal is the
+    // only one `admit` makes, so the log line names it.
+    let input: Value = match known_operation.with_body(input).admit() {
+        Ok(input) => input,
+        Err(e) => {
+            tracing::warn!(
+                request_id = %request_id,
+                operation = %operation,
+                principal = crate::authz_resource::cross_account::principal_arn(&identity),
+                "Point-in-time recovery refused"
+            );
+            record_refused_request(&state.metrics, &e, &account_id, &operation);
+            return error_response(&e, &request_id);
+        }
+    };
+
+    // A SearchVectors request is checked before it is authorized, as far as
+    // the checks need no table: the body, IndexName, SearchVector, TopK, the
+    // expression maps, the projection and the search condition. They run once
+    // the table name passes `check_table_name_chars`; a table name outside
+    // its pattern answers first, from `authorize_request`, and no length
+    // check applies to the table name here (#1462). The checked request goes
+    // to the engine at dispatch, so the checks run once. A failure is recorded
+    // in the request metrics as an engine error is: the error, the request
+    // count and the latency segments, the checks' time as the dispatch
+    // segment.
+    let mut checked_search = None;
+    if operation == "SearchVectors"
+        && crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id).is_ok()
+    {
+        let check_start = std::time::Instant::now();
+        match extenddb_engine::check_search_vectors_request(
+            &input,
+            &state.storage,
+            &account_id,
+            &state.limits,
+        )
+        .await
+        {
+            Ok(checked) => checked_search = Some(checked),
+            Err(e) => {
+                #[allow(clippy::cast_precision_loss)]
+                let dispatch_us = check_start.elapsed().as_micros() as f64;
+                let metric_table = metric_table_name(&operation, &input, &state.limits);
+                record_error_metrics(
+                    &state.metrics,
+                    &e,
+                    &account_id,
+                    metric_table.as_deref(),
+                    &operation,
+                );
+                let response_start = std::time::Instant::now();
+                let response = error_response(&e, &request_id);
+                #[allow(clippy::cast_precision_loss)]
+                let response_us = response_start.elapsed().as_micros() as f64;
+                #[allow(clippy::cast_precision_loss)]
+                let total_us = handler_start.elapsed().as_micros() as f64;
+                state.metrics.record_request_count(&account_id, &operation);
+                state.metrics.record_segments(
+                    &account_id,
+                    &operation,
+                    &extenddb_core::metrics::LatencySegments {
+                        auth_us,
+                        authz_us: 0.0,
+                        throttle_us: 0.0,
+                        dispatch_us,
+                        response_us,
+                        total_us,
+                    },
+                );
+                return response;
+            }
+        }
+    }
+
     // --- Authz segment ---
     let authz_start = std::time::Instant::now();
     let authorized_key_info;
+    let item_authorizer;
     {
         if state.catalog_store.is_none() {
             tracing::error!("Authorization required but catalog_store is not configured");
@@ -138,8 +256,19 @@ pub(crate) async fn handle_request(
         .await
         {
             Ok(ki) => authorized_key_info = ki,
-            Err(e) => return error_response(&e, &request_id),
+            Err(e) => {
+                // A request refused here (a table name or ARN that breaks the
+                // rules, a batch outside its count limits, an IAM denial)
+                // records UserErrors and RequestCount, as a request the engine
+                // refuses does. A storage fault of the key info lookup records
+                // SystemErrors in place of UserErrors.
+                record_refused_request(&state.metrics, &e, &account_id, &operation);
+                return error_response(&e, &request_id);
+            }
         }
+        // The engine authorizes each PartiQL statement through it.
+        item_authorizer =
+            crate::item_authz::for_request(&state, identity, &account_id, source_ip, user_agent);
     }
     #[allow(clippy::cast_precision_loss)]
     let authz_us = authz_start.elapsed().as_micros() as f64;
@@ -158,9 +287,15 @@ pub(crate) async fn handle_request(
         table_key_info_lookup: Some(
             state.table_key_info_cache.clone() as Arc<dyn extenddb_storage::TableKeyInfoLookup>
         ),
+        item_authorizer: Some(item_authorizer),
     };
 
     let table_name = extract_table_name(&input);
+    // The table the metrics are recorded under: the request's `TableName` only
+    // when the operation acts on the table it names and the name passes the
+    // table name rules, with a table ARN reduced to its name. See
+    // `metric_table_name`.
+    let metric_table = metric_table_name(&operation, &input, &state.limits);
 
     // --- Throttle segment ---
     let throttle_start = std::time::Instant::now();
@@ -199,13 +334,19 @@ pub(crate) async fn handle_request(
             } else {
                 extenddb_core::metrics::MetricName::WriteThrottleEvents
             };
-            state
-                .metrics
-                .record(metric, 1.0, Some(tn), None, Some(&operation));
+            state.metrics.record(
+                metric,
+                1.0,
+                Some(&ctx.account_id),
+                metric_table.as_deref(),
+                None,
+                Some(&operation),
+            );
             state.metrics.record(
                 extenddb_core::metrics::MetricName::ThrottledRequests,
                 1.0,
-                Some(tn),
+                Some(&ctx.account_id),
+                metric_table.as_deref(),
                 None,
                 Some(&operation),
             );
@@ -225,8 +366,10 @@ pub(crate) async fn handle_request(
 
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
-    let dispatch_result =
-        extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await;
+    let dispatch_result = match checked_search {
+        Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
+        None => extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await,
+    };
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
     // P120c: Record storage query metrics for the request's dispatch phase.
@@ -256,6 +399,7 @@ pub(crate) async fn handle_request(
 
     // --- Response segment ---
     let response_start = std::time::Instant::now();
+    let mut succeeded = false;
     let response = match dispatch_result {
         Ok(result) => {
             update_throttle_buckets(
@@ -267,11 +411,12 @@ pub(crate) async fn handle_request(
             );
 
             let m = &result.metrics;
-            if let Some(ref tn) = table_name {
+            if let Some(ref tn) = metric_table {
                 if m.read_capacity_units > 0.0 {
                     state.metrics.record(
                         extenddb_core::metrics::MetricName::ConsumedReadCapacityUnits,
                         m.read_capacity_units,
+                        Some(&ctx.account_id),
                         Some(tn),
                         m.index_name.as_deref(),
                         Some(&operation),
@@ -281,21 +426,32 @@ pub(crate) async fn handle_request(
                     state.metrics.record(
                         extenddb_core::metrics::MetricName::ConsumedWriteCapacityUnits,
                         m.write_capacity_units,
+                        Some(&ctx.account_id),
                         Some(tn),
                         m.index_name.as_deref(),
                         Some(&operation),
                     );
                 }
                 if m.returned_item_count > 0 {
-                    state
-                        .metrics
-                        .record_returned_items(tn, &operation, m.returned_item_count);
+                    state.metrics.record_returned_items(
+                        &ctx.account_id,
+                        tn,
+                        &operation,
+                        m.returned_item_count,
+                    );
                 }
                 if m.returned_bytes > 0 {
-                    state
-                        .metrics
-                        .record_returned_bytes(tn, &operation, m.returned_bytes);
+                    state.metrics.record_returned_bytes(
+                        &ctx.account_id,
+                        tn,
+                        &operation,
+                        m.returned_bytes,
+                    );
                 }
+            }
+            // Throttle buckets stay keyed by the name the request sent, which
+            // is the name they were registered under above.
+            if let Some(ref tn) = table_name {
                 state.throttle.consume_with_partition(
                     &ctx.account_id,
                     tn,
@@ -305,10 +461,17 @@ pub(crate) async fn handle_request(
                 );
             }
 
+            succeeded = true;
             success_response(&result.body, &request_id)
         }
         Err(e) => {
-            record_error_metrics(&state.metrics, &e, table_name.as_deref(), &operation);
+            record_error_metrics(
+                &state.metrics,
+                &e,
+                &ctx.account_id,
+                metric_table.as_deref(),
+                &operation,
+            );
             error_response(&e, &request_id)
         }
     };
@@ -318,14 +481,23 @@ pub(crate) async fn handle_request(
     // Record per-segment latency breakdown and total latency.
     #[allow(clippy::cast_precision_loss)]
     let total_us = handler_start.elapsed().as_micros() as f64;
+    // `SuccessfulRequestLatency` counts successful requests only, as
+    // CloudWatch's does.
+    if succeeded {
+        state.metrics.record_latency(
+            &ctx.account_id,
+            metric_table.as_deref(),
+            &operation,
+            total_us,
+        );
+    }
     state
         .metrics
-        .record_latency(table_name.as_deref(), &operation, total_us);
-    state.metrics.record_request_count(&operation);
+        .record_request_count(&ctx.account_id, &operation);
     state.metrics.record_segments(
+        &ctx.account_id,
         &operation,
-        table_name.as_deref(),
-        extenddb_core::metrics::LatencySegments {
+        &extenddb_core::metrics::LatencySegments {
             auth_us,
             authz_us,
             throttle_us,
