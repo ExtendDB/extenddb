@@ -585,12 +585,12 @@ async fn test_idempotency_token_is_scoped_to_account() {
 }
 
 /// The rollback continues past a key whose row another transaction holds.
-/// The first key of a transaction holds a marker that `claim_row` writes, the
-/// second is a new key. The transaction is cancelled, and the second key must
-/// not keep the cancelled transaction's marker: a PutItem of it succeeds. The
-/// rollback of the first key has nothing to clear and does not wait on the
-/// other marker, so every op rolls back and the ledger entry goes. The case
-/// runs on a table without a sort key and on a table with one.
+/// `held` holds a marker that `claim_row` writes, and the other keys are new.
+/// The transaction is cancelled, and the new keys must not keep its
+/// placeholder: GetItem of each finds no item and a PutItem of each succeeds.
+/// The rollback of `held` has nothing to clear and does not wait on the other
+/// marker, so every op rolls back and the ledger entry goes. Each case runs on
+/// a table without a sort key and on a table with one.
 #[tokio::test]
 async fn test_transact_write_rollback_continues_past_a_held_key() {
     if crate::helpers::skip_without_cassandra() {
@@ -602,41 +602,54 @@ async fn test_transact_write_rollback_continues_past_a_held_key() {
 
     let engine = setup_engine().await;
     let maps = ExpressionMaps::default();
-    for has_sort_key in [false, true] {
-        let table = TestTable::new(&engine, "TxnRollbackHeldKey", has_sort_key).await;
-        let sort = has_sort_key.then(|| AttributeValue::S("s".to_owned()));
-        claim_row(&engine, &table, "held", has_sort_key.then(|| "s".into())).await;
-        let items = [key("held", sort.clone()), key("free", sort)];
-        let ops: Vec<_> = items
-            .iter()
-            .map(|item| TransactWriteOp::Put {
-                key_info: &table.key_info,
-                item,
-                condition: None,
-                maps: &maps,
-                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
-                stream: None,
-            })
-            .collect();
-        match engine.transact_write_items(&ops, None).await {
-            Err(StorageError::TransactionCanceled(reasons)) => {
-                let codes: Vec<_> = reasons.iter().map(|r| r.code.as_str()).collect();
-                assert_eq!(
-                    codes,
-                    ["TransactionConflict", "None"],
-                    "sort key {has_sort_key}"
-                );
+    // The keys of each case in request order.
+    for keys in [&["held", "free"][..], &["free1", "held", "free2"]] {
+        for has_sort_key in [false, true] {
+            let case = format!("{keys:?}, sort key {has_sort_key}");
+            let table = TestTable::new(&engine, "TxnRollbackHeldKey", has_sort_key).await;
+            let sort = has_sort_key.then(|| AttributeValue::S("s".to_owned()));
+            claim_row(&engine, &table, "held", has_sort_key.then(|| "s".into())).await;
+            let items: Vec<_> = keys.iter().map(|id| key(id, sort.clone())).collect();
+            let ops: Vec<_> = items
+                .iter()
+                .map(|item| TransactWriteOp::Put {
+                    key_info: &table.key_info,
+                    item,
+                    condition: None,
+                    maps: &maps,
+                    return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                    stream: None,
+                })
+                .collect();
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|id| {
+                    if *id == "held" {
+                        "TransactionConflict"
+                    } else {
+                        "None"
+                    }
+                })
+                .collect();
+            match engine.transact_write_items(&ops, None).await {
+                Err(StorageError::TransactionCanceled(reasons)) => {
+                    let codes: Vec<_> = reasons.iter().map(|r| r.code.as_str()).collect();
+                    assert_eq!(codes, expected, "{case}");
+                }
+                other => panic!("{case}: expected a cancellation, got {other:?}"),
             }
-            other => panic!("sort key {has_sort_key}: expected a cancellation, got {other:?}"),
+            for (id, item) in keys.iter().zip(&items) {
+                if *id == "held" {
+                    continue;
+                }
+                let found = engine.get_item(&table.key_info, item).await;
+                assert_eq!(found.expect("get_item"), None, "{case}: GetItem of {id}");
+                engine
+                    .put_item(&table.key_info, item.clone(), false, None, &maps, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: PutItem of {id}: {e:?}"));
+            }
+            assert_eq!(ledger_entries(&engine, &table.key_info).await, 0, "{case}");
         }
-        engine
-            .put_item(&table.key_info, items[1].clone(), false, None, &maps, None)
-            .await
-            .unwrap_or_else(|e| panic!("sort key {has_sort_key}: PutItem of the new key: {e:?}"));
-        assert_eq!(
-            ledger_entries(&engine, &table.key_info).await,
-            0,
-            "sort key {has_sort_key}"
-        );
     }
 }

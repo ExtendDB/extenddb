@@ -1105,7 +1105,8 @@ impl CassandraEngine {
     /// example on a database error, so that the ops after it do not keep this
     /// transaction's markers. If an op failed, the ledger entry stays for the
     /// recovery worker, whose statements apply only to a row that holds this
-    /// transaction's marker, and the first error is returned.
+    /// transaction's marker. The first error is returned, and the only caller
+    /// logs it and builds its answer from the reasons of PREPARE alone.
     async fn execute_rollback_phase(
         &self,
         account_keyspace: &str,
