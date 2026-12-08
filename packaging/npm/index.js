@@ -266,7 +266,8 @@ function stopChild(child) {
  *   shared by the binary's version check and the wait for the server to
  *   become healthy (default 15000), counted from the start or from the last
  *   catalog migration line the server printed, whichever is later. A health
- *   probe in flight at the deadline can add up to 1 s.
+ *   probe in flight at the deadline can add up to 1 s. When the server misses
+ *   it, start() stops the server it spawned before it rejects.
  * @param {(line: string) => void} [options.onProgress]  Called with each
  *   catalog migration line the server prints on stderr while it starts.
  * @returns {Promise<{endpoint: string, port: number, credentials: object,
@@ -304,6 +305,9 @@ async function start(options = {}) {
     cwd,
     stdio: ["ignore", "ignore", "pipe"],
   });
+  // Best effort: do not outlive the caller.
+  const killOnExit = () => child.kill("SIGKILL");
+  process.once("exit", killOnExit);
 
   const endpoint = `http://127.0.0.1:${port}`;
   const spawned = new Promise((_, reject) => {
@@ -326,6 +330,7 @@ async function start(options = {}) {
   } catch (err) {
     // The caller gets no handle to a server that failed to start, and one
     // left running would go on migrating and then serve on its port.
+    process.off("exit", killOnExit);
     await stopChild(child);
     throw err;
   }
@@ -336,8 +341,7 @@ async function start(options = {}) {
     stopped = true;
     return stopChild(child);
   };
-  // Best effort: do not outlive the caller.
-  process.once("exit", () => child.kill("SIGKILL"));
+  child.once("exit", () => process.off("exit", killOnExit));
 
   return {
     endpoint,

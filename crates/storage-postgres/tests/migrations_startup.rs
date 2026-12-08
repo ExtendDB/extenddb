@@ -247,7 +247,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
 /// (`pg_advisory_xact_lock` on the migration key) or a running server
 /// (`pg_advisory_xact_lock_shared` on the serving key) does.
 async fn hold(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>, function: &str, key: i32) {
-    sqlx::query(&format!("SELECT {function}($1, $2)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {function}($1, $2)")))
         .bind(NAMESPACE)
         .bind(key)
         .execute(&mut **tx)

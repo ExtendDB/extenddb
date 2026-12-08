@@ -57,14 +57,17 @@ The returned object carries `endpoint`, `port`, `credentials`, `region`,
 `storage`, and `stop()`, which shuts the server down and resolves when the
 process has exited.
 
-When the server does not become healthy, `start()` stops it and rejects. If
-the server exited first, the error's `exitCode` and `signal` are the server's,
-and `extenddb start` exits with the server's exit code.
+When the server does not become healthy within `startupTimeoutMs`, `start()`
+stops the server it spawned before it rejects. If the server exited first, the
+error's `exitCode` and `signal` are the server's, and `extenddb start` exits
+with the server's exit code.
 
 In file mode, when an older release created the database, the server migrates
 it before serving it. Before its first change it copies the database to
 `<db>.pre-migration-<from>-to-<to>-<time>` in the same directory, `.extenddb/`
-for the default path. Nothing removes the copy.
+for the default path. A copy from a run that stopped before it changed the
+database is removed by the next migration whose own copy has the same bytes.
+Every other copy stays until you remove it.
 
 `start()` runs only a binary of this package's release. It looks for the
 binary in the `binary` option, then `EXTENDDB_BINARY`, then the platform
