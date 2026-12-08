@@ -199,7 +199,7 @@ mod tests {
             "01489602797149-73d8d5bcd", // 9 hex
             "01489602797149-73D8D5BC",  // uppercase hex
             "0148960279714x-73d8d5bc",
-            "148960279714",   // 12 bare digits
+            "123456789012",   // 12 bare digits
             "148960279714x",  // 13 characters, not all digits
             "1489602797149-", // 13 digits and an empty suffix
             // No build issued a UUID, so none resolves.
