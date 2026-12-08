@@ -141,9 +141,13 @@ fn end(statements: &mut Vec<String>, statement: &mut String) {
 }
 
 /// The error for body `file`, whose `text` ends inside `what`, opened at
-/// byte `at`.
+/// byte `at`. A line ends at `\n`, `\r\n` or a bare `\r`, as a line comment
+/// does.
 fn unterminated(file: &str, text: &str, at: usize, what: &str) -> MigrationError {
-    let line = text[..at].matches('\n').count() + 1;
+    let before = &text[..at];
+    let line = before.matches('\n').count() + before.matches('\r').count()
+        - before.matches("\r\n").count()
+        + 1;
     MigrationError::Store(format!(
         "Migration file {file} ends inside {what} that opens on line {line}"
     ))
@@ -484,6 +488,14 @@ mod tests {
                 "INSERT INTO ks.settings (key, value) VALUES ('empty', $$$$)".to_owned(),
             ])
         );
+        // A single `$` inside is part of the literal: only `$$` closes it.
+        // Cassandra 4.1 stores `$$a$b$$` as `a$b`.
+        assert_eq!(
+            texts_of("INSERT INTO settings (key, value) VALUES ('dollar', $$a$b;c$$);"),
+            Ok(vec![
+                "INSERT INTO ks.settings (key, value) VALUES ('dollar', $$a$b;c$$)".to_owned()
+            ])
+        );
         // Read as the start of a `'` literal, the quote would hold the rest of
         // the file in one statement.
         assert_eq!(
@@ -516,6 +528,15 @@ mod tests {
             (
                 "CREATE TABLE a (k int PRIMARY KEY);\n/* open\nCREATE TABLE b (k int PRIMARY KEY);",
                 "a /* */ comment that opens on line 2",
+            ),
+            // A bare `\r` ends a line, and `\r\n` ends one line.
+            (
+                "-- one\r-- two\r\rINSERT INTO a (k, v) VALUES (1, 'open;",
+                "a string literal that opens on line 4",
+            ),
+            (
+                "-- one\r\n-- two\r\n\r\nINSERT INTO a (k, v) VALUES (1, 'open;",
+                "a string literal that opens on line 4",
             ),
         ] {
             assert_eq!(
