@@ -197,9 +197,10 @@ class TestDeleteTable:
         SQLite a control_plane_delay_seconds of 1 or more, neither of which a
         test sharing the server can arrange without affecting other tests.
         MongoDB holds a table DELETING only during a DeleteTable, or after one
-        that stopped part-way. Cassandra holds one only while the restore
-        reconciler removes a failed restore target. The test does not apply
-        to either.
+        that stopped part-way. Cassandra holds one during a DeleteTable, and
+        while the restore reconciler removes a failed restore target. It also
+        holds one after a DeleteTable that failed or stopped after its claim,
+        until the sweep finishes it. The test does not apply to either.
         """
         create_and_cleanup_table(unique_table_name)
         if _is_real_dynamodb():
