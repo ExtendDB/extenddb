@@ -357,7 +357,9 @@ mod tests {
     /// The answer a request gets when its write finds the state changed, for
     /// every state a backend reports. PostgreSQL and Cassandra report ENABLING
     /// right after an enable and Cassandra reports DISABLING right after a
-    /// disable; DynamoDB did not send the retry text in any state measured.
+    /// disable. DynamoDB did not send the retry text in the measured
+    /// enable and disable pairs; the retry text for the "changed and changed
+    /// back" rows is a choice, not a measurement.
     #[test]
     fn conflict_answer_follows_the_state_dynamodb_reports() {
         use TimeToLiveStatus::{Disabled, Disabling, Enabled, Enabling};
