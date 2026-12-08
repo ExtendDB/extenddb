@@ -234,20 +234,21 @@ impl MetadataEngine for PostgresEngine {
         Box::pin(async move {
             let ttl_val: Option<&str> = if enabled { Some(&attribute_name) } else { None };
             let index_ready = false;
-            // The write applies only to the state the engine checked the
-            // request against: an enable to a table with TTL off, a disable
-            // to a table with TTL on for this same attribute.
+            // A disable applies only while TTL is on for the attribute the
+            // engine read. An enable has no condition: DynamoDB lets two
+            // concurrent enables both succeed, and the last write is in force.
             let expected: Option<&str> = if enabled { None } else { Some(&attribute_name) };
 
             let result = sqlx::query(
                 "UPDATE tables SET ttl_attribute = $1, ttl_index_ready = $4 \
                  WHERE account_id = $2 AND table_name = $3 AND table_status = 'ACTIVE' \
-                 AND ttl_attribute IS NOT DISTINCT FROM $5::text",
+                 AND ($5::bool OR ttl_attribute IS NOT DISTINCT FROM $6::text)",
             )
             .bind(ttl_val)
             .bind(&account_id)
             .bind(&table_name)
             .bind(index_ready)
+            .bind(enabled)
             .bind(expected)
             .execute(&self.pool)
             .await

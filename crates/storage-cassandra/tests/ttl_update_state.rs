@@ -33,9 +33,16 @@ async fn a_second_enable_or_disable_is_refused_as_a_state_change() {
     }
     let engine = setup_engine().await;
     let table = crate::helpers::TestTable::new(&engine, "TtlUpdateState", false).await;
-    activate_tables(&engine).await;
     let account = table.key_info.account_id.as_str();
     let name = table.key_info.table_name.as_str();
+
+    // A table that is not ACTIVE yet keeps TableNotActive, so the engine does
+    // not read the TTL state again and answer a retry.
+    for enabled in [true, false] {
+        let r = engine.update_ttl(account, name, "ttl", enabled).await;
+        assert!(matches!(r, Err(StorageError::TableNotActive(_))), "{r:?}");
+    }
+    activate_tables(&engine).await;
 
     engine
         .update_ttl(account, name, "ttl", true)

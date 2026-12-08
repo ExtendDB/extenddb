@@ -556,12 +556,14 @@ pub trait MetadataEngine: Send + Sync {
 
     /// Enable or disable TTL on a table attribute.
     ///
-    /// The write applies only to the TTL state the caller checked the request
-    /// against. An enable applies only while TTL is off. A disable applies only
-    /// while TTL is on for `attribute_name`, so the caller passes the attribute
-    /// it read. When the state differs on an `ACTIVE` table the call returns
-    /// [`StorageError::ConditionFailed`] and the caller reads the state again.
-    /// Backends that cannot check the state in the write (MongoDB) may skip it.
+    /// A disable applies only while TTL is on for `attribute_name`, so the
+    /// caller passes the attribute it read. When the state differs on an
+    /// `ACTIVE` table the call returns [`StorageError::ConditionFailed`] and
+    /// the caller reads the state again. An enable has no condition on SQLite,
+    /// PostgreSQL and MongoDB, so two concurrent enables both succeed and the
+    /// last write is in force, as on DynamoDB. Cassandra's enable is a
+    /// conditional write on the generation and returns `ConditionFailed` when
+    /// TTL is already on.
     fn update_ttl(
         &self,
         account_id: &str,

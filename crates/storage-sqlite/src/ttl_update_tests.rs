@@ -35,24 +35,41 @@ async fn stored(engine: &SqliteEngine) -> (TimeToLiveStatus, Option<String>) {
 }
 
 /// Two enables that both read "TTL off" reach `update_ttl` one after the
-/// other: the second is refused and the first stays in force.
+/// other: both apply and the second is in force, as DynamoDB lets two
+/// concurrent enables both succeed.
 #[tokio::test]
-async fn a_second_enable_does_not_replace_the_first() {
+async fn a_second_enable_replaces_the_first() {
     let engine = engine().await;
     table(&engine).await;
     engine
         .update_ttl(ACCOUNT, TABLE, "ttl", true)
         .await
         .expect("first enable");
-    let second = engine.update_ttl(ACCOUNT, TABLE, "expires", true).await;
-    assert!(
-        matches!(second, Err(StorageError::ConditionFailed(_))),
-        "{second:?}"
-    );
+    engine
+        .update_ttl(ACCOUNT, TABLE, "expires", true)
+        .await
+        .expect("second enable");
     assert_eq!(
         stored(&engine).await,
-        (TimeToLiveStatus::Enabled, Some("ttl".to_owned()))
+        (TimeToLiveStatus::Enabled, Some("expires".to_owned()))
     );
+}
+
+/// A table that is not `ACTIVE` keeps `TableNotActive`, whatever the TTL
+/// state, so the engine does not read the state again and answer a retry.
+#[tokio::test]
+async fn a_table_that_is_not_active_returns_table_not_active() {
+    let engine = engine().await;
+    table(&engine).await;
+    sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = ?")
+        .bind(TABLE)
+        .execute(&engine.pool)
+        .await
+        .expect("set the status");
+    for (name, enabled) in [("ttl", true), ("ttl", false)] {
+        let r = engine.update_ttl(ACCOUNT, TABLE, name, enabled).await;
+        assert!(matches!(r, Err(StorageError::TableNotActive(_))), "{r:?}");
+    }
 }
 
 /// Two disables that both read "TTL on": the second is refused.

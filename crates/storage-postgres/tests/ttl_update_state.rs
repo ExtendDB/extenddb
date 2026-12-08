@@ -43,10 +43,13 @@ async fn stored(s: &Scratch) -> (TimeToLiveStatus, Option<String>) {
     (d.time_to_live_status, d.attribute_name)
 }
 
+/// Two enables that both read "TTL off" reach `update_ttl` one after the
+/// other: both apply and the second is in force, as DynamoDB lets two
+/// concurrent enables both succeed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_enable_does_not_replace_the_first() {
+async fn a_second_enable_replaces_the_first() {
     if base_conn().is_none() {
-        return skip("a_second_enable_does_not_replace_the_first");
+        return skip("a_second_enable_replaces_the_first");
     }
     let s = scratch().await;
     table(&s).await;
@@ -54,13 +57,33 @@ async fn a_second_enable_does_not_replace_the_first() {
         .update_ttl(ACCOUNT, TABLE, "ttl", true)
         .await
         .expect("first enable");
-    let second = s.engine.update_ttl(ACCOUNT, TABLE, "expires", true).await;
-    assert!(
-        matches!(second, Err(StorageError::ConditionFailed(_))),
-        "{second:?}"
-    );
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "expires", true)
+        .await
+        .expect("second enable");
     let (_, name) = stored(&s).await;
-    assert_eq!(name.as_deref(), Some("ttl"));
+    assert_eq!(name.as_deref(), Some("expires"));
+    s.cleanup().await;
+}
+
+/// A table that is not `ACTIVE` keeps `TableNotActive`, so the engine does
+/// not read the TTL state again and answer a retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_is_not_active_returns_table_not_active() {
+    if base_conn().is_none() {
+        return skip("a_table_that_is_not_active_returns_table_not_active");
+    }
+    let s = scratch().await;
+    table(&s).await;
+    sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = $1")
+        .bind(TABLE)
+        .execute(&s.db)
+        .await
+        .expect("set the status");
+    for (name, enabled) in [("ttl", true), ("ttl", false)] {
+        let r = s.engine.update_ttl(ACCOUNT, TABLE, name, enabled).await;
+        assert!(matches!(r, Err(StorageError::TableNotActive(_))), "{r:?}");
+    }
     s.cleanup().await;
 }
 

@@ -88,7 +88,7 @@ fn check_ttl_transition(
 /// The storage write on a disable applies only while TTL is on for the
 /// attribute the engine read, so a disable naming a different attribute could
 /// never match. Answering it here gives the client the answer a request
-/// naming another attribute gets (see #1324), not a retry hint.
+/// naming another attribute gets, not a retry hint.
 fn check_disable_attribute(
     current: &TimeToLiveDescription,
     requested_enabled: bool,
@@ -105,6 +105,44 @@ fn check_disable_attribute(
             )))
         }
         _ => Ok(()),
+    }
+}
+
+/// The error for a request whose write found the TTL state changed since it
+/// was checked: the answer DynamoDB gives a request that arrives second.
+///
+/// A table that has TTL on for another attribute answers with that
+/// attribute. An enable that finds its own attribute on answers "already
+/// enabled", and a disable that finds TTL off answers "already disabled". A
+/// backend that reports ENABLING or DISABLING (PostgreSQL, Cassandra) is read
+/// as the steady state it is moving to, because DynamoDB reports ENABLED and
+/// DISABLED there. A state that passes every check (changed and changed back)
+/// keeps the retry hint.
+fn conflict_answer(
+    now: &TimeToLiveDescription,
+    requested_enabled: bool,
+    requested_attribute: &str,
+) -> DynamoDbError {
+    match (now.time_to_live_status, now.attribute_name.as_deref()) {
+        (TimeToLiveStatus::Enabled | TimeToLiveStatus::Enabling, Some(stored))
+            if stored != requested_attribute =>
+        {
+            DynamoDbError::ValidationException(format!(
+                "TimeToLive is active on a different AttributeName: current AttributeName is \
+                 {stored}"
+            ))
+        }
+        (TimeToLiveStatus::Enabled | TimeToLiveStatus::Enabling, Some(_)) if requested_enabled => {
+            DynamoDbError::ValidationException("TimeToLive is already enabled".to_owned())
+        }
+        (TimeToLiveStatus::Disabled | TimeToLiveStatus::Disabling, _) if !requested_enabled => {
+            DynamoDbError::ValidationException("TimeToLive is already disabled".to_owned())
+        }
+        _ => DynamoDbError::ValidationException(
+            "Time to live is being updated for this table. Retry the request once the \
+             current change completes."
+                .to_owned(),
+        ),
     }
 }
 
@@ -170,19 +208,10 @@ pub async fn handle_update_time_to_live(
                 .describe_ttl(&ctx.account_id, &input.table_name)
                 .await
                 .map_err(storage_to_dynamo)?;
-            check_ttl_transition(
-                now.time_to_live_status,
-                input.time_to_live_specification.enabled,
-            )?;
-            check_disable_attribute(
+            return Err(conflict_answer(
                 &now,
                 input.time_to_live_specification.enabled,
                 &input.time_to_live_specification.attribute_name,
-            )?;
-            return Err(DynamoDbError::ValidationException(
-                "Time to live is being updated for this table. Retry the request once the \
-                 current change completes."
-                    .to_owned(),
             ));
         }
         Err(e) => return Err(storage_to_dynamo(e)),
@@ -303,6 +332,57 @@ fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(status: TimeToLiveStatus, name: Option<&str>) -> TimeToLiveDescription {
+        TimeToLiveDescription {
+            time_to_live_status: status,
+            attribute_name: name.map(str::to_owned),
+        }
+    }
+
+    fn message(e: DynamoDbError) -> String {
+        match e {
+            DynamoDbError::ValidationException(m) => m,
+            other => panic!("expected a ValidationException, got {other:?}"),
+        }
+    }
+
+    const DIFFERENT: &str =
+        "TimeToLive is active on a different AttributeName: current AttributeName is ttl";
+    const RETRY: &str = "Time to live is being updated for this table. Retry the request once the \
+                         current change completes.";
+
+    /// The answer a request gets when its write finds the state changed, for
+    /// every state a backend reports. PostgreSQL and Cassandra report ENABLING
+    /// right after an enable and Cassandra reports DISABLING right after a
+    /// disable; DynamoDB did not send the retry text in any state measured.
+    #[test]
+    fn conflict_answer_follows_the_state_dynamodb_reports() {
+        use TimeToLiveStatus::{Disabled, Disabling, Enabled, Enabling};
+        let cases = [
+            // (state now, attribute now, request enables, request attribute, answer)
+            (Enabled, Some("ttl"), true, "expires", DIFFERENT),
+            (Enabling, Some("ttl"), true, "expires", DIFFERENT),
+            (Enabled, Some("ttl"), true, "ttl", "TimeToLive is already enabled"),
+            (Enabling, Some("ttl"), true, "ttl", "TimeToLive is already enabled"),
+            (Enabled, Some("ttl"), false, "expires", DIFFERENT),
+            (Enabling, Some("ttl"), false, "expires", DIFFERENT),
+            (Disabled, None, false, "ttl", "TimeToLive is already disabled"),
+            (Disabling, None, false, "ttl", "TimeToLive is already disabled"),
+            // Changed and changed back: the retry text.
+            (Enabled, Some("ttl"), false, "ttl", RETRY),
+            (Enabling, Some("ttl"), false, "ttl", RETRY),
+            (Disabled, None, true, "ttl", RETRY),
+            (Disabling, None, true, "ttl", RETRY),
+        ];
+        for (status, name, enables, requested, answer) in cases {
+            let got = message(conflict_answer(&state(status, name), enables, requested));
+            assert_eq!(
+                got, answer,
+                "state {status:?} {name:?}, enable {enables}, attribute {requested}"
+            );
+        }
+    }
 
     #[test]
     fn valid_ttl_attribute_names() {
