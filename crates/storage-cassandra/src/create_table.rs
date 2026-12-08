@@ -123,9 +123,10 @@ impl CassandraEngine {
     /// is started: the engine owns the manifest restore's heartbeat through
     /// the [`extenddb_storage::backup_catalog::JobClaim`] this registration
     /// returns. The target's DDL that follows the insert is bounded by a
-    /// few schema statements and the schema agreement wait after them (at
-    /// most [`crate::migrations::AGREEMENT_TIMEOUT`]), inside the engine's
-    /// registration timeout.
+    /// few schema statements and the schema agreement wait after them
+    /// ([`crate::migrations::AGREEMENT_TIMEOUT`], and the version reads of
+    /// its last round, up to [`crate::migrations::REQUEST_TIMEOUT`] per live
+    /// node), inside the engine's registration timeout.
     pub(crate) async fn create_table_for_restore_manifest(
         &self,
         account_id: &str,
