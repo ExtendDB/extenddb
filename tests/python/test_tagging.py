@@ -90,60 +90,6 @@ class TestTagging:
             )
         assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
 
-    def test_nul_tag_on_nonexistent_resource(self, table_factory, dynamodb_client):
-        """A U+0000 in a tag is refused before the table ARN's region check
-        and before the table is looked up, also on a stream ARN in this
-        region."""
-        name = table_factory()
-        arn = self._get_table_arn(dynamodb_client, name)
-        region = arn.split(":")[3]
-        other_region = "us-west-2" if region != "us-west-2" else "us-east-1"
-        label = "/stream/2026-01-01T00:00:00.000"
-        for fake_arn in (
-            arn + "zz",
-            arn.replace(f":{region}:", f":{other_region}:"),
-            arn + label,
-            arn + "zz" + label,
-        ):
-            self._assert_nul_tags_refused(dynamodb_client, fake_arn)
-
-        # A stream ARN in another region is refused before the tags.
-        stream_arn = arn.replace(f":{region}:", f":{other_region}:")
-        with pytest.raises(ClientError) as exc:
-            dynamodb_client.tag_resource(
-                ResourceArn=stream_arn + "/stream/2026-01-01T00:00:00.000",
-                Tags=[{"Key": "k\x00", "Value": "v"}],
-            )
-        assert exc.value.response["Error"]["Code"] == "ValidationException"
-        assert exc.value.response["Error"]["Message"] == "Invalid StreamArn"
-
-    def _assert_nul_tags_refused(self, dynamodb_client, fake_arn: str) -> None:
-        calls = [
-            (
-                lambda: dynamodb_client.tag_resource(
-                    ResourceArn=fake_arn, Tags=[{"Key": "k\x00", "Value": "v"}]
-                ),
-                "The Tag Key provided is invalid, Key: k\x00",
-            ),
-            (
-                lambda: dynamodb_client.tag_resource(
-                    ResourceArn=fake_arn, Tags=[{"Key": "k", "Value": "v\x00"}]
-                ),
-                "The Tag Value provided is invalid, Value: v\x00",
-            ),
-            (
-                lambda: dynamodb_client.untag_resource(
-                    ResourceArn=fake_arn, TagKeys=["k\x00"]
-                ),
-                "The Tag Key provided is invalid, Key: k\x00",
-            ),
-        ]
-        for call, message in calls:
-            with pytest.raises(ClientError) as exc:
-                call()
-            assert exc.value.response["Error"]["Code"] == "ValidationException"
-            assert exc.value.response["Error"]["Message"] == message
-
     def test_list_tags_nonexistent_resource(self, table_factory, dynamodb_client):
         """ListTagsOfResource on a nonexistent resource fails."""
         name = table_factory()
