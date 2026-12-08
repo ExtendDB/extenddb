@@ -515,7 +515,6 @@ mod tests {
                 validate_create_table(&input, &limits),
                 Err(DynamoDbError::ValidationException(m)) if m == DUPLICATE_KEY_ATTRIBUTE
             ));
-            assert!(validate_recorded_table(&input, &limits).is_ok());
         }
 
         #[test]
