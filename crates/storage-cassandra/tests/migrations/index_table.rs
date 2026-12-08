@@ -31,10 +31,11 @@ const ITEMS: usize = 3;
 /// #1610: UpdateTable that adds a GSI answered while another node did not
 /// have the new index table yet. The GSI backfill recovery dropped the index
 /// table, created it again and wrote into it, each step before every node
-/// had the last one. For each of 10 tables, the test adds a GSI, reads the
-/// account keyspace's tables through a session on each node, and then runs
-/// one recovery pass, which builds the index. With one node both sessions
-/// reach the same node.
+/// had the last one. For each of 10 tables, the test adds a synchronous GSI,
+/// reads the account keyspace's tables through a session on each node,
+/// writes items that go into the index table at once, and then runs one
+/// recovery pass, which builds the index. With one node both sessions reach
+/// the same node.
 #[tokio::test]
 async fn a_new_gsi_is_on_every_node_before_update_table_returns_and_its_backfill_writes() {
     if helpers::skip_without_cassandra() {
@@ -44,10 +45,18 @@ async fn a_new_gsi_is_on_every_node_before_update_table_returns_and_its_backfill
     let (first_node, second_node) = migrator_sessions().await;
     let (prefix, _drops) = new_prefix("gsiall");
     let account = deployment(&session, &prefix).await;
-    // A table is ACTIVE when CreateTable returns.
-    let engine = engines(&prefix, 1, &[("control_plane_delay_seconds", "0")])
-        .await
-        .remove(0);
+    // A table is ACTIVE when CreateTable returns, and a write to a table
+    // with a GSI writes its index rows into the index table at once.
+    let engine = engines(
+        &prefix,
+        1,
+        &[
+            ("control_plane_delay_seconds", "0"),
+            ("index_propagation_delay_ms", "0"),
+        ],
+    )
+    .await
+    .remove(0);
     for i in 0..10 {
         let name = format!("t{i}");
         let key_info = table_with_items(&engine, &name, 0..ITEMS).await;
@@ -57,6 +66,7 @@ async fn a_new_gsi_is_on_every_node_before_update_table_returns_and_its_backfill
             helpers_tables(&second_node, &account).await,
             "{name}: the two nodes list different tables when UpdateTable returns"
         );
+        put_items(&engine, &key_info, ITEMS..2 * ITEMS).await;
 
         recover_stale_gsi_backfills_for_tests(&engine, ACCOUNT, Duration::from_secs(120))
             .await
@@ -70,7 +80,7 @@ async fn a_new_gsi_is_on_every_node_before_update_table_returns_and_its_backfill
             query_gsi(&engine, &key_info)
                 .await
                 .expect("Query the index"),
-            ITEMS,
+            2 * ITEMS,
             "{name}: the items the index answers after the recovery pass"
         );
     }
