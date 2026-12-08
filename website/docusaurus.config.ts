@@ -92,6 +92,9 @@ const config: Config = {
             '**/demo/**',
             '**/rendered/**',
             '**/build-docs.py',
+            // Notes for the next release. Their links are written for the
+            // upgrade manual, where the release step moves them.
+            '**/upgrade-notes/**',
           ],
         },
         blog: false,

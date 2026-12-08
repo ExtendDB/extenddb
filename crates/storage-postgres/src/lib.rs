@@ -44,6 +44,8 @@ mod ttl_worker;
 mod update_table;
 mod vector;
 mod vector_search;
+mod vector_search_filtered;
+mod vector_search_scan;
 mod warm_throughput;
 mod worker_store;
 mod workers;
@@ -150,10 +152,8 @@ pub fn backend() -> extenddb_storage::Backend {
         },
         operations: &operations::PostgresOperationsEngine,
         storage_config: |table| {
-            let config: PostgresStorageConfig = table
-                .clone()
-                .try_into()
-                .map_err(|e: toml::de::Error| format!("Failed to parse postgres config: {e}"))?;
+            let config: PostgresStorageConfig =
+                extenddb_storage::config::parse_table(table, "postgres")?;
             Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
         },
         settings_store: |connection_string| {

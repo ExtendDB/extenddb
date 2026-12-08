@@ -6,9 +6,9 @@
 use extenddb_core::expression::{ExpressionMaps, KeyCondition};
 use extenddb_core::types::{Item, ScalarAttributeType, TableKeyInfo};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{
-    encode_netstring_composite, parse_sk, pk_to_text, sk_column, sk_column_n, sk_info,
-};
+use extenddb_storage::util::{encode_netstring_composite, sk_column, sk_column_n, sk_info};
+
+use super::key_text::{parse_sk, pk_to_text};
 
 use super::query::{
     PaginationBinds, build_key, build_sk_sql, execute_query_sql, execute_scan_sql,
@@ -188,7 +188,7 @@ impl PostgresEngine {
             && let Some((pos, sk_type)) = range_column(sk_cond.path())
                 .or_else(|| sk_info_val.map(|(_, sk_type)| (0, sk_type)))
         {
-            let info = build_sk_sql(sk_cond, &sk_column_n(pos, sk_type), &mut param_idx);
+            let info = build_sk_sql(sk_cond, &sk_column_n(pos, sk_type), maps, &mut param_idx)?;
             sql.push_str(&info.fragment);
             Some(sk_type)
         } else {

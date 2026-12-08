@@ -8,7 +8,7 @@ A build from source gives you one binary for one storage backend. This page cove
 
 ## Prerequisites
 
-- Rust 1.91.1 or newer (`rustup update`)
+- Rust 1.94.0 or newer (`rustup update`)
 - A storage backend, one of: PostgreSQL 14 or newer, MongoDB 7.0 or newer running as a replica set, Apache Cassandra 4.1 or newer (see [Cassandra setup](cassandra-setup.md)), or SQLite, which needs nothing installed
 - AWS CLI version 2, for the smoke test and the first requests
 - Python 3.10 or newer, if you use the installer scripts (they create a virtual environment for the documentation build)
@@ -214,8 +214,8 @@ Check the build:
 ```
 
 ```
-extenddb 1.0.0
-catalog migration 12 (postgres)
+extenddb 1.1.0
+catalog migration 13 (postgres)
 commit ceb6a63a
 built 2026-10-24T08:37:05Z
 test-hooks disabled
@@ -265,10 +265,10 @@ Without a password `init` connects with peer or ident authentication, which work
 
 ### Initialize on MongoDB
 
-The MongoDB build reads the connection string from the config file, so write a two-section `extenddb.toml` first and let `init` complete it:
+The MongoDB build reads the connection string from the config file, so write a two-section `extenddb.toml` first and let `init` complete it. The `umask 077` creates the file readable by your user only, as `init` writes it:
 
 ```bash
-cat > extenddb.toml <<'EOF'
+(umask 077 && cat > extenddb.toml) <<'EOF'
 [storage]
 backend = "mongodb"
 
@@ -344,6 +344,8 @@ What `init` prints, abridged (the full output also names the certificate files i
     ...
     Applied migration 11 attribute_name_escape in extenddb
     Recorded migration 12 unique_access_key_ids in extenddb_catalog as not applicable
+    Applied migration 13 escape_control_chars in extenddb_catalog
+    Applied migration 13 escape_control_chars in extenddb
 --- Generating AES-256-GCM encryption key...
     Encryption key stored.
 --- Creating default account '123190565100'...
@@ -407,7 +409,7 @@ Config:           extenddb.toml
 Catalog database: extenddb_catalog
 
 --- Checking catalog migrations...
-  OK: Current: the catalog is at migration 12
+  OK: Current: the catalog is at migration 13
 --- Checking catalog connection...
   OK: Connected to catalog.
 --- Checking data database...
@@ -428,7 +430,7 @@ Catalog database: extenddb_catalog
 The banner follows an ASCII wordmark:
 
 ```
-extenddb 1.0.0 (catalog migration 12) starting on 127.0.0.1:18443
+extenddb 1.1.0 (catalog migration 13) starting on 127.0.0.1:18443
   storage: postgres (postgresql://extenddb:***@localhost:5432/extenddb_catalog)
   backup store: none ([backup.store] is absent); CreateBackup writes in-catalog backups
 extenddb server started (pid 8644, 127.0.0.1:18443)
