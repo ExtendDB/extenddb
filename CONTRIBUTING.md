@@ -6,7 +6,7 @@ Thank you for your interest in contributing to ExtendDB!
 
 ### Prerequisites
 
-- Rust 1.91.1+ (stable)
+- Rust 1.94.0+ (stable)
 - PostgreSQL 14+
 - Python 3.10+ (for integration tests)
 
@@ -32,8 +32,17 @@ We suggest following the workflow below for proposing and contributing improveme
 1. Make, build, test and self-review your changes on a feature branch on your fork.
 1. Make your changes with clear, focused commits.
 1. Ensure all tests pass and code is properly formatted.
+1. If users must know about the change before they upgrade, add a note file to
+ [`docs/manuals/upgrade-notes/`](docs/manuals/upgrade-notes/README.md), not an entry in the upgrade
+ manual. The README there gives the format.
 1. Submit your changes as a pull request, linked to the issue and (if applicable) RFC that your
  work addresses.
+1. Title the pull request as a [conventional commit](https://www.conventionalcommits.org/) subject,
+ `type(scope): summary`, for example `fix(storage-postgres): retry a serialization failure`. Squash
+ is the only merge method, and the repository settings make the PR title the commit subject and the
+ PR description the commit message. The PR title check (`devtools/check-pr-title`) relies on these
+ settings and lists the accepted types. To revert a change, title the PR
+ `revert: <the reverted title>`; GitHub's default `Revert "..."` title fails the check.
 
 ### Build
 
@@ -68,6 +77,11 @@ for its MongoDB and Cassandra cells) and runs nightly from
 `.github/workflows/matrix-nightly.yml`. The developer test guide
 (`docs/manuals/06-developer-test-guide.md`, "Test Runner Script") has a
 paragraph on each.
+
+The WebAssembly workflow (`.github/workflows/wasm.yml`) builds, lints and
+tests the code for `wasm32-unknown-unknown`. `devtools/run-wasm-step <step>`
+runs one of its steps locally, as the script's header describes. The README's
+"Experimental: WebAssembly build" says what that build is.
 
 ### Code Style
 
@@ -196,7 +210,12 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    transaction. Put it in its own module, `src/migrations/mNNNN_<name>.rs` in
    the backend's crate, and declare the module with `#[rustfmt::skip]` and
    `#[allow(clippy::all, deprecated)]`, so that neither tool can require an
-   edit to a released body. The module defines:
+   edit to a released body. That allow also switches off, for the body, the
+   lists in `devtools/wasm-clippy/clippy.toml` of what the WebAssembly clippy
+   step refuses (the file's header says what that step does not see).
+   The WebAssembly build opens only in-memory databases, and each runs every
+   migration when it opens, so in a crate of that build, review checks that a
+   body calls none of the methods or types listed there. The module defines:
 
    - `SOURCE`, the module's own text through `include_str!`, followed by the
      text of any SQL file the body executes. The checksum test pins its
@@ -304,7 +323,7 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    rewrites stored policies, and running it again would rewrite a policy
    written after it and change that policy's decision.
    `extenddb migrate --yes --reconverge`, which repairs a catalog that a
-   release before 1.0 wrote to, runs the convergent migrations again and
+   release before 0.1.15 wrote to, runs the convergent migrations again and
    skips a recorded migration that is not convergent, with a line that names
    it.
 
@@ -350,20 +369,31 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    raises `RELEASED_THROUGH` to the last id pastes the lines the test
    prints; the release workflows' gate jobs run
    `devtools/check-released-through` on the tagged commit and refuse a tag
-   whose bound is below the last id:
+   whose bound is below the last id. `devtools/freeze-migrations` makes both
+   edits. It runs the four tests below, takes the lines for the migrations
+   above the bound, raises the bound, inserts the lines, formats the four
+   crates and runs the four tests again. With `--release-version X.Y.Z` it
+   refuses to freeze a breaking migration in a patch release from 1.0 on.
+   The four tests are:
 
    ```bash
-   cargo test -p extenddb-storage-sqlite --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-postgres --lib the_released_bodies -- --nocapture
-   cargo test -p extenddb-storage-mongodb --lib the_released_bodies -- --nocapture
+   cargo test --locked -p extenddb-storage-sqlite --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-postgres --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-mongodb --lib the_released_bodies_match_their_checksums -- --nocapture
+   cargo test --locked -p extenddb-storage-cassandra --lib the_released_bodies_match_their_checksums -- --nocapture
    ```
+
+   To check the script on the real crates, remove the last migration's
+   entries from the four `RELEASED` tables, lower `RELEASED_THROUGH` by one,
+   run `devtools/freeze-migrations` and run `git diff`, which must show
+   nothing. This holds while the last migration has no `rebless` entry.
 
    A released body does not change. If one has to, for example because a
    dependency upgrade changes a code body's source, add a second `RELEASED`
    entry for it with the new checksum and `rebless: Some("<reason>")`. A
    code body keeps its fingerprint, and its golden test shows that its output
    did not change. A later migration leaves migration 1's file and
-   `0001_baseline.expected.json` as they are: they define the v1.0 schema,
+   `0001_baseline.expected.json` as they are: they define migration 1's schema,
    which the runner checks a store against the first time migration 1 runs on
    it.
 
@@ -375,29 +405,30 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
 
 ### Example: a nullable column on `tables`
 
-Migration 13, `table_note` (13 being the next free id at the time of writing;
-migrations 6, 7, 8, 9, 10, 11 and 12 are `backup_catalog_index`,
+Migration 14, `table_note` (14 being the next free id at the time of writing;
+migrations 6, 7, 8, 9, 10, 11, 12 and 13 are `backup_catalog_index`,
 `stream_pending`, `restore_progress`, `warm_throughput`, `account_metrics`,
-`attribute_name_escape` and `unique_access_key_ids`), adds a nullable
-`note TEXT` column to the catalog's `tables` table on SQLite and PostgreSQL.
+`attribute_name_escape`, `unique_access_key_ids` and `escape_control_chars`),
+adds a nullable `note TEXT` column to the catalog's `tables` table on SQLite
+and PostgreSQL.
 
 In `crates/storage/src/migrations/registry.rs`, at the end of the
 `migration_ids!` list:
 
 ```rust
     /// Adds a nullable `note` column to the `tables` catalog table.
-    TableNote = 13, "table_note",
+    TableNote = 14, "table_note",
         "add a nullable note column to the tables catalog";
 ```
 
 PostgreSQL has `ADD COLUMN IF NOT EXISTS`, so its body is a file,
-`crates/storage-postgres/migrations/0013_table_note.sql`:
+`crates/storage-postgres/migrations/0014_table_note.sql`:
 
 ```sql
 -- Copyright 2026 ExtendDB contributors
 -- SPDX-License-Identifier: Apache-2.0
 --
--- Migration 13, table_note, PostgreSQL catalog database: a nullable note
+-- Migration 14, table_note, PostgreSQL catalog database: a nullable note
 -- column on tables. IF NOT EXISTS makes a second run change nothing.
 
 ALTER TABLE tables ADD COLUMN IF NOT EXISTS note TEXT;
@@ -412,7 +443,7 @@ In `crates/storage-postgres/src/migrations/mod.rs`, the arm in `migration()`:
             bodies: vec![file_body!(
                 StoreKind::Catalog,
                 "migrations",
-                "0013_table_note.sql"
+                "0014_table_note.sql"
             )],
         },
 ```
@@ -431,19 +462,20 @@ and the id in the transactional arm of `runs_in()`:
         | MigrationId::AccountMetrics
         | MigrationId::AttributeNameEscape
         | MigrationId::UniqueAccessKeyIds
+        | MigrationId::EscapeControlChars
         | MigrationId::TableNote => RunsIn::Transaction,
 ```
 
 SQLite has no `ADD COLUMN IF NOT EXISTS`, and a file with a plain
 `ADD COLUMN` fails when it runs a second time, so the SQLite body is code
 that checks for the column first.
-`crates/storage-sqlite/src/migrations/m0013_table_note.rs`:
+`crates/storage-sqlite/src/migrations/m0014_table_note.rs`:
 
 ```rust
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Migration 13, `table_note`, SQLite: a nullable `note` column on `tables`.
+//! Migration 14, `table_note`, SQLite: a nullable `note` column on `tables`.
 //!
 //! SQLite has no `ADD COLUMN IF NOT EXISTS`, so the body reads the table's
 //! columns first and adds the column only when it is missing. A second run
@@ -455,10 +487,10 @@ use extenddb_storage::migrations::{CodeBody, Done, MigrationError};
 use super::SqliteStores;
 
 /// This file, whose SHA-256 the checksum test pins.
-pub(crate) const SOURCE: &str = include_str!("m0013_table_note.rs");
+pub(crate) const SOURCE: &str = include_str!("m0014_table_note.rs");
 
 /// Recorded as this migration's checksum. Changes only with a new migration.
-const FINGERPRINT: &str = "0013_table_note/sqlite/1";
+const FINGERPRINT: &str = "0014_table_note/sqlite/1";
 
 pub(crate) struct TableNote;
 
@@ -497,7 +529,7 @@ beside the others:
 ```rust
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
-mod m0013_table_note;
+mod m0014_table_note;
 ```
 
 and the arm in `migration()`:
@@ -508,8 +540,8 @@ and the arm in `migration()`:
             convergent: true,
             bodies: vec![StoreBody::code(
                 StoreKind::Catalog,
-                &m0013_table_note::TableNote,
-                m0013_table_note::SOURCE,
+                &m0014_table_note::TableNote,
+                m0014_table_note::SOURCE,
             )],
         },
 ```
@@ -521,8 +553,8 @@ rows of `tables`:
 
 ```rust
 #[tokio::test]
-async fn migration_13_adds_the_note_column_to_tables() {
-    let db = temp_db("m13");
+async fn migration_14_adds_the_note_column_to_tables() {
+    let db = temp_db("m14");
     load_dump(&db, DEV_0_1_14).await;
     run(&db).await.expect("migrate");
     let mut text = dump(
@@ -532,12 +564,12 @@ async fn migration_13_adds_the_note_column_to_tables() {
     )
     .await;
     text.push_str(&dump(&db, "SELECT table_name, note FROM tables ORDER BY table_name").await);
-    golden("0013_table_note", &text);
+    golden("0014_table_note", &text);
 }
 ```
 
-`EXTENDDB_BLESS_EXPECTED=1 cargo test -p extenddb-storage-sqlite --lib migration_13`
-writes `crates/storage-sqlite/tests/fixtures/golden/0013_table_note.txt`, one
+`EXTENDDB_BLESS_EXPECTED=1 cargo test -p extenddb-storage-sqlite --lib migration_14`
+writes `crates/storage-sqlite/tests/fixtures/golden/0014_table_note.txt`, one
 tab-separated line per row under each query:
 
 ```
@@ -552,15 +584,15 @@ The PostgreSQL body is a file, so it has no golden test.
 The example declares `Kind::Breaking`. A nullable column can be additive by
 the rule in step 4, but declaring it additive needs the old-binary job, which
 this example does not add. As a breaking migration it makes a 1.x binary
-without migration 13 refuse a catalog that has it, and a rollback restores the
+without migration 14 refuse a catalog that has it, and a rollback restores the
 backup.
 
 The same PR changes the code that reads and writes `tables.note` in each
 backend's catalog store, and commits the `docs/schema/sqlite.txt` and
 `docs/schema/postgres.txt` that the integration jobs regenerate. It changes
 no per-table DDL, because `tables` is a catalog table, and adds no `RELEASED`
-entry. `extenddb migrate --list` then shows migration 13, and on a catalog at
-migration 12 `extenddb migrate` lists migration 13 as pending and exits 3.
+entry. `extenddb migrate --list` then shows migration 14, and on a catalog at
+migration 13 `extenddb migrate` lists migration 14 as pending and exits 3.
 
 ### Running the migration tests
 
@@ -613,7 +645,7 @@ devtools/check-sqlite-older-binary ./target/release/extenddb \
 each other, that the `migrate` preview and `verify` run beside a server,
 that `verify` exits 3 on a catalog behind the binary, and that
 `migrate --yes` refuses a missing database without creating it.
-`check-sqlite-older-binary` runs the last 0.1.x dev image against catalogs
+`check-sqlite-older-binary` runs the 0.1.14 dev image against catalogs
 this binary migrated, and checks that the binary then reports
 `WrittenByOlderRelease` and that `extenddb migrate --yes --reconverge`
 restores `Current`; with `DEV_BIN` set to a `sqlite,dev-mode` build it also

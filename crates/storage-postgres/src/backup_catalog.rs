@@ -642,11 +642,11 @@ impl BackupCatalog for PostgresEngine {
         store: &'a StoreIdentity,
     ) -> BoxStream<'a, Result<BackupRow, StorageError>> {
         rows_stream(async move {
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLUMNS} FROM backup_index \
                  WHERE store_kind = $1 AND store_root = $2 AND store_id = $3 \
                  AND ($4::TEXT IS NULL OR status = $4) ORDER BY created_at, backup_arn"
-            ))
+            )))
             .bind(store.store_kind.as_str())
             .bind(&store.store_root)
             .bind(&store.store_id)
@@ -666,11 +666,11 @@ impl BackupCatalog for PostgresEngine {
         // The `(store_kind, store_root)` prefix of
         // `idx_backup_index_store_status`; the status is a filter on it.
         rows_stream(async move {
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLUMNS} FROM backup_index \
                  WHERE store_kind = $1 AND store_root = $2 \
                  AND ($3::TEXT IS NULL OR status = $3) ORDER BY created_at, backup_arn"
-            ))
+            )))
             .bind(store_kind.as_str())
             .bind(store_root)
             .bind(status.map(BackupStatus::as_str))
@@ -685,11 +685,11 @@ impl BackupCatalog for PostgresEngine {
         store: &'a StoreIdentity,
     ) -> BoxFuture<'a, Result<Option<BackupRow>, StorageError>> {
         Box::pin(async move {
-            let row: Option<RowTuple> = sqlx::query_as(&format!(
+            let row: Option<RowTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLUMNS} FROM backup_index \
                  WHERE store_kind = $1 AND store_root = $2 AND store_id = $3 \
                  AND status = 'AVAILABLE' ORDER BY created_at DESC, backup_arn DESC LIMIT 1"
-            ))
+            )))
             .bind(store.store_kind.as_str())
             .bind(&store.store_root)
             .bind(&store.store_id)
@@ -707,13 +707,13 @@ impl BackupCatalog for PostgresEngine {
         bounds: &'a TimeBounds,
     ) -> BoxStream<'a, Result<BackupRow, StorageError>> {
         rows_stream(async move {
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLUMNS} FROM backup_index WHERE account_id = $1 \
                  AND ($2::TEXT IS NULL OR table_name = $2) \
                  AND ($3::FLOAT8 IS NULL OR created_at >= to_timestamp($3)) \
                  AND ($4::FLOAT8 IS NULL OR created_at < to_timestamp($4)) \
                  ORDER BY created_at, backup_arn"
-            ))
+            )))
             .bind(account_id)
             .bind(table_name)
             .bind(bounds.lower)
@@ -729,10 +729,10 @@ impl BackupCatalog for PostgresEngine {
         arn: &'a BackupArn,
     ) -> BoxFuture<'a, Result<Option<BackupRow>, StorageError>> {
         Box::pin(async move {
-            let row: Option<RowTuple> = sqlx::query_as(&format!(
+            let row: Option<RowTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLUMNS} FROM backup_index WHERE account_id = $1 AND backup_id = $2 \
                  AND table_name = $3 AND backup_arn = $4"
-            ))
+            )))
             .bind(arn.account_id())
             .bind(arn.backup_id())
             .bind(arn.table_name())
@@ -749,9 +749,9 @@ impl BackupCatalog for PostgresEngine {
         backup_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<BackupRow>, StorageError>> {
         Box::pin(async move {
-            let row: Option<RowTuple> = sqlx::query_as(&format!(
+            let row: Option<RowTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLUMNS} FROM backup_index WHERE backup_id = $1"
-            ))
+            )))
             .bind(backup_id)
             .fetch_optional(&self.pool)
             .await
@@ -937,12 +937,12 @@ impl BackupCatalog for PostgresEngine {
             StaleClock::Completed => "completed_at",
         };
         rows_stream(async move {
-            sqlx::query_as(&format!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {ROW_COLUMNS} FROM backup_index \
                  WHERE store_kind = $1 AND store_root = $2 AND store_id = $3 AND status = $4 \
                  AND {column} < now() - make_interval(secs => $5) \
                  ORDER BY created_at, backup_arn"
-            ))
+            )))
             .bind(store.store_kind.as_str())
             .bind(&store.store_root)
             .bind(&store.store_id)
@@ -1012,7 +1012,7 @@ impl BackupCatalog for PostgresEngine {
             // this build cannot read (a kind or status no release writes) is
             // logged and skipped, as ListBackups skips a row it cannot read,
             // so one such row does not stop the cycle.
-            let rows: Vec<RestoreJobTuple> = sqlx::query_as(&format!(
+            let rows: Vec<RestoreJobTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {RESTORE_ROW_COLUMNS} \
                  FROM table_restores r JOIN tables t ON t.table_id = r.table_id \
                  WHERE (r.status = 'RUNNING' \
@@ -1021,7 +1021,7 @@ impl BackupCatalog for PostgresEngine {
                         AND COALESCE(r.completed_at, r.heartbeat_at) \
                             < now() - make_interval(secs => $1)) \
                  ORDER BY t.account_id, t.table_name"
-            ))
+            )))
             .bind(stale_after.as_secs_f64())
             .fetch_all(&self.pool)
             .await
@@ -1049,11 +1049,11 @@ impl BackupCatalog for PostgresEngine {
         Box::pin(async move {
             // By status alone: a record stamped in this statement's instant,
             // or ahead of the server's clock, is RUNNING too.
-            let rows: Vec<RestoreJobTuple> = sqlx::query_as(&format!(
+            let rows: Vec<RestoreJobTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {RESTORE_ROW_COLUMNS} \
                  FROM table_restores r JOIN tables t ON t.table_id = r.table_id \
                  WHERE r.status = 'RUNNING' ORDER BY t.account_id, t.table_name"
-            ))
+            )))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -1213,11 +1213,11 @@ impl BackupCatalog for PostgresEngine {
         key: &'a RestoreTargetKey,
     ) -> BoxFuture<'a, Result<Option<RestoreJobRow>, StorageError>> {
         Box::pin(async move {
-            let row: Option<RestoreJobTuple> = sqlx::query_as(&format!(
+            let row: Option<RestoreJobTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {RESTORE_ROW_COLUMNS} \
                  FROM table_restores r JOIN tables t ON t.table_id = r.table_id \
                  WHERE r.table_id = $1 AND t.account_id = $2 AND t.table_name = $3"
-            ))
+            )))
             .bind(&key.table_id)
             .bind(&key.account_id)
             .bind(&key.table_name)
@@ -1233,12 +1233,12 @@ impl BackupCatalog for PostgresEngine {
         status: Option<JobStatus>,
     ) -> BoxFuture<'a, Result<Vec<RestoreJobRow>, StorageError>> {
         Box::pin(async move {
-            let rows: Vec<RestoreJobTuple> = sqlx::query_as(&format!(
+            let rows: Vec<RestoreJobTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {RESTORE_ROW_COLUMNS} \
                  FROM table_restores r JOIN tables t ON t.table_id = r.table_id \
                  WHERE ($1::TEXT IS NULL OR r.status = $1) \
                  ORDER BY t.account_id, t.table_name"
-            ))
+            )))
             .bind(status.map(JobStatus::as_str))
             .fetch_all(&self.pool)
             .await
@@ -1321,23 +1321,29 @@ impl BackupCatalog for PostgresEngine {
             // terminated) until its next beat finds the loss, so the take
             // waits for the window, as the other backends' does. A released
             // claim leaves no row.
-            let young: Option<String> = sqlx::query_scalar(
+            let young: Result<Option<String>, _> = sqlx::query_scalar(
                 "SELECT holder FROM backup_maintenance \
                  WHERE heartbeat_at >= now() - make_interval(secs => $1)",
             )
             .bind(stale_after.as_secs_f64())
             .fetch_optional(session.connection())
-            .await
-            .map_err(db_err)?;
+            .await;
+            let young = match young {
+                Ok(young) => young,
+                Err(e) => {
+                    end_unkept_maintenance_take(session).await;
+                    return Err(db_err(e));
+                }
+            };
             if let Some(current) = young {
-                session.close().await;
+                end_unkept_maintenance_take(session).await;
                 return Err(StorageError::AlreadyExists(format!(
                     "the backup maintenance claim is held by {current} (its catalog session \
                      ended, and its heartbeat is younger than the stale window)"
                 )));
             }
             let generation = session.generation();
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO backup_maintenance (singleton, holder, owner_generation) \
                  VALUES (TRUE, $1, $2) \
                  ON CONFLICT (singleton) DO UPDATE SET holder = EXCLUDED.holder, \
@@ -1347,8 +1353,11 @@ impl BackupCatalog for PostgresEngine {
             .bind(holder)
             .bind(generation_column(generation))
             .execute(session.connection())
-            .await
-            .map_err(db_err)?;
+            .await;
+            if let Err(e) = inserted {
+                end_unkept_maintenance_take(session).await;
+                return Err(db_err(e));
+            }
             Ok(Box::new(PostgresMaintenanceClaim {
                 session: Mutex::new(Some(session)),
                 generation,
@@ -1395,6 +1404,17 @@ impl BackupCatalog for PostgresEngine {
 /// The advisory-lock key of the maintenance claim, in the one lock key space
 /// (`RESTORE_LOCK_SEED`) the job claims use.
 const MAINTENANCE_LOCK_KEY: &str = "backup_maintenance";
+
+/// End a maintenance take that is not kept (refused for a young row, or
+/// stopped by an error): unlock, then close, so a check right after it does
+/// not read the closing session's lock as a live claim. A failed unlock is
+/// logged; the close still frees the lock once the server's backend exits.
+async fn end_unkept_maintenance_take(mut session: ClaimSession) {
+    if let Err(e) = session.unlock(MAINTENANCE_LOCK_KEY).await {
+        tracing::warn!("unlocking a maintenance take that was not kept: {e}");
+    }
+    session.close().await;
+}
 
 /// How many times `maintenance_claim` tries the exclusive lock (on its one
 /// claim connection), and the pause between tries. `check_maintenance_claim` holds the key's shared lock for
@@ -1491,7 +1511,7 @@ impl crate::PostgresEngine {
         }
         if let Some(inside) = inside {
             for name in ["lock_timeout", "statement_timeout"] {
-                let value: String = sqlx::query_scalar(&format!("SHOW {name}"))
+                let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SHOW {name}")))
                     .fetch_one(&mut *tx)
                     .await?;
                 inside.push(value);
@@ -1545,7 +1565,7 @@ impl crate::PostgresEngine {
                 .map_err(db_err)?;
         let mut shown = Vec::new();
         for name in ["lock_timeout", "statement_timeout"] {
-            let value: String = sqlx::query_scalar(&format!("SHOW {name}"))
+            let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SHOW {name}")))
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(db_err)?;
@@ -1680,12 +1700,7 @@ impl MaintenanceClaim for PostgresMaintenanceClaim {
                 .execute(session.connection())
                 .await
                 .map_err(db_err)?;
-            sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, $2))")
-                .bind(MAINTENANCE_LOCK_KEY)
-                .bind(crate::backup_engine::RESTORE_LOCK_SEED)
-                .execute(session.connection())
-                .await
-                .map_err(db_err)?;
+            session.unlock(MAINTENANCE_LOCK_KEY).await.map_err(db_err)?;
             session.close().await;
             Ok(())
         })

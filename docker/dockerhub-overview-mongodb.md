@@ -85,14 +85,14 @@ cosign verify --key extenddb-signing.pub.pem \
   docker.io/extenddb/extenddb-mongodb:X.Y.Z
 ```
 
-From the first release after the keyless migration (named in the release
-notes), signatures are keyless: the certificate names the GitHub Actions
-workflow and ref that signed the image, and no public key is needed.
+From 0.1.15, signatures are keyless: the certificate names the GitHub
+Actions workflow and ref that signed the image, and no public key is needed.
 
 ```console
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/ExtendDB/extenddb/\.github/workflows/(release-image|sign-image)\.yml@refs/heads/main$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  --certificate-github-workflow-repository 'ExtendDB/extenddb' \
   docker.io/extenddb/extenddb-mongodb:X.Y.Z
 ```
 
