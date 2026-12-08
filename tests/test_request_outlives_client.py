@@ -63,6 +63,7 @@ def _send_and_reset(client, operation: str, body: dict) -> None:
     sock = raw
     if parts.scheme == "https":
         context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         if host in ("127.0.0.1", "localhost"):
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
