@@ -44,7 +44,7 @@ async fn load(store: &MongoCatalogStore, load: Load, who: &str) -> OpResult<usiz
         Load::RolePolicies => store.fetch_role_policies(ACCOUNT, who).await?.len(),
         Load::RoleBoundary => usize::from(store.fetch_role_boundary(ACCOUNT, who).await?.is_some()),
         Load::Session => store
-            .fetch_session_data(ACCOUNT, who, "s")
+            .fetch_session_data(&format!("ASIA{who}"))
             .await?
             .map_or(0, |s| {
                 usize::from(s.session_policy.is_some()) + s.session_tags.len()
