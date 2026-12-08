@@ -213,29 +213,3 @@ fn unmatched_close_paren_rejected() {
         "Expected validation error for stray ')', got: {err:?}"
     );
 }
-
-#[test]
-fn a_path_of_more_than_32_levels_is_refused_in_every_clause() {
-    let path = |levels: usize| (1..levels).fold("a".to_owned(), |p, i| format!("{p}.b{i}"));
-    let too_deep = |levels: usize| {
-        format!(
-            "Invalid expression: The document path has too many nesting levels; \
-             nesting levels: {levels}"
-        )
-    };
-    for clause in [
-        format!("SET {} = :v", path(33)),
-        format!("SET a = {}", path(33)),
-        format!("REMOVE {}", path(33)),
-        format!("ADD {} :v", path(33)),
-        format!("DELETE {} :v", path(33)),
-    ] {
-        let err = parse(&clause).unwrap_err();
-        assert_eq!(err.message(), too_deep(33), "{clause}");
-    }
-    // An index step is a level, and #name steps count like names.
-    let err = parse(&format!("REMOVE {}[0][1]", path(31))).unwrap_err();
-    assert_eq!(err.message(), too_deep(33));
-    assert!(parse(&format!("SET {} = :v", path(32))).is_ok());
-    assert!(parse(&format!("REMOVE {}[0]", path(31))).is_ok());
-}

@@ -241,3 +241,147 @@ def test_update_item_refuses_the_same_path(dynamodb_client, table, stored, updat
                 assert message == expected
             else:
                 assert "nesting levels" not in message
+
+
+# The nesting limit is applied once the rest of the statement has been read,
+# so the faults the service reports first still come first.
+
+SYNTAX_JUNK = 'Syntax error; token: "junk"'
+UNDEFINED_NAME = (
+    "An expression attribute name used in the document path is not defined; "
+    "attribute name: #zz"
+)
+NOT_NUMERIC = "The parameter cannot be converted to a numeric value: abc"
+PARAMETERS = "Number of parameters in request and statement don't match."
+
+
+def classic(client, table: str, key: str, **request) -> str:
+    return validation_message(
+        lambda: client.update_item(
+            TableName=table, Key={"pk": {"S": key}, "sk": {"S": "s"}}, **request
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("expression", "values", "expected"),
+    [
+        pytest.param(f"SET {path(33)} = :v junk", {":v": {"S": "x"}}, SYNTAX_JUNK, id="syntax"),
+        pytest.param(f"REMOVE {path(33)} junk", None, SYNTAX_JUNK, id="remove-syntax"),
+        pytest.param(
+            f"SET #zz.{path(33)} = :v", {":v": {"S": "x"}}, UNDEFINED_NAME, id="undefined-name"
+        ),
+        pytest.param(f"SET {path(33)} = :v", {":v": {"N": "abc"}}, NOT_NUMERIC, id="number"),
+    ],
+)
+def test_update_item_reports_the_fault_the_service_reports_before_the_levels(
+    dynamodb_client, table, stored, expression, values, expected
+):
+    request = {"UpdateExpression": expression}
+    if values:
+        request["ExpressionAttributeValues"] = values
+    for _ in range(2):
+        message = classic(dynamodb_client, table, stored, **request)
+        assert expected in message
+        assert "nesting levels" not in message
+
+
+def test_a_projection_overlap_is_reported_before_the_levels(dynamodb_client, table, stored):
+    for _ in range(2):
+        message = validation_message(
+            lambda: dynamodb_client.get_item(
+                TableName=table,
+                Key={"pk": {"S": stored}, "sk": {"S": "s"}},
+                ProjectionExpression=f"q, q, {path(33)}",
+            )
+        )
+        assert "Two document paths overlap" in message
+
+
+def test_a_filter_names_its_undefined_name_before_the_levels(dynamodb_client, table, stored):
+    for _ in range(2):
+        message = validation_message(
+            lambda: dynamodb_client.query(
+                TableName=table,
+                KeyConditionExpression="pk = :k",
+                FilterExpression=f"#zz.{path(33)} = :k",
+                ExpressionAttributeValues={":k": {"S": stored}},
+            )
+        )
+        assert UNDEFINED_NAME in message
+
+
+def batch_message(client, statement: str, parameters=None) -> str:
+    request = {"Statement": statement}
+    if parameters is not None:
+        request["Parameters"] = parameters
+    response = client.batch_execute_statement(Statements=[request])["Responses"][0]
+    return response["Error"]["Message"]
+
+
+def transaction_message(client, statement: str) -> str:
+    return validation_message(
+        lambda: client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    )
+
+
+def test_a_missing_parameter_is_reported_before_the_levels(dynamodb_client, table, stored):
+    statement = f'UPDATE "{table}" SET {path(33)} = ? {WHERE.format(stored)}'
+    for _ in range(2):
+        with pytest.raises(ClientError) as excinfo:
+            dynamodb_client.execute_statement(Statement=statement)
+        assert excinfo.value.response["Error"]["Message"] == PARAMETERS
+        assert batch_message(dynamodb_client, statement) == PARAMETERS
+        assert transaction_message(dynamodb_client, statement) == (
+            f"Validation failed in TransactStatements[0]: {PARAMETERS}"
+        )
+
+
+def test_an_overlap_written_ahead_of_a_deep_path_is_reported(dynamodb_client, table, stored):
+    clauses = f"REMOVE q SET q = 1 SET {path(33)} = 1"
+    for _ in range(2):
+        assert refusal(dynamodb_client, table, clauses, stored) == OVERLAP
+
+
+@pytest.mark.parametrize(
+    ("clauses", "levels"),
+    [
+        pytest.param(f"REMOVE {path(35)} SET z{path(33)[1:]} = 1", 35, id="remove-then-set"),
+        pytest.param(f"SET z{path(33)[1:]} = 1 REMOVE {path(35)}", 33, id="set-then-remove"),
+        pytest.param(f"REMOVE {path(33)} SET q = 1, q = 2", 33, id="remove-then-overlap"),
+        pytest.param(
+            f"SET {path(34)} = set_add({path(34)}, <<'x'>>) SET z{path(33)[1:]} = 1",
+            34,
+            id="set-add-then-set",
+        ),
+    ],
+)
+def test_the_targets_are_taken_in_the_order_they_are_written(
+    dynamodb_client, table, stored, clauses, levels
+):
+    for _ in range(2):
+        assert refusal(dynamodb_client, table, clauses, stored) == TOO_DEEP.format(levels)
+
+
+@pytest.mark.parametrize(
+    "clauses",
+    [
+        pytest.param(f"SET z = {path(33)}", id="set-value"),
+        pytest.param(f"SET z = 1 WHERE pk = 'k' AND sk = 's' AND {path(33)} = 1", id="where"),
+    ],
+)
+def test_a_deep_path_in_a_value_or_condition_is_refused_bare_before_the_table_is_read(
+    dynamodb_client, table, stored, clauses
+):
+    where = "" if "WHERE" in clauses else f" {WHERE.format(stored)}"
+    for name in (table, f"extenddb-fix-883-missing-{uuid.uuid4().hex[:6]}"):
+        statement = f'UPDATE "{name}" {clauses}{where}'
+        expected = TOO_DEEP.format(33)
+        for _ in range(2):
+            assert validation_message(
+                lambda: dynamodb_client.execute_statement(Statement=statement)
+            ) == expected
+            assert batch_message(dynamodb_client, statement) == expected
+            assert transaction_message(dynamodb_client, statement) == (
+                f"Validation failed in TransactStatements[0]: {expected}"
+            )

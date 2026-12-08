@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use super::ast::PathElement;
+use super::parser_common::{MAX_PATH_LEVELS, check_path_levels};
 use super::resolver::{ExpressionMaps, resolve_name_ref};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
@@ -64,7 +65,8 @@ pub struct Projection {
 impl Projection {
     /// Compile parsed paths into a trie, resolving `#name` references once.
     /// With `reject_overlap`, rejects paths where one is a prefix of another
-    /// (DynamoDB's rule); pass `false` for desugared `AttributesToGet`.
+    /// (DynamoDB's rule) and a path of more than 32 levels, after the overlap;
+    /// pass `false` for desugared `AttributesToGet`.
     pub fn compile(
         paths: &[Vec<PathElement>],
         maps: &ExpressionMaps,
@@ -73,6 +75,13 @@ impl Projection {
         let resolved = resolve_paths(paths, maps).map_err(prefix_projection_error)?;
         if reject_overlap {
             check_overlap(&resolved)?;
+            if let Some(path) = paths.iter().find(|path| path.len() > MAX_PATH_LEVELS) {
+                check_path_levels(path.len()).map_err(|msg| {
+                    DynamoDbError::ValidationException(format!(
+                        "Invalid ProjectionExpression: {msg}"
+                    ))
+                })?;
+            }
         }
         Ok(Self {
             root: build_trie(resolved),

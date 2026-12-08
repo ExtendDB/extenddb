@@ -438,3 +438,67 @@ fn key_condition_function_names() {
     }
     assert_eq!(key_condition_err("pk = :p AND begins_with(sk, :v)"), "OK");
 }
+
+fn path(levels: usize) -> String {
+    (1..levels).fold("a".to_owned(), |p, i| format!("{p}.b{i}"))
+}
+
+fn too_deep(prefix: &str, levels: usize) -> String {
+    format!("{prefix}The document path has too many nesting levels; nesting levels: {levels}")
+}
+
+// A document path of more than 32 levels is refused once the whole expression
+// has parsed and its names and values have been checked, so the faults the
+// service reports first still come first. The 32-level limit and the clause
+// forms were measured on the service on 2026-12-07.
+#[test]
+fn update_path_levels_come_after_the_walk_and_in_written_order() {
+    let v = maps(&[], &[(":v", s())]);
+    let deep = path(33);
+    for clause in [
+        format!("SET {deep} = :v"),
+        format!("SET a = {deep}"),
+        format!("REMOVE {deep}"),
+        format!("ADD {deep} :v"),
+        format!("DELETE {deep} :v"),
+    ] {
+        let v = maps(&[], &[(":v", AttributeValue::SS(["x".to_owned()].into()))]);
+        assert_eq!(update_err(&clause, &v), too_deep(U, 33), "{clause}");
+    }
+    assert_eq!(update_err(&format!("SET {} = :v", path(32)), &v), "OK");
+    // An index step is a level.
+    assert_eq!(
+        update_err(&format!("REMOVE {}[0][1]", path(31)), &v),
+        too_deep(U, 33)
+    );
+    // The undefined name, the undefined value and the repeated section come first.
+    assert!(update_err(&format!("SET #zz.{deep} = :v"), &v).contains("attribute name: #zz"));
+    assert!(update_err(&format!("SET {deep} = :zz"), &v).contains("attribute value: :zz"));
+    assert!(
+        update_err(&format!("SET {deep} = :v SET b = :v"), &v).contains("can only be used once")
+    );
+    // The paths are taken in order: a deep path ahead of an overlap, and the overlap ahead of it.
+    assert_eq!(
+        update_err(&format!("REMOVE {deep} SET q = :v, q = :v"), &v),
+        too_deep(U, 33)
+    );
+    assert!(update_err(&format!("SET q = :v, q = :v, {deep} = :v"), &v).contains("overlap"));
+    assert_eq!(
+        update_err(&format!("SET {} = :v, z = :v", path(34)), &v),
+        too_deep(U, 34)
+    );
+}
+
+#[test]
+fn condition_path_levels_come_after_the_walk() {
+    let v = maps(&[], &[(":v", s())]);
+    let deep = path(33);
+    assert_eq!(condition_err(&format!("{deep} = :v"), &v), too_deep(C, 33));
+    assert_eq!(
+        condition_err(&format!("attribute_exists({deep})"), &v),
+        too_deep(C, 33)
+    );
+    assert_eq!(condition_err(&format!("{} = :v", path(32)), &v), "OK");
+    assert!(condition_err(&format!("#zz.{deep} = :v"), &v).contains("attribute name: #zz"));
+    assert!(condition_err(&format!("{deep} = :zz"), &v).contains("attribute value: :zz"));
+}

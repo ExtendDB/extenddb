@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token, UpdateAction,
-    check_expression_size, check_expression_size_with, parse_condition_with_depth_limit,
-    parse_key_condition, parse_projection, parse_update_from, parse_update_sections, tokenize_for,
-    tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
-    validate_update_semantics,
+    check_expression_size, check_expression_size_with, check_path_levels,
+    first_deep_path_in_tokens, parse_condition_with_depth_limit, parse_key_condition,
+    parse_projection, parse_update_from, parse_update_sections, tokenize_for, tokenize_with_limit,
+    validate_condition_semantics, validate_no_reserved_words, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -371,7 +371,17 @@ pub fn parse_key_condition_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        let parsed = parse_key_condition(&tokens)?;
+        // A key condition has no nested attribute, so a path of too many
+        // levels is refused here, and the service gives its levels.
+        let parsed =
+            parse_key_condition(&tokens).map_err(|err| {
+                match first_deep_path_in_tokens(&tokens).map(check_path_levels) {
+                    Some(Err(message)) if err.message().contains("nested attributes") => {
+                        DynamoDbError::ValidationException(message)
+                    }
+                    _ => err,
+                }
+            })?;
         Ok((tokens, parsed))
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))?;
@@ -543,6 +553,65 @@ mod tests {
             matches!(&err, DynamoDbError::ValidationException(msg)
                 if msg.contains("Expression size has exceeded the maximum allowed size")),
             "got {err:?}"
+        );
+    }
+
+    fn too_deep(kind: &str, levels: usize) -> String {
+        format!(
+            "Invalid {kind}: The document path has too many nesting levels; \
+             nesting levels: {levels}"
+        )
+    }
+
+    fn deep_path(levels: usize) -> String {
+        (1..levels).fold("a".to_owned(), |p, i| format!("{p}.b{i}"))
+    }
+
+    #[test]
+    fn a_projection_path_of_more_than_32_levels_is_refused_after_the_overlap() {
+        let limits = LimitsConfig::default();
+        let maps = build_expression_maps(None, None);
+        let compile = |expr: &str| {
+            let paths = parse_projection_expr(expr, &limits).unwrap();
+            extenddb_core::expression::Projection::compile(&paths, &maps, true)
+                .err()
+                .map(|e| e.message().to_owned())
+        };
+        assert_eq!(compile(&deep_path(32)), None);
+        assert_eq!(
+            compile(&deep_path(33)),
+            Some(too_deep("ProjectionExpression", 33))
+        );
+        assert!(
+            compile(&format!("q, q, {}", deep_path(33)))
+                .is_some_and(|m| m.contains("Two document paths overlap"))
+        );
+    }
+
+    #[test]
+    fn a_key_condition_path_of_more_than_32_levels_is_refused_with_its_levels() {
+        let limits = LimitsConfig::default();
+        let values = HashMap::from([(":k".to_owned(), AttributeValue::S("x".to_owned()))]);
+        let maps = build_expression_maps(None, Some(&values));
+        let parse = |expr: &str| {
+            parse_key_condition_expr(expr, &maps, &limits)
+                .err()
+                .map(|e| e.message().to_owned())
+        };
+        assert_eq!(
+            parse(&format!("{} = :k", deep_path(32))),
+            Some(
+                "Invalid KeyConditionExpression: KeyConditionExpressions cannot have conditions on nested attributes"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            parse(&format!("{} = :k", deep_path(33))),
+            Some(too_deep("KeyConditionExpression", 33))
+        );
+        assert!(
+            parse(&format!("pk = :k AND {} junk", deep_path(33)))
+                .is_some_and(|m| !m.contains("nesting levels"))
         );
     }
 

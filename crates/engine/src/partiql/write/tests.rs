@@ -35,7 +35,7 @@ fn key_type_answer(key: &Value) -> Option<String> {
 
 fn overlap_answer(sql: &str) -> Option<String> {
     match extenddb_core::partiql::parse(sql).unwrap() {
-        Statement::Update(update) => check_overlapping_paths(&update).err(),
+        Statement::Update(update) => check_overlapping_paths(&update, true).err(),
         other => panic!("expected an UPDATE, got {other:?}"),
     }
 }
@@ -234,6 +234,9 @@ fn an_update_path_of_more_than_32_levels_is_refused_naming_its_levels() {
             "The document path has too many nesting levels; nesting levels: {levels}"
         ))
     };
+    let overlap = |message: Option<String>| {
+        message.is_some_and(|message| message.starts_with("Two document paths overlap"))
+    };
     assert_eq!(answer(&format!("SET {} = 1", path(32))), None);
     assert_eq!(answer(&format!("REMOVE {}", path(32))), None);
     assert_eq!(answer(&format!("SET {} = 1", path(33))), too_deep(33));
@@ -241,14 +244,69 @@ fn an_update_path_of_more_than_32_levels_is_refused_naming_its_levels() {
     // An index step is a level too.
     assert_eq!(answer(&format!("SET {}[0][1] = 1", path(31))), too_deep(33));
     assert_eq!(answer(&format!("SET {}[0] = 1", path(31))), None);
-    // The paths are taken in order: a deep path ahead of an overlap is refused
-    // for its levels, and one after it for the overlap.
+    // A path in a SET value counts, and so does one in the WHERE.
+    assert_eq!(answer(&format!("SET z = {}", path(33))), too_deep(33));
+    assert_eq!(
+        overlap_answer(&format!(
+            "UPDATE \"t\" SET z = 1 WHERE pk = 'a' AND {} = 1",
+            path(33)
+        )),
+        too_deep(33)
+    );
+    // The targets are taken in the order they are written, not SET, then
+    // set_add, then REMOVE.
+    assert_eq!(
+        answer(&format!("REMOVE {} SET z{} = 1", path(35), &path(33)[1..])),
+        too_deep(35)
+    );
+    assert_eq!(
+        answer(&format!("SET z{} = 1 REMOVE {}", &path(33)[1..], path(35))),
+        too_deep(33)
+    );
+    assert_eq!(
+        answer(&format!("REMOVE {} SET q = 1, q = 2", path(33))),
+        too_deep(33)
+    );
+    assert!(overlap(answer(&format!(
+        "REMOVE q SET q = 1 SET {} = 1",
+        path(33)
+    ))));
+    assert!(overlap(answer(&format!(
+        "SET q = 1, q = 2, {} = 1",
+        path(34)
+    ))));
     assert_eq!(
         answer(&format!("SET q = 1, {} = 1, q = 2", path(34))),
         too_deep(34)
     );
+}
+
+#[test]
+fn a_statement_short_of_parameters_gets_the_count_refusal_before_the_levels() {
+    let deep = (1..33).fold("a".to_owned(), |path, step| format!("{path}.b{step}"));
+    let sql = format!("UPDATE \"t\" SET {deep} = ? WHERE pk = 'a'");
+    let Statement::Update(update) = extenddb_core::partiql::parse(&sql).unwrap() else {
+        panic!("expected an UPDATE");
+    };
+    assert_eq!(check_overlapping_paths(&update, false), Ok(()));
+    assert!(check_overlapping_paths(&update, true).is_err());
+}
+
+#[test]
+fn a_wide_update_is_checked_without_comparing_each_prefix_again() {
+    // 2,600 paths: comparing every prefix of the list with itself made the
+    // check cubic (28 s in a debug build); each path is now compared once
+    // with the paths ahead of it. The bound leaves room for a slow debug build.
+    let targets: Vec<String> = (0..2600).map(|i| format!("x{i:04}=1")).collect();
+    let sql = format!("UPDATE \"t\" SET {} WHERE pk = 'a'", targets.join(","));
+    let Statement::Update(update) = extenddb_core::partiql::parse(&sql).unwrap() else {
+        panic!("expected an UPDATE");
+    };
+    let started = std::time::Instant::now();
+    assert_eq!(check_overlapping_paths(&update, true), Ok(()));
     assert!(
-        answer(&format!("SET q = 1, q = 2, {} = 1", path(34)))
-            .is_some_and(|message| message.starts_with("Two document paths overlap"))
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
     );
 }

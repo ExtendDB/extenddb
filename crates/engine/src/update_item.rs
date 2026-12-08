@@ -198,6 +198,18 @@ pub(crate) async fn handle_update_item_with(
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
         crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
+            .map_err(|err| {
+                // The service reads the numbers of the values ahead of the
+                // nesting of a path; the other checks of the numbers follow the
+                // table lookup here.
+                if err.message().contains("too many nesting levels") {
+                    extenddb_core::validation::number::operations::update_item_values(&input)
+                        .err()
+                        .unwrap_or(err)
+                } else {
+                    err
+                }
+            })
             .map_err(single_item_write_prefix)?
     } else {
         Vec::new()

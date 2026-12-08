@@ -375,7 +375,9 @@ pub(crate) fn check_statement(
     check_ordering_operands(stmt, params)?;
     check_written_values(stmt, source)?;
     match stmt {
-        Statement::Update(update) => write::check_overlapping_paths(update),
+        Statement::Update(update) => {
+            write::check_overlapping_paths(update, params.len() >= stmt.parameter_count())
+        }
         _ => Ok(()),
     }
 }

@@ -406,6 +406,7 @@ impl Parser {
             sets: clauses.sets,
             removes: clauses.removes,
             set_members: clauses.set_members,
+            target_order: clauses.order,
             where_clause,
             returning,
         })
