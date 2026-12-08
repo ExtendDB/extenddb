@@ -397,6 +397,30 @@ mod tests {
         }
     }
 
+    /// #1606: two control-plane rounds at once, as on two servers, both
+    /// read a due CREATING table, and only the round whose write applied
+    /// records the move.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn two_rounds_at_once_record_one_move() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("cp_twice").await;
+        let engine = &isolated.engine;
+        let seed = crate::update_item_retry::table_input("t");
+        crate::helpers::isolated_account(&isolated, seed).await;
+        // Past the default delay of 0.25 s, so the table is due.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let (first, second) = tokio::join!(
+            engine.process_control_plane_transitions(),
+            engine.process_control_plane_transitions()
+        );
+        let mut moved = first.expect("first round");
+        moved.extend(second.expect("second round"));
+        assert_eq!(moved, [("t".to_owned(), "CREATING → active")]);
+    }
+
     /// #1606: CreateTable conditions its write after the DDL on its table
     /// id. A CreateTable paused there while its table is deleted and created
     /// again leaves the row of the later table as it was.
