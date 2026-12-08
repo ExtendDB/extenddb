@@ -14,6 +14,8 @@ use crate::authz_resource;
 
 mod bulk;
 
+pub(crate) use bulk::principal_arn;
+
 /// Extract operation name from X-Amz-Target header.
 /// Accepts both `DynamoDB_20120810` and `DynamoDBStreams_20120810` wire-format prefixes.
 pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbError> {

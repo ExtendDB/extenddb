@@ -108,18 +108,7 @@ pub(crate) fn denial_is_explicit(
     resource_arn: &str,
     message: &str,
 ) -> bool {
-    let principal = match identity {
-        AuthIdentity::User {
-            account_id,
-            user_name,
-        } => format!("arn:aws:iam::{account_id}:user/{user_name}"),
-        AuthIdentity::RoleSession {
-            account_id,
-            role_name,
-            session_name,
-            ..
-        } => format!("arn:aws:iam::{account_id}:assumed-role/{role_name}/{session_name}"),
-    };
+    let principal = crate::request_helpers::principal_arn(identity);
     message == super::deny_message(&principal, action, resource_arn, true)
 }
 
