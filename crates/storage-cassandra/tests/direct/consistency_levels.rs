@@ -826,4 +826,117 @@ mod tests {
         drop(isolated);
         crate::helpers::flush_pending_drops(&session).await;
     }
+
+    /// A request that has written keeps `Internal` when a read after its
+    /// write fails as one that no replica ran, because the write can have
+    /// applied. PutItem, UpdateItem and DeleteItem, the requests BatchWriteItem
+    /// sends, read `gsi_pending` after the base row committed. A
+    /// TransactWriteItems whose ledger row is COMMITTING is committed by the
+    /// recovery worker. The hook fails the first such read of each request.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_request_that_wrote_keeps_its_error() {
+        use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction};
+        use extenddb_core::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
+        use extenddb_storage::management_store::SettingsStore as _;
+        use extenddb_storage::{DataEngine as _, TransactWriteOp};
+        use extenddb_storage_cassandra::test_hooks;
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("wrote").await;
+        let engine = &isolated.engine;
+        let account =
+            crate::helpers::isolated_gsi_account(&isolated, "Wrote", "WroteIdx", "gpk").await;
+        let session = engine.session_arc();
+        agreed(&session).await;
+        // Index updates are queued, so every write reads `gsi_pending`.
+        isolated
+            .settings()
+            .set_setting("index_propagation_delay_ms", "60000")
+            .await
+            .expect("queue the index updates");
+        let k = &account.key_info;
+        let mut maps = ExpressionMaps::default();
+        maps.values
+            .insert(":v".to_owned(), AttributeValue::S("y".to_owned()));
+        let item = |id: &str| {
+            let mut item = crate::helpers::key(id, None);
+            item.insert("gpk".to_owned(), AttributeValue::S("g".to_owned()));
+            item
+        };
+        for id in ["updated", "deleted"] {
+            engine
+                .put_item(k, item(id), false, None, &maps, None)
+                .await
+                .expect("put an item");
+        }
+        let set_v = [UpdateAction::Set {
+            path: vec![PathElement::Attribute("v".to_owned())],
+            value: Expr::Placeholder(":v".to_owned()),
+        }];
+        let transacted = item("transacted");
+        let put = [TransactWriteOp::Put {
+            key_info: k,
+            item: &transacted,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        let key = |id: &str| crate::helpers::key(id, None);
+
+        test_hooks::fail_reads_after_write(&k.account_id, 4);
+        for (operation, result) in [
+            (
+                "PutItem",
+                engine
+                    .put_item(k, item("put"), false, None, &maps, None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "UpdateItem",
+                engine
+                    .update_item(k, &key("updated"), &set_v, false, false, None, &maps, None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "DeleteItem",
+                engine
+                    .delete_item(k, &key("deleted"), false, None, &maps, None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "TransactWriteItems",
+                engine.transact_write_items(&put, None).await,
+            ),
+        ] {
+            let error = result.expect_err(operation);
+            assert!(
+                matches!(error, StorageError::Internal(_)),
+                "{operation}: {error:?}"
+            );
+        }
+        test_hooks::fail_reads_after_write(&k.account_id, 0);
+
+        let read = |id: &'static str| async move {
+            engine.get_item(k, &key(id)).await.expect("read an item")
+        };
+        assert!(read("put").await.is_some(), "PutItem did not apply");
+        assert_eq!(
+            read("updated")
+                .await
+                .and_then(|item| item.get("v").cloned()),
+            Some(AttributeValue::S("y".to_owned())),
+            "UpdateItem did not apply"
+        );
+        assert!(read("deleted").await.is_none(), "DeleteItem did not apply");
+
+        drop(isolated);
+        crate::helpers::flush_pending_drops(&session).await;
+    }
 }

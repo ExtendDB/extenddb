@@ -1034,6 +1034,28 @@ impl CassandraEngine {
         // Update ledger state to 'committing'
         self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
             .await?;
+        // The recovery worker commits a transaction whose ledger row is
+        // COMMITTING, so a read that fails from here on has not kept the
+        // request from applying.
+        self.commit_members(account_keyspace, ops, prepared_items, txn_id, txn_timestamp)
+            .await
+            .map_err(crate::cassandra_util::written)
+    }
+
+    /// The COMMIT phase after the ledger row is COMMITTING.
+    async fn commit_members(
+        &self,
+        account_keyspace: &str,
+        ops: &[TransactWriteOp<'_>],
+        prepared_items: &[Option<String>],
+        txn_id: Uuid,
+        txn_timestamp: i64,
+    ) -> Result<(), StorageError> {
+        if let Some(error) =
+            crate::test_hooks::read_after_write_error(transact_write_op_account_id(&ops[0]))
+        {
+            return Err(error);
+        }
 
         // Capture the pre-commit image of every item on a TTL-enabled table.
         // Reconciliation needs it to retire the expiration entry the item had

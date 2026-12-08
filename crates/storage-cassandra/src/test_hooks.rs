@@ -55,6 +55,10 @@
 //!   and an error on the logged batch that removes a row's index entries, so
 //!   a test can see the serial re-read settle a lost removal and a removal
 //!   whose entries stay answer that the row is removed;
+//! * a read that fails as one that no replica ran, after a write of the same
+//!   request (the `gsi_pending` read of `enqueue_async_indexes`, and the
+//!   start of a TransactWriteItems commit), so a test can see that a request
+//!   that wrote does not answer as one that applied nothing;
 //! * a fault on the lightweight transaction of `rewrite_store`, and a stop
 //!   of one row's rewrite after its first write or after its transaction, so
 //!   a test can see the serial re-read settle a lost rewrite and see where a
@@ -156,6 +160,7 @@ mod armed {
         pub(super) index_entry_batch_errors: HashMap<String, usize>,
         pub(super) forget_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) index_entry_removal_errors: HashMap<String, usize>,
+        pub(super) reads_after_write_failed: HashMap<String, usize>,
         pub(super) rewrite_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) rewrite_stops: HashMap<String, RewriteStop>,
         pub(super) before_rewrite_write: HashMap<String, Arc<Pause>>,
@@ -802,6 +807,30 @@ pub(crate) fn index_entry_batch_error(backup_arn: &str) -> Option<StorageError> 
         }
     }
     let _ = backup_arn;
+    None
+}
+
+/// Make the next `count` reads that follow a write on tables of `account_id`
+/// fail as reads that no replica ran.
+#[cfg(feature = "test-hooks")]
+pub fn fail_reads_after_write(account_id: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .reads_after_write_failed
+            .insert(account_id.to_owned(), count);
+    });
+}
+
+/// The error of a read after a write on `account_id`, if a test armed one:
+/// `Transient`, as `FromDbError::from_driver` maps a read that no replica ran.
+pub(crate) fn read_after_write_error(account_id: &str) -> Option<StorageError> {
+    #[cfg(feature = "test-hooks")]
+    if armed::with_hooks(|hooks| take_loss(&mut hooks.reads_after_write_failed, account_id)) {
+        return Some(StorageError::Transient(
+            "test hook: No nodes available in query plan!".to_owned(),
+        ));
+    }
+    let _ = account_id;
     None
 }
 

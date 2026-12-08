@@ -423,13 +423,12 @@ pub(crate) async fn enqueue_async_indexes(
                 "enqueue_async_indexes",
             )
             .await
+            .and_then(|rows| {
+                crate::test_hooks::read_after_write_error(&key_info.account_id)
+                    .map_or(Ok(rows), Err)
+            })
             // An unclaimed write commits its base row before this read.
-            // BatchWriteItem reports a `Transient` request in
-            // UnprocessedItems (`is_deferrable`) as not applied.
-            .map_err(|error| match error {
-                StorageError::Transient(text) => StorageError::Internal(text),
-                other => other,
-            })?;
+            .map_err(crate::cassandra_util::written)?;
             rows.into_iter()
                 .next()
                 .and_then(|row| row.get_by_name("last_ready_at").ok().flatten())
