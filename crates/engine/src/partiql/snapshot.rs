@@ -10,7 +10,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::TableKeyInfo;
 use extenddb_storage::error::StorageError;
 
-use crate::create_table::storage_err_to_dynamo;
+use crate::create_table::{is_missing_table, storage_err_to_dynamo};
 use crate::{AuthorizedKeyInfo, OperationContext};
 
 /// `ctx` with `authorized_key_info` as its catalog snapshot.
@@ -49,7 +49,7 @@ pub(super) async fn pinned_context(
 ) -> Result<(OperationContext, Option<TableKeyInfo>), DynamoDbError> {
     let info = match ctx.table_key_info(table).await {
         Ok(info) => Some(info),
-        Err(StorageError::TableNotFound(_)) => None,
+        Err(e) if is_missing_table(&e) => None,
         Err(e) => return Err(storage_err_to_dynamo(e)),
     };
     let mut snapshot = ctx.authorized_key_info.clone();
@@ -98,7 +98,7 @@ where
         }
         let entry = match read(table).await {
             Ok(info) => Some(info),
-            Err(StorageError::TableNotFound(_)) => None,
+            Err(e) if is_missing_table(&e) => None,
             Err(e) => return Err(storage_err_to_dynamo(e)),
         };
         snapshot.insert(table.to_owned(), entry);
@@ -126,30 +126,93 @@ mod tests {
         }
     }
 
+    /// The not-found a backend classified itself, which a statement on a
+    /// missing table gets from such a backend.
+    fn backend_not_found() -> StorageError {
+        StorageError::Service(DynamoDbError::ResourceNotFoundException(
+            "Requested resource not found".to_owned(),
+        ))
+    }
+
     #[test]
     fn each_table_is_read_once_and_a_missing_one_is_recorded() {
         let reads = RefCell::new(Vec::new());
         let mut known = AuthorizedKeyInfo::new();
         known.insert("authorized".to_owned(), Some(info("authorized")));
-        let tables = ["a", "b", "a", "missing", "authorized", "b", "missing"];
+        // "gone" is missing to a backend that answers its own not-found.
+        let tables = [
+            "a",
+            "gone",
+            "b",
+            "a",
+            "missing",
+            "authorized",
+            "b",
+            "missing",
+            "gone",
+        ];
         let snapshot = block_on(resolve_tables(&known, &tables, |table| {
             reads.borrow_mut().push(table.to_owned());
             async move {
                 match table {
                     "missing" => Err(StorageError::TableNotFound(table.to_owned())),
+                    "gone" => Err(backend_not_found()),
                     _ => Ok(info(table)),
                 }
             }
         }))
         .unwrap();
-        assert_eq!(*reads.borrow(), ["a", "b", "missing"]);
-        assert_eq!(snapshot.len(), 4);
+        assert_eq!(*reads.borrow(), ["a", "gone", "b", "missing"]);
+        assert_eq!(snapshot.len(), 5);
         assert_eq!(snapshot["a"].as_ref().unwrap().table_name, "a");
         assert_eq!(
             snapshot["authorized"].as_ref().unwrap().table_name,
             "authorized"
         );
         assert!(snapshot["missing"].is_none());
+        assert!(snapshot["gone"].is_none());
+    }
+
+    /// An `ExecuteStatement` on a table the backend answers its own not-found
+    /// for is authorized as one on a missing table: a caller the statement's
+    /// authorization refuses gets the refusal, and one it allows gets the
+    /// not-found.
+    #[test]
+    fn a_statement_on_a_table_the_backend_does_not_find_is_authorized() {
+        use crate::ItemAuthorizer;
+        use crate::partiql::PartiqlExecutor;
+        use crate::partiql::test_context::{self, Fixed};
+
+        struct NotFound;
+        impl extenddb_storage::TableKeyInfoLookup for NotFound {
+            fn lookup<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> extenddb_storage::BoxedFuture<'a, Result<TableKeyInfo, StorageError>> {
+                Box::pin(async { Err(backend_not_found()) })
+            }
+        }
+        let answer = |authorizer: Arc<dyn ItemAuthorizer>| {
+            test_context::block_on(async {
+                let mut ctx = test_context::context(Some(authorizer)).await;
+                ctx.table_key_info_lookup = Some(Arc::new(NotFound));
+                let sql = "SELECT * FROM \"gone\" WHERE pk = 'a'";
+                ctx.execute_statement(serde_json::json!({ "Statement": sql }))
+                    .await
+                    .map(|result| result.body)
+            })
+        };
+        let refused = answer(Fixed::refusing());
+        assert!(
+            matches!(refused, Err(DynamoDbError::AccessDeniedException(_))),
+            "{refused:?}"
+        );
+        let allowed = answer(Fixed::allowing());
+        assert!(
+            matches!(allowed, Err(DynamoDbError::ResourceNotFoundException(_))),
+            "{allowed:?}"
+        );
     }
 
     #[test]
