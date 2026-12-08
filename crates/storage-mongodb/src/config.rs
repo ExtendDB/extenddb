@@ -9,12 +9,13 @@ use serde::Deserialize;
 ///
 /// Deliberately does **not** derive `Serialize`: `connection_string` may carry
 /// `user:pass@` credentials, and a `Serialize` impl would let them leave the
-/// process on any serialize path. Matches the postgres backend, which derives
-/// only `Debug, Clone, Deserialize`.
-#[derive(Debug, Clone, Deserialize)]
+/// process on any serialize path. As in the postgres backend, `Debug` is
+/// written by hand so that it hides the connection string.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MongoStorageConfig {
     /// `MongoDB` connection string (mongodb://...)
+    #[serde(deserialize_with = "extenddb_storage::config::redact::secret_string::string")]
     pub connection_string: String,
     /// Maximum concurrent connections for data operations
     #[serde(
@@ -44,6 +45,18 @@ pub struct MongoStorageConfig {
     /// does not support snapshot reads.
     #[serde(default = "default_transaction_read_concern")]
     pub transaction_read_concern: String,
+}
+
+/// The connection string may carry `user:pass@`, so it is not printed.
+impl std::fmt::Debug for MongoStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongoStorageConfig")
+            .field("connection_string", &"<redacted>")
+            .field("max_connections", &self.max_connections)
+            .field("max_catalog_connections", &self.max_catalog_connections)
+            .field("transaction_read_concern", &self.transaction_read_concern)
+            .finish()
+    }
 }
 
 fn default_transaction_read_concern() -> String {
