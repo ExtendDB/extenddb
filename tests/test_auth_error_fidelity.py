@@ -266,6 +266,25 @@ _SIG = "Signature=" + "0" * 64
 # The same key with a scope date of the send day, filled in by the test.
 _CRED_TODAY = "Credential=AKIAIOSFODNN7EXAMPLE/{today}/us-east-1/dynamodb/aws4_request"
 
+# A valid body for each of the nine item operations, which read the parts of
+# the Authorization header by position, on a table that does not exist.
+_X = {"pk": {"S": "x"}}
+_ITEM_BODIES = {
+    "PutItem": {"TableName": "no-such-table", "Item": _X},
+    "GetItem": {"TableName": "no-such-table", "Key": _X},
+    "DeleteItem": {"TableName": "no-such-table", "Key": _X},
+    "UpdateItem": {"TableName": "no-such-table", "Key": _X},
+    "Query": {
+        "TableName": "no-such-table",
+        "KeyConditionExpression": "pk = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}},
+    },
+    "Scan": {"TableName": "no-such-table"},
+    "BatchGetItem": {"RequestItems": {"no-such-table": {"Keys": [_X]}}},
+    "TransactGetItems": {"TransactItems": [{"Get": {"TableName": "no-such-table", "Key": _X}}]},
+    "TransactWriteItems": {"TransactItems": [{"Put": {"TableName": "no-such-table", "Item": _X}}]},
+}
+
 
 class TestRequestChecks:
     """Checks on the signed request other than the signature itself.
@@ -314,15 +333,37 @@ class TestRequestChecks:
             verify=self.endpoint_url is None,
         )
 
-    @pytest.mark.parametrize("lead", [",", ",,", " ,"], ids=["comma", "two-commas", "space-and-comma"])
-    def test_item_operation_parts_after_commas_authenticate(self, lead):
-        # Measured against the service on 2026-12-07 on the nine item
-        # operations that read the parts by position: commas before the first
-        # part are skipped, so the request authenticates and the missing table
-        # answers. A space after the commas is refused (the
+    @pytest.mark.parametrize(
+        "operation,lead",
+        [
+            pytest.param("PutItem", ",", id="comma"),
+            pytest.param("PutItem", ",,", id="two-commas"),
+            pytest.param("PutItem", " ,", id="space-and-comma"),
+            pytest.param("PutItem", ", ,", id="space-part"),
+            pytest.param("PutItem", ",  ,", id="two-spaces-part"),
+            pytest.param("PutItem", ", , ,", id="two-space-parts"),
+            pytest.param("PutItem", " , ,", id="space-and-space-part"),
+            pytest.param("PutItem", ",\t,", id="tab-part"),
+            pytest.param("PutItem", ", ,,", id="space-part-and-empty-part"),
+            *[
+                pytest.param(operation, ", ,", id=f"space-part-{operation}")
+                for operation in _ITEM_BODIES
+                if operation != "PutItem"
+            ],
+        ],
+    )
+    def test_item_operation_parts_after_commas_authenticate(self, operation, lead):
+        # Measured against the service on 2026-12-07 (the first three rows, on
+        # the nine item operations that read the parts by position) and on
+        # 2026-12-08 (the `, ,` rows, on the nine item operations, and the
+        # other five forms, each on four item operations that the record does
+        # not name): the leading parts that are empty or hold only whitespace
+        # are skipped, so the request authenticates and the missing table
+        # answers. A space after a single leading comma is refused (the
         # item-comma-and-space row of test_authorization_part_without_equal_sign).
-        body = {"TableName": "no-such-table", "Item": {"pk": {"S": "x"}}}
-        resp = self._post(body, headers={"X-Amz-Target": "DynamoDB_20120810.PutItem"}, lead=lead)
+        resp = self._post(
+            _ITEM_BODIES[operation], headers={"X-Amz-Target": f"DynamoDB_20120810.{operation}"}, lead=lead
+        )
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("#ResourceNotFoundException"), resp.text
         assert resp.json()["message"] == "Requested resource not found", resp.text
@@ -533,10 +574,10 @@ class TestRequestChecks:
         # The text answers only when a parameter is missing and a part with no
         # '=' is the last of the three or starts with a parameter name, except
         # Credential after the credential. A part after the signature is part
-        # of the signature, and commas before the first part are skipped
-        # unless a space follows them. With a body that is not a valid request,
-        # DynamoDB reads the parts by key (measured 2026-12-03), which ExtendDB
-        # does not do.
+        # of the signature. The leading parts that are empty or hold only
+        # whitespace are skipped, and a space after a single leading comma is
+        # refused. With a body that is not a valid request, DynamoDB reads the
+        # parts by key (measured 2026-12-03), which ExtendDB does not do.
         header = f"AWS4-HMAC-SHA256 {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
         u = urlparse(self.url)
         headers = [

@@ -70,14 +70,20 @@ pub fn parse_authorization(
         ))
     };
     if by_position {
-        // Measured 2026-12-02, 2026-12-03 and 2026-12-07 on the item
-        // operations: DynamoDB skips the commas before the first part unless a
-        // space follows them. It refuses a part with no '=' only when a
+        // Measured 2026-12-02, 2026-12-03, 2026-12-07 and 2026-12-08 on the
+        // item operations: DynamoDB skips the leading parts that are empty or
+        // hold only whitespace, and refuses `, Credential=...`, where a space
+        // follows the one leading comma. This parse refuses a space after the
+        // last leading comma in every form, of which only the one-comma form
+        // was measured. DynamoDB refuses a part with no '=' only when a
         // parameter is missing and the part is the last of the three or starts
         // with a parameter name, except `Credential` after the credential. The
-        // third part is the rest of the value, so a part after the signature
-        // is part of the signature.
-        let skipped = rest.trim_start().trim_start_matches(',');
+        // third part is the rest of the value, so a part after the signature is
+        // part of the signature.
+        let mut skipped = rest;
+        while let Some(after) = skipped.trim_start().strip_prefix(',') {
+            skipped = after;
+        }
         let rest = if skipped.starts_with(' ') {
             rest
         } else {
@@ -184,9 +190,11 @@ mod tests {
     }
 
     /// The hashes are DynamoDB's answers of 2026-11-20 (scope date 20261120),
-    /// 2026-12-02 (scope date 20261202) and 2026-12-07. `true` marks an item
-    /// operation, whose parts DynamoDB reads by position. Where no part lacks
-    /// '=', or where the parse goes on, ExtendDB's texts answer.
+    /// 2026-12-02 (scope date 20261202) and 2026-12-07. The rows whose leading
+    /// parts are empty or hold only whitespace were measured on 2026-12-07 and
+    /// 2026-12-08. `true` marks an item operation, whose parts DynamoDB reads
+    /// by position. Where no part lacks '=', or where the parse goes on,
+    /// ExtendDB's texts answer.
     #[test]
     fn part_without_equal_sign() {
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261120/us-east-1/dynamodb/aws4_request";
@@ -278,6 +286,12 @@ mod tests {
             (format!(",{cred2}, {sh}, {sig}"), true, None),
             (format!(",,{cred2}, {sh}, {sig}"), true, None),
             (format!(" ,{cred2}, {sh}, {sig}"), true, None),
+            (format!(", ,{cred2}, {sh}, {sig}"), true, None),
+            (format!(",  ,{cred2}, {sh}, {sig}"), true, None),
+            (format!(", , ,{cred2}, {sh}, {sig}"), true, None),
+            (format!(" , ,{cred2}, {sh}, {sig}"), true, None),
+            (format!(",\t,{cred2}, {sh}, {sig}"), true, None),
+            (format!(", ,,{cred2}, {sh}, {sig}"), true, None),
             (
                 format!(", {cred2}, {sh}, {sig}"),
                 true,
