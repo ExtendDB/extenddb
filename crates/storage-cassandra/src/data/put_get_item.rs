@@ -809,15 +809,13 @@ impl CassandraEngine {
             // PK-only table
             let query = format!("SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
 
-            let result = self
-                .session
-                .run(
-                    Stmt::Read,
-                    &query,
-                    cdrs_tokio::query_values!(pk_text.as_ref() as &str),
-                )
-                .await
-                .map_err(|e| StorageError::Internal(format!("Get item: {e}")))?;
+            let result = super::run(
+                &self.session,
+                &query,
+                Stmt::Read,
+                cdrs_tokio::query_values!(pk_text.as_ref() as &str),
+            )
+            .await?;
 
             let body = result
                 .response_body()

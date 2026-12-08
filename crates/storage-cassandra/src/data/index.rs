@@ -422,7 +422,14 @@ pub(crate) async fn enqueue_async_indexes(
                 query_values!(worker_partition),
                 "enqueue_async_indexes",
             )
-            .await?;
+            .await
+            // An unclaimed write commits its base row before this read.
+            // BatchWriteItem reports a `Transient` request in
+            // UnprocessedItems (`is_deferrable`) as not applied.
+            .map_err(|error| match error {
+                StorageError::Transient(text) => StorageError::Internal(text),
+                other => other,
+            })?;
             rows.into_iter()
                 .next()
                 .and_then(|row| row.get_by_name("last_ready_at").ok().flatten())

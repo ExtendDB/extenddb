@@ -612,4 +612,169 @@ mod tests {
         drop(isolated);
         crate::helpers::flush_pending_drops(&session).await;
     }
+
+    /// A request whose first read no replica can run fails with an error that
+    /// the client can retry (#593): `Transient`, which the engine answers with
+    /// 503, and 503 from the credential lookup. The test gives the account
+    /// keyspace, and then the catalog, the replication of
+    /// [`TestKeyspace::under_replicated`]. Both are on a prefix of their own,
+    /// so the GSI workers of other tests do not read them.
+    /// TransactWriteItems writes its ledger row first, with a lightweight
+    /// transaction, and an Unavailable error does not tell whether a Paxos
+    /// round committed, so that error stays `Internal`.
+    #[tokio::test]
+    async fn a_request_that_no_replica_can_read_can_be_retried() {
+        use extenddb_auth::CredentialStore as _;
+        use extenddb_core::error::DynamoDbError;
+        use extenddb_core::expression::{
+            Expr, ExpressionMaps, KeyCondition, PathElement, UpdateAction,
+        };
+        use extenddb_core::types::{
+            AttributeDefinition, AttributeValue, CreateTableInput, KeySchemaElement, KeyType,
+            ReturnValuesOnConditionCheckFailure, ScalarAttributeType,
+        };
+        use extenddb_storage::{DataEngine as _, TransactWriteOp};
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("unavailable").await;
+        let engine = &isolated.engine;
+        let account = crate::helpers::isolated_account(
+            &isolated,
+            CreateTableInput {
+                table_name: "Unavailable".to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "id".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "id".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                ..CreateTableInput::default()
+            },
+        )
+        .await;
+        let session = engine.session_arc();
+        let replicas = no_quorum_replicas(&session).await;
+        let without_quorum = |keyspace: String| {
+            let session = Arc::clone(&session);
+            async move {
+                cassandra_util::ddl::<StorageError>(
+                    &session,
+                    &format!(
+                        "ALTER KEYSPACE {keyspace} WITH replication = {}",
+                        replication(replicas)
+                    ),
+                    "raise the replication",
+                )
+                .await
+                .expect("raise the replication");
+            }
+        };
+        without_quorum(account.keyspace.clone()).await;
+
+        let key = crate::helpers::key("a", None);
+        let mut maps = ExpressionMaps::default();
+        maps.values
+            .insert(":v".to_owned(), AttributeValue::S("y".to_owned()));
+        let item = {
+            let mut item = key.clone();
+            item.insert("v".to_owned(), AttributeValue::S("z".to_owned()));
+            item
+        };
+        let set_v = [UpdateAction::Set {
+            path: vec![PathElement::Attribute("v".to_owned())],
+            value: Expr::Placeholder(":v".to_owned()),
+        }];
+        let partition = KeyCondition {
+            pk_path: vec![PathElement::Attribute("id".to_owned())],
+            pk_value: Expr::Placeholder(":v".to_owned()),
+            sk_condition: None,
+            extra_pk_conditions: vec![],
+            extra_sk_conditions: vec![],
+        };
+        let put = [TransactWriteOp::Put {
+            key_info: &account.key_info,
+            item: &item,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        let k = &account.key_info;
+        for (operation, result, class) in [
+            (
+                "GetItem",
+                engine.get_item(k, &key).await.map(drop),
+                "Transient",
+            ),
+            (
+                "PutItem",
+                engine
+                    .put_item(k, item.clone(), false, None, &maps, None)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "UpdateItem",
+                engine
+                    .update_item(k, &key, &set_v, false, false, None, &maps, None)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "DeleteItem",
+                engine
+                    .delete_item(k, &key, false, None, &maps, None)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "Query",
+                engine
+                    .query(k, &partition, &maps, true, None, None, None)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "TransactWriteItems",
+                engine.transact_write_items(&put, None).await,
+                "Internal",
+            ),
+        ] {
+            let error = result.expect_err(operation);
+            let found = match &error {
+                StorageError::Transient(_) => "Transient",
+                StorageError::Internal(_) => "Internal",
+                _ => "another class",
+            };
+            assert_eq!(found, class, "{operation}: {error:?}");
+        }
+
+        without_quorum(engine.catalog_keyspace()).await;
+        let credentials = extenddb_storage_cassandra::CassandraCredentialStore::new(
+            engine.session_arc(),
+            isolated.config.keyspace_prefix.clone(),
+            None,
+        );
+        for (lookup, access_key_id) in [
+            ("long-term key", "AKIAEXTENDDBUNAVAIL1"),
+            ("session key", "ASIAEXTENDDBUNAVAIL1"),
+        ] {
+            let error = credentials.lookup_credential(access_key_id).await.err();
+            assert!(
+                matches!(error, Some(DynamoDbError::ServiceUnavailable(_))),
+                "{lookup}: {error:?}"
+            );
+        }
+
+        drop(isolated);
+        crate::helpers::flush_pending_drops(&session).await;
+    }
 }
