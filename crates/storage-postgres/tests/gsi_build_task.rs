@@ -322,6 +322,20 @@ async fn ownership_locks(s: &Scratch) -> i64 {
     .expect("count the advisory locks")
 }
 
+/// Poll `ownership_locks` until it is 0, for at most `tries` polls `step`
+/// apart, and return the last count seen.
+async fn wait_ownership_released(s: &Scratch, tries: u32, step: Duration) -> i64 {
+    let mut held = ownership_locks(s).await;
+    for _ in 0..tries {
+        if held == 0 {
+            break;
+        }
+        tokio::time::sleep(step).await;
+        held = ownership_locks(s).await;
+    }
+    held
+}
+
 async fn wait_queue_empty(db: &PgPool) {
     for _ in 0..500 {
         let n: i64 = sqlx::query_scalar("SELECT count(*) FROM gsi_pending")
@@ -534,16 +548,9 @@ async fn a_build_that_fails_for_a_passing_reason_stays_creating() {
     hold_gsi_backfill_for_tests(&table_id, None);
 
     // The barrier's six attempts take about 20 s.
-    let mut held = ownership_locks(&s).await;
-    for _ in 0..80 {
-        if held == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        held = ownership_locks(&s).await;
-    }
     assert_eq!(
-        held, 0,
+        wait_ownership_released(&s, 80, Duration::from_millis(500)).await,
+        0,
         "the build kept its ownership lock after a transient failure"
     );
     assert_eq!(
@@ -606,5 +613,88 @@ async fn the_recovery_sweep_leaves_a_running_build_alone() {
         Some("ACTIVE")
     );
     assert_index_matches_base(&s.db, &table_id, &index_id).await;
+    s.cleanup().await;
+}
+
+/// A Delete of the index while its build is held partway answers and takes the
+/// index's catalog row and data table away at once. Once released, the build
+/// stops, releases its ownership lock and does not bring the index back. A
+/// Create of the same name then builds a new index that holds every base item
+/// once.
+#[tokio::test]
+async fn deleting_the_index_during_its_build_drops_it_and_a_new_create_builds_it() {
+    let test = "deleting_the_index_during_its_build_drops_it_and_a_new_create_builds_it";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let s = scratch().await;
+    let key_info = create_table(&s, TABLE, false).await;
+    load_items(&s, &key_info, ITEMS).await;
+    let table_id = table_id(&s.db, TABLE).await;
+
+    hold_gsi_backfill_for_tests(&table_id, Some(1));
+    let response = s
+        .engine
+        .update_table(ACCOUNT, add_gidx(TABLE))
+        .await
+        .expect("add the GSI");
+    assert_eq!(gidx_status(&response).as_deref(), Some("CREATING"));
+    let (index_id, _) = gidx_row(&s.db, TABLE).await.expect("the gidx row");
+    let written = wait_index_rows_at_least(&s.db, &index_id, 256).await;
+    assert!(
+        (256..i64::from(ITEMS)).contains(&written),
+        "the build is held after its first page of 256: {written} rows"
+    );
+
+    let delete: UpdateTableInput = serde_json::from_value(serde_json::json!({
+        "TableName": TABLE,
+        "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "gidx"}}],
+    }))
+    .expect("build the UpdateTable input");
+    s.engine
+        .update_table(ACCOUNT, delete)
+        .await
+        .expect("delete the GSI during its build");
+    assert_eq!(
+        gidx_row(&s.db, TABLE).await,
+        None,
+        "the Delete removed the row"
+    );
+    assert_eq!(gidx_status(&describe(&s, TABLE).await), None);
+    assert!(
+        !relation_exists(&s.db, &index_id).await,
+        "the Delete dropped the index's data table"
+    );
+
+    hold_gsi_backfill_for_tests(&table_id, None);
+    assert_eq!(
+        wait_ownership_released(&s, 600, Duration::from_millis(50)).await,
+        0,
+        "the stopped build released its ownership lock"
+    );
+    assert!(
+        !relation_exists(&s.db, &index_id).await,
+        "the build did not bring the data table back"
+    );
+    assert_eq!(
+        gidx_row(&s.db, TABLE).await,
+        None,
+        "the build did not bring the index back"
+    );
+
+    let response = s
+        .engine
+        .update_table(ACCOUNT, add_gidx(TABLE))
+        .await
+        .expect("add the GSI again");
+    assert_eq!(gidx_status(&response).as_deref(), Some("CREATING"));
+    assert_eq!(
+        wait_status(&s.db, TABLE, Some("ACTIVE")).await.as_deref(),
+        Some("ACTIVE")
+    );
+    let (new_id, _) = gidx_row(&s.db, TABLE).await.expect("the new gidx row");
+    assert_ne!(new_id, index_id, "the second Create made a new index");
+    assert_index_matches_base(&s.db, &table_id, &new_id).await;
+    assert_eq!(index_row_count(&s.db, &new_id).await, i64::from(ITEMS));
     s.cleanup().await;
 }
