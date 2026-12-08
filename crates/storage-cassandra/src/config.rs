@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer};
 /// deserializer as strings, so the numeric fields accept their string form and
 /// `contact_points` accepts one comma-delimited string (issue #539).
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CassandraStorageConfig {
     /// Cassandra contact points (host:port)

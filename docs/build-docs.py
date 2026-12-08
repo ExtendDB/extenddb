@@ -91,6 +91,8 @@ DOCUMENTS = [
      "docs/manuals/14-backup-and-restore.md"),
     (20, "webassembly", "Experimental: WebAssembly Build", "reference",
      "docs/webassembly.md"),
+    (21, "configuration", "Configuration", "reference",
+     "docs/configuration.md"),
 ]
 
 
