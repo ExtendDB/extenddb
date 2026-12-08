@@ -244,9 +244,12 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
 }
 
 /// Position for AT_SEQUENCE_NUMBER `raw`. On a closed shard (`ending` is
-/// `Some`) the number is capped at the shard's last record; a write that raced
-/// the close can hold a record past the stored ending, so the cap is the latest
-/// stored number.
+/// `Some`) the number is capped at the shard's last record. MongoDB closes a
+/// shard without a transaction, so a write that raced the close can hold a
+/// record past the stored ending, and the cap is the latest stored number. On
+/// the other backends that number is at or below the ending. The number is
+/// parsed before the storage read, so a malformed number is refused as on an
+/// open shard.
 pub(crate) async fn resolve_at_sequence(
     storage: &dyn extenddb_storage::StreamEngine,
     shard_id: &str,
@@ -254,6 +257,7 @@ pub(crate) async fn resolve_at_sequence(
     width: usize,
     ending: Option<String>,
 ) -> Result<String, DynamoDbError> {
+    iterator_params::parse_sequence_number(raw)?;
     let last = match ending {
         Some(_) => storage
             .latest_sequence_number(shard_id)
