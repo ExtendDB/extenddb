@@ -318,6 +318,8 @@ curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
 {"components":{},"status":"healthy"}
 ```
 
+That is the body of a PostgreSQL build. A SQLite build has a default backup store, `backups/` beside its database file, and its body names that store: `{"components":{"backup_store":{"kind":"filesystem","status":"healthy"}},"status":"healthy"}`.
+
 For the development image the endpoint is `http://127.0.0.1:18080/health` with no certificate, and the body names its backup store: `{"components":{"backup_store":{"kind":"filesystem","status":"healthy"}},"status":"healthy"}`.
 
 ## Delete the tables

@@ -70,8 +70,10 @@ sudo yum install -y --releasever=7 \
     --disablerepo="*" --enablerepo="pgdg15" \
     postgresql15-server postgresql15
 /usr/pgsql-15/bin/initdb -D ~/pgdata --auth=trust --no-locale --encoding=UTF8
-/usr/pgsql-15/bin/pg_ctl -D ~/pgdata -l ~/pgdata/server.log start
+/usr/pgsql-15/bin/pg_ctl -D ~/pgdata -l ~/pgdata/server.log -o "-k /tmp" start
 ```
+
+`-o "-k /tmp"` puts the server's socket in `/tmp`. The default socket directory, `/run/postgresql`, belongs to the `postgres` user, so a server run as your own user stops there on a `Permission denied` lock file.
 
 **macOS (Homebrew)**
 
@@ -93,7 +95,7 @@ pg_isready
 /var/run/postgresql:5432 - accepting connections
 ```
 
-On macOS the socket directory shown is `/tmp`.
+On macOS the socket directory shown is `/tmp`. For the Amazon Linux 2 setup, run `/usr/pgsql-15/bin/pg_isready -h /tmp`.
 
 Vector indexes need the pgvector extension on the data database. `init` tries to create it and prints a notice when it is not installed; the server runs without it and refuses vector indexes until it is present.
 
@@ -480,6 +482,8 @@ curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
 {"components":{},"status":"healthy"}
 ```
 
+That is the body of a PostgreSQL build. A SQLite build has a default backup store, `backups/` beside its database file, and its body names that store: `{"components":{"backup_store":{"kind":"filesystem","status":"healthy"}},"status":"healthy"}`.
+
 Every DynamoDB request must be signed with an access key, so create an IAM user in the default account and give it a policy and a key. `extenddb manage` reads the server endpoint from `extenddb.toml` in the current directory; `--endpoint host:port` overrides it. Use the admin password that `init` printed. Put it in `EXTENDDB_PASSWORD`: `--password` works too, but the command then warns that the password is visible in process listings and shell history. The account ID is the `account_id` that `list-accounts` prints:
 
 ```bash
@@ -593,7 +597,7 @@ docker exec extenddb-cassandra cqlsh -u cassandra -p cassandra \
 | `password authentication failed for user "postgres"` or `Peer authentication failed for user "postgres"` | Give the `postgres` role a password and pass it in `EXTENDDB_PG_PASSWORD` ([Initialize on PostgreSQL](#initialize-on-postgresql)) |
 | `Ident authentication failed for user "postgres"` | The same, and switch the `host` lines of `pg_hba.conf` from `ident` to `scram-sha-256` as [Initialize on PostgreSQL](#initialize-on-postgresql) shows |
 | `Database '<name>' already exists` from `init` | `./target/release/extenddb destroy --config extenddb.toml --yes`, with the same `--pg-user` as `init`, then `init` again |
-| `destroy` hangs after a hard kill of the server | Stop the leftover `postgres` backends the killed server held (`ps -eo pid,command \| grep postgres`), then run `destroy` again |
+| `destroy` exits 1 after about 5 s with `database "extenddb" is being accessed by other users` | A server or another client still has a session on the database. Stop the server (`./target/release/extenddb stop --config extenddb.toml`) and close the other sessions, then run `destroy` again |
 | `UnrecognizedClientException` from the AWS CLI | The access key ID is unknown or inactive: check the ID `create-access-key` returned |
 | `InvalidSignatureException` from the AWS CLI | The secret does not match the access key ID, or the client signs for another region than the server's `[server] region` |
 | `AccessDeniedException` | The user's policy does not allow the operation |
