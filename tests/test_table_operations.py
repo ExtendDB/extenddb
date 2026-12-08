@@ -197,8 +197,9 @@ class TestDeleteTable:
         test sharing the server can arrange without affecting other tests.
         MongoDB holds a table DELETING only during a DeleteTable, or after one
         that stopped part-way. Cassandra holds one only while the restore
-        reconciler removes a failed restore target. The test does not apply
-        to either.
+        reconciler removes a failed restore target, or while a control-plane
+        round removes a CREATING table whose tables were not created. The
+        test does not apply to either.
         """
         create_and_cleanup_table(unique_table_name)
         if _is_real_dynamodb():

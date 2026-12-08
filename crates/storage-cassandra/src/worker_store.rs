@@ -49,7 +49,8 @@ impl CassandraEngine {
         // CREATING → ACTIVE
         // Note: Cassandra requires ALLOW FILTERING for non-key columns in WHERE clause
         let query = format!(
-            "SELECT account_id, table_name, table_id FROM {catalog_keyspace}.tables \
+            "SELECT account_id, table_name, table_id, toUnixTimestamp(created_at) AS created_ms \
+             FROM {catalog_keyspace}.tables \
              WHERE table_status = 'CREATING' AND status_transition_at <= toTimestamp(now()) \
              ALLOW FILTERING"
         );
@@ -92,11 +93,32 @@ impl CassandraEngine {
                 .get_r_by_name("table_id")
                 .map_err(|e| StorageError::Internal(format!("Failed to parse table_id: {e}")))?;
 
+            let created_ms: i64 = row.get_by_name("created_ms").ok().flatten().unwrap_or(0);
+            let age = std::time::Duration::from_millis(
+                u64::try_from(chrono::Utc::now().timestamp_millis() - created_ms).unwrap_or(0),
+            );
+
+            // A row without all its tables (#650) goes to DELETING, and the
+            // pass below removes it, once it is UNLOCKED_DDL_TIMEOUT old per
+            // CREATE TABLE of its CreateTable plus one, as it may run that long.
+            let (created, indexes) = self.tables_created(&account_id, &table_id).await?;
+            let bound = crate::migrations::UNLOCKED_DDL_TIMEOUT
+                .saturating_mul(u32::try_from(indexes + 2).unwrap_or(u32::MAX));
+            let (set, transition) = if created {
+                (ACTIVATE, "CREATING → active")
+            } else if age < bound {
+                continue;
+            } else {
+                (
+                    "table_status = 'DELETING', status_transition_at = toTimestamp(now())",
+                    "CREATING → deleting (tables not created)",
+                )
+            };
             if self
-                .update_creating_row(&account_id, &table_name, &table_id, ACTIVATE, Vec::new())
+                .update_creating_row(&account_id, &table_name, &table_id, set, Vec::new())
                 .await?
             {
-                transitions.push((table_name, "CREATING → active"));
+                transitions.push((table_name, transition));
             }
         }
 

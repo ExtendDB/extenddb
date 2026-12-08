@@ -373,4 +373,130 @@ mod tests {
             (later.table_id, TableStatus::Active)
         );
     }
+
+    /// #650: CreateTable inserts its row before it creates the data table
+    /// and then the index table, so a CreateTable that fails or stops in
+    /// between leaves a CREATING row without them. Each case drops, after
+    /// CreateTable, the tables such a CreateTable did not create, and dates
+    /// the row's creation back. A control-plane round removes the row and
+    /// the tables it has once the row is 60 s old per CREATE TABLE its
+    /// CreateTable sends plus 60 s, so the table never becomes ACTIVE and its
+    /// name can be created again. A younger row stays CREATING: its
+    /// CreateTable may still be creating its tables.
+    #[tokio::test]
+    async fn a_round_removes_a_creating_table_whose_tables_were_not_created() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use crate::index_delay_reads::{GSI, table_input};
+        use extenddb_core::types::{DescribeTableInput, TableStatus};
+        use extenddb_storage::TableEngine;
+        use extenddb_storage::error::StorageError;
+
+        // The case, whether it has a GSI (2 CREATE TABLE statements, else
+        // 1), whether its data table is dropped (its index table always is),
+        // its row's age in seconds, and whether the round removes it.
+        let cases = [
+            ("no_data_table", true, true, 181, true),
+            ("no_index_table", true, false, 181, true),
+            ("within_bound", true, false, 121, false),
+            ("no_gsi", false, true, 121, true),
+            ("no_gsi_within_bound", false, true, 61, false),
+        ];
+        let isolated = crate::helpers::isolated_engine("cp_650").await;
+        let engine = &isolated.engine;
+        let account =
+            crate::helpers::isolated_account(&isolated, table_input("seed", false, false)).await;
+        let account_id = account.key_info.account_id.as_str();
+        let mut created_tables = Vec::new();
+        for (name, gsi, drop_data_table, age, removed) in cases {
+            let created = engine
+                .create_table(account_id, table_input(name, gsi, false))
+                .await
+                .expect("CreateTable");
+            let mut tables = vec![format!("items_{}", created.table_id.replace('-', "_"))];
+            if gsi {
+                let index = engine
+                    .index_info_by_table_id(&created.table_id, GSI)
+                    .await
+                    .expect("the GSI");
+                tables.push(extenddb_storage_cassandra::data::ddl::index_table_name(
+                    &index.index_id,
+                ));
+            }
+            for table in &tables[usize::from(!drop_data_table)..] {
+                engine
+                    .session()
+                    .query(format!(
+                        "DROP TABLE {}.{table}",
+                        engine.account_keyspace(account_id)
+                    ))
+                    .await
+                    .expect("DROP TABLE");
+            }
+            crate::backup_engine::apply(
+                engine,
+                &format!(
+                    "UPDATE {}.tables SET created_at = ? \
+                     WHERE account_id = ? AND table_name = ? IF table_id = ?",
+                    engine.catalog_keyspace()
+                ),
+                cdrs_tokio::query_values!(
+                    chrono::Utc::now().timestamp_millis() - age * 1000,
+                    account_id,
+                    name,
+                    created.table_id.as_str()
+                ),
+            )
+            .await;
+            created_tables.push((name, gsi, removed, tables));
+        }
+        // Past the default delay of 0.25 s, so the rows are due.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+        let mut moved = engine
+            .process_control_plane_transitions()
+            .await
+            .expect("round");
+        moved.sort_unstable();
+        let mut expected = vec![("seed".to_owned(), "CREATING → active")];
+        for &(name, ..) in cases.iter().filter(|&&(.., removed)| removed) {
+            expected.push((name.to_owned(), "CREATING → deleting (tables not created)"));
+            expected.push((name.to_owned(), "DELETING → deleted"));
+        }
+        expected.sort_unstable();
+        assert_eq!(moved, expected);
+        for (name, gsi, removed, tables) in &created_tables {
+            let described = engine
+                .describe_table(
+                    account_id,
+                    DescribeTableInput {
+                        table_name: (*name).to_owned(),
+                    },
+                )
+                .await;
+            if !removed {
+                let status = described.map(|d| d.table_status);
+                assert!(
+                    matches!(status, Ok(TableStatus::Creating)),
+                    "{name}: {status:?}"
+                );
+                continue;
+            }
+            assert!(
+                matches!(described, Err(StorageError::TableNotFound(_))),
+                "{name}: {described:?}"
+            );
+            for table in tables {
+                assert!(
+                    !crate::backup_engine::data_table_exists(engine, account_id, table).await,
+                    "{name}: {table} is left"
+                );
+            }
+            engine
+                .create_table(account_id, table_input(name, *gsi, false))
+                .await
+                .expect("CreateTable of the name again");
+        }
+    }
 }
