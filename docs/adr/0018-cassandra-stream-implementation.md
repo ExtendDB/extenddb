@@ -168,7 +168,15 @@ fn generate_sequence_number(clock: &mut HybridClock) -> String {
 - **No coordination:** Each node maintains independent in-memory state
 - **Future-ready:** HLC pattern supports PITR and replication use cases
 
-Update (#660): a write takes its number before the batch that stores its record, so a write with a higher number can store first. Each server keeps, per shard, the numbers it took whose batches have not returned. GetRecords on that server returns no record at or above the lowest of them. When the shard has none, it returns no record at or above a number taken when the call starts. A later call returns those records in sequence order. The state is in memory and per server, like the clock itself, so it covers the server's own writes and not another server's.
+Update (#660): a write takes its number before the batch that stores its record, so a write with a higher number can store first. Each server keeps, per shard, the numbers it took whose batches have not returned. GetRecords on that server returns no record at or above the lowest of them. When the shard has none, it returns no record at or above the number the clock would give next, which it reads without moving the clock. A later call returns those records in sequence order. The state is in memory and per server, like the clock itself, so it covers the server's own writes and not another server's.
+
+The batch of a request write runs in a task that owns the number, so a client that disconnects during the batch does not release it. The TTL sweep saves the number of a REMOVE record in its queue row, and a later attempt stores the record at that number. After an attempt stops, the server keeps that number held until an attempt stores the record or aborts the work, for 1,800 s at most (twice the sweep lease).
+
+Limits:
+
+- A batch that Cassandra applies from its batchlog after the write saw a timeout can store a record below a reader that has passed its number.
+- A server whose clock leads another server's holds that server's readers back by the skew.
+- A LATEST iterator, or an AT_TIMESTAMP iterator past the newest record, starts after the newest stored record, so it does not return a record held below that point (#1686).
 
 ### Shard Assignment
 

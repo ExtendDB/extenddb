@@ -4,8 +4,9 @@
 //! Stream utilities: Hybrid Logical Clock sequence number generation and
 //! stream record batch statement construction.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -31,8 +32,9 @@ pub struct HybridClock {
     logical_counter: u32,
     node_id: u16,
     /// By shard, the numbers taken for stream records that are not stored
-    /// yet ([`take_sequence`]).
-    unstored: HashMap<String, BTreeSet<String>>,
+    /// yet ([`take_sequence`]). A number with a time stays after the value
+    /// that took it is dropped, until that time ([`keep_sequence`]).
+    unstored: HashMap<String, BTreeMap<String, Option<Instant>>>,
 }
 
 impl HybridClock {
@@ -123,6 +125,20 @@ impl HybridClock {
         );
         (seq, now_ms)
     }
+
+    /// The number [`generate`](Self::generate) would return now, read without
+    /// moving the clock. It is above every number taken so far.
+    fn peek(&self) -> String {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (ms, counter) = if now_ms > self.last_timestamp_ms {
+            (now_ms, 0)
+        } else if self.logical_counter < 999_999 {
+            (self.last_timestamp_ms, self.logical_counter + 1)
+        } else {
+            (self.last_timestamp_ms + 1, 0)
+        };
+        format!("{ms:013}{counter:06}{:04}", self.node_id)
+    }
 }
 
 /// Thread-safe `HybridClock` handle.
@@ -138,7 +154,7 @@ pub fn new_shared_hlc(instance_id: &str) -> SharedHlc {
 /// A sequence number taken for a stream record of one shard that is not
 /// stored yet. Until it is dropped, [`read_limit`] keeps `get_stream_records`
 /// below it on that shard. A write keeps it until the batch that stores the
-/// record returns.
+/// record returns, in the task of [`run_record_batches`].
 #[must_use]
 pub struct UnstoredSequence {
     hlc: SharedHlc,
@@ -152,7 +168,9 @@ impl Drop for UnstoredSequence {
             .hlc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(numbers) = clock.unstored.get_mut(&self.shard_id) {
+        if let Some(numbers) = clock.unstored.get_mut(&self.shard_id)
+            && numbers.get(&self.sequence_number) == Some(&None)
+        {
             numbers.remove(&self.sequence_number);
             if numbers.is_empty() {
                 clock.unstored.remove(&self.shard_id);
@@ -172,7 +190,7 @@ pub fn take_sequence(hlc: &SharedHlc, shard_id: &str) -> (StreamRecordIdentity, 
         .unstored
         .entry(shard_id.to_owned())
         .or_default()
-        .insert(sequence_number.clone());
+        .insert(sequence_number.clone(), None);
     drop(clock);
     let identity = StreamRecordIdentity {
         event_id: uuid::Uuid::new_v4().to_string(),
@@ -187,23 +205,99 @@ pub fn take_sequence(hlc: &SharedHlc, shard_id: &str) -> (StreamRecordIdentity, 
     (identity, unstored)
 }
 
+/// Keep `sequence_number` of `shard_id` unstored until `until`, or until
+/// [`release_sequence`] names it, whether or not the value that took it is
+/// dropped. The TTL sweep keeps the number of a REMOVE record that its queue
+/// row saved, so the attempt that stores the record later finds it held.
+pub fn keep_sequence(hlc: &SharedHlc, shard_id: &str, sequence_number: &str, until: Instant) {
+    hlc.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unstored
+        .entry(shard_id.to_owned())
+        .or_default()
+        .insert(sequence_number.to_owned(), Some(until));
+}
+
+/// Stop holding a number of `shard_id` that [`keep_sequence`] kept.
+pub fn release_sequence(hlc: &SharedHlc, shard_id: &str, sequence_number: &str) {
+    let mut clock = hlc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(numbers) = clock.unstored.get_mut(shard_id) {
+        numbers.remove(sequence_number);
+        if numbers.is_empty() {
+            clock.unstored.remove(shard_id);
+        }
+    }
+}
+
 /// The lowest sequence number of `shard_id` that `get_stream_records` does not
-/// return yet: the lowest unstored number this server took for the shard, or,
-/// when there is none, a new number, above every number taken so far.
+/// return yet: the lowest unstored number this server holds for the shard, or,
+/// when there is none, the number the clock would give next, read without
+/// moving the clock. A kept number stops holding once its time passes.
 ///
 /// A write takes its number before the batch that stores its record, so a
 /// write with a higher number can store its record first. A reader that
 /// returned that record would move past the lower number and never see its
-/// record. Below the limit, every number this server took is stored, or its
-/// write stopped and stores nothing.
+/// record. Below the limit, each number this server took is stored, or its
+/// write stopped before its batch. Three cases are outside this: a batch the
+/// coordinator applies from its batchlog after the write saw a timeout, a TTL
+/// REMOVE whose kept number passed its time before the retry stored it, and
+/// the numbers another server took.
 pub fn read_limit(hlc: &SharedHlc, shard_id: &str) -> String {
     let mut clock = hlc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lowest) = clock.unstored.get(shard_id).and_then(BTreeSet::first) {
-        return lowest.clone();
+    let now = Instant::now();
+    if let Some(numbers) = clock.unstored.get_mut(shard_id) {
+        numbers.retain(|_, until| until.is_none_or(|time| time > now));
+        if let Some((lowest, _)) = numbers.first_key_value() {
+            return lowest.clone();
+        }
+        clock.unstored.remove(shard_id);
     }
-    clock.generate()
+    clock.peek()
+}
+
+/// Send `batches`, the last of which stores the stream record whose number
+/// `unstored` holds, in a task that owns the hold until the batches return.
+/// A caller dropped while they run (a client that disconnects) does not
+/// release the number, and the record the batches store later is still
+/// above the reader's position. With no hold the batches run on the caller's
+/// task.
+///
+/// # Errors
+/// Returns the driver's error of the first batch that fails.
+pub async fn run_record_batches(
+    session: &Arc<crate::cassandra_util::CassandraSession>,
+    batches: Vec<cdrs_tokio::query::QueryBatch>,
+    unstored: Option<UnstoredSequence>,
+    account_id: &str,
+) -> Result<(), cdrs_tokio::error::Error> {
+    use crate::cassandra_util::PolicySession as _;
+
+    let held = unstored.is_some();
+    let session = Arc::clone(session);
+    let account_id = account_id.to_owned();
+    let run = async move {
+        if held {
+            crate::test_hooks::before_stream_record_batch(&account_id).await;
+        }
+        for batch in batches {
+            session.run_batch(batch).await?;
+        }
+        drop(unstored);
+        Ok(())
+    };
+    if !held {
+        return run.await;
+    }
+    match tokio::spawn(run).await {
+        Ok(result) => result,
+        Err(error) => Err(cdrs_tokio::error::Error::General(format!(
+            "stream record batch task: {error}"
+        ))),
+    }
 }
 
 /// Compute the shard ID for a given partition key and table ID.
@@ -528,20 +622,37 @@ mod tests {
     }
 
     /// The lowest unstored number of a shard is its read limit until it is
-    /// dropped. A shard with none gets a new number, above every number taken.
+    /// dropped. A shard with none gets the next number, read without moving
+    /// the clock. A kept number holds after its value is dropped, until it is
+    /// released or its time passes.
     #[test]
     fn the_lowest_unstored_number_is_the_read_limit_of_its_shard() {
         let hlc: SharedHlc = Arc::new(Mutex::new(HybridClock::new(1)));
         let (first, first_unstored) = take_sequence(&hlc, "a");
         let (second, second_unstored) = take_sequence(&hlc, "a");
         assert_eq!(read_limit(&hlc, "a"), first.sequence_number);
+        let clock_state = |hlc: &SharedHlc| {
+            let clock = hlc.lock().unwrap();
+            (clock.last_timestamp_ms, clock.logical_counter)
+        };
+        let before = clock_state(&hlc);
         let other_shard = read_limit(&hlc, "b");
+        assert_eq!(clock_state(&hlc), before, "the read moved the clock");
         assert!(other_shard > second.sequence_number, "{other_shard}");
+        let (third, third_unstored) = take_sequence(&hlc, "b");
+        assert!(third.sequence_number >= other_shard, "{third:?}");
+        drop(third_unstored);
         drop(first_unstored);
         assert_eq!(read_limit(&hlc, "a"), second.sequence_number);
+
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        keep_sequence(&hlc, "a", &second.sequence_number, later);
         drop(second_unstored);
-        let none_unstored = read_limit(&hlc, "a");
-        assert!(none_unstored > other_shard, "{none_unstored}");
+        assert_eq!(read_limit(&hlc, "a"), second.sequence_number, "kept");
+        release_sequence(&hlc, "a", &second.sequence_number);
+        assert!(read_limit(&hlc, "a") > third.sequence_number, "released");
+        keep_sequence(&hlc, "a", &first.sequence_number, Instant::now());
+        assert!(read_limit(&hlc, "a") > third.sequence_number, "time passed");
     }
 
     #[test]

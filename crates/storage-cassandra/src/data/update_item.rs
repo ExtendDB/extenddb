@@ -568,13 +568,14 @@ impl CassandraEngine {
         let built = batch
             .build()
             .map_err(|error| StorageError::Internal(error.to_string()))?;
-        if stream_unstored.is_some() {
-            crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
-        }
-        self.session
-            .run_batch(built)
-            .await
-            .map_err(|error| StorageError::Internal(format!("occ_write batch: {error}")))?;
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|error| StorageError::Internal(format!("occ_write batch: {error}")))?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();

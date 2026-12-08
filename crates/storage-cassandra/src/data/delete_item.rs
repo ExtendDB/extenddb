@@ -1676,7 +1676,7 @@ impl CassandraEngine {
             .await?;
         }
 
-        let (stream_stmt, _stream_unstored) = stream
+        let (stream_stmt, stream_unstored) = stream
             .and_then(|cap| {
                 crate::stream_util::stream_record_statement(
                     data_keyspace,
@@ -1692,16 +1692,19 @@ impl CassandraEngine {
             .unzip();
         if let Some(stmt) = stream_stmt {
             batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-            crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
         }
 
         let built = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        self.session
-            .run_batch(built)
-            .await
-            .map_err(|e| StorageError::Internal(format!("delete secondary effects: {e}")))?;
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|e| StorageError::Internal(format!("delete secondary effects: {e}")))?;
 
         if !indexes.is_empty() {
             self.gsi_queue.notify_workers();

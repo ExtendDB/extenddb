@@ -642,7 +642,7 @@ impl CassandraEngine {
 
         // The LWT linearizes the insert. Persist every secondary effect and a
         // durable TTL reconciliation outbox entry in the following LOGGED BATCH.
-        let (stream_stmt, _stream_unstored) = stream
+        let (stream_stmt, stream_unstored) = stream
             .and_then(|cap| {
                 stream_record_statement(
                     data_keyspace,
@@ -696,13 +696,19 @@ impl CassandraEngine {
 
         if let Some(stmt) = stream_stmt {
             batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-            crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
         }
 
         let built = batch
             .build()
             .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session.run_batch(built).await.map_err(|error| {
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|error| {
             StorageError::Internal(format!("put_item_if_not_exists batch: {error}"))
         })?;
 

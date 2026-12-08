@@ -837,8 +837,9 @@ pub fn pause_gsi_worker_before_wait(
 /// Arm a pause in the next write of `account_id` that stores a stream record
 /// (a `PutItem`, `UpdateItem` or `DeleteItem`, a `TransactWriteItems`
 /// mutation, or a TTL delete), after it took the record's sequence number and
-/// before the batch that stores the record. The pause is taken once and then
-/// disarmed.
+/// before the batch that stores the record. A request write pauses in the
+/// task that runs its batch, so a test can drop the request during the pause.
+/// The pause is taken once and then disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn pause_before_stream_record_batch(account_id: &str) -> std::sync::Arc<Pause> {
     let pause = std::sync::Arc::new(Pause::new());
