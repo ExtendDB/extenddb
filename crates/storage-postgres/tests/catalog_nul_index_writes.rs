@@ -11,8 +11,8 @@
 //! the name would find no such attribute on the items, and the index would
 //! stay empty. A second GSI is keyed on a U+0000 name that the items do not
 //! carry, so every write with a delay stores a context that holds U+0000.
-//! An item attribute name that holds U+0000 is item data, which the PostgreSQL
-//! item columns cannot hold yet, so no item here carries one.
+//! The item columns store `item_data` through the same escape, so the test
+//! reads the names of each index row through `unescape_json_strings`.
 //!
 //! See `catalog_nul_support` for the database these tests need.
 
@@ -30,7 +30,10 @@ use extenddb_core::types::{
     Item, KeyType, Projection, ProjectionType, SearchSchemaElement, SearchSchemaElementType,
     TableKeyInfo, UpdateTableInput, VectorAttribute, VectorIndexSpecification,
 };
-use extenddb_storage::{DataEngine, TableEngine, VectorSearch, VectorSearchEngine};
+use extenddb_storage::error::StorageError;
+use extenddb_storage::{
+    DataEngine, TableEngine, VectorItemFilter, VectorSearch, VectorSearchEngine,
+};
 
 /// The key of the GSI the items carry: a raw U+0001 pair.
 const GK: &str = "g\u{1}\u{1}k";
@@ -93,6 +96,45 @@ async fn put(s: &Scratch, key_info: &TableKeyInfo, it: Item) {
         .expect("PutItem");
 }
 
+/// A table keyed on `pk` with the vector index `vidx` on `vector`. `schema`
+/// is its search schema, and each of its attributes is a string.
+fn vector_table(
+    table: &str,
+    vector: &str,
+    schema: &[(&str, SearchSchemaElementType)],
+) -> CreateTableInput {
+    let mut attribute_definitions = vec![s_attr("pk")];
+    attribute_definitions.extend(schema.iter().map(|(name, _)| s_attr(name)));
+    CreateTableInput {
+        table_name: table.to_owned(),
+        key_schema: vec![key("pk", KeyType::Hash)],
+        attribute_definitions,
+        billing_mode: Some(BillingMode::PayPerRequest),
+        vector_indexes: Some(vec![VectorIndexSpecification {
+            index_name: "vidx".to_owned(),
+            dimensions: 2,
+            distance_function: DistanceFunction::Cosine,
+            vector_attribute: VectorAttribute {
+                attribute_name: vector.to_owned(),
+            },
+            search_schema: Some(
+                schema
+                    .iter()
+                    .map(|&(name, element_type)| SearchSchemaElement {
+                        attribute_name: name.to_owned(),
+                        element_type,
+                    })
+                    .collect(),
+            ),
+            projection: Some(Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            }),
+        }]),
+        ..Default::default()
+    }
+}
+
 async fn index_id(s: &Scratch, table: &str, index: &str) -> String {
     sqlx::query_scalar(
         "SELECT i.index_id FROM indexes i JOIN tables t ON t.table_id = i.table_id \
@@ -107,14 +149,16 @@ async fn index_id(s: &Scratch, table: &str, index: &str) -> String {
 
 /// The attribute names of every row of an index, sorted, one row per entry.
 async fn index_rows(s: &Scratch, index_id: &str) -> Vec<Vec<String>> {
-    let rows: Vec<serde_json::Value> =
-        sqlx::query_scalar(&format!("SELECT item_data FROM \"_ddb_{index_id}\""))
-            .fetch_all(&s.data)
-            .await
-            .expect("read an index table");
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT item_data FROM \"_ddb_{index_id}\""
+    )))
+    .fetch_all(&s.data)
+    .await
+    .expect("read an index table");
     let mut out: Vec<Vec<String>> = rows
-        .iter()
+        .into_iter()
         .map(|row| {
+            let row = extenddb_storage::util::unescape_json_strings(row);
             let mut names: Vec<String> =
                 row.as_object().expect("an item").keys().cloned().collect();
             names.sort();
@@ -244,7 +288,7 @@ async fn a_backfill_and_the_recovery_sweep_read_the_names_from_the_catalog() {
         .execute(&s.catalog)
         .await
         .expect("mark the index CREATING");
-    sqlx::query(&format!("DELETE FROM \"_ddb_{by_u1}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM \"_ddb_{by_u1}\"")))
         .execute(&s.data)
         .await
         .expect("remove the index rows");
@@ -280,29 +324,7 @@ async fn a_vector_index_keeps_its_attribute_names() {
     };
     // The vector attribute and the search schema's HASH attribute.
     let (vector, hash) = ("v\u{1}\u{1}", "t\u{1}\u{2}");
-    let input = CreateTableInput {
-        table_name: "vectors".to_owned(),
-        key_schema: vec![key("pk", KeyType::Hash)],
-        attribute_definitions: vec![s_attr("pk"), s_attr(hash)],
-        billing_mode: Some(BillingMode::PayPerRequest),
-        vector_indexes: Some(vec![VectorIndexSpecification {
-            index_name: "vidx".to_owned(),
-            dimensions: 2,
-            distance_function: DistanceFunction::Cosine,
-            vector_attribute: VectorAttribute {
-                attribute_name: vector.to_owned(),
-            },
-            search_schema: Some(vec![SearchSchemaElement {
-                attribute_name: hash.to_owned(),
-                element_type: SearchSchemaElementType::Hash,
-            }]),
-            projection: Some(Projection {
-                projection_type: ProjectionType::All,
-                non_key_attributes: None,
-            }),
-        }]),
-        ..Default::default()
-    };
+    let input = vector_table("vectors", vector, &[(hash, SearchSchemaElementType::Hash)]);
     s.engine
         .create_table(ACCOUNT, input)
         .await
@@ -365,6 +387,7 @@ async fn a_vector_index_keeps_its_attribute_names() {
             top_k: 5,
             hash_key: Some((hash, &tenant)),
             filters: &[],
+            item_filter: None,
         })
         .await
         .expect("SearchVectors");
@@ -374,4 +397,109 @@ async fn a_vector_index_keeps_its_attribute_names() {
         "{:?}",
         found.hits[0].item
     );
+}
+
+/// The condition of a filtered search: the item's `note` equals a value.
+struct NoteIs(AttributeValue);
+
+impl VectorItemFilter for NoteIs {
+    fn matches(&self, item: &Item) -> Result<bool, StorageError> {
+        Ok(item.get("note") == Some(&self.0))
+    }
+}
+
+/// A search with a condition reads the rows in pages and evaluates the
+/// condition in this process. Its equality filter on an inline filter
+/// attribute, the condition and the item it returns all see the strings as
+/// written, with U+0000 and U+0001 in the names and the values.
+#[tokio::test]
+async fn a_filtered_vector_search_reads_control_characters_as_written() {
+    let test = "a_filtered_vector_search_reads_control_characters_as_written";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let options = Options {
+        pgvector: true,
+        ..Options::default()
+    };
+    let Some(s) = scratch(test, options).await else {
+        return;
+    };
+    // The vector attribute, the HASH attribute and the inline filter.
+    let (vector, hash, tag) = ("v\u{1}\u{1}", "t\u{1}\u{2}", "f\u{1}");
+    let schema = [
+        (hash, SearchSchemaElementType::Hash),
+        (tag, SearchSchemaElementType::InlineFilter),
+    ];
+    let input = vector_table("filtered", vector, &schema);
+    s.engine
+        .create_table(ACCOUNT, input)
+        .await
+        .expect("CreateTable with a vector index");
+    let key_info = s
+        .engine
+        .table_key_info(ACCOUNT, "filtered")
+        .await
+        .expect("table_key_info");
+    let tenant = AttributeValue::S("a".to_owned());
+    let (wanted_tag, wanted_note) = (
+        AttributeValue::S("x\u{0}\u{1}".to_owned()),
+        AttributeValue::S("n\u{0}\u{1}\u{2}".to_owned()),
+    );
+    let (other_tag, other_note) = (
+        AttributeValue::S("x".to_owned()),
+        AttributeValue::S("n".to_owned()),
+    );
+    // p1 matches. p2 fails the condition and p3 the equality filter.
+    let rows = [
+        ("p1", &wanted_tag, &wanted_note, "0"),
+        ("p2", &wanted_tag, &other_note, "0.1"),
+        ("p3", &other_tag, &wanted_note, "0.2"),
+    ];
+    let mut written = BTreeMap::new();
+    for (pk, tag_value, note, y) in rows {
+        let it: Item = BTreeMap::from([
+            ("pk".to_owned(), AttributeValue::S(pk.to_owned())),
+            (hash.to_owned(), tenant.clone()),
+            (tag.to_owned(), tag_value.clone()),
+            ("note".to_owned(), note.clone()),
+            (
+                "m\u{0}".to_owned(),
+                AttributeValue::M(BTreeMap::from([(
+                    "k\u{1}".to_owned(),
+                    AttributeValue::S("\u{0}".to_owned()),
+                )])),
+            ),
+            (
+                vector.to_owned(),
+                AttributeValue::L(vec![
+                    AttributeValue::N("1".to_owned()),
+                    AttributeValue::N(y.to_owned()),
+                ]),
+            ),
+        ]);
+        written.insert(pk, it.clone());
+        put(&s, &key_info, it).await;
+    }
+    let found = s
+        .engine
+        .search_vectors(VectorSearch {
+            key_info: &key_info,
+            index_name: "vidx",
+            query_vector: &[1.0, 0.0],
+            top_k: 5,
+            hash_key: Some((hash, &tenant)),
+            filters: &[(tag, &wanted_tag)],
+            item_filter: Some(std::sync::Arc::new(NoteIs(wanted_note.clone()))),
+        })
+        .await
+        .expect("SearchVectors with a condition");
+    assert_eq!(found.hits.len(), 1, "{:?}", found.hits);
+    // The search puts the vector back from the stored f32s, so the rest of
+    // the item is compared with what PutItem wrote.
+    let mut got = found.hits[0].item.clone();
+    assert!(got.remove(vector).is_some(), "{got:?}");
+    let mut want = written["p1"].clone();
+    want.remove(vector);
+    assert_eq!(got, want);
 }

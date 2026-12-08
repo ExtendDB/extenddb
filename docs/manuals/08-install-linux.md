@@ -26,7 +26,7 @@ If you prefer to run each step yourself, follow the sections below.
 
 ## Prerequisites
 
-- Rust 1.88+ (`rustup update`)
+- Rust 1.94.0+ (`rustup update`)
 - PostgreSQL 14+
 - Python 3.10+ (for test suites)
 - AWS CLI v2 (for testing)
@@ -118,7 +118,7 @@ Expected:
 ```
 === extenddb verify ===
 ...
-  OK: Current: the catalog is at migration 12
+  OK: Current: the catalog is at migration 13
 ...
 === HEALTHY: All checks passed ===
 ```
