@@ -385,9 +385,11 @@ fn the_tls_section_parses_with_its_defaults() {
 /// key round-trips, a path with `@`, `?`, `&`, `=` and `%` in it included,
 /// and the deployment built from the string carries the section the config
 /// gives `serve`'s. Without the section the string is the one before it
-/// existed.
+/// existed. Issue #594: the string carries a `datacenter` other than
+/// `datacenter1` as well, so those sessions go to the nodes `serve`'s
+/// sessions go to.
 #[test]
-fn the_connection_string_carries_the_tls_section() {
+fn the_connection_string_carries_the_tls_section_and_the_datacenter() {
     use crate::migrations::Deployment;
     use extenddb_storage::migrations::Target;
 
@@ -403,24 +405,40 @@ fn the_connection_string_carries_the_tls_section() {
                 &client_cert_path=%2Fetc%2Fextenddb%2Fclient.pem\
                 &client_key_path=%2Fetc%2Fextenddb%2Fclient-key.pem";
     let rows = [
-        (None, String::new()),
-        (Some(CassandraTlsConfig::default()), "?tls=true".to_owned()),
-        (Some(every_key.clone()), format!("?tls=true&{keys}")),
+        (None, "datacenter1", String::new()),
+        (None, "dc-east.1", "?datacenter=dc-east.1".to_owned()),
+        (
+            Some(CassandraTlsConfig::default()),
+            "datacenter1",
+            "?tls=true".to_owned(),
+        ),
+        (
+            Some(CassandraTlsConfig::default()),
+            "dc-east.1",
+            "?tls=true&datacenter=dc-east.1".to_owned(),
+        ),
+        (
+            Some(every_key.clone()),
+            "datacenter1",
+            format!("?tls=true&{keys}"),
+        ),
         (
             Some(CassandraTlsConfig {
                 enabled: false,
                 ..every_key
             }),
+            "datacenter1",
             format!("?tls=false&{keys}"),
         ),
     ];
-    for (tls, query) in rows {
+    for (tls, datacenter, query) in rows {
         let mut config =
             CassandraStorageConfig::new(vec!["h1:9042".to_owned(), "h2:9042".to_owned()]);
         config.username = Some("app".to_owned());
         config.password = Some("p@ss".to_owned());
         config.keyspace_prefix = "acme".to_owned();
         config.tls.clone_from(&tls);
+        config.datacenter = datacenter.to_owned();
         config.rebuild_cached_connection_string();
         let conn = config.connection_config();
         assert_eq!(conn, format!("app:p%40ss@h1:9042,h2:9042/acme{query}"));
@@ -433,11 +451,10 @@ fn the_connection_string_carries_the_tls_section() {
         assert_eq!(parts.keyspace_prefix, "acme", "{conn}");
         assert_eq!(parts.password.as_deref(), Some("p@ss"), "{conn}");
         assert_eq!(parts.tls, tls, "{conn}");
+        assert_eq!(parts.datacenter, datacenter, "{conn}");
         let deployment = Deployment::from_target(&Target::at(conn)).expect("a deployment");
-        assert_eq!(
-            deployment.tls,
-            Deployment::from_config(&config).tls,
-            "{conn}"
-        );
+        let from_config = Deployment::from_config(&config);
+        assert_eq!(deployment.tls, from_config.tls, "{conn}");
+        assert_eq!(deployment.datacenter, from_config.datacenter, "{conn}");
     }
 }

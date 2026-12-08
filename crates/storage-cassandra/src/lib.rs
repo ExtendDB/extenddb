@@ -288,37 +288,19 @@ async fn make_catalog_store_from_connection_string(
 
 /// The warnings for the deployment's keyspaces whose replication differs
 /// from the config's `replication_factor` and `datacenter`. `mismatches`
-/// holds each such keyspace with its replication, and `datacenters` the
-/// datacenters of the cluster's nodes.
+/// holds each such keyspace with its replication.
 ///
-/// Either the keyspace or the config can be wrong. When the config's
-/// datacenter is not one of the cluster's, the config is wrong, and one
-/// warning names the keyspaces and says to fix `datacenter`. Otherwise each
-/// keyspace gets a warning that gives the fix for each case, with the steps
-/// in the order that keeps every write for that keyspace's change
-/// ([`migrations::alter_steps`]).
+/// Either the keyspace or the config can be wrong, so each keyspace gets a
+/// warning that gives the fix for each case, with the steps in the order
+/// that keeps every write for that keyspace's change
+/// ([`migrations::alter_steps`]). A `datacenter` the cluster lacks gets no
+/// warning: the session refuses to connect (`CassandraEngine::create_session`).
 pub(crate) fn replication_warnings(
     mismatches: &[(String, String, migrations::ReplicationChange)],
-    datacenters: &std::collections::BTreeSet<String>,
     datacenter: &str,
     replication_factor: u32,
 ) -> Vec<String> {
-    if mismatches.is_empty() {
-        return Vec::new();
-    }
     let expected = catalog_store::network_topology(datacenter, replication_factor);
-    if !datacenters.contains(datacenter) {
-        let keyspaces: Vec<&str> = mismatches.iter().map(|(k, _, _)| k.as_str()).collect();
-        let known: Vec<&str> = datacenters.iter().map(String::as_str).collect();
-        return vec![format!(
-            "The config sets datacenter = \"{datacenter}\", but this cluster's datacenters \
-             are {}. Set datacenter in [storage.cassandra] to the datacenter of the \
-             keyspaces {}. Do not change the keyspaces to match the config \
-             (docs/cassandra-setup.md, Keyspace replication).",
-            known.join(", "),
-            keyspaces.join(", ")
-        )];
-    }
     mismatches
         .iter()
         .map(|(keyspace, found, change)| {
@@ -349,10 +331,8 @@ async fn warn_of_replication_mismatches(
             cassandra_config.replication_factor,
         )
         .await?;
-        let datacenters = migrations::cluster_datacenters(session).await?;
         Ok::<_, extenddb_storage::migrations::MigrationError>(replication_warnings(
             &mismatches,
-            &datacenters,
             &cassandra_config.datacenter,
             cassandra_config.replication_factor,
         ))
@@ -513,11 +493,6 @@ fn server_components_factory(
 mod replication_warning_tests {
     use super::replication_warnings;
     use crate::migrations::ReplicationChange;
-    use std::collections::BTreeSet;
-
-    fn datacenters(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|n| (*n).to_owned()).collect()
-    }
 
     fn mismatch(
         keyspace: &str,
@@ -534,41 +509,7 @@ mod replication_warning_tests {
 
     #[test]
     fn no_mismatch_gives_no_warning() {
-        assert!(replication_warnings(&[], &datacenters(&["datacenter1"]), "dc2", 1).is_empty());
-    }
-
-    #[test]
-    fn a_datacenter_the_cluster_lacks_blames_the_config() {
-        let mismatches = [
-            mismatch(
-                "p_catalog",
-                "{'datacenter1': '1'}",
-                ReplicationChange::Other,
-            ),
-            mismatch(
-                "p_account_111111111111",
-                "{'datacenter1': '1'}",
-                ReplicationChange::Other,
-            ),
-        ];
-        let warnings = replication_warnings(
-            &mismatches,
-            &datacenters(&["datacenter1"]),
-            "datacenter2",
-            1,
-        );
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let warning = &warnings[0];
-        for part in [
-            "datacenter = \"datacenter2\"",
-            "datacenters are datacenter1",
-            "Set datacenter in [storage.cassandra]",
-            "p_catalog, p_account_111111111111",
-            "Do not change the keyspaces",
-        ] {
-            assert!(warning.contains(part), "{part}: {warning}");
-        }
-        assert!(!warning.contains("ALTER KEYSPACE"), "{warning}");
+        assert!(replication_warnings(&[], "dc2", 1).is_empty());
     }
 
     #[test]
@@ -585,12 +526,7 @@ mod replication_warning_tests {
                 ReplicationChange::Raise,
             ),
         ];
-        let warnings = replication_warnings(
-            &mismatches,
-            &datacenters(&["datacenter1"]),
-            "datacenter1",
-            3,
-        );
+        let warnings = replication_warnings(&mismatches, "datacenter1", 3);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         for (warning, keyspace) in warnings.iter().zip(["p_catalog", "p_account_111111111111"]) {
             for part in [
@@ -612,7 +548,6 @@ mod replication_warning_tests {
         let warning = |found: &str, change, datacenter: &str, replication_factor| {
             replication_warnings(
                 &[mismatch("p_catalog", found, change)],
-                &datacenters(&["dc1", "dc2"]),
                 datacenter,
                 replication_factor,
             )

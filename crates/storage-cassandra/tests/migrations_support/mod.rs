@@ -228,8 +228,8 @@ pub async fn pinned_session(contact_point: &str) -> Arc<CassandraSession> {
     use cdrs_tokio::cluster::session::{SessionBuilder, TcpSessionBuilder};
     use cdrs_tokio::cluster::topology::NodeDistance;
     use cdrs_tokio::cluster::{NodeInfo, NodeTcpConfigBuilder};
-    use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
     use cdrs_tokio::load_balancing::node_distance_evaluator::NodeDistanceEvaluator;
+    use extenddb_storage_cassandra::cassandra_util::load_balancing;
 
     struct OnlyThrough(std::net::SocketAddr);
 
@@ -259,7 +259,7 @@ pub async fn pinned_session(contact_point: &str) -> Arc<CassandraSession> {
     let nodes = nodes.build().await.expect("the node config");
     let session = tokio::time::timeout(
         Duration::from_secs(10),
-        TcpSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), nodes)
+        TcpSessionBuilder::new(load_balancing(), nodes)
             .with_node_distance_evaluator(Box::new(OnlyThrough(address)))
             .build(),
     )

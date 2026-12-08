@@ -42,7 +42,11 @@ pub struct CassandraStorageConfig {
     )]
     pub replication_factor: u32,
 
-    /// Datacenter name for `NetworkTopologyStrategy` (default: "datacenter1")
+    /// Datacenter name for `NetworkTopologyStrategy` (default: "datacenter1"),
+    /// and the datacenter whose nodes coordinate the statements (#594). The
+    /// nodes of other datacenters coordinate none, but the schema agreement
+    /// wait reads `system.local` on every live node, and the driver's control
+    /// connection starts on the first contact point.
     #[serde(default = "default_datacenter")]
     pub datacenter: String,
 
@@ -189,6 +193,9 @@ pub struct ConnectionParts {
     pub password: Option<String>,
     /// `[storage.cassandra.tls]`, from the string's `?tls=` query.
     pub tls: Option<CassandraTlsConfig>,
+    /// `datacenter`, from the string's `datacenter=` query; `datacenter1`
+    /// when the query has none.
+    pub datacenter: String,
 }
 
 impl std::fmt::Debug for ConnectionParts {
@@ -199,6 +206,7 @@ impl std::fmt::Debug for ConnectionParts {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("tls", &self.tls)
+            .field("datacenter", &self.datacenter)
             .finish()
     }
 }
@@ -265,12 +273,13 @@ fn percent_decode(s: &str) -> String {
 
 impl CassandraStorageConfig {
     /// Build the connection string:
-    /// `[user[:password]@]host1,host2/keyspace_prefix[?tls=...]`.
+    /// `[user[:password]@]host1,host2/keyspace_prefix[?tls=...][&datacenter=...]`.
     ///
     /// The role and password are the config's, percent-encoded, so a command
     /// that receives only the connection string (`verify`, `settings`,
-    /// `migrate`) connects with the role the server uses, and over TLS when
-    /// the server does ([`Self::connection_string_without_credentials`]).
+    /// `migrate`) connects with the role the server uses, over TLS when the
+    /// server does, and to the nodes of the server's datacenter
+    /// ([`Self::connection_string_without_credentials`]).
     /// [`Self::redact_connection_string`] hides the password wherever the
     /// string is shown.
     fn build_connection_string(&self) -> String {
@@ -286,9 +295,10 @@ impl CassandraStorageConfig {
 
     /// `host1,host2/keyspace_prefix`, then `[storage.cassandra.tls]` as a
     /// query when the config has the section: `?tls=<enabled>` and each key
-    /// that is set, percent-encoded (`&ca_path=%2Fetc%2Fca.pem`). Every
-    /// session built from a connection string ([`Self::connection_parts`])
-    /// then connects as the config says.
+    /// that is set, percent-encoded (`&ca_path=%2Fetc%2Fca.pem`). Then
+    /// `datacenter=<name>`, percent-encoded, when `datacenter` is not
+    /// `datacenter1`. Every session built from a connection string
+    /// ([`Self::connection_parts`]) then connects as the config says.
     pub(crate) fn connection_string_without_credentials(&self) -> String {
         let hosts = self.contact_points.join(",");
         let mut location = format!("{hosts}/{}", self.keyspace_prefix);
@@ -297,6 +307,13 @@ impl CassandraStorageConfig {
             for (key, value) in tls.set_keys() {
                 location.push_str(&format!("&{key}={}", percent_encode(value)));
             }
+        }
+        if self.datacenter != default_datacenter() {
+            let separator = if self.tls.is_some() { '&' } else { '?' };
+            location.push_str(&format!(
+                "{separator}datacenter={}",
+                percent_encode(&self.datacenter)
+            ));
         }
         location
     }
@@ -325,17 +342,27 @@ impl CassandraStorageConfig {
     }
 
     /// Every part of a connection string [`Self::build_connection_string`]
-    /// wrote, the role, the password and the TLS keys decoded.
+    /// wrote, the role, the password, the TLS keys and the datacenter
+    /// decoded.
     #[must_use]
     pub fn connection_parts(conn_str: &str) -> ConnectionParts {
         let (userinfo, rest) = match conn_str.rsplit_once('@') {
             Some((userinfo, rest)) => (Some(userinfo), rest),
             None => (None, conn_str),
         };
-        let (rest, tls) = match rest.split_once('?') {
-            Some((rest, query)) => (rest, Some(tls_from_query(query))),
+        let (rest, query) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, Some(query)),
             None => (rest, None),
         };
+        let pairs = || query.into_iter().flat_map(|query| query.split('&'));
+        let datacenter = pairs()
+            .find_map(|pair| pair.strip_prefix("datacenter="))
+            .map_or_else(default_datacenter, percent_decode);
+        // A query with any pair besides the datacenter's carries the TLS
+        // section.
+        let tls = query
+            .filter(|_| pairs().any(|pair| !pair.starts_with("datacenter=")))
+            .map(tls_from_query);
         let (username, password) = match userinfo {
             Some(info) => match info.split_once(':') {
                 Some((user, password)) => {
@@ -355,6 +382,7 @@ impl CassandraStorageConfig {
             username,
             password,
             tls,
+            datacenter,
         }
     }
 
