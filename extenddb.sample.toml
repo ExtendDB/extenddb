@@ -22,8 +22,8 @@
 #   EXTENDDB__AUTH__ENCRYPTION__REQUIRE_LOCKED_MEMORY=true
 #   EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"   (a list key takes one
 #   comma-delimited string)
-# Every key accepts this form, the numeric keys of the backend sections
-# included. A list key (import.paths, export.paths,
+# Scalar keys accept this form, the numeric keys of [storage.sqlite] and
+# [storage.cassandra] included. A list key (import.paths, export.paths,
 # storage.cassandra.contact_points) takes one comma-delimited string. Items
 # are trimmed and empty items dropped, so an empty variable is an empty list.
 # An item that itself contains a comma can only be written as an array in
