@@ -348,6 +348,28 @@ NAMES = [
     ("null name beside a duplicate BS", {"#a": None}, {":d": {"BS": ["YQ==", "YQ=="]}}, {},
      INVALID_VALUE + "One or more parameter values were invalid: Input collection "
      "[YQ==, YQ==]of type BS contains duplicates. for key :d"),
+    ("null name beside an invalid Select", {"#a": None}, {}, {"Select": "bad"}, SELECT_MSG),
+    ("null name beside an invalid ReturnConsumedCapacity", {"#a": None}, {},
+     {"ReturnConsumedCapacity": "bad"}, RCC_MSG),
+    ("null name beside Select and ReturnConsumedCapacity", {"#a": None}, {},
+     {"Select": "bad", "ReturnConsumedCapacity": "bad"},
+     "2 validation errors detected: " + SELECT_MSG.removeprefix("1 validation error detected: ")
+     + "; " + RCC_MSG.removeprefix("1 validation error detected: ")),
+    ("null name beside Limit 0", {"#a": None}, {}, {"Limit": 0},
+     "1 validation error detected: " + LIMIT_0_AT),
+    ("null name beside Select and Limit 0", {"#a": None}, {}, {"Select": "bad", "Limit": 0},
+     "2 validation errors detected: " + SELECT_MSG.removeprefix("1 validation error detected: ")
+     + "; " + LIMIT_0_AT),
+    ("null name and N bob beside an invalid Select", {"#a": None}, {":n": NB}, {"Select": "bad"},
+     SELECT_MSG),
+    ("null name and a duplicate SS beside an invalid Select", {"#a": None},
+     {":d": {"SS": ["a", "a"]}}, {"Select": "bad"}, SELECT_MSG),
+    ("null name and an empty SS beside an invalid Select", {"#a": None}, {":d": {"SS": []}},
+     {"Select": "bad"}, SELECT_MSG),
+    ("null name beside AttributesToGet and an invalid Select", {"#a": None}, {},
+     {"AttributesToGet": ["a"], "Select": "bad"}, SELECT_MSG),
+    ("null name beside S plus X", {"#a": None}, {":z": S_PLUS_X}, {},
+     "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a"),
     ("invalid key beside a duplicate NS", BAD_NAMES, {":d": {"NS": ["1", "1"]}}, {}, INVALID_KEY),
     ("invalid key beside an invalid Select", BAD_NAMES, {}, {"Select": "bad"}, INVALID_KEY),
     ("Limit 0 beside an invalid key", BAD_NAMES, {}, {"Limit": 0}, LIMIT_MSG),
@@ -379,6 +401,20 @@ NAMES_WITHOUT_AN_EXPRESSION = [
     ("invalid key beside S x", BAD_NAMES, {":v": SX}, INVALID_KEY),
     ("invalid key beside N bob", BAD_NAMES, {":v": NB}, INVALID_KEY),
     ("valid key beside N bob", {"#a": "a"}, {":v": NB}, NUMERIC + "bob"),
+]
+
+
+EMPTY_NAME = "ExpressionAttributeNames contains invalid value: Empty attribute name for key "
+
+# (first member, second member, the placeholder the service names), each pair
+# sent in both member orders. The answer does not depend on the order, and
+# neither sorted order nor the first or last of them fits every pair.
+EMPTY_NAME_PAIRS = [
+    (("#a", None), ("#b", None), "#a"),
+    (("#a", None), ("#b", ""), "#a"),
+    (("#a", ""), ("#b", None), "#a"),
+    (("#z", None), ("#a", None), "#a"),
+    (("#c", None), ("#b", ""), "#c"),
 ]
 
 
@@ -422,3 +458,17 @@ class TestExpressionAttributeNamesOrder:
         body = {"TableName": ss_table,
                 **(names_member | rest if names_first else rest | names_member)}
         _assert_validation(*client_post(dynamodb_client, "Query", body), expected)
+
+
+class TestWhichEmptyNameIsNamed:
+    """Several empty or null names answer one placeholder, in either member
+    order (measured by the reviewers of #1617 on 2026-12-07 and 2026-12-08)."""
+
+    @pytest.mark.parametrize("swap", [False, True], ids=["as listed", "swapped"])
+    @pytest.mark.parametrize("first,second,named", EMPTY_NAME_PAIRS,
+                             ids=[f"{a[0]} {a[1]!r} {b[0]} {b[1]!r}" for a, b, _ in EMPTY_NAME_PAIRS])
+    def test_pairs(self, dynamodb_client, ss_table, first, second, named, swap):
+        pair = [second, first] if swap else [first, second]
+        body = {"TableName": ss_table, "KeyConditionExpression": "pk = :p",
+                "ExpressionAttributeValues": {":p": SX}, "ExpressionAttributeNames": dict(pair)}
+        _assert_validation(*client_post(dynamodb_client, "Query", body), EMPTY_NAME + named)

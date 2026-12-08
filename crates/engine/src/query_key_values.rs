@@ -39,7 +39,7 @@ use serde_json::{Map, Value};
 
 mod unreadable;
 
-use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+use unreadable::{has_null_name, readable_for_shape_check, unreadable, unreadable_value_checks};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -85,8 +85,8 @@ const SELECT: &[&str] = &[
 /// is not a number, a set with a duplicate member and an invalid `Select`).
 ///
 /// A request whose `ExpressionAttributeValues` holds a value the service
-/// cannot read as one type takes another order; see
-/// `unreadable_value_checks`.
+/// cannot read as one type, or whose `ExpressionAttributeNames` holds a null
+/// name, takes another order; see `unreadable_value_checks`.
 ///
 /// The checks read the raw body, so a field that does not deserialize (an
 /// invalid `Select`, for one) does not stop the ones before it. When a check
@@ -253,10 +253,8 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values);
+    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        return unreadable_value_checks(body, values.unwrap_or(&Map::new()));
     }
 
     if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
@@ -282,15 +280,8 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     validate_no_parameter_mix(body)?;
     validate_names(body)?;
 
-    // `validate_names` stops at the first null name and drops that fault, so
-    // a key written after it is checked here (measured 2026-12-07).
-    let wrapped = null_name(body).is_some();
-    if wrapped {
-        validate_name_keys(body)?;
-    }
-
     if let Some(values) = values {
-        validate_expression_attribute_value_numbers(values, wrapped)?;
+        validate_expression_attribute_value_numbers(values)?;
     }
 
     crate::validate_enum_fields(
@@ -300,25 +291,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             valid: SELECT,
             clause: crate::EnumClause::Named("select"),
         }],
-    )?;
-
-    // A null name is read as an empty one and reported last (see
-    // [`shape_fault_first`]).
-    match null_name(body) {
-        Some(key) => Err(DynamoDbError::ValidationException(format!(
-            "ExpressionAttributeNames contains invalid value: Empty attribute name for key {key}"
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// The first placeholder of `ExpressionAttributeNames` whose name is a JSON
-/// null, in the map's iteration order.
-fn null_name(body: &Value) -> Option<&str> {
-    body.get("ExpressionAttributeNames")?
-        .as_object()?
-        .iter()
-        .find_map(|(key, name)| name.is_null().then_some(key.as_str()))
+    )
 }
 
 /// The expression and non-expression parameter mix check.
@@ -351,7 +324,7 @@ fn validate_no_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
 /// body: an empty map, a key that is not `#` and a name, a key over 255 bytes,
 /// and an empty name, with the deserializer's text. A map or name of another
 /// JSON type is a shape fault, which this leaves to the shape fault check, and
-/// a null name is reported by `null_name` after the other checks (see
+/// a null name is left to the handler's deserializer (see
 /// [`shape_fault_first`]).
 ///
 /// # Errors
@@ -569,11 +542,8 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 /// members and values nested in `L` and `M`) that is not a number, with the
 /// bare numeric message. On `Query` the service adds the
 /// `ExpressionAttributeValues contains invalid value` wrapper only for a value
-/// it cannot read as one type, beside a `Limit` above 2147483647 (measured
-/// 2026-11-12) or beside a null name in `ExpressionAttributeNames`, which
-/// `wrapped` says (measured 2026-11-25). Beside a null name the set checks
-/// run too, as in the wrapped form of `unreadable_value_checks` (measured
-/// 2026-12-07). The placeholders are visited in sorted
+/// it cannot read as one type or beside a `Limit` above 2147483647 (measured
+/// 2026-11-12). The placeholders are visited in sorted
 /// order and each value on its own, so a value of the wrong JSON shape does
 /// not stop the check of another (the service picks among several invalid
 /// values by an order of its own: measured 2026-11-11, `:a` and `:b` with
@@ -592,17 +562,12 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
-    wrapped: bool,
 ) -> Result<(), DynamoDbError> {
     match sorted_entries(values)
         .into_iter()
-        .find_map(|(key, value)| Some((key, first_fault(value, None, wrapped)?)))
+        .find_map(|(_, value)| first_fault(value, None, false))
     {
-        Some((key, fault)) if wrapped => Err(DynamoDbError::ValidationException(format!(
-            "ExpressionAttributeValues contains invalid value: {} for key {key}",
-            fault.reason()
-        ))),
-        Some((_, fault)) => Err(DynamoDbError::ValidationException(
+        Some(fault) => Err(DynamoDbError::ValidationException(
             fault.request_time_text(),
         )),
         None => Ok(()),

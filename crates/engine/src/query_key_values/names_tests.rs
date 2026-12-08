@@ -3,13 +3,48 @@
 //! Tests for the place of the `ExpressionAttributeNames` checks among the
 //! request-time `Query` checks.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::tests::{
     EMPTY, INVALID_KEY, INVALID_VALUE, LIMIT_ZERO, MIX, NULL, NUMERIC_BOB, RCC_BAD, SELECT_BAD,
     SEVERAL, body_with, message, one_error,
 };
 use super::{LIMIT_BELOW_ONE, validate_query_request_body};
+
+/// Fail with every row whose answer differs from the expected one, not the
+/// first.
+fn assert_answers(rows: impl IntoIterator<Item = (Value, String)>) {
+    let mut total = 0;
+    let failures: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(body, expected)| {
+            total += 1;
+            let answer = message(validate_query_request_body(&body));
+            (answer.as_deref() != Some(expected.as_str()))
+                .then(|| format!("{body}\n  expected: {expected}\n  answered: {answer:?}"))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {total} rows failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// `body` with `names` (JSON text, so the members keep the order written) as
+/// its `ExpressionAttributeNames`, and `members` as in the rows below.
+fn with_names(mut body: Value, names: &str, members: &Value) -> Value {
+    body["ExpressionAttributeNames"] = serde_json::from_str(names).expect("names are JSON");
+    for (member, value) in members.as_object().into_iter().flatten() {
+        if member.starts_with(':') {
+            body["ExpressionAttributeValues"][member] = value.clone();
+        } else {
+            body[member] = value.clone();
+        }
+    }
+    body
+}
 
 #[test]
 fn the_names_checks_take_the_service_order() {
@@ -41,8 +76,6 @@ fn the_names_checks_take_the_service_order() {
     let empty_name =
         "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
     let key_b = r#"ExpressionAttributeNames contains invalid key: Syntax error; key: "b""#;
-    let key_long = "ExpressionAttributeNames contains invalid key: The expression attribute \
-                    map contains a key that is too long; size of key: 301";
     let set = |reason: &str| {
         format!("{INVALID_VALUE}One or more parameter values were invalid: {reason} for key :d")
     };
@@ -75,9 +108,6 @@ fn the_names_checks_take_the_service_order() {
         json!([false, {"#a": "", "b": "c"}, {":x": {"X": "1"}}, key_b]),
         json!([false, {"#a": ""}, {":a": {"S": "a", "X": "1"}}, empty_name]),
         json!([false, {"#a": ""}, {":v": {"S": null, "N": "1"}}, empty_name]),
-        json!([false, {"#a": null, "a": "x"}, {}, INVALID_KEY]),
-        json!([false, {"#a": null, "#b": "x", "a": "y"}, {}, INVALID_KEY]),
-        json!([false, {"#a": null, (format!("#{}", "k".repeat(300))): "x"}, {}, key_long]),
         json!([false, {"#a": null}, {":d": {"NS": ["1", "1"]}}, set_ns]),
         json!([false, {"#a": null}, {":d": {"SS": ["a", "a"]}}, set_ss]),
         json!([false, {"#a": null}, {":d": {"SS": []}}, set_empty]),
@@ -87,59 +117,143 @@ fn the_names_checks_take_the_service_order() {
         json!([true, {"a": "b"}, {":v": {"N": "bob"}}, INVALID_KEY]),
         json!([true, {"#a": "a"}, {":v": {"N": "bob"}}, NUMERIC_BOB]),
     ];
-    for row in rows {
-        let mut body = if row[0] == true {
+    assert_answers(rows.iter().map(|row| {
+        let body = if row[0] == true {
             json!({"TableName": "t", "KeyConditions": {
                 "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}})
         } else {
             body_with(json!({":p": {"S": "x"}}), json!({}))
         };
-        body["ExpressionAttributeNames"] = row[1].clone();
-        for (member, value) in row[2].as_object().into_iter().flatten() {
-            if member.starts_with(':') {
-                body["ExpressionAttributeValues"][member] = value.clone();
-            } else {
-                body[member] = value.clone();
-            }
-        }
-        assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
-            row[3].as_str(),
-            "{body}"
-        );
-    }
+        let names = row[1].to_string();
+        (
+            with_names(body, &names, &row[2]),
+            row[3].as_str().expect("text").to_owned(),
+        )
+    }));
+}
+
+/// The service reads a null name as an empty name and reports it last, in the
+/// order it uses beside a value it cannot read as one type (see
+/// `unreadable_value_checks`). Each row holds the members besides a null name
+/// `{"#a": null}`, with `:p` for the key condition, and the answer. Select,
+/// ReturnConsumedCapacity and Limit are reported together, then the parameter
+/// mix, the names keys, the values (numbers and sets in the wrapped form),
+/// and the empty name (measured by the reviewers of #1617 on 2026-12-07 and
+/// 2026-12-08: each of these bodies against the service).
+#[test]
+fn a_null_name_is_an_empty_name_reported_last() {
+    let empty_name =
+        "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
+    let two = format!("2 validation errors detected: {SELECT_BAD}; {RCC_BAD}",);
+    let wrapped = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :n");
+    let set_ss = format!(
+        "{INVALID_VALUE}One or more parameter values were invalid: Input collection [a, a] \
+         contains duplicates. for key :d"
+    );
+    let rows = [
+        (json!({}), empty_name.to_owned()),
+        (json!({":n": {"N": "bob"}}), wrapped.clone()),
+        (json!({"Select": "bad"}), one_error(SELECT_BAD)),
+        (json!({"ReturnConsumedCapacity": "bad"}), one_error(RCC_BAD)),
+        (
+            json!({"Select": "bad", "ReturnConsumedCapacity": "bad"}),
+            two,
+        ),
+        (json!({"Limit": 0}), one_error(LIMIT_ZERO)),
+        (
+            json!({":n": {"N": "bob"}, "Select": "bad"}),
+            one_error(SELECT_BAD),
+        ),
+        (
+            json!({":d": {"SS": ["a", "a"]}, "Select": "bad"}),
+            one_error(SELECT_BAD),
+        ),
+        (json!({":d": {"SS": ["a", "a"]}}), set_ss),
+        (
+            json!({"AttributesToGet": ["a"], "Select": "bad"}),
+            one_error(SELECT_BAD),
+        ),
+        (json!({":x": {"S": "a", "X": "1"}}), empty_name.to_owned()),
+    ];
+    assert_answers(rows.iter().map(|(members, expected)| {
+        let body = body_with(json!({":p": {"S": "x"}}), json!({}));
+        (
+            with_names(body, r##"{"#a": null}"##, members),
+            expected.clone(),
+        )
+    }));
 }
 
 #[test]
-fn a_null_name_is_an_empty_name_reported_after_the_other_checks() {
-    // The service reads a null name as an empty one and reports it after the
-    // enum checks and the numbers, and it words a number fault in the
-    // `ExpressionAttributeValues contains invalid value` form beside it.
-    // Measured 2026-11-25, each body twice: a null name alone, beside `Select:
-    // "NOPE"` or `ReturnConsumedCapacity: "NOPE"`, and beside `{"N": "bob"}`.
+fn a_null_name_beside_an_invalid_key_answers_the_key() {
+    let key_b = r#"ExpressionAttributeNames contains invalid key: Syntax error; key: "b""#;
+    let key_long = "ExpressionAttributeNames contains invalid key: The expression attribute \
+                    map contains a key that is too long; size of key: 301";
+    let long = "k".repeat(300);
+    let rows = [
+        (r##"{"#a": null, "b": "x"}"##.to_owned(), key_b.to_owned()),
+        (r##"{"b": "x", "#a": null}"##.to_owned(), key_b.to_owned()),
+        (
+            format!(r##"{{"#a": null, "#{long}": "x"}}"##),
+            key_long.to_owned(),
+        ),
+        (
+            format!(r##"{{"#{long}": "x", "#a": null}}"##),
+            key_long.to_owned(),
+        ),
+        (
+            r##"{"#a": null, "b": "x", "c": "y"}"##.to_owned(),
+            key_b.to_owned(),
+        ),
+    ];
+    assert_answers(rows.iter().map(|(names, expected)| {
+        let body = body_with(json!({":p": {"S": "x"}}), json!({}));
+        (with_names(body, names, &json!({})), expected.clone())
+    }));
+}
+
+/// Beside a value the service cannot read as one type, a null name is an
+/// empty name too (reviewer measurement on #1617, 2026-12-08).
+#[test]
+fn a_null_name_beside_an_unreadable_value_answers_the_empty_name() {
     let empty_name =
         "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
-    let wrapped = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :n");
-    let rows = [
-        (json!({}), empty_name.to_owned()),
-        (json!({":n": {"N": "bob"}}), wrapped),
-        (json!({"Select": "bad"}), one_error(SELECT_BAD)),
-        (json!({"ReturnConsumedCapacity": "bad"}), one_error(RCC_BAD)),
+    let rows = [(json!({":z": {"S": "a", "X": "1"}}), empty_name.to_owned())];
+    assert_answers(rows.iter().map(|(members, expected)| {
+        let body = body_with(json!({":p": {"S": "x"}}), json!({}));
+        (
+            with_names(body, r##"{"#a": null}"##, members),
+            expected.clone(),
+        )
+    }));
+}
+
+/// The placeholder named for several empty or null names, in both member
+/// orders (and, in the MongoDB build, with `serde_json/preserve_order`, the
+/// order written). Measured by the reviewers of #1617 on 2026-12-07 and
+/// 2026-12-08.
+#[test]
+fn the_empty_name_reported_does_not_depend_on_the_member_order() {
+    let pairs = [
+        (("#a", "null"), ("#b", "null"), "#a"),
+        (("#a", "null"), ("#b", r#""""#), "#a"),
+        (("#a", r#""""#), ("#b", "null"), "#a"),
+        (("#z", "null"), ("#a", "null"), "#a"),
+        (("#c", "null"), ("#b", r#""""#), "#c"),
     ];
-    for (members, expected) in rows {
-        let mut body = body_with(json!({":p": {"S": "x"}}), json!({}));
-        body["ExpressionAttributeNames"] = json!({"#a": null});
-        for (member, value) in members.as_object().into_iter().flatten() {
-            if member.starts_with(':') {
-                body["ExpressionAttributeValues"][member] = value.clone();
-            } else {
-                body[member] = value.clone();
-            }
+    let mut rows = Vec::new();
+    for ((first, first_name), (second, second_name), named) in pairs {
+        for names in [
+            format!(r#"{{"{first}": {first_name}, "{second}": {second_name}}}"#),
+            format!(r#"{{"{second}": {second_name}, "{first}": {first_name}}}"#),
+        ] {
+            let body = body_with(json!({":p": {"S": "x"}}), json!({}));
+            let expected = format!(
+                "ExpressionAttributeNames contains invalid value: Empty attribute name for \
+                 key {named}"
+            );
+            rows.push((with_names(body, &names, &json!({})), expected));
         }
-        assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
-            Some(expected.as_str()),
-            "{body}"
-        );
     }
+    assert_answers(rows);
 }

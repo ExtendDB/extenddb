@@ -5,7 +5,9 @@
 //! beside one it does, or one with a null payload, in the value or in any
 //! value an `L` or `M` holds. A `Query` with such an entry takes its own order
 //! of checks (see [`unreadable_value_checks`]), and the shape fault check reads
-//! the entry with those parts replaced (see [`readable_for_shape_check`]).
+//! the entry with those parts replaced (see [`readable_for_shape_check`]). A
+//! null name in `ExpressionAttributeNames` takes the same order: the service
+//! reads it as an empty name and reports it last (see [`empty_name_fault`]).
 
 use std::borrow::Cow;
 
@@ -14,7 +16,7 @@ use serde_json::{Map, Value};
 
 use super::{
     RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
-    validate_name_keys, validate_names, validate_no_parameter_mix,
+    validate_name_keys, validate_no_parameter_mix,
 };
 
 /// Whether the service cannot read `value` as exactly one AttributeValue type:
@@ -146,8 +148,9 @@ fn null_value() -> Value {
 ///    type descriptor (measured 2026-11-24; see `set_fault`). Such an `N` is
 ///    echoed as written, and an empty one has no colon after the message. No
 ///    `M` with more than one member was measured;
-/// 5. an empty name in `ExpressionAttributeNames` (measured 2026-11-19 in
-///    either member order). `{"#a": ""}` beside `{"X": "1"}`, `{}`, `{"N":
+/// 5. an empty name in `ExpressionAttributeNames`, or a null one, which the
+///    service reads as an empty name (measured 2026-11-19 in either member
+///    order; see [`empty_name_fault`]). `{"#a": ""}` beside `{"X": "1"}`, `{}`, `{"N":
 ///    "1", "S": "x"}`, a null or `{"S": null}` answers that value's text.
 ///    Beside `{"S": "a", "X": "1"}`, which has no fault of its own, it answers
 ///    the empty name text. `{"#a": "", "b": "c"}` beside `{"X": "1"}` answers
@@ -212,7 +215,52 @@ pub(super) fn unreadable_value_checks(
             )));
         }
     }
-    validate_names(body)
+    empty_name_fault(body)
+}
+
+/// Whether `ExpressionAttributeNames` holds a null name.
+pub(super) fn has_null_name(body: &Value) -> bool {
+    empty_names(body).any(|(_, name)| name.is_null())
+}
+
+/// The placeholders of `ExpressionAttributeNames` whose name is empty or a
+/// JSON null, which the service reads as an empty name.
+fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    body.get("ExpressionAttributeNames")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, name)| name.is_null() || name.as_str() == Some(""))
+}
+
+/// The empty name refusal, naming one placeholder. The service names the same
+/// one whatever order the members are written in (measured 2026-12-07 and
+/// 2026-12-08, each body in both orders: `{"#a": null, "#b": null}`, `{"#a": null, "#b": ""}`,
+/// `{"#a": "", "#b": null}`, `{"#z": null, "#a": null}` and `{"#b": "", "#a":
+/// null}` name `#a`, and `{"#c": null, "#b": ""}` names `#c`). Document order
+/// and sorted order each fail some of these, and the MongoDB build keeps
+/// document order (`serde_json/preserve_order`). The order used here is the
+/// bucket of the Java `String.hashCode` of the placeholder in a table of 8,
+/// then the placeholder, which fits all six bodies. It is a fit to those
+/// bodies, not a known rule of the service.
+fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
+    match empty_names(body)
+        .map(|(key, _)| key)
+        .min_by_key(|key| (bucket(key), *key))
+    {
+        Some(key) => Err(DynamoDbError::ValidationException(format!(
+            "ExpressionAttributeNames contains invalid value: Empty attribute name for key {key}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The bucket of `key` in a table of 8 for the Java `String.hashCode`.
+fn bucket(key: &str) -> i32 {
+    let hash = key.encode_utf16().fold(0_i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    });
+    (hash ^ (hash as u32 >> 16) as i32) & 7
 }
 
 /// The enum violation clause for `field` when the body holds a string that is

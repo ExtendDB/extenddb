@@ -21,7 +21,7 @@ fn validate_expression_attribute_value_numbers(
     let Value::Object(raw) = serde_json::to_value(values).expect("the values serialize") else {
         panic!("a map serializes to an object");
     };
-    super::validate_expression_attribute_value_numbers(&raw, false)
+    super::validate_expression_attribute_value_numbers(&raw)
 }
 
 fn defs(pairs: &[(&str, ScalarAttributeType)]) -> Vec<AttributeDefinition> {
