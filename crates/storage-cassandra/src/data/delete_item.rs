@@ -182,12 +182,15 @@ struct HeldClaim {
 }
 
 impl HeldClaim {
-    /// Release the claim now. A drop after this releases nothing.
+    /// Release the claim now. The guard keeps the claim until the release
+    /// answers, so a drop during the release releases it again, which does
+    /// not apply once the first release did. A drop after this releases
+    /// nothing.
     async fn release(&mut self) {
-        let claim = self.claim.take();
         self.engine
-            .release_ttl_mutation_claim(&self.key_info, &self.key, claim)
+            .release_ttl_mutation_claim(&self.key_info, &self.key, self.claim)
             .await;
+        self.claim = None;
     }
 
     /// Run the delete's batch, wait out its tombstones and release the claim
