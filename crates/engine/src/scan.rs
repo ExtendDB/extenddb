@@ -18,7 +18,7 @@ use extenddb_storage::error::StorageError;
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
-use crate::expression_helpers::{build_expression_maps, parse_optional_filter};
+use crate::expression_helpers::build_expression_maps;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
 };
@@ -52,8 +52,9 @@ pub async fn handle_scan(
     crate::scan_request::validate_scan_request_body(&body)?;
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
-    // Validate Filter/Projection expressions before the existence
-    // check; index resolution, Segment pairing, Select and key checks stay after.
+    // The Filter and Projection expressions and the Segment pairing checks
+    // come before the existence check; index resolution, the Select checks
+    // that need the index and the key checks stay after it.
     let has_cond_op = input.conditional_operator.is_some();
 
     let maps = build_expression_maps(
@@ -84,24 +85,34 @@ pub async fn handle_scan(
         input.scan_filter.as_ref().map_or(0, HashMap::len),
     )?;
 
-    // Parse FilterExpression or desugar legacy ScanFilter
-    let (filter, filter_maps) = if let Some(ref sf) = input.scan_filter {
-        if sf.is_empty() {
-            (
-                parse_optional_filter(input.filter_expression.as_deref(), &ctx.limits)?,
-                None,
-            )
-        } else {
+    // Parse FilterExpression or desugar legacy ScanFilter. The expression
+    // form runs the service's ordered semantic walk (references, functions,
+    // operand types) here, ahead of the projection, the unused check, and the
+    // table lookup, so an undefined `:q` is a request error even when no row
+    // would be evaluated (measured 2026-10-14 on an empty table). A legacy
+    // ScanFilter skips the parser; desugar_filter checks each
+    // ComparisonOperator against its value count and types with the service's
+    // messages, still before any row is read.
+    let (filter, filter_maps) =
+        if let Some(sf) = input.scan_filter.as_ref().filter(|sf| !sf.is_empty()) {
             let cond_op = input.conditional_operator.unwrap_or_default();
             let (expr, fmaps) = desugar_filter(sf, cond_op)?;
             (Some(expr), Some(fmaps))
-        }
-    } else {
-        (
-            parse_optional_filter(input.filter_expression.as_deref(), &ctx.limits)?,
-            None,
-        )
-    };
+        } else {
+            match input.filter_expression.as_deref() {
+                Some(expr) if !expr.is_empty() => (
+                    Some(crate::expression_helpers::parse_condition_checked(
+                        expr,
+                        &maps,
+                        &ctx.limits,
+                        true,
+                        ExpressionKind::Filter,
+                    )?),
+                    None,
+                ),
+                _ => (None, None),
+            }
+        };
 
     // Parse ProjectionExpression or desugar legacy AttributesToGet
     let (effective_projection_str, extra_proj_names) = if input.projection_expression.is_some() {
@@ -191,6 +202,34 @@ pub async fn handle_scan(
         )?;
     }
 
+    // Segment and TotalSegments go together, and Segment is below
+    // TotalSegments. The service checks this after the expressions and the
+    // unused names and values, and before the table lookup (measured
+    // 2026-10-27: an undefined filter value is reported ahead of a Segment
+    // with no TotalSegments, which is reported ahead of a missing table).
+    // DynamoDB returns a different message per direction.
+    match (input.segment, input.total_segments) {
+        (Some(_), None) => {
+            return Err(DynamoDbError::ValidationException(
+                "The TotalSegments parameter is required but was not present in the request when Segment parameter is present"
+                    .to_owned(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(DynamoDbError::ValidationException(
+                "The Segment parameter is required but was not present in the request when parameter TotalSegments is present"
+                    .to_owned(),
+            ));
+        }
+        (Some(seg), Some(total)) if seg >= total => {
+            return Err(DynamoDbError::ValidationException(format!(
+                "The Segment parameter is zero-based and must be less than parameter TotalSegments: \
+                 Segment: {seg} is not less than TotalSegments: {total}"
+            )));
+        }
+        _ => {}
+    }
+
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx
         .table_key_info(&input.table_name)
@@ -263,35 +302,6 @@ pub async fn handle_scan(
         )?;
     }
 
-    // Validate Segment/TotalSegments pairing. The range of each field is
-    // checked at request time in validate_scan_request_body; the service
-    // reports a missing partner with a message per direction.
-    match (input.segment, input.total_segments) {
-        (Some(_), None) => {
-            return Err(DynamoDbError::ValidationException(
-                "The TotalSegments parameter is required but was not present in the request when Segment parameter is present"
-                    .to_owned(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(DynamoDbError::ValidationException(
-                "The Segment parameter is required but was not present in the request when parameter TotalSegments is present"
-                    .to_owned(),
-            ));
-        }
-        (Some(seg), Some(total)) => {
-            if seg >= total {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "The Segment parameter is zero-based and must be less than parameter TotalSegments: \
-                     Segment: {seg} is not less than TotalSegments: {total}"
-                )));
-            }
-        }
-        (None, None) => {}
-    }
-
-    // Limit >= 1 is checked at request time in validate_scan_request_body.
-
     // For index scans, build a key_info that reflects the index's key schema.
     let scan_key_info = if let Some(ref idx) = index_info {
         TableKeyInfo {
@@ -306,6 +316,7 @@ pub async fn handle_scan(
             local_secondary_indexes: key_info.local_secondary_indexes.clone(),
             stream_specification: None, // Scans don't capture stream records
             vector_indexes: key_info.vector_indexes.clone(),
+            creation_date_time: key_info.creation_date_time,
         }
     } else {
         key_info.clone()
@@ -382,16 +393,6 @@ pub async fn handle_scan(
                 )));
             }
         }
-    }
-
-    // Validate begins_with operand types upfront (before any rows are scanned).
-    if let Some(ref f) = filter {
-        extenddb_core::expression::validate_begins_with_operands(f, &combined_maps).map_err(
-            |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
-        )?;
-        extenddb_core::expression::validate_ordering_operand_types(f, &combined_maps).map_err(
-            |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
-        )?;
     }
 
     // Determine which key schema to use for LastEvaluatedKey extraction.
