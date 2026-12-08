@@ -70,8 +70,6 @@ impl SqliteEngine {
             }
         }
 
-        // After the backfill set; see `GsiBackfills::snapshot`.
-        let started = self.gsi_backfills.snapshot();
         let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
         )))
@@ -168,6 +166,10 @@ impl SqliteEngine {
             self.control_plane_notify.notify_one();
         }
 
+        // The answer for a DELETING table lists no index (see
+        // `TableDescription::prepare_for_response`), so the backfill set is
+        // not read.
+        let started = std::collections::HashSet::new();
         let desc = self.build_table_description_from_row(account_id, row, index_rows, &started)?;
         Ok(TableDescription {
             table_status: TableStatus::Deleting,

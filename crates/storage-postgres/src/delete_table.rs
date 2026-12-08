@@ -79,9 +79,7 @@ impl PostgresEngine {
             )));
         }
 
-        // Fetch indexes for the response description, after the backfill set;
-        // see `GsiBackfills::snapshot`.
-        let started = self.gsi_backfills.snapshot();
+        // Fetch indexes for the response description.
         let index_rows: Vec<IndexRow> = sqlx::query_as(
             r"SELECT index_name, index_id, index_type, key_schema, projection,
                       index_status, provisioned_throughput, warm_throughput
@@ -374,7 +372,11 @@ impl PostgresEngine {
             self.control_plane_notify.notify_one();
         }
 
-        // Build description from the fetched row data
+        // Build description from the fetched row data. The answer for a
+        // DELETING table lists no index (see
+        // `TableDescription::prepare_for_response`), so the backfill set is
+        // not read.
+        let started = std::collections::HashSet::new();
         let desc = self.build_table_description_from_row(account_id, row, index_rows, &started)?;
 
         Ok(TableDescription {

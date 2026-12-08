@@ -221,7 +221,8 @@ impl SqliteEngine {
     }
 
     /// `started` is a [`GsiBackfills::snapshot`] the caller took before it read
-    /// `index_rows`.
+    /// `index_rows`, or an empty set from a caller whose answer lists no index
+    /// (DeleteTable).
     ///
     /// [`GsiBackfills::snapshot`]: extenddb_storage::gsi_backfill::GsiBackfills::snapshot
     pub(crate) fn build_table_description_from_row(
