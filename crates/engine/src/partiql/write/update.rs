@@ -250,9 +250,11 @@ pub(crate) async fn build_update_parts(
 /// and the paths in their values in the order the statement writes them, so
 /// a path with too many levels ahead of an overlap gets the nesting text and
 /// one after it gets the overlap text; a path in the `WHERE` comes after the
-/// targets (measured 2026-12-07). A statement with fewer parameters than `?`
-/// gets the parameter count refusal first, so `bound` is false then and no
-/// nesting is checked. The overlap is looked for in this order: the `SET`
+/// targets (measured 2026-12-07). A path both too deep and overlapping gets
+/// the nesting text, written first or last (measured 2026-12-08:
+/// `SET <33> = 1, a = 2` and `SET a = 2, <33> = 1`). A statement with fewer
+/// parameters than `?` gets the parameter count refusal first, so `bound` is
+/// false then and no nesting is checked. The overlap is looked for in this order: the `SET`
 /// targets, the attributes `set_add` and `set_delete` assign, then the
 /// `REMOVE` paths, and each is compared with the ones before it. Nothing is
 /// read or written
