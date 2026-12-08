@@ -303,11 +303,11 @@ fn row_with_condition_of(len: usize) -> String {
     )
 }
 
-//  (measured on the service): the condition text alone is bound
-// at 4,096 bytes on the bulk path as on `PutItem`; 4,096 is written and
-// 4,097 fails the row with the size text and the byte count. The record
-// carries the message without the `Invalid ConditionExpression: ` prefix
-// the single-item path puts on it.
+// Measured on the service, the bulk record on 2026-10-24 and `PutItem` on
+// 2026-10-14: the condition text alone is bound at 4,096 bytes on the bulk
+// path as on `PutItem`; 4,096 is written and 4,097 fails the row with the
+// size text and the byte count. The record carries the message without the
+// `Invalid ConditionExpression: ` prefix the single-item path puts on it.
 #[tokio::test]
 async fn a_condition_over_four_kib_fails_the_row_with_the_unprefixed_size_text() {
     let h = Harness::new().await;

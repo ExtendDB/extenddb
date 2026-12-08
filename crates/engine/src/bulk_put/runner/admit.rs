@@ -144,10 +144,10 @@ pub(super) fn admit_row(row: &Row, key_info: &TableKeyInfo, limits: &LimitsConfi
 /// text as `PutItem` words it, because its `1 validation error detected: `
 /// opening is not one of the prefixes it strips. The size of the condition
 /// is checked next with the byte count in the message, which the record
-/// keeps and `PutItem` drops (both measured on the service). Then
-/// `resolve_put_condition` runs `resolve_condition`, the unused-attribute
-/// check, and the nesting-depth check on the expression attribute values,
-/// in that order.
+/// keeps (measured on the service 2026-10-24) and `PutItem` drops
+/// (measured on the service 2026-10-14). Then `resolve_put_condition` runs
+/// `resolve_condition`, the unused-attribute check, and the nesting-depth
+/// check on the expression attribute values, in that order.
 fn parse_row_condition(
     condition: &RowCondition,
     limits: &LimitsConfig,
