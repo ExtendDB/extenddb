@@ -240,3 +240,51 @@ async fn a_body_without_a_required_member_answers_validation_before_a_missing_ta
         );
     }
 }
+
+/// A `ReturnConsumedCapacity` outside its set answers after a missing member,
+/// as the service does (the review of #1568 measured `TopK` missing with
+/// "BAD" and "total", and each other member missing with "BAD"). A value of
+/// the wrong JSON type fails the read at once, and with every member present
+/// the enum refusal answers as it did.
+#[tokio::test]
+async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
+    let dir = TempDir::new().unwrap();
+    let ctx = context(&dir).await;
+    for (member, value) in [
+        ("TopK", "BAD"),
+        ("TopK", "total"),
+        ("SearchVector", "BAD"),
+        ("TableName", "BAD"),
+        ("IndexName", "BAD"),
+    ] {
+        let mut body = request("missing", 4, us(), None);
+        body.as_object_mut().unwrap().remove(member);
+        body["ReturnConsumedCapacity"] = json!(value);
+        let refused = answer(&ctx, body.clone()).await;
+        assert!(
+            validation(&format!("missing field `{member}`"))(&refused),
+            "without {member}, {value}: {refused:?}"
+        );
+        assert!(crate::search_vectors_lacks_required_member(&body));
+    }
+
+    let mut complete = request("missing", 4, us(), None);
+    complete["ReturnConsumedCapacity"] = json!("BAD");
+    let refused = answer(&ctx, complete.clone()).await;
+    assert!(
+        matches!(&refused, DynamoDbError::ValidationException(m)
+            if m.starts_with("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'")),
+        "{refused:?}"
+    );
+    assert!(!crate::search_vectors_lacks_required_member(&complete));
+
+    let mut wrong_type = request("missing", 4, us(), None);
+    wrong_type.as_object_mut().unwrap().remove("TopK");
+    wrong_type["ReturnConsumedCapacity"] = json!(5);
+    let refused = answer(&ctx, wrong_type.clone()).await;
+    assert!(
+        matches!(refused, DynamoDbError::SerializationException(_)),
+        "{refused:?}"
+    );
+    assert!(!crate::search_vectors_lacks_required_member(&wrong_type));
+}

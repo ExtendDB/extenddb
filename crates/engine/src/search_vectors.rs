@@ -75,6 +75,14 @@ pub async fn check_search_vectors_request(
         .map(CheckedSearchVectors)
 }
 
+/// Whether a `SearchVectors` body lacks a required member. The service names
+/// the member before it refuses a table or index name, so the server runs
+/// [`check_search_vectors_request`] for such a body ahead of its name gate.
+#[must_use]
+pub fn search_vectors_lacks_required_member(body: &Value) -> bool {
+    request::lacks_required_member(body)
+}
+
 /// Handle a `SearchVectors` request.
 ///
 /// # Errors
@@ -111,6 +119,7 @@ async fn search(
         input,
         query_vector,
         parsed,
+        return_consumed_capacity,
     } = checked;
     let vector_search =
         crate::vector_gate::ensure_search_supported(ctx.storage.as_vector_search())?;
@@ -287,7 +296,7 @@ async fn search(
         search_results.len(),
         vectors_returned,
     );
-    let consumed_capacity = match input.return_consumed_capacity {
+    let consumed_capacity = match return_consumed_capacity {
         ReturnConsumedCapacity::None => None,
         _ => Some(extenddb_core::types::VectorCapacity::search(request_bytes)),
     };
