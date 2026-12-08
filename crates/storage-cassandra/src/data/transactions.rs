@@ -2236,10 +2236,10 @@ impl CassandraEngine {
         // marker (the item's own prepared_txn_id fencing handles conflicts), so
         // there is nothing to roll back for it. A ConditionCheck on an ABSENT item
         // plants a created_to_prepare marker (see prepare_single_operation) and
-        // DOES need cleanup here — the generic logic below handles both: it reads
-        // the row (skipping this txn's own PREPARE), returns immediately if there
-        // is no row whatsoever, and otherwise deletes a created_to_prepare row or
-        // clears prepared_txn_id on a pre-existing one.
+        // DOES need cleanup here. The generic logic below handles both: it reads
+        // the row, returns at once if there is no row or another writer's marker
+        // is on it, and otherwise deletes a created_to_prepare row or clears
+        // prepared_txn_id on a pre-existing one.
         let key_info = match op {
             TransactWriteOp::Put { key_info, .. }
             | TransactWriteOp::Delete { key_info, .. }
