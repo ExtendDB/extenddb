@@ -460,20 +460,22 @@ pub trait FromDbError: Sized {
     }
 
     /// The error, with the text `msg`, of a statement of `kind` that failed
-    /// with `error`: [`FromDbError::unavailable`] for a read that no replica
-    /// ran, [`FromDbError::db_error`] otherwise. No replica ran it when the
-    /// coordinator refused the read before it contacted one (Unavailable, or
-    /// IsBootstrapping), or when no node took it ([`NO_NODES`]). ExtendDB
+    /// with `error`: [`FromDbError::unavailable`] for a read that the
+    /// coordinator refused (Unavailable, or IsBootstrapping) or that no node
+    /// took ([`NO_NODES`]), [`FromDbError::db_error`] otherwise. ExtendDB
     /// marks no statement idempotent, so the driver's default retry policy
-    /// sends a statement to the next node only after these two refusals.
-    /// A timeout does not prove that no replica ran the statement.
+    /// sends a statement to the next node only after these two refusals. It
+    /// resends a read that timed out to the same node once. A timeout does
+    /// not prove that no replica ran the statement.
     ///
     /// Writes keep [`FromDbError::db_error`]: Cassandra 4.1 checks the live
     /// replicas again for the commit of a lightweight transaction, after a
     /// quorum accepted the proposal, and the next Paxos round on the
-    /// partition then commits that proposal. The read itself changes
-    /// nothing. A caller that has already written in the same request maps
-    /// `Transient` back to `Internal`, as `enqueue_async_indexes` does.
+    /// partition then commits that proposal. A read at `LOCAL_SERIAL` can
+    /// commit another client's proposal that way and then fail with
+    /// Unavailable, but the request that sent the read has written nothing.
+    /// A caller that has already written in the same request maps the error
+    /// with `written`.
     fn from_driver(msg: String, kind: Stmt, error: &cdrs_tokio::error::Error) -> Self {
         use cdrs_tokio::error::Error;
         use cdrs_tokio::frame::message_error::ErrorType;
