@@ -108,7 +108,7 @@ impl CatalogMigrations for SqliteCatalogMigrations {
     /// nothing, not even the lock file. `init` creates the file before it
     /// takes the lock.
     async fn lock(&self, target: &Target, timeout: Duration) -> Result<HeldLock, MigrationError> {
-        lock_file(target, timeout, None)
+        lock_file(target, timeout, false)
             .await?
             .ok_or_else(in_memory_refusal)
     }
@@ -120,7 +120,7 @@ impl CatalogMigrations for SqliteCatalogMigrations {
         target: &Target,
         timeout: Duration,
     ) -> Result<Option<HeldLock>, MigrationError> {
-        lock_file(target, timeout, Some((self, target))).await
+        lock_file(target, timeout, true).await
     }
 
     async fn run(
@@ -196,7 +196,7 @@ fn locked_location(lock: &HeldLock) -> Result<&str, MigrationError> {
 async fn lock_file(
     target: &Target,
     timeout: Duration,
-    waiting: Option<(&dyn CatalogMigrations, &Target)>,
+    waiting: bool,
 ) -> Result<Option<HeldLock>, MigrationError> {
     let location = target.location.as_str();
     let file = crate::serve_lock::database_file(location)

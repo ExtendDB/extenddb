@@ -495,8 +495,7 @@ pub enum WhenCurrent {
     Run,
     /// Release the lock without calling the backend's run, and return a
     /// report with no step: a server starting under `catalog_upgrade =
-    /// "apply"`, which serves the catalog as it is. The lock is taken with
-    /// [`CatalogMigrations::lock_unless_migrated`].
+    /// "apply"`, which serves the catalog as it is.
     Release,
 }
 
@@ -508,17 +507,6 @@ pub fn nothing_to_apply(status: &CatalogStatus) -> bool {
         status,
         CatalogStatus::Current { .. } | CatalogStatus::AheadCompatible { .. }
     )
-}
-
-/// The read of [`CatalogMigrations::lock_unless_migrated`]: whether the
-/// status of the catalog at `target`, read with no lock, leaves a `migrate`
-/// run nothing to apply ([`nothing_to_apply`]). A read that fails answers
-/// `false`, so the wait goes on.
-pub async fn migrated(migrations: &dyn CatalogMigrations, target: &Target) -> bool {
-    migrations
-        .status(target)
-        .await
-        .is_ok_and(|status| nothing_to_apply(&status))
 }
 
 /// [`run_locked`], returning a report with no step instead of calling the
@@ -572,9 +560,7 @@ pub async fn run_with_status(
 /// ([`run_locked`]), and release it on every exit path. `migrate --yes`
 /// and a server starting under `catalog_upgrade = "apply"` both run this;
 /// `when_current` says what a `migrate` run does when the status under the
-/// lock leaves it nothing to apply. Under [`WhenCurrent::Release`] the lock
-/// is taken with [`CatalogMigrations::lock_unless_migrated`], and a catalog
-/// it finds migrated returns a report with no step.
+/// lock leaves it nothing to apply.
 ///
 /// # Errors
 ///

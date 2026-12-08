@@ -84,6 +84,10 @@ fn held(lock: &HeldLock) -> Result<&Held, MigrationError> {
 #[cfg(feature = "test-util")]
 #[must_use]
 pub fn held_lock_for_tests(lock: MigrationLock, target: MongoTarget) -> HeldLock {
+    held_lock(lock, target)
+}
+
+fn held_lock(lock: MigrationLock, target: MongoTarget) -> HeldLock {
     HeldLock::new(target.connection_string.clone(), Held { lock, target })
 }
 
@@ -137,9 +141,7 @@ impl CatalogMigrations for MongoCatalogMigrations {
             Timing::PRODUCTION,
         )
         .await
-        .map(|(lock, target)| {
-            HeldLock::new(target.connection_string.clone(), Held { lock, target })
-        })
+        .map(|(lock, target)| held_lock(lock, target))
     }
 
     /// The status is read as the holder once the lock document is held,
@@ -164,13 +166,7 @@ impl CatalogMigrations for MongoCatalogMigrations {
             return Ok(None);
         }
         let lock = wait_for_servers(lock, started + read.elapsed(), timeout).await?;
-        Ok(Some(HeldLock::new(
-            mongo.connection_string.clone(),
-            Held {
-                lock,
-                target: mongo,
-            },
-        )))
+        Ok(Some(held_lock(lock, mongo)))
     }
 
     async fn run(

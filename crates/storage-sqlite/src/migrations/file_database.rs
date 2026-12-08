@@ -12,8 +12,7 @@
 use std::time::Duration;
 
 use extenddb_storage::migrations::{
-    CatalogMigrations, CatalogStatus, MigrationBackend, MigrationError, RunReport, Runner, Target,
-    migrated,
+    CatalogStatus, MigrationBackend, MigrationError, RunReport, Runner, nothing_to_apply,
 };
 
 use super::{MigrationLock, SqliteMigrations};
@@ -24,10 +23,10 @@ const MAX_LOCK_WAIT: Duration = Duration::from_secs(86_400);
 /// Take the lock `extenddb serve` holds on the database file, retrying every
 /// 250 ms while another process holds it, for up to `timeout`. `Ok(None)` for
 /// an in-memory database, which no other process can open. With `waiting`
-/// (a server that starts under `catalog_upgrade = "apply"`), the status of
-/// the catalog it names is read on a read-only connection before each retry,
-/// and `Ok(None)` also when a read finds the catalog migrated
-/// ([`migrated`]): a server that migrated the catalog and serves it holds
+/// (a server that starts under `catalog_upgrade = "apply"`), the status is
+/// read on a read-only connection ([`catalog_status`]) before each retry,
+/// and `Ok(None)` also when a read finds the catalog `Current` or
+/// `AheadCompatible`: a server that migrated the catalog and serves it holds
 /// the lock until it stops.
 ///
 /// # Errors
@@ -37,7 +36,7 @@ const MAX_LOCK_WAIT: Duration = Duration::from_secs(86_400);
 pub async fn lock_for_migration(
     location: &str,
     timeout: Duration,
-    waiting: Option<(&dyn CatalogMigrations, &Target)>,
+    waiting: bool,
 ) -> Result<Option<MigrationLock>, MigrationError> {
     let Some(file) = crate::serve_lock::database_file(location).map_err(MigrationError::Store)?
     else {
@@ -59,8 +58,10 @@ pub async fn lock_for_migration(
                     )));
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Some((migrations, target)) = waiting
-                    && migrated(migrations, target).await
+                if waiting
+                    && catalog_status(location)
+                        .await
+                        .is_ok_and(|status| nothing_to_apply(&status))
                 {
                     return Ok(None);
                 }
@@ -109,7 +110,7 @@ pub async fn migrate(
     {
         return Err(in_memory_refusal());
     }
-    let _lock = lock_for_migration(location, lock_timeout, None).await?;
+    let _lock = lock_for_migration(location, lock_timeout, false).await?;
     run_on_file(location, release).await
 }
 

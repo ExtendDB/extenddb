@@ -597,7 +597,7 @@ async fn a_dev_server_refuses_a_catalog_that_needs_attention() {
 async fn a_server_refuses_while_a_migration_holds_the_database() {
     let db = temp_db("serve-locked");
     let location = current_catalog(&db).await;
-    let lock = super::lock_for_migration(&location, Duration::ZERO, None)
+    let lock = super::lock_for_migration(&location, Duration::ZERO, false)
         .await
         .expect("the migration lock");
     let err = refusal(start(&location, false).await);
@@ -798,7 +798,7 @@ async fn the_lock_is_retried_and_times_out_with_exit_6() {
     run(&db).await.expect("fresh");
     let server = crate::serve_lock::ServeLock::acquire(&db).expect("server lock");
     let started = std::time::Instant::now();
-    let err = super::lock_for_migration(&db.to_string_lossy(), Duration::from_millis(600), None)
+    let err = super::lock_for_migration(&db.to_string_lossy(), Duration::from_millis(600), false)
         .await
         .expect_err("held");
     assert!(started.elapsed() >= Duration::from_millis(500), "it waited");
@@ -808,7 +808,7 @@ async fn the_lock_is_retried_and_times_out_with_exit_6() {
         tokio::time::sleep(Duration::from_millis(400)).await;
         drop(server);
     });
-    super::lock_for_migration(&db.to_string_lossy(), Duration::from_secs(5), None)
+    super::lock_for_migration(&db.to_string_lossy(), Duration::from_secs(5), false)
         .await
         .expect("taken after the server stops")
         .expect("a file database");
