@@ -531,24 +531,20 @@ impl PostgresEngine {
         // Commit catalog metadata first, then create data tables on data_pool.
         // If data DDL fails, the catalog entry is cleaned up (see below).
 
-        // Initialize stream shards and label if streams are enabled on this table.
-        let stream_label = match input
+        // Set the stream label in the catalog transaction. The shards are
+        // inserted with the data tables below, once this row is committed: on
+        // a layout where catalog and data share one database, `stream_shards`
+        // has a foreign key to `tables`, and holding a second connection from
+        // the same pool while this transaction is open can also exhaust it.
+        let stream_view = input
             .stream_specification
             .as_ref()
             .filter(|s| s.stream_enabled)
-            .and_then(|s| s.stream_view_type)
-        {
-            Some(view_type) => Some(
-                Self::init_stream_shards(
-                    &mut tx,
-                    &self.data_pool,
-                    account_id,
-                    &input.table_name,
-                    &table_id,
-                    view_type,
-                )
-                .await?,
-            ),
+            .and_then(|s| s.stream_view_type);
+        let stream_label = match stream_view {
+            Some(_) => {
+                Some(Self::set_new_stream_label(&mut tx, account_id, &input.table_name).await?)
+            }
             None => None,
         };
 
@@ -610,6 +606,12 @@ impl PostgresEngine {
                     )
                     .await?;
                 }
+            }
+
+            // The shards share the data transaction, so a failure here rolls
+            // them back with the data tables and leaves no stream rows.
+            if let (Some(label), Some(view_type)) = (&stream_label, stream_view) {
+                Self::insert_stream_shards_in(&mut data_tx, &table_id, label, view_type).await?;
             }
 
             data_tx
