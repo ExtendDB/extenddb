@@ -269,6 +269,12 @@ fn number_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
             "One or more parameter values were invalid: An number set  may not be empty".to_owned(),
         );
     }
+    // A number that cannot be normalized keeps its spelling in the set, so
+    // that the operation's number check refuses it. A zero of 19 or more
+    // characters is one of these, and `BatchWriteItem` stores it as `0`
+    // ([`crate::validation::number::is_long_zero`]): for the duplicate check
+    // it is `0`, so a set holding two zeros is refused as it is on every other
+    // path.
     let set: BTreeSet<String> = arr
         .iter()
         .map(|v| {
@@ -277,7 +283,11 @@ fn number_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
                 .unwrap_or_else(|_| s.to_owned()))
         })
         .collect::<Result<_, String>>()?;
-    if set.len() != arr.len() {
+    let zeros = set
+        .iter()
+        .filter(|m| *m == "0" || crate::validation::number::is_long_zero(m))
+        .count();
+    if set.len() != arr.len() || zeros > 1 {
         let values: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
         let repr = values.join(", ");
         return Err(format!(
@@ -321,6 +331,30 @@ fn binary_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A zero of 19 or more characters is stored as `0` by `BatchWriteItem`, so
+    // a set holding two zeros is a duplicate there as it is on every other
+    // path. The set keeps the spelling, for the operation's number check.
+    #[test]
+    fn a_number_set_of_two_zeros_is_a_duplicate_whatever_their_spelling() {
+        let long = "00000000000000E-131";
+        let other = "0".repeat(19);
+        for set in [
+            serde_json::json!(["0", long]),
+            serde_json::json!([long, "0"]),
+            serde_json::json!([long, other]),
+            serde_json::json!(["0", "0E0"]),
+        ] {
+            let err = serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set })).unwrap_err();
+            assert!(
+                err.to_string().contains("contains duplicates"),
+                "{set}: {err}"
+            );
+        }
+        for set in [serde_json::json!([long]), serde_json::json!([long, "1"]), serde_json::json!(["0", "1"])] {
+            serde_json::from_value::<AttributeValue>(serde_json::json!({ "NS": set })).unwrap();
+        }
+    }
 
     #[test]
     fn string_roundtrip() {

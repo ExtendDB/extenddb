@@ -493,6 +493,18 @@ fn batch_write_item_cannot_convert_a_zero_whose_scale_is_over_32_bits() {
     assert_eq!(four_paths("0E-2147483649")[1], Err(UNDERFLOW.to_owned()));
 }
 
+// The largest scale that fits in 32 bits is not the unconvertible case. The
+// answer here is the code's, not measured on the service: it separates the
+// rule `scale > i32::MAX` from `scale >= i32::MAX`.
+#[test]
+fn batch_write_item_reads_a_zero_of_the_largest_32_bit_scale_as_an_underflow() {
+    let input: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+        {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": "0E-2147483647"}}}},
+    ]}}))
+    .unwrap();
+    assert_eq!(refused(batch_write_item(&input)), UNDERFLOW);
+}
+
 fn transact(action: Value) -> TransactWriteItem {
     serde_json::from_value(action).unwrap()
 }
