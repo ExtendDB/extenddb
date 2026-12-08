@@ -32,7 +32,7 @@ decision, write a new ADR.
 
 | # | Title | Status |
 |---|-------|--------|
-| [0001](0001-documentation-format.md) | Documentation format — Markdown over LaTeX | Accepted |
+| [0001](0001-documentation-format.md) | Documentation format: Markdown over LaTeX | Accepted |
 | [0002](0002-sql-injection-defense.md) | SQL injection defense | Accepted |
 | [0003](0003-catalog-migration-mechanism.md) | Adopt sqlx::migrate for PostgreSQL catalog and data schema migrations | Superseded by [ADR-0023](0023-catalog-migrations.md) |
 | [0004](0004-vector-search-exact-scan.md) | Vector search is an exact scan over one row per vector | Accepted |
@@ -45,8 +45,8 @@ decision, write a new ADR.
 | [0014](0014-cassandra-upsert-semantics.md) | Cassandra: natural UPSERT semantics | Accepted |
 | [0015](0015-cassandra-account-keyspace-provisioning.md) | Cassandra: account keyspace provisioning timing | Accepted |
 | [0016](0016-cassandra-index-table-primary-key-structure.md) | Cassandra: index table primary-key structure | Accepted |
-| [0017](0017-cassandra-transaction-implementation.md) | Cassandra: TransactWriteItems / TransactGetItems implementation | Accepted |
-| [0018](0018-cassandra-stream-implementation.md) | Cassandra: DynamoDB Streams implementation | Accepted |
+| [0017](0017-cassandra-transaction-implementation.md) | Cassandra: TransactWriteItems / TransactGetItems implementation | Draft |
+| [0018](0018-cassandra-stream-implementation.md) | Cassandra: DynamoDB Streams implementation | Draft |
 | [0019](0019-cassandra-logical-backup-restore.md) | Cassandra: logical backup and restore | Superseded in part by [the backup and restore design](../design/15-backup-restore.md) (section 10) |
 | [0020](0020-cassandra-occ-update-item.md) | Cassandra: optimistic concurrency control for UpdateItem and PutItem | Accepted |
 | [0021](0021-cassandra-lwt-delete-atomicity-gap.md) | Cassandra: LWT delete atomicity gap and required worker/saga pattern | Accepted |
