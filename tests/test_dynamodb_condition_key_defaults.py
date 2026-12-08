@@ -468,9 +468,9 @@ def test_a_write_that_returns_the_stored_item_holds_return_values_all_old(
     ALL_OLD: in place of NONE on a single-item write, and as a second value
     that the policy must also allow on an UpdateItem with another ReturnValues
     and on a transaction Put, Update or Delete. A Deny on NONE does not refuse
-    a single-item write, and a Deny on either value refuses an UpdateItem with
-    another ReturnValues and a transaction Put. Measured on DynamoDB on
-    2026-12-08."""
+    a PutItem with no ReturnValues or with ReturnValues NONE, and a Deny on
+    either value refuses an UpdateItem with ReturnValues ALL_NEW and a
+    transaction Put. Measured on DynamoDB on 2026-12-08."""
     first, *rest = write.split()
     action = f"{rest[0]}Item" if first == "TransactWriteItems" else first
     client = client_for(_return_values_policy(table_arn, action, allowed, denied))
