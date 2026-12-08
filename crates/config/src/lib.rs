@@ -645,10 +645,12 @@ pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
 /// Redact password from a connection string for safe logging (REQ-LOG-002).
 ///
 /// Uses the backend-specific operations engine to handle different connection
-/// string formats (`PostgreSQL`).
+/// string formats (`PostgreSQL`). With no engine registered nothing tells
+/// which part is secret, so the string is not shown.
 #[must_use]
 pub fn redact_password(conn: &str) -> String {
-    extenddb_storage::operations::redact_connection_string(conn).unwrap_or_else(|_| conn.to_owned())
+    extenddb_storage::operations::redact_connection_string(conn)
+        .unwrap_or_else(|_| "***".to_owned())
 }
 
 /// Return the current OS username, falling back to given default username: e.g. `"postgres"`.
@@ -698,3 +700,7 @@ mod sample_toml_support;
 mod sample_toml_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "redact_password_tests.rs"]
+mod redact_password_tests;
