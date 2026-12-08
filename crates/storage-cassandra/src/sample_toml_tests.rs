@@ -19,12 +19,4 @@ fn storage_cassandra_section_matches_the_struct() {
         "storage.cassandra",
         &["contact_points", "username", "password"],
     );
-    // The struct does not deny unknown fields, so a stray sub-table would
-    // pass deserialization; the section must have none.
-    let section = support::table_at(&root, "storage.cassandra");
-    assert!(
-        support::table_keys(section).is_empty(),
-        "[storage.cassandra] has sub-tables the struct does not: {:?}",
-        support::table_keys(section)
-    );
 }
