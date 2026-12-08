@@ -160,6 +160,11 @@ impl SqliteEngine {
             stored_table_class,
             stored_transition_at,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+        // A DELETING table has its own sentence on the service (measured
+        // 2026-10-24); every other non-ACTIVE status keeps the existing one.
+        if status == "DELETING" {
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
+        }
         if status != "ACTIVE" {
             return Err(StorageError::TableNotActive(input.table_name.clone()));
         }
