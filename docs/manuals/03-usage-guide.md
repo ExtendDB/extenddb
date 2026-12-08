@@ -375,7 +375,7 @@ aws dynamodb create-table \
 
 Stream view types: `KEYS_ONLY`, `NEW_IMAGE`, `OLD_IMAGE`, `NEW_AND_OLD_IMAGES`.
 
-**Important: SDK users need a separate `dynamodbstreams` client.** DynamoDB and DynamoDB Streams are separate services in every AWS SDK. Both clients must point at the same ExtendDB endpoint URL. See the [full walkthrough](../getting-started.md) for Python examples and the polling pattern.
+**Important: SDK users need a separate `dynamodbstreams` client.** DynamoDB and DynamoDB Streams are separate services in every AWS SDK. Both clients must point at the same ExtendDB endpoint URL. See [First requests](../first-requests.md#dynamodb-streams) for Python examples and the polling pattern.
 
 Read stream records:
 
@@ -1208,8 +1208,8 @@ Inputs are read and reports are written through the one store `[bulk] store`
 selects, independent of the `[import]` and `[export]` sections that serve
 `ImportTable` and `ExportTableToPointInTime`: `s3` for AWS S3 or an
 S3-compatible service (`[bulk.s3]`), or `filesystem` for one directory tree
-beneath `[bulk.filesystem] path`. The [Admin Guide](05-admin-guide.md)
-describes both. An `http` `[bulk.s3] endpoint_url` must name a loopback host
+beneath `[bulk.filesystem] path`. The
+[Admin Guide](05-admin-guide.md#bulk-operation-store) describes both. An `http` `[bulk.s3] endpoint_url` must name a loopback host
 (`127.x.y.z`, `::1` or `localhost`); any other `http` endpoint refuses
 startup unless `[bulk.s3] allow_insecure_endpoint = true`. In dev mode with
 no `[bulk]` section the filesystem store is enabled at `./.extenddb/buckets`.
@@ -1222,8 +1222,8 @@ The
 `bulk_operation_lease_seconds`, `bulk_operation_worker_concurrency`,
 `bulk_operation_worker_per_account`, `bulk_put_write_units_per_second`,
 `bulk_operation_retention_days`) are
-listed in the [Admin Guide](05-admin-guide.md) and in
-`extenddb.sample.toml`. These limits are configuration of this server, not
+listed on the [Configuration](../configuration.md#limits) page, which is
+generated from `extenddb.sample.toml`. These limits are configuration of this server, not
 properties of the DynamoDB API; the values in force are whatever the
 deployment sets.
 
@@ -1327,34 +1327,11 @@ ExtendDB returns the DynamoDB error types and, where measured against the servic
 | `UnrecognizedClientException` | 403 | Invalid access key |
 | `InternalServerError` | 500 | Unexpected server error |
 
-## Supported Features Summary
+## Supported features
 
-| Feature | Status |
-|---------|--------|
-| CreateTable / DeleteTable / DescribeTable / ListTables / UpdateTable | ✓ |
-| PutItem / GetItem / UpdateItem / DeleteItem | ✓ |
-| Query / Scan (with filter, projection, pagination) | ✓ |
-| BatchWriteItem / BatchGetItem | ✓ |
-| TransactWriteItems / TransactGetItems | ✓ |
-| Global Secondary Indexes (GSI) | ✓ |
-| Vector indexes and SearchVectors | ✓ (PostgreSQL requires the pgvector extension) |
-| Local Secondary Indexes (LSI) | ✓ |
-| DynamoDB Streams | ✓ |
-| ConditionExpression / FilterExpression / UpdateExpression / ProjectionExpression | ✓ |
-| KeyConditionExpression | ✓ |
-| ReturnValues / ReturnConsumedCapacity | ✓ |
-| TTL (DescribeTimeToLive / UpdateTimeToLive) | ✓ |
-| Tagging (TagResource / UntagResource / ListTagsOfResource) | ✓ |
-| SigV4 Authentication | ✓ |
-| IAM Policy Evaluation | ✓ |
-| Legacy API (Expected, AttributeUpdates, AttributesToGet) | ✓ |
-| Bulk operations (StartBulkPutItems, DescribeBulkOperation, ListBulkOperations, CancelBulkOperation) | ✓ (on an S3 or filesystem store; not on the MongoDB or Cassandra backends) |
-| PartiQL (ExecuteStatement, BatchExecuteStatement, ExecuteTransaction) | ✓ (behind the `partiql` build feature, on by default; see the [PartiQL section](../differences-from-dynamodb.md#partiql) of Differences from DynamoDB) |
-| DAX | ✗ (not applicable) |
-| Global Tables | ✗ (not implemented: the Global Tables operations answer `UnknownOperationException`; `UpdateTable` with `ReplicaUpdates` answers `ValidationException`) |
-| On-demand backups (CreateBackup / RestoreTableFromBackup) | ✓: CreateBackup to the configured filesystem or S3 backup store on PostgreSQL, SQLite and MongoDB (in-catalog without one and on Cassandra); RestoreTableFromBackup from the store into every backend (a filesystem or S3 store; a backup taken on one backend restores into another once the target's catalog has a row for it: copy its prefix under the target's root and run `extenddb backup sync`, or adopt the source's root with `extenddb backup sync --adopt-store`, which moves the root to the target's catalog: stop the source's servers first, and they then report the store owned by another catalog), and of in-catalog backups |
-| Point-in-time recovery | ✗ (`UpdateContinuousBackups` refuses to enable it; see differences-from-dynamodb.md) |
-| Import/Export (local filesystem) | ✓ (FileSource instead of S3) |
+The status of every feature area (implemented, not implemented, or implemented with a difference) is
+recorded in one place: the [Feature Status](../differences-from-dynamodb.md#feature-status) table on
+the Differences from DynamoDB page. That page also lists every measured behavioral difference by area.
 
 ---
 

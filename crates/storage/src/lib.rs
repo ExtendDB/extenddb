@@ -17,6 +17,9 @@ pub mod bulk_operation_store;
 #[cfg(feature = "test-util")]
 pub mod bulk_operation_store_contract;
 pub mod config;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod config_secret_support;
 pub mod diagnostics;
 pub mod diagnostics_store;
 pub mod error;

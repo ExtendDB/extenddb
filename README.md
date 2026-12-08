@@ -56,11 +56,11 @@ The binary is `target/release/extenddb`. Continue with [Make your first request]
 
 Other routes:
 
-- **PostgreSQL** (the default build): `cargo build --release`, and a PostgreSQL 14 or later server. `init` connects to the server you name with `--pg-host` and `--pg-port`, as the admin role you name with `--pg-user`, and reads that role's password from `EXTENDDB_PG_PASSWORD` ([remote PostgreSQL](docs/getting-started.md#remote-postgresql--aurora), [local setup](docs/local-postgres-setup.md)).
-- **MongoDB** or **Cassandra**: `cargo build --release --no-default-features --features mongodb` (or `cassandra`). Initialize with the [MongoDB](docs/local-mongodb-setup.md#initializing-extenddb-with-mongodb) or [Cassandra](docs/cassandra-setup.md) setup guide. On MongoDB, `init` needs an `extenddb.toml` that already holds the connection string, and the first request needs an account that you create; the MongoDB guide gives both steps.
+- **PostgreSQL** (the default build): `cargo build --release`, and a PostgreSQL 14 or later server. `init` connects to the server you name with `--pg-host` and `--pg-port`, as the admin role you name with `--pg-user`, and reads that role's password from `EXTENDDB_PG_PASSWORD` ([remote PostgreSQL](docs/install-from-source.md#initialize-on-postgresql), [local setup](docs/install-from-source.md#install-postgresql)).
+- **MongoDB** or **Cassandra**: `cargo build --release --no-default-features --features mongodb` (or `cassandra`). Initialize with the [MongoDB steps](docs/install-from-source.md#initialize-on-mongodb) of Install from source or the [Cassandra](docs/cassandra-setup.md) setup guide. On MongoDB, `init` needs an `extenddb.toml` that already holds the connection string, and the first request needs an account that you create; the MongoDB steps give both.
 - **Container images** that hold the server only and connect to a database you run: [PostgreSQL](docker/README.md), [MongoDB](docker/README-mongodb.md), [Cassandra](docker/README-cassandra.md). The SQLite backend has no production image.
 - **For local development and CI**, the [`@extenddb/dev`](packaging/npm/README.md) npm package and the [`extenddb/extenddb-dev`](docs/dev-image.md) image run a dev-mode SQLite build. Dev mode uses plain HTTP and seeds an example key that can do everything, so keep a dev-mode server on loopback. At startup it migrates a catalog that is behind it, after it copies the database file.
-- **Installer scripts** that check for Rust, PostgreSQL and Python 3, then install the Python requirements into `.venv` (from the network), build the PostgreSQL binary and build the PDF manuals: `scripts/install-linux.sh` and `scripts/install-macos.sh` ([Linux](docs/manuals/08-install-linux.md), [macOS](docs/manuals/09-install-macos.md)).
+- **Installer scripts** that check for Rust, PostgreSQL and Python 3, then install the Python requirements into `.venv` (from the network), build the PostgreSQL binary and build the PDF manuals: `scripts/install-linux.sh` and `scripts/install-macos.sh` ([Installer scripts](docs/install-from-source.md#installer-scripts)).
 - **In a web browser**: the [experimental WebAssembly build](#experimental-webassembly-build) answers DynamoDB requests from JavaScript, with no ExtendDB server. You build it with `wasm-pack`, as [Building it](docs/webassembly.md#building-it) describes.
 
 To update, stop the server, run `git pull` and the same `cargo build`, run `./target/release/extenddb migrate` to list pending migrations and `./target/release/extenddb migrate --yes` to apply them, then start the server again.
@@ -141,7 +141,7 @@ aws dynamodb get-item --endpoint-url https://127.0.0.1:18443 \
             "SongTitle": {"S": "Call Me Today"}}'
 ```
 
-`get-item` prints the item shown at the top of this page. An AWS SDK takes the same endpoint, region, key and certificate. [Getting Started](docs/getting-started.md) covers the other backends and the web console, and [`samples/`](samples/) has Python examples.
+`get-item` prints the item shown at the top of this page. An AWS SDK takes the same endpoint, region, key and certificate. [Install from source](docs/install-from-source.md) covers the other backends, the [Admin Guide](docs/manuals/05-admin-guide.md) covers the web console, and [`samples/`](samples/) has Python examples.
 
 Stop the server with `./target/release/extenddb stop`. To undo step 4, run `unset AWS_PROFILE AWS_REGION AWS_CA_BUNDLE AWS_PAGER`; the `extenddb` profile stays in `~/.aws/` until you delete it.
 
@@ -257,7 +257,7 @@ The [WebAssembly build](docs/webassembly.md) page says [what it does not do](doc
 
 ## Documentation
 
-[Getting Started](docs/getting-started.md) walks through setup on each backend. The [Admin Guide](docs/manuals/05-admin-guide.md) covers the CLI, configuration and IAM. The [Deployment Guide](docs/manuals/11-deployment-guide.md), [Security Model](docs/manuals/10-security-model.md) and [Backup and Restore](docs/manuals/14-backup-and-restore.md) cover running ExtendDB in production. Also see the [Architecture Guide](docs/manuals/01-architecture-guide.md), [Differences from DynamoDB](docs/differences-from-dynamodb.md), the [Versioning and Support Policy](docs/versioning.md), [Troubleshooting](docs/troubleshooting.md), [Verifying Container Images](docs/verifying-images.md) and the [WebAssembly build](docs/webassembly.md). `python3 docs/build-docs.py` builds the manuals as PDFs, with the packages in [`requirements.txt`](requirements.txt).
+[Install from source](docs/install-from-source.md) walks through setup on each backend. The [Admin Guide](docs/manuals/05-admin-guide.md) covers the CLI, configuration and IAM. The [Deployment Guide](docs/manuals/11-deployment-guide.md), [Security Model](docs/manuals/10-security-model.md) and [Backup and Restore](docs/manuals/14-backup-and-restore.md) cover running ExtendDB in production. Also see the [Architecture Guide](docs/manuals/01-architecture-guide.md), [Differences from DynamoDB](docs/differences-from-dynamodb.md), the [Versioning and Support Policy](docs/versioning.md), [Troubleshooting](docs/troubleshooting.md), [Verifying Container Images](docs/verifying-images.md) and the [WebAssembly build](docs/webassembly.md). `python3 docs/build-docs.py` builds the manuals as PDFs, with the packages in [`requirements.txt`](requirements.txt).
 
 ## Contributing
 
