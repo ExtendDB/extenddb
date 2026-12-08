@@ -134,12 +134,14 @@ impl ClaimedRowTimes {
     }
 
     /// Hold the claim until the coordinator's clock has passed the time the
-    /// item's cells are deleted at, counted from `pinned_at`, the instant the
-    /// request pinned its time after the claim answered, and at most
-    /// `AHEAD_WARNING_MICROS`. That time is at or above the claim's ballot
-    /// when this host's clock leads the coordinator's, or when it falls in the
-    /// millisecond of the ballot. Without the wait, a Paxos write after the
-    /// release could land below the tombstone and stay hidden.
+    /// item's cells are deleted at, and at most `AHEAD_WARNING_MICROS`. The
+    /// wait counts from `pinned_at`, the instant the request pinned its time
+    /// after the claim answered. The coordinator chose the claim's ballot
+    /// before the claim's first Paxos round, so with the clocks in step the
+    /// pinned time is above the ballot in nearly every call, and the wait is
+    /// the claim's latency plus 1 ms. A lead of this host's clock over the
+    /// coordinator's adds to the wait. Without the wait, a Paxos write after
+    /// the release could land below the tombstone and stay hidden.
     async fn wait_for_coordinator(&self, pinned_at: tokio::time::Instant) {
         if let (Some(item), Some(claim)) = (self.item, self.claim)
             && item >= claim
