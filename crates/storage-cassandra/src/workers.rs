@@ -890,6 +890,28 @@ async fn recover_stale_backfills(
                 }
             };
 
+        // Take the index only while its row is as the scan read it: since
+        // the scan, another pass (of this server or another) may have taken
+        // it, or its backfill may have ended. The heartbeat tells a later
+        // scan that the index is taken.
+        let claim = format!(
+            "UPDATE {catalog_ks}.indexes SET backfill_heartbeat = toTimestamp(now()) \
+             WHERE table_id = ? AND index_name = ? \
+             IF index_status = 'CREATING' AND backfill_heartbeat = ?"
+        );
+        if !matches!(
+            crate::cassandra_util::apply_lwt::<extenddb_storage::error::StorageError>(
+                &engine.session,
+                &claim,
+                cdrs_tokio::query_values!(table_id.as_str(), index_name.as_str(), heartbeat_ms),
+                "gsi_recovery_claim",
+            )
+            .await,
+            Ok(true)
+        ) {
+            continue;
+        }
+
         tracing::info!(
             "gsi_recovery: recovering stale backfill for index '{index_name}' \
              (table_id={table_id}, index_id={index_id})"
@@ -898,12 +920,13 @@ async fn recover_stale_backfills(
         // Drop and recreate the data table so we start from a clean slate.
         if let Err(e) = engine.drop_index_data_table(account_ks, &index_id).await {
             tracing::warn!("gsi_recovery: drop data table for {index_name}: {e}");
+            release_index(engine, &table_id, &index_name).await;
             continue;
         }
-        // The CREATE TABLE fails on a node that still has the table.
-        if !schema_agreed(engine, &index_name, shutdown).await {
-            continue;
-        }
+        // The CREATE TABLE fails on a node that still has the table. It goes
+        // out after a failed wait too: while the nodes disagree, the index
+        // then lacks a table only when the CREATE fails.
+        schema_agreed(engine, &index_name, shutdown).await;
         if let Err(e) = engine
             .create_index_data_table(
                 account_ks,
@@ -916,6 +939,7 @@ async fn recover_stale_backfills(
             .await
         {
             tracing::warn!("gsi_recovery: recreate data table for {index_name}: {e}");
+            release_index(engine, &table_id, &index_name).await;
             continue;
         }
 
@@ -930,11 +954,13 @@ async fn recover_stale_backfills(
         .await
         {
             tracing::warn!("gsi_recovery: take hold for {index_name}: {e}");
+            release_index(engine, &table_id, &index_name).await;
             continue;
         }
 
         // The backfill writes into the table at once.
         if !schema_agreed(engine, &index_name, shutdown).await {
+            release_index(engine, &table_id, &index_name).await;
             continue;
         }
 
@@ -1041,6 +1067,23 @@ async fn schema_agreed(
         }
         None => false,
     }
+}
+
+/// Clear the heartbeat a pass wrote to take the index `index_name`, once a
+/// step before its backfill has failed, so that the next pass takes it
+/// again at once instead of after the stale threshold.
+async fn release_index(engine: &CassandraEngine, table_id: &str, index_name: &str) {
+    let _ = crate::cassandra_util::execute::<extenddb_storage::error::StorageError>(
+        &engine.session,
+        &format!(
+            "UPDATE {}.indexes SET backfill_heartbeat = null \
+             WHERE table_id = ? AND index_name = ?",
+            engine.catalog_keyspace()
+        ),
+        cdrs_tokio::query_values!(table_id, index_name),
+        "gsi_recovery_release",
+    )
+    .await;
 }
 
 /// Returns true if the error indicates the index table no longer exists.

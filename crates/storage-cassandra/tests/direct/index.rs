@@ -1672,18 +1672,21 @@ async fn a_backfill_the_recovery_worker_started_ends_before_the_worker_returns()
         .await
         .expect("add the index");
 
-    // The backfill writes its heartbeat after its first page.
+    // The recovery writes a heartbeat when it takes the index, and the
+    // backfill writes a later one after its first page.
     let table_id = table.key_info.table_id.clone();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let mut taken = None;
     let index_id = loop {
         let (status, heartbeat, index_id) = index_state(&engine, &table_id, "StatusIndex").await;
-        if heartbeat.is_some() {
+        if taken.is_some() && heartbeat > taken {
             assert_eq!(
                 status, "CREATING",
                 "the backfill of {ITEMS} items ended before its first heartbeat was read"
             );
             break index_id;
         }
+        taken = taken.or(heartbeat);
         assert!(
             tokio::time::Instant::now() < deadline,
             "the backfill wrote no heartbeat within 120 s"
