@@ -806,11 +806,14 @@ impl CassandraEngine {
                         return Err(e);
                     }
 
-                    // A write sent after this answer can reach any node, and
-                    // a synchronous index's writes go into the table at once,
-                    // so every live node must have it first (#1610). When the
-                    // nodes do not agree in time, the index stays CREATING:
-                    // the backfill recovery waits again before it writes.
+                    // Answer once every live node has the table (#1610), so a
+                    // write sent after the answer finds it on whichever node
+                    // it reaches. A synchronous index writes into the table
+                    // from the CREATING row on, so a write sent before the
+                    // answer can still reach a node without it (#1670). When
+                    // the nodes do not agree in time, the index stays
+                    // CREATING: the backfill recovery waits again before it
+                    // writes.
                     if let Err(e) = crate::migrations::wait_for_agreement(
                         &self.session,
                         crate::migrations::AGREEMENT_TIMEOUT,
