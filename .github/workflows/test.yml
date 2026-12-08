@@ -24,7 +24,7 @@ jobs:
     # runner group. PR_RUNNER changes the label of pull requests from branches
     # of this repository. See integration.yml.
     runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       matrix:
         toolchain: [stable, "1.94.0"]
@@ -35,6 +35,7 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v0-cold-1644
           # Only pushes to main save, so other runs restore main's cache.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -104,6 +105,12 @@ jobs:
       - name: Print the S3 mock's log
         if: failure()
         run: cat moto.log || true
+      - name: Free disk at the end of the job (cold cache check)
+        if: always()
+        run: |
+          df -h /
+          du -sh target ~/.cargo ~/.rustup 2>/dev/null || true
+          docker system df || true
 
   # crates.io accepts only what `cargo package` can write. Each dependency
   # needs a version, and the dev-dependency cycle between extenddb-engine and

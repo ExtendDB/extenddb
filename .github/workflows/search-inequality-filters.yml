@@ -44,6 +44,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v0-cold-1644
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check that the browser build enables the feature on the engine, core and SQLite
         run: devtools/compile-out-search-inequality-filters --check on
@@ -55,6 +56,12 @@ jobs:
         run: |
           cargo test --locked --no-fail-fast -p extenddb-core -p extenddb-engine \
             -p extenddb-server -p extenddb-app --lib
+      - name: Free disk at the end of the job (cold cache check)
+        if: always()
+        run: |
+          df -h /
+          du -sh target ~/.cargo ~/.rustup 2>/dev/null || true
+          docker system df || true
 
   wire:
     runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
