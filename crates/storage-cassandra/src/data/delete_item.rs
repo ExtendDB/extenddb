@@ -161,6 +161,73 @@ impl ClaimedRowTimes {
     }
 }
 
+/// The base-row claim of a claimed delete, from the moment the claim answers
+/// until the delete releases it. A request that is dropped in between, as
+/// when its client gives up, releases a claim it took itself in a task of its
+/// own, so the claim does not hold the key until it expires (#1632). A drop
+/// leaves a claim that the caller passed in to the caller.
+struct HeldClaim {
+    engine: CassandraEngine,
+    key_info: TableKeyInfo,
+    key: Item,
+    claim: Option<uuid::Uuid>,
+    /// This request took the claim, so a drop releases it.
+    taken_here: bool,
+}
+
+impl HeldClaim {
+    /// Release the claim now. A drop after this releases nothing.
+    async fn release(&mut self) {
+        let claim = self.claim.take();
+        self.engine
+            .release_ttl_mutation_claim(&self.key_info, &self.key, claim)
+            .await;
+    }
+
+    /// Run the delete's batch, wait out its tombstones and release the claim
+    /// in a task of its own, which the request awaits. A client that gives up
+    /// drops the request and not the task.
+    async fn commit(
+        mut self,
+        batch: cdrs_tokio::query::QueryBatch,
+        times: ClaimedRowTimes,
+        pinned_at: tokio::time::Instant,
+    ) -> Result<(), StorageError> {
+        let written = tokio::spawn(async move {
+            let written = self.engine.session.run_batch(batch).await.map(drop);
+            // A batch that timed out can still land, so it waits too.
+            times.wait_for_coordinator(pinned_at).await;
+            self.release().await;
+            written.map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|written| written);
+        written.map_err(|error| StorageError::Internal(format!("Batch execution: {error}")))
+    }
+}
+
+impl Drop for HeldClaim {
+    fn drop(&mut self) {
+        // Drop cannot await. With no runtime to run the release on, the claim
+        // expires.
+        let (true, Some(claim), Ok(runtime)) = (
+            self.taken_here,
+            self.claim.take(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        let (engine, key_info, key) =
+            (self.engine.clone(), self.key_info.clone(), self.key.clone());
+        runtime.spawn(async move {
+            engine
+                .release_ttl_mutation_claim(&key_info, &key, Some(claim))
+                .await;
+        });
+    }
+}
+
 impl CassandraEngine {
     /// Implementation of `DataEngine::delete_item`.
     ///
@@ -461,6 +528,13 @@ impl CassandraEngine {
             let mutation_timestamp = chrono::Utc::now().timestamp_micros()
                 + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id);
             let pinned_at = tokio::time::Instant::now();
+            let mut held = HeldClaim {
+                engine: self.clone(),
+                key_info: key_info.clone(),
+                key: key.clone(),
+                claim: ttl_claim,
+                taken_here: allowed_prepared_txn_id.is_none(),
+            };
             crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
 
             // Delete the item (with index updates if needed).
@@ -478,8 +552,7 @@ impl CassandraEngine {
                     )
                     .await
             {
-                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                    .await;
+                held.release().await;
                 return Err(error);
             }
 
@@ -526,8 +599,7 @@ impl CassandraEngine {
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
                         Err(error) => {
-                            self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                                .await;
+                            held.release().await;
                             return Err(error);
                         }
                     };
@@ -544,8 +616,7 @@ impl CassandraEngine {
                 {
                     Ok(times) => times,
                     Err(error) => {
-                        self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                            .await;
+                        held.release().await;
                         return Err(error);
                     }
                 };
@@ -568,8 +639,7 @@ impl CassandraEngine {
                         sys_delay,
                     )
                 {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
+                    held.release().await;
                     return Err(error);
                 }
 
@@ -591,8 +661,7 @@ impl CassandraEngine {
                     {
                         Ok(enqueued) => enqueued,
                         Err(error) => {
-                            self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                                .await;
+                            held.release().await;
                             return Err(error);
                         }
                     }
@@ -609,8 +678,7 @@ impl CassandraEngine {
                         None,
                     )
                 {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
+                    held.release().await;
                     return Err(error);
                 }
 
@@ -622,13 +690,11 @@ impl CassandraEngine {
                 let built = match batch.build() {
                     Ok(built) => built,
                     Err(error) => {
-                        self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                            .await;
+                        held.release().await;
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                self.commit_claimed_delete(built, times, pinned_at, key_info, key, ttl_claim)
-                    .await?;
+                held.commit(built, times, pinned_at).await?;
 
                 if async_enqueued > 0 {
                     self.gsi_queue.notify_workers();
@@ -768,6 +834,13 @@ impl CassandraEngine {
             let mutation_timestamp = chrono::Utc::now().timestamp_micros()
                 + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id);
             let pinned_at = tokio::time::Instant::now();
+            let mut held = HeldClaim {
+                engine: self.clone(),
+                key_info: key_info.clone(),
+                key: key.clone(),
+                claim: ttl_claim,
+                taken_here: allowed_prepared_txn_id.is_none(),
+            };
             crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
 
             // Delete the item (with index updates if needed).
@@ -784,8 +857,7 @@ impl CassandraEngine {
                     )
                     .await
             {
-                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                    .await;
+                held.release().await;
                 return Err(error);
             }
 
@@ -830,8 +902,7 @@ impl CassandraEngine {
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
                         Err(error) => {
-                            self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                                .await;
+                            held.release().await;
                             return Err(error);
                         }
                     };
@@ -850,8 +921,7 @@ impl CassandraEngine {
                 {
                     Ok(times) => times,
                     Err(error) => {
-                        self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                            .await;
+                        held.release().await;
                         return Err(error);
                     }
                 };
@@ -874,8 +944,7 @@ impl CassandraEngine {
                         sys_delay,
                     )
                 {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
+                    held.release().await;
                     return Err(error);
                 }
 
@@ -897,8 +966,7 @@ impl CassandraEngine {
                     {
                         Ok(enqueued) => enqueued,
                         Err(error) => {
-                            self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                                .await;
+                            held.release().await;
                             return Err(error);
                         }
                     }
@@ -915,8 +983,7 @@ impl CassandraEngine {
                         None,
                     )
                 {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
+                    held.release().await;
                     return Err(error);
                 }
 
@@ -928,13 +995,11 @@ impl CassandraEngine {
                 let built = match batch.build() {
                     Ok(built) => built,
                     Err(error) => {
-                        self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                            .await;
+                        held.release().await;
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                self.commit_claimed_delete(built, times, pinned_at, key_info, key, ttl_claim)
-                    .await?;
+                held.commit(built, times, pinned_at).await?;
 
                 if async_enqueued > 0 {
                     self.gsi_queue.notify_workers();
@@ -1523,36 +1588,6 @@ impl CassandraEngine {
             partition_delete: at("partition_delete_at"),
             claim: at("claim_at"),
         })
-    }
-
-    /// Run a claimed delete's batch, wait out its tombstones and release the
-    /// claim in a task of its own, which the request awaits. A client that
-    /// gives up drops the request and not the task, so the claim does not
-    /// hold the key until it expires (#1632).
-    async fn commit_claimed_delete(
-        &self,
-        batch: cdrs_tokio::query::QueryBatch,
-        times: ClaimedRowTimes,
-        pinned_at: tokio::time::Instant,
-        key_info: &TableKeyInfo,
-        key: &Item,
-        claim: Option<uuid::Uuid>,
-    ) -> Result<(), StorageError> {
-        let engine = self.clone();
-        let (key_info, key) = (key_info.clone(), key.clone());
-        let written = tokio::spawn(async move {
-            let written = engine.session.run_batch(batch).await.map(drop);
-            // A batch that timed out can still land, so it waits too.
-            times.wait_for_coordinator(pinned_at).await;
-            engine
-                .release_ttl_mutation_claim(&key_info, &key, claim)
-                .await;
-            written.map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|written| written);
-        written.map_err(|error| StorageError::Internal(format!("Batch execution: {error}")))
     }
 
     pub(crate) async fn release_ttl_claim(

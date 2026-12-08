@@ -575,12 +575,19 @@ mod a_write_that_stalls_past_its_claim_meets_a_delete {
     });
 }
 
-/// A DeleteItem on a TTL table whose caller gives up while the delete waits
-/// out its tombstones still releases its claim (#1632). The hook leads the
-/// UpdateItem that writes the item and the delete 200 ms, so the delete waits
-/// about 200 ms after its batch, and the caller gives up after 100 ms; 300 ms
-/// later a claim on the key must apply.
-async fn a_delete_whose_caller_gives_up_releases_its_claim(tag: &str, sort_key: bool) {
+/// A DeleteItem on a TTL table whose caller gives up still releases its
+/// claim (#1632). The caller gives up while the delete waits out its
+/// tombstones, or at the pause right after the delete's claim, before its
+/// batch. The hook leads the UpdateItem that writes the item and the delete
+/// 200 ms, so the delete waits about 200 ms after its batch, and the caller
+/// in the wait gives up after 100 ms. 300 ms later the key holds the item
+/// only when the caller gave up before the batch, and a claim on the key
+/// must apply.
+async fn a_delete_whose_caller_gives_up_releases_its_claim(
+    tag: &str,
+    sort_key: bool,
+    after_claim: bool,
+) {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
@@ -592,22 +599,36 @@ async fn a_delete_whose_caller_gives_up_releases_its_claim(tag: &str, sort_key: 
     test_hooks::lead_update_item_timestamps(&key_info.account_id, 200_000);
 
     for round in 0..5 {
-        let label = format!("sort key {sort_key}, round {round}");
+        let label = format!("sort key {sort_key}, after the claim {after_claim}, round {round}");
         update_hot(&isolated, &account, &key)
             .await
             .unwrap_or_else(|e| panic!("{label}: UpdateItem: {e:?}"));
-        let answered = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            engine.delete_item(key_info, &key, false, None, &maps, None),
-        )
-        .await;
+        let delete = engine.delete_item(key_info, &key, false, None, &maps, None);
+        let gave_up = if after_claim {
+            let pause = test_hooks::pause_after_ttl_claim(&key_info.account_id);
+            let gave_up = tokio::select! {
+                _ = delete => false,
+                () = pause.reached() => true,
+            };
+            pause.release();
+            gave_up
+        } else {
+            tokio::time::timeout(std::time::Duration::from_millis(100), delete)
+                .await
+                .is_err()
+        };
         assert!(
-            answered.is_err(),
-            "{label}: the delete answered within 100 ms"
+            gave_up,
+            "{label}: the delete answered before its caller gave up"
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let stored = engine
+            .get_item(key_info, &key)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: GetItem: {e:?}"));
+        assert_eq!(stored.is_some(), after_claim, "{label}: the item is stored");
         let claim = engine
-            .acquire_ttl_mutation_claim(key_info, &key, None)
+            .acquire_ttl_mutation_claim(key_info, &key, stored.as_ref())
             .await
             .unwrap_or_else(|e| panic!("{label}: the key is held after the caller gave up: {e:?}"));
         engine
@@ -618,9 +639,12 @@ async fn a_delete_whose_caller_gives_up_releases_its_claim(tag: &str, sort_key: 
 }
 
 mod a_delete_whose_caller_gives_up_releases_its_claim {
-    // (tag, the table has a sort key)
+    // (tag, the table has a sort key, the caller gives up at the pause after
+    // the claim instead of in the wait)
     cases!(super::a_delete_whose_caller_gives_up_releases_its_claim {
-        no_sort_key("uir70", false);
-        sort_key("uir71", true);
+        no_sort_key_in_the_wait("uir70", false, false);
+        sort_key_in_the_wait("uir71", true, false);
+        no_sort_key_after_the_claim("uir72", false, true);
+        sort_key_after_the_claim("uir73", true, true);
     });
 }
