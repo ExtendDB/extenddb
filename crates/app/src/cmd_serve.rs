@@ -252,7 +252,11 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
                     // Parent process: wait for the PID file to appear (written by
                     // the grandchild after the double-fork), then for the daemon
                     // to answer /health. This catches a daemon that exits during
-                    // startup (bad config, missing tables, TLS cert errors).
+                    // startup (bad config, missing tables, TLS cert errors). The
+                    // daemon has its own copy of the socket. Without this one, a
+                    // probe after the daemon exits is refused at once and does
+                    // not wait for an answer in the socket's queue.
+                    drop(std_listener);
                     return verify_daemon_started(pid_file, bound);
                 }
                 daemonize::Outcome::Parent(Err(e)) => {

@@ -389,6 +389,34 @@ class TestCliLifecycle:
         finally:
             _run_extenddb("stop", "--port", port, config=cli_env["config_path"], check=False)
 
+    def test_serve_reports_a_daemon_that_exits_at_startup_without_a_probe_timeout(
+        self, cli_env, tmp_path
+    ):
+        """serve drops its copy of the listening socket before it waits for the
+        daemon. A daemon that exits at startup, here on a TLS certificate that
+        does not parse, is reported failed without waiting out a /health probe
+        (3 s) on a socket that nothing serves."""
+        import re
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        bad_cert = tmp_path / "bad-cert.pem"
+        bad_cert.write_text("not a certificate\n")
+        config = open(cli_env["config_path"]).read()
+        config, n = re.subn(r"(?m)^cert_path = .*$", f'cert_path = "{bad_cert}"', config, count=1)
+        assert n == 1
+        open(cli_env["config_path"], "w").write(config)
+        started = time.monotonic()
+        result = _run_extenddb("serve", config=cli_env["config_path"], check=False)
+        took = time.monotonic() - started
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "exited during startup" in result.stderr, result.stderr
+        assert took < 2, f"serve reported the failed start after {took:.1f} s"
+
     def test_destroy_without_yes_fails(self, cli_env):
         """extenddb destroy without --yes should fail."""
         _run_extenddb(
