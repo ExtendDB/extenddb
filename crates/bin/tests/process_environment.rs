@@ -12,9 +12,10 @@ use std::os::unix::ffi::OsStrExt;
 
 /// A variable without the `EXTENDDB__` prefix may hold bytes that are not
 /// UTF-8, in its name or in its value: both loaders leave it out and apply
-/// the `EXTENDDB__` variables.
+/// the `EXTENDDB__` variables. An `EXTENDDB__` variable that is not UTF-8 is
+/// an error of both loaders.
 #[test]
-fn loaders_skip_other_variables_that_are_not_utf8() {
+fn loaders_skip_other_variables_and_refuse_extenddb_variables_that_are_not_utf8() {
     #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
     let backend = extenddb_storage_postgres::backend();
     #[cfg(feature = "sqlite")]
@@ -34,7 +35,32 @@ fn loaders_skip_other_variables_that_are_not_utf8() {
 
     let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("process_environment.toml");
     std::fs::write(&file, section).expect("write the config file");
-    let loaded = extenddb_config::load(file.to_str().expect("a UTF-8 path"));
-    std::fs::remove_file(&file).expect("remove the config file");
+    let path = file.to_str().expect("a UTF-8 path");
+    let loaded = extenddb_config::load(path);
     assert_eq!(loaded.expect("load").server.port, 18977, "load");
+
+    // An `EXTENDDB__` variable that is not UTF-8: both loaders refuse it, and
+    // the error names it and leaves out its value.
+    // SAFETY: as above.
+    unsafe {
+        std::env::set_var(
+            "EXTENDDB__SERVER__REGION",
+            OsStr::from_bytes(b"secret-\xff"),
+        );
+    }
+    let refused = Err(
+        "environment variable \"EXTENDDB__SERVER__REGION\" is not valid UTF-8; \
+                       every EXTENDDB__ variable is a setting, and a setting must be UTF-8 text. \
+                       Unset it, or give it a UTF-8 name and value."
+            .to_owned(),
+    );
+    let defaults = extenddb_config::load_builtin_defaults().map(drop);
+    assert_eq!(
+        defaults.map_err(|e| e.to_string()),
+        refused,
+        "load_builtin_defaults"
+    );
+    let loaded = extenddb_config::load(path).map(drop);
+    std::fs::remove_file(&file).expect("remove the config file");
+    assert_eq!(loaded.map_err(|e| e.to_string()), refused, "load");
 }
