@@ -366,6 +366,54 @@ def test_an_alias_is_refused_and_nothing_runs(dynamodb_client, stable, template)
     assert item["Item"] == {"pk": {"S": "al"}}
 
 
+AT_ALIAS = f"{WF}Expected identifier for AT-alias"
+BY_ALIAS = f"{WF}Expected identifier for BY-alias"
+
+
+@pytest.mark.parametrize(
+    ("after_table", "expected"),
+    [
+        ("AT x", ALIASING),
+        ('AT "x"', ALIASING),
+        ("BY x", ALIASING),
+        ("AT x BY y", ALIASING),
+        ("AS u AT x", ALIASING),
+        ("u AT x BY y", ALIASING),
+        ("AT 1", AT_ALIAS),
+        ("AT 1 BY y", AT_ALIAS),
+        ("AS u AT 1", AT_ALIAS),
+        ("u AT 1", AT_ALIAS),
+        ("AT", AT_ALIAS),
+        ("BY 1", BY_ALIAS),
+        ("AT x BY 1", BY_ALIAS),
+        ("BY", BY_ALIAS),
+    ],
+)
+@pytest.mark.parametrize("target", ["table", "absent"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "UPDATE {q} {rest} SET a = 1 WHERE pk = 'at-1'",
+        "DELETE FROM {q} {rest} WHERE pk = 'at-1'",
+    ],
+)
+def test_at_and_by_after_the_table_of_an_update_or_a_delete(
+    dynamodb_client, stable, template, target, after_table, expected
+):
+    table = stable if target == "table" else f"{stable}-absent"
+    statement = template.format(q=f'"{table}"', rest=after_table)
+    dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": "at-1"}})
+    assert _message(dynamodb_client, statement) == expected
+    # The same text through a batch and a transaction.
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"] == [{"Error": {"Code": "ValidationError", "Message": expected}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {expected}"
+    item = dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "at-1"}}, ConsistentRead=True)
+    assert item["Item"] == {"pk": {"S": "at-1"}}
+
+
 def test_an_alias_on_a_table_that_does_not_exist(dynamodb_client, stable):
     assert _message(dynamodb_client, f"SELECT * FROM \"{stable}-absent\" t WHERE pk = 'x'") == ALIASING
 

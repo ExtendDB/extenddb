@@ -356,6 +356,37 @@ fn at_and_by_after_a_table_are_aliases() {
 }
 
 #[test]
+fn at_and_by_after_the_table_of_an_update_or_a_delete_are_read_as_in_a_select() {
+    // Measured 2026-12-07 on a table that does not exist and on a real one,
+    // each statement twice.
+    let at = "Statement wasn't well formed, can't be processed: Expected identifier for AT-alias";
+    let by = "Statement wasn't well formed, can't be processed: Expected identifier for BY-alias";
+    for (rest, expected) in [
+        ("AT x", ALIASING),
+        ("AT \"x\"", ALIASING),
+        ("BY x", ALIASING),
+        ("AT x BY y", ALIASING),
+        ("AS u AT x", ALIASING),
+        ("u AT x BY y", ALIASING),
+        ("AT 1", at),
+        ("AT 1 BY y", at),
+        ("AS u AT 1", at),
+        ("u AT 1", at),
+        ("AT", at),
+        ("BY 1", by),
+        ("AT x BY 1", by),
+        ("BY", by),
+    ] {
+        for sql in [
+            format!("UPDATE \"t\" {rest} SET a = 1 WHERE pk = 'p'"),
+            format!("DELETE FROM \"t\" {rest} WHERE pk = 'p'"),
+        ] {
+            assert_eq!(err(&sql), expected, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn an_alias_is_refused_ahead_of_an_empty_index_name() {
     assert_eq!(
         err("SELECT * FROM \"t\".\"\" x WHERE pk = 'p'"),

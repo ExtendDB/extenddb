@@ -390,7 +390,7 @@ impl Parser {
     fn update(&mut self) -> PResult<UpdateStatement> {
         let table = self.table_name()?;
         self.dml_target_rest(&table, true)?;
-        self.optional_alias()?;
+        self.source_aliases()?;
         let clauses = self.dml_clauses()?;
         // An UPDATE without WHERE parses; execution refuses it with the
         // full-key message, and a transaction cancels at that member with a
@@ -417,7 +417,7 @@ impl Parser {
         }
         let table = self.table_name()?;
         self.dml_target_rest(&table, false)?;
-        self.optional_alias()?;
+        self.source_aliases()?;
         if !self.eat_keyword("WHERE") {
             return Err(ParseError::new(
                 "Where clause does not contain a mandatory equality on all key attributes",
