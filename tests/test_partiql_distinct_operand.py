@@ -83,6 +83,36 @@ def table(dynamodb_client):
                 raise
 
 
+@pytest.fixture(scope="module")
+def sk_table(dynamodb_client):
+    """A pk(S) and sk(S) table holding one item with pk 'a' and sk 's'."""
+    name = f"extenddb-measure-pqd-{uuid.uuid4().hex[:12]}"
+    dynamodb_client.create_table(
+        TableName=name,
+        BillingMode="PAY_PER_REQUEST",
+        AttributeDefinitions=[
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ],
+        KeySchema=[
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+    )
+    try:
+        wait_for_active(dynamodb_client, name)
+        dynamodb_client.put_item(
+            TableName=name, Item={"pk": {"S": "a"}, "sk": {"S": "s"}}
+        )
+        yield name
+    finally:
+        try:
+            dynamodb_client.delete_table(TableName=name)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                raise
+
+
 CASES = [
     ("pk = 'a' AND a = @a", "=", "a"),
     ("@pk = @pk", "=", "pk"),
@@ -417,3 +447,108 @@ def test_a_type_refusal_before_the_repeat_is_kept_in_a_batch_and_a_transaction(
     message = excinfo.value.response["Error"]["Message"]
     assert PREFIX not in message, message
     assert "operand type: BOOL" in message, message
+
+
+# A repeated sort key in a function, on a table that has a sort key.
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "begins_with(sk, sk)",
+        "contains(sk, sk)",
+        "sk = sk",
+    ],
+)
+@pytest.mark.parametrize("verb", ["SELECT pk FROM", "DELETE FROM"])
+def test_a_repeated_sort_key_is_refused_on_a_table_with_a_sort_key(
+    dynamodb_client, sk_table, verb, where
+):
+    code, message = _error_of(
+        dynamodb_client, f"{verb} \"{sk_table}\" WHERE pk = 'a' AND {where}"
+    )
+    op = where.split("(")[0] if "(" in where else "="
+    assert code == "ValidationException"
+    assert message == DISTINCT.format(op=op, name="sk")
+    assert "Item" in dynamodb_client.get_item(
+        TableName=sk_table, Key={"pk": {"S": "a"}, "sk": {"S": "s"}}
+    )
+
+
+# The parameter values reach the parser in every request kind and statement
+# kind. A BOOL parameter written before the repeat wins; written after it, the
+# repeat wins. In an UPDATE a `?` in the SET takes the first parameter.
+
+BOOL = {"BOOL": True}
+STR = {"S": "v"}
+
+PARAMETER_CASES = [
+    # (statement tail after the table name, parameters, expected)
+    ("SELECT pk FROM {t} WHERE pk = 'a' AND x > ? AND a = a", [BOOL], "type"),
+    ("SELECT pk FROM {t} WHERE pk = 'a' AND a = a AND x > ?", [BOOL], "distinct"),
+    ("SELECT pk FROM {t} WHERE pk = 'a' AND x > ? AND a = a", [STR], "distinct"),
+    ("UPDATE {t} SET y = 1 WHERE pk = 'a' AND x > ? AND a = a", [BOOL], "type"),
+    ("UPDATE {t} SET y = 1 WHERE pk = 'a' AND a = a AND x > ?", [BOOL], "distinct"),
+    ("UPDATE {t} SET y = ? WHERE pk = 'a' AND x > ? AND a = a", [STR, BOOL], "type"),
+    (
+        "UPDATE {t} SET y = ? WHERE pk = 'a' AND x > ? AND a = a",
+        [BOOL, STR],
+        "distinct",
+    ),
+    ("DELETE FROM {t} WHERE pk = 'a' AND x > ? AND a = a", [BOOL], "type"),
+]
+
+
+def _check_parameter_message(message, expected):
+    if expected == "type":
+        assert not message.startswith(PREFIX), message
+        assert "operand type: BOOL" in message, message
+    else:
+        assert PREFIX in message, message
+        assert message.endswith(", first operand: [a]"), message
+
+
+@pytest.mark.parametrize(("statement", "parameters", "expected"), PARAMETER_CASES)
+def test_parameters_reach_the_parser_in_a_batch_entry(
+    dynamodb_client, table, statement, parameters, expected
+):
+    response = dynamodb_client.batch_execute_statement(
+        Statements=[
+            {
+                "Statement": statement.format(t=f'"{table}"'),
+                "Parameters": parameters,
+            }
+        ]
+    )
+    error = response["Responses"][0]["Error"]
+    _check_parameter_message(error["Message"], expected)
+
+
+@pytest.mark.parametrize(("statement", "parameters", "expected"), PARAMETER_CASES)
+def test_parameters_reach_the_parser_in_a_transaction_member(
+    dynamodb_client, table, statement, parameters, expected
+):
+    with pytest.raises(ClientError) as excinfo:
+        dynamodb_client.execute_transaction(
+            TransactStatements=[
+                {"Statement": f"SELECT pk FROM \"{table}\" WHERE pk = 'a'"},
+                {
+                    "Statement": statement.format(t=f'"{table}"'),
+                    "Parameters": parameters,
+                },
+            ]
+        )
+    message = excinfo.value.response["Error"]["Message"]
+    assert "Number of parameters" not in message, message
+    _check_parameter_message(message, expected)
+
+
+@pytest.mark.parametrize(("statement", "parameters", "expected"), PARAMETER_CASES)
+def test_parameters_reach_the_parser_in_an_execute_statement(
+    dynamodb_client, table, statement, parameters, expected
+):
+    code, message = _error_of(
+        dynamodb_client, statement.format(t=f'"{table}"'), parameters=parameters
+    )
+    assert code == "ValidationException"
+    _check_parameter_message(message, expected)
