@@ -13,7 +13,10 @@ parameter, so the key is present whether or not the caller spells it out:
     request gives is used as given.
   * dynamodb:ReturnValues is NONE on a PutItem, UpdateItem or DeleteItem
     without ReturnValues and on the Put, Update and Delete items of a
-    TransactWriteItems. A BatchWriteItem leaves the key absent.
+    TransactWriteItems. A BatchWriteItem leaves the key absent. A write with
+    ReturnValuesOnConditionCheckFailure ALL_OLD also holds ALL_OLD.
+  * A member that the operation does not take, such as a Select on a GetItem,
+    sets no key.
   * dynamodb:ReturnConsumedCapacity is NONE on a GetItem, a BatchWriteItem and
     the Get of a TransactGetItems without ReturnConsumedCapacity.
 
@@ -31,6 +34,7 @@ REQ-TEST-001, REQ-AUTH-002
 
 from __future__ import annotations
 
+import contextlib
 import json
 import uuid
 from typing import Any, Callable
@@ -361,6 +365,145 @@ def test_transaction_write_is_granted_return_values_none(
     client.transact_write_items(TransactItems=[item])
     expected = None if action == "DeleteItem" else {**key, "name": {"S": "t"}}
     assert _stored(env, key) == expected
+
+
+# -- dynamodb:ReturnValues on a write that returns the stored item ------------
+
+CONDITION_FAILED = "The conditional request failed"
+TRANSACTION_CANCELED = ("Transaction cancelled, please refer cancellation reasons for "
+                        "specific reasons [ConditionalCheckFailed]")
+
+# (write, ReturnValuesOnConditionCheckFailure, the ReturnValues values the
+# policy allows, DynamoDB's answer). Each write names a key that holds no item
+# and carries ConditionExpression attribute_exists(pk), so its condition fails.
+# Measured on DynamoDB on 2026-12-08, each request twice with the same answer.
+FAILED_CONDITION_ROWS = [
+    ("PutItem", "ALL_OLD", ["NONE"], "AccessDeniedException"),
+    ("PutItem", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
+    ("PutItem", "NONE", ["NONE"], "ConditionalCheckFailedException"),
+    ("PutItem ReturnValues NONE", "ALL_OLD", ["NONE"], "AccessDeniedException"),
+    ("PutItem ReturnValues NONE", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
+    ("DeleteItem", "ALL_OLD", ["NONE"], "AccessDeniedException"),
+    ("DeleteItem", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
+    ("UpdateItem", "ALL_OLD", ["NONE"], "AccessDeniedException"),
+    ("UpdateItem", "ALL_OLD", ["ALL_OLD"], "ConditionalCheckFailedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW"], "AccessDeniedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_OLD"], "AccessDeniedException"),
+    ("UpdateItem ReturnValues ALL_NEW", "ALL_OLD", ["ALL_NEW", "ALL_OLD"],
+     "ConditionalCheckFailedException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["NONE"], "AccessDeniedException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["ALL_OLD"], "AccessDeniedException"),
+    ("TransactWriteItems Put", "ALL_OLD", ["NONE", "ALL_OLD"], "TransactionCanceledException"),
+    ("TransactWriteItems Put", "NONE", ["NONE"], "TransactionCanceledException"),
+]
+
+
+def _failed_write(client: Any, table: str, write: str, key: dict, on_failure: str) -> Any:
+    """Send `write` for `key` with a condition that fails on a key with no item."""
+    condition = {"ConditionExpression": "attribute_exists(pk)",
+                 "ReturnValuesOnConditionCheckFailure": on_failure}
+    update = {"UpdateExpression": "SET #n = :v", "ExpressionAttributeNames": {"#n": "name"},
+              "ExpressionAttributeValues": {":v": {"S": "u"}}}
+    if write == "PutItem":
+        return client.put_item(TableName=table, Item=key, **condition)
+    if write == "PutItem ReturnValues NONE":
+        return client.put_item(TableName=table, Item=key, ReturnValues="NONE", **condition)
+    if write == "DeleteItem":
+        return client.delete_item(TableName=table, Key=key, **condition)
+    if write == "UpdateItem":
+        return client.update_item(TableName=table, Key=key, **update, **condition)
+    if write == "UpdateItem ReturnValues ALL_NEW":
+        return client.update_item(TableName=table, Key=key, ReturnValues="ALL_NEW", **update,
+                                  **condition)
+    assert write == "TransactWriteItems Put", write
+    return client.transact_write_items(
+        TransactItems=[{"Put": {"TableName": table, "Item": key, **condition}}])
+
+
+@pytest.mark.parametrize("write,on_failure,allowed,answer", FAILED_CONDITION_ROWS)
+def test_a_write_that_returns_the_stored_item_holds_return_values_all_old(
+    env: Env, client_for, table_arn: str, write: str, on_failure: str, allowed: list[str],
+    answer: str
+):
+    """ReturnValuesOnConditionCheckFailure ALL_OLD gives dynamodb:ReturnValues
+    ALL_OLD: in place of NONE on a single-item write, and as a second value
+    that the policy must also allow on an UpdateItem with another ReturnValues
+    and on a transaction Put. Measured on DynamoDB on 2026-12-08."""
+    action = write.split()[0] if write.split()[0] != "TransactWriteItems" else "PutItem"
+    value = allowed[0] if len(allowed) == 1 else allowed
+    client = client_for(_allow_only(table_arn, action,
+                                    {"StringEquals": {"dynamodb:ReturnValues": value}}))
+    key = _new_key()
+    send = lambda: _failed_write(client, env.table, write, key, on_failure)  # noqa: E731
+    if answer == "AccessDeniedException":
+        _assert_not_allowed(send, action)
+    else:
+        with pytest.raises(ClientError) as exc:
+            send()
+        err = exc.value.response["Error"]
+        assert err["Code"] == answer, exc.value.response
+        want = CONDITION_FAILED if answer == "ConditionalCheckFailedException" else TRANSACTION_CANCELED
+        assert err["Message"] == want, err
+    assert _stored(env, key) is None, "the write stores nothing"
+
+
+# -- members an operation does not take ---------------------------------------
+
+
+@contextlib.contextmanager
+def _members_added(client: Any, operation: str, members: dict):
+    """Add `members` to the JSON body of `client`'s `operation` requests.
+    boto3 leaves out members the operation does not take, so this adds them
+    after serialization, before the request is signed."""
+    def add(request: Any, **_kwargs: Any) -> None:
+        body = json.loads(request.body)
+        body.update(members)
+        request.data = json.dumps(body).encode()
+        request.headers["Content-Length"] = str(len(request.data))
+
+    event = f"before-sign.dynamodb.{operation}"
+    client.meta.events.register(event, add)
+    try:
+        yield client
+    finally:
+        client.meta.events.unregister(event, add)
+
+
+def test_a_select_member_on_get_item_does_not_pass_a_deny_on_all_attributes(
+    env: Env, deny_all_attributes
+):
+    """GetItem takes no Select, so a Select member does not set
+    dynamodb:Select: a read with no projection holds ALL_ATTRIBUTES and the
+    Deny refuses it. Measured on DynamoDB on 2026-12-08."""
+    client = deny_all_attributes(["GetItem"])
+    with _members_added(client, "GetItem", {"Select": "SPECIFIC_ATTRIBUTES"}):
+        _assert_denied(lambda: client.get_item(TableName=env.table, Key=KEY_A), "GetItem")
+
+
+@pytest.mark.parametrize("operation,key,value", [
+    ("PutItem", "dynamodb:Select", "COUNT"),
+    ("DescribeTable", "dynamodb:Select", "COUNT"),
+    ("GetItem", "dynamodb:ReturnValues", "ALL_OLD"),
+])
+def test_a_member_the_operation_does_not_take_sets_no_key(
+    env: Env, client_for, table_arn: str, operation: str, key: str, value: str
+):
+    """An Allow of the operation gated on a key that the operation does not
+    take grants no request, a request that carries the member of that name
+    included. Measured on DynamoDB on 2026-12-08. The PutItem names a key that
+    holds no item, with a condition that fails, as on the service."""
+    client = client_for(_allow_only(table_arn, operation, {"StringEquals": {key: value}}))
+    member = {key.split(":")[1]: value}
+    item_key = _new_key()
+    send = {
+        "PutItem": lambda: client.put_item(TableName=env.table, Item=item_key,
+                                           ConditionExpression="attribute_exists(pk)"),
+        "DescribeTable": lambda: client.describe_table(TableName=env.table),
+        "GetItem": lambda: client.get_item(TableName=env.table, Key=KEY_A),
+    }[operation]
+    with _members_added(client, operation, member):
+        _assert_not_allowed(send, operation)
+    assert _stored(env, item_key) is None, "a refused write stores nothing"
 
 
 # -- dynamodb:ReturnConsumedCapacity -----------------------------------------

@@ -21,7 +21,11 @@
 //! - `dynamodb:ReturnValues` on `PutItem`, `UpdateItem` and `DeleteItem`: the
 //!   request's `ReturnValues`, or `NONE`. The `Put`, `Update` and `Delete` items
 //!   of a `TransactWriteItems` take no `ReturnValues` and hold `NONE`. A
-//!   `BatchWriteItem` and a `ConditionCheck` leave the key absent.
+//!   `BatchWriteItem` and a `ConditionCheck` leave the key absent. A write that
+//!   sets `ReturnValuesOnConditionCheckFailure` `ALL_OLD` returns the stored
+//!   item when its condition fails, and also holds `ALL_OLD`: in place of
+//!   `NONE` on a single-item write, and in a second authorization otherwise
+//!   (see [`condition_failure`]).
 //! - `dynamodb:ReturnConsumedCapacity` on the item operations: the request's
 //!   `ReturnConsumedCapacity`, or `NONE`. A batch or transaction request carries
 //!   one value, and each of its tables or items is evaluated with it.
@@ -63,6 +67,9 @@ const ALL_PROJECTED_ATTRIBUTES: &str = "ALL_PROJECTED_ATTRIBUTES";
 /// `dynamodb:ReturnValues` and `dynamodb:ReturnConsumedCapacity` for a request
 /// that takes the parameter and leaves it out.
 const NONE: &str = "NONE";
+/// `dynamodb:ReturnValues` of a write that returns the stored item when its
+/// condition fails.
+const ALL_OLD: &str = "ALL_OLD";
 
 /// The `dynamodb:Select`, `dynamodb:ReturnValues` and
 /// `dynamodb:ReturnConsumedCapacity` values of one authorization. `None`
@@ -96,7 +103,7 @@ pub(crate) fn single_table(operation: &str, input: &Value) -> ParameterKeys {
         },
         "PutItem" | "UpdateItem" | "DeleteItem" => ParameterKeys {
             select: None,
-            return_values: Some(given(input, "ReturnValues").unwrap_or_else(|| NONE.to_owned())),
+            return_values: Some(write_return_values(input)),
             return_consumed_capacity: Some(consumed_capacity(input)),
         },
         // SearchVectors takes ReturnConsumedCapacity but no Select or
@@ -135,11 +142,50 @@ pub(crate) fn transact_item(sub: &str, item: &Value, request: &Value) -> Paramet
     }
 }
 
+/// `dynamodb:ReturnValues` of a `PutItem`, `UpdateItem` or `DeleteItem`: its
+/// `ReturnValues`, or `NONE`. A write that sets
+/// `ReturnValuesOnConditionCheckFailure` `ALL_OLD` with no `ReturnValues`, or
+/// with `ReturnValues` `NONE`, holds `ALL_OLD` instead (measured on
+/// 2026-12-08).
+fn write_return_values(input: &Value) -> String {
+    match given(input, "ReturnValues") {
+        Some(value) if value != NONE => value,
+        _ if returns_old_item_on_failure(input) => ALL_OLD.to_owned(),
+        _ => NONE.to_owned(),
+    }
+}
+
+/// Whether a write returns the stored item when its condition fails.
+fn returns_old_item_on_failure(write: &Value) -> bool {
+    given(write, "ReturnValuesOnConditionCheckFailure").as_deref() == Some(ALL_OLD)
+}
+
+/// The keys of the second authorization of a write that returns the stored
+/// item when its condition fails, when `keys` holds another
+/// `dynamodb:ReturnValues` value: an `UpdateItem` with a `ReturnValues` such
+/// as `ALL_NEW`, or a `Put`, `Update` or `Delete` item of a
+/// `TransactWriteItems`, which holds `NONE`. They are `keys` with `ALL_OLD`.
+/// DynamoDB grants such a write only when the policies allow both values. An
+/// `Allow` gated on either value alone refused it, and one gated on both
+/// granted it (measured on 2026-12-08 for an `UpdateItem` with `ALL_NEW` and
+/// for a transaction `Put`; the transaction `Update` and `Delete` follow the
+/// `Put`). Each authorization must pass, so a `Deny` on either value refuses
+/// the write. That side was not measured.
+pub(crate) fn condition_failure(keys: &ParameterKeys, write: &Value) -> Option<ParameterKeys> {
+    (returns_old_item_on_failure(write)
+        && keys.return_values.as_deref().is_some_and(|v| v != ALL_OLD))
+    .then(|| ParameterKeys {
+        return_values: Some(ALL_OLD.to_owned()),
+        ..keys.clone()
+    })
+}
+
 /// The request's own value of `parameter`, when it is a string; `None` for a
-/// missing member or a `null`. The engine reads a `null` `Select` or projection
-/// member as absent, and refuses a `null` `ReturnValues` or
-/// `ReturnConsumedCapacity` with a `SerializationException`, so such a request
-/// is rejected before this value decides anything.
+/// missing member, a `null` or any other JSON type. The engine reads a `null`
+/// `Select` or projection member as absent. A `ReturnValues` or
+/// `ReturnConsumedCapacity` that is not a string gives the default value here,
+/// and the engine refuses the request with a `SerializationException` if a
+/// policy on the key does not refuse it first.
 fn given(request: &Value, parameter: &str) -> Option<String> {
     request
         .get(parameter)

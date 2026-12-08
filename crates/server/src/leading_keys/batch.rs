@@ -140,21 +140,27 @@ pub(crate) fn batch_transact_targets(
                                     .and_then(|m| pk_from_map(m, &pk, NumberForm::Decimal))
                             })
                             .map(|v| vec![v]);
-                        push_unique(
-                            &mut out,
-                            AuthzTarget {
-                                action: action.to_owned(),
-                                table: table.to_owned(),
-                                leading_keys: lk,
-                                attributes: transact_item_attributes(
-                                    sub,
-                                    op,
-                                    key_info_of(table),
-                                    limits,
-                                ),
-                                parameters: parameter_keys::transact_item(sub, op, input),
-                            },
-                        );
+                        let target = AuthzTarget {
+                            action: action.to_owned(),
+                            table: table.to_owned(),
+                            leading_keys: lk,
+                            attributes: transact_item_attributes(
+                                sub,
+                                op,
+                                key_info_of(table),
+                                limits,
+                            ),
+                            parameters: parameter_keys::transact_item(sub, op, input),
+                        };
+                        let failure = parameter_keys::condition_failure(&target.parameters, op)
+                            .map(|parameters| AuthzTarget {
+                                parameters,
+                                ..target.clone()
+                            });
+                        push_unique(&mut out, target);
+                        if let Some(failure) = failure {
+                            push_unique(&mut out, failure);
+                        }
                     }
                 }
             }

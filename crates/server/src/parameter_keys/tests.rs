@@ -164,10 +164,9 @@ fn query_and_scan_keep_a_given_select() {
 
 #[test]
 fn single_item_writes_default_return_values_to_none() {
-    // The null case exercises the default path only: `given` treats a null
-    // member as absent, so the key holds NONE. A real request carrying
-    // `"ReturnValues": null` is refused by the engine with a
-    // SerializationException before authorization, so it never reaches here.
+    // `given` treats a null member as absent, so the key holds NONE. A request
+    // carrying `"ReturnValues": null` is refused either way: by a policy on
+    // the key, or by the engine with a SerializationException.
     for operation in ["PutItem", "UpdateItem", "DeleteItem"] {
         for input in [read(), with(&read(), &json!({"ReturnValues": null}))] {
             assert_eq!(
@@ -190,6 +189,80 @@ fn single_item_writes_keep_given_return_values() {
                 "{operation} {given}"
             );
         }
+    }
+}
+
+/// The `dynamodb:ReturnValues` value of each authorization of a single-item
+/// write that sets `ReturnValuesOnConditionCheckFailure`, the second one when
+/// `condition_failure` adds it. Measured on DynamoDB on 2026-12-08, except the
+/// `PutItem` row with `ReturnValues` `ALL_OLD`, which follows the others.
+#[test]
+fn writes_that_return_the_stored_item_on_a_failed_condition() {
+    let rows: [(&str, Option<&str>, &str, &[&str]); 7] = [
+        ("PutItem", None, "ALL_OLD", &["ALL_OLD"]),
+        ("PutItem", Some("NONE"), "ALL_OLD", &["ALL_OLD"]),
+        ("PutItem", None, "NONE", &["NONE"]),
+        ("PutItem", Some("ALL_OLD"), "ALL_OLD", &["ALL_OLD"]),
+        ("DeleteItem", None, "ALL_OLD", &["ALL_OLD"]),
+        ("UpdateItem", None, "ALL_OLD", &["ALL_OLD"]),
+        (
+            "UpdateItem",
+            Some("ALL_NEW"),
+            "ALL_OLD",
+            &["ALL_NEW", "ALL_OLD"],
+        ),
+    ];
+    for (operation, return_values, on_failure, want) in rows {
+        let mut input = with(
+            &read(),
+            &json!({"ReturnValuesOnConditionCheckFailure": on_failure}),
+        );
+        if let Some(value) = return_values {
+            input["ReturnValues"] = json!(value);
+        }
+        let first = single_table(operation, &input);
+        let failure = condition_failure(&first, &input);
+        let got: Vec<String> = std::iter::once(first)
+            .chain(failure)
+            .filter_map(|k| k.return_values)
+            .collect();
+        assert_eq!(got, want, "{operation} {input}");
+    }
+}
+
+/// A `Put`, `Update` or `Delete` item that sets
+/// `ReturnValuesOnConditionCheckFailure` `ALL_OLD` is authorized with
+/// `dynamodb:ReturnValues` `NONE` and again with `ALL_OLD` (the `Put` measured
+/// on 2026-12-08, the `Update` and `Delete` following it). A `ConditionCheck`
+/// leaves the key absent and is authorized once.
+#[test]
+fn transaction_writes_that_return_the_stored_item_are_authorized_twice() {
+    let none = keys(None, Some("NONE"), Some("NONE"));
+    let all_old = keys(None, Some("ALL_OLD"), Some("NONE"));
+    let rows = [
+        ("Put", "PutItem", vec![none.clone(), all_old.clone()]),
+        ("Update", "UpdateItem", vec![none.clone(), all_old.clone()]),
+        ("Delete", "DeleteItem", vec![none, all_old]),
+        (
+            "ConditionCheck",
+            "ConditionCheckItem",
+            vec![keys(None, None, Some("NONE"))],
+        ),
+    ];
+    for (sub, action, want) in rows {
+        let input = json!({"TransactItems": [{sub: {
+            "TableName": "t",
+            "Key": {"pk": {"S": "a"}},
+            "Item": {"pk": {"S": "a"}},
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD",
+        }}]});
+        let want: Vec<(String, ParameterKeys)> =
+            want.into_iter().map(|k| (action.to_owned(), k)).collect();
+        assert_eq!(
+            targets("TransactWriteItems", &input, table("pk", None)),
+            want,
+            "{sub}"
+        );
     }
 }
 
