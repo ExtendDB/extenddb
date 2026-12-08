@@ -1292,7 +1292,7 @@ Table backups (`CreateBackup`) hold one table's items and definition; they do no
 | MongoDB | `extenddb_catalog` and `extenddb_data`, fixed names |
 | Cassandra | The catalog keyspace `<keyspace_prefix>_catalog` and one keyspace per account, `<keyspace_prefix>_account_<account id>` (`keyspace_prefix` defaults to `extenddb`) |
 
-Where a step in this entry needs the server stopped, confirm the stop before the step touches a file or a database. `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file that it can read, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config /path/to/extenddb.toml`. Start it again the same way at the end of the procedure. The command below exits 0 only when `extenddb status` reports that nothing listens on the port. Go on only then:
+Where a step in this entry needs the server stopped, confirm the stop before the step touches a file or a database. `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file that it can read, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config /path/to/extenddb.toml`. Start it again the same way at the end of the procedure. `extenddb status` sees only the listener. The server closes its listener when its shutdown starts. It then keeps its database open for up to 76 s while it drains requests, backup jobs and workers. So go on only when the command below exits 0 and the SQLite or PostgreSQL command further below also exits 0. The command below exits 0 only when `extenddb status` reports that nothing listens on the port:
 
 ```bash
 # Confirm the stop: exits 0 only when nothing listens on the port
@@ -1301,18 +1301,24 @@ Where a step in this entry needs the server stopped, confirm the stop before the
 
 Give the config file as an absolute path: a relative path names another file when the command runs from another directory. `extenddb status` connects to 127.0.0.1 on the port that the config file and the `EXTENDDB__` variables of your shell give. It reports `is not running` for a server that listens on another port. Such a server can be one started with `--port`, one whose `EXTENDDB__SERVER__PORT` variable your shell does not have, or a container that publishes another port. Run `extenddb status` in the server's environment, or give the server's port with `--port`, which `extenddb stop` and `extenddb status` both take. For a server whose `bind_addr` is another address, also confirm the stop through whatever runs the server.
 
-On SQLite, a running server holds an exclusive lock on the file `<database>.lock` beside the database, whatever its port, and `migrate --yes` holds the same lock. A server creates the file when it first starts and leaves it in place. On Linux, the command below exits 0 only when the file exists and no ExtendDB process holds the lock. It exits 1 while one does, and when the path names no lock file: check the path then.
+On SQLite, a running server holds an exclusive lock on the file `<database>.lock` beside the database, whatever its port, and `migrate --yes` holds the same lock. A server creates the file when it first starts and leaves it in place. On Linux, the command below waits up to 90 s for the lock and exits 0 once no ExtendDB process holds it. It exits 1 when the wait ends with the lock still held, and when the path names no lock file: check the path then.
 
 ```bash
-# On SQLite: exits 0 only when the lock file exists and no ExtendDB process holds its lock
-test -e /path/to/extenddb.sqlite.lock && flock -n /path/to/extenddb.sqlite.lock true
+# On SQLite: exits 0 once the lock file exists and no ExtendDB process holds its lock
+test -e /path/to/extenddb.sqlite.lock && flock -w 90 /path/to/extenddb.sqlite.lock true
 ```
 
-On PostgreSQL, the query below counts the sessions of the application role on either database. This count covers servers on other hosts and servers that `extenddb status` cannot see. Go on only when it prints `0`. The query names the default databases and role. Put in the catalog database and the role that the config file's `[storage.postgres] connection_string` names, and the data database that the catalog's `data_database_name` setting names (the table above):
+On PostgreSQL, the query below counts the sessions of the application role on either database. This count covers servers on other hosts and servers that `extenddb status` cannot see. The block repeats it for up to 90 s. It exits 1 at once when `psql` fails, and after 90 s unless the count reaches `0`. Go on only when it exits 0. The query names the default databases and role. Put in the catalog database and the role that the config file's `[storage.postgres] connection_string` names, and the data database that the catalog's `data_database_name` setting names (the table above):
 
 ```bash
 # The default names: the catalog database, the data database, the application role
-psql -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('extenddb_catalog', 'extenddb') AND usename = 'extenddb'" postgres
+(
+n=; for i in $(seq 90); do
+  n=$(psql -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('extenddb_catalog', 'extenddb') AND usename = 'extenddb'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
+)
 ```
 
 On SQLite, `VACUUM INTO` copies the database while the server runs. It reads the database in one read transaction and writes a new database file with no `-wal` or `-shm` file. The copy holds the writes committed before its read transaction began, a few milliseconds after the command starts, and the server keeps serving reads and writes while it runs: on a 284 MB database the copy took 2.0 s, with a client making about 100 writes a second. `.timeout 5000` sets the shell's busy timeout (its help reads `Try opening locked tables for MS milliseconds`), so the command waits for a lock instead of failing at once. On SQLite the catalog is the database file, so keep the copy readable by its owner alone: under umask 022 `VACUUM INTO` creates a file with mode 0644, which every local user can read, and under `umask 077` with mode 0600. The commands keep each copy in a directory of its own under `/path/to/copies`, in a file named `extenddb.sqlite` like the database:
