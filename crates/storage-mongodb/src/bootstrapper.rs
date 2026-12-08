@@ -630,14 +630,17 @@ mod tests {
 
     #[test]
     fn password_with_at_slash_or_colon_is_hidden_whole() {
-        for password in ["p@ss", "p/ss", "p:ss", "@@zq", "a@b:c/d@e", "p%40ss"] {
-            let uri = format!("mongodb://alice:{password}@host:27017/db?authSource=admin");
+        for (row, hidden) in ["p@ss", "p/ss", "p:ss", "@@zq", "a@b:c/d@e", "p%40ss"]
+            .into_iter()
+            .enumerate()
+        {
+            let uri = format!("mongodb://alice:{hidden}@host:27017/db?authSource=admin");
             let shown = redact_connection_string(&uri);
             assert_eq!(
                 shown, "mongodb://alice:<redacted>@host:27017/db?authSource=admin",
-                "{password}"
+                "row {row}"
             );
-            assert!(!shown.contains(password), "{shown}");
+            assert!(!shown.contains(hidden), "row {row} is not hidden");
         }
     }
 
