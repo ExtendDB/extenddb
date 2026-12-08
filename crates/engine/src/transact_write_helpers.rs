@@ -82,16 +82,6 @@ impl PreparedOp {
         }
     }
 
-    /// The table metadata of this operation.
-    pub(crate) fn key_info(&self) -> &TableKeyInfo {
-        match self {
-            Self::Put { key_info, .. }
-            | Self::Delete { key_info, .. }
-            | Self::Update { key_info, .. }
-            | Self::ConditionCheck { key_info, .. } => key_info,
-        }
-    }
-
     /// Approximate item size for transaction size limit enforcement.
     ///
     /// For Put operations, this returns the exact item size. For Update, Delete,
