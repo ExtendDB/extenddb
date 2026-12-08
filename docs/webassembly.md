@@ -163,6 +163,10 @@ that names the build:
   natively, the adapter runs the engine's backup handlers instead, and with no
   backup store `CreateBackup` backs a table up in the catalog, as a server
   without one does.
+- The bulk operations (`StartBulkPutItems`, `DescribeBulkOperation`,
+  `ListBulkOperations`, `CancelBulkOperation`): the same refusal as the
+  backup operations, after the body parse. The engine's bulk put subsystem
+  does not build for `wasm32` either.
 - The PartiQL operations (`ExecuteStatement`, `BatchExecuteStatement`,
   `ExecuteTransaction`): "… the PartiQL surface is not part of the browser build."
   This build refuses them by name, before it parses the body, so every body
