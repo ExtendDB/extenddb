@@ -145,7 +145,8 @@ impl CatalogMigrations for MongoCatalogMigrations {
     /// The status is read as the holder once the lock document is held,
     /// before the wait for the servers: a server that migrated the catalog
     /// while this one waited for the document is registered by then, and
-    /// the wait would last the whole timeout.
+    /// the wait would last the whole timeout. The wait for the servers
+    /// counts `timeout` without the time of that read.
     async fn lock_unless_migrated(
         &self,
         target: &Target,
@@ -154,6 +155,7 @@ impl CatalogMigrations for MongoCatalogMigrations {
         let mongo = self.target(&target.location);
         let creating = target.data_connection.is_some();
         let (lock, started) = take(&mongo, creating, timeout, Timing::PRODUCTION).await?;
+        let read = Instant::now();
         if status_holding(&mongo, &lock)
             .await
             .is_ok_and(|status| nothing_to_apply(&status))
@@ -161,7 +163,7 @@ impl CatalogMigrations for MongoCatalogMigrations {
             lock.release().await;
             return Ok(None);
         }
-        let lock = wait_for_servers(lock, started, timeout).await?;
+        let lock = wait_for_servers(lock, started + read.elapsed(), timeout).await?;
         Ok(Some(HeldLock::new(
             mongo.connection_string.clone(),
             Held {

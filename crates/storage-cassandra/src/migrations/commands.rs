@@ -148,13 +148,15 @@ impl CatalogMigrations for CassandraCatalogMigrations {
     /// The status is read as the holder once the lock row is held, before
     /// the wait for the servers: a server that migrated the catalog while
     /// this one waited for the row is registered by then, and the wait
-    /// would last the whole timeout.
+    /// would last the whole timeout. The wait for the servers counts
+    /// `timeout` without the time of that read.
     async fn lock_unless_migrated(
         &self,
         target: &Target,
         timeout: Duration,
     ) -> Result<Option<HeldLock>, MigrationError> {
         let (held, started) = take(target, timeout).await?;
+        let read = Instant::now();
         if status_holding(&held.lock, &held.keyspace_prefix)
             .await
             .is_ok_and(|status| nothing_to_apply(&status))
@@ -162,7 +164,7 @@ impl CatalogMigrations for CassandraCatalogMigrations {
             held.lock.release().await;
             return Ok(None);
         }
-        wait_for_servers(held, target, started, timeout)
+        wait_for_servers(held, target, started + read.elapsed(), timeout)
             .await
             .map(Some)
     }
