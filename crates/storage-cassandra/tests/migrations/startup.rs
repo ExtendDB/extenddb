@@ -8,7 +8,8 @@
 //! exits 5 with nothing written, a held lock makes the server wait and then
 //! exit 6, and two servers that wait for the lock together, whose
 //! connection strings name the two nodes of a two-node cluster when the job
-//! has one, migrate once and both register.
+//! has one, migrate once, and a server started after the first registration
+//! registers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -239,9 +240,9 @@ async fn apply_waits_for_a_held_migration_lock_and_exits_6() {
 /// naming different nodes when the job has two, both waiting for the lock
 /// another process holds, as two servers started together do after their
 /// first status read, each registering as `serve` does when its run
-/// returns: once the lock is free, one migrates the catalog and registers,
-/// and the other takes the lock after it, reads the status before it waits
-/// for running servers, finds the catalog migrated, and releases the lock.
+/// returns: once the lock is free, one migrates the catalog, and the other
+/// takes the lock after it, reads the status before it waits for running
+/// servers, finds the catalog migrated, and releases the lock.
 /// Each run's session reaches the cluster at the node its connection string
 /// names and then sends requests to both nodes in turn, as a server's
 /// session does. The second run returns soon after the first, and a server
@@ -275,13 +276,14 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_a_legacy_catalog_once() {
     // one's migration.
     let apply = startup(true, TIMEOUT * 2);
     let (first, second) = (target_of(&prefix), second_target_of(&prefix));
+    let (started, limit) = (Instant::now(), TIMEOUT * 2);
     let free = async {
         while waiting.load(Ordering::SeqCst) < 2 {
+            assert!(started.elapsed() < limit, "a run did not wait");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         holder.release().await;
     };
-    let started = Instant::now();
     let serve = |target: Target, host: &'static str| {
         let (session, prefix, progress, apply, registered) =
             (&session, &prefix, &progress, &apply, &registered);
@@ -298,6 +300,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_a_legacy_catalog_once() {
     };
     let later = async {
         while registered.load(Ordering::SeqCst) < 1 {
+            assert!(started.elapsed() < limit, "no server registered");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;

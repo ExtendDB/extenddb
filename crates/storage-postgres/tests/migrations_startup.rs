@@ -218,8 +218,10 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     };
     let target = Target::at(s.catalog_url());
     let apply = startup(true, Duration::from_secs(60));
+    let (started, limit) = (Instant::now(), Duration::from_secs(90));
     let free = async {
         while waiting.load(Ordering::SeqCst) < 2 {
+            assert!(started.elapsed() < limit, "a run did not wait");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tx.rollback().await.unwrap();
@@ -227,7 +229,6 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
         // database, and the session of this pool is not a migrator's.
         holder.close().await;
     };
-    let started = Instant::now();
     let serve = || async {
         let prepared =
             prepare_to_serve(&PostgresCatalogMigrations, &target, &apply, &progress).await;
@@ -240,6 +241,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     };
     let later = async {
         while registered.load(Ordering::SeqCst) < 1 {
+            assert!(started.elapsed() < limit, "no server registered");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;

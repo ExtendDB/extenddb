@@ -6,7 +6,8 @@
 //! the lock `migrate --yes` takes, a current one is served with nothing
 //! written, one that needs a person exits 5 with nothing written, a held
 //! migration lock makes the server wait and then exit 6, and two servers
-//! that wait for the lock together migrate once and both register.
+//! that wait for the lock together migrate once, and a server started after
+//! the first registration registers.
 
 mod migrations_support;
 
@@ -217,10 +218,10 @@ async fn another_migrations_lock(d: &Deployment) {
 /// Two servers under `apply` on a released catalog, both waiting for the
 /// lock another migration holds, as two servers started together do after
 /// their first status read, each registering as `serve` does when its run
-/// returns: once the lock is free, one migrates the catalog and registers,
-/// and the other takes the lock after it, reads the status before it waits
-/// for running servers, finds the catalog migrated, and releases the lock,
-/// well before its lock timeout. A server started 2 s after the first
+/// returns: once the lock is free, one migrates the catalog, and the other
+/// takes the lock after it, reads the status before it waits for running
+/// servers, finds the catalog migrated, and releases the lock, well before
+/// its lock timeout. A server started 2 s after the first
 /// registration is not refused. Before that read, the waiter held the lock
 /// while it waited for the registered server for its whole timeout, and a
 /// server started meanwhile exited 6.
@@ -240,8 +241,10 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
         }
     };
     let apply = startup(true, Duration::from_secs(60));
+    let (started, limit) = (Instant::now(), Duration::from_secs(90));
     let free = async {
         while waiting.load(Ordering::SeqCst) < 2 {
+            assert!(started.elapsed() < limit, "a run did not wait");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         d.catalog()
@@ -250,7 +253,6 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
             .await
             .expect("the other migration releases its lock");
     };
-    let started = Instant::now();
     let serve = || async {
         let prepared = prepare_to_serve(&migrations, &target, &apply, &progress).await;
         let took = started.elapsed();
@@ -262,6 +264,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     };
     let later = async {
         while registered.load(Ordering::SeqCst) < 1 {
+            assert!(started.elapsed() < limit, "no server registered");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
