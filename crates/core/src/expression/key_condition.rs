@@ -671,7 +671,7 @@ fn refuse_unsupported_clauses(clauses: Vec<Clause>) -> Result<Vec<RawClause>, Dy
         .into_iter()
         .map(|clause| match clause {
             Clause::Supported(raw) => Ok(raw),
-            Clause::Unsupported(_, message) => Err(validation_err(message)),
+            Clause::Unsupported(_, refusal) => Err(refusal),
         })
         .collect()
 }
@@ -812,12 +812,12 @@ enum RawClause {
 }
 
 /// A parsed clause. A clause whose operator a key condition does not support
-/// keeps its path and the message it is refused with until a second
+/// keeps its path and the error it is refused with until a second
 /// condition on its attribute has been looked for, which the service reports
 /// first.
 enum Clause {
     Supported(RawClause),
-    Unsupported(Vec<PathElement>, &'static str),
+    Unsupported(Vec<PathElement>, DynamoDbError),
 }
 
 enum KeyOperand {
@@ -963,12 +963,31 @@ fn parse_key_clause_inner(tokens: &[Token], pos: &mut usize) -> Result<Clause, D
         ));
     }
 
-    // begins_with(path, :val)
+    // begins_with(path, :val). The name is matched as written. Any other
+    // identifier followed by `(` is refused with the text the service gives
+    // it, which depends on the name (see `key_condition_function_refusal`).
+    // `contains(name, :val)`, with one top-level attribute and one value, is
+    // refused once a second condition on that attribute has been looked for
+    // (measured 2026-11-11 for that spelling).
     if let Token::Ident(name) = &tokens[*pos]
-        && name.eq_ignore_ascii_case("begins_with")
         && *pos + 1 < tokens.len()
         && tokens[*pos + 1] == Token::LParen
     {
+        if name != "begins_with" {
+            let refusal = validation_err(&format!(
+                "Invalid KeyConditionExpression: {}",
+                super::semantics::key_condition_function_refusal(name)
+            ));
+            if name == "contains"
+                && let Some([attr, Token::Comma, Token::Placeholder(_), Token::RParen]) =
+                    tokens.get(*pos + 2..*pos + 6)
+                && let Some(path) = single_attribute_path(attr)
+            {
+                *pos += 6;
+                return Ok(Clause::Unsupported(path, refusal));
+            }
+            return Err(refusal);
+        }
         *pos += 1; // skip function name
         parser_common::expect_token(tokens, pos, &Token::LParen, "(", "KeyConditionExpression")?;
         let path = parse_key_operand_path(tokens, pos)?;
@@ -976,27 +995,6 @@ fn parse_key_clause_inner(tokens: &[Token], pos: &mut usize) -> Result<Clause, D
         let prefix = parse_key_value(tokens, pos)?;
         parser_common::expect_token(tokens, pos, &Token::RParen, ")", "KeyConditionExpression")?;
         return Ok(Clause::Supported(RawClause::BeginsWith(path, prefix)));
-    }
-
-    // contains(name, :val), with one top-level attribute and one value, is
-    // refused once a second condition on that attribute has been looked for
-    // (measured 2026-11-11 for that spelling). Any other contains clause is
-    // refused here with the message the parser gave it before.
-    if let Token::Ident(name) = &tokens[*pos]
-        && name == "contains"
-        && tokens.get(*pos + 1) == Some(&Token::LParen)
-    {
-        let path = match tokens.get(*pos + 2..*pos + 6) {
-            Some([attr, Token::Comma, Token::Placeholder(_), Token::RParen]) => {
-                single_attribute_path(attr)
-            }
-            _ => None,
-        };
-        let Some(path) = path else {
-            return Err(validation_err(EXPECTED_COMPARISON_OPERATOR));
-        };
-        *pos += 6;
-        return Ok(Clause::Unsupported(path, EXPECTED_COMPARISON_OPERATOR));
     }
 
     // path op :value | :value op path | path BETWEEN :lo AND :hi
@@ -1020,7 +1018,9 @@ fn parse_key_clause_inner(tokens: &[Token], pos: &mut usize) -> Result<Clause, D
             // other `<>` clause is refused here, as before.
             if op == CompareOp::Ne {
                 return match parse_key_operand_path(tokens, pos) {
-                    Ok(path) if path.len() == 1 => Ok(Clause::Unsupported(path, NE_UNSUPPORTED)),
+                    Ok(path) if path.len() == 1 => {
+                        Ok(Clause::Unsupported(path, validation_err(NE_UNSUPPORTED)))
+                    }
                     _ => Err(validation_err(NE_UNSUPPORTED)),
                 };
             }
@@ -1058,7 +1058,7 @@ fn parse_key_clause_inner(tokens: &[Token], pos: &mut usize) -> Result<Clause, D
         return match tokens.get(*pos) {
             Some(Token::Placeholder(_)) if path.len() == 1 => {
                 *pos += 1;
-                Ok(Clause::Unsupported(path, NE_UNSUPPORTED))
+                Ok(Clause::Unsupported(path, validation_err(NE_UNSUPPORTED)))
             }
             _ => Err(validation_err(NE_UNSUPPORTED)),
         };
@@ -2308,10 +2308,15 @@ mod tests {
         );
     }
 
+    /// The service's text for a `contains` call in a key condition (measured
+    /// 2026-10-27 and 2026-11-11).
+    const INVALID_OPERATOR: &str =
+        "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression";
+
     /// `<>` and `contains` are refused after the duplicate check, and a
     /// `begins_with` operand that is not a string or a binary value before it
     /// (measured 2026-11-11, us-east-1, two sends each). Without a duplicate,
-    /// `<>` and `contains` keep the messages they had.
+    /// `<>` keeps the message it had, and `contains` gets the service's text.
     #[test]
     fn operators_and_operands_around_the_duplicate_check() {
         const BEGINS_WITH_N: &str = "Invalid KeyConditionExpression: Incorrect operand type \
@@ -2326,7 +2331,7 @@ mod tests {
             ("pk = :a AND begins_with(sk, :n) AND sk = :b", BEGINS_WITH_N),
             ("pk = :a AND sk <> :b", NE_UNSUPPORTED),
             ("pk = :a AND :b <> sk", NE_UNSUPPORTED),
-            ("pk = :a AND contains(sk, :b)", EXPECTED_COMPARISON_OPERATOR),
+            ("pk = :a AND contains(sk, :b)", INVALID_OPERATOR),
         ] {
             assert_refused(parse_with(expr, &none, &values), want, expr);
         }
@@ -2343,28 +2348,26 @@ mod tests {
 
     /// Only `name <> :value`, `:value <> name` and `contains(name, :value)`,
     /// with one top-level attribute, wait for the duplicate check. Any other
-    /// `<>` or `contains` clause is refused where the parser meets it, with
-    /// the message it gave before, ahead of a duplicate. The service's text
-    /// for these shapes differs and is not changed here (measured 2026-11-11
-    /// for `pk = :a AND contains(sk)`).
+    /// `<>` or `contains` clause is refused where the parser meets it, ahead
+    /// of a duplicate: `<>` with the message it gave before, and `contains`
+    /// with the text of the function refusal. The service's text for
+    /// `pk = :a AND contains(sk)` names the operand count (measured
+    /// 2026-11-11) and is not changed here.
     #[test]
     fn other_ne_and_contains_clauses_keep_their_refusal() {
         let values = values_of(":a :b :c");
         let none = HashMap::new();
         for (expr, want) in [
-            ("pk = :a AND contains(sk)", EXPECTED_COMPARISON_OPERATOR),
-            ("pk = :a AND contains(pk)", EXPECTED_COMPARISON_OPERATOR),
+            ("pk = :a AND contains(sk)", INVALID_OPERATOR),
+            ("pk = :a AND contains(pk)", INVALID_OPERATOR),
+            ("pk = :a AND contains(sk, :b, :c)", INVALID_OPERATOR),
+            ("pk = :a AND contains(:b, sk)", INVALID_OPERATOR),
+            ("pk = :a AND contains(sk, sk)", INVALID_OPERATOR),
+            ("pk = :a AND contains(pk.x, :b)", INVALID_OPERATOR),
             (
-                "pk = :a AND contains(sk, :b, :c)",
-                EXPECTED_COMPARISON_OPERATOR,
+                "pk = :a AND CONTAINS(pk, :b)",
+                "Invalid KeyConditionExpression: Invalid function name; function: CONTAINS",
             ),
-            ("pk = :a AND contains(:b, sk)", EXPECTED_COMPARISON_OPERATOR),
-            ("pk = :a AND contains(sk, sk)", EXPECTED_COMPARISON_OPERATOR),
-            (
-                "pk = :a AND contains(pk.x, :b)",
-                EXPECTED_COMPARISON_OPERATOR,
-            ),
-            ("pk = :a AND CONTAINS(pk, :b)", EXPECTED_COMPARISON_OPERATOR),
             ("pk = :a AND pk <> pk", NE_UNSUPPORTED),
             ("pk = :a AND pk.x <> :b", NE_UNSUPPORTED),
             ("pk = :a AND :b <> pk.x", NE_UNSUPPORTED),

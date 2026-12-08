@@ -3,28 +3,26 @@
 
 //! `Query` operation handler.
 
-use std::collections::HashMap;
-
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::expression::PathElement;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
 use extenddb_core::types::{
-    IndexType, KeyType, QueryInput, QueryOutput, Select, TableKeyInfo,
-    VECTOR_INDEX_QUERY_NOT_SUPPORTED,
+    IndexType, KeyType, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
 use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
-use crate::expression_helpers::parse_optional_filter;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
     validate_query_select_index_support,
 };
-use crate::legacy_filter::{desugar_filter, desugar_key_conditions};
+use crate::legacy_filter::{
+    desugar_key_conditions, reject_empty_key_values, reject_query_filter_on_key,
+};
 use crate::read_helpers::{PostRead, read_page};
 use crate::serialize_output;
 use crate::start_key::{
@@ -55,8 +53,11 @@ pub async fn handle_query(
     let CheckedRequest {
         input,
         maps,
-        filter_expression,
+        filter,
+        filter_maps,
         key_condition_expression,
+        extra_proj_names,
+        compiled_projection,
     } = request_checks::check_request(body, &ctx.limits)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
@@ -115,27 +116,6 @@ pub async fn handle_query(
         ));
     }
 
-    // A key condition with no equality on the HASH attribute of the key schema
-    // queried skips the Select index check and the classification below, and
-    // `refuse_without_hash_equality` refuses it. Legacy KeyConditions always
-    // has that equality, or its desugar below refuses it.
-    let queried_key_schema = index_info
-        .as_ref()
-        .map_or(&key_info.key_schema, |idx| &idx.key_schema);
-    let lacks_hash_equality = matches!(
-        &key_condition_expression,
-        Some(Ok(kc)) if kc.lacks_hash_equality(queried_key_schema, &maps.names)
-    );
-
-    // Select=ALL_ATTRIBUTES requires an ALL-projection GSI (shared with Scan).
-    // With an ExclusiveStartKey this runs after the start key checks below.
-    // The service refuses a key condition with no HASH equality first
-    // (measured 2026-11-24: `g > :a` on a KEYS_ONLY index answers `Query key
-    // condition not supported`).
-    if input.exclusive_start_key.is_none() && !lacks_hash_equality {
-        validate_query_select_index_support(input.select, index_info.as_ref())?;
-    }
-
     // For index queries, build a key_info that reflects the index's key schema
     // so the storage layer uses the correct SK column for the index table.
     let query_key_info = if let Some(ref idx) = index_info {
@@ -151,32 +131,45 @@ pub async fn handle_query(
             local_secondary_indexes: key_info.local_secondary_indexes.clone(),
             stream_specification: None, // Queries don't capture stream records
             vector_indexes: key_info.vector_indexes.clone(),
+            creation_date_time: key_info.creation_date_time,
         }
     } else {
         key_info.clone()
     };
 
-    // Parse KeyConditionExpression or desugar legacy KeyConditions
-    let (mut key_condition, legacy_kc_maps) = if let Some(parsed) = key_condition_expression {
+    // A key condition with no equality on the HASH attribute of the key schema
+    // queried skips the classification below, and `refuse_without_hash_equality`
+    // refuses it. Legacy KeyConditions always has that equality, or its desugar
+    // below refuses it.
+    let lacks_hash_equality = matches!(
+        &key_condition_expression,
+        Some(Ok(kc)) if kc.lacks_hash_equality(&query_key_info.key_schema, &maps.names)
+    );
+
+    // The key condition: parsed above from KeyConditionExpression, or
+    // desugared here from legacy KeyConditions, which needs the key schema
+    // and the attribute types of the queried table or index.
+    let (mut key_condition, legacy_kc_maps) = match key_condition_expression {
         // Parsed and checked above. A fault in its shape answers here, after
         // the table checks. A key condition with no equality on the HASH
         // attribute is refused below, also after the table checks (measured
         // 2026-11-23: `pk > :a` on a table that does not exist answers
         // ResourceNotFoundException).
-        (parsed?, None)
-    } else if let Some(ref kc) = input.key_conditions {
-        let key_schema_pairs: Vec<(String, bool)> = query_key_info
-            .key_schema
-            .iter()
-            .map(|ks| (ks.attribute_name.clone(), ks.key_type == KeyType::Hash))
-            .collect();
-        let (kc_parsed, kc_maps) = desugar_key_conditions(kc, &key_schema_pairs)?;
-        (kc_parsed, Some(kc_maps))
-    } else {
-        return Err(DynamoDbError::ValidationException(
-            "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request."
-                .to_owned(),
-        ));
+        Some(parsed) => (parsed?, None),
+        None => {
+            let Some(ref kc) = input.key_conditions else {
+                return Err(DynamoDbError::ValidationException(
+                    "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request."
+                        .to_owned(),
+                ));
+            };
+            let (kc_parsed, kc_maps) = desugar_key_conditions(
+                kc,
+                &query_key_info.key_schema,
+                &query_key_info.attribute_definitions,
+            )?;
+            (kc_parsed, Some(kc_maps))
+        }
     };
 
     // A vector index is searched only via the vector search API, never
@@ -271,10 +264,6 @@ pub async fn handle_query(
                 }
             },
         )?;
-        // The parse checked a KeyConditionExpression's begins_with value.
-        if legacy_kc_maps.is_some() {
-            refuse_begins_with_on_number(&key_condition, effective_maps)?;
-        }
         // On a single-attribute key schema, validate that the partition key is
         // referenced in the condition. The classifier has already required an
         // equality on every HASH attribute of a multi-attribute one.
@@ -286,98 +275,6 @@ pub async fn handle_query(
                 ));
             }
         }
-    }
-
-    // Desugar a legacy QueryFilter. A FilterExpression was parsed and checked
-    // above; the parameter mixing check refuses a request with both.
-    let (filter, filter_maps) = match input.query_filter {
-        Some(ref qf) if !qf.is_empty() => {
-            let cond_op = input.conditional_operator.unwrap_or_default();
-            let (expr, fmaps) = desugar_filter(qf, cond_op)?;
-            (Some(expr), Some(fmaps))
-        }
-        _ => (filter_expression, None),
-    };
-
-    // A desugared QueryFilter's paths: a legacy attribute name that starts with
-    // `#` reads as a reference. A FilterExpression's were checked when parsed.
-    if let (Some(f), Some(_)) = (&filter, &filter_maps) {
-        let names = input.expression_attribute_names.as_ref();
-        validate_name_refs_in_expr(f, names, ExpressionKind::Filter)?;
-    }
-
-    // Parse ProjectionExpression or desugar legacy AttributesToGet
-    let (effective_projection_str, extra_proj_names) = if input.projection_expression.is_some() {
-        (input.projection_expression.clone(), HashMap::new())
-    } else if let Some(ref attrs) = input.attributes_to_get {
-        let mut names_map = HashMap::new();
-        let placeholders: Vec<String> = attrs
-            .iter()
-            .enumerate()
-            .map(|(i, attr)| {
-                let placeholder = format!("#_ag{i}");
-                names_map.insert(placeholder.clone(), attr.clone());
-                placeholder
-            })
-            .collect();
-        (Some(placeholders.join(", ")), names_map)
-    } else {
-        (None, HashMap::new())
-    };
-
-    let projection = if let Some(ref proj_str) = effective_projection_str {
-        Some(crate::expression_helpers::parse_projection_expr(
-            proj_str,
-            &ctx.limits,
-        )?)
-    } else {
-        None
-    };
-
-    // Compile once: resolves #names and rejects overlapping paths. Overlap
-    // rejection is scoped to a user-supplied ProjectionExpression.
-    let compiled_projection = match projection {
-        Some(ref paths) => {
-            let mut names = maps.names.clone();
-            for (k, v) in &extra_proj_names {
-                let stripped = k.strip_prefix('#').unwrap_or(k);
-                names.insert(stripped.to_owned(), v.clone());
-            }
-            let proj_maps = ExpressionMaps::new(names, HashMap::new());
-            Some(Projection::compile(
-                paths,
-                &proj_maps,
-                input.projection_expression.is_some(),
-            )?)
-        }
-        None => None,
-    };
-
-    // Validate unused expression attributes
-    {
-        let exprs: Vec<&extenddb_core::expression::Expr> = filter.iter().collect();
-        let (mut kc_names, kc_values) =
-            extenddb_core::expression::collect_key_condition_refs(&key_condition);
-        // Collect #name refs from projection paths
-        if let Some(ref proj) = projection {
-            for path in proj {
-                for el in path {
-                    if let PathElement::Attribute(name) = el
-                        && let Some(ref_name) = name.strip_prefix('#')
-                    {
-                        kc_names.insert(ref_name.to_owned());
-                    }
-                }
-            }
-        }
-        extenddb_core::expression::validate_unused_attributes(
-            &maps.names,
-            &maps.values,
-            &exprs,
-            &[],
-            &kc_names,
-            &kc_values,
-        )?;
     }
 
     // Validate Select vs ProjectionExpression and index requirements (shared
@@ -410,6 +307,18 @@ pub async fn handle_query(
         )?;
     }
 
+    // An empty legacy KeyConditions key value, then a legacy QueryFilter on a
+    // key of the queried table or index. The service reports both after the
+    // key schema and Select checks above, on every key schema, and before the
+    // key value size check and the ExclusiveStartKey check (measured
+    // 2026-10-24 and 2026-11-12).
+    if let Some(kc) = input.key_conditions.as_ref() {
+        reject_empty_key_values(kc, &query_key_info.key_schema)?;
+    }
+    if let Some(qf) = input.query_filter.as_ref().filter(|qf| !qf.is_empty()) {
+        reject_query_filter_on_key(qf, &query_key_info.key_schema)?;
+    }
+
     // When Select=ALL_PROJECTED_ATTRIBUTES, capture the index info for post-read filtering.
     let index_proj = if matches!(input.select, Some(Select::AllProjectedAttributes)) {
         index_info.as_ref()
@@ -438,14 +347,6 @@ pub async fn handle_query(
         ExpressionMaps::new(names, values)
     };
 
-    // A desugared QueryFilter's operand types, against the values it adds. A
-    // FilterExpression was checked against the request's values when parsed.
-    if let Some(f) = &filter
-        && filter_maps.is_some()
-    {
-        check_filter_operand_types(f, &combined_maps)?;
-    }
-
     // A key condition value whose type is not the key attribute's type is
     // refused after the key schema, filter, projection, unused value and
     // Select checks and before the ExclusiveStartKey check (measured
@@ -458,6 +359,21 @@ pub async fn handle_query(
             &query_key_info.attribute_definitions,
         )?;
     }
+
+    // Refuse key values over the key size limits (hash 2048 bytes, all range
+    // values together 1024 bytes) before any storage read. Order measured
+    // 2026-10-23 with a 2049-byte hash value plus one other fault: a missing
+    // table, a wrong IndexName, ConsistentRead on a GSI, Limit 0, a key
+    // condition that misses the key schema, a wrong-typed key value (checked
+    // above), a FilterExpression syntax error and an unused expression value
+    // are all reported ahead of the size; an invalid ExclusiveStartKey is
+    // reported after it. KeyConditions is checked like the expression.
+    extenddb_core::validation::validate_query_key_sizes(
+        &key_condition,
+        &query_key_info.key_schema,
+        effective_maps,
+        &ctx.limits,
+    )?;
 
     // Validate ExclusiveStartKey matches the key schema
     if let Some(ref start_key) = input.exclusive_start_key {
@@ -472,8 +388,14 @@ pub async fn handle_query(
                 forward: input.scan_index_forward,
             },
         )?;
-        validate_query_select_index_support(input.select, index_info.as_ref())?;
     }
+
+    // Select=ALL_ATTRIBUTES requires an ALL-projection GSI (shared with Scan).
+    // The service reports it after every check above: the key condition,
+    // Select, empty key value, QueryFilter key, key size and ExclusiveStartKey
+    // checks (measured 2026-10-23 and 2026-11-12, and on a KEYS_ONLY GSI in
+    // us-east-1 on 2026-11-20).
+    validate_query_select_index_support(input.select, index_info.as_ref())?;
 
     // Determine which key schema to use for LastEvaluatedKey extraction.
     // For index queries, the LEK includes both the index key and the base table key,
@@ -640,40 +562,6 @@ pub(crate) fn check_key_value_type(
     }
 }
 
-/// Refuse a `begins_with` key condition whose value is not an S or a B, with
-/// the value's type in the text: `Invalid KeyConditionExpression: Incorrect
-/// operand type for operator or function; operator or function: begins_with,
-/// operand type: N`.
-///
-/// Measured on the service 2026-11-06: the value's type decides the refusal,
-/// not the sort key's type. An N or a BOOL value is refused on an S, an N and
-/// a B sort key alike. An S or a B value on a sort key of another type gets
-/// the type mismatch from the type check instead. The refusal comes before the
-/// unused-value, projection overlap and Select checks and before a wrong-typed
-/// partition key value. A placeholder that has no value passes here, and the
-/// existing checks report it. A `KeyConditionExpression` gets this refusal
-/// when it is parsed, before the table is read (see
-/// `extenddb_core::expression::parse_key_condition_with_maps`), so
-/// `handle_query` calls this for a legacy `KeyConditions` request only.
-fn refuse_begins_with_on_number(
-    key_condition: &extenddb_core::expression::KeyCondition,
-    maps: &ExpressionMaps,
-) -> Result<(), DynamoDbError> {
-    use extenddb_core::expression::{Expr, SortKeyCondition};
-
-    let Some(SortKeyCondition::BeginsWith { path, prefix }) = &key_condition.sk_condition else {
-        return Ok(());
-    };
-    // The operand check of the filter, applied to the key condition's call.
-    let call = Expr::Function {
-        name: "begins_with".to_owned(),
-        args: vec![Expr::Path(path.clone()), prefix.clone()],
-    };
-    extenddb_core::expression::validate_begins_with_operands(&call, maps).map_err(|e| {
-        crate::expression_helpers::prefix_expression_error(e, ExpressionKind::KeyCondition)
-    })
-}
-
 /// Refuse a key condition with no equality on the HASH attribute, which
 /// `handle_query` passes here after the expression validations, in the
 /// service's two steps:
@@ -699,142 +587,6 @@ fn refuse_without_hash_equality(
         }
     }
     key_condition.refuse_without_hash_equality(key_schema, &maps.names)
-}
-
-/// The checks of a request's parameters that follow the raw-body checks of
-/// `query_key_values::validate_query_request_body`, in this order: an empty
-/// `KeyConditionExpression`, `ExpressionAttributeNames` and
-/// `ExpressionAttributeValues` with no expression that uses them, and
-/// `ConditionalOperator` without a `QueryFilter` of two or more conditions.
-///
-/// `check_request` runs these after the `Limit`, enum, parameter mix, names
-/// and number checks and ahead of every other check (measured 2026-11-11).
-fn check_request_parameters(input: &QueryInput) -> Result<(), DynamoDbError> {
-    // An explicitly empty KeyConditionExpression is rejected up front, before
-    // the expression-parameter-usage checks (matching real DynamoDB).
-    reject_empty_key_condition_expression(input.key_condition_expression.as_deref())?;
-
-    // Reject EAN/EAV supplied with no expression that references them. Legacy
-    // KeyConditions does not count as an expression. Query emits no values suffix.
-    let has_kce = input
-        .key_condition_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
-    let has_filter_expr = input
-        .filter_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
-    let has_proj_expr = input
-        .projection_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
-    extenddb_core::expression::validate_expression_param_usage(
-        input.expression_attribute_names.as_ref(),
-        has_kce || has_filter_expr || has_proj_expr,
-        input.expression_attribute_values.as_ref(),
-        has_kce || has_filter_expr,
-        &[],
-    )?;
-
-    // ConditionalOperator requires a QueryFilter with two or more conditions.
-    extenddb_core::validation::validate_conditional_operator_usage(
-        input.conditional_operator.is_some(),
-        input.query_filter.as_ref().map_or(0, HashMap::len),
-    )
-}
-
-/// Parse the request's `FilterExpression` and refuse its faults before the key
-/// condition is parsed and the table is read: grammar and reserved words,
-/// undefined `#name` references, operand types, then undefined `:value`
-/// references (measured 2026-11-11, us-east-1).
-fn parse_filter_expression(
-    input: &QueryInput,
-    maps: &ExpressionMaps,
-    limits: &extenddb_core::limits::LimitsConfig,
-) -> Result<Option<extenddb_core::expression::Expr>, DynamoDbError> {
-    let Some(filter) = parse_optional_filter(input.filter_expression.as_deref(), limits)? else {
-        return Ok(None);
-    };
-    let names = input.expression_attribute_names.as_ref();
-    validate_name_refs_in_expr(&filter, names, ExpressionKind::Filter)?;
-    check_filter_operand_types(&filter, maps)?;
-    let mut placeholders = Vec::new();
-    extenddb_core::expression::collect_value_placeholders(&filter, &mut placeholders);
-    for placeholder in &placeholders {
-        maps.resolve_value_for(placeholder, ExpressionKind::Filter.as_str())?;
-    }
-    Ok(Some(filter))
-}
-
-/// Refuse a `begins_with` or ordering operand of the wrong type in a filter.
-fn check_filter_operand_types(
-    filter: &extenddb_core::expression::Expr,
-    maps: &ExpressionMaps,
-) -> Result<(), DynamoDbError> {
-    extenddb_core::expression::validate_begins_with_operands(filter, maps)
-        .and_then(|()| extenddb_core::expression::validate_ordering_operand_types(filter, maps))
-        .map_err(|e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter))
-}
-
-/// Validate that all `#name` references in an expression AST are defined.
-fn validate_name_refs_in_expr(
-    expr: &extenddb_core::expression::Expr,
-    names: Option<&HashMap<String, String>>,
-    expr_type: ExpressionKind,
-) -> Result<(), DynamoDbError> {
-    use extenddb_core::expression::Expr;
-    match expr {
-        Expr::Path(elements) => {
-            for el in elements {
-                if let PathElement::Attribute(name) = el
-                    && let Some(ref_name) = name.strip_prefix('#')
-                {
-                    let key_with_hash = format!("#{ref_name}");
-                    let defined = names.as_ref().is_some_and(|m| {
-                        m.contains_key(ref_name) || m.contains_key(key_with_hash.as_str())
-                    });
-                    if !defined {
-                        return Err(DynamoDbError::ValidationException(format!(
-                            "Invalid {expr_type}: An expression attribute name used in the document path is not defined; attribute name: #{ref_name}"
-                        )));
-                    }
-                }
-            }
-            Ok(())
-        }
-        Expr::Compare { left, right, .. } => {
-            validate_name_refs_in_expr(left, names, expr_type)?;
-            validate_name_refs_in_expr(right, names, expr_type)
-        }
-        Expr::And(l, r) | Expr::Or(l, r) => {
-            validate_name_refs_in_expr(l, names, expr_type)?;
-            validate_name_refs_in_expr(r, names, expr_type)
-        }
-        Expr::Not(inner) => validate_name_refs_in_expr(inner, names, expr_type),
-        Expr::Between { operand, low, high } => {
-            validate_name_refs_in_expr(operand, names, expr_type)?;
-            validate_name_refs_in_expr(low, names, expr_type)?;
-            validate_name_refs_in_expr(high, names, expr_type)
-        }
-        Expr::In { operand, list } => {
-            validate_name_refs_in_expr(operand, names, expr_type)?;
-            for item in list {
-                validate_name_refs_in_expr(item, names, expr_type)?;
-            }
-            Ok(())
-        }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                validate_name_refs_in_expr(arg, names, expr_type)?;
-            }
-            Ok(())
-        }
-        Expr::Arithmetic { left, right, .. } => {
-            validate_name_refs_in_expr(left, names, expr_type)?;
-            validate_name_refs_in_expr(right, names, expr_type)
-        }
-        Expr::Placeholder(_) => Ok(()),
-    }
 }
 
 /// Reject an explicitly empty `KeyConditionExpression` with DynamoDB's exact
