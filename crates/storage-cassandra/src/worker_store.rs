@@ -92,6 +92,12 @@ impl CassandraEngine {
                 .get_r_by_name("table_id")
                 .map_err(|e| StorageError::Internal(format!("Failed to parse table_id: {e}")))?;
 
+            // A row is due 60 s past its deadline even while its CreateTable
+            // still runs its DDL, which has no timeout. A row without its
+            // data table or an index table stays CREATING (#1606).
+            if !self.tables_created(&account_id, &table_id).await? {
+                continue;
+            }
             if self
                 .update_creating_row(&account_id, &table_name, &table_id, ACTIVATE, Vec::new())
                 .await?
@@ -208,6 +214,7 @@ impl CassandraEngine {
 }
 
 /// The `SET` clause of [`CassandraEngine::update_creating_row`] that moves
-/// a table to ACTIVE. Its caller has waited for schema agreement, so every
-/// live node has the table's data and index tables (#1606).
+/// a table to ACTIVE. Its caller has created the table's data and index
+/// tables, or read that they exist, and has waited for schema agreement, so
+/// every live node has them (#1606).
 pub(crate) const ACTIVATE: &str = "table_status = 'ACTIVE', status_transition_at = null";

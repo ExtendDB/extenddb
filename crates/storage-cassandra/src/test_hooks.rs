@@ -10,14 +10,15 @@
 //!
 //! The hooks:
 //!
-//! * a failed schema agreement wait in one control-plane round of an engine,
-//!   as when the live nodes disagree, which a single node never does, so a
-//!   test can see that round leave a due CREATING table CREATING and still
-//!   remove a due DELETING table;
-//! * a pause in CreateTable after its DDL and before its agreement wait,
-//!   while its row is CREATING and not yet due, so a test can run a
-//!   control-plane round, or delete the table and create it again, in that
-//!   gap;
+//! * a failed schema agreement wait in one CreateTable or control-plane
+//!   round of an engine, as when the live nodes disagree, which a single
+//!   node never does, so a test can see that round leave a due CREATING
+//!   table CREATING and still remove a due DELETING table, and see that
+//!   CreateTable leave its table CREATING;
+//! * a pause in CreateTable after its data table DDL, before its index
+//!   tables' DDL and its agreement wait, while its row is CREATING and not
+//!   yet due, so a test can run a control-plane round, or delete the table
+//!   and create it again, in that gap;
 //! * the heartbeat period of the jobs of one account, in place of
 //!   [`extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL`], so a test
 //!   can watch a short create or restore beat;
@@ -199,8 +200,8 @@ mod armed {
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
 
-/// Make the next control-plane round of the engine on `keyspace_prefix`
-/// that waits for schema agreement fail that wait, as it fails while the
+/// Make the next schema agreement wait of a CreateTable or a control-plane
+/// round of the engine on `keyspace_prefix` fail, as it fails while the
 /// live nodes disagree. Taken once, then disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
@@ -211,9 +212,9 @@ pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
     });
 }
 
-/// `wait`, the schema agreement wait of a control-plane round of the engine
-/// on `keyspace_prefix`, or a failure without running it if a test armed
-/// [`fail_control_plane_agreement`].
+/// `wait`, the schema agreement wait of a CreateTable or a control-plane
+/// round of the engine on `keyspace_prefix`, or a failure without running
+/// it if a test armed [`fail_control_plane_agreement`].
 pub(crate) async fn control_plane_agreement(
     keyspace_prefix: &str,
     wait: impl std::future::Future<Output = Result<(), extenddb_storage::migrations::MigrationError>>,
@@ -232,10 +233,11 @@ pub(crate) async fn control_plane_agreement(
     wait.await
 }
 
-/// Arm a pause in the next CreateTable of `account_id`, after its DDL and
-/// before its schema agreement wait, while its row is CREATING. A table that
-/// is not a restore target is due 60 s past its deadline at that point. The
-/// pause is taken once and then disarmed.
+/// Arm a pause in the next CreateTable of `account_id`, after its data
+/// table DDL and before its index tables' DDL and its schema agreement
+/// wait, while its row is CREATING. A table that is not a restore target is
+/// due 60 s past its deadline at that point. The pause is taken once and
+/// then disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn pause_create_table_before_agreement(account_id: &str) -> std::sync::Arc<Pause> {
     let pause = std::sync::Arc::new(Pause::new());

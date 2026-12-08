@@ -404,6 +404,47 @@ impl CassandraEngine {
             }
         }
     }
+
+    /// Whether the data table of the table `table_id` of `account_id` and
+    /// one index table per GSI and LSI the catalog names for it are in
+    /// `system_schema.tables`. The table's row lands before its DDL, which
+    /// creates the data table and then each index table in its own
+    /// statement, so a row can lack some of them while its CreateTable or
+    /// restore registration runs, or after one that failed or stopped in
+    /// between. Unquoted CQL identifiers are stored lowercased.
+    pub(crate) async fn tables_created(
+        &self,
+        account_id: &str,
+        table_id: &str,
+    ) -> Result<bool, StorageError> {
+        let account_keyspace = self.account_keyspace(account_id).to_lowercase();
+        let indexes = crate::data::index::fetch_indexes_for_table(
+            table_id,
+            &self.session,
+            &self.catalog_keyspace(),
+        )
+        .await?;
+        let mut tables = vec![data_table_name(table_id).to_lowercase()];
+        tables.extend(
+            indexes
+                .iter()
+                .map(|index| index_table_name(&index.index_id).to_lowercase()),
+        );
+        for table in tables {
+            let rows = crate::cassandra_util::system_read::<StorageError>(
+                &self.session,
+                "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND \
+                 table_name = ?",
+                cdrs_tokio::query_values!(account_keyspace.clone(), table),
+                "data and index tables",
+            )
+            .await?;
+            if rows.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// What the record says about a progress write whose outcome was unknown.
@@ -559,41 +600,9 @@ impl RestoreEngine for CassandraEngine {
         key: &'a RestoreTargetKey,
     ) -> BoxFuture<'a, Result<bool, StorageError>> {
         Box::pin(async move {
-            // The catalog first, so a bare id reads no other account's table;
-            // then the data table's row in `system_schema.tables` and one per
-            // GSI and LSI the catalog names (the registration LWT lands
-            // before the data DDL, which creates the data table and then
-            // each index table in its own statement, so a crash between them
-            // leaves a target missing an index table). Unquoted CQL
-            // identifiers are stored lowercased.
+            // The catalog first, so a bare id reads no other account's table.
             self.restore_target_key_info(key).await?;
-            let account_keyspace = self.account_keyspace(&key.account_id).to_lowercase();
-            let indexes = crate::data::index::fetch_indexes_for_table(
-                &key.table_id,
-                &self.session,
-                &self.catalog_keyspace(),
-            )
-            .await?;
-            let mut tables = vec![data_table_name(&key.table_id).to_lowercase()];
-            tables.extend(
-                indexes
-                    .iter()
-                    .map(|index| index_table_name(&index.index_id).to_lowercase()),
-            );
-            for table in tables {
-                let rows = crate::cassandra_util::system_read::<StorageError>(
-                    &self.session,
-                    "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND \
-                     table_name = ?",
-                    cdrs_tokio::query_values!(account_keyspace.clone(), table),
-                    "restore target data table",
-                )
-                .await?;
-                if rows.is_empty() {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            self.tables_created(&key.account_id, &key.table_id).await
         })
     }
 }
