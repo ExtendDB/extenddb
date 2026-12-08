@@ -307,6 +307,23 @@ pub struct ListCursor {
 pub type BulkOperationListResult =
     Result<(Vec<BulkOperationRecord>, Option<ListCursor>), StorageError>;
 
+/// What each default of [`BulkOperationStore`] answers, except the one of
+/// `count_non_terminal_for_table`. The engine surfaces it to the client as
+/// a `ValidationException`.
+fn unsupported<T>() -> BoxFuture<'static, Result<T, StorageError>> {
+    Box::pin(async {
+        Err(StorageError::Validation(
+            "Bulk operations are not supported on this storage backend".to_owned(),
+        ))
+    })
+}
+
+/// The storage steps of a bulk operation's lifecycle. PostgreSQL and SQLite
+/// implement every method. A backend that runs no bulk operations (MongoDB,
+/// Cassandra, and the WebAssembly build of the SQLite backend) implements
+/// none: each default answers `StorageError::Validation` with "Bulk
+/// operations are not supported on this storage backend", except
+/// [`Self::count_non_terminal_for_table`], which answers zero.
 pub trait BulkOperationStore: Send + Sync {
     /// The start transaction. Besides the token, the per-table guard and
     /// the account's limit, it answers
@@ -333,13 +350,19 @@ pub trait BulkOperationStore: Send + Sync {
         account_id: &str,
         req: NewBulkOperation,
         account_limit: u32,
-    ) -> BoxFuture<'_, Result<StartOutcome, StorageError>>;
+    ) -> BoxFuture<'_, Result<StartOutcome, StorageError>> {
+        let _ = (account_id, req, account_limit);
+        unsupported()
+    }
 
     fn get_bulk_operation(
         &self,
         account_id: &str,
         operation_id: &str,
-    ) -> BoxFuture<'_, Result<Option<BulkOperationRecord>, StorageError>>;
+    ) -> BoxFuture<'_, Result<Option<BulkOperationRecord>, StorageError>> {
+        let _ = (account_id, operation_id);
+        unsupported()
+    }
 
     /// The batch boundary read, [`crate::OperationFlags`]; the default reads the full record.
     fn get_bulk_operation_flags(
@@ -353,7 +376,10 @@ pub trait BulkOperationStore: Send + Sync {
     /// The account's non-terminal (`IN_PROGRESS` or CANCELLING) operation
     /// count over both tiers, read outside any transaction. The start
     /// transaction counts the request's tier under its own locks.
-    fn count_non_terminal(&self, account_id: &str) -> BoxFuture<'_, Result<u64, StorageError>>;
+    fn count_non_terminal(&self, account_id: &str) -> BoxFuture<'_, Result<u64, StorageError>> {
+        let _ = account_id;
+        unsupported()
+    }
 
     /// The non-terminal operations bound to one table of the account, by
     /// table id, read outside any transaction. `UpdateTable` refuses an
@@ -385,13 +411,19 @@ pub trait BulkOperationStore: Send + Sync {
         account_id: &str,
         limit: u32,
         after: Option<ListCursor>,
-    ) -> BoxFuture<'_, BulkOperationListResult>;
+    ) -> BoxFuture<'_, BulkOperationListResult> {
+        let _ = (account_id, limit, after);
+        unsupported()
+    }
 
     fn request_cancel(
         &self,
         account_id: &str,
         operation_id: &str,
-    ) -> BoxFuture<'_, Result<CancelOutcome, StorageError>>;
+    ) -> BoxFuture<'_, Result<CancelOutcome, StorageError>> {
+        let _ = (account_id, operation_id);
+        unsupported()
+    }
 
     /// Claims up to `max` rows with status `IN_PROGRESS` or CANCELLING whose
     /// lease is null or expired, oldest start first, setting `lease_owner`
@@ -421,7 +453,10 @@ pub trait BulkOperationStore: Send + Sync {
         max: usize,
         exclude_accounts: &[String],
         exclude_operations: &[String],
-    ) -> BoxFuture<'_, Result<Vec<BulkOperationRecord>, StorageError>>;
+    ) -> BoxFuture<'_, Result<Vec<BulkOperationRecord>, StorageError>> {
+        let _ = (owner, lease, max, exclude_accounts, exclude_operations);
+        unsupported()
+    }
 
     /// One transaction: cursor, counters, usage, report records, lease renewal.
     /// Conditional on `lease_owner` = owner; zero rows updated is Lost.
@@ -432,7 +467,10 @@ pub trait BulkOperationStore: Send + Sync {
         owner: &str,
         lease: Duration,
         progress: Progress,
-    ) -> BoxFuture<'_, Result<LeaseState, StorageError>>;
+    ) -> BoxFuture<'_, Result<LeaseState, StorageError>> {
+        let _ = (account_id, operation_id, owner, lease, progress);
+        unsupported()
+    }
 
     /// The input files the runner enumerated on the operation's first claim,
     /// in list order (`file_index` from 0), and their total, which the row
@@ -448,7 +486,17 @@ pub trait BulkOperationStore: Send + Sync {
         lease: Duration,
         files: Vec<InputFile>,
         total_input_bytes: i64,
-    ) -> BoxFuture<'_, Result<LeaseState, StorageError>>;
+    ) -> BoxFuture<'_, Result<LeaseState, StorageError>> {
+        let _ = (
+            account_id,
+            operation_id,
+            owner,
+            lease,
+            files,
+            total_input_bytes,
+        );
+        unsupported()
+    }
 
     /// One page of report records of one kind, ordered `(file_index,
     /// row_index)` ascending, strictly after `after`. `limit` must be at
@@ -461,7 +509,10 @@ pub trait BulkOperationStore: Send + Sync {
         kind: ReportKind,
         after: Option<(i64, i64)>,
         limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<ReportRecord>, StorageError>>;
+    ) -> BoxFuture<'_, Result<Vec<ReportRecord>, StorageError>> {
+        let _ = (account_id, operation_id, kind, after, limit);
+        unsupported()
+    }
 
     /// Conditional terminal transition: status IN `('IN_PROGRESS','CANCELLING')`
     /// AND `lease_owner` = owner. A CANCELLING row becomes CANCELLED whatever
@@ -474,7 +525,10 @@ pub trait BulkOperationStore: Send + Sync {
         operation_id: &str,
         owner: &str,
         outcome: Terminal,
-    ) -> BoxFuture<'_, Result<FinishState, StorageError>>;
+    ) -> BoxFuture<'_, Result<FinishState, StorageError>> {
+        let _ = (account_id, operation_id, owner, outcome);
+        unsupported()
+    }
 
     /// The `(account_id, operation_id)` pair of every terminal row with
     /// `end_time_ms` before the cutoff, up to `limit` rows: the rows
@@ -490,7 +544,10 @@ pub trait BulkOperationStore: Send + Sync {
         &self,
         cutoff: SystemTime,
         limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<(String, String)>, StorageError>>;
+    ) -> BoxFuture<'_, Result<Vec<(String, String)>, StorageError>> {
+        let _ = (cutoff, limit);
+        unsupported()
+    }
 
     /// Deletes exactly the named operations' records and report records.
     /// Only terminal rows are deleted, and a pair that no longer names a
@@ -498,5 +555,8 @@ pub trait BulkOperationStore: Send + Sync {
     fn purge_operations(
         &self,
         pairs: &[(String, String)],
-    ) -> BoxFuture<'_, Result<(), StorageError>>;
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        let _ = pairs;
+        unsupported()
+    }
 }

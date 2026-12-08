@@ -35,6 +35,8 @@ pub(crate) enum PutPayloadFault {
     /// A secondary index key attribute has the wrong type or is an empty
     /// string. Reported by the bulk admission step only; `handle_put_item`
     /// meets these in storage.
+    // That step is compiled off wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
     IndexKey,
     /// A primary-key attribute holds an empty string or an empty binary
     /// value. Told apart from the other key rules because the bulk record
@@ -53,6 +55,14 @@ pub(crate) enum PutPayloadFault {
 /// answers for the same item.
 #[derive(Debug)]
 pub(crate) struct PutPayloadError {
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            dead_code,
+            reason = "set by validate_put_payload, which both builds run, and read only by the \
+                      bulk put runner, which wasm32 does not compile"
+        )
+    )]
     pub kind: PutPayloadFault,
     pub error: DynamoDbError,
 }

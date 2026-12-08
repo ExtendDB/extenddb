@@ -59,12 +59,15 @@ fn release(table_id: &str, end: impl FnOnce(&mut Builds)) {
 
 /// One table's builds in this process as one read saw them. The mark keeps
 /// the table's entry until it drops, so a later mark compares with it.
+// Used only by `start`, compiled off wasm32, and so are the two impls below.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct BuildMark {
     table_id: String,
     last_begun: u64,
     running: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl BuildMark {
     pub(super) fn now(table_id: &str) -> Self {
         let mut builds = builds();
@@ -88,6 +91,7 @@ impl BuildMark {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for BuildMark {
     fn drop(&mut self) {
         release(&self.table_id, |entry| entry.marks -= 1);
@@ -126,6 +130,8 @@ impl Drop for BuildGuard {
 /// Whether the table's stored status is `DELETING`, or its row is gone. The
 /// start handler found the table at its lookup, so an absent row means
 /// `DeleteTable` removed it since.
+// Used only by `start`, compiled off wasm32.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn table_deleting(
     conn: &mut sqlx::SqliteConnection,
     account_id: &str,
@@ -142,6 +148,8 @@ pub(super) async fn table_deleting(
 }
 
 /// Whether the table has a secondary or vector index that is not `ACTIVE`.
+// Used only by `start`, compiled off wasm32.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn index_busy(
     conn: &mut sqlx::SqliteConnection,
     table_id: &str,

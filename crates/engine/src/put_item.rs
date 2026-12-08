@@ -18,9 +18,10 @@ use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
 mod payload;
-pub(crate) use payload::{
-    PutPayloadFault, apply_put, resolve_put_condition, stream_capture_for, validate_put_payload,
-};
+pub(crate) use payload::{apply_put, resolve_put_condition, validate_put_payload};
+// Used only by the bulk put runner, compiled off wasm32.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use payload::{PutPayloadFault, stream_capture_for};
 
 /// Handle a `PutItem` request.
 ///

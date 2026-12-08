@@ -17,27 +17,39 @@
 //! list, report paging, purge). The shared SQL constant and the row mappers
 //! stay here.
 
-use std::time::{Duration, SystemTime};
-
-use futures::future::BoxFuture;
-use serde_json::Value;
-use sqlx::Row;
-use sqlx::sqlite::SqliteRow;
-
+use extenddb_storage::BulkOperationStore;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{
-    BulkOperationListResult, BulkOperationRecord, BulkOperationStore, CancelOutcome, FileAbandon,
-    FinishState, InputFile, LeaseState, ListCursor, NewBulkOperation, OperationFlags, Progress,
-    ReportKind, ReportRecord, StartOutcome, Terminal,
-};
 
 use crate::store::SqliteEngine;
 
+// Each item and module marked off wasm32 below uses `sqlx` API the wasm32
+// shim does not provide, or is used only by one that does. The wasm32 build
+// compiles `index_guard`, which `UpdateTable` calls, and takes the trait's
+// defaults (the end of this file).
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    extenddb_storage::{
+        BulkOperationListResult, BulkOperationRecord, CancelOutcome, FileAbandon, FinishState,
+        InputFile, LeaseState, ListCursor, NewBulkOperation, OperationFlags, Progress, ReportKind,
+        ReportRecord, StartOutcome, Terminal,
+    },
+    futures::future::BoxFuture,
+    serde_json::Value,
+    sqlx::Row,
+    sqlx::sqlite::SqliteRow,
+    std::time::{Duration, SystemTime},
+};
+
+#[cfg(not(target_arch = "wasm32"))]
 mod claim;
+#[cfg(not(target_arch = "wasm32"))]
 mod files;
 mod index_guard;
+#[cfg(not(target_arch = "wasm32"))]
 mod query;
+#[cfg(not(target_arch = "wasm32"))]
 mod start;
+#[cfg(not(target_arch = "wasm32"))]
 mod unreadable;
 
 pub(crate) use index_guard::{BuildGuard, refuse_index_creation_during_run};
@@ -51,6 +63,7 @@ mod stall_tests;
 /// The `BulkOperationRecord` columns, in declaration order, for SELECTs.
 /// `client_token_hash` is deliberately absent: it exists only to carry the
 /// idempotency index and never leaves storage.
+#[cfg(not(target_arch = "wasm32"))]
 const RECORD_COLUMNS: &str = "account_id, operation_id, table_id, table_name, table_arn, \
      status, client_token, request_fingerprint, input_config, output_config, input_files, \
      max_write_request_units, performance_tier, start_time_ms, end_time_ms, \
@@ -63,12 +76,14 @@ const RECORD_COLUMNS: &str = "account_id, operation_id, table_id, table_name, ta
 /// one row each in `bulk_operation_input_files` (see `files`); a row whose
 /// column holds anything else was not written by this build, and does not
 /// decode.
+#[cfg(not(target_arch = "wasm32"))]
 const NO_INPUT_FILES: &str = "[]";
 
 fn internal(e: impl std::fmt::Display) -> StorageError {
     StorageError::Internal(e.to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn now_epoch_ms() -> i64 {
     i64::try_from(
         SystemTime::now()
@@ -79,10 +94,12 @@ fn now_epoch_ms() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn lease_ms(lease: Duration) -> i64 {
     i64::try_from(lease.as_millis()).unwrap_or(i64::MAX)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn record_from_row(row: &SqliteRow) -> Result<BulkOperationRecord, StorageError> {
     let json_col = |col: &str| -> Result<Value, StorageError> {
         let text: String = row.try_get(col).map_err(internal)?;
@@ -162,6 +179,7 @@ fn record_from_row(row: &SqliteRow) -> Result<BulkOperationRecord, StorageError>
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn fetch_record(
     conn: &mut sqlx::SqliteConnection,
     account_id: &str,
@@ -184,6 +202,7 @@ async fn fetch_record(
     Ok(Some(record))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl BulkOperationStore for SqliteEngine {
     /// The five-step start transaction.
     fn start_bulk_operation(
@@ -325,3 +344,10 @@ impl BulkOperationStore for SqliteEngine {
         query::purge_operations(self, pairs)
     }
 }
+
+// The wasm32 engine refuses the four bulk operations before they reach
+// storage, so that build runs no operation. The `StorageEngine` blanket impl
+// still requires the trait: the defaults answer it, and the count of a
+// table's operations that `UpdateTable` reads is zero.
+#[cfg(target_arch = "wasm32")]
+impl BulkOperationStore for SqliteEngine {}
