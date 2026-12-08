@@ -484,10 +484,12 @@ def test_tag_operations_match_the_arn_as_written(env, table):
 
 
 def test_list_streams_refuses_a_table_arn_as_its_table_name(env, table):
-    # Measured 2026-11-03 (#796): ListStreams answers a table ARN in TableName
-    # with the table name length text, before the IAM decision. These are the
-    # measured rows: an admin with another account that exists or one that does
-    # not, and a caller with no policy with either of those or its own account.
+    # Measured 2026-11-03 and 2026-12-08 (#796): ListStreams answers a table ARN
+    # in TableName with the table name length text, before the IAM decision.
+    # These are the rows measured on both days: an admin with another account
+    # that exists or one that does not, and a caller with no policy with either
+    # of those or its own account. tests/test_dev_mode_authorization.py checks
+    # the refusal on a dev-mode server.
     message = "TableName must be at least 3 characters long and at most 255 characters long"
     rows = [
         (ALLOW_ALL, env["known"]),
