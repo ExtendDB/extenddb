@@ -108,17 +108,25 @@ For releases that include catalog changes. An upgrade from 0.1.14 or an earlier 
 
 1. **Stop the server, and confirm it is down**
 
-   `extenddb stop` finds the server through the PID file the daemon writes. It stops nothing and exits 1 for a server started with `serve --foreground` (which writes no PID file), when its `--config` path does not name the server's config file, or when it runs as a different user than the one that started the server. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config extenddb.toml`. Start it again the same way when the procedure is done.
+   `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file that it can read, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. Run as a user other than the one that started the server, it may report the server as not running. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config extenddb.toml`. Start it again the same way at the end of the procedure.
 
-   The exit status of `extenddb stop` does not show whether the server is down, so confirm with `extenddb status` before you back up, migrate or touch a file. The block below runs in a subshell, so it reports and stops without closing your shell when the server still answers. `extenddb status` connects to the port on 127.0.0.1 that the config file resolves to, so for a server whose `bind_addr` is another address, or one on another host, confirm the stop through whatever runs it instead.
+   The exit status of `extenddb stop` does not show whether the server is down, so confirm with `extenddb status` before you back up, migrate or touch a file. The block below runs in a subshell, so it reports and stops without closing your shell when the server still answers. `extenddb status` connects to 127.0.0.1 on the port that the config file and the `EXTENDDB__` variables of your shell give. It reports `is not running` for a server that listens on another port. Such a server can be one started with `--port`, one whose `EXTENDDB__SERVER__PORT` variable your shell does not have, or a container that publishes another port. Give such a server's port with `--port`, which `extenddb stop` and `extenddb status` both take. For a server whose `bind_addr` is another address, or one on another host, confirm the stop through whatever runs it instead.
 
 ```bash
 (
 extenddb stop --config extenddb.toml
-{ extenddb status --config extenddb.toml || true; } | grep -q 'is not running' \
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
 )
 ```
+
+   On PostgreSQL, also count the sessions of `<owner>` on the two databases. The count does not depend on the port, and it covers servers on other hosts. Go on only when the query prints `0`:
+
+```bash
+psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres
+```
+
+   On SQLite, a server of 0.1.14 or a later release holds an exclusive lock on `<database>.lock` beside the database while it runs. The lock does not depend on its port, and the server leaves the file in place when it stops. On Linux, `test -e /path/to/extenddb.sqlite.lock && flock -n /path/to/extenddb.sqlite.lock true` exits 0 only when the file exists and no ExtendDB process holds the lock. It exits 1 while one does, and when the path names no lock file: check the path then. A server of 0.1.13 or an earlier release takes no lock, so this check does not apply to it.
 
 2. **Back up the databases** (PostgreSQL; for SQLite see [SQLite](#sqlite) below, for Cassandra see the [rollback procedure](#rollback-procedure))
 
@@ -226,6 +234,8 @@ extenddb verify --config extenddb.toml
 
 6. **Start the server**
 
+   Start it through whatever runs it, as step 1 stopped it: `sudo systemctl start extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise:
+
 ```bash
 extenddb serve --config extenddb.toml
 ```
@@ -297,14 +307,14 @@ The upgrade is not reversible in place: a 0.0.3 PostgreSQL or SQLite binary refu
 ```bash
 (
 extenddb stop --config extenddb.toml
-{ extenddb status --config extenddb.toml || true; } | grep -q 'is not running' \
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
 umask 077
 pg_dump -h <host> -U <admin> <catalog-db> > catalog_backup_$(date +%Y%m%d).sql
 export EXTENDDB_PG_PASSWORD='<admin password>'
 extenddb migrate --config extenddb.toml --pg-user <admin>          # exit 3, prints the plan
 extenddb migrate --config extenddb.toml --pg-user <admin> --yes    # applies 003_backup_definitions.sql
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
 )
 ```
 
@@ -323,12 +333,12 @@ The database is one file plus its `-wal` and `-shm` files beside it. Stop the se
 ```bash
 (
 extenddb stop --config extenddb.toml
-{ extenddb status --config extenddb.toml || true; } | grep -q 'is not running' \
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
 mkdir pre-upgrade && cp -p /path/to/extenddb.sqlite* pre-upgrade/
 extenddb migrate --config extenddb.toml          # exit 3, prints the plan
 extenddb migrate --config extenddb.toml --yes
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
 )
 ```
 
@@ -354,12 +364,12 @@ On startup the SQLite server ages every RUNNING restore record to the epoch, whi
 ```bash
 (
 extenddb stop --config extenddb.toml
-{ extenddb status --config extenddb.toml || true; } | grep -q 'is not running' \
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
 export EXTENDDB_CASSANDRA_PASSWORD='<password>'
 extenddb migrate --config extenddb.toml --cassandra-user <admin>          # exit 3
 extenddb migrate --config extenddb.toml --cassandra-user <admin> --yes    # applies V005
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
 )
 ```
 
@@ -391,10 +401,10 @@ Upgrade sequence:
 ```bash
 (
 extenddb stop --config extenddb.toml
-{ extenddb status --config extenddb.toml || true; } | grep -q 'is not running' \
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
   || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
 extenddb migrate --yes --config extenddb.toml
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
 )
 ```
 
