@@ -1,4 +1,8 @@
-# extenddb — Component Design: HTTP Server
+---
+description: "The HTTP server: routing, the middleware pipeline, response formatting and how the crates are wired into a service."
+---
+
+# Component design: HTTP server
 
 **Version:** 1.0
 **Date:** 2026-04-03
@@ -398,6 +402,18 @@ ExtendDB-internal:
 - `PoolActiveConnections`, `PoolIdleConnections`, `PoolAcquireLatency`
 - `WorkerLastSuccess`, `WorkerCycleLatency`, `WorkerErrorCount`
 
+`RequestCount` counts every request the server answers after authentication,
+except a throttled one, and `UserErrors` counts each of them answered with a
+4xx other than a failed condition (`ConditionalCheckFailedRequests`), with
+`SystemErrors` in place of `UserErrors` for a 5xx. That covers a request the
+engine refuses, a point-in-time recovery restore or enable, which is refused
+before authorization, and a request refused in the authorization step: a
+table name or ARN that breaks the rules, a batch outside its count limits, an
+IAM denial. A request refused before the account is known (a missing or
+failed signature, an unknown operation, a body that does not parse or is too
+large) records no metric. A throttled request records `ThrottledRequests` and
+`ReadThrottleEvents` or `WriteThrottleEvents` only.
+
 **Dimensions** (from the `Dimension` enum):
 
 - `AccountId(String)`, ExtendDB's own: the account of the request or table
@@ -664,7 +680,7 @@ The handler calls `core::capacity::calculator` to compute consumed RCU/WCU, then
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

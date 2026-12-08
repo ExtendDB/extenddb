@@ -44,6 +44,9 @@ mod repair_pass;
 #[path = "data_engine_live_tests_delete_table.rs"]
 mod delete_table;
 
+#[path = "data_engine_live_tests_put_race.rs"]
+mod put_race;
+
 #[path = "data_engine_live_tests_update_window.rs"]
 mod update_window;
 
