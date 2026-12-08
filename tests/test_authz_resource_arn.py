@@ -998,6 +998,16 @@ class TestArnKindValidationMessages:
         self._assert_validation(
             lambda: d.delete_backup(BackupArn=self._tarn()), "Invalid Backup ARN")
 
+    def test_blank_backup_id_is_invalid_backup_arn_before_authz(self):
+        # A backup id of one or two whitespace characters, once one line
+        # terminator is stripped, sent by a principal with no policy
+        # (measured on 2026-12-08).
+        d = self._ddb({"Version": "2012-10-17", "Statement": []})
+        for backup_id in (" ", "  ", "\t", "\n\n"):
+            arn = self._tarn() + "/backup/" + backup_id
+            for call in (d.describe_backup, d.delete_backup):
+                self._assert_validation(lambda c=call, a=arn: c(BackupArn=a), "Invalid Backup ARN")
+
     # -- export: unparseable refused before authz; well-formed wrong-kind after --
 
     def test_export_unparseable_tablearn_is_refused_before_authz(self):

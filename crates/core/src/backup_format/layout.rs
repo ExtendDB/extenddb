@@ -254,6 +254,20 @@ pub fn trim_backup_arn(arn: &str) -> &str {
         .unwrap_or(arn)
 }
 
+/// True when the part of `arn` after its last `/`, once [`trim_backup_arn`]
+/// has stripped one line terminator, is one or two whitespace characters.
+/// The service answers `Invalid Backup ARN` for such a backup id before the
+/// IAM decision, and refuses an id of three spaces after it (measured on
+/// 2026-12-08). The server checks it before authorization on DescribeBackup
+/// and DeleteBackup, and the engine after authorization.
+#[must_use]
+pub fn has_blank_backup_id(arn: &str) -> bool {
+    let id = trim_backup_arn(arn)
+        .rsplit_once('/')
+        .map_or("", |(_, id)| id);
+    matches!(id.chars().count(), 1 | 2) && id.trim().is_empty()
+}
+
 /// Format a backup ARN from its parts. The one place the string is built;
 /// `extenddb_storage::util::backup_arn` and [`BackupArn`] call it.
 #[must_use]

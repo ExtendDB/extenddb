@@ -88,8 +88,8 @@ pub use layout::{
     MANIFEST_CHECKSUM_FILE, MAX_BACKUP_ARN_LEN, MAX_TABLE_NAME_LEN, SUMMARY_MANIFEST_FILE,
     StoreKey, backup_creation_date_time, backup_id_epoch_millis, check_backup_arn,
     check_store_prefix_table_name, classify_store_key, data_file_key, format_backup_arn,
-    format_backup_id, is_backup_id, is_region, parse_backup_arn, parse_store_prefix,
-    trim_backup_arn,
+    format_backup_id, has_blank_backup_id, is_backup_id, is_region, parse_backup_arn,
+    parse_store_prefix, trim_backup_arn,
 };
 pub use manifest::{
     BackupGsi, BackupLsi, CURRENT_FORMAT_VERSION, DataFileEntry, DataFileReader, ExtenddbManifest,
