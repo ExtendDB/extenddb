@@ -66,6 +66,12 @@ HASH = "hash-table"  # stands for the hash_table fixture in a row's TableName
 MISSING_TABLE = "extenddb-test-484-no-such-table"
 NOT_FOUND = ("ResourceNotFoundException", "Requested resource not found")
 LEGACY_PK = {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [A]}}
+LEGACY_NO_VALUE = {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": []}}
+EQ_ARGUMENTS = (
+    "One or more parameter values were invalid: "
+    "Invalid number of argument(s) for the EQ ComparisonOperator"
+)
+UNUSED_U = "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}"
 
 
 def _undefined(reference: str, expression: str = "KeyConditionExpression") -> str:
@@ -335,7 +341,12 @@ class TestQueryCheckOrder:
     KeyConditionExpression, then Select, the table, the index and
     ConsistentRead. F3 is an undefined filter value on a partition with no
     items. R10 and R11 (2026-11-23T16:58Z) have no equality on the partition
-    key: the service reads the key condition's shape after the table."""
+    key: the service reads the key condition's shape after the table. On a
+    missing table, an unused name or value and a ProjectionExpression fault
+    answer ahead of that shape (N2, N4, N5), and the legacy KeyConditions and
+    QueryFilter value checks, a contains clause (N6 to N8) and an unused value
+    (N9) answer ahead of an invalid Select (N2 to N8 2026-12-08T07:26Z, N9
+    06:23Z)."""
 
     Q = "#q = :a"
     CO = {"ConditionalOperator": "AND"}
@@ -381,6 +392,43 @@ class TestQueryCheckOrder:
         ),
         ("R10", _q("pk > :a", "a", TableName=MISSING_TABLE), NOT_FOUND),
         ("R11", _q("pk > :a AND sk > :b", "a b", TableName=MISSING_TABLE), NOT_FOUND),
+        ("N2", _q("pk > :a", {":a": A, ":u": B}, TableName=MISSING_TABLE), UNUSED_U),
+        (
+            "N4",
+            _q("pk > :a", "a", TableName=MISSING_TABLE, ProjectionExpression="#n"),
+            _undefined("#n", "ProjectionExpression"),
+        ),
+        (
+            "N5",
+            _q("pk > :a", "a", {"#u": "x"}, TableName=MISSING_TABLE),
+            "Value provided in ExpressionAttributeNames unused in expressions: keys: {#u}",
+        ),
+        (
+            "N6",
+            _q(None, TableName=MISSING_TABLE, KeyConditions=LEGACY_NO_VALUE, Select="BOGUS"),
+            EQ_ARGUMENTS,
+        ),
+        (
+            "N7",
+            _q(
+                None,
+                TableName=MISSING_TABLE,
+                KeyConditions=LEGACY_PK,
+                QueryFilter={"foo": LEGACY_NO_VALUE["pk"]},
+                Select="BOGUS",
+            ),
+            EQ_ARGUMENTS,
+        ),
+        (
+            "N8",
+            _q("pk = :a AND contains(sk, :b)", "a b", TableName=MISSING_TABLE, Select="BOGUS"),
+            "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression",
+        ),
+        (
+            "N9",
+            _q("pk = :v", {":v": A, ":u": B}, TableName=MISSING_TABLE, Select="BOGUS"),
+            UNUSED_U,
+        ),
     ]
 
     @pytest.mark.parametrize("row", ROWS, ids=[r[0] for r in ROWS])
