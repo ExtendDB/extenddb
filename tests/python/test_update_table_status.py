@@ -27,7 +27,7 @@ import time
 import pytest
 from botocore.exceptions import ClientError
 
-from helpers import unique_name, wait_for_active, wait_for_deleted
+from helpers import configured_backend, unique_name, wait_for_active, wait_for_deleted
 from warm_throughput_helpers import EXTENDDB_WINDOW_SECONDS, _assert_opened_status
 
 KEY = {
@@ -234,9 +234,20 @@ def test_a_capacity_change_inside_the_window_is_refused(run, kind, is_extenddb):
 
 
 @pytest.mark.parametrize("operation", SERVED)
-def test_the_table_is_served_inside_the_window(run, operation):
+def test_the_table_is_served_inside_the_window(run, operation, is_extenddb):
     assert run["capacity"]["first"]["status"] == 200, run["capacity"]["first"]
-    assert run["capacity"]["served"][operation]["status"] == 200, run["capacity"]["served"][operation]
+    answer = run["capacity"]["served"][operation]
+    if operation == "create_backup" and is_extenddb and configured_backend() == "bigtable":
+        # Bigtable does not support CreateBackup; reaching the backend's
+        # unsupported refusal (rather than ResourceInUseException) confirms
+        # the UPDATING table passed the TableStatus.serves() gate.
+        assert (answer["status"], answer["code"], answer["message"]) == (
+            400,
+            "ValidationException",
+            "CreateBackup is not supported by this storage backend",
+        ), answer
+        return
+    assert answer["status"] == 200, answer
 
 
 def test_deletion_protection_inside_the_window_answers_active(run, is_extenddb):

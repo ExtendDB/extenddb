@@ -334,6 +334,16 @@ pub mod string_coerce {
         coerce(deserializer, "u16")
     }
 
+    /// Deserialize a `u64` from either a number or its string form.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value is neither a `u64` nor a string that
+    /// parses as one.
+    pub fn u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        coerce(deserializer, "u64")
+    }
+
     /// Deserialize a `Vec<String>` from an array or from one comma-delimited
     /// string, the only shape an environment variable can carry
     /// (`EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"`). Items in the

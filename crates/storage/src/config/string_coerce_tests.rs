@@ -228,3 +228,40 @@ fn a_list_key_rejects_other_types() {
         assert_eq!(err.message(), expected, "{line}");
     }
 }
+
+#[derive(Debug, Deserialize)]
+struct U64Sample {
+    #[serde(deserialize_with = "super::string_coerce::u64")]
+    seconds: u64,
+}
+
+#[test]
+fn u64_coerces_native_and_string_forms_and_reports_key_via_parse_table() {
+    let native: U64Sample = toml::from_str("seconds = 300").expect("native u64");
+    assert_eq!(native.seconds, 300);
+
+    let from_str: U64Sample = toml::from_str(r#"seconds = " 300 ""#).expect("string u64");
+    assert_eq!(from_str.seconds, 300);
+
+    for (line, expected) in [
+        (
+            r#"seconds = "-5""#,
+            r#"Failed to parse sample config: seconds: invalid u64 value "-5": invalid digit found in string"#,
+        ),
+        (
+            "seconds = -1",
+            "Failed to parse sample config: seconds: invalid value: integer `-1`, expected a u64 or its string form",
+        ),
+        (
+            "seconds = false",
+            "Failed to parse sample config: seconds: invalid type: boolean `false`, expected a u64 or its string form",
+        ),
+    ] {
+        let table: toml::Table = toml::from_str(line).expect(line);
+        assert_eq!(
+            super::parse_table::<U64Sample>(&table, "sample").expect_err(line),
+            expected,
+            "{line}"
+        );
+    }
+}
