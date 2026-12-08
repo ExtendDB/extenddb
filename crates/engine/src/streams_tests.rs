@@ -322,7 +322,7 @@ fn a_service_error_reaches_the_client_as_classified_through_the_shard_lookup() {
             extenddb_storage::error::StorageError::Service(error.clone()),
         );
         assert_eq!(
-            extenddb_core::error::error_document(&got),
+            crate::service_error_log_tests::client_body(&got),
             body,
             "{error:?}"
         );

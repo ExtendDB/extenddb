@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use extenddb_core::error::{DynamoDbError, error_document};
 use extenddb_core::types::{AttributeValue, Item, ReturnValuesOnConditionCheckFailure};
 use extenddb_storage::error::StorageError;
-use serde_json::{Value, json};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
@@ -43,16 +42,19 @@ fn error_events_during(f: impl FnOnce()) -> usize {
     *count.lock().unwrap()
 }
 
+/// The body the client gets for `error`: the bytes that `error_document`
+/// writes, as text, so that a failed comparison prints the body.
+pub(crate) fn client_body(error: &DynamoDbError) -> String {
+    String::from_utf8(error_document(error)).expect("UTF-8 body")
+}
+
 /// Backend-classified errors, each with a message unlike any the engine
-/// writes, and the body the client gets for each.
-pub(crate) fn rows() -> Vec<(DynamoDbError, Value)> {
+/// writes, and the body the client gets for each, `__type` first.
+pub(crate) fn rows() -> Vec<(DynamoDbError, String)> {
     let mut stored = Item::new();
     stored.insert("pk".to_owned(), AttributeValue::S("stored".to_owned()));
     let body = |class: &str, message: &str| {
-        json!({
-            "__type": format!("com.amazonaws.dynamodb.v20120810#{class}"),
-            "message": message,
-        })
+        format!(r#"{{"__type":"com.amazonaws.dynamodb.v20120810#{class}","message":"{message}"}}"#)
     };
     let unavailable = "The database is temporarily unavailable, retry shortly.";
     let internal = "The server encountered an internal error trying to fulfill the request.";
@@ -125,9 +127,9 @@ fn sites() -> Vec<Site> {
 fn a_service_error_reaches_the_client_as_classified_and_is_not_logged_at_any_site() {
     for (name, map) in sites() {
         for (error, body) in rows() {
-            let mut got = Value::Null;
+            let mut got = String::new();
             let logged = error_events_during(|| {
-                got = error_document(&map(StorageError::Service(error.clone())));
+                got = client_body(&map(StorageError::Service(error.clone())));
             });
             assert_eq!(got, body, "{name}: {error:?}");
             assert_eq!(logged, 0, "{name} logged {error:?} as a storage fault");
@@ -140,16 +142,13 @@ fn a_service_error_reaches_the_client_as_classified_and_is_not_logged_at_any_sit
 #[test]
 fn an_internal_error_is_redacted_and_logged_once_at_every_site() {
     for (name, map) in sites() {
-        let mut got = Value::Null;
+        let mut got = String::new();
         let logged = error_events_during(|| {
-            got = error_document(&map(StorageError::Internal("driver text".to_owned())));
+            got = client_body(&map(StorageError::Internal("driver text".to_owned())));
         });
         assert_eq!(
             got,
-            json!({
-                "__type": "com.amazonaws.dynamodb.v20120810#InternalServerError",
-                "message": "Internal server error",
-            }),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#InternalServerError","message":"Internal server error"}"#,
             "{name}"
         );
         assert_eq!(

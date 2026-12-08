@@ -413,12 +413,12 @@ mod input_error_tests {
 
 #[cfg(test)]
 mod storage_error_mapping_tests {
-    use extenddb_core::error::{DynamoDbError, error_document};
+    use extenddb_core::error::DynamoDbError;
     use extenddb_core::types::{AttributeValue, Item, ReturnValuesOnConditionCheckFailure};
     use extenddb_storage::error::StorageError;
-    use serde_json::json;
 
     use super::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf};
+    use crate::service_error_log_tests::client_body;
 
     /// A snapshot the backend discarded is retryable, like a transient error.
     #[test]
@@ -446,12 +446,8 @@ mod storage_error_mapping_tests {
             ReturnValuesOnConditionCheckFailure::AllOld,
         );
         assert_eq!(
-            error_document(&got),
-            json!({
-                "__type": "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
-                "message": message,
-                "Item": {"pk": {"S": "stored"}},
-            })
+            client_body(&got),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"stored"}},"message":"The stored item does not match the condition."}"#
         );
     }
 }
