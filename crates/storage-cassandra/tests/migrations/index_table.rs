@@ -86,6 +86,48 @@ async fn a_new_gsi_is_on_every_node_before_update_table_returns_and_its_backfill
     }
 }
 
+/// A recovery pass takes an index whose backfill stopped long ago, as after
+/// a crash: its claim's condition holds for the stale heartbeat it read.
+#[tokio::test]
+async fn a_recovery_pass_takes_an_index_with_a_stale_heartbeat() {
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (prefix, _drops) = new_prefix("gsistale");
+    deployment(&session, &prefix).await;
+    let engine = engines(&prefix, 1, &[("control_plane_delay_seconds", "0")])
+        .await
+        .remove(0);
+    let key_info = table_with_items(&engine, "t", 0..ITEMS).await;
+    add_gsi(&engine, "t").await;
+    extenddb_storage_cassandra::cassandra_util::execute::<StorageError>(
+        &engine.session_arc(),
+        &format!(
+            "UPDATE {}.indexes SET backfill_heartbeat = ? WHERE table_id = ? AND index_name = 'g'",
+            engine.catalog_keyspace()
+        ),
+        cdrs_tokio::query_values!(
+            extenddb_storage_cassandra::cassandra_util::now_millis() - 600_000,
+            key_info.table_id.as_str()
+        ),
+        "a heartbeat 10 minutes old",
+    )
+    .await
+    .expect("write the heartbeat");
+
+    recover_stale_gsi_backfills_for_tests(&engine, ACCOUNT, Duration::from_secs(120))
+        .await
+        .expect("the recovery pass");
+    assert_eq!(gsi_status(&engine, "t").await.as_deref(), Some("ACTIVE"));
+    assert_eq!(
+        query_gsi(&engine, &key_info)
+            .await
+            .expect("Query the index"),
+        ITEMS
+    );
+}
+
 /// The tables of each case below, and the items of each table.
 const TABLES: usize = 6;
 const TABLE_ITEMS: usize = 300;
