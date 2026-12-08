@@ -722,4 +722,38 @@ mod tests {
         assert_eq!(check_parameter_types(&params), Ok(()));
         assert_eq!(check_parameter_values(&params), Ok(()));
     }
+
+    // A zero past the scale is `0` in a PartiQL parameter, so a number set
+    // that holds it beside a zero repeats a member, with the service's short
+    // text (measured 2026-12-08: `["0", "00000000000000E-131"]` and `0.` with
+    // 131 zeros answer `Input collection contains duplicates`). A zero of 18
+    // characters is out of range instead.
+    #[test]
+    fn a_number_set_of_a_zero_past_the_scale_and_a_zero_is_a_duplicate() {
+        let long = "00000000000000E-131";
+        let point = format!("0.{}", "0".repeat(131));
+        for members in [
+            vec!["0", long],
+            vec![long, "0"],
+            vec!["0", point.as_str()],
+            vec![long, point.as_str()],
+        ] {
+            let params = doc(&format!(
+                "[{{\"NS\":{}}}]",
+                serde_json::to_string(&members).unwrap()
+            ));
+            assert_eq!(
+                check_parameter_values(&params),
+                Err(NUMBER_SET_DUPLICATES.to_owned()),
+                "{members:?}"
+            );
+        }
+        for members in [vec!["0", "1"], vec![long, "1"], vec!["0E125", "1"]] {
+            let params = doc(&format!(
+                "[{{\"NS\":{}}}]",
+                serde_json::to_string(&members).unwrap()
+            ));
+            assert_eq!(check_parameter_values(&params), Ok(()), "{members:?}");
+        }
+    }
 }
