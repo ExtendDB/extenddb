@@ -326,7 +326,7 @@ class TestARangeFieldOfAnotherJsonType:
         status, payload = _scan(dynamodb_client, table, fields)
         assert status == 400, payload
         assert payload.get("__type", "").endswith("SerializationException"), payload
-        assert payload.get("message") == expected
+        assert payload.get("Message") == expected
 
     def test_query_limit_string(self, dynamodb_client, table):
         body = json.dumps({
@@ -336,7 +336,7 @@ class TestARangeFieldOfAnotherJsonType:
         status, payload = _raw(dynamodb_client, "Query", body)
         assert status == 400, payload
         assert payload.get("__type", "").endswith("SerializationException"), payload
-        assert payload.get("message") == "STRING_VALUE cannot be converted to Integer"
+        assert payload.get("Message") == "STRING_VALUE cannot be converted to Integer"
 
 
 class TestFloatsAndValuesOutsideInt32AreAccepted:
