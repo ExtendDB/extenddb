@@ -360,6 +360,35 @@ class TestCliLifecycle:
             stop = _run_extenddb("stop", "--port", port, config=cli_env["config_path"], check=False)
         assert (stop.returncode, stop.stdout) == (0, f"extenddb stopped (pid {pid})\n"), stop.stderr
 
+    def test_catalog_check_refuses_beside_a_daemon_configured_with_port_0(self, cli_env):
+        """With port = 0 in the configuration, the PID file is named for the
+        port the system picked. catalog-check reads the configuration's port, so
+        it looks at every PID file in the run directory and refuses to run
+        beside the daemon."""
+        import re
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], 0)
+        result = _run_extenddb("serve", config=cli_env["config_path"], check=False)
+        port = re.search(r"starting on 127\.0\.0\.1:(\d+)", result.stdout).group(1)
+        try:
+            started = re.search(r"server started \(pid (\d+), ", result.stdout)
+            assert result.returncode == 0 and started, result.stdout + result.stderr
+            check = _run_extenddb(
+                "catalog-check", "--fix", config=cli_env["config_path"], check=False
+            )
+            assert (check.returncode, check.stdout) == (1, ""), check.stdout + check.stderr
+            assert (
+                f"Server is running (PID {started.group(1)}). Stop it with `extenddb stop` "
+                "before running catalog-check." in check.stderr
+            ), check.stderr
+        finally:
+            _run_extenddb("stop", "--port", port, config=cli_env["config_path"], check=False)
+
     def test_destroy_without_yes_fails(self, cli_env):
         """extenddb destroy without --yes should fail."""
         _run_extenddb(
