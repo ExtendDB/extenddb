@@ -300,6 +300,189 @@ async fn test_read_nonexistent_ledger_entry() {
     assert!(entry.is_none(), "Should return None for nonexistent entry");
 }
 
+/// The first member of a ledger entry in
+/// `test_recovery_tries_every_member_after_one_fails`. When present, it names
+/// a table with no data table, as DeleteTable leaves the ledger entries of a
+/// deleted table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstMember {
+    /// The entry has no first member.
+    Absent,
+    /// It fails at every pass.
+    Fails,
+    /// Its data table is created after pass 1, so it fails at pass 1 only,
+    /// and a second pass runs.
+    FailsOnce,
+}
+
+/// Recovery tries every member of a transaction, also after one fails. The
+/// member under test is a Put of `v = "y"` or a Delete of an item `v = "x"` that
+/// holds this transaction's marker, or a Delete of a key with no row, as the
+/// live commit leaves it before a crash (#1684). A PREPARING entry leaves the
+/// item `v = "x"` and a COMMITTING entry commits it. Recovery returns the
+/// error of a member that fails and keeps the ledger entry. After the passes,
+/// a committed Delete leaves no row and no index row, and a TransactWriteItems
+/// Put of the key succeeds.
+#[tokio::test]
+async fn test_recovery_tries_every_member_after_one_fails() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use FirstMember::{Absent, Fails, FailsOnce};
+    use TransactionState::{Committing, Preparing};
+    let engine = setup_engine().await;
+    let maps = ExpressionMaps::default();
+    let mut failures = Vec::new();
+    // (state, sort key, GSI on v, first member, second member, its key has a row, v after recovery)
+    for (state, has_sort_key, gsi, first, op, row, recovered) in [
+        (Preparing, false, false, Fails, "PUT", true, Some("x")),
+        (Preparing, true, false, Fails, "PUT", true, Some("x")),
+        (Committing, false, false, Fails, "PUT", true, Some("y")),
+        (Committing, true, false, Fails, "PUT", true, Some("y")),
+        (Committing, false, true, Fails, "DELETE", true, None),
+        (Committing, false, false, FailsOnce, "DELETE", true, None),
+        (Committing, true, false, FailsOnce, "DELETE", true, None),
+        (Committing, false, false, Absent, "DELETE", false, None),
+        (Committing, true, false, Absent, "DELETE", false, None),
+    ] {
+        let case = format!("{state:?} {op} after {first:?}, sort key {has_sort_key}, row {row}");
+        let table = if gsi {
+            crate::helpers::TestTable::with_gsi(&engine, "RecoveryEveryMember", "GsiIdx", "v").await
+        } else {
+            crate::helpers::TestTable::new(&engine, "RecoveryEveryMember", has_sort_key).await
+        };
+        if gsi {
+            activate_with_sync_gsi(&engine, &table.key_info.table_id, "GsiIdx").await;
+        } else {
+            crate::stream_disable::activate(&engine).await;
+        }
+        let keyspace = engine.account_keyspace(&table.key_info.account_id);
+        let sk_val = has_sort_key.then_some("s");
+        let key = crate::helpers::key("kept", sk_val.map(|s| AttributeValue::S(s.to_owned())));
+        let txn_id = Uuid::new_v4();
+        if row {
+            crate::helpers::put(&engine, &table, key.clone()).await;
+            let sk = sk_val.map(cdrs_tokio::types::value::Value::from);
+            crate::helpers::prepare_row(&engine, &table, "kept", sk, txn_id).await;
+        }
+        let index_rows = || {
+            gsi_rows_for(
+                &engine,
+                &keyspace,
+                &table.key_info.table_id,
+                "GsiIdx",
+                "kept",
+            )
+        };
+        if gsi {
+            assert_eq!(
+                index_rows().await,
+                ["x"],
+                "{case}: the index row before recovery"
+            );
+        }
+        let mut pre = key.clone();
+        pre.insert("v".to_owned(), AttributeValue::S("x".to_owned()));
+        let mut committed = key.clone();
+        committed.insert("v".to_owned(), AttributeValue::S("y".to_owned()));
+        let committed = serde_json::to_string(&committed).unwrap();
+        let first_table_id = Uuid::new_v4().to_string();
+        let mut ops = vec![serde_json::json!({
+            "op": op, "table_id": table.key_info.table_id, "pk": "kept",
+            "sk_col": has_sort_key.then_some("sk_s"), "sk_val": sk_val,
+            "item_data": (op == "PUT").then_some(&committed),
+            "pre_commit_item_data": row.then(|| serde_json::to_string(&pre).unwrap()),
+        })];
+        if first != Absent {
+            ops.insert(
+                0,
+                serde_json::json!({"op": "PUT", "table_id": first_table_id,
+                "pk": "gone", "item_data": committed}),
+            );
+        }
+        let ops = serde_json::Value::from(ops).to_string();
+        engine
+            .write_ledger_entry(&keyspace, txn_id, state, 0, None, None, &ops)
+            .await
+            .unwrap();
+        let mut passes = vec![engine.recover_transaction(&keyspace, txn_id).await];
+        if gsi && !index_rows().await.is_empty() {
+            failures.push(format!(
+                "{case}: index rows after pass 1: {:?}",
+                index_rows().await
+            ));
+        }
+        if first == FailsOnce {
+            let create = format!(
+                "CREATE TABLE {keyspace}.items_{} (pk text PRIMARY KEY, \
+                 partition_max_delete_timestamp bigint, item_data text, version bigint, \
+                 prepared_txn_id uuid, prepared_txn_timestamp bigint, \
+                 last_committed_txn_timestamp bigint, created_to_prepare boolean)",
+                first_table_id.replace('-', "_")
+            );
+            engine
+                .session_arc()
+                .query_with_values(create, cdrs_tokio::query_values!())
+                .await
+                .expect("create the data table of the first member");
+            passes.push(engine.recover_transaction(&keyspace, txn_id).await);
+        }
+        let fails = first == Fails;
+        let kept = engine
+            .read_ledger_entry(&keyspace, txn_id)
+            .await
+            .unwrap()
+            .is_some();
+        let failed_once = matches!(passes[0], Err(StorageError::Internal(_)));
+        if matches!(passes.last(), Some(Err(StorageError::Internal(_)))) != fails
+            || kept != fails
+            || (first == FailsOnce && !failed_once)
+        {
+            failures.push(format!(
+                "{case}: passes {passes:?}, ledger entry kept {kept}"
+            ));
+        }
+
+        let item = engine.get_item(&table.key_info, &key).await.unwrap();
+        let v = item.as_ref().and_then(|item| item.get("v"));
+        if v != recovered.map(|r| AttributeValue::S(r.to_owned())).as_ref() {
+            failures.push(format!("{case}: v is {v:?}, not {recovered:?}"));
+        }
+        let sk_where = sk_val.map_or(String::new(), |sk| format!(" AND sk_s = '{sk}'"));
+        let rows = extenddb_storage_cassandra::cassandra_util::query_rows::<StorageError>(
+            &engine.session_arc(),
+            &format!(
+                "SELECT pk FROM {} WHERE pk = 'kept'{sk_where}",
+                crate::helpers::data_table(&engine, &table)
+            ),
+            cdrs_tokio::query_values!(),
+            "rows of kept",
+        )
+        .await
+        .unwrap()
+        .len();
+        if rows != usize::from(recovered.is_some()) {
+            failures.push(format!("{case}: {rows} rows of the key"));
+        }
+        let started = std::time::Instant::now();
+        let put = vec![extenddb_storage::TransactWriteOp::Put {
+            key_info: &table.key_info,
+            item: &key,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: extenddb_core::types::ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        if let Err(error) = engine.transact_write_items(&put, None).await {
+            let ms = started.elapsed().as_millis();
+            failures.push(format!(
+                "{case}: TransactWriteItems Put in {ms} ms: {error:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 // ---------------------------------------------------------------------------
 // COMMITTING recovery and secondary-index rows.
 // ---------------------------------------------------------------------------
@@ -518,21 +701,7 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_row_it_commits() {
     let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "own").await;
 
     let txn_id = Uuid::new_v4();
-    let data_table = format!("items_{}", table_id.replace('-', "_"));
-    let fence = format!(
-        "UPDATE {keyspace}.{data_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? WHERE pk = ? IF prepared_txn_id = null"
-    );
-    assert!(
-        extenddb_storage_cassandra::cassandra_util::apply_lwt::<StorageError>(
-            &engine.session_arc(),
-            &fence,
-            cdrs_tokio::query_values!(txn_id, 1_i64, "own"),
-            "prepare by hand",
-        )
-        .await
-        .unwrap(),
-        "the fence applied"
-    );
+    crate::helpers::prepare_row(&engine, &table, "own", None, txn_id).await;
     engine
         .write_ledger_entry(
             &keyspace,

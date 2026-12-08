@@ -1112,25 +1112,42 @@ pub async fn claim_row(
     pk: &str,
     sk: Option<cdrs_tokio::types::value::Value>,
 ) {
+    prepare_row(engine, table, pk, sk, uuid::Uuid::new_v4()).await;
+}
+
+/// Writes with CQL the marker PREPARE leaves on the row of `pk` (and `sk`, on
+/// a table with a sort key) for transaction `txn_id`, and checks that the
+/// write applied: `IF prepared_txn_id = null`.
+pub async fn prepare_row(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    pk: &str,
+    sk: Option<cdrs_tokio::types::value::Value>,
+    txn_id: uuid::Uuid,
+) {
     let set = format!(
-        "UPDATE {} SET prepared_txn_id = uuid(), prepared_txn_timestamp = 1 WHERE pk = ?",
+        "UPDATE {} SET prepared_txn_id = ?, prepared_txn_timestamp = 1 WHERE pk = ?",
         data_table(engine, table)
     );
-    let session = engine.session_arc();
-    match sk {
-        Some(sk) => {
-            let cql = format!("{set} AND {} = ?", sort_key_column(table));
-            session
-                .query_with_values(cql, cdrs_tokio::query_values!(pk, sk))
-                .await
-        }
-        None => {
-            session
-                .query_with_values(set, cdrs_tokio::query_values!(pk))
-                .await
-        }
-    }
-    .expect("claim row");
+    let (cql, values) = match sk {
+        Some(sk) => (
+            format!(
+                "{set} AND {} = ? IF prepared_txn_id = null",
+                sort_key_column(table)
+            ),
+            cdrs_tokio::query_values!(txn_id, pk, sk),
+        ),
+        None => (
+            format!("{set} IF prepared_txn_id = null"),
+            cdrs_tokio::query_values!(txn_id, pk),
+        ),
+    };
+    let applied = extenddb_storage_cassandra::cassandra_util::apply_lwt::<
+        extenddb_storage::error::StorageError,
+    >(&engine.session_arc(), &cql, values, "prepare row")
+    .await
+    .expect("prepare row");
+    assert!(applied, "the marker of {txn_id} applied to {pk}");
 }
 
 /// Writes with CQL partition `pk` as DeleteItem leaves it on a table with a

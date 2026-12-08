@@ -2333,23 +2333,27 @@ impl CassandraEngine {
         let ops = entry.parse_ops()?;
         let state = TransactionState::from_str(&entry.state);
         let txn_timestamp = entry.started_at;
+        let mut first_error = None;
 
         match state {
             Some(TransactionState::Committing) => {
-                let mut committed: Vec<Option<i64>> = Vec::with_capacity(ops.len());
+                let mut committed = Vec::with_capacity(ops.len());
                 for op in &ops {
                     match self
                         .recover_commit_op(keyspace, op, txn_id, txn_timestamp)
                         .await
                     {
-                        Ok(stamp) => committed.push(stamp),
+                        Ok(stamp) => committed.push((op, stamp)),
                         Err(e) => {
                             tracing::error!("recover_transaction commit op {txn_id}: {e}");
-                            return Err(e);
+                            first_error.get_or_insert(e);
                         }
                     }
                 }
-                for (op, stamp) in ops.iter().zip(committed) {
+                // Each op that did not fail is synced in this pass, also when
+                // another op failed: a later pass finds the row of a Delete
+                // gone, gets no stamp for it and leaves its index rows.
+                for (op, stamp) in committed {
                     // The ledger persists the pre-commit image at PREPARE, so
                     // recovery retires the queue entry the item had before the
                     // transaction as well as registering the committed one —
@@ -2410,10 +2414,13 @@ impl CassandraEngine {
                 for op in &ops {
                     if let Err(e) = self.recover_rollback_op(keyspace, op, txn_id).await {
                         tracing::error!("recover_transaction rollback op {txn_id}: {e}");
-                        return Err(e);
+                        first_error.get_or_insert(e);
                     }
                 }
             }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         self.delete_ledger_entry(keyspace, txn_id).await
@@ -2724,43 +2731,51 @@ impl CassandraEngine {
                     self.read_version_by_pk(keyspace, &table, &op.pk, sk.as_ref())
                         .await?,
                 )?;
-                // Step 1: update partition_max_delete_timestamp
-                let update_null = format!(
-                    "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
-                     WHERE pk = ? IF partition_max_delete_timestamp = null",
-                );
-                let r1 = self
-                    .session
-                    .run(
-                        Stmt::Lwt,
-                        &update_null,
-                        cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str()),
-                    )
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))
-                    .map_err(|e| {
-                        tracing::error!("recover_commit_op delete max_ts null: {e}");
-                        e
-                    })?;
-
-                if check_lwt_applied(&r1, "recover_commit delete max_ts null").is_err() {
-                    let update_cmp = format!(
+                // Step 1: update partition_max_delete_timestamp. Without a sort
+                // key the column is on the item's row, so the row delete removes
+                // it, and on a key with no row this update would create one.
+                if sk.is_some() {
+                    let update_null = format!(
                         "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
-                         WHERE pk = ? IF partition_max_delete_timestamp < ?",
+                         WHERE pk = ? IF partition_max_delete_timestamp = null",
                     );
-                    let _ = self
+                    let r1 = self
                         .session
                         .run(
                             Stmt::Lwt,
-                            &update_cmp,
-                            cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str(), txn_timestamp),
+                            &update_null,
+                            cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str()),
                         )
                         .await
                         .map_err(|e| StorageError::Internal(e.to_string()))
                         .map_err(|e| {
-                            tracing::error!("recover_commit_op delete max_ts cmp: {e}");
+                            tracing::error!("recover_commit_op delete max_ts null: {e}");
                             e
                         })?;
+
+                    if check_lwt_applied(&r1, "recover_commit delete max_ts null").is_err() {
+                        let update_cmp = format!(
+                            "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
+                             WHERE pk = ? IF partition_max_delete_timestamp < ?",
+                        );
+                        let _ = self
+                            .session
+                            .run(
+                                Stmt::Lwt,
+                                &update_cmp,
+                                cdrs_tokio::query_values!(
+                                    txn_timestamp,
+                                    op.pk.as_str(),
+                                    txn_timestamp
+                                ),
+                            )
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))
+                            .map_err(|e| {
+                                tracing::error!("recover_commit_op delete max_ts cmp: {e}");
+                                e
+                            })?;
+                    }
                 }
 
                 // Step 2: delete the row
