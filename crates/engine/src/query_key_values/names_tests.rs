@@ -357,22 +357,52 @@ fn a_null_name_names_a_number_fault_ahead_of_a_set_fault() {
     let bob = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :b");
     let ns_dup = format!("{INVALID_VALUE}{} for key :a", super::NUMBER_SET_DUPLICATES);
     let rows = [
-        (json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}), true, bob.clone()),
-        (json!({":a": {"SS": []}, ":b": {"N": "bob"}}), true, bob.clone()),
-        (json!({":a": {"BS": ["YQ==", "YQ=="]}, ":b": {"N": "bob"}}), true, bob.clone()),
-        (json!({":a": {"NS": ["1", "1"]}, ":b": {"L": [{"N": "bob"}]}}), true, bob),
-        (json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "5"}}), true, ns_dup.clone()),
-        (json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}), false, ns_dup),
+        (
+            json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}),
+            true,
+            bob.clone(),
+        ),
+        (
+            json!({":a": {"SS": []}, ":b": {"N": "bob"}}),
+            true,
+            bob.clone(),
+        ),
+        (
+            json!({":a": {"BS": ["YQ==", "YQ=="]}, ":b": {"N": "bob"}}),
+            true,
+            bob.clone(),
+        ),
+        (
+            json!({":a": {"NS": ["1", "1"]}, ":b": {"L": [{"N": "bob"}]}}),
+            true,
+            bob,
+        ),
+        (
+            json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "5"}}),
+            true,
+            ns_dup.clone(),
+        ),
+        (
+            json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}),
+            false,
+            ns_dup,
+        ),
     ];
     assert_answers(rows.iter().map(|(members, null_name, expected)| {
-        let names = if *null_name { r##"{"#a": null}"## } else { "{}" };
+        let names = if *null_name {
+            r##"{"#a": null}"##
+        } else {
+            "{}"
+        };
         let mut body = with_names(
             body_with(json!({":p": {"S": "x"}}), json!({})),
             names,
             members,
         );
         if !null_name {
-            body.as_object_mut().expect("object").remove("ExpressionAttributeNames");
+            body.as_object_mut()
+                .expect("object")
+                .remove("ExpressionAttributeNames");
             body["ExpressionAttributeValues"][":z"] = json!({"S": "a", "X": "1"});
         }
         (body, expected.clone())

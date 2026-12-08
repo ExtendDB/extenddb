@@ -256,10 +256,9 @@ fn start_key_fault(body: &Value) -> Option<DynamoDbError> {
         ("TableName".to_owned(), Value::from("table")),
         ("ExclusiveStartKey".to_owned(), start_key.clone()),
     ]));
-    match serde_json::from_value::<QueryInput>(one).map_err(crate::deserialize_error) {
-        Err(fault) => Some(fault),
-        Ok(_) => None,
-    }
+    serde_json::from_value::<QueryInput>(one)
+        .map_err(crate::deserialize_error)
+        .err()
 }
 
 /// Whether `ExpressionAttributeNames` holds a null name.
