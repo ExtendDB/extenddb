@@ -223,12 +223,11 @@ async fn update_table_is_refused_without_waiting_for_the_poller() {
     // the unlocked pre-read shortens the wait, it does not change the answer.
     // Both the comparison and the named variant are asserted: the comparison
     // alone holds for any variant the pre-read returns, since both calls go
-    // through it. A later change that gives a DELETING table its own variant
-    // updates the named assertion here.
+    // through it.
     let unheld = s.engine.update_table(ACCOUNT, update_input()).await;
     assert!(
-        matches!(result, Err(StorageError::TableNotActive(ref name)) if name == TABLE),
-        "expected TableNotActive({TABLE:?}) while the table is DELETING, got {result:?}"
+        matches!(result, Err(StorageError::TableBeingDeleted(ref name)) if name == TABLE),
+        "expected TableBeingDeleted({TABLE:?}) while the table is DELETING, got {result:?}"
     );
     assert_eq!(
         format!("{result:?}"),

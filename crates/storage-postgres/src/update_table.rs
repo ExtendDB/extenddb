@@ -106,6 +106,11 @@ fn refuse_unless_active(status: &str, table_name: &str) -> Result<(), StorageErr
     if status == "ACTIVE" {
         return Ok(());
     }
+    // A DELETING table has its own sentence on the service (measured
+    // 2026-10-24); every other non-ACTIVE status keeps the existing one.
+    if status == "DELETING" {
+        return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
+    }
     Err(StorageError::TableNotActive(table_name.to_owned()))
 }
 
