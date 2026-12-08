@@ -62,11 +62,15 @@ mod tests {
         assert!(exists, "Keyspace should exist after creation");
         println!("✓ Verified keyspace exists");
 
-        // Cleanup
+        // Cleanup. The next run reuses the keyspace name, so every node must
+        // have dropped it before this test ends.
         engine
             .drop_keyspace(test_keyspace)
             .await
             .expect("Failed to drop keyspace");
+        extenddb_storage_cassandra::migrations::wait_for_schema_agreement(engine.session())
+            .await
+            .expect("wait for schema agreement");
 
         println!("✓ Dropped keyspace: {}", test_keyspace);
     }

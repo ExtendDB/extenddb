@@ -86,7 +86,9 @@ async fn test_create_and_drop_index_table() {
         )
         .await
         .unwrap();
-    wait_for_schema_agreement(engine.session()).await.unwrap();
+    wait_for_schema_agreement(engine.session())
+        .await
+        .expect("wait for schema agreement");
 
     // Verify table exists by querying system schema
     let table_name = format!("index_{}", index_id.replace("-", "_"));
@@ -111,7 +113,9 @@ async fn test_create_and_drop_index_table() {
         .drop_index_data_table(&account_keyspace, &index_id)
         .await
         .unwrap();
-    wait_for_schema_agreement(engine.session()).await.unwrap();
+    wait_for_schema_agreement(engine.session())
+        .await
+        .expect("wait for schema agreement");
 
     // Verify table is gone
     let result = engine
@@ -282,7 +286,9 @@ async fn test_index_table_primary_key_structure() {
         )
         .await
         .unwrap();
-    wait_for_schema_agreement(engine.session()).await.unwrap();
+    wait_for_schema_agreement(engine.session())
+        .await
+        .expect("wait for schema agreement");
 
     let table_name = format!("index_{}", index_id.replace("-", "_"));
 
@@ -406,7 +412,9 @@ async fn test_sync_indexes_insert_and_delete() {
         )
         .await
         .unwrap();
-    wait_for_schema_agreement(engine.session()).await.unwrap();
+    wait_for_schema_agreement(engine.session())
+        .await
+        .expect("wait for schema agreement");
 
     // Create an index metadata entry
     let indexes = vec![extenddb_storage_cassandra::data::index::IndexMeta {
@@ -970,7 +978,9 @@ impl SyncIndexFixture {
             )
             .await
             .unwrap();
-        wait_for_schema_agreement(engine.session()).await.unwrap();
+        wait_for_schema_agreement(engine.session())
+            .await
+            .expect("wait for schema agreement");
         let indexes = vec![extenddb_storage_cassandra::data::index::IndexMeta {
             index_name: "sync_gsi".to_owned(),
             index_id: index_id.clone(),
