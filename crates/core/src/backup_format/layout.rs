@@ -256,10 +256,12 @@ pub fn trim_backup_arn(arn: &str) -> &str {
 
 /// True when the part of `arn` after its last `/`, once [`trim_backup_arn`]
 /// has stripped one line terminator, is one or two whitespace characters.
-/// The service answers `Invalid Backup ARN` for such a backup id before the
-/// IAM decision, and refuses an id of three spaces after it (measured on
-/// 2026-12-08). The server checks it before authorization on DescribeBackup
-/// and DeleteBackup, and the engine after authorization.
+/// The service answers `Invalid Backup ARN` before the IAM decision for an id
+/// of a space, two spaces, a tab or two line feeds. It refuses an id of three
+/// spaces after that decision (both measured on 2026-12-08). Its answer to an
+/// id of other whitespace, such as U+00A0, was not measured. The server checks
+/// it before authorization on DescribeBackup and DeleteBackup, and the engine
+/// after authorization.
 #[must_use]
 pub fn has_blank_backup_id(arn: &str) -> bool {
     let id = trim_backup_arn(arn)
