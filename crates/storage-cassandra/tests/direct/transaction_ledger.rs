@@ -336,7 +336,8 @@ enum Extra {
 const EXPIRES_AT: i64 = 4_102_444_800;
 
 /// What the key of the member under test holds before recovery in
-/// `test_recovery_tries_every_member_after_one_fails`.
+/// `test_recovery_tries_every_member_after_one_fails`, and what the key holds
+/// before the Puts in `test_one_of_many_conditional_puts_of_a_key_succeeds`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum KeyRow {
     /// No row.
@@ -1062,4 +1063,86 @@ async fn test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was() {
         }
     }
     assert!(failed_puts.is_empty(), "{failed_puts:#?}");
+}
+
+// ---------------------------------------------------------------------------
+// PREPARE of a new item that many transactions write at once.
+// ---------------------------------------------------------------------------
+
+/// 50 TransactWriteItems, each with one Put of the key `contended` and the
+/// condition `attribute_not_exists(id)`, run at once on a key with no row and
+/// on the row that holds only `partition_max_delete_timestamp`. One Put
+/// succeeds and its item is stored. Each other one is cancelled with
+/// ConditionalCheckFailed or TransactionConflict. When the
+/// `INSERT ... IF NOT EXISTS` of a Put's PREPARE does not apply, PREPARE runs
+/// `UPDATE ... IF item_data = null AND prepared_txn_id = null`, which must not
+/// apply to the row of an item another Put committed.
+#[tokio::test]
+async fn test_one_of_many_conditional_puts_of_a_key_succeeds() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use crate::transact_write_stream_records::{attribute_not_exists_id, item_with, key_for};
+    use extenddb_core::types::ReturnValuesOnConditionCheckFailure;
+    use extenddb_storage::TransactWriteOp;
+
+    const PUTS: usize = 50;
+    let engine = setup_engine().await;
+    let maps = ExpressionMaps::default();
+    let condition = attribute_not_exists_id();
+    let items: Vec<Item> = (0..PUTS)
+        .map(|i| item_with("contended", &format!("put {i}")))
+        .collect();
+    let mut failures = Vec::new();
+    for row in [KeyRow::NoRow, KeyRow::Stamp] {
+        let table = crate::helpers::TestTable::new(&engine, "ConditionalPuts", false).await;
+        if row == KeyRow::Stamp {
+            crate::helpers::emptied_partition(&engine, &table, "contended", &[]).await;
+        }
+        let puts: Vec<_> = items
+            .iter()
+            .map(|item| {
+                [TransactWriteOp::Put {
+                    key_info: &table.key_info,
+                    item,
+                    condition: Some(&condition),
+                    maps: &maps,
+                    return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                    stream: None,
+                }]
+            })
+            .collect();
+        let answers = futures::future::join_all(
+            puts.iter()
+                .map(|put| engine.transact_write_items(put, None)),
+        )
+        .await;
+        let mut winners = Vec::new();
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for (answer, item) in answers.into_iter().zip(&items) {
+            let answer = match answer {
+                Ok(_) => {
+                    winners.push(item);
+                    "Ok".to_owned()
+                }
+                Err(StorageError::TransactionCanceled(reasons)) => reasons[0].code.clone(),
+                Err(error) => format!("{error:?}"),
+            };
+            *counts.entry(answer).or_default() += 1;
+        }
+        eprintln!("row {row:?}: {counts:?}");
+        let stored = engine
+            .get_item(&table.key_info, &key_for("contended"))
+            .await
+            .unwrap();
+        let unexpected = counts.keys().any(|answer| {
+            !["Ok", "ConditionalCheckFailed", "TransactionConflict"].contains(&answer.as_str())
+        });
+        if winners.len() != 1 || unexpected || stored.as_ref() != winners.first().copied() {
+            failures.push(format!(
+                "row {row:?}: answers {counts:?}, stored {stored:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
