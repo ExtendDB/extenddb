@@ -109,7 +109,7 @@ async fn test_transact_write_rollback_delete_missing_item() {
                         return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
                         stream: None,
                     }];
-                    engine.transact_write_items(&put, None).await
+                    engine.transact_write_items(&put, None).await.map(drop)
                 }
             };
             assert!(
