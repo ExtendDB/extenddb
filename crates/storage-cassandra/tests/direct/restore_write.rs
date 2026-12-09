@@ -25,7 +25,7 @@ use extenddb_storage_cassandra::CassandraEngine;
 
 use crate::backup_engine::{
     assert_index_rows_carry_the_base_versions, attr, create_active_table, item, key, ks,
-    make_gsis_synchronous, put_all, query_index, restore, wait_active,
+    make_gsis_synchronous, put_all, query_index, restore, scan_count, wait_active,
 };
 use crate::helpers::{TestAccount, setup_engine};
 
@@ -598,11 +598,12 @@ async fn test_restored_pk_only_rows_take_later_writes() {
     .await
     .expect("restore");
     let active = wait_active(&engine, &account_id, target, Duration::from_secs(120)).await;
-    assert_eq!(active.item_count, 70);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let restored = engine
         .table_key_info(&account_id, target)
         .await
         .expect("target key info");
+    assert_eq!(scan_count(&engine, &restored).await, 70);
     let maps = ExpressionMaps::default();
 
     // Items from the first and the second payload bucket (64 per bucket).

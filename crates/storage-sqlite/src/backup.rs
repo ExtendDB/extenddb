@@ -439,22 +439,19 @@ impl SqliteEngine {
             )
             .await?;
             let Some(&(tail, _)) = batch.last() else {
-                let (table_size,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "SELECT COALESCE(SUM(length(item_data)), 0) FROM {ddb_table}"
-                )))
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_err)?;
                 // The job record DONE, only while it is RUNNING under this
                 // generation, and the table ACTIVE only from CREATING, which
                 // the check above confirmed under the same lock. A record
                 // another claim took over leaves the table to that owner.
+                // ItemCount and TableSizeBytes are 0 at ACTIVE, as the service
+                // reports a restored table; the size refresh worker rewrites
+                // both from the restored rows.
                 let activated = crate::restore_engine::activate_restore_target(
                     &mut tx,
                     &desc.table_id,
                     generation,
-                    count,
-                    table_size,
+                    0,
+                    0,
                     Some(count),
                 )
                 .await?;
@@ -3889,13 +3886,16 @@ mod restore_tests {
             indexes,
             vec![("gi".to_owned(), BULK_ITEMS), ("li".to_owned(), BULK_ITEMS)]
         );
-        let item_count: i64 =
-            sqlx::query_scalar("SELECT item_count FROM tables WHERE table_id = ?")
+        // ItemCount and TableSizeBytes are 0 at ACTIVE, as the service
+        // reports a restored table (measured: 0 and 0 on a restore of a
+        // source that reported 20 items).
+        let counts: (i64, i64) =
+            sqlx::query_as("SELECT item_count, table_size_bytes FROM tables WHERE table_id = ?")
                 .bind(&desc.table_id)
                 .fetch_one(&engine.pool)
                 .await
                 .expect("item count");
-        assert_eq!(item_count, BULK_ITEMS);
+        assert_eq!(counts, (0, 0), "the restored table's counts at ACTIVE");
         close_file_engine(engine, &path).await;
     }
 

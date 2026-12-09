@@ -961,7 +961,7 @@ impl MongoEngine {
             // and on RUNNING. From here the worker owns the target: it
             // promotes each index and flips the table ACTIVE, conditioned on
             // the flag and on CREATING, and the reconciler leaves a DONE
-            // record alone.
+            // record alone. The counts stay 0, as the service reports them.
             let handed_over = self
                 .hand_over_to_backfill(
                     &RestoreTargetKey {
@@ -970,8 +970,8 @@ impl MongoEngine {
                         table_id: table_id.to_owned(),
                     },
                     owner_generation,
-                    item_count,
-                    None,
+                    0,
+                    Some(0),
                 )
                 .await?;
             Ok::<_, StorageError>((item_count, handed_over))

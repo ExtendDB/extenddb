@@ -377,7 +377,13 @@ async fn assert_fully_restored(engine: &MongoEngine, name: &str) {
 async fn assert_fully_restored_with(engine: &MongoEngine, name: &str, items: usize) {
     let doc = wait_for_status(engine, name, "ACTIVE").await;
     let table_id = doc.get_str("table_id").expect("table_id");
-    assert_eq!(doc.get_i64("item_count"), Ok(items as i64));
+    // 0 and 0 at ACTIVE, as the service reports a restored table.
+    let counts = (doc.get_i64("item_count"), doc.get_i64("table_size_bytes"));
+    assert_eq!(
+        counts,
+        (Ok(0), Ok(0)),
+        "the restored table's counts at ACTIVE"
+    );
     assert_eq!(
         count(engine, &data_collection_name(table_id)).await,
         items as u64
