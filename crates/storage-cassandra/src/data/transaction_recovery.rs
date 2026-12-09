@@ -11,8 +11,7 @@ use extenddb_storage::error::StorageError;
 use uuid::Uuid;
 
 use crate::CassandraEngine;
-use crate::cassandra_util::PolicySession as _;
-use crate::cassandra_util::{Stmt, get_column, query_rows};
+use crate::cassandra_util::{get_column, query_rows, system_read};
 use crate::data::transaction_ledger::{LedgerEntry, LedgerOp, TransactionState};
 use extenddb_storage::TransactWriteOp;
 
@@ -93,20 +92,14 @@ impl CassandraEngine {
         let mut live = Vec::with_capacity(ops.len());
         for op in ops {
             let table = crate::data::ddl::data_table_name(&op.table_id);
-            let rows = self
-                .session
-                .run(
-                    Stmt::SystemRead,
-                    "SELECT table_name FROM system_schema.tables \
-                     WHERE keyspace_name = ? AND table_name = ?",
-                    cdrs_tokio::query_values!(keyspace, table.as_str()),
-                )
-                .await
-                .map_err(|e| StorageError::Internal(format!("ops_with_data_tables: {e}")))?
-                .response_body()
-                .map_err(|e| StorageError::Internal(format!("ops_with_data_tables: {e}")))?
-                .into_rows()
-                .unwrap_or_default();
+            let rows = system_read::<StorageError>(
+                &self.session,
+                "SELECT table_name FROM system_schema.tables \
+                 WHERE keyspace_name = ? AND table_name = ?",
+                cdrs_tokio::query_values!(keyspace, table.as_str()),
+                "transaction recovery data table",
+            )
+            .await?;
             if rows.is_empty() {
                 tracing::info!(
                     "transaction recovery: data table of {} is gone; its rollback is skipped",
