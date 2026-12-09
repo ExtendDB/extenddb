@@ -40,7 +40,6 @@ use pgvector::Vector;
 use sqlx::PgPool;
 use sqlx::postgres::{PgArguments, Postgres};
 use sqlx::query::QueryAs;
-use sqlx::types::Json;
 
 use extenddb_core::types::Item;
 use extenddb_storage::VectorItemFilter;
@@ -78,7 +77,8 @@ pub(crate) struct ScanStatement {
     pub(crate) vector: Vector,
     pub(crate) partition: Vec<u8>,
     pub(crate) norm: f64,
-    /// Each equality filter's name and its value as JSON text.
+    /// Each equality filter's name and its value as JSON text, both in the
+    /// stored form of `item_data`.
     pub(crate) filters: Vec<(String, String)>,
 }
 
@@ -156,11 +156,12 @@ async fn offer_page(
     );
     for batch in page.chunks(ITEM_BATCH) {
         let rids: Vec<&str> = batch.iter().map(|(_, rid)| rid.as_str()).collect();
-        let mut items = sqlx::query_as::<_, (i64, Json<Item>)>(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(rids)
-            .fetch(scan.connection());
+        let mut items =
+            sqlx::query_as::<_, (i64, serde_json::Value)>(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(rids)
+                .fetch(scan.connection());
         let mut position = 0usize;
-        while let Some((n, Json(item))) = items.try_next().await.map_err(map_sql)? {
+        while let Some((n, stored)) = items.try_next().await.map_err(map_sql)? {
             let Some((score, rid)) = batch.get(position) else {
                 return Err(vanished("past the end of the page"));
             };
@@ -170,6 +171,9 @@ async fn offer_page(
                 return Err(vanished(rid));
             }
             position += 1;
+            // The condition reads the item as the client wrote it, so the
+            // stored strings are decoded first.
+            let item = crate::data::json_to_item(stored)?;
             if filter.matches(&item)? {
                 kept.push((*score, rid.clone(), item));
                 if kept.len() == wanted {
@@ -196,8 +200,9 @@ fn vanished(rid: &str) -> StorageError {
 ///
 /// # Errors
 ///
-/// Returns the mapped statement error, which covers a stored item that does
-/// not decode, or the error of [`VectorItemFilter::matches`].
+/// Returns the mapped statement error, [`StorageError::Internal`] for a
+/// stored item that does not decode, or the error of
+/// [`VectorItemFilter::matches`].
 pub(crate) async fn fetch_matching(
     statement: &ScanStatement,
     pool: &PgPool,

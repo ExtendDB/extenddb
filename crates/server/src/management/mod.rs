@@ -232,6 +232,15 @@ pub(crate) fn is_valid_iam_name(name: &str) -> bool {
         })
 }
 
+/// Validate the name of a user, group, role or inline policy:
+/// `is_valid_iam_name`, and not `.` or `..`. The console puts these names in
+/// URL paths, and a browser resolves those dot segments: the page of such a
+/// principal could not be opened, and the delete form of a policy named `..`
+/// would post to its principal's delete.
+pub(crate) fn is_valid_path_name(name: &str) -> bool {
+    is_valid_iam_name(name) && name != "." && name != ".."
+}
+
 /// Reject a tag set with two keys that collide under ASCII case folding.
 ///
 /// The live service treats tag keys as case insensitive for uniqueness: a
@@ -398,13 +407,21 @@ mod tag_validation_tests {
 
 #[cfg(test)]
 mod iam_name_tests {
-    use super::is_valid_iam_name;
+    use super::{is_valid_iam_name, is_valid_path_name};
 
     #[test]
     fn accepts_management_api_names() {
         assert!(is_valid_iam_name("a"));
         assert!(is_valid_iam_name("Role-1_2.3+4=5@6"));
         assert!(is_valid_iam_name(&"x".repeat(128)));
+    }
+
+    #[test]
+    fn principal_names_refuse_dot_segments() {
+        assert!(is_valid_path_name("new"));
+        assert!(is_valid_path_name("..."));
+        assert!(!is_valid_path_name("."));
+        assert!(!is_valid_path_name(".."));
     }
 
     #[test]

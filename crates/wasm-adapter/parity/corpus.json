@@ -1255,6 +1255,22 @@
       ]
     },
     {
+      "name": "Scan Page with Segment 0 of 3 counts k0 and k2, the keys whose CRC32 modulo 3 is 0",
+      "op": "Scan",
+      "body": {
+        "TableName": "Page",
+        "Segment": 0,
+        "TotalSegments": 3
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/Count",
+          "equals": 2
+        }
+      ]
+    },
+    {
       "name": "TransactWriteItems writes two items atomically",
       "op": "TransactWriteItems",
       "body": {
@@ -1622,7 +1638,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: missing field `IndexName`"
         }
       ]
@@ -2280,7 +2296,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2292,7 +2308,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2304,7 +2320,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2316,7 +2332,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2328,7 +2344,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2340,7 +2356,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2352,7 +2368,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2554,7 +2570,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: key must be a string at line 1 column 3"
         }
       ]
@@ -2595,7 +2611,7 @@
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str"
@@ -2604,7 +2620,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -2858,25 +2874,17 @@
       }
     },
     {
-      "name": "DescribeStream with a Limit above 2^32 returns all four shards and no LastEvaluatedShardId",
+      "name": "DescribeStream with a Limit above 2^32 is refused as a Limit above 100, not read as a Limit of 1",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "${strmArn}",
         "Limit": 4294967297
       },
-      "error": null,
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/StreamDescription/Shards/3/ShardId",
-          "present": true
-        },
-        {
-          "path": "/StreamDescription/Shards/4",
-          "absent": true
-        },
-        {
-          "path": "/StreamDescription/LastEvaluatedShardId",
-          "absent": true
+          "path": "/message",
+          "equals": "One or more parameter values were invalid: Limit cannot be greater than the maximum: 100"
         }
       ]
     },
@@ -4404,7 +4412,7 @@
       ]
     },
     {
-      "name": "table ARNs: ListBackups with an empty table segment answers the length clause",
+      "name": "table ARNs: ListBackups with an empty table segment answers the length and pattern clauses",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/"
@@ -4413,7 +4421,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "1 validation error detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3"
+          "equals": "2 validation errors detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value '' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -4651,7 +4659,7 @@
       ]
     },
     {
-      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "GetShardIterator",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str",
@@ -4662,12 +4670,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
@@ -4676,7 +4684,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -5082,7 +5090,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "missing field `ShardIterator`"
         }
       ]
@@ -5096,7 +5104,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: integer `5`, expected a string"
         }
       ]
@@ -5110,7 +5118,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: null, expected a string"
         }
       ]
@@ -5122,7 +5130,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid length 0, expected struct GetRecordsInput with 2 elements"
         }
       ]
@@ -5137,7 +5145,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: string \"5\", expected i64"
         }
       ]
@@ -5179,7 +5187,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: missing field `Key`"
         }
       ]
@@ -5987,7 +5995,7 @@
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
         "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy1lYXN0LTE6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0="
@@ -5996,12 +6004,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Strm"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
         "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8fG5vdC1hbi1hcm4="
@@ -6010,7 +6018,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: not-an-arn"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
