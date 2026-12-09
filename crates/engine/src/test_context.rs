@@ -13,12 +13,7 @@ use extenddb_storage_sqlite::SqliteEngine;
 
 use crate::{AuthorizedKeyInfo, BackupRuntime, OperationContext};
 
-/// A storage engine on an empty in-memory SQLite database. Only the PartiQL
-/// and SearchVectors inequality filter tests call it.
-#[cfg_attr(
-    not(any(feature = "partiql", feature = "search-inequality-filters")),
-    allow(dead_code)
-)]
+/// A storage engine on an empty in-memory SQLite database.
 pub(crate) async fn memory_engine() -> Arc<dyn StorageEngine> {
     Arc::new(
         SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
