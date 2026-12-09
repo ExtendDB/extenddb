@@ -567,7 +567,7 @@ pub trait MetadataEngine: Send + Sync {
     ///
     /// A disable applies only while TTL is on for `attribute_name`, so the
     /// caller passes the attribute it read. When the state differs on an
-    /// `ACTIVE` table the call returns [`StorageError::ConditionFailed`] and
+    /// `ACTIVE` or `DELETING` table the call returns [`StorageError::ConditionFailed`] and
     /// the caller reads the state again. An enable has no condition on SQLite,
     /// PostgreSQL and MongoDB, so two concurrent enables both succeed and the
     /// last write is in force, as on DynamoDB. Cassandra's enable is a

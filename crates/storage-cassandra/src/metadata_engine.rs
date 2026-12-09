@@ -1072,8 +1072,9 @@ impl MetadataEngine for CassandraEngine {
                     "update_ttl_recheck",
                 )
                 .await?;
-                // An ACTIVE table that refused the write has a TTL state the
-                // request was not checked against: the engine checks it again.
+                // An ACTIVE or DELETING table that refused the write has a TTL
+                // state the request was not checked against: the engine checks
+                // it again.
                 return match row {
                     None => Err(StorageError::TableNotFound(table_name)),
                     Some(row) => {
@@ -1082,11 +1083,7 @@ impl MetadataEngine for CassandraEngine {
                             "table_status",
                             "update_ttl_recheck",
                         )?;
-                        if status == "ACTIVE" {
-                            Err(StorageError::ConditionFailed(None))
-                        } else {
-                            Err(StorageError::TableNotActive(table_name))
-                        }
+                        Err(refused_ttl_write_error(&status, table_name))
                     }
                 };
             }
@@ -1546,8 +1543,40 @@ fn async_gsi_ttl_refusal(table_name: &str, index_name: &str, delay_ms: u64) -> S
     )
 }
 
+/// The error for a TTL write the conditional update refused, from the table
+/// status read afterwards. ACTIVE and DELETING mean the TTL state changed, so
+/// the engine reads it again (`ConditionFailed`), as on SQLite, PostgreSQL and
+/// MongoDB; any other status is `TableNotActive`.
+fn refused_ttl_write_error(status: &str, table_name: String) -> StorageError {
+    if status == "ACTIVE" || status == "DELETING" {
+        StorageError::ConditionFailed(None)
+    } else {
+        StorageError::TableNotActive(table_name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use extenddb_storage::error::StorageError;
+
+    #[test]
+    fn a_refused_ttl_write_is_a_lost_race_on_an_active_or_deleting_table() {
+        for status in ["ACTIVE", "DELETING"] {
+            let e = super::refused_ttl_write_error(status, "T".to_owned());
+            assert!(
+                matches!(e, StorageError::ConditionFailed(_)),
+                "{status}: {e:?}"
+            );
+        }
+        for status in ["CREATING", "UPDATING"] {
+            let e = super::refused_ttl_write_error(status, "T".to_owned());
+            assert!(
+                matches!(e, StorageError::TableNotActive(_)),
+                "{status}: {e:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_async_gsi_ttl_refusal_names_the_table_index_and_delay() {
         let msg = super::async_gsi_ttl_refusal("Music", "by_artist", 10);

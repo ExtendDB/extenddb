@@ -87,6 +87,38 @@ async fn a_table_that_is_not_active_returns_table_not_active() {
     s.cleanup().await;
 }
 
+/// A `DELETING` table gets the same answer as an `ACTIVE` one: a stale disable
+/// is a lost race (`ConditionFailed`), not `TableNotActive`, so the engine
+/// reads the state again. A disable naming the attribute in force applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_disable_on_a_deleting_table_is_a_lost_race() {
+    if base_conn().is_none() {
+        return skip("a_stale_disable_on_a_deleting_table_is_a_lost_race");
+    }
+    let s = scratch().await;
+    table(&s).await;
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "b", true)
+        .await
+        .expect("enable");
+    sqlx::query("UPDATE tables SET table_status = 'DELETING' WHERE table_name = $1")
+        .bind(TABLE)
+        .execute(&s.db)
+        .await
+        .expect("set the status");
+    let stale = s.engine.update_ttl(ACCOUNT, TABLE, "a", false).await;
+    assert!(
+        matches!(stale, Err(StorageError::ConditionFailed(_))),
+        "{stale:?}"
+    );
+    s.engine
+        .update_ttl(ACCOUNT, TABLE, "b", false)
+        .await
+        .expect("a disable naming the attribute in force applies");
+    assert_eq!(stored(&s).await, (TimeToLiveStatus::Disabled, None));
+    s.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_disable_is_refused() {
     if base_conn().is_none() {

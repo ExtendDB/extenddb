@@ -110,7 +110,7 @@ TTL, tags, and table statistics:
 | Method | Purpose |
 |--------|---------|
 | `describe_ttl` | Get TTL configuration for a table |
-| `update_ttl` | Enable/disable TTL on a table attribute. A disable applies only while TTL is on for `attribute_name`; when the table is `ACTIVE` and the state differs, return `StorageError::ConditionFailed`, and the engine reads the state again and answers the request as if it had arrived second. An enable needs no condition: two concurrent enables both succeed, as on DynamoDB |
+| `update_ttl` | Enable/disable TTL on a table attribute. A disable applies only while TTL is on for `attribute_name`; when the table is `ACTIVE` or `DELETING` and the state differs, return `StorageError::ConditionFailed`, and the engine reads the state again and answers the request as if it had arrived second. An enable needs no condition: two concurrent enables both succeed, as on DynamoDB |
 | `find_expired_items` | Find items with expired TTL attribute (for background deletion) |
 | `tag_resource` | Add/overwrite tags on a resource ARN |
 | `untag_resource` | Remove tags by key |
