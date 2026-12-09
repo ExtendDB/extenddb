@@ -1526,6 +1526,17 @@ async fn index_state(
 
 /// The rows of an index's data table.
 async fn index_rows(engine: &CassandraEngine, account_keyspace: &str, index_id: &str) -> i64 {
+    try_index_rows(engine, account_keyspace, index_id)
+        .await
+        .expect("count the index rows")
+}
+
+/// [`index_rows`], or the error of the count, as while the table is dropped.
+async fn try_index_rows(
+    engine: &CassandraEngine,
+    account_keyspace: &str,
+    index_id: &str,
+) -> Result<i64, extenddb_storage::error::StorageError> {
     use cdrs_tokio::types::IntoRustByName as _;
 
     let rows = extenddb_storage_cassandra::cassandra_util::query_rows::<
@@ -1539,12 +1550,11 @@ async fn index_rows(engine: &CassandraEngine, account_keyspace: &str, index_id: 
         cdrs_tokio::query_values!(),
         "index_rows",
     )
-    .await
-    .expect("count the index rows");
+    .await?;
     let count: Option<i64> = rows
         .first()
         .and_then(|row| row.get_by_name("count").ok().flatten());
-    count.expect("a count")
+    Ok(count.expect("a count"))
 }
 
 /// The `UpdateTable` input that creates the GSI `StatusIndex`, keyed on
@@ -1672,24 +1682,28 @@ async fn a_backfill_the_recovery_worker_started_ends_before_the_worker_returns()
         .await
         .expect("add the index");
 
-    // The recovery writes a heartbeat when it takes the index, and the
-    // backfill writes a later one after its first page.
+    // The recovery writes heartbeats before the backfill starts, and the
+    // backfill writes index rows from its first page on. The count fails
+    // while the recovery has dropped the table and not created it again.
     let table_id = table.key_info.table_id.clone();
+    let account_keyspace = engine.account_keyspace(&table.key_info.account_id);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    let mut taken = None;
     let index_id = loop {
-        let (status, heartbeat, index_id) = index_state(&engine, &table_id, "StatusIndex").await;
-        if taken.is_some() && heartbeat > taken {
+        let (status, _, index_id) = index_state(&engine, &table_id, "StatusIndex").await;
+        if try_index_rows(&engine, &account_keyspace, &index_id)
+            .await
+            .unwrap_or(0)
+            > 0
+        {
             assert_eq!(
                 status, "CREATING",
-                "the backfill of {ITEMS} items ended before its first heartbeat was read"
+                "the backfill of {ITEMS} items ended before its first rows were read"
             );
             break index_id;
         }
-        taken = taken.or(heartbeat);
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the backfill wrote no heartbeat within 120 s"
+            "the backfill wrote no index row within 120 s"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
@@ -1701,7 +1715,6 @@ async fn a_backfill_the_recovery_worker_started_ends_before_the_worker_returns()
 
     // A batch sent before the token fired can land after the task ended;
     // give it time before the first count.
-    let account_keyspace = engine.account_keyspace(&table.key_info.account_id);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (status, _, _) = index_state(&engine, &table_id, "StatusIndex").await;
     let written = index_rows(&engine, &account_keyspace, &index_id).await;

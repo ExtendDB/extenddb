@@ -934,8 +934,21 @@ async fn recover_stale_backfills(
         }
         // The CREATE TABLE fails on a node that still has the table. It goes
         // out after a failed wait too, so that the pass does not leave the
-        // index without a table until a later pass.
+        // index without a table until a later pass. After this wait the
+        // pass writes the heartbeat again: another server's scan takes the
+        // index once its heartbeat is older than the stale threshold, and
+        // the backfill writes its first heartbeat after its first page.
+        // The pass writes no heartbeat after the wait before the backfill:
+        // there, a plain write would create the row again of a GSI that
+        // UpdateTable deleted after the CREATE TABLE.
         schema_agreed(engine, &index_name, shutdown).await;
+        crate::data::ddl::write_backfill_heartbeat(
+            &engine.session,
+            &catalog_ks,
+            &table_id,
+            &index_name,
+        )
+        .await;
         if let Err(e) = engine
             .create_index_data_table(
                 account_ks,
