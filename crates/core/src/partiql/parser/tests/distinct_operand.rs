@@ -33,6 +33,11 @@ const BOOL_GREATER: &str = "Incorrect operand type for operator or function; ope
 const BOOL_BETWEEN: &str = "Incorrect operand type for operator or function; operator or \
                             function: BETWEEN, operand type: BOOL";
 
+const BOOL_GREATER_EQUAL: &str = "Incorrect operand type for operator or function; operator or \
+                                  function: >=, operand type: BOOL";
+const NULL_GREATER: &str = "Incorrect operand type for operator or function; operator or \
+                            function: >, operand type: NULL";
+
 fn request_err(sql: &str) -> String {
     request(sql).unwrap_err().message
 }
@@ -282,6 +287,11 @@ fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
         ("a BETWEEN a AND true", &[][..]),
         ("a BETWEEN true AND a", &[][..]),
         ("x > true AND a = a AND b = b", &[][..]),
+        ("size(x) > true AND a = a", &[][..]),
+        ("size(x) > ? AND a = a", &bool_parameter[..]),
+        ("size(x) >= true AND a = a", &[][..]),
+        ("size(x) > null AND a = a", &[][..]),
+        ("size(x) > true AND contains(a, a)", &[][..]),
     ] {
         let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
         assert!(request_with(&sql, parameters).is_ok(), "{sql}");
@@ -292,7 +302,10 @@ fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
             crate::partiql::operand_types::check_ordering_operands(&statement, parameters)
                 .unwrap_err();
         assert!(
-            message == BOOL_GREATER || message == BOOL_BETWEEN,
+            message == BOOL_GREATER
+                || message == BOOL_BETWEEN
+                || message == BOOL_GREATER_EQUAL
+                || message == NULL_GREATER,
             "{sql}: {message}"
         );
     }
@@ -302,6 +315,7 @@ fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
         ("a = a AND x > ?", &bool_parameter[..]),
         ("a = a AND x BETWEEN true AND 2", &[][..]),
         ("a < a AND x > true", &[][..]),
+        ("a = a AND size(x) > true", &[][..]),
     ] {
         let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
         let message = request_with(&sql, parameters).unwrap_err().message;

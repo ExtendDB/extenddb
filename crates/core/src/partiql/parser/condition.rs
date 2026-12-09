@@ -203,6 +203,7 @@ impl Parser {
                 // a bare boolean function (attribute_exists / attribute_not_exists).
                 if lname == "size" {
                     let comparison = self.finish_comparison(Operand::Function(lname, args))?;
+                    self.refuse_repeated_first_operand(&comparison);
                     return self.after_predicate(comparison);
                 }
                 if let Err(refusal) = forms::check_presence_operands(&lname, &args) {

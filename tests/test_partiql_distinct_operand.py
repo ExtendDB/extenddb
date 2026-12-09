@@ -554,3 +554,81 @@ def test_parameters_reach_the_parser_in_an_execute_statement(
     )
     assert code == "ValidationException"
     _check_parameter_message(message, expected)
+
+
+# A `size(...)` comparison written before a repeated operand keeps its operand
+# type refusal, like the other ordering comparisons. The service and main give
+# the type text for these (reviewer measurements 2026-12-09, review 6251221529).
+
+SIZE_FIRST = [
+    ("size(x) > true AND a = a", ">", "BOOL", None),
+    ("size(x) > ? AND a = a", ">", "BOOL", [{"BOOL": True}]),
+    ("size(x) >= true AND a = a", ">=", "BOOL", None),
+    ("size(x) > null AND a = a", ">", "NULL", None),
+    ("size(x) > true AND contains(a, a)", ">", "BOOL", None),
+]
+
+SIZE_STATEMENTS = {
+    "select": "SELECT pk FROM \"{t}\" WHERE pk = 'a' AND {w}",
+    "update": "UPDATE \"{t}\" SET y = 1 WHERE pk = 'a' AND {w}",
+}
+
+
+def _size_message(op, type_code):
+    return (
+        "Incorrect operand type for operator or function; operator or function: "
+        f"{op}, operand type: {type_code}"
+    )
+
+
+@pytest.mark.parametrize("kind", ["select", "update"])
+@pytest.mark.parametrize(("where", "op", "type_code", "parameters"), SIZE_FIRST)
+def test_a_size_type_refusal_before_the_repeat_is_kept(
+    dynamodb_client, table, kind, where, op, type_code, parameters
+):
+    code, message = _error_of(
+        dynamodb_client,
+        SIZE_STATEMENTS[kind].format(t=table, w=where),
+        parameters=parameters,
+    )
+    assert code == "ValidationException"
+    assert message == _size_message(op, type_code)
+
+
+@pytest.mark.parametrize(("where", "op", "type_code", "parameters"), SIZE_FIRST)
+def test_a_size_type_refusal_before_the_repeat_is_kept_in_a_batch_entry(
+    dynamodb_client, table, where, op, type_code, parameters
+):
+    entry = {"Statement": SIZE_STATEMENTS["select"].format(t=table, w=where)}
+    if parameters:
+        entry["Parameters"] = parameters
+    response = dynamodb_client.batch_execute_statement(Statements=[entry])
+    assert response["Responses"][0]["Error"]["Message"] == _size_message(op, type_code)
+
+
+@pytest.mark.parametrize(("where", "op", "type_code", "parameters"), SIZE_FIRST)
+def test_a_size_type_refusal_before_the_repeat_is_kept_in_a_transaction(
+    dynamodb_client, table, where, op, type_code, parameters
+):
+    member = {"Statement": SIZE_STATEMENTS["select"].format(t=table, w=where)}
+    if parameters:
+        member["Parameters"] = parameters
+    with pytest.raises(ClientError) as excinfo:
+        dynamodb_client.execute_transaction(
+            TransactStatements=[
+                {"Statement": f"SELECT pk FROM \"{table}\" WHERE pk = 'a'"},
+                member,
+            ]
+        )
+    message = excinfo.value.response["Error"]["Message"]
+    assert PREFIX not in message, message
+    assert _size_message(op, type_code) in message, message
+
+
+def test_a_repeat_written_before_a_size_comparison_is_refused(dynamodb_client, table):
+    code, message = _error_of(
+        dynamodb_client,
+        f"SELECT pk FROM \"{table}\" WHERE pk = 'a' AND a = a AND size(x) > true",
+    )
+    assert code == "ValidationException"
+    assert message == DISTINCT.format(op="=", name="a")
