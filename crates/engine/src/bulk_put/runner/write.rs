@@ -465,11 +465,12 @@ pub(super) async fn boundary(ctx: &RunContext<'_>, st: &mut RunState) -> Result<
 }
 
 /// Re-read the table's key metadata and verify the binding. `Some(flow)`
-/// ends the run: the table is gone or replaced under its name, or the
-/// catalog could not be read. A table found `UPDATING` keeps the current
-/// snapshot (the data plane refuses to describe it until the update
-/// commits) provided its binding still holds; the next boundary reads
-/// again.
+/// ends the run: the table is gone, replaced under its name or `DELETING`,
+/// or the catalog could not be read. The key metadata read also finds a
+/// `DELETING` table, so the binding check reads the status of a table it
+/// finds. A table found `UPDATING` keeps the current snapshot (the data
+/// plane refuses to describe it until the update commits) provided its
+/// binding still holds; the next boundary reads again.
 pub(super) async fn refresh_key_info(ctx: &RunContext<'_>, st: &mut RunState) -> Option<Flow> {
     let RunContext { deps, record, .. } = *ctx;
     match deps
@@ -478,36 +479,48 @@ pub(super) async fn refresh_key_info(ctx: &RunContext<'_>, st: &mut RunState) ->
         .await
     {
         Ok(info) if info.table_id == record.table_id => {
-            st.key_info = info;
-            None
+            let flow = check_binding(ctx, st).await;
+            if flow.is_none() {
+                st.key_info = info;
+            }
+            flow
         }
         Ok(_) | Err(StorageError::TableNotFound(_)) => {
             st.failure = Some(Failure::table_not_found());
             Some(Flow::Finish)
         }
-        Err(StorageError::TableNotActive(_)) => match table_binding_holds(deps, record).await {
-            Ok(true) => None,
-            Ok(false) => {
-                st.failure = Some(Failure::table_not_found());
-                Some(Flow::Finish)
-            }
-            Err(error) => {
-                tracing::error!(
-                    account_id = %record.account_id,
-                    operation_id = %record.operation_id,
-                    error = %error,
-                    "table binding check failed at a boundary"
-                );
-                st.failure = Some(Failure::internal());
-                Some(Flow::Finish)
-            }
-        },
+        Err(StorageError::TableNotActive(_)) => check_binding(ctx, st).await,
         Err(error) => {
             tracing::error!(
                 account_id = %record.account_id,
                 operation_id = %record.operation_id,
                 error = %error,
                 "table key info read failed at a boundary"
+            );
+            st.failure = Some(Failure::internal());
+            Some(Flow::Finish)
+        }
+    }
+}
+
+/// The binding check of a boundary: `None` while the catalog holds the
+/// operation's table `ACTIVE` or `UPDATING`, else the flow that ends the
+/// run, with the deleted-table failure or, when the catalog cannot be read,
+/// the internal one.
+async fn check_binding(ctx: &RunContext<'_>, st: &mut RunState) -> Option<Flow> {
+    let RunContext { deps, record, .. } = *ctx;
+    match table_binding_holds(deps, record).await {
+        Ok(true) => None,
+        Ok(false) => {
+            st.failure = Some(Failure::table_not_found());
+            Some(Flow::Finish)
+        }
+        Err(error) => {
+            tracing::error!(
+                account_id = %record.account_id,
+                operation_id = %record.operation_id,
+                error = %error,
+                "table binding check failed at a boundary"
             );
             st.failure = Some(Failure::internal());
             Some(Flow::Finish)
