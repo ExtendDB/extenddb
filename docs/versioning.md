@@ -29,11 +29,11 @@ Each change to the catalog is a numbered migration. A migration number is never 
 At startup, a production build of `extenddb serve --foreground` reads the catalog status and acts on it:
 
 - Current: the catalog has every migration that the binary carries. The server serves it.
-- Behind: migrations are pending. The server exits 3 and prints the `extenddb migrate --yes` command that applies them.
+- Behind: migrations are pending. Under the default `[server] catalog_upgrade = "refuse"`, the server exits 3 and prints the `extenddb migrate --yes` command that applies them. Under `apply`, or with `serve --migrate`, it applies them and serves.
 - AheadCompatible: the catalog has migrations that the binary does not know, and all of them are additive. The server serves it and logs a warning.
 - AheadIncompatible: one of those unknown migrations is breaking. The server exits 4.
 
-The [catalog status table](manuals/07-upgrade-manual.md#the-catalog-status) gives the other statuses and their exit codes. In daemon mode, `serve` exits 1 when it refuses a catalog, and writes the refusal to syslog.
+The [catalog status table](manuals/07-upgrade-manual.md#the-catalog-status) gives the other statuses and their exit codes. A daemon `serve` reads the catalog before it forks, and the shell gets the exit code and message of that read. [Exit Codes of serve](manuals/07-upgrade-manual.md#exit-codes-of-serve) describes a server that stops after the fork, which writes its message to syslog.
 
 A dev-mode build migrates a Behind catalog at startup, after it copies the database file.
 
