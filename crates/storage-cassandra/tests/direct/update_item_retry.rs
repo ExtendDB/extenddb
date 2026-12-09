@@ -232,6 +232,57 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
     assert_gave_up_after_the_windows(result, &windows);
 }
 
+/// A PutItem and a DeleteItem that find the item held by another owner's TTL
+/// claim sleep in the same windows, 20 times, and then answer
+/// `TransactionConflict`: 21 attempts. With 9, a hot item of a TTL table
+/// answered far more conflicts once a put or update held its claim through
+/// its Paxos release (#1541).
+#[tokio::test]
+async fn a_held_ttl_claim_stops_a_put_and_a_delete_after_21_attempts() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (isolated, account) = fixture("uir9", true).await;
+    let engine = &isolated.engine;
+    let key_info = &account.key_info;
+    let maps = ExpressionMaps::default();
+    let held = engine
+        .get_item(key_info, &key())
+        .await
+        .expect("get_item")
+        .expect("the item");
+    let claim = engine
+        .acquire_ttl_mutation_claim(key_info, &key(), Some(&held))
+        .await
+        .expect("claim the item");
+    let mut expected = vec![4, 8, 16, 32, 64, 128];
+    expected.extend(std::iter::repeat_n(256, 14));
+    for delete in [false, true] {
+        test_hooks::record_update_item_sleeps(&key_info.account_id);
+        let result = if delete {
+            engine
+                .delete_item(key_info, &key(), false, None, &maps, None)
+                .await
+        } else {
+            engine
+                .put_item(key_info, key(), false, None, &maps, None)
+                .await
+        };
+        let windows = test_hooks::take_update_item_sleeps(&key_info.account_id);
+        assert!(
+            matches!(result, Err(StorageError::TransactionConflict(_))),
+            "delete {delete}: {result:?}"
+        );
+        assert_eq!(
+            windows, expected,
+            "delete {delete}: the sleeps of a call that loses every attempt"
+        );
+    }
+    engine
+        .release_ttl_mutation_claim(key_info, &key(), claim)
+        .await;
+}
+
 /// The input of a table with a sort key when `sort_key` is set, and the key
 /// of its item `hot`.
 fn claim_table(sort_key: bool) -> (CreateTableInput, Item) {

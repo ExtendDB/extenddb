@@ -26,10 +26,9 @@ const OCC_MAX_RETRIES: u32 = 40;
 
 /// Sleep before the retry after zero-based attempt `attempt`, and return the
 /// window in milliseconds that the sleep is below. All three retry sites of
-/// `update_item_impl` sleep through this function, and it sleeps through
-/// `ttl_claim_backoff`, the function PutItem and DeleteItem use for their
-/// version check, so the windows cannot drift apart. UpdateItem keeps its own,
-/// larger attempt count.
+/// `update_item_impl` and the retry loops of PutItem and DeleteItem sleep
+/// through this function, so the windows cannot drift apart. UpdateItem keeps
+/// its own, larger attempt count.
 ///
 /// The window was 2 ms doubling to 16 ms and added up to 286 ms over all
 /// retries. Then some of 50 concurrent `ADD` calls on one item used every
@@ -39,7 +38,7 @@ const OCC_MAX_RETRIES: u32 = 40;
 ///
 /// A test that armed `record_update_item_sleeps` for `account_id` gets the
 /// window recorded and no sleep.
-async fn occ_backoff(account_id: &str, attempt: u32) -> u64 {
+pub(crate) async fn occ_backoff(account_id: &str, attempt: u32) -> u64 {
     let window_ms = ttl_claim_window_ms(attempt);
     if !crate::test_hooks::update_item_sleep_skipped(account_id, window_ms) {
         ttl_claim_backoff(attempt).await;

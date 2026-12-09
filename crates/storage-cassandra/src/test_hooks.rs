@@ -1176,8 +1176,9 @@ pub fn lose_update_item_claims(account_id: &str, count: usize) {
     });
 }
 
-/// Record the window of every retry sleep of `update_item_impl` on tables of
-/// `account_id`, and skip the sleeps, until [`take_update_item_sleeps`].
+/// Record the window of every retry sleep of `update_item_impl`,
+/// `put_item_impl` and `delete_item_impl` on tables of `account_id`, and skip
+/// the sleeps, until [`take_update_item_sleeps`].
 #[cfg(feature = "test-hooks")]
 pub fn record_update_item_sleeps(account_id: &str) {
     armed::with_hooks(|hooks| {

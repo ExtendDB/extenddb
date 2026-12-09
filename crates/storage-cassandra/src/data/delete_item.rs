@@ -158,7 +158,9 @@ impl CassandraEngine {
                 {
                     return Err(StorageError::TransactionConflict(message));
                 }
-                Err(StorageError::TransactionConflict(_)) => ttl_claim_backoff(attempt).await,
+                Err(StorageError::TransactionConflict(_)) => {
+                    super::update_item::occ_backoff(&key_info.account_id, attempt).await;
+                }
                 other => return other,
             }
         }

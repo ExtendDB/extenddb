@@ -33,7 +33,7 @@ impl CassandraEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
     ) -> Result<Option<Item>, StorageError> {
-        use super::delete_item::{TTL_CLAIM_MAX_RETRIES, ttl_claim_backoff};
+        use super::delete_item::TTL_CLAIM_MAX_RETRIES;
 
         // The system delay, read at most once for all attempts.
         let sys_delay_read = tokio::sync::OnceCell::new();
@@ -63,7 +63,9 @@ impl CassandraEngine {
                 // surface as TransactionConflict (DynamoDB's behaviour for
                 // persistent write contention). A genuine condition failure is
                 // returned as ConditionFailed *before* the write and is not retried.
-                Err(StorageError::TransactionConflict(_)) => ttl_claim_backoff(attempt).await,
+                Err(StorageError::TransactionConflict(_)) => {
+                    super::update_item::occ_backoff(&key_info.account_id, attempt).await;
+                }
                 other => return other,
             }
         }
