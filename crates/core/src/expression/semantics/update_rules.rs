@@ -6,12 +6,11 @@
 
 use super::super::ast::{ArithOp, Expr, PathElement, UpdateAction};
 use super::super::kind::ExpressionKind;
-use super::super::parser_common::MAX_PATH_LEVELS;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
 use super::errors::{operand_count_err, operand_type_err, requires_document_path, validation};
-use super::refs::{check_path_depth, check_path_refs, check_value_defined, deep_path_in};
+use super::refs::{check_levels_first, check_path_refs, check_value_defined, collect_paths};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -29,6 +28,11 @@ pub fn validate_update_semantics(
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
+    let mut paths = Vec::new();
+    for action in &parsed.actions {
+        collect_action_paths(action, &mut paths);
+    }
+    check_levels_first(&paths, maps, kind)?;
     let mut seen: Vec<&'static str> = Vec::new();
     for section in &parsed.sections {
         for action in &parsed.actions[section.actions.clone()] {
@@ -53,33 +57,21 @@ pub fn validate_update_semantics(
         }
         seen.push(section.keyword);
     }
-    // The paths are taken in written order: overlaps among the actions ahead
-    // of the first one with a path of too many levels come first.
-    if let Some(deep) = parsed
-        .actions
-        .iter()
-        .position(|action| action_deep_path(action).is_some())
-    {
-        super::super::resolver::validate_update_paths_disjoint(&parsed.actions[..deep], maps)?;
-        if let Some(path) = action_deep_path(&parsed.actions[deep]) {
-            check_path_depth(path, kind)?;
-        }
-    }
     super::super::resolver::validate_update_paths_disjoint(&parsed.actions, maps)
 }
 
-/// The target of an action, or a path in its value, with more than the most
-/// levels a document path may have.
-fn action_deep_path(action: &UpdateAction) -> Option<&[PathElement]> {
-    let (path, value) = match action {
+/// Append the paths of an action in written order: its target, then the
+/// paths in its value.
+fn collect_action_paths<'a>(action: &'a UpdateAction, out: &mut Vec<&'a [PathElement]>) {
+    match action {
         UpdateAction::Set { path, value }
         | UpdateAction::Add { path, value }
-        | UpdateAction::Delete { path, value } => (path, Some(value)),
-        UpdateAction::Remove { path } => (path, None),
-    };
-    (path.len() > MAX_PATH_LEVELS)
-        .then_some(path.as_slice())
-        .or_else(|| value.and_then(deep_path_in))
+        | UpdateAction::Delete { path, value } => {
+            out.push(path);
+            collect_paths(value, out);
+        }
+        UpdateAction::Remove { path } => out.push(path),
+    }
 }
 
 /// Walk a SET value. `nested` is true inside a function's operands or an

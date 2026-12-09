@@ -586,6 +586,15 @@ mod tests {
             compile(&format!("q, q, {}", deep_path(33)))
                 .is_some_and(|m| m.contains("Two document paths overlap"))
         );
+        // The path is counted once its names resolve, ahead of a later name.
+        assert_eq!(
+            compile(&format!("{}, #zz", deep_path(33))),
+            Some(too_deep("ProjectionExpression", 33))
+        );
+        assert!(
+            compile(&format!("#zz.{}", deep_path(33)))
+                .is_some_and(|m| m.contains("attribute name") && m.contains("#zz"))
+        );
     }
 
     #[test]

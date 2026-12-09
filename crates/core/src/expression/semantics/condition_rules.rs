@@ -13,7 +13,7 @@ use super::check_condition_call_name;
 use super::errors::{
     operand_count_err, operand_type_err, requires_document_path, validation, with_kind,
 };
-use super::refs::{check_path_depth, check_path_refs, check_value_defined, deep_path_in};
+use super::refs::{check_levels_first, check_path_refs, check_value_defined, collect_paths};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -32,8 +32,10 @@ pub fn validate_condition_semantics(
     maps: &ExpressionMaps,
     kind: ExpressionKind,
 ) -> Result<(), DynamoDbError> {
-    walk_condition(expr, maps, kind)?;
-    deep_path_in(expr).map_or(Ok(()), |path| check_path_depth(path, kind))
+    let mut paths = Vec::new();
+    collect_paths(expr, &mut paths);
+    check_levels_first(&paths, maps, kind)?;
+    walk_condition(expr, maps, kind)
 }
 
 /// A node in boolean position: the root, or an operand of AND, OR, NOT.

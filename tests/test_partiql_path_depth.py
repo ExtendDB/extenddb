@@ -14,7 +14,12 @@ steps). The PartiQL ``UPDATE`` gives the message bare; ``UpdateItem`` puts
 with no ``TableName``, and its neighbours run. In ``ExecuteTransaction`` it
 refuses the request at the member's position. Paths are taken in order: a path
 with too many levels ahead of two overlapping paths is refused for its levels,
-and one after them for the overlap.
+and one after them for the overlap. In ``UpdateItem`` and in a condition, filter
+or projection expression each path is counted once its ``#name`` elements
+resolve, in written order and ahead of every value, function, operand, section
+and overlap check, so a path with too many levels is refused for its levels
+whatever else the expression holds; only the syntax and an undefined name in
+that path, or one ahead of it, come first.
 
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
@@ -34,6 +39,7 @@ from conftest import wait_for_active
 TOO_DEEP = "The document path has too many nesting levels; nesting levels: {}"
 CLASSIC_TOO_DEEP = "1 validation error detected: Invalid UpdateExpression: " + TOO_DEEP
 BAD_PATH = "The document path provided in the update expression is invalid for update"
+MISSING_ATTRIBUTE = "The provided expression refers to an attribute that does not exist in the item"
 CONDITION_FAILED = "The conditional request failed"
 OVERLAP = (
     "Two document paths overlap with each other; must remove or rewrite one of these paths; "
@@ -228,23 +234,37 @@ def test_update_item_refuses_the_same_path(dynamodb_client, table, stored, updat
     values = {":v": {"N": "1"}}
     key = {"pk": {"S": stored}, "sk": {"S": "s"}}
     for _ in range(2):
-        for levels, expected in ((33, CLASSIC_TOO_DEEP.format(33)), (32, None)):
-            if levels == 32 and "REMOVE" in update(path(levels))["UpdateExpression"]:
-                continue
-            request = update(path(levels))
-            if ":v" in request["UpdateExpression"]:
-                request["ExpressionAttributeValues"] = values
-            message = validation_message(
-                lambda: dynamodb_client.update_item(TableName=table, Key=key, **request)
-            )
-            if expected:
-                assert message == expected
-            else:
-                assert "nesting levels" not in message
+        request = update(path(33))
+        if ":v" in request["UpdateExpression"]:
+            request["ExpressionAttributeValues"] = values
+        message = validation_message(
+            lambda: dynamodb_client.update_item(TableName=table, Key=key, **request)
+        )
+        assert message == CLASSIC_TOO_DEEP.format(33)
 
 
-# The nesting limit is applied once the rest of the statement has been read,
-# so the faults the service reports first still come first.
+# A path of 32 levels meets the update's own checks: the invalid-path text for
+# a SET target, and the missing-attribute text for a path in a SET value
+# (measured 2026-12-07). REMOVE and ADD at 32 levels are not pinned.
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        pytest.param(f"SET {path(32)} = :v", BAD_PATH, id="set"),
+        pytest.param(f"SET z = {path(32)}", MISSING_ATTRIBUTE, id="set-value"),
+    ],
+)
+def test_update_item_meets_its_own_checks_at_32_levels(
+    dynamodb_client, table, stored, expression, expected
+):
+    request = {"UpdateExpression": expression}
+    if ":v" in expression:
+        request["ExpressionAttributeValues"] = {":v": {"N": "1"}}
+    for _ in range(2):
+        assert classic(dynamodb_client, table, stored, **request) == expected
+
+
+# A path is counted once its names resolve, so the syntax, an undefined name in
+# the path and the numbers of the values come first.
 
 SYNTAX_JUNK = 'Syntax error; token: "junk"'
 UNDEFINED_NAME = (
@@ -309,6 +329,125 @@ def test_a_filter_names_its_undefined_name_before_the_levels(dynamodb_client, ta
             )
         )
         assert UNDEFINED_NAME in message
+
+
+DEEP = path(33)
+CONDITION_TOO_DEEP = "1 validation error detected: Invalid ConditionExpression: " + TOO_DEEP
+
+
+def test_update_item_counts_a_path_ahead_of_every_other_check(dynamodb_client, table, stored):
+    values = {":v": {"S": "x"}}
+    for expression, request in [
+        (f"SET {DEEP} = :zz", {}),
+        (f"SET q = :v, q = :v, {DEEP} = :v", {}),
+        (f"SET q = :v, q.r = :v, {DEEP} = :v", {}),
+        (f"REMOVE q, q, {DEEP}", {}),
+        (f"SET {DEEP} = :v SET b = :v", {}),
+        (f"SET {DEEP} = nosuchfn(:v)", {}),
+        (f"SET {DEEP} = list_append(list_append(:v, :v), :v)", {}),
+        (f"SET {DEEP} = :v + :v", {}),
+        (f"SET {DEEP} = :v, #n = :v", {"ExpressionAttributeNames": {"#n": "n"}}),
+        (f"SET {DEEP} = :v, #zz = :v", {}),
+    ]:
+        for _ in range(2):
+            message = classic(
+                dynamodb_client,
+                table,
+                stored,
+                UpdateExpression=expression,
+                ExpressionAttributeValues=values,
+                **request,
+            )
+            assert message == CLASSIC_TOO_DEEP.format(33), expression
+
+
+def test_update_item_counts_name_steps_as_levels(dynamodb_client, table, stored):
+    steps = "#n" + ".#n" * 32
+    for _ in range(2):
+        message = classic(
+            dynamodb_client,
+            table,
+            stored,
+            UpdateExpression=f"SET {steps} = :zz",
+            ExpressionAttributeNames={"#n": "n"},
+        )
+        assert message == CLASSIC_TOO_DEEP.format(33)
+        message = classic(
+            dynamodb_client,
+            table,
+            stored,
+            UpdateExpression=f"SET {steps}.#n = :v",
+            ExpressionAttributeNames={"#n": "n"},
+            ExpressionAttributeValues={":v": {"S": "x"}},
+        )
+        assert message == CLASSIC_TOO_DEEP.format(34)
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"{DEEP} = :zz",
+        f"nosuch({DEEP})",
+        f"attribute_exists({DEEP}, :v)",
+        f"begins_with({DEEP}, :n)",
+        f"{DEEP} = :v AND #zz = :v",
+    ],
+)
+def test_a_condition_counts_a_path_ahead_of_every_other_check(
+    dynamodb_client, table, stored, condition
+):
+    for _ in range(2):
+        message = classic(
+            dynamodb_client,
+            table,
+            stored,
+            UpdateExpression="SET z = :v",
+            ConditionExpression=condition,
+            ExpressionAttributeValues={":v": {"S": "x"}, ":n": {"N": "1"}},
+        )
+        assert message == CONDITION_TOO_DEEP.format(33)
+
+
+@pytest.mark.parametrize("later", ["#zz = :v", "a = :zz"])
+def test_a_filter_counts_a_path_ahead_of_a_later_name_or_value(
+    dynamodb_client, table, stored, later
+):
+    for _ in range(2):
+        message = validation_message(
+            lambda: dynamodb_client.query(
+                TableName=table,
+                KeyConditionExpression="pk = :k",
+                FilterExpression=f"{DEEP} = :k AND {later}",
+                ExpressionAttributeValues={":k": {"S": stored}, ":v": {"S": "x"}},
+            )
+        )
+        assert message == "Invalid FilterExpression: " + TOO_DEEP.format(33)
+
+
+def test_a_projection_counts_a_path_ahead_of_a_later_name(dynamodb_client, table, stored):
+    for _ in range(2):
+        message = validation_message(
+            lambda: dynamodb_client.get_item(
+                TableName=table,
+                Key={"pk": {"S": stored}, "sk": {"S": "s"}},
+                ProjectionExpression=f"{DEEP}, #zz",
+            )
+        )
+        assert message == "Invalid ProjectionExpression: " + TOO_DEEP.format(33)
+
+
+def test_a_key_condition_path_of_more_than_32_levels_is_refused_with_its_levels(
+    dynamodb_client, table, stored
+):
+    for _ in range(2):
+        message = validation_message(
+            lambda: dynamodb_client.query(
+                TableName=table,
+                KeyConditionExpression=f"pk = :k AND {DEEP} = :k",
+                ExpressionAttributeValues={":k": {"S": stored}},
+            )
+        )
+        assert message == "Invalid KeyConditionExpression: " + TOO_DEEP.format(33)
 
 
 def batch_message(client, statement: str, parameters=None) -> str:

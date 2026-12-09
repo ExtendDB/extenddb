@@ -282,6 +282,26 @@ fn an_update_path_of_more_than_32_levels_is_refused_naming_its_levels() {
 }
 
 #[test]
+fn a_quoted_name_and_an_index_step_are_levels() {
+    let quoted = |levels: usize| {
+        (1..levels).fold("\"a\"".to_owned(), |path, step| {
+            format!("{path}.\"b{step}\"")
+        })
+    };
+    let answer = |clauses: &str| overlap_answer(&format!("UPDATE \"t\" {clauses} WHERE pk = 'a'"));
+    let too_deep = |levels: usize| {
+        Some(format!(
+            "The document path has too many nesting levels; nesting levels: {levels}"
+        ))
+    };
+    assert_eq!(answer(&format!("SET {} = 1", quoted(32))), None);
+    assert_eq!(answer(&format!("SET {} = 1", quoted(33))), too_deep(33));
+    assert_eq!(answer(&format!("REMOVE {}", quoted(34))), too_deep(34));
+    assert_eq!(answer(&format!("SET {}[0] = 1", quoted(33))), too_deep(34));
+    assert_eq!(answer(&format!("SET z = {}", quoted(33))), too_deep(33));
+}
+
+#[test]
 fn a_statement_short_of_parameters_gets_the_count_refusal_before_the_levels() {
     let deep = (1..33).fold("a".to_owned(), |path, step| format!("{path}.b{step}"));
     let sql = format!("UPDATE \"t\" SET {deep} = ? WHERE pk = 'a'");

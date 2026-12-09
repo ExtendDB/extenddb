@@ -57,23 +57,48 @@ pub(super) fn check_path_depth(
     check_path_levels(path.len()).map_err(|msg| validation(kind, &msg))
 }
 
-/// The first path of `expr` with more than [`MAX_PATH_LEVELS`] levels, in
-/// written order.
-pub(super) fn deep_path_in(expr: &Expr) -> Option<&[PathElement]> {
+/// Refuse the first of `paths`, taken in written order, with more than
+/// [`MAX_PATH_LEVELS`] levels. The service counts each path once its `#name`
+/// elements resolve, ahead of every other check, so an undefined name in a
+/// path up to and including that one is reported first and nothing after it
+/// is looked at.
+pub(super) fn check_levels_first(
+    paths: &[&[PathElement]],
+    maps: &ExpressionMaps,
+    kind: ExpressionKind,
+) -> Result<(), DynamoDbError> {
+    let Some(deep) = paths.iter().position(|path| path.len() > MAX_PATH_LEVELS) else {
+        return Ok(());
+    };
+    for path in &paths[..=deep] {
+        check_path_refs(path, maps, kind)?;
+    }
+    check_path_depth(paths[deep], kind)
+}
+
+/// Append the paths of `expr` in written order.
+pub(super) fn collect_paths<'a>(expr: &'a Expr, out: &mut Vec<&'a [PathElement]>) {
     match expr {
-        Expr::Path(path) => (path.len() > MAX_PATH_LEVELS).then_some(path.as_slice()),
-        Expr::Placeholder(_) => None,
+        Expr::Path(path) => out.push(path),
+        Expr::Placeholder(_) => {}
         Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
-            deep_path_in(left).or_else(|| deep_path_in(right))
+            collect_paths(left, out);
+            collect_paths(right, out);
         }
-        Expr::And(l, r) | Expr::Or(l, r) => deep_path_in(l).or_else(|| deep_path_in(r)),
-        Expr::Not(inner) => deep_path_in(inner),
-        Expr::Function { args, .. } => args.iter().find_map(deep_path_in),
-        Expr::Between { operand, low, high } => [operand, low, high]
-            .into_iter()
-            .find_map(|e| deep_path_in(e)),
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            collect_paths(l, out);
+            collect_paths(r, out);
+        }
+        Expr::Not(inner) => collect_paths(inner, out),
+        Expr::Function { args, .. } => args.iter().for_each(|arg| collect_paths(arg, out)),
+        Expr::Between { operand, low, high } => {
+            for e in [operand, low, high] {
+                collect_paths(e, out);
+            }
+        }
         Expr::In { operand, list } => {
-            deep_path_in(operand).or_else(|| list.iter().find_map(deep_path_in))
+            collect_paths(operand, out);
+            list.iter().for_each(|item| collect_paths(item, out));
         }
     }
 }
