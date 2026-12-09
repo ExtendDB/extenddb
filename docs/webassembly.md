@@ -302,7 +302,8 @@ the `ListBackups` row of **table ARNs** takes `<name>` from the ARN's
 iterator's ARN field, and **accounts** says what its `<principal>`, `<action>`
 and `<arn>` stand for. "The pattern" is `[a-zA-Z0-9_.-]+`. The **table names**
 and **index names** checks pass a name that is empty, missing or not a string,
-so their rows cover only non-empty names. This build's answer
+so their rows cover only non-empty names. The **member types** check refuses
+some names of another JSON type, as its row says. This build's answer
 is the one to a request that is otherwise well formed. The server makes these
 checks before the handler reads the rest of the body, so where the rest of the
 body is something the handler refuses, this build gives the handler's error for
@@ -328,6 +329,7 @@ someone edits it.
 |---|---|---|---|
 | **body size** | any request whose body is over 16 MiB | `RequestEntityTooLargeException` (HTTP 413) "Request size has exceeded the maximum allowed size" | the request: it has no size limit, so `ListTables` with a 17 MiB body answers `{"TableNames":[]}` |
 | **signature** | a request without a SigV4 signature the server can verify with a key it issued and, outside developer mode, one its IAM policies do not allow | its authentication errors, such as `MissingAuthenticationToken`, `IncompleteSignatureException`, `UnrecognizedClientException` and `InvalidSignatureException`, and its authorization errors | the request, under account `000000000000` |
+| **member types** | a `TargetTableName` that is neither a string nor null on `RestoreTableFromBackup`, which the server checks before the `BackupArn`, the overrides and the **accounts** answer | `SerializationException` "Start of structure or map found where not expected: TargetTableName" | the refusal of the operation (see "What it refuses") |
 | **table names** | a non-empty `TableName` outside the pattern (`bad name!`) on `GetItem`, `Query`, `Scan`, `SearchVectors` and `UpdateTable` | `ValidationException` "1 validation error detected: Value '&lt;name&gt;' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"; for a name shorter than 3 or longer than 255 characters, "2 validation errors detected: ", the length clause ("Member must have length greater than or equal to 3" or "… less than or equal to 255") and then the pattern clause, joined by "; " | `ResourceNotFoundException` "Requested resource not found" |
 | | a non-empty `RequestItems` key outside the pattern on `BatchGetItem` and `BatchWriteItem` | the same, at 'requestItems', with the constraint "Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]" | `ResourceNotFoundException` "Requested resource not found" |
 | | a non-empty `TableName` outside the pattern in a `TransactItems` member on `TransactGetItems` and `TransactWriteItems` | the same, at 'transactItems.&lt;n&gt;.member.&lt;op&gt;.tableName', with `<n>` counted from 1 and `<op>` one of `get`, `put`, `delete`, `update` and `conditionCheck` | `ResourceNotFoundException` "Requested resource not found" |

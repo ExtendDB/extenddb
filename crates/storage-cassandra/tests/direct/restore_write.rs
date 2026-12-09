@@ -479,7 +479,7 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
     let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
     extenddb_storage_cassandra::test_hooks::set_restore_clock_lead(
         &account.account_id,
-        Duration::from_secs(60),
+        chrono::Duration::seconds(60),
     );
     let items = vec![
         indexed_item("a", "1", "g1", 1, 10, "v-a1"),
