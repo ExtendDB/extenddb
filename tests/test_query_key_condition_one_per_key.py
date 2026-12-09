@@ -341,9 +341,13 @@ class TestQueryCheckOrder:
     KeyConditionExpression, then Select, the table, the index and
     ConsistentRead. F3 is an undefined filter value on a partition with no
     items. R10 and R11 (2026-11-23T16:58Z) have no equality on the partition
-    key: the service reads the key condition's shape after the table. On a
-    missing table, an unused name or value and a ProjectionExpression fault
-    answer ahead of that shape (N2, N4, N5), and the legacy KeyConditions and
+    key: the service reads the key condition's shape after the table. W5
+    (2026-11-24T22:04Z) has no equality on the HASH attribute of the KEYS_ONLY
+    index: the service refuses it ahead of the Select index check. A3
+    (2026-11-25T04:41Z) has no clause on that attribute, and the missed key
+    schema element also comes ahead of the Select index check. On a missing
+    table, an unused name or value and a ProjectionExpression fault answer
+    ahead of that shape (N2, N4, N5), and the legacy KeyConditions and
     QueryFilter value checks, a contains clause (N6 to N8) and an unused value
     (N9) answer ahead of an invalid Select (N2 to N8 2026-12-08T07:26Z, N9
     06:23Z)."""
@@ -392,6 +396,16 @@ class TestQueryCheckOrder:
         ),
         ("R10", _q("pk > :a", "a", TableName=MISSING_TABLE), NOT_FOUND),
         ("R11", _q("pk > :a AND sk > :b", "a b", TableName=MISSING_TABLE), NOT_FOUND),
+        (
+            "W5",
+            _q("g > :a", "a", IndexName=GSI, Select="ALL_ATTRIBUTES"),
+            "Query key condition not supported",
+        ),
+        (
+            "A3",
+            _q("sk > :a", "a", IndexName=GSI, Select="ALL_ATTRIBUTES"),
+            "Query condition missed key schema element: g",
+        ),
         ("N2", _q("pk > :a", {":a": A, ":u": B}, TableName=MISSING_TABLE), UNUSED_U),
         (
             "N4",
