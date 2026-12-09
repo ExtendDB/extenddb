@@ -109,6 +109,7 @@ class TestReturnConsumedCapacity:
         resp = search(body(TopK=None, ReturnConsumedCapacity=5))
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("SerializationException"), resp.text
+
     def test_control_a_bad_value_with_a_wrong_typed_top_k_is_an_enum_error(self):
         # The enum refusal answers ahead of a wrong-typed member, as before.
         resp = search(body(TopK="x", ReturnConsumedCapacity="BAD"))
