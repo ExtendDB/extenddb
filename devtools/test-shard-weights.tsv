@@ -7,7 +7,9 @@
 # (run-integration, run-integration-sqlite, mongodb-pytest and
 # cassandra-pytest). A row of a file that run did not run keeps its earlier
 # value. The cli and rust-integration rows are read from the job logs of
-# the merge group run for c5fe7818 on 2026-10-30. A "-" is a value that
+# the merge group run for c5fe7818 on 2026-10-30, except
+# tests/test_gsi_async_queue.py, whose row is a local run of the
+# PostgreSQL build on 2026-12-09 (no CI run had run it). A "-" is a value that
 # was not measured. devtools/test-shards uses them only to balance
 # shards: a file missing here is weighted by its test count, and a stale
 # value can make one shard slower but cannot drop a test, because CI
@@ -170,6 +172,7 @@ cli	tests/test_cli_container_readiness.py	22	-	-	-
 cli	tests/test_cli_lifecycle.py	23	-	-	-
 cli	tests/test_cli_migrate_concurrency.py	2	-	-	-
 cli	tests/test_cli_vector_catalog_migration.py	8	-	-	-
+cli	tests/test_gsi_async_queue.py	52	-	-	-
 rust-integration	authorization	2	2	1	-
 rust-integration	backup_arn_scoping	5	4	4	-
 rust-integration	backup_restore	10	10	11	-
