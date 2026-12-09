@@ -3,7 +3,7 @@
 //! Tests for the place of the `ExpressionAttributeNames` checks among the
 //! request-time `Query` checks.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::tests::{
     EMPTY, INVALID_KEY, INVALID_VALUE, LIMIT_ZERO, MIX, NULL, NUMERIC_BOB, RCC_BAD, SELECT_BAD,
@@ -315,6 +315,52 @@ fn the_empty_name_reported_does_not_depend_on_the_member_order() {
     assert_answers(rows);
 }
 
+/// The bodies with several null names that the reviewers of #1617 sent to
+/// DynamoDB (2026-12-09), each in both member orders: `{"#a": null, "#e":
+/// null}` names `#a`, and a map of 7 names with `#a` and `#z` null names
+/// `#z`. `{"#b": null, "#d": null}` is on the reviewer's list of 16 without
+/// its answer; `#d` is what the order of the service map gives. The five
+/// other names of the map of 7 are made up, because the review does not give
+/// them. `#a` and `#e` share a bucket of 4, so the service names the one
+/// written first. A build without `serde_json/preserve_order` holds the names
+/// sorted, so it names `#a` for `#e` written first; the expected name for
+/// that pair is the first one the parsed map holds.
+#[test]
+fn the_empty_name_follows_the_order_of_the_service_map() {
+    let seven = |names: [&str; 7]| {
+        let members: Vec<String> = names
+            .iter()
+            .map(|name| match *name {
+                "#a" | "#z" => format!(r#""{name}": null"#),
+                other => format!(r#""{other}": "{}""#, &other[1..]),
+            })
+            .collect();
+        format!("{{{}}}", members.join(", "))
+    };
+    let mut rows = Vec::new();
+    for (names, named) in [
+        (r##"{"#b": null, "#d": null}"##.to_owned(), Some("#d")),
+        (r##"{"#d": null, "#b": null}"##.to_owned(), Some("#d")),
+        (r##"{"#a": null, "#e": null}"##.to_owned(), None),
+        (r##"{"#e": null, "#a": null}"##.to_owned(), None),
+        (seven(["#a", "#b", "#c", "#d", "#e", "#f", "#z"]), Some("#z")),
+        (seven(["#z", "#f", "#e", "#d", "#c", "#b", "#a"]), Some("#z")),
+    ] {
+        let parsed: Map<String, Value> = serde_json::from_str(&names).expect("names are JSON");
+        let first = parsed.keys().next().expect("a name").clone();
+        let named = named.map_or(first, str::to_owned);
+        let body = body_with(json!({":p": {"S": "x"}}), json!({}));
+        rows.push((
+            with_names(body, &names, &json!({})),
+            format!(
+                "ExpressionAttributeNames contains invalid value: Empty attribute name for \
+                 key {named}"
+            ),
+        ));
+    }
+    assert_answers(rows);
+}
+
 /// A body with no null name keeps the answer of the names check it had before
 /// #1520, whatever the value beside it: the names checks of
 /// `validate_names`, not the placeholder rule fitted to a null name. Beside
@@ -348,15 +394,28 @@ fn empty_names_without_a_null_keep_the_plain_check() {
     assert_answers(rows);
 }
 
-/// Beside a null name, a number fault in a value comes ahead of a set fault in
-/// another value that has a lower placeholder (measured 2026-12-08 by a
-/// reviewer of #1617: `:a` with a duplicate `NS` beside `:b` with `{"N":
-/// "bob"}` names `:b`). Without a null name, the placeholder order stays.
+/// Beside a null name, the values the service can read are visited in the
+/// order of a Java `HashMap` of the values, `:b` ahead of `:a` here (measured
+/// by the reviewers of #1617: `:a` with a duplicate `NS` beside `:b` with
+/// `{"N": "bob"}` names `:b`, 2026-12-08; `:a` with `{"N": "bob"}` beside `:b`
+/// with `{"NS": ["1", "1"]}` names `:b`, 4 of 4 in both value orders,
+/// 2026-12-09). Without a null name, the placeholder order stays.
 #[test]
-fn a_null_name_names_a_number_fault_ahead_of_a_set_fault() {
+fn a_null_name_visits_the_readable_values_in_the_order_of_the_service_map() {
     let bob = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :b");
     let ns_dup = format!("{INVALID_VALUE}{} for key :a", super::NUMBER_SET_DUPLICATES);
+    let ns_dup_b = format!("{INVALID_VALUE}{} for key :b", super::NUMBER_SET_DUPLICATES);
     let rows = [
+        (
+            json!({":a": {"N": "bob"}, ":b": {"NS": ["1", "1"]}}),
+            true,
+            ns_dup_b.clone(),
+        ),
+        (
+            json!({":b": {"NS": ["1", "1"]}, ":a": {"N": "bob"}}),
+            true,
+            ns_dup_b,
+        ),
         (
             json!({":a": {"NS": ["1", "1"]}, ":b": {"N": "bob"}}),
             true,

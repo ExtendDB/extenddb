@@ -16,9 +16,10 @@ use extenddb_core::types::QueryInput;
 use serde_json::{Map, Value};
 
 use super::{
-    Fault, RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
+    RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
     validate_name_keys, validate_names, validate_no_parameter_mix,
 };
+use crate::java_hash_order::print_order;
 
 /// Whether the service cannot read `value` as exactly one AttributeValue type:
 /// a null, no type descriptor it knows, more than one, one it does not know
@@ -163,7 +164,10 @@ fn null_value() -> Value {
 /// "bob"}` beside `:z` with `{"X": "1"}` names `:z` in 28 of 28 requests, and
 /// twelve other shapes of `:z` beside that `:u` name `:z` too. Five shapes of
 /// `:a` beside that `:u` name `:a`. So the values the service cannot read are
-/// visited first, then the others, each group in placeholder order. Three
+/// visited first, then the others, each group in placeholder order. Beside a
+/// null name, the others are visited in the order of [`print_order`] instead
+/// (`:a` with `{"N": "bob"}` beside `:b` with a duplicate `NS` names `:b`, as
+/// four other bodies with the set fault in `:a` do). Three
 /// measured requests name another value than this order does. `:a` and `:b`
 /// with numbers that are not numbers beside `:z` with `{"X": "1"}` name `:b`.
 /// `:a` with `{"X": "1"}` beside `:b` with a null names `:b`, and `:a` with a
@@ -205,26 +209,30 @@ pub(super) fn unreadable_value_checks(
     validate_no_parameter_mix(body)?;
     validate_name_keys(body)?;
 
-    // The values the service cannot read first; the sort is stable, so each
-    // group keeps the placeholder order. Beside a null name, a set fault in a
-    // value the service can read comes after a number fault in another one
-    // (measured 2026-12-08 by a reviewer of #1617: `:a` with a duplicate `NS`
-    // beside `:b` with `{"N": "bob"}` names `:b`).
+    // The values the service cannot read first, in placeholder order. Beside a
+    // null name, the values it can read follow in the order it walks the map
+    // (see [`print_order`]); without one, in placeholder order. Measured
+    // 2026-12-09 by a reviewer of #1617: `{"#a": null}` with `:a` `{"N":
+    // "bob"}` beside `:b` `{"NS": ["1", "1"]}` names `:b`, in both value
+    // orders, as do four other bodies with the set fault in `:a` and bob in
+    // `:b`.
     let null_name = has_null_name(body);
-    let mut faults: Vec<(u8, &String, Fault<'_>)> = sorted_entries(values)
+    let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = sorted_entries(values)
         .into_iter()
-        .filter_map(|(key, value)| {
-            let fault = first_fault(value, None, true)?;
-            let rank = match (unreadable(value), null_name, &fault) {
-                (true, ..) => 0,
-                (false, true, Fault::Set(_)) => 2,
-                _ => 1,
-            };
-            Some((rank, key, fault))
-        })
-        .collect();
-    faults.sort_by_key(|(rank, ..)| *rank);
-    if let Some((_, key, fault)) = faults.into_iter().next() {
+        .partition(|(_, value)| unreadable(value));
+    let readable_entries = if null_name {
+        print_order(values)
+            .into_iter()
+            .filter(|(_, value)| !unreadable(value))
+            .collect()
+    } else {
+        readable_entries
+    };
+    if let Some((key, fault)) = unreadable_entries
+        .into_iter()
+        .chain(readable_entries)
+        .find_map(|(key, value)| Some((key, first_fault(value, None, true)?)))
+    {
         return Err(DynamoDbError::ValidationException(format!(
             "ExpressionAttributeValues contains invalid value: {} for key {key}",
             fault.reason()
@@ -277,21 +285,36 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
         .filter(|(_, name)| name.is_null() || name.as_str() == Some(""))
 }
 
-/// The empty name refusal, naming one placeholder. The service names the same
-/// one whatever order the members are written in (measured 2026-12-07 and
-/// 2026-12-08, each body in both orders: `{"#a": null, "#b": null}`,
-/// `{"#a": null, "#b": ""}`, `{"#a": "", "#b": null}`, `{"#z": null, "#a":
-/// null}` and `{"#b": "", "#a": null}` name `#a`, and `{"#c": null, "#b":
-/// ""}` names `#c`). Document order
-/// and sorted order each fail some of these, and the MongoDB build keeps
-/// document order (`serde_json/preserve_order`). The order used here is the
-/// bucket of the Java `String.hashCode` of the placeholder in a table of 8,
-/// then the placeholder, which fits all five bodies. It is a fit to those
-/// bodies, not a known rule of the service.
+/// The empty name refusal, naming one placeholder: the first empty or null
+/// name in the order the service walks the map ([`print_order`]: the buckets
+/// of a Java `HashMap` sized from the map, and the names of one bucket in the
+/// order written). Measured on DynamoDB, each body in both member orders
+/// (2026-12-07 to 2026-12-09, by the reviewers of #1617):
+///
+/// - `{"#a": null, "#b": null}`, `{"#a": null, "#b": ""}`, `{"#a": "", "#b":
+///   null}`, `{"#z": null, "#a": null}` and `{"#b": "", "#a": null}` name
+///   `#a`, and `{"#c": null, "#b": ""}` names `#c`;
+/// - `{"#a": null, "#e": null}` answers `#a`. The review says the answer
+///   depends on the member order for `#a` and `#e`, which share a bucket;
+/// - a map of 7 names with `#a` and `#z` null answers `#z`;
+/// - `{"#b": null, "#d": null}` is also on the reviewer's list of 16; the
+///   answer is not in the review, and [`print_order`] gives `#d`.
+///
+/// The `MongoDB` build keeps the order written (`serde_json/preserve_order`);
+/// a build without it holds the names sorted, so the answer for `#e` written
+/// ahead of `#a` differs there. The order is a fit to these bodies, not a
+/// known rule of the service.
 fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
-    let Some(key) = empty_names(body)
+    let Some(names) = body
+        .get("ExpressionAttributeNames")
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    let Some(key) = print_order(names)
+        .into_iter()
+        .find(|(_, name)| name.is_null() || name.as_str() == Some(""))
         .map(|(key, _)| key)
-        .min_by_key(|key| (bucket(key), *key))
     else {
         return Ok(());
     };
@@ -308,14 +331,6 @@ fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
         Err(fault) => Err(fault),
         Ok(_) => Ok(()),
     }
-}
-
-/// The bucket of `key` in a table of 8 for the Java `String.hashCode`.
-fn bucket(key: &str) -> i32 {
-    let hash = key.encode_utf16().fold(0_i32, |hash, unit| {
-        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
-    });
-    (hash ^ (hash as u32 >> 16) as i32) & 7
 }
 
 /// The enum violation clause for `field` when the body holds a string that is

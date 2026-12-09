@@ -51,6 +51,7 @@ mod import_export_io;
 mod index_helpers;
 mod int32_member;
 mod item_authorizer;
+mod java_hash_order;
 mod legacy_filter;
 mod list_tables;
 #[cfg(feature = "partiql")]
