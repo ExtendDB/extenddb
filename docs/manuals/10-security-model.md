@@ -80,7 +80,7 @@ A request body's JSON syntax is checked before authentication at every nesting d
 
 - Secret keys encrypted with AES-256-GCM. The key that encrypts them depends on `[auth.encryption] key_file`:
     - Not set (the default): the catalog key, generated during `extenddb init` and stored unwrapped in the catalog `settings` table, under the key `encryption_key`. The additional authenticated data (AAD) of each secret is its access key ID.
-    - Set: the data encryption key (DEK), a 32-byte key that the catalog holds wrapped under the key-encryption key (KEK) in that file, in the `settings` row `encryption_key_ring`. The ring also records the KEK's id (an HMAC of the KEK, which identifies it without revealing it) and the state of an unfinished switch or rotation. The AAD of each secret binds it to its row (catalog id, table, access key ID, account, principal name, session name and expiry). The server reads the KEK file once at startup, unwraps the DEK into the locked key store and wipes the KEK from memory.
+    - Set: the data encryption key (DEK), a 32-byte key that the catalog holds wrapped under the key-encryption key (KEK) in that file, in the `settings` row `encryption_key_ring`. The ring also records the KEK's id (an HMAC of the KEK, which identifies it without revealing it) and the state of an unfinished switch or rotation. The AAD of each secret binds it to its row (catalog id, table, access key ID, account, principal name, session name and expiry). The server reads the KEK file at startup, unwraps the DEK into the locked key store and wipes the KEK from memory. On PostgreSQL it also reads the file earlier, for the catalog check that runs before the server binds its port. That check unwraps the DEK into unlocked memory to open the encrypted connection string row. It wipes both keys by its end.
 - Without a KEK file, the encryption key and the ciphertext it protects share one trust domain: anyone who can read the catalog database can decrypt every stored access key secret. Restrict catalog database access to the extenddb service account, and protect catalog backups to the same standard as the credentials themselves. With a KEK file, a catalog copy opens only with the KEK that its ring names.
 - The management API and web console redact `encryption_key` and `encryption_key_ring` from settings responses. The key is readable only with catalog database access: a database client, or `extenddb settings get encryption_key --show-secret` on a host that holds the catalog connection string. `extenddb settings set` refuses both rows.
 - The KEK file holds 32 random bytes in standard base64 with padding (44 characters), with at most one trailing newline. The server and every `extenddb encryption-key` command refuse a file that others can read, that is not owned by the server's user or root, or whose parent directories a user other than the owner can write to (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section gives the rule in full and the delivery routes).
@@ -368,6 +368,16 @@ Import/export file paths are validated:
 - Symlinks detected and rejected, including one planted at the export filename
 - Export refuses to overwrite an existing file, so it cannot truncate a file it
   did not create
+- An export that fails removes the file it created. On Unix it first checks
+  that the path still names that file (the same device and inode), and leaves
+  the path alone when it names another file, such as one a second export
+  created after the first file was removed. The check and the unlink are two
+  calls, so a file put at the path between them is removed. If the server
+  cannot read the file's device and inode (it has no spare file descriptor),
+  the export fails before it writes a line and unlinks the path without the
+  check. On other platforms the export unlinks the path without the check.
+  The unlink never follows a symlink, and a file the server cannot remove
+  stays, with a warning in the server log
 - Both operations record the acting account, the operation and the resolved path
 - Error messages use generic text (no raw paths leaked)
 
@@ -389,7 +399,7 @@ Import/export file paths are validated:
 ### Logging
 
 - The server logs to syslog when it runs as a daemon and to stderr with `--foreground`, and writes no log files of its own
-- Some management operations are audit-logged at WARN, with target `extenddb::audit::manage` or `extenddb::audit::settings`: DeleteAdmin, user and role tag changes, AssumeRole (granted, and refused by the role's trust policy), and settings changes made through the management API. `extenddb settings set` changes the catalog without the server and prints its entry on its own standard output, so the server writes no audit entry for that change. Other management changes, such as creating or deleting IAM users, roles, access keys and policies, are not audit-logged
+- Some management operations are audit-logged at WARN, with target `extenddb::audit::manage` or `extenddb::audit::settings`: DeleteAdmin, user and role tag changes, AssumeRole (granted, and refused by the role's trust policy), and settings changes made through the management API. `extenddb settings set` changes the catalog without the server and prints its entry on its own standard output, so the server writes no audit entry for that change. Other management changes are not audit-logged. These include creating admin users, group membership and permissions boundary changes, password changes and credential import. Creating and deleting accounts, IAM users, groups, roles, access keys and policies are not audit-logged either
 - Audit entries are WARN events, so none are written while the log level (`logging.level`, or the `log_level` setting, which overrides it) is `error`, or while `logging.level` is `off` or a filter that turns the `extenddb::audit` targets off
 - Cache flushes (`cache invalidate`) are logged at INFO with the admin name, the scope and its selectors, so they are not recorded when the log level (`logging.level`, or the `log_level` setting, which overrides it) is `warn` or `error`
 - Log messages do not contain secret keys, passwords, or item data. Access key IDs can appear, for example in cache flush records

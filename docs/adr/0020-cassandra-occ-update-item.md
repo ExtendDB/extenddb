@@ -6,15 +6,15 @@
 
 ## Context
 
-`update_item_impl` and the conditional path of `put_item_impl` use a read-check-write pattern: read `item_data`, mutate in Rust, write back. This is not atomic. Under concurrent writes to the same item, the last writer wins and intermediate updates are silently lost. This affects all `UpdateItem` calls — not just conditional ones. The root cause is the non-atomic read-modify-write cycle itself.
+`update_item_impl` and the conditional path of `put_item_impl` use a read-check-write pattern: read `item_data`, mutate in Rust, write back. This is not atomic. Under concurrent writes to the same item, the last writer wins and intermediate updates are silently lost. This affects all `UpdateItem` calls, not just conditional ones. The root cause is the non-atomic read-modify-write cycle itself.
 
 ## Options Considered
 
-1. **Version-based OCC via LWT** — Add a `version bigint` column to each data table. Every successful write increments it. The read-modify-write cycle is made atomic by conditioning the write on `version = <read_version> AND prepared_txn_id = NULL`. A `[applied] = false` response means another writer won the race; retry from the read.
+1. **Version-based OCC via LWT**: Add a `version bigint` column to each data table. Every successful write increments it. The read-modify-write cycle is made atomic by conditioning the write on `version = <read_version> AND prepared_txn_id = NULL`. A `[applied] = false` response means another writer won the race; retry from the read.
 
-2. **Serialized writes via a per-item lock service** — Acquire an external distributed lock per item key before each write. Rejected: adds infrastructure dependency and defeats Cassandra's distributed architecture.
+2. **Serialized writes via a per-item lock service**: Acquire an external distributed lock per item key before each write. Rejected: adds infrastructure dependency and defeats Cassandra's distributed architecture.
 
-3. **Accept last-writer-wins** — Document the behavior and leave it to callers to use conditional expressions. Rejected: DynamoDB's `UpdateItem` is defined to be atomic; silent data loss is not acceptable.
+3. **Accept last-writer-wins**: Document the behavior and leave it to callers to use conditional expressions. Rejected: DynamoDB's `UpdateItem` is defined to be atomic; silent data loss is not acceptable.
 
 ## Decision
 
@@ -36,7 +36,7 @@ Version-based OCC via LWT (option 1).
 - **Base delay:** 4 ms
 - **Backoff:** full jitter, `sleep = random(0, window)` with the window of `ttl_claim_window_ms` (`delete_item.rs`): 4 ms doubling to 256 ms. The 20 sleeps add up to at most 3,836 ms. UpdateItem sleeps through `ttl_claim_backoff`, the function PutItem and DeleteItem use, at all three retry sites of the loop (`occ_backoff`), so the windows cannot drift apart.
 - **Retry on:** `[applied] = false` (clean lost race) only
-- **Do not retry on:** Cassandra errors (timeout, unavailable) — propagate immediately
+- **Do not retry on:** Cassandra errors (timeout, unavailable), which propagate immediately
 
 `put_item` and `delete_item` share the loop in `delete_item.rs` (`TTL_CLAIM_MAX_RETRIES`, `ttl_claim_backoff`), which also covers a lost TTL claim:
 
