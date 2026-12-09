@@ -56,6 +56,9 @@ use crate::restore_engine::INSERT_MANY_DOCUMENTS;
 #[path = "backup_live_tests_control_chars.rs"]
 mod control_chars;
 
+#[path = "backup_live_tests_side_by_side.rs"]
+mod side_by_side;
+
 const ACCOUNT: &str = "123456789012";
 const OTHER_ACCOUNT: &str = "210987654321";
 const REGION: &str = "us-east-1";

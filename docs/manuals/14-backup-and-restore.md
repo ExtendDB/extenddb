@@ -120,7 +120,18 @@ than sorting it", naming the columns. Such a backup restores as the "unordered b
 against 9.5 s for 1M items on PostgreSQL. On MongoDB the table becomes
 `ACTIVE` at the next cycle of the backend's backfill worker after the restore's load ends, and the worker
 runs every 5 s, so a MongoDB restore takes the load's time plus up to 5 s: 3.9 to 8.9 s at 100k items over
-five runs, and at 1M items 33.8 s in one run, which another run may exceed by up to one cycle. The Cassandra rows restore a
+five runs, and at 1M items 33.8 s in one run, which another run may exceed by up to one cycle. A table with
+secondary indexes stays `CREATING` while that worker fills them from the loaded items. The worker fills at
+most two indexes at once, over every restore the server runs, so one restore's GSI and LSI fill side by
+side and two restores share the two slots. At 100k items with one GSI, and with a GSI and an LSI, the
+restore took 23.4 to 32.6 s over four runs on a 192-core host at a 1-minute load of 5 to 9, of which the
+load took 11.1 to 11.4 s by the catalog's record of its end; the rest is the worker's wait for its next
+cycle and the index fill. Each
+index being filled holds up to about 16 MiB of base documents and index rows about as large: with 2,000
+items of 350 KB and a GSI and an LSI holding every item, the server's peak resident memory during the fill
+was 493 and 594 MiB, against 535 and 543 MiB when the indexes were filled one row at a time. On a server
+limited to two CPUs, GetItem on another table answered in 4.0 and 4.2 ms at the 99th percentile during the
+fill, against 1.6 ms before it. The Cassandra rows restore a
 SQLite backup copied into the Cassandra deployment's store, since Cassandra's own backups are in-catalog. The
 vector rows' data files carry about 2.5 KB of line text per item, 9.5 times the plain rows' 265 bytes (the
 plain rows' pad is one repeated character, so their files compress far better: 90 to 176 times smaller than
