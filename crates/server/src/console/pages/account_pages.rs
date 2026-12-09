@@ -348,7 +348,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/users/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New User</a>"#
+            r#"<a href="/console/accounts/{eid}/new-user" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New User</a>"#
         );
     }
 
@@ -367,7 +367,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/groups/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Group</a>"#
+            r#"<a href="/console/accounts/{eid}/new-group" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Group</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Group Name</th></tr></thead><tbody>");
@@ -385,7 +385,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/roles/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Role</a>"#
+            r#"<a href="/console/accounts/{eid}/new-role" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Role</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Role Name</th></tr></thead><tbody>");
