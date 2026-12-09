@@ -288,9 +288,12 @@ fn params(start: usize, n: usize) -> String {
 /// An item that fails is left out of the index rather than failing the build or
 /// stalling a queue partition. It can only be an item written before the index
 /// existed, or by a writer that had not yet seen the index's attribute
-/// definitions; the service skips such items in a backfill too. A write that
+/// definitions. The service skips such items in a backfill too, except an item
+/// whose key holds U+0000: the service indexes it, and leaving it out is a
+/// difference of this backend (docs/differences-from-dynamodb.md). A write that
 /// sees the index refuses an item whose key for it holds U+0000
-/// (`key_text::refuse_nul_index_keys`).
+/// (`key_text::refuse_nul_index_keys`), also when the request does not hold the
+/// character.
 pub(crate) fn indexable(
     item: &Item,
     index_ks: &[KeySchemaElement],
