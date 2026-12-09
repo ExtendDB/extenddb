@@ -22,7 +22,7 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import configured_backend, _is_real_dynamodb, scoped_table, wait_for_gsi_items
+from conftest import configured_backend, _is_real_dynamodb, _paginate, scoped_table, wait_for_gsi_items
 
 INDEX = "gsi"
 TWO_HASH_INDEX = "two-hash"
@@ -137,25 +137,21 @@ def _values(values: dict[str, str]) -> dict:
     return {k: {"S": v} for k, v in values.items()}
 
 
-def _query(client, table: str, kce: str, values: dict[str, str], **kwargs) -> dict:
+def _request(table: str, kce: str, values: dict[str, str], **kwargs) -> dict:
     kwargs.setdefault("IndexName", INDEX)
     kwargs.setdefault("ExpressionAttributeValues", _values(values))
-    return client.query(TableName=table, KeyConditionExpression=kce, **kwargs)
+    return dict(TableName=table, KeyConditionExpression=kce, **kwargs)
+
+
+def _query(client, table: str, kce: str, values: dict[str, str], **kwargs) -> dict:
+    return client.query(**_request(table, kce, values, **kwargs))
 
 
 def _query_all(client, table: str, kce: str, values: dict[str, str], **kwargs) -> list[str]:
     """Every page of the query, as the PK of each item in result order."""
-    pks: list[str] = []
-    start = None
-    while True:
-        extra = dict(kwargs)
-        if start is not None:
-            extra["ExclusiveStartKey"] = start
-        resp = _query(client, table, kce, values, **extra)
-        pks.extend(item["PK"]["S"] for item in resp["Items"])
-        start = resp.get("LastEvaluatedKey")
-        if start is None:
-            return pks
+    pages = _paginate(client, "query", **_request(table, kce, values, **kwargs))
+    assert "LastEvaluatedKey" not in pages[-1], f"still paging after {len(pages)} pages"
+    return [item["PK"]["S"] for page in pages for item in page["Items"]]
 
 
 def _refused(client, table: str, kce: str, values: dict[str, str]) -> dict:
