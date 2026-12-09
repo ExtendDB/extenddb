@@ -7315,7 +7315,7 @@ async fn list_backups_filters_on_backup_type() {
     assert_eq!(
         msg,
         "1 validation error detected: Value 'user' at 'backupType' failed to satisfy \
-         constraint: Member must satisfy enum value set: [USER, SYSTEM, AWS_BACKUP, ALL]"
+         constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
     );
     assert!(matches!(
         list(&fake, json!({ "BackupType": 1 })).await.unwrap_err(),
