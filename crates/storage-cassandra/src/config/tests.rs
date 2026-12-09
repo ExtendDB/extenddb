@@ -400,8 +400,8 @@ fn the_tls_section_parses_with_its_defaults() {
 
 /// `ca_path`, `client_cert_path` and `client_key_path` are made absolute
 /// against the directory given (the shell's at load), `~` first, as the
-/// backup paths are, so a daemon `serve`, which changes its directory to
-/// `/`, reads the same files. An absolute or an empty path stays as it is,
+/// backup paths are, so a later change of the working directory does not
+/// change the files they name. An absolute or an empty path stays as it is,
 /// `server_name` is not a path, and the connection string carries the new
 /// paths.
 #[test]

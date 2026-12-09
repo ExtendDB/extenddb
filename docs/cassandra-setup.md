@@ -463,8 +463,8 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
   platform's root certificates, which works when the cluster's CA is installed
   there. A relative `ca_path`, `client_cert_path` or `client_key_path` is made
   absolute against the working directory when the config is read, after a
-  leading `~` expands, so `serve` reads the same file after it detaches and
-  changes its directory to `/`, and `init` writes the absolute path.
+  leading `~` expands. Every command then reads the same file, whatever its
+  working directory is later, and `init` writes the absolute path.
 - `server_name` is the name every node certificate is checked against, a DNS
   name or an IP address. Without it, each node's certificate is checked against
   the IP address the server connects to that node at: the addresses of the

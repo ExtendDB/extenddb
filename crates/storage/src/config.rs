@@ -40,9 +40,8 @@ pub fn expand_tilde(path: &str) -> String {
 
 /// `path` with a leading `~` expanded ([`expand_tilde`]), then joined to
 /// `cwd` when it is still relative. The config loader applies it to the
-/// paths of the config file while the working directory is still the
-/// shell's, because `serve` changes its working directory to `/` when it
-/// detaches.
+/// paths of the config file when it reads the file, so a later change of
+/// the working directory does not change the file a path names.
 #[must_use]
 pub fn absolute_path(path: &str, cwd: &std::path::Path) -> std::path::PathBuf {
     let expanded = std::path::PathBuf::from(expand_tilde(path));

@@ -242,8 +242,8 @@ impl CassandraBootstrapper {
                     .map_err(|e: toml::de::Error| {
                         StorageError::Internal(format!("Invalid Cassandra config: {e}"))
                     })?;
-            // As the loader does, so the section `init` writes names the
-            // files `serve` reads after it changes its directory to `/`.
+            // As the loader does, so the section `init` writes holds
+            // absolute paths, whatever directory a later command runs in.
             if let Ok(cwd) = std::env::current_dir() {
                 extenddb_storage::config::StorageConfig::make_paths_absolute(&mut config, &cwd);
             }
