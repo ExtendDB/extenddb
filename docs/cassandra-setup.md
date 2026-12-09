@@ -485,8 +485,29 @@ The server always checks the node certificate and the server name, and
 negotiates TLS 1.2 or 1.3. No setting turns a check off. Each key has an
 environment form, `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`
 ([Environment Variable Overrides](manuals/05-admin-guide.md#environment-variable-overrides)
-in the admin guide). `init` reads its settings from the config file only, so
-the environment forms do not reach `init`.
+in the admin guide). `init` and `destroy` read the section from the config file
+only, and refuse to start while one of these variables is set.
+
+#### Writing the file for init
+
+Without a config file, `init` connects with no TLS section, so a node that
+requires TLS refuses it. Write the file by hand and run
+`init --config <file> --overwrite`. `init` reads these keys from the file and
+refuses a flag that gives another value:
+
+- `contact_points`: required.
+- `username` and `password`: the application role that `init` creates, or
+  uses when it exists. Without them, `init` uses `extenddb` and
+  `extenddb-local-dev`.
+- `replication_factor`: without it, `init` uses 3. On a cluster with fewer
+  than three nodes, `init` then fails with `Cannot achieve consistency level
+  QUORUM` after it creates the role and the catalog keyspace, and it refuses
+  `--replication-factor 1` because the value conflicts with the file.
+- `datacenter`, when the nodes' datacenter is not `datacenter1`, and
+  `keyspace_prefix`, when it is not `extenddb`.
+- `[storage.cassandra.tls]`, with the keys above.
+
+`init` writes the other sections of the file itself.
 
 On the nodes, `client_encryption_options` in `cassandra.yaml` turns TLS on. With
 `optional: true` a node accepts both TLS and plaintext connections on its native

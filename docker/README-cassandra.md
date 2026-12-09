@@ -31,12 +31,16 @@ checks and Cassandra monitoring for that. `serve` exits if it cannot reach
 Cassandra when it starts.
 
 ExtendDB connects to Cassandra in plaintext unless `[storage.cassandra.tls]`
-is set in `extenddb.toml`, with the CA that signed the node certificates
-mounted into the container
+is set, with the CA that signed the node certificates mounted into the
+container
 ([Connection encryption](../docs/cassandra-setup.md#connection-encryption) in
 the setup guide). Without the section, the role's password and item data cross
 the network in clear text: run the ExtendDB container and the Cassandra cluster
-on a private network.
+on a private network. `serve` reads the section from `extenddb.toml` or from
+`EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>` variables. `init` reads it from
+`extenddb.toml` only, and refuses to start while one of those variables is set,
+so on a cluster that requires TLS you write the file before `init`
+([Connect over TLS](#connect-over-tls)).
 
 ## Build locally
 
@@ -139,6 +143,46 @@ volume with:
 docker run --rm -v extenddb-state:/v:ro --entrypoint cat \
   extenddb/extenddb-cassandra:X.Y.Z /v/.extenddb/tls/cert.pem > extenddb-cert.pem
 ```
+
+### Connect over TLS
+
+The `init` command above writes `extenddb.toml` with no TLS section, so it
+connects in plaintext and a node that requires TLS refuses it. To connect over
+TLS, write the file into the volume first, with the keys the setup guide lists
+in [Writing the file for init](../docs/cassandra-setup.md#writing-the-file-for-init),
+then run `init` with `--overwrite`. `init` connects with the file's section and
+writes the section into the file it generates. The application role's password
+is the file's `password`: leave `EXTENDDB_APP_PASSWORD` unset, or give it the
+same value. Mount the CA bundle into both containers:
+
+```bash
+docker run --rm -i -v extenddb-state:/v --entrypoint sh \
+  extenddb/extenddb-cassandra:X.Y.Z -c 'umask 077 && cat > /v/extenddb.toml' <<'EOF'
+[storage.cassandra]
+contact_points = ["cassandra.example.internal:9042"]
+username = "extenddb"
+password = "<the application role's password>"
+replication_factor = 3
+
+[storage.cassandra.tls]
+ca_path = "/etc/extenddb/cassandra-ca.pem"
+EOF
+
+docker run --rm \
+  -v extenddb-state:/var/lib/extenddb \
+  -v "$PWD/cassandra-ca.pem:/etc/extenddb/cassandra-ca.pem:ro" \
+  -e EXTENDDB_CASSANDRA_PASSWORD \
+  -e EXTENDDB_ADMIN_USER=admin \
+  -e EXTENDDB_ADMIN_PASSWORD \
+  extenddb/extenddb-cassandra:X.Y.Z \
+  init --backend cassandra --overwrite \
+  --config /var/lib/extenddb/extenddb.toml \
+  --cassandra-user <superuser> \
+  --bind-addr 0.0.0.0 \
+  --tls-san localhost --tls-san 127.0.0.1
+```
+
+Start the serving container as above, with the same CA mount.
 
 ### Replication factor
 

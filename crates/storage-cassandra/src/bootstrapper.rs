@@ -28,6 +28,35 @@ use guards::{HeldLease, check_datacenter, check_keyspace_prefix, check_name};
 /// The name of a keyspace prefix that comes from the config file, for errors.
 const PREFIX_IN_CONFIG: &str = "the keyspace prefix (keyspace_prefix in the config file)";
 
+/// Refuse to connect while an `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`
+/// variable is among `names`. `init` and `destroy` read
+/// `[storage.cassandra.tls]` from the config file only, while the other
+/// commands apply the variables over the file, so the admin session would
+/// connect otherwise than `serve`: in plaintext when the file has no section.
+/// A name matches in any case, as the `EXTENDDB__` loader matches it.
+fn refuse_tls_variables(
+    names: impl Iterator<Item = std::ffi::OsString>,
+    config_path: &str,
+) -> Result<(), extenddb_storage::error::StorageError> {
+    let mut set: Vec<String> = names
+        .filter_map(|name| name.into_string().ok())
+        .filter(|name| {
+            let name = name.to_ascii_uppercase();
+            name == "EXTENDDB__STORAGE__CASSANDRA__TLS"
+                || name.starts_with("EXTENDDB__STORAGE__CASSANDRA__TLS__")
+        })
+        .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    set.sort();
+    Err(extenddb_storage::error::StorageError::Internal(format!(
+        "{} set in the environment, and init and destroy read [storage.cassandra.tls] from \
+         the config file only: write the section into {config_path} and unset the variables",
+        set.join(", ")
+    )))
+}
+
 // Helper structs for parsing Cassandra rows
 #[derive(Debug, Clone, TryFromRow)]
 struct TableNameRow {
@@ -166,6 +195,8 @@ impl CassandraBootstrapper {
         cli_args: &[String],
     ) -> Result<Self, extenddb_storage::error::StorageError> {
         use extenddb_storage::error::StorageError;
+
+        refuse_tls_variables(std::env::vars_os().map(|(name, _)| name), config_path)?;
 
         // Extract Cassandra-specific CLI args
         let cassandra_contact_points = extract_arg(cli_args, "--cassandra-contact-points");
@@ -1533,5 +1564,70 @@ mod tests {
             !err.contains(FILE_PASS) && !err.contains(CLI_PASS),
             "the error carries a password: {err}"
         );
+    }
+
+    /// The config file of the child run of
+    /// `init_refuses_tls_variables_before_it_connects`.
+    const TLS_VARIABLE_CHILD_CONFIG: &str = "EXTENDDB_TEST_TLS_VARIABLE_CHILD_CONFIG";
+
+    /// The child run: `from_config` with the config file the parent wrote
+    /// and the TLS variable the parent set. Returns at once in any other run.
+    #[tokio::test]
+    async fn tls_variable_child() {
+        let Some(path) = std::env::var_os(TLS_VARIABLE_CHILD_CONFIG) else {
+            return;
+        };
+        let Err(e) = CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &[]).await
+        else {
+            panic!("connected");
+        };
+        println!("=== refused: {e}");
+    }
+
+    /// With an `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>` variable set, in
+    /// either case, `init` and `destroy` refuse before they connect to the
+    /// contact point. The config file has no TLS section, so a connection
+    /// would be in plaintext. Each run is a child process, which has the
+    /// variable in its environment.
+    #[test]
+    fn init_refuses_tls_variables_before_it_connects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local address").port();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("extenddb.toml");
+        std::fs::write(
+            &path,
+            format!("[storage.cassandra]\ncontact_points = [\"127.0.0.1:{port}\"]\n"),
+        )
+        .expect("write config");
+        for variable in [
+            "EXTENDDB__STORAGE__CASSANDRA__TLS__CA_PATH",
+            "extenddb__storage__cassandra__tls__server_name",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "bootstrapper::tests::tls_variable_child"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(TLS_VARIABLE_CHILD_CONFIG, &path)
+                .env(variable, "/etc/extenddb/cassandra-ca.pem")
+                .output()
+                .expect("child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{variable}: {output:?}");
+            let refused = format!(
+                "=== refused: Internal error: {variable} set in the environment, and init and \
+                 destroy read \
+                 [storage.cassandra.tls] from the config file only: write the section into {}",
+                path.display()
+            );
+            assert!(stdout.contains(&refused), "{variable}: {stdout}");
+            let accepted = listener.accept().map(|(_, from)| from);
+            assert!(
+                accepted
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+                "{variable}: the contact point got a connection: {accepted:?}"
+            );
+        }
     }
 }

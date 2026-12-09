@@ -100,7 +100,7 @@ Cassandra backend. Keyspaces are created with NetworkTopologyStrategy in the con
 
 ## `[storage.cassandra.tls]`
 
-TLS between the server and the Cassandra nodes. Without this section the server connects in plaintext, and the role's password and item data cross the network in clear text. The section turns TLS on, so its header stays commented here. The node certificate is always checked, against `ca_path` or the platform's root certificates. The setup guide's [Connection encryption](./cassandra-setup.md#connection-encryption) section gives the node configuration.
+TLS between the server and the Cassandra nodes. Without this section the server connects in plaintext, and the role's password and item data cross the network in clear text. The section turns TLS on, so its header stays commented here. The node certificate is always checked, against `ca_path` or the platform's root certificates. The setup guide's [Connection encryption](./cassandra-setup.md#connection-encryption) section gives the node configuration. `extenddb init` and `extenddb destroy` read the section from the file only, and refuse to start while an `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>` variable is set.
 
 | Key | Default | Description |
 |-----|---------|-------------|

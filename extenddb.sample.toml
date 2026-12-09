@@ -348,7 +348,9 @@
 # commented here. The node certificate is always checked, against `ca_path`
 # or the platform's root certificates. The setup guide's
 # [Connection encryption](./cassandra-setup.md#connection-encryption) section
-# gives the node configuration.
+# gives the node configuration. `extenddb init` and `extenddb destroy` read
+# the section from the file only, and refuse to start while an
+# `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>` variable is set.
 
 # Connect over TLS. false keeps the section and connects in plaintext.
 # enabled = true
