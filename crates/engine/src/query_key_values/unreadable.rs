@@ -287,14 +287,24 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
 /// then the placeholder, which fits all five bodies. It is a fit to those
 /// bodies, not a known rule of the service.
 fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
-    match empty_names(body)
+    let Some(key) = empty_names(body)
         .map(|(key, _)| key)
         .min_by_key(|key| (bucket(key), *key))
-    {
-        Some(key) => Err(DynamoDbError::ValidationException(format!(
-            "ExpressionAttributeNames contains invalid value: Empty attribute name for key {key}"
-        ))),
-        None => Ok(()),
+    else {
+        return Ok(());
+    };
+    // The text is the deserializer's own (`serde_helpers.rs`), read for the
+    // name as an empty string under a table name that is not the body's.
+    let one = Value::Object(Map::from_iter([
+        ("TableName".to_owned(), Value::from("table")),
+        (
+            "ExpressionAttributeNames".to_owned(),
+            Value::Object(Map::from_iter([(key.clone(), Value::from(""))])),
+        ),
+    ]));
+    match serde_json::from_value::<QueryInput>(one).map_err(crate::deserialize_error) {
+        Err(fault) => Err(fault),
+        Ok(_) => Ok(()),
     }
 }
 

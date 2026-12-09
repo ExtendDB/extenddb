@@ -362,6 +362,8 @@ NAMES = [
      + "; " + LIMIT_0_AT),
     ("null name and N bob beside an invalid Select", {"#a": None}, {":n": NB}, {"Select": "bad"},
      SELECT_MSG),
+    ("null name and a key b beside an invalid Select", {"#a": None, "b": "x"}, {},
+     {"Select": "bad"}, SELECT_MSG),
     ("null name and a duplicate SS beside an invalid Select", {"#a": None},
      {":d": {"SS": ["a", "a"]}}, {"Select": "bad"}, SELECT_MSG),
     ("null name and an empty SS beside an invalid Select", {"#a": None}, {":d": {"SS": []}},

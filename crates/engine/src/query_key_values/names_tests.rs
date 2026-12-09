@@ -433,3 +433,24 @@ fn a_null_name_beside_an_unknown_start_key_descriptor_is_left_to_the_deserialize
             .to_owned(),
     )]);
 }
+
+/// `Select` is reported ahead of the name key checks and the set checks beside a
+/// null name, as on `main` (reviewer of #1617, comment 4854581110): `{"#a":
+/// null}` with `Select: "bad"` beside `:d` `{"SS": ["a", "a"]}`, and beside a
+/// key `b`, both member orders.
+#[test]
+fn a_null_name_beside_an_invalid_select_answers_the_select_ahead_of_a_set_or_a_key() {
+    let select = one_error(SELECT_BAD);
+    let rows = [
+        (
+            r##"{"#a": null}"##,
+            json!({":d": {"SS": ["a", "a"]}, "Select": "bad"}),
+        ),
+        (r##"{"#a": null, "b": "x"}"##, json!({"Select": "bad"})),
+        (r##"{"b": "x", "#a": null}"##, json!({"Select": "bad"})),
+    ];
+    assert_answers(rows.iter().map(|(names, members)| {
+        let body = body_with(json!({":p": {"S": "x"}}), json!({}));
+        (with_names(body, names, members), select.clone())
+    }));
+}
