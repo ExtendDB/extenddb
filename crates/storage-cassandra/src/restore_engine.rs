@@ -231,6 +231,22 @@ impl CassandraEngine {
         }
     }
 
+    /// The write timestamp of a restore's rows, for the legacy copy and for
+    /// each store-backed batch: the lower of this host's clock
+    /// (`data::version::now_micros`) and the Cassandra coordinator's
+    /// (`backup_catalog::coordinator_now_millis`, to the millisecond). A
+    /// later write through the ACTIVE target takes one of the two clocks, so
+    /// it sorts above the restored rows whichever clock leads (#1529, the
+    /// module doc).
+    pub(crate) async fn restore_write_stamp(&self, account_id: &str) -> Result<i64, StorageError> {
+        let host = crate::data::version::now_micros()
+            .saturating_add(crate::test_hooks::restore_clock_lead_micros(account_id));
+        let coordinator = crate::backup_catalog::coordinator_now_millis(self)
+            .await?
+            .saturating_mul(1_000);
+        Ok(host.min(coordinator))
+    }
+
     /// Write one batch of items into the target, each item's base and index
     /// rows in its own logged batch at one write timestamp,
     /// `RESTORE_WRITE_CONCURRENCY` in flight, after confirming the claim.
@@ -244,13 +260,7 @@ impl CassandraEngine {
         indexes: &[crate::data::index::IndexMeta],
         batch: &mut Vec<Item>,
     ) -> Result<u64, StorageError> {
-        let host = crate::data::version::now_micros().saturating_add(
-            crate::test_hooks::restore_clock_lead_micros(&key.account_id),
-        );
-        let coordinator = crate::backup_catalog::coordinator_now_millis(self)
-            .await?
-            .saturating_mul(1_000);
-        let stamp = host.min(coordinator);
+        let stamp = self.restore_write_stamp(&key.account_id).await?;
         self.confirm_restore_claim(key, generation).await?;
         crate::test_hooks::after_restore_claim_check(&key.table_id).await;
         let count = u64::try_from(batch.len()).unwrap_or(u64::MAX);
