@@ -57,8 +57,9 @@ pub fn test_contact_point() -> String {
 /// create: `EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR`, else 1.
 pub fn test_replication_factor() -> u32 {
     std::env::var("EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR").map_or(1, |rf| {
-        rf.parse()
+        rf.parse::<std::num::NonZeroU32>()
             .expect("EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR is a positive integer")
+            .get()
     })
 }
 
