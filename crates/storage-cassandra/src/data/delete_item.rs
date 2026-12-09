@@ -181,14 +181,14 @@ impl ClaimedRowTimes {
 /// its batch is in flight may have sent the batch already, and a release that
 /// reached Cassandra before it would let the next writer claim the image that
 /// the batch replaces. That request keeps the claim until the claim expires.
-pub(crate) struct HeldClaim {
-    pub(crate) engine: CassandraEngine,
-    pub(crate) key_info: TableKeyInfo,
+struct HeldClaim {
+    engine: CassandraEngine,
+    key_info: TableKeyInfo,
     /// The key attributes of the item.
-    pub(crate) key: Item,
-    pub(crate) claim: Option<uuid::Uuid>,
+    key: Item,
+    claim: Option<uuid::Uuid>,
     /// This request took the claim, so a drop releases it.
-    pub(crate) taken_here: bool,
+    taken_here: bool,
 }
 
 impl HeldClaim {
@@ -196,10 +196,7 @@ impl HeldClaim {
     /// answers, so a drop during the release releases it again, which does
     /// not apply once the first release did. A drop after this releases
     /// nothing.
-    pub(crate) async fn release(&mut self) {
-        if self.claim.is_some() {
-            crate::test_hooks::before_ttl_release(&self.key_info.account_id).await;
-        }
+    async fn release(&mut self) {
         self.engine
             .release_ttl_mutation_claim(&self.key_info, &self.key, self.claim)
             .await;
@@ -359,6 +356,30 @@ impl CassandraEngine {
             );
         }
     }
+    /// Release the claim a put or update took on the item `key` names, after
+    /// its batch answered. The guard holds the claim from before the release,
+    /// so a request dropped during the release releases it in a task of its
+    /// own.
+    pub(crate) async fn release_taken_ttl_claim(
+        &self,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        claim: Option<uuid::Uuid>,
+    ) {
+        if claim.is_none() {
+            return;
+        }
+        let mut held = HeldClaim {
+            engine: self.clone(),
+            key_info: key_info.clone(),
+            key: extenddb_core::types::extract_key(key, &key_info.key_schema),
+            claim,
+            taken_here: true,
+        };
+        crate::test_hooks::before_ttl_release(&key_info.account_id).await;
+        held.release().await;
+    }
+
     /// The transaction and TTL paths both need to drive a delete with an
     /// explicitly permitted owner and an expected image, so this carries more
     /// parameters than the lint allows.

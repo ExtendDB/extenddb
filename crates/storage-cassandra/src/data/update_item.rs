@@ -12,7 +12,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{parse_sk, pk_to_text, sk_column};
 
 use super::ddl::data_table_name;
-use super::delete_item::{HeldClaim, ttl_claim_backoff, ttl_claim_window_ms};
+use super::delete_item::{ttl_claim_backoff, ttl_claim_window_ms};
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
 use crate::cassandra_util::{Stmt, batch};
@@ -264,16 +264,7 @@ impl CassandraEngine {
             // The batch leaves the claim in place (`occ_write`), so the request
             // releases it through Paxos before it answers, whether the write
             // landed or not.
-            if ttl_claim.is_some() {
-                let mut held = HeldClaim {
-                    engine: self.clone(),
-                    key_info: key_info.clone(),
-                    key: key.clone(),
-                    claim: ttl_claim,
-                    taken_here: true,
-                };
-                held.release().await;
-            }
+            self.release_taken_ttl_claim(key_info, key, ttl_claim).await;
             let applied = write_result?;
 
             if applied {

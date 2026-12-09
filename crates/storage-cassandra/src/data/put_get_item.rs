@@ -12,7 +12,6 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info};
 
 use super::ddl::data_table_name;
-use super::delete_item::HeldClaim;
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
 use crate::cassandra_util::{Stmt, batch};
@@ -360,16 +359,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if ttl_claim.is_some() {
-                let mut held = HeldClaim {
-                    engine: self.clone(),
-                    key_info: key_info.clone(),
-                    key: extenddb_core::types::extract_key(&item, &key_info.key_schema),
-                    claim: ttl_claim,
-                    taken_here: true,
-                };
-                held.release().await;
-            }
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {
@@ -477,16 +468,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if ttl_claim.is_some() {
-                let mut held = HeldClaim {
-                    engine: self.clone(),
-                    key_info: key_info.clone(),
-                    key: extenddb_core::types::extract_key(&item, &key_info.key_schema),
-                    claim: ttl_claim,
-                    taken_here: true,
-                };
-                held.release().await;
-            }
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {
