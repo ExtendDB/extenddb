@@ -20,13 +20,15 @@ use extenddb_config as config;
 
 /// Maximum time to wait for the process to exit after SIGTERM: the sum of
 /// the server's shutdown bounds, in the order it runs them (the listener's
-/// drain of active connections, the backup jobs' failure paths, the
+/// drain of active connections, the requests still running after it, the
+/// backup jobs' failure paths, the
 /// registration supervisor's return with the background workers' stop and
 /// the serving registration's release, the runtime's blocking threads), so
 /// `stop` does not give up on a server that is still inside one of them.
 #[cfg(unix)]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
     extenddb_server::CONNECTION_DRAIN_TIMEOUT.as_secs()
+        + extenddb_server::REQUEST_DRAIN_TIMEOUT.as_secs()
         + extenddb_server::JOB_DRAIN_TIMEOUT.as_secs()
         + extenddb_server::WORKER_STOP_TIMEOUT.as_secs()
         + crate::RUNTIME_SHUTDOWN_TIMEOUT.as_secs(),
@@ -143,11 +145,13 @@ pub fn run(args: &StopArgs) {
         if Instant::now() >= deadline {
             eprintln!(
                 "extenddb (pid {pid}) did not exit within {}s after SIGTERM (the server \
-                 drains connections for up to {}s, waits up to {}s for its backup jobs to end, \
-                 then up to {}s to stop its background workers and release its serving \
-                 registration, and {}s for its runtime)",
+                 drains connections for up to {}s, waits up to {}s for the requests still \
+                 running, up to {}s for its backup jobs to end, then up to {}s to stop its \
+                 background workers and release its serving registration, and {}s for its \
+                 runtime)",
                 SHUTDOWN_TIMEOUT.as_secs(),
                 extenddb_server::CONNECTION_DRAIN_TIMEOUT.as_secs(),
+                extenddb_server::REQUEST_DRAIN_TIMEOUT.as_secs(),
                 extenddb_server::JOB_DRAIN_TIMEOUT.as_secs(),
                 extenddb_server::WORKER_STOP_TIMEOUT.as_secs(),
                 crate::RUNTIME_SHUTDOWN_TIMEOUT.as_secs(),
@@ -164,8 +168,8 @@ mod tests {
     use std::time::Duration;
 
     /// `stop` waits at least as long as the server's shutdown can take with
-    /// a backup job in its failure path: 5 s of connection drain, 30 s of
-    /// job drain, 36 s after it (10 s for the supervisor's return, 16 s for
+    /// a backup job in its failure path: 5 s of connection drain, 30 s for
+    /// the requests still running, 30 s of job drain, 36 s after it (10 s for the supervisor's return, 16 s for
     /// the workers' stop: 5 s of drain, 1 s of abort and 10 s behind a
     /// supervisor still stopping them, and 10 s for the registration's
     /// release) and 5 s for the runtime.
@@ -175,10 +179,11 @@ mod tests {
             extenddb_server::WORKER_STOP_TIMEOUT,
             Duration::from_secs(36)
         );
-        assert_eq!(SHUTDOWN_TIMEOUT, Duration::from_secs(76));
+        assert_eq!(SHUTDOWN_TIMEOUT, Duration::from_secs(106));
         assert!(
             SHUTDOWN_TIMEOUT
-                >= extenddb_server::JOB_DRAIN_TIMEOUT
+                >= extenddb_server::REQUEST_DRAIN_TIMEOUT
+                    + extenddb_server::JOB_DRAIN_TIMEOUT
                     + extenddb_server::WORKER_STOP_TIMEOUT
                     + crate::RUNTIME_SHUTDOWN_TIMEOUT
                     + extenddb_server::CONNECTION_DRAIN_TIMEOUT
