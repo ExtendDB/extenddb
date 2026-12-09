@@ -279,6 +279,10 @@ fn names_and_values_resolve_before_any_rule() {
                 p("Attribute name is a reserved keyword; reserved keyword: year"),
             ),
             (
+                "size = :s",
+                p("Attribute name is a reserved keyword; reserved keyword: size"),
+            ),
+            (
                 "YEAR = :s",
                 p("Attribute name is a reserved keyword; reserved keyword: YEAR"),
             ),
