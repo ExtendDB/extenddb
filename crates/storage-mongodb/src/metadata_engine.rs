@@ -679,14 +679,20 @@ mod tests {
     fn a_disable_matches_only_the_attribute_it_read() {
         let disable = ttl_update_filter("123456789012", "t", false, "ttl");
         assert_eq!(disable.get_str("ttl_attribute"), Ok("ttl"));
-        assert_eq!(disable.get_str("table_status"), Ok("ACTIVE"));
+        assert_eq!(
+            disable.get_document("table_status"),
+            Ok(&doc! { "$in": ["ACTIVE", "DELETING"] })
+        );
     }
 
     #[test]
     fn an_enable_has_no_condition_on_the_attribute() {
         let enable = ttl_update_filter("123456789012", "t", true, "ttl");
         assert!(!enable.contains_key("ttl_attribute"), "{enable}");
-        assert_eq!(enable.get_str("table_status"), Ok("ACTIVE"));
+        assert_eq!(
+            enable.get_document("table_status"),
+            Ok(&doc! { "$in": ["ACTIVE", "DELETING"] })
+        );
     }
 
     #[test]
