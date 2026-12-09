@@ -20,7 +20,10 @@
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
 //! [`check_batch_counts`] and
 //! [`check_transact_count`], so they apply the checks in one order and return
-//! the same text.
+//! the same text, with one exception. A `BatchGetItem` refusal that names two
+//! or more tables names them in the order its caller lists them. The server
+//! lists the keys of the raw JSON object, and the handler the keys of a
+//! `HashMap`, so the two paths can name the same tables in another order.
 
 use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
@@ -96,13 +99,35 @@ pub(crate) fn check_transact_count(count: usize, member: &str) -> Result<(), Dyn
     Ok(())
 }
 
-/// The write-request list of one `BatchWriteItem` table in a validation
-/// message, with each request printed as its type name. The service prints
-/// each request with its fields, or as object hashes on some sends (measured
-/// 2026-11-25 and 2026-12-02), so the count of requests matches and the text
-/// of each does not.
-fn write_requests_repr(count: usize) -> String {
-    vec!["WriteRequest"; count].join(", ")
+/// The request map of a `BatchWriteItem` as a validation message quotes it:
+/// each table in name order, with each request printed as its type name. The
+/// service quotes every table in an order of its own and prints each request
+/// with its fields, or as object hashes on some sends (measured 2026-11-25
+/// and 2026-12-02), so the tables and the count of requests match and the
+/// text of each request does not.
+fn quoted_map(tables: &[(&str, Option<usize>)]) -> String {
+    let mut tables = tables.to_vec();
+    tables.sort_unstable_by_key(|&(table_name, _)| table_name);
+    let map = tables
+        .iter()
+        .map(|(t, n)| format!("{t}=[{}]", vec!["WriteRequest"; n.unwrap_or(0)].join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{{map}}}")
+}
+
+/// The constraint of a `BatchWriteItem` table with no request or more than
+/// 25, in the service's text (measured 2026-10-21 and 2026-12-02).
+const MAP_VALUE: &str = "Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]";
+
+/// The refusal of a `BatchWriteItem` whose `tables` fail `constraint`, in the
+/// one clause at `requestItems` that the service gives, which quotes the whole
+/// request map (measured 2026-11-25 and 2026-12-02).
+fn quoted_refusal(tables: &[(&str, Option<usize>)], constraint: &str) -> DynamoDbError {
+    validation_refusal(vec![format!(
+        "Value '{}' at 'requestItems' failed to satisfy constraint: {constraint}",
+        quoted_map(tables)
+    )])
 }
 
 /// Check the table and item counts of a `BatchGetItem` or `BatchWriteItem`.
@@ -111,8 +136,8 @@ fn write_requests_repr(count: usize) -> String {
 /// (`BatchGetItem`) or write-request count (`BatchWriteItem`), or `None` when
 /// the entry is not the expected shape; the handler's deserialization rejects
 /// such an entry, so it counts towards the number of tables only. The checks
-/// run in this order: an empty `RequestItems`, too many tables, too many items
-/// in one table, too many items in total, a table with no items.
+/// run in this order: an empty `RequestItems`, too many tables, tables with
+/// too many items or none, too many items in total.
 ///
 /// # Errors
 ///
@@ -136,27 +161,48 @@ pub(crate) fn check_batch_counts(
         }));
     }
 
+    let too_many = format!("Member must have length less than or equal to {limit}");
     if tables.len() > limit {
-        return Err(DynamoDbError::ValidationException(if get {
-            "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length less than or equal to 100".to_owned()
+        return Err(if get {
+            validation_refusal(vec![format!(
+                "Value at 'RequestItems' failed to satisfy constraint: {too_many}"
+            )])
         } else {
-            let map = tables
-                .iter()
-                .map(|(t, n)| format!("{t}=[{}]", write_requests_repr(n.unwrap_or(0))))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "1 validation error detected: Value '{{{map}}}' at 'requestItems' failed to satisfy constraint: Member must have length less than or equal to 25"
-            )
-        }));
+            quoted_refusal(tables, &too_many)
+        });
     }
 
-    for &(table_name, count) in tables {
-        if let Some(count) = count
-            && count > limit
-        {
-            return Err(per_table_count_error(get, table_name, count));
+    // The service names each `BatchGetItem` table with too many keys or none,
+    // before it counts the total, and counts only the tables it names. It
+    // listed them in a different order from one send to the next (measured
+    // 2026-11-20). It refuses such `BatchWriteItem` tables in one clause.
+    let outside = |count: Option<usize>| count.filter(|&n| n == 0 || n > limit);
+    if get {
+        let failed: Vec<String> = tables
+            .iter()
+            .filter_map(|&(t, count)| {
+                let bound = if outside(count)? == 0 {
+                    AT_LEAST_ONE
+                } else {
+                    &too_many
+                };
+                Some(format!(
+                    "Value at 'RequestItems.{t}.member.Keys' failed to satisfy constraint: {bound}"
+                ))
+            })
+            .collect();
+        if !failed.is_empty() {
+            return Err(validation_refusal(failed));
         }
+    } else if tables.iter().any(|&(_, count)| outside(count).is_some()) {
+        // The clause quotes the lists only. The handler refuses an entry that
+        // is not a list when it reads the request.
+        let lists: Vec<_> = tables
+            .iter()
+            .copied()
+            .filter(|(_, n)| n.is_some())
+            .collect();
+        return Err(quoted_refusal(&lists, MAP_VALUE));
     }
 
     let total: usize = tables.iter().filter_map(|(_, n)| *n).sum();
@@ -165,37 +211,7 @@ pub(crate) fn check_batch_counts(
             "Too many items requested for the {operation} call"
         )));
     }
-
-    for &(table_name, count) in tables {
-        if count == Some(0) {
-            return Err(per_table_count_error(get, table_name, 0));
-        }
-    }
     Ok(())
-}
-
-/// One table's key or write-request count is 0 or above the limit. The service
-/// returns one message for both bounds of a `BatchWriteItem` table and one
-/// message per bound for a `BatchGetItem` table (measured 2026-10-21).
-fn per_table_count_error(get: bool, table_name: &str, count: usize) -> DynamoDbError {
-    let clause = if get {
-        let bound = if count == 0 {
-            "greater than or equal to 1"
-        } else {
-            "less than or equal to 100"
-        };
-        format!(
-            "Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
-        )
-    } else {
-        format!(
-            "Value '{{{table_name}=[{}]}}' at 'requestItems' failed to satisfy constraint: \
-             Map value must satisfy constraint: [Member must have length less than or equal to 25, \
-             Member must have length greater than or equal to 1]",
-            write_requests_repr(count)
-        )
-    };
-    validation_refusal(vec![clause])
 }
 
 /// Refuse a batch or transaction request whose counts fall outside the
@@ -332,23 +348,9 @@ mod tests {
         assert_eq!(
             message(check_request_item_counts(
                 "BatchGetItem",
-                &bgi(&[("a", 101)])
-            )),
-            "1 validation error detected: Value at 'RequestItems.a.member.Keys' failed to satisfy constraint: Member must have length less than or equal to 100"
-        );
-        assert_eq!(
-            message(check_request_item_counts(
-                "BatchGetItem",
                 &bgi(&[("a", 60), ("b", 41)])
             )),
             "Too many items requested for the BatchGetItem call"
-        );
-        assert_eq!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &bgi(&[("a", 1), ("b", 0)])
-            )),
-            "1 validation error detected: Value at 'RequestItems.b.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1"
         );
     }
 
@@ -359,19 +361,6 @@ mod tests {
             message(check_request_item_counts("BatchWriteItem", &bwi(&[]))),
             "The requestItems parameter is required for BatchWriteItem"
         );
-        let many = names(26);
-        let tables: Vec<(&str, usize)> = many.iter().map(|t| (t.as_str(), 1)).collect();
-        let m = message(check_request_item_counts("BatchWriteItem", &bwi(&tables)));
-        assert!(m.starts_with("1 validation error detected: Value '{t000=[WriteRequest], "));
-        assert!(m.ends_with(
-            "}' at 'requestItems' failed to satisfy constraint: Member must have length less than or equal to 25"
-        ));
-        let m = message(check_request_item_counts(
-            "BatchWriteItem",
-            &bwi(&[("a", 26)]),
-        ));
-        assert!(m.starts_with("1 validation error detected: Value '{a=[WriteRequest, "));
-        assert!(m.ends_with("Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]"));
         assert_eq!(
             message(check_request_item_counts(
                 "BatchWriteItem",
@@ -379,12 +368,92 @@ mod tests {
             )),
             "Too many items requested for the BatchWriteItem call"
         );
-        assert_eq!(
-            message(check_request_item_counts(
+    }
+
+    #[test]
+    fn batch_count_refusals_name_each_path() {
+        // The service's answers to these requests: BatchGetItem measured
+        // 2026-11-20, and 2026-10-21 for the last two; BatchWriteItem, which
+        // quotes the request map in one clause, 2026-11-25 and 2026-12-02.
+        const LE25: &str = "Member must have length less than or equal to 25";
+        const LE100: &str = "less than or equal to 100";
+        const GE1: &str = "greater than or equal to 1";
+        let g = |t: &str, bound: &str| {
+            format!(
+                "Value at 'RequestItems.{t}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
+            )
+        };
+        let one = |c: String| format!("1 validation error detected: {c}");
+        let two = |a: String, b: String| format!("2 validation errors detected: {a}; {b}");
+        let quoted = |tables: &[(&str, usize)], constraint: &str| {
+            let map: Vec<String> = tables
+                .iter()
+                .map(|(t, n)| format!("{t}=[{}]", vec!["WriteRequest"; *n].join(", ")))
+                .collect();
+            one(format!(
+                "Value '{{{}}}' at 'requestItems' failed to satisfy constraint: {constraint}",
+                map.join(", ")
+            ))
+        };
+        let many = names(26);
+        let first = |n: usize, count: usize| -> Vec<(&str, usize)> {
+            many[..n].iter().map(|t| (t.as_str(), count)).collect()
+        };
+        let ten = |clause: &dyn Fn(&str) -> String| {
+            let clauses: Vec<String> = many[..10].iter().map(|t| clause(t)).collect();
+            format!("10 validation errors detected: {}", clauses.join("; "))
+        };
+        let bw = |tables: &[(&str, usize)], constraint: &str| {
+            ("BatchWriteItem", bwi(tables), quoted(tables, constraint))
+        };
+        let bg = "BatchGetItem";
+        let cases = [
+            bw(&[("t.2", 26)], MAP_VALUE),
+            bw(&[("a", 26), ("b", 26)], MAP_VALUE),
+            bw(&[("a", 1), ("b", 26)], MAP_VALUE),
+            bw(&first(11, 26), MAP_VALUE),
+            bw(&first(26, 1), LE25),
+            bw(&[("a", 1), ("b", 0)], MAP_VALUE),
+            bw(&[("a", 26), ("b", 0)], MAP_VALUE),
+            bw(&[("a", 20), ("b", 10), ("c", 0)], MAP_VALUE),
+            bw(&first(11, 0), MAP_VALUE),
+            (
                 "BatchWriteItem",
-                &bwi(&[("a", 1), ("b", 0)])
+                json!({"RequestItems": {"a": [], "b": {"x": 1}}}),
+                quoted(&[("a", 0)], MAP_VALUE),
+            ),
+            (
+                bg,
+                bgi(&[("a", 101), ("b", 101)]),
+                two(g("a", LE100), g("b", LE100)),
+            ),
+            (bg, bgi(&first(11, 101)), ten(&|t| g(t, LE100))),
+            (
+                bg,
+                bgi(&[("a", 101), ("b", 0)]),
+                two(g("a", LE100), g("b", GE1)),
+            ),
+            (bg, bgi(&[("a", 60), ("b", 41), ("c", 0)]), one(g("c", GE1))),
+            (bg, bgi(&[("a", 101)]), one(g("a", LE100))),
+            (bg, bgi(&[("a", 1), ("b", 0)]), one(g("b", GE1))),
+        ];
+        let failed: Vec<String> = cases
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, (op, body, expected))| {
+                let got = message(check_request_item_counts(op, &body));
+                (got != expected).then(|| format!("row {row}: {got}"))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+        // The quoted map lists the tables in name order, whatever order they
+        // come in.
+        assert_eq!(
+            message(check_batch_counts(
+                "BatchWriteItem",
+                &[("b", Some(26)), ("a", Some(1))]
             )),
-            "1 validation error detected: Value '{b=[]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]"
+            quoted(&[("a", 1), ("b", 26)], MAP_VALUE)
         );
     }
 

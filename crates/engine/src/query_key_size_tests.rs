@@ -53,7 +53,9 @@ fn run(
         .map(|(name, value)| ((*name).to_owned(), value.clone()))
         .collect();
     let maps = ExpressionMaps::new(HashMap::new(), values);
-    let key_condition = parse_key_condition_expr(expr, &maps, &limits).expect("expression parses");
+    let key_condition = parse_key_condition_expr(expr, &maps, &limits)
+        .expect("expression parses")
+        .expect("key condition shape");
     validate_query_key_sizes(&key_condition, schema, &maps, &limits)
 }
 
