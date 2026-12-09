@@ -598,7 +598,7 @@ docker exec extenddb-cassandra cqlsh -u cassandra -p cassandra \
 | `Ident authentication failed for user "postgres"` | The same, and switch the `host` lines of `pg_hba.conf` from `ident` to `scram-sha-256` as [Initialize on PostgreSQL](#initialize-on-postgresql) shows |
 | `Database '<name>' already exists` from `init` | `./target/release/extenddb destroy --config extenddb.toml --yes`, with the same `--pg-user` as `init`, then `init` again |
 | `destroy` exits 1 after about 5 s with `database "extenddb" is being accessed by other users` | A server or another client still has a session on the database. Stop the server (`./target/release/extenddb stop --config extenddb.toml`) and close the other sessions, then run `destroy` again |
-| `UnrecognizedClientException` from the AWS CLI | The access key ID is unknown or inactive: check the ID `create-access-key` returned |
+| `UnrecognizedClientException` from the AWS CLI | The access key ID is unknown or inactive. Or the request carries a session token with a long-term key, or its date is more than 15 minutes from the server's clock. Check the ID `create-access-key` returned, remove any session token (such as `AWS_SESSION_TOKEN`) from the client's credentials, and check the client's clock |
 | `InvalidSignatureException` from the AWS CLI | The secret does not match the access key ID, or the client signs for another region than the server's `[server] region` |
 | `AccessDeniedException` | The user's policy does not allow the operation |
 | `ResourceNotFoundException` right after `create-table` | The table is still `CREATING`; `aws dynamodb wait table-exists --table-name <name>` |

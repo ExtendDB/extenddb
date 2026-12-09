@@ -9,8 +9,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token, UpdateAction,
     check_expression_size, check_expression_size_with, parse_condition_with_depth_limit,
-    parse_key_condition, parse_projection, parse_update_from, parse_update_sections, tokenize_for,
-    tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
+    parse_key_condition_with_maps, parse_projection, parse_update_from, parse_update_sections,
+    tokenize_for, tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
     validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
@@ -342,6 +342,11 @@ pub fn parse_projection_expr(
 /// `KeyConditionExpression`, then reject a `#name` or `:value` the request
 /// does not define.
 ///
+/// `maps` holds the request's `ExpressionAttributeNames` and
+/// `ExpressionAttributeValues`. The parse reads them to refuse an undefined
+/// reference, a `begins_with` operand of the wrong type and a second
+/// condition on one key attribute.
+///
 /// Errors carry the `KeyConditionExpression` prefix, matching Amazon
 /// `DynamoDB`. The references are checked once the whole expression parses,
 /// in the order they stand in the text, names and values alike (measured
@@ -352,15 +357,17 @@ pub fn parse_projection_expr(
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError::ValidationException` for over-size, syntax,
-/// reserved-word, or undefined-reference errors.
+/// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
+/// reserved-word errors, and for the faults above. A fault in the key
+/// condition's shape is the `Err` inside `Ok`, as
+/// [`parse_key_condition_with_maps`] returns it.
 pub fn parse_key_condition_expr(
     expr: &str,
     maps: &ExpressionMaps,
     limits: &LimitsConfig,
-) -> Result<KeyCondition, DynamoDbError> {
+) -> Result<Result<KeyCondition, DynamoDbError>, DynamoDbError> {
     check_expression_size(expr, ExpressionKind::KeyCondition, limits)?;
-    let (tokens, parsed) = tokenize_for(
+    tokenize_for(
         expr,
         limits.max_expression_tokens,
         ExpressionKind::KeyCondition,
@@ -369,33 +376,9 @@ pub fn parse_key_condition_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        let parsed = parse_key_condition(&tokens)?;
-        Ok((tokens, parsed))
+        parse_key_condition_with_maps(&tokens, maps)
     })
-    .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))?;
-    check_key_condition_refs(&tokens, maps)?;
-    Ok(parsed)
-}
-
-/// The first `#name` or `:value` token, in text order, that `maps` does not
-/// define.
-fn check_key_condition_refs(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), DynamoDbError> {
-    for token in tokens {
-        match token {
-            Token::NameRef(name) if !maps.names.contains_key(name) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid KeyConditionExpression: An expression attribute name used in the document path is not defined; attribute name: #{name}"
-                )));
-            }
-            Token::Placeholder(value) if !maps.values.contains_key(value) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid KeyConditionExpression: An expression attribute value used in expression is not defined; attribute value: :{value}"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))
 }
 
 /// Prefix an expression error with the expression type, matching `DynamoDB`'s format.
@@ -571,6 +554,39 @@ mod tests {
                 if msg.contains("Expression size has exceeded the maximum allowed size")),
             "got {err:?}"
         );
+    }
+
+    /// `parse_key_condition_expr` reads the request's `ExpressionAttributeNames`
+    /// and `ExpressionAttributeValues`, keyed with `#` and `:` as a request
+    /// carries them: a duplicate written through `#p` and an undefined `#u`
+    /// each answer the service's message. The core tests cover the other
+    /// rows.
+    #[test]
+    fn key_condition_parse_reads_the_request_maps() {
+        let names: HashMap<String, String> = [("#p".to_owned(), "pk".to_owned())].into();
+        let values: HashMap<String, AttributeValue> = [":a", ":b", ":c"]
+            .into_iter()
+            .map(|k| (k.to_owned(), AttributeValue::S("v".to_owned())))
+            .collect();
+        let maps = build_expression_maps(Some(&names), Some(&values));
+        for (expr, want) in [
+            (
+                "#p = :a AND pk = :b",
+                "Invalid KeyConditionExpression: KeyConditionExpressions must only contain \
+                 one condition per key",
+            ),
+            (
+                "pk = :a AND pk = :b AND #u = :c",
+                "Invalid KeyConditionExpression: An expression attribute name used in the \
+                 document path is not defined; attribute name: #u",
+            ),
+        ] {
+            let got = parse_key_condition_expr(expr, &maps, &LimitsConfig::default());
+            assert!(
+                matches!(&got, Err(DynamoDbError::ValidationException(msg)) if msg == want),
+                "expr {expr}: got {got:?}"
+            );
+        }
     }
 
     /// Size and token limits raised so only the depth limit refuses the
