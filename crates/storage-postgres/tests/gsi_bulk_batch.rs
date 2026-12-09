@@ -229,7 +229,12 @@ async fn seeded_table(s: &Scratch, table: &str, seed: u64) -> (TableKeyInfo, Str
     (key_info, tid)
 }
 
-/// Add GSI `gsi1` on `g1` (S), keys only.
+/// Add GSI `gsi1` on `g1` (S), keys only, and wait for the backfill to finish.
+///
+/// Since issue #654 `UpdateTable` returns while the index is still `CREATING`
+/// and the backfill runs in a detached task. This helper waits for `ACTIVE`,
+/// where the old in-request build left the index before `UpdateTable`
+/// returned. So the join points in these tests keep their original timing.
 async fn add_gsi(s: &Scratch, table: &str) -> Result<(), StorageError> {
     let input: UpdateTableInput = serde_json::from_value(serde_json::json!({
         "TableName": table,
@@ -241,7 +246,22 @@ async fn add_gsi(s: &Scratch, table: &str) -> Result<(), StorageError> {
         }}],
     }))
     .expect("build the UpdateTable input");
-    s.engine.update_table(ACCOUNT, input).await.map(|_| ())
+    s.engine.update_table(ACCOUNT, input).await?;
+    for _ in 0..600 {
+        let status: String = sqlx::query_scalar(
+            "SELECT i.index_status FROM tables t JOIN indexes i ON i.table_id = t.table_id \
+             WHERE t.table_name = $1 AND i.index_name = 'gsi1'",
+        )
+        .bind(table)
+        .fetch_one(&s.db)
+        .await
+        .expect("read the index status");
+        if status == "ACTIVE" {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the detached GSI backfill did not reach ACTIVE");
 }
 
 fn item(pk: &str, g1: Option<AttributeValue>) -> Item {
