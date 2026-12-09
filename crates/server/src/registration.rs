@@ -43,7 +43,6 @@ use std::time::{Duration, Instant};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use extenddb_core::error::DynamoDbError;
 use extenddb_storage::CancellationToken;
 use extenddb_storage::hooks::{Reregistration, ServingRegistrar};
 
@@ -141,11 +140,7 @@ pub(crate) async fn refuse_while_unregistered(
     next: Next,
 ) -> Response {
     if admission.refusing() {
-        let request_id = uuid::Uuid::new_v4().to_string();
-        return crate::response::error_response(
-            &DynamoDbError::ServiceUnavailable(REFUSED.to_owned()),
-            &request_id,
-        );
+        return crate::run_to_completion::unavailable(REFUSED);
     }
     next.run(request).await
 }

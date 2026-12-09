@@ -98,7 +98,7 @@ pub(crate) async fn run_to_completion(
 }
 
 /// The `ServiceUnavailable` answer of a request that did not run.
-fn unavailable(message: &str) -> Response {
+pub(crate) fn unavailable(message: &str) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
     crate::response::error_response(
         &DynamoDbError::ServiceUnavailable(message.to_owned()),
