@@ -20,6 +20,7 @@ from lifecycle_helpers import (
     PG_ADMIN_PASS,
     PG_ADMIN_USER,
     PG_CONN,
+    PG_USER,
     _drop_database,
     _fail_if_no_binary,
     _fail_if_no_pg,
@@ -286,10 +287,13 @@ class TestCliLifecycle:
         result = _run_extenddb("serve", config=cli_env["config_path"], check=False)
         assert result.returncode != 0
 
-    def test_serve_fails_when_the_daemon_cannot_reach_its_catalog(self, cli_env):
-        """serve exits 1 when the daemon exits before it answers /health: here its
-        catalog connection gets no answer, later than the 3 s serve used to watch."""
-        import socket
+    def test_serve_fails_when_the_daemon_reaches_the_catalog_connection_limit(self, cli_env):
+        """serve exits 1 when the daemon exits before it answers /health, later than
+        the 3 s serve used to watch. Here the catalog database admits one session.
+        The catalog check of serve before the fork opens one at a time and passes.
+        The daemon holds its registration on one, and its next session waits for a
+        free one until its connect timeout of 10 s."""
+        import psycopg2
 
         _run_extenddb(
             "init", *_init_args(cli_env),
@@ -297,15 +301,21 @@ class TestCliLifecycle:
             env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
         )
         _patch_config_port(cli_env["config_path"], cli_env["port"])
-        # A listener that never accepts: connections wait in its backlog.
-        with socket.create_server(("127.0.0.1", 0)) as silent:
-            catalog = f"postgresql://u:p@127.0.0.1:{silent.getsockname()[1]}/{cli_env['db_name']}"
+        admin = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+        admin.autocommit = True
+        limit = 'ALTER DATABASE "{}" CONNECTION LIMIT {}'.format
+        try:
+            cur = admin.cursor()
+            cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = %s", (PG_USER,))
+            if cur.fetchone() == (True,):
+                pytest.skip("PostgreSQL applies no connection limit to a superuser")
+            cur.execute(limit(cli_env["db_name"], 1))
             started = time.monotonic()
-            result = _run_extenddb(
-                "serve", config=cli_env["config_path"], check=False, timeout=180,
-                env_override={"EXTENDDB__STORAGE__POSTGRES__CONNECTION_STRING": catalog},
-            )
+            result = _run_extenddb("serve", config=cli_env["config_path"], check=False, timeout=180)
             took = time.monotonic() - started
+        finally:
+            admin.cursor().execute(limit(cli_env["db_name"], -1))
+            admin.close()
         assert result.returncode == 1, result.stdout + result.stderr
         assert "exited during startup" in result.stderr, result.stderr
         assert 3 < took < 60, f"the daemon failed after {took:.1f} s"
