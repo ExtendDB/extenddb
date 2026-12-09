@@ -151,8 +151,9 @@ fn null_value() -> Value {
 ///    `M` with more than one member was measured;
 /// 5. an empty name in `ExpressionAttributeNames`, or a null one, which the
 ///    service reads as an empty name (measured 2026-11-19 in either member
-///    order; see [`empty_name_fault`]). `{"#a": ""}` beside `{"X": "1"}`, `{}`, `{"N":
-///    "1", "S": "x"}`, a null or `{"S": null}` answers that value's text.
+///    order; see [`empty_name_fault`]). `{"#a": ""}` beside `{"X": "1"}`,
+///    `{}`, `{"N": "1", "S": "x"}`, a null or `{"S": null}` answers that
+///    value's text.
 ///    Beside `{"S": "a", "X": "1"}`, which has no fault of its own, it answers
 ///    the empty name text. `{"#a": "", "b": "c"}` beside `{"X": "1"}` answers
 ///    the invalid key text for `b`.
@@ -278,9 +279,10 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
 
 /// The empty name refusal, naming one placeholder. The service names the same
 /// one whatever order the members are written in (measured 2026-12-07 and
-/// 2026-12-08, each body in both orders: `{"#a": null, "#b": null}`, `{"#a": null, "#b": ""}`,
-/// `{"#a": "", "#b": null}`, `{"#z": null, "#a": null}` and `{"#b": "", "#a":
-/// null}` name `#a`, and `{"#c": null, "#b": ""}` names `#c`). Document order
+/// 2026-12-08, each body in both orders: `{"#a": null, "#b": null}`,
+/// `{"#a": null, "#b": ""}`, `{"#a": "", "#b": null}`, `{"#z": null, "#a":
+/// null}` and `{"#b": "", "#a": null}` name `#a`, and `{"#c": null, "#b":
+/// ""}` names `#c`). Document order
 /// and sorted order each fail some of these, and the MongoDB build keeps
 /// document order (`serde_json/preserve_order`). The order used here is the
 /// bucket of the Java `String.hashCode` of the placeholder in a table of 8,
