@@ -3738,10 +3738,10 @@ async fn test_backfill_cursor_is_honored() {
 
 /// `drop_ttl_index` on a table whose catalog row a DeleteTable removed, as
 /// when the delete lands between a TTL disable's metadata write and its
-/// `drop_ttl_index` call (#912). The update's condition must fail on the
-/// missing row: a lightweight transaction whose conditions all hold on a
-/// missing row applies and creates it, and the created row, with no
-/// `table_id`, is listed by ListTables and refuses a CreateTable of the name.
+/// `drop_ttl_index` call (#912). It must write no row: a lightweight
+/// transaction whose conditions all hold on a missing row applies and creates
+/// it, and the created row, with no `table_id`, is listed by ListTables and
+/// refuses a CreateTable of the name.
 #[tokio::test]
 async fn a_ttl_disable_after_a_delete_table_writes_no_catalog_row() {
     use cdrs_tokio::types::IntoRustByName;

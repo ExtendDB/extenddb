@@ -1260,33 +1260,15 @@ impl MetadataEngine for CassandraEngine {
 
     fn drop_ttl_index(
         &self,
-        account_id: &str,
-        table_name: &str,
+        _account_id: &str,
+        _table_name: &str,
         _ttl_attribute: &str,
     ) -> BoxFuture<'_, Result<(), StorageError>> {
-        let account_id = account_id.to_owned();
-        let table_name = table_name.to_owned();
-        Box::pin(async move {
-            // A condition on a null column holds on a row that does not
-            // exist, and an applied UPDATE writes the row (issue #912).
-            // `table_id != null` fails on a missing row; every catalog row
-            // has one.
-            let ready_query = format!(
-                "UPDATE {}.tables SET ttl_index_ready = false \
-                 WHERE account_id = ? AND table_name = ? \
-                 IF ttl_attribute = null AND table_id != null",
-                self.catalog_keyspace()
-            );
-            let ready_result = crate::cassandra_util::query_lwt(
-                &self.session,
-                &ready_query,
-                cdrs_tokio::query_values!(account_id.as_str(), table_name.as_str()),
-            )
-            .await
-            .map_err(|error| StorageError::Internal(format!("Disable TTL queue: {error}")))?;
-            let _ = metadata_lwt_applied(&ready_result)?;
-            Ok(())
-        })
+        // Nothing to write: the disable write of `update_ttl` already set
+        // `ttl_index_ready = false` and `ttl_cleanup_generation`, and only an
+        // enabled table can be marked ready again. The pending-cleanup pass
+        // drains the retired queue.
+        Box::pin(async { Ok(()) })
     }
 
     fn find_expired_items_indexed(
