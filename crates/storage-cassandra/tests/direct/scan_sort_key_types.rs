@@ -258,9 +258,9 @@ async fn test_scan_past_emptied_partitions_with_many_deleted_rows() {
 ///
 /// CI runs the test again on a node that times a range read out after 20 ms
 /// (`nodetool settimeout range 20`). There any read of a call can time out,
-/// so the answer of each call, and its range reads, depend on the node's
-/// speed; the test checks the answers of the hook cases, not their range
-/// reads, and that a paged Scan answers each item once.
+/// so the range reads of each call, and the answers of the calls without the
+/// hook, depend on the node's speed; the test checks the answers of the hook
+/// cases, not their range reads, and that a paged Scan answers each item once.
 #[tokio::test]
 async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     if crate::helpers::skip_without_cassandra() {
