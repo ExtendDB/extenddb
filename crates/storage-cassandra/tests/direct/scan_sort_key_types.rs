@@ -248,11 +248,17 @@ async fn test_scan_past_emptied_partitions_with_many_deleted_rows() {
 /// 128 and 44 rows. Later reads that grew back to 256 rows would take the
 /// last 172 partitions in one read, for 5 range reads.
 ///
-/// CI runs it again on a node that times a range read out after 20 ms
-/// (`nodetool settimeout range 20`). There the first read of each call
-/// times out, and each read that times out runs again with half the rows in
-/// the same way. The number of range reads then depends on the node's
-/// speed, so the test does not check it.
+/// A call in which a read timed out reads on past the items at the size
+/// that answered, until it has its Limit and one more item or a read is
+/// short. With the first read timed out by a test hook, a call with Limit
+/// 128 reads to the end and answers the 5 items with no key; with Limit 3
+/// it answers 3 items and the third one's key.
+///
+/// CI runs the test again on a node that times a range read out after 20 ms
+/// (`nodetool settimeout range 20`). There any read of a call can time out,
+/// so the answer of each call, and its range reads, depend on the node's
+/// speed; the test checks the hook cases and that a paged Scan answers each
+/// item once.
 #[tokio::test]
 async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     if crate::helpers::skip_without_cassandra() {
@@ -270,6 +276,31 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     futures::stream::iter(&gone)
         .for_each_concurrent(8, |pk| emptied_partition(&engine, &table, pk, &deleted))
         .await;
+
+    #[cfg(feature = "test-hooks")]
+    for (limit, n, key_of) in [(128, 5, None), (3, 3, Some(2))] {
+        extenddb_storage_cassandra::test_hooks::time_out_reads(
+            &crate::helpers::data_table(&engine, &table),
+            1,
+        );
+        let (items, last_key) = engine
+            .scan(&table.key_info, Some(limit), None, None, None, None)
+            .await
+            .expect("scan after a read timed out");
+        let want_key = key_of.map(|i: usize| key(&live[i], sort()));
+        assert_eq!(
+            (ids(&items), last_key),
+            (live[..n].to_vec(), want_key),
+            "limit {limit}"
+        );
+    }
+    if range_request_timeout_ms(&engine).await < 1_000 {
+        for limit in [Some(128), Some(1000)] {
+            let items = scan_all(&engine, &table, limit, None).await;
+            assert_eq!(ids(&items), live, "limit {limit:?}");
+        }
+        return;
+    }
 
     let (items, last_key) = engine
         .scan(&table.key_info, Some(128), None, None, None, None)
@@ -291,9 +322,7 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
         .expect("scan after the fifth item, Limit 1024");
     let reads = range_reads(&engine, &table).await - before;
     assert_eq!((ids(&items), last_key), (Vec::<String>::new(), None));
-    if range_request_timeout_ms(&engine).await >= 1_000 {
-        assert_eq!(reads, 6, "range reads of the call after the fifth item");
-    }
+    assert_eq!(reads, 6, "range reads of the call after the fifth item");
 
     // CreateBackup, export and the TTL work read with Limit 1,000 from the
     // start. Cassandra refuses that first read of 1,001 rows and its retry

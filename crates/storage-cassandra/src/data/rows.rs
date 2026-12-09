@@ -14,8 +14,13 @@
 //! LIMIT, if larger). Cassandra counts a tombstone for each deleted row in
 //! the partitions a read passes, so every read of a call, the first one
 //! included, that Cassandra refuses with a read failure (for example
-//! `READ_TOO_MANY_TOMBSTONES`) is tried again with half as many rows, down to
-//! one, and the later reads in the same call stay at that size.
+//! `READ_TOO_MANY_TOMBSTONES`) or that times out is tried again with half as
+//! many rows, down to one, and the later reads in the same call stay at that
+//! size. After a read of the call timed out, the scan also reads on past
+//! rows that hold items, until it has its LIMIT and one more item or a read
+//! is short. Each new call starts again at its full size, so a page that
+//! made one call per read with an item would wait out the timeout once per
+//! halving in each of those calls.
 
 use cdrs_tokio::error::Error as CdrsError;
 use cdrs_tokio::frame::message_error::ErrorType;
@@ -90,6 +95,9 @@ async fn rows_of(
     values: Vec<Value>,
     context: &'static str,
 ) -> Result<Vec<Row>, (&'static str, CdrsError)> {
+    if let Some(error) = crate::test_hooks::read_timeout(query) {
+        return Err((context, error));
+    }
     let result = session
         .run(Stmt::Read, query, QueryValues::SimpleValues(values))
         .await
@@ -155,9 +163,11 @@ pub(super) async fn scan_rows(
 /// failure, or that times out (`ReadTimeout`), runs again with half the
 /// rows, down to one; `*limit` ends as the size that was read and `*ceiling`
 /// is lowered to it, so the reads after it do not grow back past it.
+/// `*timeouts` counts the reads of the call that timed out.
 pub(super) async fn read_halving<F, Fut>(
     limit: &mut usize,
     ceiling: &mut usize,
+    timeouts: &mut usize,
     mut read: F,
 ) -> Result<Vec<Row>, StorageError>
 where
@@ -179,6 +189,7 @@ where
                     "{context}: {}, reading again with half the rows",
                     body.message
                 );
+                *timeouts += usize::from(matches!(body.ty, ErrorType::ReadTimeout(_)));
                 *limit /= 2;
                 *ceiling = *limit;
             }

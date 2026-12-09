@@ -70,6 +70,9 @@
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
 //!   attempt waits in, and how many.
+//! * a count of the reads of one data table that answer a `ReadTimeout`
+//!   without reaching Cassandra, so a test can see what a Scan does after a
+//!   read timed out on any node, however fast.
 
 use std::time::Duration;
 
@@ -174,6 +177,7 @@ mod armed {
         pub(super) update_item_lost_writes: HashMap<String, usize>,
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
+        pub(super) read_timeouts: HashMap<String, usize>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -197,6 +201,15 @@ pub fn set_heartbeat_interval(account_id: &str, interval: Duration) {
         hooks
             .heartbeat_interval
             .insert(account_id.to_owned(), interval);
+    });
+}
+
+/// Make the next `count` reads of the data table `table` (`<keyspace>.items_<id>`)
+/// answer a `ReadTimeout` without reaching Cassandra.
+#[cfg(feature = "test-hooks")]
+pub fn time_out_reads(table: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks.read_timeouts.insert(table.to_owned(), count);
     });
 }
 
@@ -854,6 +867,53 @@ pub(crate) fn heartbeat_interval(account_id: &str) -> Duration {
     }
     let _ = account_id;
     extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL
+}
+
+/// The `ReadTimeout` a read of `query` answers, if a test asked for one for a
+/// data table the query names.
+pub(crate) fn read_timeout(query: &str) -> Option<cdrs_tokio::error::Error> {
+    #[cfg(feature = "test-hooks")]
+    {
+        let table = armed::with_hooks(|hooks| {
+            let table = hooks
+                .read_timeouts
+                .keys()
+                .find(|table| query.contains(table.as_str()))?
+                .clone();
+            take_loss(&mut hooks.read_timeouts, &table).then_some(())
+        });
+        if table.is_some() {
+            return Some(read_error(0x1200));
+        }
+    }
+    let _ = query;
+    None
+}
+
+/// A server error of `code`, `ReadTimeout` (0x1200) or `ReadFailure`
+/// (0x1300), decoded from a reply body at `LOCAL_QUORUM` with no replica
+/// answering.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn read_error(code: i32) -> cdrs_tokio::error::Error {
+    use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType};
+    let body: &[u8] = if code == 0x1200 {
+        &[0, 6, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    } else {
+        &[0, 6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0]
+    };
+    let ty = ErrorType::from_cursor_with_code(
+        &mut std::io::Cursor::new(body),
+        code,
+        cdrs_tokio::frame::Version::V4,
+    )
+    .expect("a read error body");
+    cdrs_tokio::error::Error::Server {
+        body: ErrorBody {
+            message: format!("test hook: read error {code:#x}"),
+            ty,
+        },
+        addr: ([127, 0, 0, 1], 9042).into(),
+    }
 }
 
 /// The error the next heartbeat of a job of `account_id` fails with, if a
