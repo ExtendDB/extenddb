@@ -495,7 +495,7 @@ pub async fn handle_scan(
         input.exclusive_start_key.as_ref(),
         &post,
         |cursor, count| {
-            ctx.storage.scan(
+            ctx.storage.scan_rows(
                 &scan_key_info,
                 Some(count),
                 cursor,

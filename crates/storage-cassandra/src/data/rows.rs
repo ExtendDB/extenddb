@@ -16,6 +16,13 @@
 //! included, that Cassandra refuses with a read failure (for example
 //! `READ_TOO_MANY_TOMBSTONES`) is tried again with half as many rows, down to
 //! one, and the later reads in the same call stay at that size.
+//!
+//! A transaction's PREPARE plants a row for each key it writes that holds no
+//! item: the Put's item, or the bare key for an Update, a Delete and a
+//! ConditionCheck, under the transaction's marker. Until the transaction
+//! commits, or its rollback or recovery removes the row, the key holds no
+//! committed item, so the reads of base-table rows skip a planted row as
+//! they skip a row without `item_data` ([`planted_by_prepare`]).
 
 use cdrs_tokio::error::Error as CdrsError;
 use cdrs_tokio::frame::message_error::ErrorType;
@@ -24,12 +31,16 @@ use cdrs_tokio::types::IntoRustByName;
 use cdrs_tokio::types::blob::Blob;
 use cdrs_tokio::types::decimal::Decimal;
 use cdrs_tokio::types::value::Value;
-use extenddb_core::types::{Item, ScalarAttributeType};
+use extenddb_core::types::{
+    Item, KeySchemaElement, ScalarAttributeType, TableKeyInfo, extract_key,
+};
+use extenddb_storage::ReadRow;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::sk_column;
 use std::sync::Arc;
 
 use super::json_to_item;
+use super::marked_rows::{MarkedRows, RowRead};
 use crate::cassandra_util::{CassandraSession, PolicySession, Stmt};
 
 /// The most rows one read takes while a read goes on through rows that hold
@@ -51,6 +62,85 @@ pub(super) fn row_item(row: &Row, context: &str) -> Result<Option<Item>, Storage
         StorageError::Internal(format!("{context} parse item_data failed: {error}"))
     })?;
     item_data.map(json_to_item).transpose()
+}
+
+/// The columns a read of base-table rows selects, next to `item_data`, for
+/// [`planted_by_prepare`].
+pub(super) const PLANTED_COLUMNS: &str =
+    "prepared_txn_id, created_to_prepare, last_committed_txn_timestamp";
+
+/// Whether `row`, read with [`PLANTED_COLUMNS`], is a row a transaction's
+/// PREPARE planted for a key that held no item, still under its marker. A
+/// transacted commit writes `last_committed_txn_timestamp`, so a row that
+/// carries it holds a committed item: one a transaction committed before
+/// another set its marker, or one an earlier release committed without
+/// clearing `created_to_prepare` (the rule of `fetch_row_for_transaction`).
+///
+/// # Errors
+///
+/// A row read without [`PLANTED_COLUMNS`] is an error, so a read that drops
+/// them fails instead of answering a planted row as an item.
+pub(super) fn planted_by_prepare(row: &Row) -> Result<bool, StorageError> {
+    let column = |name: &str| {
+        if row.contains_column(name) {
+            Ok(())
+        } else {
+            Err(StorageError::Internal(format!(
+                "a base-table read did not select {name}"
+            )))
+        }
+    };
+    column("prepared_txn_id")?;
+    column("created_to_prepare")?;
+    column("last_committed_txn_timestamp")?;
+    let marker: Option<uuid::Uuid> = row.get_by_name("prepared_txn_id").ok().flatten();
+    let planted: Option<bool> = row.get_by_name("created_to_prepare").ok().flatten();
+    let committed: Option<i64> = row
+        .get_by_name("last_committed_txn_timestamp")
+        .ok()
+        .flatten();
+    Ok(marker.is_some() && planted == Some(true) && committed.is_none())
+}
+
+/// The rows of a Query read, up to `limit`, and the LastEvaluatedKey, with
+/// `key_schema`. The read takes one row past the limit, so rows remain when
+/// it returned more than `limit`. A base-table read (`marked`, with
+/// [`PLANTED_COLUMNS`]) answers each row as [`MarkedRows::read`] does; a key a
+/// transaction holds is a [`ReadRow::Held`] row, counted against the limit.
+pub(super) async fn query_page(
+    rows: Vec<Row>,
+    mut marked: Option<(&mut MarkedRows<'_>, &TableKeyInfo)>,
+    limit: usize,
+    key_schema: &[KeySchemaElement],
+) -> Result<(Vec<ReadRow>, Option<Item>), StorageError> {
+    let rows_read = rows.len();
+    let mut page = Vec::with_capacity(rows_read.min(limit));
+    for row in rows.into_iter().take(limit) {
+        let item_data: String =
+            crate::cassandra_util::get_column(&row, "item_data", "query parse")?;
+        page.push(match marked.as_mut() {
+            None => ReadRow::Item(json_to_item(item_data)?),
+            Some((marked, key_info)) => match marked.read(key_info, &row).await? {
+                RowRead::Item(item) => ReadRow::Item(item),
+                RowRead::Held(key) => ReadRow::Held(key),
+                RowRead::Empty => continue,
+            },
+        });
+    }
+    let last_key = (rows_read > limit)
+        .then(|| {
+            page.last()
+                .map(|row| extract_key(read_row_item(row), key_schema))
+        })
+        .flatten();
+    Ok((page, last_key))
+}
+
+/// The item of `row`, or the key of a held row.
+pub(super) fn read_row_item(row: &ReadRow) -> &Item {
+    match row {
+        ReadRow::Item(item) | ReadRow::Held(item) => item,
+    }
 }
 
 /// The position of a base-table row, to read on after it: its partition key

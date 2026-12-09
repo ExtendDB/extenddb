@@ -448,12 +448,14 @@ pub(crate) async fn backfill_gsi(
 
     // Token-based full-table scan matching the pattern used by scan_impl.
     // First page: no lower bound. Subsequent pages: token(pk) > last_token.
+    // A row PREPARE planted is not indexed; its commit writes the index rows.
+    let planted = super::rows::PLANTED_COLUMNS;
     let first_page_query = format!(
-        "SELECT pk, item_data, version FROM {account_keyspace}.{base_table} \
+        "SELECT pk, item_data, version, {planted} FROM {account_keyspace}.{base_table} \
              LIMIT {PAGE_SIZE} ALLOW FILTERING"
     );
     let next_page_query = format!(
-        "SELECT pk, item_data, version FROM {account_keyspace}.{base_table} \
+        "SELECT pk, item_data, version, {planted} FROM {account_keyspace}.{base_table} \
              WHERE token(pk) > ? LIMIT {PAGE_SIZE} ALLOW FILTERING"
     );
 
@@ -486,6 +488,9 @@ pub(crate) async fn backfill_gsi(
         let mut batch_has_rows = false;
 
         for row in &rows {
+            if super::rows::planted_by_prepare(row)? {
+                continue;
+            }
             let item_json: String =
                 crate::cassandra_util::get_column(row, "item_data", "backfill_gsi")?;
             let item = super::json_to_item(item_json)?;

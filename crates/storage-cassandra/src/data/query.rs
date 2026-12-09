@@ -28,8 +28,9 @@ use super::query_helpers::{
     query_with_pk_pk_sk, query_with_pk_sk_pk, query_with_pk_sk_pk_sk, query_with_pk_sk_sk,
     query_with_pk_sks,
 };
+use super::resolve_expr_to_av;
+use super::rows::{PLANTED_COLUMNS, query_page};
 use super::sk_range::SkRange;
-use super::{json_to_item, resolve_expr_to_av};
 use crate::CassandraEngine;
 use crate::cassandra_util;
 
@@ -92,7 +93,7 @@ impl CassandraEngine {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
         index_name: Option<&str>,
-    ) -> Result<(Vec<Item>, Option<Item>), StorageError> {
+    ) -> extenddb_storage::ReadRowsResult {
         // Determine table to query (base or index)
         let (table_name, query_key_schema, is_lsi) = if let Some(idx_name) = index_name {
             let catalog_keyspace = self.catalog_keyspace();
@@ -146,8 +147,15 @@ impl CassandraEngine {
         // Step 3: Build query
         let account_keyspace = self.account_keyspace(&key_info.account_id);
 
+        // A base-table read also selects the columns that tell a row a
+        // transaction's PREPARE planted (`rows::planted_by_prepare`).
+        let columns = if index_name.is_none() {
+            format!("item_data, {PLANTED_COLUMNS}")
+        } else {
+            "item_data".to_owned()
+        };
         let mut query =
-            format!("SELECT item_data FROM {account_keyspace}.{table_name} WHERE pk = ?");
+            format!("SELECT {columns} FROM {account_keyspace}.{table_name} WHERE pk = ?");
 
         // Step 4: the sort key range the key condition asks for.
         let mut sk_range = match (&key_condition.sk_condition, sk_info_opt) {
@@ -636,31 +644,19 @@ impl CassandraEngine {
             }
         };
 
-        // Step 8: Parse results
-        let items: Vec<Item> = rows
-            .into_iter()
-            .map(|row| {
-                let json_str: String =
-                    cassandra_util::get_column(&row, "item_data", "query parse")?;
-                json_to_item(json_str)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        // Step 9: Enforce limit and detect pagination
+        // Steps 8 and 9: parse the rows, enforce the limit, and derive the
+        // LastEvaluatedKey (`rows::query_page`).
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         let actual_limit = limit.map_or(1_000_000_usize, |l| l.max(0) as usize);
-        let has_more = items.len() > actual_limit;
-
-        let final_items: Vec<Item> = items.into_iter().take(actual_limit).collect();
-
-        let last_key = if has_more {
-            // Build LastEvaluatedKey from the last returned item
-            final_items
-                .last()
-                .map(|item| extenddb_core::types::extract_key(item, &key_info.key_schema))
-        } else {
-            None
-        };
+        let mut marked = super::marked_rows::MarkedRows::new(self);
+        let (final_items, last_key) = query_page(
+            rows,
+            index_name.is_none().then_some((&mut marked, key_info)),
+            actual_limit,
+            &key_info.key_schema,
+        )
+        .await?;
+        let has_more = last_key.is_some();
 
         tracing::debug!(
             item_count = final_items.len(),

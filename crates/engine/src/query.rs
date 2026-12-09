@@ -390,7 +390,7 @@ pub async fn handle_query(
         input.exclusive_start_key.as_ref(),
         &post,
         |cursor, count| {
-            ctx.storage.query(
+            ctx.storage.query_rows(
                 &query_key_info,
                 &key_condition,
                 &combined_maps,
@@ -404,7 +404,11 @@ pub async fn handle_query(
     .await?;
     let mut result = page.post;
     // A page that ends at the far end of the sort key range carries no key;
-    // the start key check would refuse it.
+    // the start key check would refuse it. It then ends without a key, so the
+    // keys a transaction holds come out of ScannedCount, as on a page that
+    // ends at the end of the partition (measured 2026-12-09: `BETWEEN c01 AND
+    // c04` with Limit 2 after c02, c03 and c04 under an in-flight transaction,
+    // answered Count 0 and ScannedCount 0 with no key).
     if let Some(ref last_key) = result.last_evaluated_key
         && page_ends_at_far_end(
             last_key,
@@ -418,6 +422,7 @@ pub async fn handle_query(
         )
     {
         result.last_evaluated_key = None;
+        result.scanned_count -= page.held_keys;
     }
 
     // Capacity metering: RCU based on the pre-projection size of the evaluated items.

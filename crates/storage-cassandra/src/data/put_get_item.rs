@@ -12,6 +12,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info};
 
 use super::ddl::data_table_name;
+use super::rows::PLANTED_COLUMNS;
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
 use crate::cassandra_util::{Stmt, batch};
@@ -568,7 +569,18 @@ impl CassandraEngine {
             .unwrap_or(true);
 
         if !applied {
-            // The LWT response includes the existing row — parse item_data from it.
+            // The LWT response includes the existing row's item_data and
+            // prepared_txn_id. A row under a transaction's marker answers as
+            // the read-then-write path does: the key is held, and its item is
+            // not this request's old image.
+            let held = row.as_ref().is_some_and(|r| {
+                use cdrs_tokio::types::IntoRustByName as _;
+                let marker: Option<uuid::Uuid> = r.get_by_name("prepared_txn_id").ok().flatten();
+                marker.is_some()
+            });
+            if held {
+                return Err(super::delete_item::concurrent_owner_error(false));
+            }
             let existing = row
                 .as_ref()
                 .and_then(|r| {
@@ -700,7 +712,8 @@ impl CassandraEngine {
         item_data.map(json_to_item).transpose()
     }
 
-    /// Implementation of `DataEngine::get_item`, at `LOCAL_QUORUM`.
+    /// Implementation of `DataEngine::get_item`, at `LOCAL_QUORUM`. A row under
+    /// a transaction's marker reads as `marked_rows` says.
     pub(crate) async fn get_item_impl(
         &self,
         key_info: &TableKeyInfo,
@@ -726,7 +739,7 @@ impl CassandraEngine {
             let sk_col = sk_column(sk_type);
 
             let query = format!(
-                "SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
+                "SELECT item_data, {PLANTED_COLUMNS} FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
             );
 
             let result =
@@ -739,14 +752,23 @@ impl CassandraEngine {
             if let Some(rows) = body.into_rows()
                 && let Some(row) = rows.into_iter().next()
             {
-                let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-                return item_data.map(json_to_item).transpose();
+                return Ok(
+                    match super::marked_rows::MarkedRows::new(self)
+                        .read(key_info, &row)
+                        .await?
+                    {
+                        super::marked_rows::RowRead::Item(item) => Some(item),
+                        _ => None,
+                    },
+                );
             }
 
             Ok(None)
         } else {
             // PK-only table
-            let query = format!("SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
+            let query = format!(
+                "SELECT item_data, {PLANTED_COLUMNS} FROM {data_keyspace}.{ddb_table} WHERE pk = ?"
+            );
 
             let result = self
                 .session
@@ -765,8 +787,15 @@ impl CassandraEngine {
             if let Some(rows) = body.into_rows()
                 && let Some(row) = rows.into_iter().next()
             {
-                let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-                return item_data.map(json_to_item).transpose();
+                return Ok(
+                    match super::marked_rows::MarkedRows::new(self)
+                        .read(key_info, &row)
+                        .await?
+                    {
+                        super::marked_rows::RowRead::Item(item) => Some(item),
+                        _ => None,
+                    },
+                );
             }
 
             Ok(None)
