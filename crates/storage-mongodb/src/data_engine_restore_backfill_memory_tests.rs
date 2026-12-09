@@ -158,10 +158,12 @@ async fn live_restore_backfill_batch_of_many_small_maps_holds_about_its_encoded_
 
     // The encoded documents, the driver's reply and insert buffers, and
     // the encoded rows (each about as large), with one item's decoded forms
-    // at a time: measured at 5.1 times the encoded batch. Held decoded, the
-    // same batch peaked at 41 times.
+    // at a time: measured at 5.07 times the encoded batch, against 6.07
+    // times with a second encoded copy of the batch held and 41 times with
+    // the batch held decoded. The bound is the five and a half times the
+    // documentation gives for a full batch.
     assert!(
-        peak < 8 * encoded as isize,
+        peak * 2 < 11 * encoded as isize,
         "the batch peaked at {peak} bytes for {encoded} encoded bytes of base documents"
     );
     finish(engine).await;

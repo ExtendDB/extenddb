@@ -3411,12 +3411,14 @@ impl MongoEngine {
         let mut restore_rows = restore_backfill::RestoreRows::new(&self.data_db, &idx_coll_name);
         for (n, raw) in docs.iter().enumerate() {
             restore_backfill::pace(restore, n).await;
-            let decoded = raw
+            // A stored document that does not decode fails the batch, as a
+            // read of it fails; one that decodes but is not an item is
+            // skipped below.
+            let doc = raw
                 .to_document()
-                .map_err(|e| StorageError::Internal(e.to_string()))
-                .and_then(|doc| document_to_item(&doc).map(|item| (doc, item)));
-            let (doc, item) = match decoded {
-                Ok(pair) => pair,
+                .map_err(|e| StorageError::Internal(format!("GSI backfill: base document: {e}")))?;
+            let item = match document_to_item(&doc) {
+                Ok(item) => item,
                 Err(error) => {
                     skipped_items += 1;
                     tracing::debug!(

@@ -194,6 +194,33 @@ async fn source_table_with(engine: &MongoEngine, name: &str, items: usize) -> St
 }
 
 async fn source_table_for(engine: &MongoEngine, account: &str, name: &str, items: usize) -> String {
+    let all = Projection {
+        projection_type: ProjectionType::All,
+        non_key_attributes: None,
+    };
+    source_table_with_gsis(engine, account, name, items, vec![gsi("g1", "gpk", all)]).await
+}
+
+/// A GSI on the hash key `attribute`.
+fn gsi(index: &str, attribute: &str, projection: Projection) -> GsiInput {
+    GsiInput {
+        index_name: index.to_owned(),
+        key_schema: vec![key(attribute, KeyType::Hash)],
+        projection,
+        provisioned_throughput: None,
+        warm_throughput: None,
+    }
+}
+
+/// The source table of [`source_table_for`] with the GSIs `gsis` (on
+/// `gpk` or `lsk`) in place of its one.
+async fn source_table_with_gsis(
+    engine: &MongoEngine,
+    account: &str,
+    name: &str,
+    items: usize,
+    gsis: Vec<GsiInput>,
+) -> String {
     let input = CreateTableInput {
         table_name: name.to_owned(),
         key_schema: vec![key("pk", KeyType::Hash), key("sk", KeyType::Range)],
@@ -204,16 +231,7 @@ async fn source_table_for(engine: &MongoEngine, account: &str, name: &str, items
             attr("lsk", ScalarAttributeType::N),
         ],
         billing_mode: Some(BillingMode::PayPerRequest),
-        global_secondary_indexes: Some(vec![GsiInput {
-            index_name: "g1".to_owned(),
-            key_schema: vec![key("gpk", KeyType::Hash)],
-            projection: Projection {
-                projection_type: ProjectionType::All,
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-            warm_throughput: None,
-        }]),
+        global_secondary_indexes: Some(gsis),
         local_secondary_indexes: Some(vec![LsiInput {
             index_name: "l1".to_owned(),
             key_schema: vec![key("pk", KeyType::Hash), key("lsk", KeyType::Range)],

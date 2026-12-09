@@ -10,19 +10,16 @@
 
 use std::time::{Duration, Instant};
 
-use extenddb_core::types::{
-    AttributeValue, BillingMode, CreateTableInput, GsiInput, Item, KeyType, LsiInput, Projection,
-    ProjectionType, ScalarAttributeType, TableStatus,
-};
+use extenddb_core::types::{Projection, ProjectionType};
 use extenddb_storage::{JobPermit, LegacyBackupReader};
 use mongodb::bson::{Document, doc};
 
 use super::{
-    ACCOUNT, Fixture, assert_fully_restored_with, attr, count, index_ids, key, restore_request,
-    source_table_with, table_doc, wait_for_status,
+    ACCOUNT, Fixture, assert_fully_restored_with, count, gsi, index_ids, restore_request,
+    source_table_with, source_table_with_gsis, table_doc, wait_for_status,
 };
 use crate::MongoEngine;
-use crate::data::{data_collection_name, item_to_document};
+use crate::data::data_collection_name;
 
 const ITEMS: usize = 20_000;
 
@@ -97,63 +94,12 @@ async fn live_of_a_restores_three_indexes_at_most_two_fill_at_once() {
     fx.finish().await;
 }
 
-/// A source table with two GSIs and an LSI over every item.
+/// The parent module's source table with a second GSI, on `lsk`.
 async fn three_index_source(engine: &MongoEngine, name: &str) {
     let all = Projection {
         projection_type: ProjectionType::All,
         non_key_attributes: None,
     };
-    let gsi = |index: &str, attribute: &str| GsiInput {
-        index_name: index.to_owned(),
-        key_schema: vec![key(attribute, KeyType::Hash)],
-        projection: all.clone(),
-        provisioned_throughput: None,
-        warm_throughput: None,
-    };
-    let input = CreateTableInput {
-        table_name: name.to_owned(),
-        key_schema: vec![key("pk", KeyType::Hash), key("sk", KeyType::Range)],
-        attribute_definitions: vec![
-            attr("pk", ScalarAttributeType::S),
-            attr("sk", ScalarAttributeType::N),
-            attr("gpk", ScalarAttributeType::S),
-            attr("hpk", ScalarAttributeType::S),
-            attr("lsk", ScalarAttributeType::N),
-        ],
-        billing_mode: Some(BillingMode::PayPerRequest),
-        global_secondary_indexes: Some(vec![gsi("g1", "gpk"), gsi("g2", "hpk")]),
-        local_secondary_indexes: Some(vec![LsiInput {
-            index_name: "l1".to_owned(),
-            key_schema: vec![key("pk", KeyType::Hash), key("lsk", KeyType::Range)],
-            projection: all.clone(),
-        }]),
-        ..Default::default()
-    };
-    let desc = engine
-        .create_table_impl(ACCOUNT, input.clone(), false)
-        .await
-        .expect("create source");
-    assert_eq!(desc.table_status, TableStatus::Active);
-    let docs: Vec<Document> = (0..ITEMS)
-        .map(|i| {
-            let item: Item = [
-                ("pk".to_owned(), AttributeValue::S(format!("p{}", i % 50))),
-                ("sk".to_owned(), AttributeValue::N(i.to_string())),
-                ("gpk".to_owned(), AttributeValue::S(format!("g{}", i % 7))),
-                ("hpk".to_owned(), AttributeValue::S(format!("h{}", i % 5))),
-                ("lsk".to_owned(), AttributeValue::N((i * 3).to_string())),
-                ("payload".to_owned(), AttributeValue::S("x".repeat(200))),
-            ]
-            .into_iter()
-            .collect();
-            item_to_document(&item, &input.key_schema, &input.attribute_definitions)
-                .expect("item doc")
-        })
-        .collect();
-    engine
-        .data_db
-        .collection::<Document>(&data_collection_name(&desc.table_id))
-        .insert_many(docs)
-        .await
-        .expect("seed items");
+    let gsis = vec![gsi("g1", "gpk", all.clone()), gsi("g2", "lsk", all)];
+    source_table_with_gsis(engine, ACCOUNT, name, ITEMS, gsis).await;
 }

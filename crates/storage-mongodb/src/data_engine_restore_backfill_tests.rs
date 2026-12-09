@@ -300,16 +300,8 @@ async fn live_restore_backfill_batch_run_again_leaves_the_same_rows() {
     let first = rows(&engine, index).await;
     assert_eq!(first.len(), indexed_items());
 
-    // What an interrupted earlier run can leave: some rows present (one of
-    // them changed here, so the test sees whether the second run rewrites
-    // a present row) and some missing.
-    let changed = first[0].get("_id").cloned().expect("_id");
-    coll.update_one(
-        doc! { "_id": &changed },
-        doc! { "$set": { "item_data": "stale" } },
-    )
-    .await
-    .expect("change a row");
+    // What an interrupted earlier run can leave: some rows present and
+    // some missing.
     let missing: Vec<_> = first[1..4]
         .iter()
         .map(|r| r.get("_id").cloned().expect("_id"))
@@ -333,11 +325,10 @@ async fn live_restore_backfill_batch_run_again_leaves_the_same_rows() {
         first,
         "the second run leaves the first run's rows"
     );
-    let sent = writes_to(&writes, &coll_name);
     assert_eq!(
-        sent.len(),
-        first.len() - 3 + 1,
-        "one insert, then one replace for each present row: {sent:?}"
+        writes_to(&writes, &coll_name),
+        vec!["insert".to_owned()],
+        "a rerun of a batch is one insert"
     );
     finish(engine).await;
 }

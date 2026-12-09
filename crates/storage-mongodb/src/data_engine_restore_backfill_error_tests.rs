@@ -4,8 +4,8 @@
 //! Live MongoDB tests of a restore backfill batch whose insert meets more
 //! than duplicate keys: a write concern error, alone or with duplicates, and
 //! a duplicate beside another write error each fail the batch, so the worker
-//! keeps its cursor and runs the batch again. And the replace of a duplicate
-//! does not re-create a row that is no longer there.
+//! keeps its cursor and runs the batch again. A base document that does not
+//! decode fails the batch on the restore and the live path alike.
 //!
 //! The write concern error is the server's own: a `w` of one more than the
 //! replica set's member count applies the write and answers
@@ -14,7 +14,7 @@
 //! collection validator that refuses some rows. Same environment as the
 //! sibling `tests` module.
 
-use bson::{Bson, Document, RawDocumentBuf, doc};
+use bson::{Document, RawDocumentBuf, doc};
 use extenddb_storage::error::StorageError;
 
 use super::tests::{
@@ -99,9 +99,8 @@ async fn live_restore_backfill_write_concern_error_fails_the_batch() {
     );
 
     // A second run: every row present, so the server answers duplicates and
-    // the write concern error together. The batch fails at the insert: no
-    // replace is sent (a replace would meet the same write concern, so the
-    // error alone does not show where the batch stopped).
+    // the write concern error together; the duplicates alone would count as
+    // written.
     let index = "restore-backfill-wce-again";
     let first = restore_rows_of(&engine, index).await;
     assert_eq!(first.len(), indexed_items());
@@ -113,8 +112,7 @@ async fn live_restore_backfill_write_concern_error_fails_the_batch() {
     );
     assert_eq!(
         writes_to(&writes, &data_collection_name(index)),
-        vec!["insert".to_owned()],
-        "the batch stops at the insert's write concern error"
+        vec!["insert".to_owned()]
     );
     finish(engine).await;
 }
@@ -156,50 +154,53 @@ async fn live_restore_backfill_duplicate_beside_another_write_error_fails_the_ba
     finish(engine).await;
 }
 
+/// Write a base document whose `item_data` holds a string that is not
+/// UTF-8, which the server stores as sent and the driver cannot decode.
+async fn write_undecodable_base_document(engine: &MongoEngine) {
+    let (info, _, _) = table();
+    let mut bytes =
+        bson::to_vec(&doc! { "_id": "undecodable", "item_data": { "s": "XX" } }).expect("encode");
+    let at = bytes
+        .windows(2)
+        .position(|w| w == b"XX")
+        .expect("placeholder");
+    bytes[at] = 0xff;
+    bytes[at + 1] = 0xfe;
+    let raw = RawDocumentBuf::from_bytes(bytes).expect("framing");
+    engine
+        .data_db
+        .collection::<RawDocumentBuf>(&data_collection_name(&info.table_id))
+        .insert_one(raw)
+        .await
+        .expect("write the undecodable document");
+}
+
 #[tokio::test]
-async fn live_restore_backfill_replace_does_not_re_create_a_removed_row() {
+async fn live_backfill_batch_fails_on_a_base_document_that_does_not_decode() {
     let Some((engine, _)) = engine().await else {
         return;
     };
-    let coll = engine
-        .data_db
-        .collection::<RawDocumentBuf>("restore-backfill-replace");
-    let present = doc! { "_id": "present", "item_data": "new" };
-    let removed = doc! { "_id": "removed", "item_data": "new" };
-    engine
-        .data_db
-        .collection::<Document>("restore-backfill-replace")
-        .insert_one(doc! { "_id": "present", "item_data": "old" })
-        .await
-        .expect("seed");
-    let raw = |d: &Document| RawDocumentBuf::from_document(d).expect("raw");
-    super::replace_present(
-        &coll,
-        &[raw(&present), raw(&removed)],
-        &[Bson::from("present"), Bson::from("removed")],
-        &[0, 1],
-    )
-    .await
-    .expect("replace");
-    let stored: Vec<Document> = rows_of(&engine, "restore-backfill-replace").await;
-    assert_eq!(
-        stored,
-        vec![present],
-        "the present row is replaced and the removed one stays out"
-    );
+    let (info, idx_key_schema, projection) = table();
+    load_base(&engine, &info, false).await;
+    write_undecodable_base_document(&engine).await;
+    for (mode, index) in [
+        (GsiBackfillMode::Restore, "undecodable-restore"),
+        (GsiBackfillMode::Live, "undecodable-live"),
+    ] {
+        let context = GsiBackfillContext {
+            key_info: &info,
+            index_id: index,
+            idx_key_schema: &idx_key_schema,
+            projection: &projection,
+            mode,
+        };
+        let result = engine.backfill_gsi_batch(&context, None, BATCH).await;
+        assert!(
+            matches!(result, Err(StorageError::Internal(ref m)) if m.contains("base document")),
+            "{mode:?}: an undecodable base document fails the batch, so the index stays \
+             CREATING rather than going ACTIVE without its row: {:?}",
+            result.map(|p| (p.scanned, p.done))
+        );
+    }
     finish(engine).await;
-}
-
-async fn rows_of(engine: &MongoEngine, collection: &str) -> Vec<Document> {
-    use futures::TryStreamExt;
-    engine
-        .data_db
-        .collection::<Document>(collection)
-        .find(doc! {})
-        .sort(doc! { "_id": 1 })
-        .await
-        .expect("find")
-        .try_collect()
-        .await
-        .expect("collect")
 }
