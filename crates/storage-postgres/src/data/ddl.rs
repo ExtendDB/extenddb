@@ -30,15 +30,31 @@ use crate::catalog_json::from_catalog_json;
 /// on these columns. Their results are still ordered correctly, because the
 /// predicates carry the collation explicitly; only the index use differs.
 const TEXT_KEY: &str = "TEXT COLLATE \"C\"";
+
+/// The status the data plane classifies a `tables` row by. `abort_restore`
+/// claims a restore target under removal (the backup reconciler's, or a failed
+/// restore's own) by marking it `DELETING`. Its `table_restores` row is then
+/// `RUNNING` or `FAILED`, because a restore sets `DONE` only in the transaction
+/// that makes its target `ACTIVE`, and `abort_restore` claims only a `CREATING`
+/// target. That row is read as the `CREATING` restore target it was, which the
+/// data plane answers as not found, as the service answers a table it is still
+/// restoring. Every release's claim is read this way, whatever transition time
+/// it wrote. A row `DeleteTable` marked, a restored table's included (`DONE`),
+/// is served until it is gone.
+const DATA_PLANE_STATUS: &str = "CASE WHEN table_status = 'DELETING' AND EXISTS \
+     (SELECT 1 FROM table_restores r WHERE r.table_id = tables.table_id \
+     AND r.status <> 'DONE') THEN 'CREATING' ELSE table_status END";
 use crate::PostgresEngine;
 
-/// Row shape returned by the table-info query: (`key_schema`, `attr_defs`, status, `table_id`, `stream_spec`).
+/// Row shape returned by the table-info query: (`key_schema`, `attr_defs`,
+/// status, `table_id`, `stream_spec`, creation epoch seconds).
 type TableInfoRow = (
     serde_json::Value,
     serde_json::Value,
     String,
     String,
     Option<serde_json::Value>,
+    f64,
 );
 
 impl PostgresEngine {
@@ -374,27 +390,36 @@ impl PostgresEngine {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableKeyInfo, StorageError> {
-        let row: Option<TableInfoRow> = sqlx::query_as(
-            "SELECT key_schema, attribute_definitions, table_status, table_id, \
-             stream_specification \
+        let row: Option<TableInfoRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT key_schema, attribute_definitions, {DATA_PLANE_STATUS}, table_id, \
+             stream_specification, EXTRACT(EPOCH FROM creation_date_time)::FLOAT8 \
              FROM tables \
-             WHERE account_id = $1 AND table_name = $2",
-        )
+             WHERE account_id = $1 AND table_name = $2"
+        )))
         .bind(account_id)
         .bind(table_name)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let (ks_json, ad_json, status, table_id, stream_spec_json) =
+        let (ks_json, ad_json, status, table_id, stream_spec_json, creation_date_time) =
             row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
 
         match status.as_str() {
-            "ACTIVE" => {}
-            // A table that is still being created, or is being deleted, is not
-            // usable for data-plane operations; DynamoDB reports it as not found
-            // (not as in-use). UPDATING keeps the not-active classification.
-            "CREATING" | "DELETING" => {
+            // DynamoDB serves reads and writes on a DELETING table for the
+            // first seconds of the window, then answers
+            // ResourceNotFoundException while DescribeTable still reads
+            // DELETING (measured 2026-11-27); a write made in the window goes
+            // away with the table (measured 2026-10-25). ExtendDB serves the
+            // whole window: the data tables stay until the control plane
+            // drops them, so the data plane reads a DELETING row as found; a
+            // statement that reaches a dropped data table is answered as not
+            // found by the `DataEngine` implementation.
+            "ACTIVE" | "DELETING" => {}
+            // A table that is still being created is not usable for data-plane
+            // operations; DynamoDB reports it as not found (not as in-use).
+            // UPDATING keeps the not-active classification.
+            "CREATING" => {
                 return Err(StorageError::TableNotFound(table_name.to_owned()));
             }
             _ => return Err(StorageError::TableNotActive(table_name.to_owned())),
@@ -437,6 +462,7 @@ impl PostgresEngine {
             // new core field should break this site and force a decision about
             // whether the write path needs it, rather than silently defaulting.
             vector_indexes,
+            creation_date_time,
         };
         // Catalog metadata that cannot describe its own sort key would make the
         // keyed read paths fall back to a partition-only lookup and return the
@@ -529,9 +555,10 @@ impl PostgresEngine {
         index_name: &str,
     ) -> Result<IndexInfo, StorageError> {
         // First get the table_id and verify the table is ACTIVE
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT table_id, table_status FROM tables WHERE account_id = $1 AND table_name = $2",
-        )
+        let row: Option<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT table_id, {DATA_PLANE_STATUS} FROM tables \
+             WHERE account_id = $1 AND table_name = $2"
+        )))
         .bind(account_id)
         .bind(table_name)
         .fetch_optional(&self.pool)
@@ -542,11 +569,10 @@ impl PostgresEngine {
             row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
 
         match status.as_str() {
-            "ACTIVE" => {}
-            // A table that is still being created, or is being deleted, is not
-            // usable for data-plane operations; DynamoDB reports it as not found
-            // (not as in-use). UPDATING keeps the not-active classification.
-            "CREATING" | "DELETING" => {
+            // Same classification as `fetch_table_key_info`: a DELETING table
+            // is served until it is gone, a CREATING one is not found.
+            "ACTIVE" | "DELETING" => {}
+            "CREATING" => {
                 return Err(StorageError::TableNotFound(table_name.to_owned()));
             }
             _ => return Err(StorageError::TableNotActive(table_name.to_owned())),
@@ -566,13 +592,22 @@ impl PostgresEngine {
         index_name: &str,
     ) -> Result<IndexInfo, StorageError> {
         // A GSI still being built is not readable: its table is partial, or not
-        // there yet. The service answers a Query or Scan naming one with "The
-        // table does not have the specified index", the same as for no index at
-        // all, which is what `IndexNotFound` becomes on the wire.
-        let idx_row: Option<(String, String, serde_json::Value, serde_json::Value)> =
+        // there yet. In its backfilling phase the service refuses a Query or
+        // Scan naming one with "Cannot read from backfilling global secondary
+        // index: <name>". Measured 2026-10-30 on six index builds on four
+        // tables: DescribeTable reported `Backfilling` true 16 to 39 s after
+        // UpdateTable. On two tables the first Query and Scan sent after that,
+        // about two minutes after UpdateTable, got the backfilling text. On a
+        // third, Queries 0 and 2 s after `Backfilling` turned true still got
+        // "The table does not have the specified index", the answer before it
+        // turned true, and Queries about 45 s after it got the backfilling
+        // text. This backend has no allocation phase, so every CREATING index
+        // gets the backfilling refusal, which the engine answers with that text
+        // for a Query or Scan and as a missing index for a PartiQL statement.
+        let idx_row: Option<(String, String, String, serde_json::Value, serde_json::Value)> =
             sqlx::query_as(
-                "SELECT index_type, index_id, key_schema, projection FROM indexes \
-             WHERE table_id = $1 AND index_name = $2 AND index_status <> 'CREATING'",
+                "SELECT index_type, index_id, index_status, key_schema, projection \
+             FROM indexes WHERE table_id = $1 AND index_name = $2",
             )
             .bind(table_id)
             .bind(index_name)
@@ -580,8 +615,11 @@ impl PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let (idx_type_str, idx_id, ks_json, proj_json) =
+        let (idx_type_str, idx_id, idx_status, ks_json, proj_json) =
             idx_row.ok_or_else(|| StorageError::IndexNotFound(index_name.to_owned()))?;
+        if idx_status == "CREATING" {
+            return Err(StorageError::IndexBackfilling(index_name.to_owned()));
+        }
 
         let index_type = match idx_type_str.as_str() {
             "GSI" => IndexType::Gsi,
@@ -798,7 +836,7 @@ fn sqlstate_is(e: &sqlx::Error, codes: &[&str]) -> bool {
         .is_some_and(|c| codes.contains(&c.as_ref()))
 }
 
-/// Which sessions [`storage_in_use`] looks for.
+/// Which sessions [`storage_holders`] looks for.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LockHolders {
     /// Sessions holding `ACCESS SHARE` (`AccessShareLock`): the long
@@ -810,30 +848,31 @@ pub(crate) enum LockHolders {
     Any,
 }
 
-/// Whether a session other than this connection's holds a granted lock of
-/// the `holders` kind on one of `relations` ([`table_storage_relations`])
-/// in this database. Runs on `executor`; `pg_locks` is cluster-wide, so the
-/// database filter keeps a lock on the same OID in another database from
+/// The transactions (`virtualtransaction`) of the sessions other than this
+/// connection's that hold a granted lock of the `holders` kind on one of
+/// `relations` ([`table_storage_relations`]) in this database. Empty when no
+/// such session holds one. Runs on `executor`; `pg_locks` is cluster-wide, so
+/// the database filter keeps a lock on the same OID in another database from
 /// matching. `pid <> pg_backend_pid()` keeps the caller's own locks out.
-pub(crate) async fn storage_in_use<'e, E>(
+pub(crate) async fn storage_holders<'e, E>(
     executor: E,
     relations: Vec<String>,
     holders: LockHolders,
-) -> Result<bool, sqlx::Error>
+) -> Result<Vec<String>, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_locks \
+        "SELECT DISTINCT virtualtransaction FROM pg_locks \
          WHERE locktype = 'relation' AND granted \
          AND ($2 OR mode = 'AccessShareLock') \
          AND pid <> pg_backend_pid() \
          AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-         AND relation = ANY (SELECT to_regclass(name)::oid FROM unnest($1::text[]) AS name))",
+         AND relation = ANY (SELECT to_regclass(name)::oid FROM unnest($1::text[]) AS name)",
     )
     .bind(relations)
     .bind(matches!(holders, LockHolders::Any))
-    .fetch_one(executor)
+    .fetch_all(executor)
     .await
 }
 
@@ -841,7 +880,7 @@ where
 /// base data table, then each GSI/LSI data table, then each vector-index data
 /// table. The one list of them: the drops ([`drop_table_relations`]) remove
 /// exactly these, and `DeleteTable` and the control plane probe exactly these
-/// for holders ([`storage_in_use`]), so a relation added to a table's storage
+/// for holders ([`storage_holders`]), so a relation added to a table's storage
 /// is added here and every path sees it.
 ///
 /// The base table goes first. A client write holds the base table (`ROW
