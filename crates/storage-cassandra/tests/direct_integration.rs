@@ -126,6 +126,8 @@ mod transact_write_token_in_flight;
 mod transact_write_token_recovery;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
+#[path = "direct/transaction_recovery_tables.rs"]
+mod transaction_recovery_tables;
 #[cfg(feature = "test-hooks")]
 #[path = "direct/update_item_retry.rs"]
 mod update_item_retry;

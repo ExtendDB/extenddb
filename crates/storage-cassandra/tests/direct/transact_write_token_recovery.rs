@@ -415,10 +415,11 @@ async fn a_send_whose_row_expired_in_prepare_does_not_commit() {
     );
 }
 
-/// The worker rolls back a PREPARING entry with one operation on a key
-/// that holds its marker and one on a data table that was dropped (here a
-/// table id with no data table in the keyspace). The marker is cleared, the
-/// dropped table's operation is left out, and the entry is deleted.
+/// The worker rolls back a PREPARING entry with an operation on a data
+/// table that was dropped (here a table id with no data table in the
+/// keyspace), followed by one on a key that holds its marker. The dropped
+/// table's operation is left out, the marker is cleared, and the entry is
+/// deleted.
 #[tokio::test]
 async fn recovery_rolls_back_an_entry_whose_data_table_is_gone() {
     if crate::helpers::skip_without_cassandra() {
@@ -453,7 +454,7 @@ async fn recovery_rolls_back_an_entry_whose_data_table_is_gone() {
         })
     };
     let gone = uuid::Uuid::new_v4().to_string();
-    let ops = serde_json::json!([op(&table.key_info.table_id), op(&gone)]).to_string();
+    let ops = serde_json::json!([op(&gone), op(&table.key_info.table_id)]).to_string();
     engine
         .write_ledger_entry(
             &keyspace,
