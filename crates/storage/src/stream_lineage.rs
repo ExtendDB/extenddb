@@ -521,7 +521,8 @@ pub fn describe_stream(
     })
 }
 
-/// Check that `shard_id` is a shard of the stream `label` of `table`.
+/// Check that `shard_id` is a shard of the stream `label` of `table`, and
+/// return its `EndingSequenceNumber` (`None` while the shard is open).
 ///
 /// # Errors
 ///
@@ -534,7 +535,7 @@ pub fn validate_shard(
     label: &str,
     shards: &[ShardRow],
     shard_id: &str,
-) -> Result<(), StorageError> {
+) -> Result<Option<String>, StorageError> {
     let stream = table
         .and_then(|t| {
             table_streams(t, shards)
@@ -542,11 +543,12 @@ pub fn validate_shard(
                 .find(|s| s.label == label)
         })
         .ok_or_else(stream_does_not_exist)?;
-    if stream.shards.iter().any(|r| r.shard_id == shard_id) {
-        Ok(())
-    } else {
-        Err(shard_does_not_exist())
-    }
+    stream
+        .shards
+        .into_iter()
+        .find(|r| r.shard_id == shard_id)
+        .map(|r| r.ending_sequence_number)
+        .ok_or_else(shard_does_not_exist)
 }
 
 /// The sentence for an `ExclusiveStartStreamArn` that names a stream of a
