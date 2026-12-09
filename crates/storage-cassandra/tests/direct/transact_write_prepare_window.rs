@@ -8,9 +8,8 @@
 //! post-image, then plants its marker with a lightweight transaction. The
 //! marker's condition carries the version the read returned, and on a row
 //! without a version its `item_data` as well, so a `PutItem` or `DeleteItem`
-//! that commits in that gap makes the marker fail: a Put or Update member
-//! reads the item again and evaluates its condition over what the key holds
-//! now, a Delete member cancels the transaction.
+//! that commits in that gap makes the marker fail: the member reads the
+//! item again and evaluates its condition over what the key holds now.
 //! Each case holds a one-member transaction in that gap with the
 //! `before_prepare_marker` hook, lands one single-item write on the key, and
 //! compares the transaction's answer and the item afterwards with the
@@ -20,6 +19,7 @@
 //! come back.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::helpers::{TestTable, setup_engine};
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement, UpdateAction};
@@ -37,6 +37,8 @@ enum Before {
     /// `v = "a"` with a null `version`, as a TransactWriteItems Put stored
     /// its item before rows carried a version.
     UnversionedA,
+    /// No item.
+    Absent,
 }
 
 /// The single-item write that lands in the gap.
@@ -44,6 +46,9 @@ enum Before {
 enum WindowWrite {
     /// None.
     Nothing,
+    /// `PutItem` of the item with `v = "a"`: the image the read saw, with a
+    /// new version.
+    PutA,
     /// `PutItem` of the item with `v = "b"`.
     PutB,
     /// `DeleteItem` of the key.
@@ -111,14 +116,12 @@ const CASES: &[Case] = &[
         item_after: Some(&[("v", "b")]),
     },
     Case {
-        // A Delete member does not read again: its marker fails and the
-        // transaction cancels, so the put is not deleted under a condition
-        // it does not meet.
+        // The put is not deleted under a condition it does not meet.
         name: "put in the window, conditional delete",
         before: Before::A,
         window: WindowWrite::PutB,
         member: Member::Delete { conditional: true },
-        transaction: Err("TransactionConflict"),
+        transaction: Err("ConditionalCheckFailed"),
         item_after: Some(&[("v", "b")]),
     },
     Case {
@@ -139,6 +142,66 @@ const CASES: &[Case] = &[
         member: Member::UpdateSetX { conditional: true },
         transaction: Err("ConditionalCheckFailed"),
         item_after: None,
+    },
+    Case {
+        name: "delete in the window, conditional delete",
+        before: Before::A,
+        window: WindowWrite::Delete,
+        member: Member::Delete { conditional: true },
+        transaction: Err("ConditionalCheckFailed"),
+        item_after: None,
+    },
+    Case {
+        // The marker on the new version holds: an unconditional write does
+        // not fail on contention.
+        name: "put in the window, put",
+        before: Before::A,
+        window: WindowWrite::PutB,
+        member: Member::PutC { conditional: false },
+        transaction: Ok(()),
+        item_after: Some(&[("v", "c")]),
+    },
+    Case {
+        name: "the same image put in the window, conditional put",
+        before: Before::A,
+        window: WindowWrite::PutA,
+        member: Member::PutC { conditional: true },
+        transaction: Ok(()),
+        item_after: Some(&[("v", "c")]),
+    },
+    Case {
+        name: "put in the window, delete",
+        before: Before::A,
+        window: WindowWrite::PutB,
+        member: Member::Delete { conditional: false },
+        transaction: Ok(()),
+        item_after: None,
+    },
+    Case {
+        name: "delete in the window, delete",
+        before: Before::A,
+        window: WindowWrite::Delete,
+        member: Member::Delete { conditional: false },
+        transaction: Ok(()),
+        item_after: None,
+    },
+    Case {
+        name: "absent key, put in the window, delete",
+        before: Before::Absent,
+        window: WindowWrite::PutB,
+        member: Member::Delete { conditional: false },
+        transaction: Ok(()),
+        item_after: None,
+    },
+    Case {
+        // The INSERT marker fails on the row the put created, and the put
+        // member marks that row without waiting for a transaction.
+        name: "absent key, put in the window, put",
+        before: Before::Absent,
+        window: WindowWrite::PutB,
+        member: Member::PutC { conditional: false },
+        transaction: Ok(()),
+        item_after: Some(&[("v", "c")]),
     },
     Case {
         // The marker's item_data matches the row it read.
@@ -280,7 +343,9 @@ async fn run_cases(engine: &CassandraEngine, sort_key: bool) -> Vec<String> {
     for (n, case) in CASES.iter().enumerate() {
         let id = format!("k{n}");
         let key = item(&id, sort_key, &[]);
-        put(engine, &table, item(&id, sort_key, &[("v", "a")])).await;
+        if !matches!(case.before, Before::Absent) {
+            put(engine, &table, item(&id, sort_key, &[("v", "a")])).await;
+        }
         if matches!(case.before, Before::UnversionedA) {
             clear_version(engine, &table, &id, sort_key).await;
         }
@@ -290,6 +355,7 @@ async fn run_cases(engine: &CassandraEngine, sort_key: bool) -> Vec<String> {
             pause.reached().await;
             match case.window {
                 WindowWrite::Nothing => {}
+                WindowWrite::PutA => put(engine, &table, item(&id, sort_key, &[("v", "a")])).await,
                 WindowWrite::PutB => put(engine, &table, item(&id, sort_key, &[("v", "b")])).await,
                 WindowWrite::Delete => {
                     engine
@@ -341,4 +407,67 @@ async fn a_single_item_write_in_the_prepare_window_is_seen_by_the_transaction() 
     let mut failures = run_cases(&engine, false).await;
     failures.extend(run_cases(&engine, true).await);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Two transactions on one existing key. The first holds its marker on `k`
+/// (it stops before its marker on `z`), and the second, a Delete of `k`,
+/// reads `k` then, waits for the first to commit, and plants its marker on
+/// the version that commit wrote: once, with no marker that fails.
+#[tokio::test]
+async fn a_transaction_that_waits_for_another_marks_the_version_it_committed() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    for sort_key in [false, true] {
+        let table = TestTable::new(&engine, "PrepareWait", sort_key).await;
+        let account_id = table.key_info.account_id.clone();
+        let key = item("k", sort_key, &[]);
+        put(&engine, &table, item("k", sort_key, &[("v", "a")])).await;
+        let maps = ExpressionMaps::default();
+        let items = [
+            item("k", sort_key, &[("v", "b")]),
+            item("z", sort_key, &[("v", "b")]),
+        ];
+        let first = items.each_ref().map(|item| TransactWriteOp::Put {
+            key_info: &table.key_info,
+            item,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        });
+
+        let on_k = test_hooks::pause_before_prepare_marker(&account_id);
+        let second = async {
+            on_k.reached().await;
+            let on_z = test_hooks::pause_before_prepare_marker(&account_id);
+            on_k.release();
+            on_z.reached().await;
+            let marker = test_hooks::pause_before_prepare_marker(&account_id);
+            let delete = transact(&engine, &table, &key, Member::Delete { conditional: false });
+            let markers = async {
+                // By then the delete waits for the first transaction.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                on_z.release();
+                marker.reached().await;
+                let again = test_hooks::pause_before_prepare_marker(&account_id);
+                marker.release();
+                again.reached().await;
+            };
+            tokio::select! {
+                answer = delete => answer,
+                () = markers => panic!("sort key {sort_key}: the delete planted a second marker"),
+            }
+        };
+        let (first_answer, second_answer) =
+            tokio::join!(engine.transact_write_items(&first, None), second);
+        first_answer.expect("the first transaction");
+        second_answer.expect("the delete");
+        let after = engine
+            .get_item(&table.key_info, &key)
+            .await
+            .expect("get_item");
+        assert_eq!(after, None, "sort key {sort_key}");
+    }
 }
