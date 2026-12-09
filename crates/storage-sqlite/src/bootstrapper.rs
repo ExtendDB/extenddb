@@ -71,7 +71,7 @@ impl SqliteBootstrapper {
         let path = if std::path::Path::new(config_path).exists() {
             let content = std::fs::read_to_string(config_path)
                 .map_err(|e| StorageError::Internal(format!("read config {config_path}: {e}")))?;
-            let parsed: toml::Value = toml::from_str(&content)
+            let parsed = extenddb_storage::config::redact::parse_toml(&content)
                 .map_err(|e| StorageError::Internal(format!("parse config {config_path}: {e}")))?;
             parsed
                 .get("storage")
