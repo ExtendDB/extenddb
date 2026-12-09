@@ -149,6 +149,38 @@ async fn a_deleted_tables_stream_stays_until_the_retention_sweep() {
     s.cleanup().await;
 }
 
+/// The orphan sweep leaves the shards of a deleted table whose stream is still
+/// inside the window, even when the shards and records are older than it.
+#[tokio::test]
+async fn the_orphan_sweep_keeps_a_kept_streams_old_shards() {
+    if base_conn().is_none() {
+        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
+        return;
+    }
+    let s = scratch().await;
+    let (table_id, arn) = create_with_record(&s, "t518o").await;
+    delete(&s, "t518o").await;
+    let d = describe_stream(&s, &arn).await;
+    assert_eq!(read_all(&s, &arn, &d).await, 1, "the record is numbered");
+    for sql in [
+        "UPDATE stream_shards SET created_at = NOW() - INTERVAL '48 hours' WHERE table_id = $1",
+        "UPDATE stream_records SET created_at = NOW() - INTERVAL '48 hours' WHERE table_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(&table_id)
+            .execute(&s.db)
+            .await
+            .expect("age the stream");
+    }
+    s.engine
+        .cleanup_expired_stream_records(24)
+        .await
+        .expect("sweep");
+    assert_deleted_stream(&describe_stream(&s, &arn).await, "t518o");
+
+    s.cleanup().await;
+}
+
 /// The control plane's DELETING path keeps the stream too: `DISABLING`
 /// while the table is `DELETING`, then `DISABLED` with every shard closed.
 #[tokio::test]

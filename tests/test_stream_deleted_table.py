@@ -19,12 +19,13 @@ Runs against ExtendDB and the service.
 from __future__ import annotations
 
 import os
+import time
 import uuid
 
 import boto3
 import pytest
 
-from conftest import wait_for_active, wait_for_deleted
+from conftest import _poll_interval, wait_for_active, wait_for_deleted
 
 KEY_SCHEMA = [{"AttributeName": "pk", "KeyType": "HASH"}]
 STREAM_SPEC = {"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"}
@@ -63,24 +64,36 @@ def _delete(client, name: str) -> None:
     wait_for_deleted(client, name)
 
 
-def _pks(streams, arn: str) -> list[str]:
-    """Partition keys of every record in the stream, all shards, from the start.
+def _pks(streams, arn: str, expected: list[str], timeout: float = 60.0) -> list[str]:
+    """Partition keys of the stream's records, all shards, from the start,
+    read until as many as `expected` are read or `timeout` seconds pass.
 
-    A closed shard is read until the service stops returning a next iterator;
-    the service can answer an empty page before the records (seen 2026-12-04).
+    The service can answer many empty pages before a closed shard's records
+    (a record came on page 2, 51 and 102) and deliver an enabled stream's
+    records late (all of them only after 20 s), so the shards are read again
+    from the start until the deadline.
     """
-    pks: list[str] = []
-    for shard in streams.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"]:
-        it = streams.get_shard_iterator(
-            StreamArn=arn, ShardId=shard["ShardId"], ShardIteratorType="TRIM_HORIZON"
-        )["ShardIterator"]
-        for _ in range(10):
-            page = streams.get_records(ShardIterator=it)
-            pks += [r["dynamodb"]["Keys"]["pk"]["S"] for r in page["Records"]]
-            it = page.get("NextShardIterator")
-            if not it:
+    shards = streams.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"]
+    deadline = time.monotonic() + timeout
+    while True:
+        pks: list[str] = []
+        iterators = [
+            streams.get_shard_iterator(
+                StreamArn=arn, ShardId=s["ShardId"], ShardIteratorType="TRIM_HORIZON"
+            )["ShardIterator"]
+            for s in shards
+        ]
+        while True:
+            for i, it in enumerate(iterators):
+                if it:
+                    page = streams.get_records(ShardIterator=it)
+                    pks += [r["dynamodb"]["Keys"]["pk"]["S"] for r in page["Records"]]
+                    iterators[i] = page.get("NextShardIterator")
+            if len(pks) >= len(expected) or time.monotonic() > deadline:
+                return sorted(pks)
+            time.sleep(_poll_interval())
+            if not any(iterators):
                 break
-    return sorted(pks)
 
 
 def _listed(streams, **kwargs) -> list[str]:
@@ -121,7 +134,7 @@ def test_deleted_table_stream_stays_readable(dynamodb_client, streams, disable_f
         _delete(dynamodb_client, name)
 
         _assert_deleted_stream(streams, name, arn)
-        assert _pks(streams, arn) == ["a"]
+        assert _pks(streams, arn, ["a"]) == ["a"]
         for shard in streams.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"]:
             latest = streams.get_shard_iterator(
                 StreamArn=arn, ShardId=shard["ShardId"], ShardIteratorType="LATEST"
@@ -153,7 +166,7 @@ def test_deleted_table_stream_after_the_name_is_reused(dynamodb_client, streams)
         assert old["TableName"] == name
         new = streams.describe_stream(StreamArn=new_arn)["StreamDescription"]
         assert new["StreamStatus"] == "ENABLED"
-        assert _pks(streams, old_arn) == ["old"]
-        assert _pks(streams, new_arn) == ["new"]
+        assert _pks(streams, old_arn, ["old"]) == ["old"]
+        assert _pks(streams, new_arn, ["new"]) == ["new"]
     finally:
         _delete(dynamodb_client, name)

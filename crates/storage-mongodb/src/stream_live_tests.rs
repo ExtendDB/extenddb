@@ -2,17 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Live MongoDB tests for the stream lifecycle: a disable closes the stream,
-//! an enable creates a new one, and of two overlapping stream changes exactly
-//! one is applied.
+//! an enable creates a new one, of two overlapping stream changes exactly
+//! one is applied, a deleted table keeps its stream, and writes racing a
+//! close stay inside the closed shards.
 //!
 //! They need a replica set and read its URI from `EXTENDDB_TEST_MONGODB_URI`
 //! (for example `mongodb://127.0.0.1:27482/?directConnection=true`). They are
-//! `#[ignore]`d so `cargo test --lib` passes without one; run them with
-//! `cargo test -p extenddb-storage-mongodb --lib -- --ignored live_stream`.
+//! `#[ignore]`d so `cargo test --lib` passes without one; run them one at a
+//! time with `cargo test -p extenddb-storage-mongodb --lib -- --ignored
+//! --test-threads=1 stream_lifecycle::live_tests::`, as
+//! `devtools/run-mongodb-tests` does.
 //! Each test uses its own catalog and data databases and drops them.
 
 use std::sync::Arc;
 
+use futures::TryStreamExt;
 use mongodb::bson::{Document, doc};
 
 use extenddb_core::types::{
@@ -90,6 +94,32 @@ async fn stream_table(engine: &MongoEngine, name: &str) -> TableDescription {
 fn set_stream(name: &str, spec: serde_json::Value) -> extenddb_core::types::UpdateTableInput {
     serde_json::from_value(serde_json::json!({"TableName": name, "StreamSpecification": spec}))
         .expect("input")
+}
+
+/// PutItem of item `pk` into table `name` with its stream record.
+async fn put(engine: &MongoEngine, name: &str, pk: &str) -> Result<(), StorageError> {
+    use extenddb_core::types::AttributeValue;
+    use extenddb_storage::DataEngine;
+    let key_info = engine.table_key_info(ACCOUNT, name).await?;
+    let item = [("pk".to_owned(), AttributeValue::S(pk.to_owned()))]
+        .into_iter()
+        .collect();
+    let capture = extenddb_storage::StreamCapture {
+        view_type: StreamViewType::KeysOnly,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    engine
+        .put_item(
+            &key_info,
+            item,
+            false,
+            None,
+            &extenddb_core::expression::ExpressionMaps::default(),
+            Some(&capture),
+        )
+        .await
+        .map(|_| ())
 }
 
 async fn describe_stream(
@@ -277,6 +307,7 @@ async fn live_stream_of_a_deleted_table_stays_until_the_sweep() {
     let engine = engine().await;
     let first = stream_table(&engine, "gone").await;
     let old = first.latest_stream_arn.expect("arn");
+    put(&engine, "gone", "a").await.expect("put");
     let delete = DeleteTableInput {
         table_name: "gone".to_owned(),
     };
@@ -288,13 +319,21 @@ async fn live_stream_of_a_deleted_table_stays_until_the_sweep() {
     assert!(matches!(d.stream_status, StreamStatus::Disabled));
     assert_eq!(d.table_name, "gone");
     assert_eq!(d.shards.len(), 4);
+    let mut read = 0;
     for s in &d.shards {
         assert!(s.sequence_number_range.ending_sequence_number.is_some());
         engine
             .validate_shard(ACCOUNT, &old, &s.shard_id)
             .await
             .expect("a shard of the deleted table's stream");
+        read += engine
+            .get_stream_records(ACCOUNT, &old, &s.shard_id, None, 100)
+            .await
+            .expect("records of the deleted table's stream")
+            .0
+            .len();
     }
+    assert_eq!(read, 1, "the record written before the delete");
 
     let new = stream_table(&engine, "gone")
         .await
@@ -412,6 +451,138 @@ async fn live_stream_deleting_the_account_removes_its_deleted_tables_streams() {
             .await
             .expect("count");
         assert_eq!(left, 0, "{coll}");
+    }
+    finish(engine).await;
+}
+
+/// Eight writers put items into table `name` while `change` runs, and for
+/// 500 ms after it; errors are expected once the change lands.
+async fn race_writes(
+    engine: &MongoEngine,
+    name: &str,
+    change: impl std::future::Future<Output = ()>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = AtomicBool::new(false);
+    let writer = |w: usize| {
+        let stop = &stop;
+        async move {
+            let mut i = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = put(engine, name, &format!("w{w}-{i}")).await;
+                i += 1;
+            }
+        }
+    };
+    let changer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        change.await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stop.store(true, Ordering::Relaxed);
+    };
+    futures::future::join(changer, futures::future::join_all((0..8).map(writer))).await;
+}
+
+/// Every shard of table `table_id` with an ending holds no record above it.
+async fn assert_no_record_above_an_ending(engine: &MongoEngine, table_id: &str) -> usize {
+    let shards: Vec<Document> = engine
+        .data_db
+        .collection::<Document>("stream_shards")
+        .find(doc! { "table_id": table_id })
+        .await
+        .expect("shards")
+        .try_collect()
+        .await
+        .expect("shards");
+    let mut closed = 0;
+    for shard in &shards {
+        let Ok(ending) = shard.get_str("ending_sequence_number") else {
+            continue;
+        };
+        closed += 1;
+        let id = shard.get_str("shard_id").expect("shard id");
+        let above = engine
+            .data_db
+            .collection::<Document>("stream_records")
+            .count_documents(doc! { "shard_id": id, "sequence_number": { "$gt": ending } })
+            .await
+            .expect("count");
+        assert_eq!(above, 0, "records above {id}'s ending {ending}");
+    }
+    closed
+}
+
+/// PutItem calls racing DeleteTable leave no record above its shard's
+/// `EndingSequenceNumber` and no data collection of the deleted table.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_stream_puts_racing_delete_table_stay_in_the_closed_shards() {
+    use extenddb_core::types::DeleteTableInput;
+    let engine = engine().await;
+    for round in 0..3 {
+        let name = format!("race{round}");
+        let table = stream_table(&engine, &name).await;
+        race_writes(&engine, &name, async {
+            engine
+                .delete_table(
+                    ACCOUNT,
+                    DeleteTableInput {
+                        table_name: name.clone(),
+                    },
+                )
+                .await
+                .expect("delete");
+        })
+        .await;
+        assert_eq!(
+            assert_no_record_above_an_ending(&engine, &table.table_id).await,
+            4
+        );
+        let collections = engine
+            .data_db
+            .list_collection_names()
+            .await
+            .expect("collections");
+        let data = crate::data::data_collection_name(&table.table_id);
+        assert!(
+            !collections.contains(&data),
+            "round {round}: {data} is left"
+        );
+    }
+    finish(engine).await;
+}
+
+/// PutItem calls racing a stream disable leave no record above the closed
+/// shards' `EndingSequenceNumber`: a write that read a shard open draws its
+/// sequence number from the counter the close writes, so one of the two runs
+/// again.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_stream_puts_racing_a_disable_stay_in_the_closed_shards() {
+    let engine = engine().await;
+    let table = stream_table(&engine, "racedisable").await;
+    for _ in 0..3 {
+        race_writes(&engine, "racedisable", async {
+            engine
+                .update_table(
+                    ACCOUNT,
+                    set_stream("racedisable", serde_json::json!({"StreamEnabled": false})),
+                )
+                .await
+                .expect("disable");
+        })
+        .await;
+        assert_no_record_above_an_ending(&engine, &table.table_id).await;
+        engine
+            .update_table(
+                ACCOUNT,
+                set_stream(
+                    "racedisable",
+                    serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}),
+                ),
+            )
+            .await
+            .expect("enable");
     }
     finish(engine).await;
 }

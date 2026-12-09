@@ -256,7 +256,9 @@ impl StreamEngine for SqliteEngine {
         let start = input.exclusive_start_shard_id.clone();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
+            let (candidates, shards) = self
+                .stream_candidates(&account_id, &table_name, &stream_label)
+                .await?;
             let (table, ks_json) =
                 stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
                     .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn))?;
@@ -389,7 +391,9 @@ impl StreamEngine for SqliteEngine {
         let shard_id = shard_id.to_owned();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
+            let (candidates, shards) = self
+                .stream_candidates(&account_id, &table_name, &stream_label)
+                .await?;
             stream_lineage::validate_shard(
                 stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
                     .map(|(t, _)| t),

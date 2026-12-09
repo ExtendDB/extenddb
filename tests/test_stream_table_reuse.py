@@ -25,6 +25,7 @@ import pytest
 
 from conftest import wait_for_active, wait_for_deleted
 from test_idempotency_account_scope import two_account_clients  # noqa: F401 - fixture
+from test_stream_deleted_table import _pks
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip(),
@@ -108,7 +109,7 @@ def test_recreate_stream_table_under_same_name(dynamodb_client):
         assert _stream_pks(streams, second_arn) == ["second"]
         old = streams.describe_stream(StreamArn=first_arn)["StreamDescription"]
         assert old["StreamStatus"] == "DISABLED"
-        assert _stream_pks(streams, first_arn) == ["first"]
+        assert _pks(streams, first_arn, ["first"]) == ["first"]
     finally:
         _drop(dynamodb_client, name)
 
