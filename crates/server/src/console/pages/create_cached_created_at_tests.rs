@@ -68,14 +68,11 @@ async fn console_create_user_drops_the_cached_missing_creation_time() {
     let (state, headers, csrf) = console(&f).await;
 
     let form = serde_json::from_value(json!({"_csrf": csrf, "user_name": "dave"})).expect("form");
-    let response = create_user(
-        State(state),
-        headers,
-        Path(ACCOUNT.to_owned()),
-        Form(form),
-    )
-    .await;
-    assert_redirects_to(&response, &format!("/console/accounts/{ACCOUNT}/users/dave"));
+    let response = create_user(State(state), headers, Path(ACCOUNT.to_owned()), Form(form)).await;
+    assert_redirects_to(
+        &response,
+        &format!("/console/accounts/{ACCOUNT}/users/dave"),
+    );
 
     let served = f
         .authz
@@ -100,13 +97,7 @@ async fn console_create_role_drops_the_cached_missing_creation_time() {
         json!({"_csrf": csrf, "role_name": "app", "trust_policy": trust_policy_text()}),
     )
     .expect("form");
-    let response = create_role(
-        State(state),
-        headers,
-        Path(ACCOUNT.to_owned()),
-        Form(form),
-    )
-    .await;
+    let response = create_role(State(state), headers, Path(ACCOUNT.to_owned()), Form(form)).await;
     assert_redirects_to(&response, &format!("/console/accounts/{ACCOUNT}/roles/app"));
 
     let served = f
