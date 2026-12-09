@@ -7,6 +7,7 @@
 //! inputs, dispatches operations by name, and translates storage errors into
 //! `DynamoDB`-format error responses.
 
+mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm; on wasm32 `dispatch` refuses its four operations
@@ -36,6 +37,10 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+// The export file writer of `import_export`'s file I/O, which the WebAssembly
+// build does not compile.
+#[cfg(not(target_arch = "wasm32"))]
+mod export_file;
 mod expression_helpers;
 mod get_item;
 mod gsi_updates;
@@ -51,10 +56,11 @@ mod legacy_filter;
 mod list_tables;
 #[cfg(feature = "partiql")]
 mod partiql;
+mod per_table_capacity;
 mod pre_dispatch;
 #[cfg(test)]
 mod test_context;
-pub use pre_dispatch::{ParsedRequest, parse_request};
+pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
 // `private_fs` creates the private directories the filesystem-backed
 // import/export use; it has no wasm32 consumer and uses unix/windows file
 // APIs, so it is compiled only off wasm.
@@ -75,6 +81,7 @@ mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod table_lifecycle;
 mod tagging;
 mod transact_get_items;
 mod transact_write_helpers;
@@ -101,7 +108,7 @@ pub use import_export::{handle_export_table, handle_import_table};
 pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
-pub use query::handle_query;
+pub use query::{handle_query, refuse_duplicate_key_condition};
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
@@ -133,8 +140,8 @@ use extenddb_core::types::TableKeyInfo;
 ///
 /// Real `DynamoDB` validates the operation name before checking authentication.
 /// An unknown operation with no auth headers returns `UnknownOperationException`,
-/// not `MissingAuthenticationToken`. `parse_request` applies this check, and
-/// the server calls it before auth.
+/// not `MissingAuthenticationToken`. `check_operation` applies this check:
+/// the server calls it before auth, and `parse_request` calls it first.
 #[must_use]
 pub fn is_known_operation(operation: &str) -> bool {
     matches!(
@@ -243,7 +250,8 @@ pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<
 ///
 /// Enum validation errors (produced by custom Deserialize impls) contain
 /// "validation error detected" and should be returned as `ValidationException`.
-/// All other deserialization failures are `SerializationException`.
+/// All other deserialization failures are `SerializationException` (see
+/// [`serialization_exception`]).
 pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     let msg = e.to_string();
     if msg.contains("validation error detected")
@@ -259,8 +267,20 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     {
         DynamoDbError::ValidationException(msg)
     } else {
+        serialization_exception(msg)
+    }
+}
+
+/// The `SerializationException` for a deserializer's text. The text of a `B`
+/// value that does not decode is the service's own and goes out as it is, an
+/// empty one as no message (see `extenddb_core::types::decode_base64`). Any
+/// other text follows the service's prefix.
+pub(crate) fn serialization_exception(msg: String) -> DynamoDbError {
+    if extenddb_core::types::is_base64_refusal(&msg) {
+        DynamoDbError::SerializationException(msg)
+    } else {
         DynamoDbError::SerializationException(format!(
-            "Start of structure or map found where not expected: {e}"
+            "Start of structure or map found where not expected: {msg}"
         ))
     }
 }

@@ -13,6 +13,9 @@ pub mod backup_catalog;
 pub mod backup_definition;
 pub mod bootstrapper;
 pub mod config;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod config_secret_support;
 pub mod diagnostics;
 pub mod diagnostics_store;
 pub mod error;
@@ -54,6 +57,9 @@ pub mod stream_lineage;
 #[cfg(feature = "test-hooks")]
 pub mod test_pause;
 pub mod transact;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod update_window_conformance;
 pub mod vector_catalog;
 pub mod vector_filter;
 pub mod vector_lifecycle;
@@ -68,7 +74,7 @@ pub use backup_definition::{
 pub use restore_engine::{BulkLoadFile, Finished, RestoreEngine};
 pub use snapshot::{SnapshotEngine, SnapshotInfo, TableSnapshot};
 
-pub use transact::{IdempotencyKey, TransactGetOp, TransactWriteOp};
+pub use transact::{IdempotencyKey, TransactGetOp, TransactWriteImages, TransactWriteOp};
 pub use vector_filter::VectorItemFilter;
 
 pub use server_components::{
@@ -279,6 +285,8 @@ pub trait TableEngine: Send + Sync {
     ///
     /// Returns [`StorageError::IndexNotFound`] if the index does not exist.
     /// Returns [`StorageError::TableNotFound`] if the table does not exist.
+    /// Returns [`StorageError::IndexBackfilling`] if the index is a GSI that
+    /// `UpdateTable` added and is still building (PostgreSQL).
     fn index_info(
         &self,
         account_id: &str,
@@ -290,7 +298,8 @@ pub trait TableEngine: Send + Sync {
     ///
     /// Saves one catalog roundtrip vs `index_info` when the caller already
     /// has `TableKeyInfo` (P118 optimization #4). Backends that don't override
-    /// this will fall back to the standard `index_info` path.
+    /// this will fall back to the standard `index_info` path. The errors are
+    /// those of `index_info`.
     fn index_info_by_table_id(
         &self,
         table_id: &str,
@@ -431,18 +440,12 @@ pub trait DataEngine: Send + Sync {
     /// scan, under this backend's own segment-assignment function.
     ///
     /// Segment assignment is backend-private (Postgres hashes the partition
-    /// key with `hashtext`, MongoDB with CRC32, SQLite partitions by rowid),
-    /// so only the backend can answer this. The engine owns the rule and the
+    /// key with `hashtext`, MongoDB and SQLite with CRC32), so only the
+    /// backend can answer this. The engine owns the rule and the
     /// error: a `Scan` whose `ExclusiveStartKey` reports `false` here is
     /// refused before storage is asked to scan, because resuming a segment
     /// with another segment's key would otherwise return a silently wrong
     /// (truncated or fabricated) page.
-    ///
-    /// `Ok(true)` means "cannot be proven foreign" rather than "proven local":
-    /// a backend whose assignment depends on storage identity rather than key
-    /// content (SQLite's rowid) MUST return `true` for a key it cannot resolve,
-    /// because DynamoDB permits an `ExclusiveStartKey` that no longer exists
-    /// and refusing it would reject legitimate resumptions after a delete.
     ///
     /// Required, not defaulted: a new backend must decide its answer
     /// explicitly, since returning a constant `true` silently disables the
@@ -514,11 +517,14 @@ pub trait DataEngine: Send + Sync {
     /// Returns [`StorageError::Internal`] on any other transaction or query failure.
     /// Returns [`StorageError::IdempotentReplay`] if the token matches a previous request.
     /// Returns [`StorageError::IdempotentMismatch`] if the token exists with different ops.
+    ///
+    /// On success returns the `(old, new)` images of each member, in request
+    /// order, for the engine to rate index writes from.
     fn transact_write_items(
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>>;
+    ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>>;
 
     /// Delete idempotency tokens older than the given age in seconds.
     fn cleanup_expired_idempotency_tokens(
@@ -713,14 +719,15 @@ pub trait StreamEngine: Send + Sync {
 
     /// Validate that a shard exists for the given stream ARN.
     ///
-    /// Returns `Ok(())` if the shard exists and belongs to the stream.
+    /// Returns the shard's `EndingSequenceNumber` if the shard exists and
+    /// belongs to the stream: `None` while it is open.
     /// Returns `Err(StorageError::TableNotFound)` if the stream or shard does not exist.
     fn validate_shard(
         &self,
         account_id: &str,
         stream_arn: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>>;
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>>;
 
     /// Return the latest sequence number in a shard, or `None` if the shard is empty.
     ///
@@ -942,8 +949,8 @@ mod vector_opt_out_tests {
             &self,
             _ops: &[TransactWriteOp<'_>],
             _idempotency: Option<IdempotencyKey<'_>>,
-        ) -> BoxFuture<'_, Result<(), StorageError>> {
-            Box::pin(async { Ok(()) })
+        ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn cleanup_expired_idempotency_tokens(
             &self,

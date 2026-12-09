@@ -74,7 +74,10 @@ pub async fn handle_import_table(
 
 /// Handle an `ExportTableToPointInTime` request.
 ///
-/// Reads all items from the table and writes them to a local file.
+/// Reads all items from the table and writes them to a local file. It answers
+/// `COMPLETED` once the file is complete and synced to disk, and an export
+/// that fails leaves no file at its `FilePath`, apart from a file the server
+/// could not remove and the other cases the `export_file` module lists.
 ///
 /// # Errors
 ///

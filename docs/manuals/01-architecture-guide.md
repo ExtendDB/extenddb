@@ -1,17 +1,21 @@
+---
+description: "The parts of an ExtendDB server, how a request flows through them, and how the storage backends fit."
+---
+
 # Architecture Guide
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Overview
 
-extenddb (ExtendDB) is a standalone DynamoDB-compatible API server written in Rust. It receives DynamoDB wire protocol
+ExtendDB is a standalone DynamoDB-compatible API server written in Rust. It receives DynamoDB wire protocol
 requests over HTTP/HTTPS, authenticates and authorizes them via SigV4 and a local IAM policy engine, executes operation
 logic in a backend-agnostic engine, and delegates persistence to a pluggable storage backend (PostgreSQL, SQLite,
 MongoDB, or Apache Cassandra).
 
-extenddb runs as a daemon process, logging to syslog. It is designed for any environment where DynamoDB semantics are 
+ExtendDB runs as a daemon process, logging to syslog. It is designed for any environment where DynamoDB semantics are
 needed: local development, CI pipelines, self-hosted production, multi-cloud, or air-gapped deployments. Developers and
-applications point their AWS SDKs at extenddb and get identical DynamoDB behavior.
+applications point their AWS SDKs at ExtendDB and get identical DynamoDB behavior.
 
 ## Cargo Workspace
 
@@ -70,7 +74,7 @@ Sync Rust library. No async runtime, no database drivers, no HTTP framework.
 - **expression**: Parser and evaluator for `ConditionExpression`, `FilterExpression`, `UpdateExpression`, `ProjectionExpression`, and `KeyConditionExpression`
 - **validation**: Input validation (table names, item sizes, attribute types, key schema rules)
 - **error**: `DynamoDbError` enum mapping every DynamoDB error code to its HTTP status and message
-- **limits**: Configurable limits matching real DynamoDB defaults (item size, batch sizes, expression depth/tokens)
+- **limits**: Configurable limits matching the DynamoDB service defaults (item size, batch sizes, expression depth/tokens)
 - **capacity**: RCU/WCU calculation logic
 - **crypto**: SHA-256, HMAC-SHA256, constant-time comparison, AES-256-GCM `seal`/`open` and a random fill; AWS-LC
   through `aws-lc-rs` natively; on `wasm32`, the RustCrypto `sha2`, `hmac` and `aes-gcm` crates, `subtle` for the
@@ -148,7 +152,7 @@ Authentication and authorization:
 
 - **BuiltinAuthProvider**: Full SigV4 signature verification with local IAM (`auth.provider = "builtin"`, the only supported mode)
 
-The IAM policy engine evaluates identity-based policies, group policies, role policies, session policies, and permissions boundaries. Policy evaluation follows the same logic as real AWS IAM. Unparseable stored policies fail closed (access denied).
+The IAM policy engine evaluates identity-based policies, group policies, role policies, session policies, and permissions boundaries. Policy evaluation follows the same logic as AWS IAM. Unparseable stored policies fail closed (access denied).
 
 ### server
 
@@ -192,37 +196,43 @@ that answers a DynamoDB request by calling `engine`'s `dispatch` in process, wit
 
 ## Process Lifecycle
 
-extenddb daemonizes by default. Pass `serve --foreground` (alias `--no-daemon`)
+ExtendDB daemonizes by default. Pass `serve --foreground` (alias `--no-daemon`)
 to stay attached, which is what container runtimes and process supervisors
 expect.
 
-1. Parse CLI arguments and load configuration
-2. Bind TCP socket (port conflicts reported before forking)
-3. Fork to background via `daemonize`, writing a PID file to `run_dir`
+1. Parse CLI arguments and load configuration. On a platform without daemon
+   mode, `serve` without `--foreground` stops here
+2. Read the catalog's status, and under `[server] catalog_upgrade = "apply"`
+   or `serve --migrate` apply its pending migrations. A catalog the server
+   cannot serve stops it here, before the fork, with the status's exit code
+3. Bind TCP socket. This comes after the catalog check, so the port accepts
+   no connection while the catalog migrates, and before the fork, so port
+   conflicts are reported to the invoking shell
+4. Fork to background via `daemonize`, writing a PID file to `run_dir`
    (skipped entirely in `--foreground` mode, so no run directory is needed and
    the root filesystem can be read-only)
-4. Initialize logging — syslog when daemonized, stderr in `--foreground`
-5. Connect to the storage backend
-6. Verify catalog version matches binary expectation
-7. Start axum server on the pre-bound socket
+5. Initialize logging: syslog when daemonized, stderr in `--foreground`
+6. Connect to the storage backend
+7. Verify catalog version matches binary expectation
+8. Start axum server on the pre-bound socket
 
 Because `--foreground` writes no PID file, `extenddb stop` cannot signal a
 foreground server; stop it through whatever supervises it. `extenddb status`
 still reports it as running, with the PID shown as unknown. Pass
 `serve --foreground --write-pid-file` to write one anyway, which restores both
 commands at the cost of needing a writable `run_dir`.
-8. Spawn background tasks (log level polling, throttling polling, GSI delay polling, stream cleanup, TTL expiry, metrics persistence)
-9. On SIGTERM/SIGINT: drain connections (5s timeout), end the running backup jobs through their failure path (30s), stop the background tasks (5s, then abort) and give up the serving registration, exit
+9. Spawn background tasks (log level polling, throttling polling, GSI delay polling, stream cleanup, TTL expiry, metrics persistence)
+10. On SIGTERM/SIGINT: drain connections (5s timeout), end the running backup jobs through their failure path (30s), stop the background tasks (5s, then abort) and give up the serving registration, exit
 
 ## Catalog Model
 
-extenddb uses a dual-database architecture:
+ExtendDB uses a dual-database architecture:
 
 - **Catalog database** (e.g., `extenddb_catalog`): Stores table metadata, account/user/group/role/policy definitions, access keys, settings, stream metadata, and metrics. Shared across all accounts.
 - **Data database** (`extenddb` for the default catalog `extenddb_catalog`: the catalog's name without its `_catalog` suffix): Stores user items, GSI/LSI data, and stream records. Each table gets its own PostgreSQL table.
 
-On PostgreSQL, SQLite, Cassandra and MongoDB the catalog is versioned by its migration ledger, the `extenddb_migrations` table (on MongoDB a collection, in the catalog database and in the data database): the catalog version is the highest migration recorded in every store, and `serve` reads the catalog's status at startup and refuses a catalog that is behind it or carries a breaking migration it does not know. On Cassandra every account keyspace has a ledger beside the catalog keyspace's.
-A server that refuses its catalog prints the status and the command that resolves it; for pending migrations that is `extenddb migrate --yes`.
+On PostgreSQL, SQLite, Cassandra and MongoDB the catalog is versioned by its migration ledger, the `extenddb_migrations` table (on MongoDB a collection, in the catalog database and in the data database): the catalog version is the highest migration recorded in every store, and `serve` reads the catalog's status at startup and refuses a catalog that carries a breaking migration it does not know, and one that is behind it unless it runs under `[server] catalog_upgrade = "apply"` or `--migrate`. On Cassandra every account keyspace has a ledger beside the catalog keyspace's.
+A server that refuses its catalog prints the status and the command that resolves it. A catalog behind the binary stops a server under `refuse`, the default in a production build; run `extenddb migrate --yes` to upgrade it, or start the server with `--migrate`.
 
 ## Pluggable Architecture
 
@@ -240,7 +250,7 @@ Auth providers implement the `AuthProvider` trait using `#[async_trait]` for obj
 
 ## Security Architecture
 
-### Authentication
+### SigV4 Authentication
 
 SigV4 signature verification follows the AWS specification. Credentials are stored encrypted (AES-256-GCM) in the storage backend. Access key prefixes distinguish long-term (`AKIA`) from temporary (`ASIA`) credentials.
 
@@ -252,7 +262,7 @@ The IAM policy engine evaluates:
 - Permissions boundaries
 - Explicit Deny takes precedence over Allow
 
-Unparseable policies fail closed — a corrupted Deny policy results in access denied, not silent skip.
+Unparseable policies fail closed: a corrupted Deny policy results in access denied, not silent skip.
 
 ### Transport
 
@@ -263,6 +273,7 @@ TLS is supported via rustls. `extenddb init` generates a self-signed certificate
 - CSRF tokens on all state-changing POST handlers
 - HttpOnly session cookies
 - Security headers: X-Content-Type-Options, X-Frame-Options, Referrer-Policy
+- A Content-Security-Policy on every HTML response under `/console`: no inline script runs
 - Sessions end 8 hours after login, however active they are, when the session cookie also expires
 
 ### Input Validation
@@ -271,7 +282,7 @@ All user-supplied strings are validated at the engine layer before reaching stor
 
 ## Web Console
 
-The management web console is a server-rendered HTML interface mounted at `/console/*`. It runs inside the `server` crate — no separate process, no external dependencies. All HTML is generated with Rust string formatting.
+The management web console is a server-rendered HTML interface mounted at `/console/*`. It runs inside the `server` crate: no separate process, no external dependencies. All HTML is generated with Rust string formatting.
 
 ### Features
 
@@ -298,11 +309,12 @@ The console reads all data through four of the traits that `CatalogStore` combin
 - Each request reads the principal's password hash from the catalog and ends the session if the principal was deleted or its password changed
 - CSRF tokens on all state-changing POST handlers
 - Security headers: X-Content-Type-Options (nosniff), X-Frame-Options (DENY), Referrer-Policy (strict-origin-when-cross-origin)
+- Content-Security-Policy on every HTML response under `/console` (see the security model manual)
 - Login rate limiting per user and source address, shared with the management API (see the security model manual)
 
 ### Unauthenticated Routes
 
-The documentation browser at `/console/docs` is accessible without login. All other console routes require authentication.
+The login page, the documentation browser at `/console/docs` and the console's two script files under `/console/assets/` are accessible without login. All other console routes require authentication.
 
 ## Configuration
 
@@ -315,7 +327,7 @@ Configuration precedence: CLI flags > environment variables > config file > defa
 
 ## DynamoDB Streams
 
-Extenddb implements DynamoDB Streams for change data capture. On the PostgreSQL, SQLite and MongoDB backends, stream records
+ExtendDB implements DynamoDB Streams for change data capture. On the PostgreSQL, SQLite and MongoDB backends, stream records
 are captured atomically with the data writes that produce them, inside the same transaction. On the Cassandra backend, an
 item mutation and the related stream record creation are generally non-atomic (TTL-enabled tables are the exception). A
 failure between the two can leave the item written with no stream record. Unlike Amazon DynamoDB, with ExtendDB both the
@@ -327,10 +339,10 @@ Stream records are retained for 24 hours. A background worker cleans up expired 
 
 ## Deployment Models
 
-extenddb is a single-binary server that connects to a storage backend. Deployment options include:
+ExtendDB is a single-binary server that connects to a storage backend. Deployment options include:
 
-- **Single-node**: extenddb + PostgreSQL on the same host (development, small workloads)
-- **Separated**: extenddb on an application server, PostgreSQL on a dedicated database server or managed service (RDS, Aurora, Cloud SQL)
+- **Single-node**: ExtendDB + PostgreSQL on the same host (development, small workloads)
+- **Separated**: ExtendDB on an application server, PostgreSQL on a dedicated database server or managed service (RDS, Aurora, Cloud SQL)
 - **Containerized**: Docker/Kubernetes with PostgreSQL as a sidecar or external service
 - **Air-gapped**: No internet connectivity required; all functionality is self-contained
 
@@ -341,7 +353,7 @@ The storage backend provides durability, replication, and backup. Use that backe
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

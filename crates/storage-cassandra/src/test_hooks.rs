@@ -38,6 +38,10 @@
 //! * a pause at the start of a legacy restore's copy, after its
 //!   registration, so a test can keep the registration in place while
 //!   concurrent restores of the same backup are answered;
+//! * a pause in a legacy restore's copy after it reads its first payload
+//!   bucket and before it writes any item, so a test can make the copy lose
+//!   its claim in that gap and see the check before each item stop the
+//!   writes;
 //! * a pause in `claim_restore_dead` between its read and its takeover
 //!   lightweight transaction, and the batch size of a store-backed
 //!   `bulk_load`;
@@ -47,6 +51,9 @@
 //! * a pause in a store-backed `bulk_load` between a batch's claim check and
 //!   its writes, so a test can let a successor write and delete in that gap
 //!   and see the stalled batch's timestamp lose to the successor's state;
+//! * a lead added to this host's clock reading for a legacy restore copy's
+//!   write timestamp, so a test can restore as a host whose clock leads the
+//!   Cassandra nodes' and see the later writes kept;
 //! * a fault on the lightweight transaction of `insert_backup_row`, and an
 //!   error on the logged batch that writes its index entries, so a test can
 //!   see the serial re-read settle a lost answer and an insert complete the
@@ -66,6 +73,10 @@
 //! * a pause in `set_backup_deleted` between its read of the row and its
 //!   lightweight transaction, so a test can move the row in that gap and see
 //!   the transaction's store condition send it under the root it names.
+//! * a lost version check on the write of `update_item_impl`, a lost TTL claim
+//!   before it, and a record of the windows its retries slept below with the
+//!   sleeps skipped, so a test can see which windows a call that loses every
+//!   attempt waits in, and how many.
 
 use std::time::Duration;
 
@@ -148,6 +159,7 @@ mod armed {
         pub(super) restore_batch_size: HashMap<String, usize>,
         pub(super) progress_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) after_restore_claim_check: HashMap<String, Arc<Pause>>,
+        pub(super) restore_clock_lead: HashMap<String, Duration>,
         pub(super) insert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) index_entry_batch_errors: HashMap<String, usize>,
         pub(super) forget_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
@@ -165,8 +177,12 @@ mod armed {
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_restore_copy: HashMap<String, Arc<Pause>>,
+        pub(super) after_legacy_bucket_read: HashMap<String, Arc<Pause>>,
         pub(super) convert_refusals: HashMap<String, usize>,
         pub(super) legacy_keys_page: Option<i32>,
+        pub(super) update_item_lost_writes: HashMap<String, usize>,
+        pub(super) update_item_lost_claims: HashMap<String, usize>,
+        pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -393,6 +409,28 @@ pub(crate) async fn after_restore_claim_check(table_id: &str) {
     let _ = table_id;
 }
 
+/// Make the legacy restore copies of jobs of `account_id` read this host's
+/// clock `lead` ahead when they take their write timestamp, as a host whose
+/// clock leads the Cassandra nodes' reads it.
+#[cfg(feature = "test-hooks")]
+pub fn set_restore_clock_lead(account_id: &str, lead: Duration) {
+    armed::with_hooks(|hooks| {
+        hooks.restore_clock_lead.insert(account_id.to_owned(), lead);
+    });
+}
+
+/// The lead in microseconds a test set for the legacy restore copies of jobs
+/// of `account_id` with [`set_restore_clock_lead`]; 0 otherwise.
+pub(crate) fn restore_clock_lead_micros(account_id: &str) -> i64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(lead) = armed::with_hooks(|hooks| hooks.restore_clock_lead.get(account_id).copied())
+    {
+        return i64::try_from(lead.as_micros()).unwrap_or(i64::MAX);
+    }
+    let _ = account_id;
+    0
+}
+
 /// Make the next progress lightweight transactions of the store-backed
 /// `bulk_load` of jobs of `account_id` answer `WriteOutcome::Unknown`, one
 /// fault per write in the order given: [`ProgressWriteFault::Landed`] runs
@@ -574,6 +612,35 @@ pub(crate) async fn before_legacy_restore_copy(backup_arn: &str) {
         pause.hold().await;
     }
     let _ = backup_arn;
+}
+
+/// Arm a pause in the next legacy restore copy of `backup_arn`, after it has
+/// checked its claim and read its first payload bucket and before it writes
+/// any item, so a test can make the copy lose its claim in that gap. Taken
+/// once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_legacy_restore_bucket_read(backup_arn: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_legacy_bucket_read
+            .insert(backup_arn.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here, after the read of payload bucket 0, if a test armed
+/// [`pause_after_legacy_restore_bucket_read`] for `backup_arn`. The buckets
+/// read ahead of it do not hold: the copy writes bucket 0's items first.
+pub(crate) async fn after_legacy_restore_bucket_read(backup_arn: &str, bucket: i64) {
+    #[cfg(feature = "test-hooks")]
+    if bucket == 0
+        && let Some(pause) =
+            armed::with_hooks(|hooks| hooks.after_legacy_bucket_read.remove(backup_arn))
+    {
+        pause.hold().await;
+    }
+    let _ = (backup_arn, bucket);
 }
 
 /// The fault the next conversion lightweight transaction of `backup_arn`
@@ -1050,5 +1117,120 @@ pub(crate) fn progress_write_fault(account_id: &str) -> Option<ProgressWriteFaul
     {
         let _ = account_id;
         None
+    }
+}
+
+/// Make the next `count` writes of `update_item_impl` on tables of
+/// `account_id` report a lost version check without running the write, so a
+/// test can make a call lose every attempt.
+#[cfg(feature = "test-hooks")]
+pub fn lose_update_item_writes(account_id: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_lost_writes
+            .insert(account_id.to_owned(), count);
+    });
+}
+
+/// Make the next `count` TTL claims of `update_item_impl` on tables of
+/// `account_id` report a held claim without running the claim.
+#[cfg(feature = "test-hooks")]
+pub fn lose_update_item_claims(account_id: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_lost_claims
+            .insert(account_id.to_owned(), count);
+    });
+}
+
+/// Record the window of every retry sleep of `update_item_impl` on tables of
+/// `account_id`, and skip the sleeps, until [`take_update_item_sleeps`].
+#[cfg(feature = "test-hooks")]
+pub fn record_update_item_sleeps(account_id: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_sleeps
+            .insert(account_id.to_owned(), Vec::new());
+    });
+}
+
+/// The windows, in milliseconds and in order, that
+/// [`record_update_item_sleeps`] recorded for `account_id`. Disarms the
+/// record.
+#[cfg(feature = "test-hooks")]
+pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
+    armed::with_hooks(|hooks| {
+        hooks
+            .update_item_sleeps
+            .remove(account_id)
+            .unwrap_or_default()
+    })
+}
+
+/// Disarm the lost writes and lost claims armed for `account_id`.
+#[cfg(feature = "test-hooks")]
+pub fn clear_update_item_losses(account_id: &str) {
+    armed::with_hooks(|hooks| {
+        hooks.update_item_lost_writes.remove(account_id);
+        hooks.update_item_lost_claims.remove(account_id);
+    });
+}
+
+/// Whether a test asked for the next write of `update_item_impl` on
+/// `account_id` to be lost; takes one of the armed losses.
+pub(crate) fn update_item_write_lost(account_id: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| take_loss(&mut hooks.update_item_lost_writes, account_id))
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        false
+    }
+}
+
+/// Whether a test asked for the next TTL claim of `update_item_impl` on
+/// `account_id` to be lost; takes one of the armed losses.
+pub(crate) fn update_item_claim_lost(account_id: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| take_loss(&mut hooks.update_item_lost_claims, account_id))
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        false
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: &str) -> bool {
+    match losses.get_mut(account_id) {
+        Some(left) if *left > 0 => {
+            *left -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the sleep of `window_ms` of `update_item_impl` on `account_id` is
+/// skipped because a test records the windows; records the window.
+pub(crate) fn update_item_sleep_skipped(account_id: &str, window_ms: u64) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| match hooks.update_item_sleeps.get_mut(account_id) {
+            Some(windows) => {
+                windows.push(window_ms);
+                true
+            }
+            None => false,
+        })
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = (account_id, window_ms);
+        false
     }
 }

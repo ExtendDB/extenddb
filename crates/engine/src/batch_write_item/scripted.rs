@@ -152,7 +152,7 @@ impl DataEngine for Scripted {
         &self,
         _ops: &[TransactWriteOp<'_>],
         _idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 
@@ -187,6 +187,7 @@ pub(super) fn table(name: &str) -> TableKeyInfo {
         local_secondary_indexes: vec![],
         stream_specification: None,
         vector_indexes: vec![],
+        creation_date_time: 0.0,
     }
 }
 
