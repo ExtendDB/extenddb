@@ -286,8 +286,16 @@ fn a_re_enabled_table_has_two_streams_and_only_the_new_one_is_enabled() {
     );
     assert_eq!(open_shard_ids(&shards).len(), 4);
 
-    // Each ARN accepts only its own stream's shards.
-    validate_shard(Some(&t), OLD, &shards, &old.shards[0].shard_id).unwrap();
+    // Each ARN accepts only its own stream's shards, and answers the shard's
+    // ending number: the old stream's shards are closed, the new one's open.
+    assert_eq!(
+        validate_shard(Some(&t), OLD, &shards, &old.shards[0].shard_id).unwrap(),
+        Some("5".to_owned())
+    );
+    assert_eq!(
+        validate_shard(Some(&t), NEW, &shards, &new.shards[0].shard_id).unwrap(),
+        None
+    );
     for (label, shard) in [
         (OLD, &new.shards[0].shard_id),
         (NEW, &old.shards[0].shard_id),
