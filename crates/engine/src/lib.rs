@@ -7,6 +7,7 @@
 //! inputs, dispatches operations by name, and translates storage errors into
 //! `DynamoDB`-format error responses.
 
+mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm; on wasm32 `dispatch` refuses its four operations
@@ -23,7 +24,7 @@ pub use backup::{
     read_identity_bounded, reconciler, store_identity, store_maintenance, sync,
 };
 mod backup_requests;
-pub use backup_requests::refuse_point_in_time_recovery;
+pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -50,10 +51,11 @@ mod legacy_filter;
 mod list_tables;
 #[cfg(feature = "partiql")]
 mod partiql;
+mod per_table_capacity;
 mod pre_dispatch;
 #[cfg(test)]
 mod test_context;
-pub use pre_dispatch::{ParsedRequest, parse_request};
+pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
 // `private_fs` creates the private directories the filesystem-backed
 // import/export use; it has no wasm32 consumer and uses unix/windows file
 // APIs, so it is compiled only off wasm.
@@ -74,6 +76,7 @@ mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod table_lifecycle;
 mod tagging;
 mod transact_get_items;
 mod transact_write_helpers;
@@ -132,8 +135,8 @@ use extenddb_core::types::TableKeyInfo;
 ///
 /// Real `DynamoDB` validates the operation name before checking authentication.
 /// An unknown operation with no auth headers returns `UnknownOperationException`,
-/// not `MissingAuthenticationToken`. `parse_request` applies this check, and
-/// the server calls it before auth.
+/// not `MissingAuthenticationToken`. `check_operation` applies this check:
+/// the server calls it before auth, and `parse_request` calls it first.
 #[must_use]
 pub fn is_known_operation(operation: &str) -> bool {
     matches!(

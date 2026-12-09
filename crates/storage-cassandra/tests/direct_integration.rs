@@ -34,6 +34,8 @@ mod consistency_levels;
 mod consistency_shape;
 #[path = "direct/delete_item.rs"]
 mod delete_item;
+#[path = "direct/deleting_window.rs"]
+mod deleting_window;
 #[path = "direct/groups.rs"]
 mod groups;
 #[path = "direct/gsi_worker_pass.rs"]
@@ -62,6 +64,12 @@ mod put_get_item;
 mod query;
 #[path = "direct/query_rows_without_item.rs"]
 mod query_rows_without_item;
+#[path = "direct/restore_timing.rs"]
+mod restore_timing;
+#[path = "direct/restore_write.rs"]
+mod restore_write;
+#[path = "direct/restore_write_controls.rs"]
+mod restore_write_controls;
 #[path = "direct/roles.rs"]
 mod roles;
 #[path = "direct/scan.rs"]

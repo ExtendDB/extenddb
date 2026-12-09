@@ -16,6 +16,8 @@ use extenddb_storage::util::{sk_info, string_prefix_upper_bound};
 
 use super::key_text::{parse_sk, pk_to_text};
 
+use super::index::db_error;
+
 /// Extra pagination bind values for index queries.
 ///
 /// Built in `query_scan.rs` in the same branch that generates the SQL placeholders,
@@ -233,10 +235,7 @@ pub(crate) async fn execute_query_sql(
         }
     }
 
-    let rows: Vec<(serde_json::Value,)> = query
-        .fetch_all(pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    let rows: Vec<(serde_json::Value,)> = query.fetch_all(pool).await.map_err(db_error)?;
 
     Ok(rows.into_iter().map(|(v,)| v).collect())
 }
@@ -380,10 +379,7 @@ pub(crate) async fn execute_scan_sql(
         }
     }
 
-    let rows: Vec<(serde_json::Value,)> = query
-        .fetch_all(pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    let rows: Vec<(serde_json::Value,)> = query.fetch_all(pool).await.map_err(db_error)?;
 
     Ok(rows.into_iter().map(|(v,)| v).collect())
 }

@@ -1,32 +1,36 @@
+---
+description: "The threat model, SigV4 authentication, IAM policy evaluation, TLS, console security and input validation."
+---
+
 # Security Model
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
-This document describes the security architecture of extenddb, including the threat model, authentication and authorization mechanisms, transport security, and operational security controls.
+This document describes the security architecture of ExtendDB, including the threat model, authentication and authorization mechanisms, transport security, and operational security controls.
 
 ## Threat Model
 
-### What extenddb Protects
+### What ExtendDB Protects
 
 - **Data confidentiality**: Items stored in DynamoDB tables are accessible only to authenticated and authorized principals.
 - **Data integrity**: Write operations are atomic (including stream records, index updates, and side effects). Concurrent writes serialize on PostgreSQL row locks.
 - **Access control**: IAM policies enforce least-privilege access. Explicit Deny always takes precedence.
 - **Credential security**: Access key secrets are encrypted at rest (AES-256-GCM). Console passwords are hashed (bcrypt).
-- **Transport security**: TLS encrypts data in transit between clients and extenddb. TLS is mandatory — the server refuses to start without it.
+- **Transport security**: TLS encrypts data in transit between clients and ExtendDB. TLS is mandatory: the server refuses to start without it.
 
 ### Trust Boundaries
 
-1. **Client ↔ extenddb**: Untrusted. All input is validated. SigV4 signatures are verified. IAM policies are evaluated.
-2. **extenddb ↔ PostgreSQL**: Trusted network. The PostgreSQL connection string contains credentials. Use TLS for the PostgreSQL connection in production (`sslmode=require` in the connection string).
+1. **Client ↔ ExtendDB**: Untrusted. All input is validated. SigV4 signatures are verified. IAM policies are evaluated.
+2. **ExtendDB ↔ PostgreSQL**: Trusted network. The PostgreSQL connection string contains credentials. Use TLS for the PostgreSQL connection in production (`sslmode=require` in the connection string).
 3. **Admin ↔ Management API/Console**: Authenticated via admin credentials or IAM user credentials. CSRF tokens protect the web console.
 4. **Catalog database contents**: Credential-equivalent in the default configuration. Without `[auth.encryption] key_file`, the AES-256-GCM key that encrypts access key secrets (the catalog key) lives in the catalog `settings` table alongside the ciphertext it protects, so read access to the catalog database yields every stored access key secret. With `key_file` set, the catalog holds only the data encryption key (DEK) wrapped under a key-encryption key (KEK) kept in a file on the server host, so a reader of the catalog or of a catalog copy gets no stored secret unless they also hold the KEK, or the copy predates the switch to the KEK file. On PostgreSQL the same table holds `data_database_connection_string`, the login for the data database; the console, the management API and the `settings` CLI mask it, and without `key_file` a reader of the catalog database gets it in full. After the switch that row is encrypted under the DEK as well. Treat catalog read access, and any catalog backup taken without a KEK file, as equivalent to holding those credentials. See [Credential Storage](#credential-storage) and [Attackers and what each gets](#attackers-and-what-each-gets).
 5. **Server host**: Credential-equivalent as well. `extenddb.toml` holds the catalog connection string. A running server keeps the key that opens stored secrets (the catalog key or the DEK) and one SigV4 signing key per access key and scope date in the locked key store, memory that stays out of swap and out of core dumps; it holds no plaintext secret outside the moment of a cache miss. Read access to the config file yields the catalog login. Root on the host can read the server's memory and therefore the DEK, under every delivery route of the KEK file.
 
 ### Out of Scope
 
-- **PostgreSQL security**: extenddb relies on PostgreSQL access controls and network security. Securing the PostgreSQL instance (firewall rules, TLS, authentication) is the operator's responsibility.
+- **PostgreSQL security**: ExtendDB relies on PostgreSQL access controls and network security. Securing the PostgreSQL instance (firewall rules, TLS, authentication) is the operator's responsibility.
 - **Operating system security**: File permissions on `extenddb.toml`, TLS keys, and the PID file are the operator's responsibility. The server sets the modes of the export files and of the import and export directories it creates ([Import and Export Files](#import-and-export-files)).
-- **Key management**: extenddb generates the credential encryption key locally. By default it stores that key unwrapped in the catalog database. With `[auth.encryption] key_file` set, it keeps the key-encryption key in a file outside the catalog, which any tool that delivers a secret to a service as a file can hold: systemd credentials sealed to a Trusted Platform Module (TPM), a Kubernetes Secret volume, a Docker swarm or Podman secret (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section). extenddb does not use a network key service, and it has no hardware key source of its own in this release: root on the running host can read the KEK file through every delivery route and the DEK from the server's memory. Deployments that must keep the key from root need protection below extenddb, for example an encrypted volume or a managed database with a customer-managed KMS key.
+- **Key management**: ExtendDB generates the credential encryption key locally. By default it stores that key unwrapped in the catalog database. With `[auth.encryption] key_file` set, it keeps the key-encryption key in a file outside the catalog, which any tool that delivers a secret to a service as a file can hold: systemd credentials sealed to a Trusted Platform Module (TPM), a Kubernetes Secret volume, a Docker swarm or Podman secret (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section). ExtendDB does not use a network key service, and it has no hardware key source of its own in this release: root on the running host can read the KEK file through every delivery route and the DEK from the server's memory. Deployments that must keep the key from root need protection below ExtendDB, for example an encrypted volume or a managed database with a customer-managed KMS key.
 
 ### Attackers and what each gets
 
@@ -47,7 +51,7 @@ Some plaintext stays in memory as today: the TLS private key inside rustls, the 
 
 ### Builtin IAM (`auth.provider = "builtin"`)
 
-extenddb uses SigV4 signature verification with a local credential store and IAM policy engine. This is the only supported authentication mode — the server refuses to start without it. The `auth.provider` setting defaults to `"builtin"`. Setting it to `"none"` causes a startup error.
+ExtendDB uses SigV4 signature verification with a local credential store and IAM policy engine. This is the only supported authentication mode; the server refuses to start without it. The `auth.provider` setting defaults to `"builtin"`. Setting it to `"none"` causes a startup error.
 
 #### SigV4 Verification
 
@@ -63,7 +67,7 @@ The steps run in this order; every rejection is HTTP 400.
 8. Derive the signing key (HMAC-SHA256 chain over date, region, service, "aws4_request") and compare the computed signature with the provided one in constant time; mismatch: `InvalidSignatureException`
 9. Apply the deferred decisions from steps 5 and 6, after the signature check so that failure paths take the same time: an inactive key or a wrong or missing token is `UnrecognizedClientException`
 
-Request bodies are parsed before authentication (the service does the same), so a malformed body returns `SerializationException` whatever the signature. Headers not named in `SignedHeaders` do not take part in verification; the service behaves the same way, and clients sign every `x-amz-*` header they send.
+A request body's JSON syntax is checked before authentication at every nesting depth (the service does the same). A body that fails the check returns `SerializationException` whatever the signature. In a body nested deeper than 127 levels, the syntax check reads only the first JSON value. It follows the service in four places. It does not check UTF-8 or surrogate escapes in strings. It reads a number as `-` or a digit and any run of digits, `+`, `-`, `.`, `e` and `E` after it. It takes any byte from `0` to `g` (0x30 to 0x67) as one of the four after `\u`. It skips NUL, vertical tab and form feed between tokens. So bytes after that value, an invalid UTF-8 byte and a lone surrogate escape reach authentication. So do a number such as `01`, `1.`, `1e` or `-`, an escape such as `\u12G4`, and one of those three bytes between tokens. Only the parse after authentication refuses them. A body nested deeper than 127 levels is parsed only after authentication, so an unauthenticated request never makes a worker thread recurse past that depth. Headers not named in `SignedHeaders` do not take part in verification; the service behaves the same way, and clients sign every `x-amz-*` header they send.
 
 #### Credential Types
 
@@ -76,7 +80,7 @@ Request bodies are parsed before authentication (the service does the same), so 
 
 - Secret keys encrypted with AES-256-GCM. The key that encrypts them depends on `[auth.encryption] key_file`:
     - Not set (the default): the catalog key, generated during `extenddb init` and stored unwrapped in the catalog `settings` table, under the key `encryption_key`. The additional authenticated data (AAD) of each secret is its access key ID.
-    - Set: the data encryption key (DEK), a 32-byte key that the catalog holds wrapped under the key-encryption key (KEK) in that file, in the `settings` row `encryption_key_ring`. The ring also records the KEK's id (an HMAC of the KEK, which identifies it without revealing it) and the state of an unfinished switch or rotation. The AAD of each secret binds it to its row (catalog id, table, access key ID, account, principal name, session name and expiry). The server reads the KEK file once at startup, unwraps the DEK into the locked key store and wipes the KEK from memory.
+    - Set: the data encryption key (DEK), a 32-byte key that the catalog holds wrapped under the key-encryption key (KEK) in that file, in the `settings` row `encryption_key_ring`. The ring also records the KEK's id (an HMAC of the KEK, which identifies it without revealing it) and the state of an unfinished switch or rotation. The AAD of each secret binds it to its row (catalog id, table, access key ID, account, principal name, session name and expiry). The server reads the KEK file at startup, unwraps the DEK into the locked key store and wipes the KEK from memory. On PostgreSQL it also reads the file earlier, for the catalog check that runs before the server binds its port. That check unwraps the DEK into unlocked memory to open the encrypted connection string row. It wipes both keys by its end.
 - Without a KEK file, the encryption key and the ciphertext it protects share one trust domain: anyone who can read the catalog database can decrypt every stored access key secret. Restrict catalog database access to the extenddb service account, and protect catalog backups to the same standard as the credentials themselves. With a KEK file, a catalog copy opens only with the KEK that its ring names.
 - The management API and web console redact `encryption_key` and `encryption_key_ring` from settings responses. The key is readable only with catalog database access: a database client, or `extenddb settings get encryption_key --show-secret` on a host that holds the catalog connection string. `extenddb settings set` refuses both rows.
 - The KEK file holds 32 random bytes in standard base64 with padding (44 characters), with at most one trailing newline. The server and every `extenddb encryption-key` command refuse a file that others can read, that is not owned by the server's user or root, or whose parent directories a user other than the owner can write to (the admin guide's [Encryption Key](05-admin-guide.md#encryption-key) section gives the rule in full and the delivery routes).
@@ -147,7 +151,7 @@ Flushing a cache does not revoke anything by itself: it only makes the server re
 
 ## Authorization
 
-### Policy Evaluation — 5-Phase IAM Algorithm
+### Policy Evaluation: 5-Phase IAM Algorithm
 
 When `auth.provider = "builtin"`, every authenticated DynamoDB API request is authorized against IAM policies, except these, which get an answer without an IAM decision:
 
@@ -157,13 +161,13 @@ When `auth.provider = "builtin"`, every authenticated DynamoDB API request is au
 - A PartiQL request that is refused before any of its statements is authorized: a member outside its constraints, or a statement that does not parse or breaks a rule of its form. The server authorizes a PartiQL request per statement.
 - A request the server cannot authorize because of a fault, such as a failed key lookup, which gets a server error.
 
-In dev mode no request gets an IAM decision. The evaluation follows the same algorithm as real AWS IAM:
+In dev mode no request gets an IAM decision. The evaluation follows the same algorithm as AWS IAM:
 
-1. **Explicit Deny** — scan all policies (identity, permissions boundary, session). If any Deny statement matches the action, resource, and conditions → **DENY**.
-2. **Permissions Boundary** — if a permissions boundary is set on the user or role, it must contain an Allow statement matching the action, resource, and conditions. If not → **DENY**.
-3. **Session Policy** — if the request uses AssumeRole credentials with a session policy, the session policy must contain a matching Allow. If not → **DENY**.
-4. **Identity Allow** — scan identity policies (user inline policies, group inline policies, role inline policies). If any Allow statement matches → **ALLOW**.
-5. **Implicit Deny** — no matching Allow found → **DENY**.
+1. **Explicit Deny**: scan all policies (identity, permissions boundary, session). If any Deny statement matches the action, resource, and conditions → **DENY**.
+2. **Permissions Boundary**: if a permissions boundary is set on the user or role, it must contain an Allow statement matching the action, resource, and conditions. If not → **DENY**.
+3. **Session Policy**: if the request uses AssumeRole credentials with a session policy, the session policy must contain a matching Allow. If not → **DENY**.
+4. **Identity Allow**: scan identity policies (user inline policies, group inline policies, role inline policies). If any Allow statement matches → **ALLOW**.
+5. **Implicit Deny**: no matching Allow found → **DENY**.
 
 Policy sources collected for evaluation:
 - User inline policies
@@ -216,7 +220,7 @@ Policy variables (e.g., `${aws:PrincipalTag/Team}`) are expanded in condition va
 
 ### Access Control Patterns
 
-extenddb supports the same access control patterns as real AWS IAM:
+ExtendDB supports the same access control patterns as AWS IAM:
 
 **Identity-Based Access Control (IBAC)**: Attach policies directly to IAM users. Each user's policies define what they can do.
 
@@ -264,7 +268,7 @@ Resources are identified by ARN: `arn:aws:dynamodb:<region>:<account-id>:table/<
 
 ### TLS Configuration
 
-TLS is mandatory. The server refuses to start with `tls.enabled = false`. extenddb uses rustls (no OpenSSL dependency).
+TLS is mandatory. The server refuses to start with `tls.enabled = false`. ExtendDB uses rustls (no OpenSSL dependency).
 
 - `extenddb init` generates a self-signed certificate and private key at `~/.extenddb/tls/`
 - Production deployments should replace with CA-signed certificates
@@ -278,7 +282,11 @@ key_path = "/etc/extenddb/tls/key.pem"
 
 ### Certificate Rotation
 
-Replace the certificate and key files, then restart extenddb. There is no hot-reload for TLS certificates.
+Replace the certificate and key files, then restart ExtendDB. There is no hot-reload for TLS certificates.
+
+### Development image
+
+Everything above describes a production build. The [`extenddb/extenddb-dev` image](../dev-image.md) is compiled with the `dev-mode` feature, which exists for local development and CI only. In that build the server listens on plain HTTP, seeds a published example access key on every start, and treats any request signed with a seeded key as authorized; SigV4 signatures are still verified and the standard `AWS_*` variables in the environment are never used as credentials. The feature compiles only with the SQLite backend and the image is published with its port bound to the loopback interface in every example. It must not be reachable from other machines.
 
 ## Web Console Security
 
@@ -322,9 +330,9 @@ A password can be guessed against one user from many addresses at 5 attempts per
 
 ## Provisioned Throughput Throttling
 
-extenddb includes a token bucket rate limiter for provisioned throughput enforcement. When `server.throttling_enabled = true` in `extenddb.toml`, read and write requests are throttled against the table's provisioned RCU/WCU limits. Requests that exceed the limit receive `ProvisionedThroughputExceededException` (HTTP 400), matching real DynamoDB behavior.
+ExtendDB includes a token bucket rate limiter for provisioned throughput enforcement. When `server.throttling_enabled = true` in `extenddb.toml`, read and write requests are throttled against the table's provisioned RCU/WCU limits. Requests that exceed the limit receive `ProvisionedThroughputExceededException` (HTTP 400), matching the DynamoDB service behavior.
 
-Token buckets are purely in-memory operational state — not cached database state. They are recreated on server restart.
+Token buckets are in-memory operational state, not cached database state. They are recreated on server restart.
 
 ## Input Validation
 
@@ -333,8 +341,8 @@ Token buckets are purely in-memory operational state — not cached database sta
 Input validation is layered:
 
 1. **Server layer**: Request size limits, header validation, content-type checks
-2. **Engine layer**: All user-supplied strings validated before reaching storage — table names, attribute names, expression strings, policy documents
-3. **Storage layer**: Parameterized queries only — no dynamic SQL construction from user input
+2. **Engine layer**: All user-supplied strings validated before reaching storage: table names, attribute names, expression strings, policy documents
+3. **Storage layer**: Parameterized queries only: no dynamic SQL construction from user input
 
 ### Expression Limits
 
@@ -365,7 +373,7 @@ Import/export file paths are validated:
 
 ## Error Message Security
 
-- DynamoDB-fidelity error messages reproduce real DynamoDB exactly (no additional information)
+- DynamoDB-fidelity error messages reproduce the DynamoDB service exactly (no additional information)
 - Internal errors (database connection failures, SQL errors, I/O errors) are logged server-side but return generic messages to clients
 - Stack traces, file paths, and SQL text are never exposed to clients
 
@@ -381,7 +389,7 @@ Import/export file paths are validated:
 ### Logging
 
 - The server logs to syslog when it runs as a daemon and to stderr with `--foreground`, and writes no log files of its own
-- Some management operations are audit-logged at WARN, with target `extenddb::audit::manage` or `extenddb::audit::settings`: DeleteAdmin, user and role tag changes, AssumeRole (granted, and refused by the role's trust policy), and settings changes made through the management API. `extenddb settings set` changes the catalog without the server and prints its entry on its own standard output, so the server writes no audit entry for that change. Other management changes, such as creating or deleting IAM users, roles, access keys and policies, are not audit-logged
+- Some management operations are audit-logged at WARN, with target `extenddb::audit::manage` or `extenddb::audit::settings`: DeleteAdmin, user and role tag changes, AssumeRole (granted, and refused by the role's trust policy), and settings changes made through the management API. `extenddb settings set` changes the catalog without the server and prints its entry on its own standard output, so the server writes no audit entry for that change. Other management changes are not audit-logged. These include creating admin users, group membership and permissions boundary changes, password changes and credential import. Creating and deleting accounts, IAM users, groups, roles, access keys and policies are not audit-logged either
 - Audit entries are WARN events, so none are written while the log level (`logging.level`, or the `log_level` setting, which overrides it) is `error`, or while `logging.level` is `off` or a filter that turns the `extenddb::audit` targets off
 - Cache flushes (`cache invalidate`) are logged at INFO with the admin name, the scope and its selectors, so they are not recorded when the log level (`logging.level`, or the `log_level` setting, which overrides it) is `warn` or `error`
 - Log messages do not contain secret keys, passwords, or item data. Access key IDs can appear, for example in cache flush records
@@ -413,7 +421,7 @@ Without `[auth.encryption] key_file`, the encryption key is stored in the catalo
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
