@@ -235,13 +235,18 @@ impl CassandraBootstrapper {
                     StorageError::Internal("Missing storage.cassandra section".into())
                 })?;
 
-            let config: CassandraStorageConfig =
+            let mut config: CassandraStorageConfig =
                 cassandra_config
                     .clone()
                     .try_into()
                     .map_err(|e: toml::de::Error| {
                         StorageError::Internal(format!("Invalid Cassandra config: {e}"))
                     })?;
+            // As the loader does, so the section `init` writes names the
+            // files `serve` reads after it changes its directory to `/`.
+            if let Ok(cwd) = std::env::current_dir() {
+                extenddb_storage::config::StorageConfig::make_paths_absolute(&mut config, &cwd);
+            }
 
             // Check for conflicts between CLI args and config values
             if let Some(ref cli_cp) = cassandra_contact_points {

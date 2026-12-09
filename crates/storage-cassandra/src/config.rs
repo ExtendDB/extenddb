@@ -133,6 +133,22 @@ impl Default for CassandraTlsConfig {
 }
 
 impl CassandraTlsConfig {
+    /// `ca_path`, `client_cert_path` and `client_key_path` made absolute
+    /// against `cwd` ([`extenddb_storage::config::absolute_path`]), as the
+    /// backup paths are. An empty path stays empty, for the read to refuse.
+    fn make_paths_absolute(&mut self, cwd: &std::path::Path) {
+        let paths = [
+            &mut self.ca_path,
+            &mut self.client_cert_path,
+            &mut self.client_key_path,
+        ];
+        for path in paths.into_iter().flatten().filter(|path| !path.is_empty()) {
+            *path = extenddb_storage::config::absolute_path(path, cwd)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+
     /// The keys other than `enabled` that are set, with their values, in
     /// the order the section declares them: the connection string's query
     /// and the section `init` writes carry these.
@@ -435,6 +451,15 @@ impl extenddb_storage::config::StorageConfig for CassandraStorageConfig {
     fn max_catalog_connections(&self) -> u32 {
         // Cassandra uses same connection pool for catalog and data
         self.max_connections
+    }
+
+    /// The TLS section's paths, and the connection string rebuilt, since its
+    /// query carries them.
+    fn make_paths_absolute(&mut self, cwd: &std::path::Path) {
+        if let Some(tls) = self.tls.as_mut() {
+            tls.make_paths_absolute(cwd);
+            self.rebuild_cached_connection_string();
+        }
     }
 
     fn clone_box(&self) -> Box<dyn extenddb_storage::config::StorageConfig> {

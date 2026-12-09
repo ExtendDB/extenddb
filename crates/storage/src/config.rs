@@ -25,6 +25,34 @@ impl StartupWarning {
     }
 }
 
+/// Expand a leading `~` in a path to `$HOME`. Returns the input unchanged
+/// if `$HOME` is unset or the path does not start with `~`.
+#[must_use]
+pub fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}{rest}");
+    }
+    path.to_owned()
+}
+
+/// `path` with a leading `~` expanded ([`expand_tilde`]), then joined to
+/// `cwd` when it is still relative. The config loader applies it to the
+/// paths of the config file while the working directory is still the
+/// shell's, because `serve` changes its working directory to `/` when it
+/// detaches.
+#[must_use]
+pub fn absolute_path(path: &str, cwd: &std::path::Path) -> std::path::PathBuf {
+    let expanded = std::path::PathBuf::from(expand_tilde(path));
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    }
+}
+
 /// Configuration interface for storage backends.
 ///
 /// Each backend implements this trait to expose connection parameters
@@ -83,6 +111,11 @@ pub trait StorageConfig: Send + Sync + std::fmt::Debug {
     fn database_location(&self) -> Result<Option<std::path::PathBuf>, String> {
         Ok(self.database_file())
     }
+
+    /// Make the file paths of the section absolute against `cwd` with
+    /// [`absolute_path`]; the config loader calls it at load, as it does for
+    /// the backup paths. The default has no path to change.
+    fn make_paths_absolute(&mut self, _cwd: &std::path::Path) {}
 
     /// Clone this config into a boxed trait object.
     fn clone_box(&self) -> Box<dyn StorageConfig>;

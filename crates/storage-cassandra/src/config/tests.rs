@@ -380,6 +380,42 @@ fn the_tls_section_parses_with_its_defaults() {
     );
 }
 
+/// `ca_path`, `client_cert_path` and `client_key_path` are made absolute
+/// against the directory given (the shell's at load), `~` first, as the
+/// backup paths are, so a daemon `serve`, which changes its directory to
+/// `/`, reads the same files. An absolute or an empty path stays as it is,
+/// `server_name` is not a path, and the connection string carries the new
+/// paths.
+#[test]
+fn the_tls_paths_are_made_absolute_at_load() {
+    use extenddb_storage::config::StorageConfig as _;
+    let tilde = format!("{}/ca.pem", std::env::var("HOME").expect("HOME"));
+    let rows = [
+        ("ca.pem", "/srv/extenddb/ca.pem"),
+        ("certs/ca.pem", "/srv/extenddb/certs/ca.pem"),
+        ("/etc/extenddb/ca.pem", "/etc/extenddb/ca.pem"),
+        ("~/ca.pem", tilde.as_str()),
+        ("", ""),
+    ];
+    for (written, absolute) in rows {
+        let mut config: CassandraStorageConfig = toml::from_str(&format!(
+            "contact_points = [\"localhost:9042\"]\n[tls]\nca_path = \"{written}\"\n\
+             server_name = \"cass.internal\"\nclient_cert_path = \"{written}\"\n\
+             client_key_path = \"{written}\"\n"
+        ))
+        .expect("the section parses");
+        config.ensure_cached_connection_string();
+        config.make_paths_absolute(std::path::Path::new("/srv/extenddb"));
+        let tls = config.tls.clone().expect("the section");
+        for path in [&tls.ca_path, &tls.client_cert_path, &tls.client_key_path] {
+            assert_eq!(path.as_deref(), Some(absolute), "{written:?}");
+        }
+        assert_eq!(tls.server_name.as_deref(), Some("cass.internal"));
+        let parts = CassandraStorageConfig::connection_parts(config.connection_config());
+        assert_eq!(parts.tls, config.tls, "{written:?}");
+    }
+}
+
 /// Issue #472: the connection string carries `[storage.cassandra.tls]`, so a
 /// session built from it alone (`init`'s migration lock, `migrate`,
 /// `settings`, `verify`, `encryption-key`) connects as the config says. Each

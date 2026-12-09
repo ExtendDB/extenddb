@@ -356,7 +356,9 @@
 # enabled = true
 
 # PEM bundle of the certificate authorities that signed the node
-# certificates. Unset: the platform's root certificates. No default.
+# certificates. Unset: the platform's root certificates. A relative path, here
+# and in the two client keys below, is made absolute against the working
+# directory when the file is read, after a leading `~` expands. No default.
 # ca_path = "/etc/extenddb/cassandra-ca.pem"
 
 # The name every node certificate is checked against, a DNS name or an IP
