@@ -86,6 +86,36 @@ fn version_exhausted() -> StorageError {
     StorageError::Internal("the item's version has reached the largest bigint".to_owned())
 }
 
+/// [`next_row_version`] read from a clock that never gives this process the
+/// same reading twice, and whether that reading alone decided the version.
+/// When it did, no other `occ_write` of this process stores the same
+/// version, so the version a lost-answer check finds tells this write from
+/// theirs. When `previous + 1` decided it, another writer can store the same
+/// value. A write on another path, or in another process, can also read the
+/// same microsecond.
+///
+/// # Errors
+/// As [`next_row_version`].
+pub fn next_unique_row_version(previous: Option<i64>) -> Result<(i64, bool), StorageError> {
+    static LAST_TICK: AtomicI64 = AtomicI64::new(i64::MIN);
+    let now = now_micros();
+    let mut last = LAST_TICK.load(Ordering::Relaxed);
+    let tick = loop {
+        let tick = now.max(last.saturating_add(1));
+        // After the clock steps back, do not run ahead of it.
+        if tick > now.saturating_add(AHEAD_WARNING_MICROS) {
+            break None;
+        }
+        match LAST_TICK.compare_exchange_weak(last, tick, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break Some(tick),
+            Err(seen) => last = seen,
+        }
+    };
+    let version = next_row_version_at(previous, tick.unwrap_or(now))?;
+    let decided = tick.is_some_and(|tick| previous.is_none_or(|previous| tick > previous + 1));
+    Ok((version, decided))
+}
+
 /// Log that a row's version is ahead of this host's clock, at most once a
 /// minute.
 fn warn_version_ahead(next: i64, now: i64) {
@@ -178,6 +208,24 @@ mod tests {
             }
             previous = Some(next);
         }
+    }
+
+    #[test]
+    fn two_writers_of_one_row_in_one_process_get_different_versions() {
+        for previous in [None, Some(now_micros() - 1_000)] {
+            let (first, first_decided) = next_unique_row_version(previous).unwrap();
+            let (second, second_decided) = next_unique_row_version(previous).unwrap();
+            assert!(first_decided && second_decided, "previous {previous:?}");
+            assert_ne!(first, second, "previous {previous:?}");
+        }
+    }
+
+    #[test]
+    fn a_version_ahead_of_the_clock_does_not_decide_as_unique() {
+        let previous = now_micros() + 2_000_000;
+        let (version, decided) = next_unique_row_version(Some(previous)).unwrap();
+        assert_eq!(version, previous + 1);
+        assert!(!decided);
     }
 
     #[test]

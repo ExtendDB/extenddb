@@ -82,7 +82,11 @@
 //! * a lost version check on the write of `update_item_impl`, a lost TTL claim
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
-//!   attempt waits in, and how many.
+//!   attempt waits in, and how many;
+//! * a fault on the base-row lightweight transaction of `occ_write`, and a
+//!   pause after a lost answer and before the same statement is sent again,
+//!   so a test can see a lost answer settled and another write land in the
+//!   gap.
 
 use std::time::Duration;
 
@@ -93,11 +97,15 @@ use extenddb_storage::error::StorageError;
 /// `forget_available_backup_row`) answer `WriteOutcome::Unknown`:
 /// with the transaction run first (`Landed`: the answer was lost on its way
 /// back) or not run at all (`Lost`: the proposal never reached a replica).
-/// Each fault is taken by one write, in order.
+/// `Late`, which only `occ_write` takes, drops the answer and runs the
+/// statement after the next send or read of the same write, as a statement
+/// that reaches the node late. Each fault is taken by one backup catalog
+/// write, or by one send of `occ_write`, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgressWriteFault {
     Landed,
     Lost,
+    Late,
 }
 
 /// Where a test stops one row's `rewrite_store`, with an error, as a process
@@ -190,6 +198,8 @@ mod armed {
         pub(super) update_item_lost_writes: HashMap<String, usize>,
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
+        pub(super) occ_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
+        pub(super) after_occ_write_lost_answer: HashMap<String, Arc<Pause>>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -1272,4 +1282,64 @@ pub(crate) fn update_item_sleep_skipped(account_id: &str, window_ms: u64) -> boo
         let _ = (account_id, window_ms);
         false
     }
+}
+
+/// Make the next base-row lightweight transactions of `occ_write` on tables
+/// of `account_id` lose their answer, one fault per send in the order given:
+/// [`ProgressWriteFault::Landed`] runs the statement and drops its answer,
+/// [`ProgressWriteFault::Lost`] does not run it, and
+/// [`ProgressWriteFault::Late`] runs it after the next send or read of the
+/// same write. Sends after the last fault run as usual.
+#[cfg(feature = "test-hooks")]
+pub fn fail_occ_writes(account_id: &str, faults: &[ProgressWriteFault]) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .occ_write_faults
+            .insert(account_id.to_owned(), faults.iter().copied().collect());
+    });
+}
+
+/// The fault the next base-row lightweight transaction of `occ_write` on
+/// `account_id` takes, if a test armed one.
+pub(crate) fn occ_write_fault(account_id: &str) -> Option<ProgressWriteFault> {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| {
+            hooks
+                .occ_write_faults
+                .get_mut(account_id)
+                .and_then(std::collections::VecDeque::pop_front)
+        })
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        None
+    }
+}
+
+/// Arm a pause in the next `occ_write` on `account_id` that loses an answer,
+/// after the lost answer and before the statement is sent again. Taken once,
+/// then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_occ_write_lost_answer(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_occ_write_lost_answer
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed [`pause_after_occ_write_lost_answer`] for
+/// `account_id`.
+pub(crate) async fn after_occ_write_lost_answer(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) =
+        armed::with_hooks(|hooks| hooks.after_occ_write_lost_answer.remove(account_id))
+    {
+        pause.hold().await;
+    }
+    let _ = account_id;
 }

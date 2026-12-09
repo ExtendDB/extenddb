@@ -23,9 +23,24 @@ const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 
 /// Maximum OCC retry attempts before giving up.
 const OCC_MAX_RETRIES: u32 = 20;
-/// Attempts to read back the row after a lost-answer LWT, so a dropped
-/// connection can reconnect before the commit check gives up (#893).
+/// The probe budget of a lost-answer check after the first send: at most 5
+/// resends of the statement, and serial reads of the row on the same budget.
+/// The sleeps between probes add up to at most 1.55 s, so a dropped
+/// connection can reconnect.
 const COMMIT_CHECK_PROBES: u32 = 6;
+
+/// Sleep before probe `probe` (from 1) of a lost-answer check.
+async fn commit_check_backoff(probe: u32) {
+    tokio::time::sleep(std::time::Duration::from_millis(
+        50u64 << probe.saturating_sub(1),
+    ))
+    .await;
+}
+
+/// The error a test hook gives an `occ_write` send whose answer it drops.
+fn lost_answer_from_test_hook() -> cdrs_tokio::error::Error {
+    cdrs_tokio::error::Error::Timeout("answer dropped by a test hook".to_owned())
+}
 
 /// Sleep before the retry after zero-based attempt `attempt`, and return the
 /// window in milliseconds that the sleep is below. All three retry sites of
@@ -284,14 +299,7 @@ impl CassandraEngine {
             }
         }
 
-        // The version check lost to other single-item writers for the whole
-        // retry budget. No TransactWriteItems holds the row (that is the
-        // read-path TransactionConflict above), so this is contention the
-        // backend could not serialize now, not a held item. DynamoDB answers a
-        // single-item write with TransactionConflictException only while a
-        // transaction holds the item, so answer a retryable 503 that the SDKs
-        // retry rather than a 400 the application sees.
-        Err(StorageError::Transient(
+        Err(StorageError::TransactionConflict(
             "update_item: too many concurrent writers on this item".to_owned(),
         ))
     }
@@ -354,6 +362,157 @@ impl CassandraEngine {
         Ok((item_data.map(json_to_item).transpose()?, version))
     }
 
+    /// Run the base-row lightweight transaction of `occ_write`, and return
+    /// whether it applied.
+    ///
+    /// A lost answer leaves the write unknown: it may have committed, and a
+    /// statement still on its way can commit after any read of the row. When
+    /// the fence is a stored version, the same statement is sent again. Its
+    /// Paxos round completes or supersedes the first one, and a resend that
+    /// applies is this write's only commit. A refused resend is this write's
+    /// commit when a serial read finds this write's version, if that version
+    /// is unique to it (`next_unique_row_version`), and its image. When the
+    /// row still holds the fenced version, only a transaction's prepare
+    /// refused the resend, so it is sent again on the same budget.
+    ///
+    /// A create, or a row with no version, is not sent again: a delete would
+    /// match its fence again, and the resend would create the item a second
+    /// time. Only the serial read decides it.
+    ///
+    /// Any other outcome fails the call, and the update does not run again.
+    /// The first statement can still commit after that answer: when it is
+    /// late and a transaction that held the row rolls back, or for a create.
+    /// Another write in the same microsecond, in another process or on
+    /// another path of this one, can store the same version and image from
+    /// the same read, and then this write answers as committed.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_occ_lwt(
+        &self,
+        account_id: &str,
+        cql: &str,
+        values: cdrs_tokio::query::QueryValues,
+        data_keyspace: &str,
+        ddb_table: &str,
+        pk_text: &str,
+        sk: Option<&extenddb_storage::util::SortKeyValue>,
+        sk_col: Option<&'static str>,
+        item_json_str: &str,
+        (next_version, version_is_unique): (i64, bool),
+        fenced_version: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        use crate::test_hooks::ProgressWriteFault;
+        use cdrs_tokio::types::IntoRustByName as _;
+
+        let unknown = || {
+            StorageError::Internal("occ_write lwt: outcome unknown after a lost answer".to_owned())
+        };
+        let mut probe = 0;
+        let mut late_send = false;
+        loop {
+            if probe > 0 {
+                commit_check_backoff(probe).await;
+            }
+            let fault = crate::test_hooks::occ_write_fault(account_id);
+            let answer = match fault {
+                Some(ProgressWriteFault::Lost) => Err(lost_answer_from_test_hook()),
+                Some(ProgressWriteFault::Late) => {
+                    late_send = true;
+                    Err(lost_answer_from_test_hook())
+                }
+                _ => {
+                    let answer = self.session.run(Stmt::Lwt, cql, values.clone()).await;
+                    if late_send && probe > 0 {
+                        late_send = false;
+                        let _ = self.session.run(Stmt::Lwt, cql, values.clone()).await;
+                    }
+                    if fault.is_some() && answer.is_ok() {
+                        Err(lost_answer_from_test_hook())
+                    } else {
+                        answer
+                    }
+                }
+            };
+            let refused = match answer {
+                Ok(result) => {
+                    let applied = crate::cassandra_util::lwt_applied(&result)?;
+                    if applied || probe == 0 {
+                        return Ok(applied);
+                    }
+                    true
+                }
+                // A resend may also meet the pool still reconnecting.
+                Err(e) if probe > 0 || crate::cassandra_util::lwt_outcome_unknown(&e) => {
+                    tracing::warn!("occ_write lost the answer of its version check: {e}");
+                    if probe == 0 {
+                        crate::test_hooks::after_occ_write_lost_answer(account_id).await;
+                    }
+                    false
+                }
+                Err(e) => return Err(StorageError::Internal(format!("occ_write lwt: {e}"))),
+            };
+            probe += 1;
+            if fenced_version.is_some() && !refused {
+                if probe >= COMMIT_CHECK_PROBES {
+                    return Err(unknown());
+                }
+                continue;
+            }
+
+            // The same fault (a dropped connection) can break the read too, so
+            // it retries on the same budget to let the pool reconnect. The
+            // write may have committed, so a failed read is not transient.
+            let row = loop {
+                let read = match crate::test_hooks::read_after_write_error(data_keyspace) {
+                    Some(error) => Err(error),
+                    None => {
+                        super::select_by_pk_at(
+                            &self.session,
+                            data_keyspace,
+                            ddb_table,
+                            "version, item_data",
+                            pk_text,
+                            sk,
+                            sk_col,
+                            Stmt::SerialRead,
+                        )
+                        .await
+                    }
+                };
+                match read {
+                    Ok(row) => break row,
+                    Err(e) if probe < COMMIT_CHECK_PROBES => {
+                        tracing::warn!("occ_write commit check read failed: {e}");
+                        commit_check_backoff(probe).await;
+                        probe += 1;
+                    }
+                    Err(e) => return Err(crate::cassandra_util::written(e)),
+                }
+            };
+            if late_send {
+                late_send = false;
+                let _ = self.session.run(Stmt::Lwt, cql, values.clone()).await;
+            }
+            let stored_version: Option<i64> = row
+                .as_ref()
+                .and_then(|r| r.get_by_name("version").ok().flatten());
+            let stored_item: Option<String> = row
+                .as_ref()
+                .and_then(|r| r.get_by_name("item_data").ok().flatten());
+            if version_is_unique
+                && stored_version == Some(next_version)
+                && stored_item.as_deref() == Some(item_json_str)
+            {
+                return Ok(true);
+            }
+            if fenced_version.is_none()
+                || stored_version != fenced_version
+                || probe >= COMMIT_CHECK_PROBES
+            {
+                return Err(unknown());
+            }
+        }
+    }
+
     /// Attempt the OCC write. Returns `true` if `[applied]`, `false` on lost race.
     ///
     /// Uses `IF version = ? AND prepared_txn_id = null` for existing items, or
@@ -395,11 +554,16 @@ impl CassandraEngine {
 
         // The version this write stores, and the write timestamp of the index
         // rows it produces (see `data::version`). On the claimed path the clock
-        // reading is the mutation timestamp pinned right after the claim.
-        let next_version = super::version::next_row_version_at(
-            version,
-            mutation_timestamp.unwrap_or_else(super::version::now_micros),
-        )?;
+        // reading is the mutation timestamp pinned right after the claim. On
+        // the unclaimed path the version also tells this write from another
+        // writer of this process after a lost answer (`run_occ_lwt`).
+        let (next_version, version_is_unique) = match mutation_timestamp {
+            Some(timestamp) => (
+                super::version::next_row_version_at(version, timestamp)?,
+                false,
+            ),
+            None => super::version::next_unique_row_version(version)?,
+        };
 
         // Build the LWT statement used when no TTL claim owns the existing row.
         let (lwt_cql, lwt_qv) = if item_existed {
@@ -458,96 +622,23 @@ impl CassandraEngine {
 
         if ttl_claim.is_none() {
             // Preserve f997485's Paxos linearization for ordinary writes.
-            match self.session.run(Stmt::Lwt, &lwt_cql, lwt_qv).await {
-                Ok(result) => {
-                    if !crate::cassandra_util::lwt_applied(&result)? {
-                        return Ok(false);
-                    }
-                }
-                // The coordinator lost the answer, but the Paxos round may
-                // have committed. A committed write must not surface as a
-                // retryable or internal error, or the client's retry doubles a
-                // non-idempotent update (#893, same class as #342). Read the
-                // row at LOCAL_SERIAL (which sees a committed round, unlike the
-                // LOCAL_QUORUM occ_read) and decide from our exact image. Never
-                // re-run the body on an unknown outcome.
-                Err(e) if crate::cassandra_util::lwt_outcome_unknown(&e) => {
-                    use cdrs_tokio::types::IntoRustByName as _;
-                    // The serial read confirms whether the lost write
-                    // committed. The same fault (a dropped connection) can
-                    // break the read too, so retry it to let the pool
-                    // reconnect before giving up, or the committed write is
-                    // still reported as failed (#893).
-                    let row = {
-                        let mut got = None;
-                        let mut last = None;
-                        for probe in 0..COMMIT_CHECK_PROBES {
-                            match super::select_by_pk_at(
-                                &self.session,
-                                data_keyspace,
-                                ddb_table,
-                                "version, item_data",
-                                pk_text,
-                                sk,
-                                sk_col,
-                                Stmt::SerialRead,
-                            )
-                            .await
-                            {
-                                Ok(r) => {
-                                    got = Some(r);
-                                    break;
-                                }
-                                Err(err) => {
-                                    last = Some(err);
-                                    if probe + 1 < COMMIT_CHECK_PROBES {
-                                        tokio::time::sleep(std::time::Duration::from_millis(
-                                            50u64 << probe,
-                                        ))
-                                        .await;
-                                    }
-                                }
-                            }
-                        }
-                        match got {
-                            Some(r) => r,
-                            None => return Err(last.unwrap()),
-                        }
-                    };
-                    let stored_item: Option<String> = row
-                        .as_ref()
-                        .and_then(|r| r.get_by_name("item_data").ok().flatten());
-                    if stored_item.as_deref() != Some(item_json_str) {
-                        let stored_version: Option<i64> = row
-                            .as_ref()
-                            .and_then(|r| r.get_by_name("version").ok().flatten());
-                        // Our image is not stored. If the fence is intact (an
-                        // existing row still at the fenced version, or a create
-                        // whose row is still absent) the write provably did not
-                        // land, so retry it like a lost race.
-                        let never_applied = if item_existed {
-                            stored_version == version
-                        } else {
-                            stored_item.is_none()
-                        };
-                        if never_applied {
-                            return Ok(false);
-                        }
-                        // shortcut: the version advanced and our image is not
-                        // stored, so a committed-then-overwritten write cannot
-                        // be told from one that never committed. Fail honestly
-                        // rather than re-apply. The stronger form re-issues this
-                        // idempotent full-image LWT; verify it on an RF>1
-                        // cluster (#1152) before adding it.
-                        return Err(StorageError::Internal(
-                            "occ_write lwt outcome unknown: version advanced".to_owned(),
-                        ));
-                    }
-                    // Our exact image is stored: the write committed. Proceed.
-                }
-                Err(e) => {
-                    return Err(StorageError::Internal(format!("occ_write lwt: {e}")));
-                }
+            let applied = self
+                .run_occ_lwt(
+                    &key_info.account_id,
+                    &lwt_cql,
+                    lwt_qv,
+                    data_keyspace,
+                    ddb_table,
+                    pk_text,
+                    sk,
+                    sk_col,
+                    item_json_str,
+                    (next_version, version_is_unique),
+                    version.filter(|_| item_existed),
+                )
+                .await?;
+            if !applied {
+                return Ok(false);
             }
             if indexes.is_empty() && stream_stmt.is_none() {
                 return Ok(true);

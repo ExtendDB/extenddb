@@ -36,7 +36,8 @@ Version-based OCC via LWT (option 1).
 - **Base delay:** 4 ms
 - **Backoff:** full jitter, `sleep = random(0, window)` with the window of `ttl_claim_window_ms` (`delete_item.rs`): 4 ms doubling to 256 ms. The 20 sleeps add up to at most 3,836 ms. UpdateItem sleeps through `ttl_claim_backoff`, the function PutItem and DeleteItem use, at all three retry sites of the loop (`occ_backoff`), so the windows cannot drift apart.
 - **Retry on:** `[applied] = false` (clean lost race) only
-- **Do not retry on:** Cassandra errors (timeout, unavailable), which propagate immediately
+- **Lost answer:** when the answer of the version check is lost (an I/O error, a driver timeout, or a write timeout or write failure), an update of a row with a stored version sends the same statement again, up to 5 times, with at most 1.55 s of sleep in all. A resend that applies is the write's commit. A refused resend is the write's commit when a serial read finds the version and image the write stored, and the write's clock reading, unique within the process, alone decided that version. A refused resend that finds the fenced version still stored met a transaction's prepare and is sent again. A create, or a row with no version, is not sent again, because a delete makes its fence match again; the serial read alone decides it. Any other outcome answers an internal error, and the loop does not run the update again.
+- **Do not retry on:** other Cassandra errors (unavailable, invalid), which propagate immediately. A failed serial read after a lost answer is retried on the same budget and then answers an internal error, since the write may have committed.
 
 `put_item` and `delete_item` share the loop in `delete_item.rs` (`TTL_CLAIM_MAX_RETRIES`, `ttl_claim_backoff`), which also covers a lost TTL claim:
 

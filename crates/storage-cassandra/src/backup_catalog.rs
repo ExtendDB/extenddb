@@ -118,7 +118,6 @@ use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use std::time::Duration;
 
-use cdrs_tokio::error::Error as DriverError;
 use cdrs_tokio::query::QueryValues;
 use cdrs_tokio::types::IntoRustByName;
 use cdrs_tokio::types::rows::Row;
@@ -220,14 +219,6 @@ pub async fn heartbeat_backup_row(
     crate::cassandra_util::lwt_applied(&result)
 }
 
-/// Whether a write's outcome cannot be told from its error: the statement
-/// may have reached a replica before the answer was lost. A write timeout
-/// or failure on a lightweight transaction is the Paxos round not completing
-/// within the coordinator's view; the proposal may still commit.
-fn outcome_unknown(error: &DriverError) -> bool {
-    crate::cassandra_util::lwt_outcome_unknown(error)
-}
-
 /// Run a conditional write and report what it did.
 pub(crate) async fn conditional_write(
     session: &CassandraSession,
@@ -240,7 +231,7 @@ pub(crate) async fn conditional_write(
         } else {
             WriteOutcome::NotMatched
         }),
-        Err(error) if outcome_unknown(&error) => {
+        Err(error) if crate::cassandra_util::lwt_outcome_unknown(&error) => {
             tracing::warn!("conditional catalog write with an unknown outcome: {error}");
             Ok(WriteOutcome::Unknown)
         }
@@ -3412,6 +3403,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use cdrs_tokio::consistency::Consistency;
+    use cdrs_tokio::error::Error as DriverError;
     use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType, WriteTimeoutError, WriteType};
 
     use super::*;
@@ -3438,6 +3430,7 @@ mod tests {
             write_type: WriteType::Cas,
             contentions: Some(1),
         }));
+        let outcome_unknown = crate::cassandra_util::lwt_outcome_unknown;
         assert!(outcome_unknown(&cas_timeout));
         assert!(outcome_unknown(&DriverError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionReset,

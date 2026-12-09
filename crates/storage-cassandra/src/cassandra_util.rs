@@ -560,10 +560,10 @@ pub fn is_fk_violation(_err: &cdrs_tokio::error::Error) -> bool {
 /// Whether a write's outcome cannot be told from its error: the statement may
 /// have reached a replica before the answer was lost. A write timeout or
 /// failure on a lightweight transaction is the Paxos round not completing
-/// within the coordinator's view; the proposal may still commit. A caller
-/// that gets this must read the row (at `Stmt::SerialRead`) to learn whether
-/// the write landed, rather than report a retryable or internal error for a
-/// write that may have committed.
+/// within the coordinator's view; the proposal may still commit. `occ_write`
+/// settles it by sending the statement again or reading the row at
+/// `Stmt::SerialRead`. The backup catalog reports `WriteOutcome::Unknown`
+/// and does not read.
 #[must_use]
 pub(crate) fn lwt_outcome_unknown(error: &cdrs_tokio::error::Error) -> bool {
     use cdrs_tokio::frame::message_error::ErrorType;
