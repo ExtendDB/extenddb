@@ -2222,7 +2222,7 @@ pub(crate) async fn apply(
             .expect("lwt");
     assert!(
         extenddb_storage_cassandra::cassandra_util::lwt_applied(&result).unwrap(),
-        "{cql}"
+        "the lightweight transaction did not apply"
     );
 }
 
