@@ -100,19 +100,9 @@ impl Parser {
                 first,
                 [low, high].into_iter().any(|o| o == first),
             ),
-            WhereExpr::BeginsWith(first, other) => (
-                "begins_with",
-                first,
-                other == first,
-            ),
-            WhereExpr::Contains(first, other) => {
-                ("contains", first, other == first)
-            }
-            WhereExpr::AttributeType(first, other) => (
-                "attribute_type",
-                first,
-                other == first,
-            ),
+            WhereExpr::BeginsWith(first, other) => ("begins_with", first, other == first),
+            WhereExpr::Contains(first, other) => ("contains", first, other == first),
+            WhereExpr::AttributeType(first, other) => ("attribute_type", first, other == first),
             _ => return,
         };
         // Only a name repeats: a literal or a call is not compared.
