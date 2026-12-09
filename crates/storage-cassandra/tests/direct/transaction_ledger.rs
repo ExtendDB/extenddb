@@ -614,16 +614,19 @@ async fn test_recovery_tries_every_member_after_one_fails() {
 // COMMITTING recovery and secondary-index rows.
 // ---------------------------------------------------------------------------
 
-/// Read the base row's `version` and `prepared_txn_id` for a hash-key item.
+/// Read the base row's `version` and `prepared_txn_id` for key `pk` and string
+/// sort key `sk`, or `None` when the key has no row.
 async fn base_row_state(
     engine: &extenddb_storage_cassandra::CassandraEngine,
     keyspace: &str,
     table_id: &str,
     pk: &str,
-) -> (Option<i64>, Option<Uuid>) {
+    sk: Option<&str>,
+) -> Option<(Option<i64>, Option<Uuid>)> {
     use cdrs_tokio::types::IntoRustByName as _;
     let table = format!("items_{}", table_id.replace('-', "_"));
-    let cql = format!("SELECT version, prepared_txn_id FROM {keyspace}.{table} WHERE pk = ?");
+    let sk = sk.map_or(String::new(), |sk| format!(" AND sk_s = '{sk}'"));
+    let cql = format!("SELECT version, prepared_txn_id FROM {keyspace}.{table} WHERE pk = ?{sk}");
     let rows = extenddb_storage_cassandra::cassandra_util::query_rows::<StorageError>(
         &engine.session_arc(),
         &cql,
@@ -632,11 +635,11 @@ async fn base_row_state(
     )
     .await
     .unwrap();
-    let row = rows.into_iter().next().expect("row");
-    (
+    let row = rows.into_iter().next()?;
+    Some((
         row.get_by_name("version").ok().flatten(),
         row.get_by_name("prepared_txn_id").ok().flatten(),
-    )
+    ))
 }
 
 /// GSI keys of every index row for item `id`, read straight from the index table.
@@ -762,7 +765,9 @@ async fn test_committing_recovery_leaves_a_row_a_later_writer_owns_alone() {
         .put_item(&table.key_info, k3.clone(), false, None, &maps, None)
         .await
         .unwrap();
-    let (version_before, prepared) = base_row_state(&engine, &keyspace, &table_id, "rec").await;
+    let (version_before, prepared) = base_row_state(&engine, &keyspace, &table_id, "rec", None)
+        .await
+        .expect("the row of rec");
     assert!(prepared.is_none());
     assert_eq!(
         gsi_rows_for(&engine, &keyspace, &table_id, "GsiIdx", "rec").await,
@@ -784,7 +789,9 @@ async fn test_committing_recovery_leaves_a_row_a_later_writer_owns_alone() {
         .unwrap();
     engine.recover_transaction(&keyspace, txn_id).await.unwrap();
 
-    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "rec").await;
+    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "rec", None)
+        .await
+        .expect("the row of rec");
     assert_eq!(
         version_after, version_before,
         "recovery rewrote a row it does not own"
@@ -825,7 +832,9 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_row_it_commits() {
         .put_item(&table.key_info, k1.clone(), false, None, &maps, None)
         .await
         .unwrap();
-    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "own").await;
+    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "own", None)
+        .await
+        .expect("the row of own");
 
     let txn_id = Uuid::new_v4();
     crate::helpers::prepare_row(&engine, &table, "own", None, txn_id).await;
@@ -843,7 +852,9 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_row_it_commits() {
         .unwrap();
     engine.recover_transaction(&keyspace, txn_id).await.unwrap();
 
-    let (version_after, prepared) = base_row_state(&engine, &keyspace, &table_id, "own").await;
+    let (version_after, prepared) = base_row_state(&engine, &keyspace, &table_id, "own", None)
+        .await
+        .expect("the row of own");
     assert!(prepared.is_none(), "recovery left the fence in place");
     assert!(
         version_after.is_some() && version_after > version_before,
@@ -886,7 +897,9 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_commit_that_landed
         .put_item(&table.key_info, k1.clone(), false, None, &maps, None)
         .await
         .unwrap();
-    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "landed").await;
+    let (version_before, _) = base_row_state(&engine, &keyspace, &table_id, "landed", None)
+        .await
+        .expect("the row of landed");
     let committed_version = version_before.unwrap() + 10;
     let txn_timestamp = 1_700_000_000_000_i64;
     let data_table = format!("items_{}", table_id.replace('-', "_"));
@@ -931,10 +944,140 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_commit_that_landed
         vec!["K2"],
         "recovery left the index rows of the landed commit unrepaired"
     );
-    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "landed").await;
+    let (version_after, _) = base_row_state(&engine, &keyspace, &table_id, "landed", None)
+        .await
+        .expect("the row of landed");
     assert_eq!(
         version_after,
         Some(committed_version),
         "recovery rewrote the row"
     );
+}
+
+// ---------------------------------------------------------------------------
+// PREPARING recovery: the rollback of a Delete.
+// ---------------------------------------------------------------------------
+
+/// What the key of the Delete in
+/// `test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was` holds when
+/// recovery rolls the transaction back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DeletedKey {
+    /// No item, and the Delete's marker.
+    NoItem,
+    /// An item, and the Delete's marker.
+    Item,
+    /// No item, and the marker of another transaction.
+    OtherMarker,
+}
+
+/// A transaction with one unconditional Delete stopped in PREPARE, and
+/// recovery rolls it back. The key must be left as it was, on a table
+/// without a sort key and on a table with one. GetItem answers as before.
+/// The marker of another transaction stays. Otherwise a transactional Put of
+/// the key succeeds; on a key with no item, its PREPARE marker is an
+/// `INSERT ... IF NOT EXISTS`.
+#[tokio::test]
+async fn test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use extenddb_core::types::ReturnValuesOnConditionCheckFailure;
+    use extenddb_storage::TransactWriteOp;
+
+    let engine = setup_engine().await;
+    let maps = ExpressionMaps::default();
+    let mut failed_puts = Vec::new();
+    for has_sort_key in [false, true] {
+        let table =
+            crate::helpers::TestTable::new(&engine, "RecoveryRollbackDelete", has_sort_key).await;
+        let keyspace = engine.account_keyspace(&table.key_info.account_id);
+        let data_table = crate::helpers::data_table(&engine, &table);
+        let sk_val = has_sort_key.then_some("s");
+        for held in [
+            DeletedKey::NoItem,
+            DeletedKey::Item,
+            DeletedKey::OtherMarker,
+        ] {
+            let case = format!("sort key {has_sort_key}, {held:?}");
+            let pk = format!("{held:?}");
+            let key = crate::helpers::key(&pk, sk_val.map(|s| AttributeValue::S(s.to_owned())));
+            if held == DeletedKey::Item {
+                crate::helpers::put(&engine, &table, key.clone()).await;
+            }
+            let before = engine.get_item(&table.key_info, &key).await.unwrap();
+
+            // The marker PREPARE of a Delete writes. On a key with no item,
+            // it is a row with the two marker columns and no item_data.
+            let txn_id = Uuid::new_v4();
+            let marker = match held {
+                DeletedKey::OtherMarker => Uuid::new_v4(),
+                DeletedKey::NoItem | DeletedKey::Item => txn_id,
+            };
+            let where_key = match sk_val {
+                Some(sk) => format!("pk = '{pk}' AND sk_s = '{sk}'"),
+                None => format!("pk = '{pk}'"),
+            };
+            let fence = format!(
+                "UPDATE {data_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
+                 WHERE {where_key} IF prepared_txn_id = null"
+            );
+            assert!(
+                extenddb_storage_cassandra::cassandra_util::apply_lwt::<StorageError>(
+                    &engine.session_arc(),
+                    &fence,
+                    cdrs_tokio::query_values!(marker, 1_i64),
+                    "prepare by hand",
+                )
+                .await
+                .unwrap(),
+                "{case}: the fence applied"
+            );
+            let ops = serde_json::json!([{
+                "op": "DELETE",
+                "table_id": table.key_info.table_id,
+                "pk": pk,
+                "sk_col": has_sort_key.then_some("sk_s"),
+                "sk_val": sk_val,
+                "item_data": null,
+            }])
+            .to_string();
+            engine
+                .write_ledger_entry(
+                    &keyspace,
+                    txn_id,
+                    TransactionState::Preparing,
+                    0,
+                    None,
+                    None,
+                    &ops,
+                )
+                .await
+                .unwrap();
+            engine.recover_transaction(&keyspace, txn_id).await.unwrap();
+
+            let after = engine.get_item(&table.key_info, &key).await.unwrap();
+            assert_eq!(after, before, "{case}");
+            if held == DeletedKey::OtherMarker {
+                let left =
+                    base_row_state(&engine, &keyspace, &table.key_info.table_id, &pk, sk_val)
+                        .await
+                        .map(|(_, left)| left);
+                assert_eq!(left, Some(Some(marker)), "{case}: the other marker");
+                continue;
+            }
+            let put = [TransactWriteOp::Put {
+                key_info: &table.key_info,
+                item: &key,
+                condition: None,
+                maps: &maps,
+                return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                stream: None,
+            }];
+            if let Err(error) = engine.transact_write_items(&put, None).await {
+                failed_puts.push(format!("{case}: {error:?}"));
+            }
+        }
+    }
+    assert!(failed_puts.is_empty(), "{failed_puts:#?}");
 }
