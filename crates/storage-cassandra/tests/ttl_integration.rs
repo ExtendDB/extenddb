@@ -3744,7 +3744,6 @@ async fn test_backfill_cursor_is_honored() {
 /// refuses a CreateTable of the name.
 #[tokio::test]
 async fn a_ttl_disable_after_a_delete_table_writes_no_catalog_row() {
-    use cdrs_tokio::types::IntoRustByName;
     use extenddb_core::types::{DeleteTableInput, ListTablesInput};
     use extenddb_storage::TableEngine;
 
@@ -3782,30 +3781,7 @@ async fn a_ttl_disable_after_a_delete_table_writes_no_catalog_row() {
         .await
         .expect("clear TTL queue of a deleted table");
 
-    let rows = engine
-        .session_arc()
-        .query_with_values(
-            format!(
-                "SELECT table_id FROM {}.tables WHERE account_id = ? AND table_name = ?",
-                engine.catalog_keyspace()
-            ),
-            cdrs_tokio::query_values!(account_id.as_str(), table_name.as_str()),
-        )
-        .await
-        .unwrap()
-        .response_body()
-        .unwrap()
-        .into_rows()
-        .unwrap_or_default();
-    let table_ids: Vec<Option<String>> = rows
-        .iter()
-        .map(|row| row.get_by_name("table_id").ok().flatten())
-        .collect();
-    assert_eq!(
-        table_ids,
-        Vec::<Option<String>>::new(),
-        "a catalog row for the deleted table"
-    );
+    let table_ids = catalog_table_ids(&engine, account_id, table_name).await;
     let listed = engine
         .list_tables(
             account_id,
@@ -3816,6 +3792,12 @@ async fn a_ttl_disable_after_a_delete_table_writes_no_catalog_row() {
         )
         .await
         .expect("list_tables");
+    remove_catalog_row(&engine, account_id, table_name).await;
+    assert_eq!(
+        table_ids,
+        Vec::<Option<String>>::new(),
+        "a catalog row for the deleted table"
+    );
     assert!(
         !listed.table_names.contains(table_name),
         "ListTables lists the deleted table: {:?}",
