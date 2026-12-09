@@ -163,7 +163,8 @@ pub(super) async fn scan_rows(
 /// failure, or that times out (`ReadTimeout`), runs again with half the
 /// rows, down to one; `*limit` ends as the size that was read and `*ceiling`
 /// is lowered to it, so the reads after it do not grow back past it.
-/// `*timeouts` counts the reads of the call that timed out.
+/// `*timeouts` counts the reads of the call that timed out; only the first
+/// of them logs a warning, because a call can time out once at each size.
 pub(super) async fn read_halving<F, Fut>(
     limit: &mut usize,
     ceiling: &mut usize,
@@ -184,12 +185,22 @@ where
                         ErrorType::ReadFailure(_) | ErrorType::ReadTimeout(_)
                     ) =>
             {
-                tracing::warn!(
-                    rows = *limit,
-                    "{context}: {}, reading again with half the rows",
+                let timeout = matches!(body.ty, ErrorType::ReadTimeout(_));
+                let kind = if timeout {
+                    "read timeout"
+                } else {
+                    "read failure"
+                };
+                let line = format!(
+                    "{context}: {kind} ({}), reading again with half the rows",
                     body.message
                 );
-                *timeouts += usize::from(matches!(body.ty, ErrorType::ReadTimeout(_)));
+                if timeout && *timeouts > 0 {
+                    tracing::debug!(rows = *limit, "{line}");
+                } else {
+                    tracing::warn!(rows = *limit, "{line}");
+                }
+                *timeouts += usize::from(timeout);
                 *limit /= 2;
                 *ceiling = *limit;
             }
