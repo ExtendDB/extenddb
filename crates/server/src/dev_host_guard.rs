@@ -66,8 +66,8 @@ struct DevHostGuard {
 }
 
 /// Wrap `app` in the guard when `dev_mode` is true; return it unchanged
-/// otherwise. `start_server` calls this before it adds the security headers,
-/// so the guard's 403s carry them.
+/// otherwise. `with_request_layers` calls this before it adds the security
+/// headers, so the guard's 403s carry them.
 pub(crate) fn install(app: Router, dev_mode: bool, allowed: Arc<[String]>) -> Router {
     if !dev_mode {
         return app;
@@ -281,7 +281,7 @@ fn evaluate(headers: &HeaderMap, uri: &Uri, allowed: &[String]) -> Decision {
 
     // A request with more than one Host header does not get here:
     // `repeated_headers::refuse_repeated_headers`, layered outside this guard
-    // in `start_server`, refuses it on every route.
+    // in `with_request_layers`, refuses it on every route.
     let host_header = match headers.get("host") {
         Some(v) => match v.to_str() {
             Ok(s) => Some(s),
