@@ -383,6 +383,8 @@ TYPE_FIRST = [
     ("a BETWEEN a AND true", "BETWEEN", None),
     ("a BETWEEN true AND a", "BETWEEN", None),
     ("x > true AND a = a AND b = b", ">", None),
+    ("size(x) > true AND a = a", ">", None),
+    ("size(x) > ? AND a = a", ">", [{"BOOL": True}]),
 ]
 
 

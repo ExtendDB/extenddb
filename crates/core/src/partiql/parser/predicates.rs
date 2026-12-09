@@ -92,7 +92,7 @@ impl Parser {
                     CompareOp::Gt => ">",
                     CompareOp::Ge => ">=",
                 };
-                (symbol, first, [other].into_iter().any(|o| o == first))
+                (symbol, first, other == first)
             }
             WhereExpr::In(first, items) => ("IN", first, items.iter().any(|o| o == first)),
             WhereExpr::Between(first, low, high) => (
@@ -103,15 +103,15 @@ impl Parser {
             WhereExpr::BeginsWith(first, other) => (
                 "begins_with",
                 first,
-                [other].into_iter().any(|o| o == first),
+                other == first,
             ),
             WhereExpr::Contains(first, other) => {
-                ("contains", first, [other].into_iter().any(|o| o == first))
+                ("contains", first, other == first)
             }
             WhereExpr::AttributeType(first, other) => (
                 "attribute_type",
                 first,
-                [other].into_iter().any(|o| o == first),
+                other == first,
             ),
             _ => return,
         };
@@ -119,10 +119,9 @@ impl Parser {
         if let Operand::Path(path) = first
             && repeated
         {
-            self.found.distinct_operand = Some(format!(
-                "The first operand must be distinct from the remaining operands for this \
-                 operator or function; operator: {operator}, first operand: {}",
-                printed_path(path)
+            self.found.distinct_operand = Some(crate::expression::distinct_first_operand_text(
+                operator,
+                &printed_path(path),
             ));
         }
     }
