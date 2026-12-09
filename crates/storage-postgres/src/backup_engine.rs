@@ -969,6 +969,11 @@ impl PostgresEngine {
     /// DELETING removal, so if a drop below fails, the row stays DELETING with
     /// its index rows and the control plane finishes the job later.
     ///
+    /// The data plane serves a table `DeleteTable` marked until it is gone,
+    /// and reads a claimed target as the restore target it was, which it never
+    /// served: its `table_restores` row is not `DONE` (`DATA_PLANE_STATUS` in
+    /// `data/ddl.rs`).
+    ///
     /// The relations dropped are the ones `DeleteTable` drops
     /// (`table_storage_relations`): the data table, every secondary index's
     /// table and every vector index's table, their ids read in the claiming
