@@ -36,6 +36,9 @@ struct TransactionRow {
     created_to_prepare: bool,
     /// The row's `version` (`data::version`).
     version: Option<i64>,
+    /// The row's `item_data` as stored, which the PREPARE marker of a row
+    /// with a null `version` compares (`prepare_item`).
+    item_data: Option<String>,
 }
 
 /// Create a transaction conflict cancellation reason.
@@ -615,6 +618,7 @@ impl CassandraEngine {
                 let TransactionRow {
                     item: mut existing,
                     mut version,
+                    mut item_data,
                     ..
                 } = self
                     .fetch_item_for_transaction(key_info, item, None)
@@ -687,6 +691,7 @@ impl CassandraEngine {
                             txn_timestamp,
                             existing.is_none(),
                             version,
+                            item_data.as_deref(),
                         )
                         .await
                     {
@@ -704,6 +709,7 @@ impl CassandraEngine {
                                 .await
                                 .map_err(prepare_read_error_reason)?;
                             version = committed.version;
+                            item_data = committed.item_data;
                             match committed.item {
                                 Some(winner) => {
                                     eval_condition(
@@ -760,6 +766,7 @@ impl CassandraEngine {
                 let TransactionRow {
                     item: existing,
                     version,
+                    item_data,
                     ..
                 } = self
                     .fetch_item_for_transaction(key_info, key, None)
@@ -801,7 +808,7 @@ impl CassandraEngine {
                     loop {
                         attempt += 1;
                         match self
-                            .prepare_item(key_info, key, txn_id, txn_timestamp, true, None)
+                            .prepare_item(key_info, key, txn_id, txn_timestamp, true, None, None)
                             .await
                         {
                             Ok(()) => break,
@@ -842,8 +849,16 @@ impl CassandraEngine {
                     // removes). A single-item write that moved the row's
                     // version since the read, or created the row, fails the
                     // marker and cancels this transaction.
-                    self.prepare_item(key_info, key, txn_id, txn_timestamp, false, version)
-                        .await?;
+                    self.prepare_item(
+                        key_info,
+                        key,
+                        txn_id,
+                        txn_timestamp,
+                        false,
+                        version,
+                        item_data.as_deref(),
+                    )
+                    .await?;
                 }
                 Ok((None, Self::pre_commit_json(existing.as_ref())?))
             }
@@ -868,6 +883,7 @@ impl CassandraEngine {
                 let TransactionRow {
                     item: mut existing,
                     mut version,
+                    mut item_data,
                     ..
                 } = self
                     .fetch_item_for_transaction(key_info, key, None)
@@ -912,6 +928,7 @@ impl CassandraEngine {
                             txn_timestamp,
                             existing.is_none(),
                             version,
+                            item_data.as_deref(),
                         )
                         .await
                     {
@@ -927,6 +944,7 @@ impl CassandraEngine {
                                 .map_err(prepare_read_error_reason)?;
                             existing = committed.item;
                             version = committed.version;
+                            item_data = committed.item_data;
                             item = Self::compute_transact_update(
                                 key_info,
                                 key,
@@ -1011,7 +1029,7 @@ impl CassandraEngine {
                     loop {
                         attempt += 1;
                         match self
-                            .prepare_item(key_info, key, txn_id, txn_timestamp, true, None)
+                            .prepare_item(key_info, key, txn_id, txn_timestamp, true, None, None)
                             .await
                         {
                             Ok(()) => break,
@@ -1484,14 +1502,16 @@ impl CassandraEngine {
 
         let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
         let item = item_data
+            .as_deref()
             .map(|item_data| {
-                serde_json::from_str(&item_data).map_err(|e| StorageError::Internal(e.to_string()))
+                serde_json::from_str(item_data).map_err(|e| StorageError::Internal(e.to_string()))
             })
             .transpose()?;
         Ok(TransactionRow {
             item,
             created_to_prepare,
             version,
+            item_data,
         })
     }
     /// Wait for a concurrently-prepared item to commit or roll back, then return
@@ -1564,6 +1584,7 @@ impl CassandraEngine {
                     item: Some(item),
                     created_to_prepare: false,
                     version: row.get_by_name("version").ok().flatten(),
+                    item_data: Some(item_data),
                 });
             }
 
@@ -1639,7 +1660,12 @@ impl CassandraEngine {
     /// moves `version` (`occ_write`, `delete_item`), and a delete leaves no
     /// row, which no non-null version matches, so the marker then fails and
     /// the caller re-reads; `IF prepared_txn_id = null` alone holds on both.
+    /// A row whose `version` is null, as a transaction stored it before rows
+    /// carried one, is fenced on `version = null AND item_data = ?` with the
+    /// `item_data` the read returned (`item_data`, null for no row), because
+    /// `version = null` alone also holds on a row a delete removed.
     /// For new items: INSERT with IF NOT EXISTS + `created_to_prepare=true`
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_item(
         &self,
         key_info: &TableKeyInfo,
@@ -1648,6 +1674,7 @@ impl CassandraEngine {
         txn_timestamp: i64,
         is_new_item: bool,
         version: Option<i64>,
+        item_data: Option<&str>,
     ) -> Result<(), CancellationReason> {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let ddb_table = super::ddl::data_table_name(&key_info.table_id);
@@ -1655,6 +1682,13 @@ impl CassandraEngine {
             .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
 
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
+        let (fence, fence_arg) = match version {
+            Some(_) => ("version = ?", super::version::fence_value(version)),
+            None => (
+                "version = null AND item_data = ?",
+                cdrs_tokio::types::value::Value::from(item_data),
+            ),
+        };
 
         crate::test_hooks::before_prepare_marker(&key_info.account_id).await;
 
@@ -1678,7 +1712,7 @@ impl CassandraEngine {
             } else {
                 let query = format!(
                     "UPDATE {keyspace}.{ddb_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
-                     WHERE pk = ? AND {sk_col} = ? IF prepared_txn_id = null AND version = ?"
+                     WHERE pk = ? AND {sk_col} = ? IF prepared_txn_id = null AND {fence}"
                 );
                 self.session
                     .run(
@@ -1689,7 +1723,7 @@ impl CassandraEngine {
                             txn_timestamp,
                             pk_text.as_str(),
                             super::index::sk_to_value(&sk),
-                            super::version::fence_value(version)
+                            fence_arg
                         ),
                     )
                     .await
@@ -1710,7 +1744,7 @@ impl CassandraEngine {
         } else {
             let query = format!(
                 "UPDATE {keyspace}.{ddb_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
-                 WHERE pk = ? IF prepared_txn_id = null AND version = ?"
+                 WHERE pk = ? IF prepared_txn_id = null AND {fence}"
             );
             self.session
                 .run(
@@ -1720,7 +1754,7 @@ impl CassandraEngine {
                         txn_id_bytes,
                         txn_timestamp,
                         pk_text.as_str(),
-                        super::version::fence_value(version)
+                        fence_arg
                     ),
                 )
                 .await

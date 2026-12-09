@@ -6,10 +6,11 @@
 //!
 //! PREPARE reads the item, evaluates the member's condition and computes its
 //! post-image, then plants its marker with a lightweight transaction. The
-//! marker's condition carries the version the read returned, so a
-//! `PutItem` or `DeleteItem` that commits in that gap makes the marker fail:
-//! a Put or Update member reads the item again and evaluates its condition
-//! over what the key holds now, a Delete member cancels the transaction.
+//! marker's condition carries the version the read returned, and on a row
+//! without a version its `item_data` as well, so a `PutItem` or `DeleteItem`
+//! that commits in that gap makes the marker fail: a Put or Update member
+//! reads the item again and evaluates its condition over what the key holds
+//! now, a Delete member cancels the transaction.
 //! Each case holds a one-member transaction in that gap with the
 //! `before_prepare_marker` hook, lands one single-item write on the key, and
 //! compares the transaction's answer and the item afterwards with the
@@ -28,10 +29,21 @@ use extenddb_storage::{DataEngine as _, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::test_hooks;
 
-/// The single-item write that lands in the gap. The key holds `v = "a"`
-/// before it.
+/// What the key holds before the transaction reads it.
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    /// `v = "a"`, written by `PutItem`.
+    A,
+    /// `v = "a"` with a null `version`, as a TransactWriteItems Put stored
+    /// its item before rows carried a version.
+    UnversionedA,
+}
+
+/// The single-item write that lands in the gap.
 #[derive(Clone, Copy, Debug)]
 enum WindowWrite {
+    /// None.
+    Nothing,
     /// `PutItem` of the item with `v = "b"`.
     PutB,
     /// `DeleteItem` of the key.
@@ -39,8 +51,7 @@ enum WindowWrite {
 }
 
 /// The transaction's one member. A condition, where there is one, is
-/// `v = "a"`: true over the image the PREPARE read saw, false after the
-/// single-item write.
+/// `v = "a"`: true over the image the PREPARE read saw.
 #[derive(Clone, Copy, Debug)]
 enum Member {
     /// `Update` with `SET x = :one`.
@@ -55,6 +66,7 @@ enum Member {
 /// reason code) and what the key holds after both writes.
 struct Case {
     name: &'static str,
+    before: Before,
     window: WindowWrite,
     member: Member,
     transaction: Result<(), &'static str>,
@@ -66,6 +78,7 @@ const CASES: &[Case] = &[
     Case {
         // The update runs over the put's image, not the one the read saw.
         name: "put in the window, update",
+        before: Before::A,
         window: WindowWrite::PutB,
         member: Member::UpdateSetX { conditional: false },
         transaction: Ok(()),
@@ -75,6 +88,7 @@ const CASES: &[Case] = &[
         // The update runs over the absent key, as it does when the delete
         // precedes the transaction: the item holds its action alone.
         name: "delete in the window, update",
+        before: Before::A,
         window: WindowWrite::Delete,
         member: Member::UpdateSetX { conditional: false },
         transaction: Ok(()),
@@ -82,6 +96,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "put in the window, conditional update",
+        before: Before::A,
         window: WindowWrite::PutB,
         member: Member::UpdateSetX { conditional: true },
         transaction: Err("ConditionalCheckFailed"),
@@ -89,6 +104,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "put in the window, conditional put",
+        before: Before::A,
         window: WindowWrite::PutB,
         member: Member::PutC { conditional: true },
         transaction: Err("ConditionalCheckFailed"),
@@ -99,6 +115,7 @@ const CASES: &[Case] = &[
         // transaction cancels, so the put is not deleted under a condition
         // it does not meet.
         name: "put in the window, conditional delete",
+        before: Before::A,
         window: WindowWrite::PutB,
         member: Member::Delete { conditional: true },
         transaction: Err("TransactionConflict"),
@@ -109,6 +126,7 @@ const CASES: &[Case] = &[
         // the deleted item does not come back under a condition the
         // deleted image met.
         name: "delete in the window, conditional put",
+        before: Before::A,
         window: WindowWrite::Delete,
         member: Member::PutC { conditional: true },
         transaction: Err("ConditionalCheckFailed"),
@@ -116,8 +134,36 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "delete in the window, conditional update",
+        before: Before::A,
         window: WindowWrite::Delete,
         member: Member::UpdateSetX { conditional: true },
+        transaction: Err("ConditionalCheckFailed"),
+        item_after: None,
+    },
+    Case {
+        // The marker's item_data matches the row it read.
+        name: "item without a version, conditional update",
+        before: Before::UnversionedA,
+        window: WindowWrite::Nothing,
+        member: Member::UpdateSetX { conditional: true },
+        transaction: Ok(()),
+        item_after: Some(&[("v", "a"), ("x", "1")]),
+    },
+    Case {
+        // `version = null` also holds on the absent row; its item_data
+        // does not.
+        name: "item without a version, delete in the window, conditional update",
+        before: Before::UnversionedA,
+        window: WindowWrite::Delete,
+        member: Member::UpdateSetX { conditional: true },
+        transaction: Err("ConditionalCheckFailed"),
+        item_after: None,
+    },
+    Case {
+        name: "item without a version, delete in the window, conditional put",
+        before: Before::UnversionedA,
+        window: WindowWrite::Delete,
+        member: Member::PutC { conditional: true },
         transaction: Err("ConditionalCheckFailed"),
         item_after: None,
     },
@@ -150,6 +196,25 @@ async fn put(engine: &CassandraEngine, table: &TestTable, item: Item) {
         )
         .await
         .expect("put_item");
+}
+
+/// Set the `version` of the item `id` to null with CQL.
+async fn clear_version(engine: &CassandraEngine, table: &TestTable, id: &str, sort_key: bool) {
+    let mut cql = format!(
+        "UPDATE {} SET version = null WHERE pk = ?",
+        crate::helpers::data_table(engine, table)
+    );
+    let values = if sort_key {
+        cql.push_str(" AND sk_s = ?");
+        cdrs_tokio::query_values!(id, "r")
+    } else {
+        cdrs_tokio::query_values!(id)
+    };
+    engine
+        .session_arc()
+        .query_with_values(cql, values)
+        .await
+        .expect("clear the version");
 }
 
 /// Run `member` on `key` as a one-member transaction.
@@ -216,11 +281,15 @@ async fn run_cases(engine: &CassandraEngine, sort_key: bool) -> Vec<String> {
         let id = format!("k{n}");
         let key = item(&id, sort_key, &[]);
         put(engine, &table, item(&id, sort_key, &[("v", "a")])).await;
+        if matches!(case.before, Before::UnversionedA) {
+            clear_version(engine, &table, &id, sort_key).await;
+        }
 
         let pause = test_hooks::pause_before_prepare_marker(&account_id);
         let window = async {
             pause.reached().await;
             match case.window {
+                WindowWrite::Nothing => {}
                 WindowWrite::PutB => put(engine, &table, item(&id, sort_key, &[("v", "b")])).await,
                 WindowWrite::Delete => {
                     engine
