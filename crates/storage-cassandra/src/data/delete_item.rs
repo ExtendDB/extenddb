@@ -403,7 +403,7 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let (stream_stmt, _stream_unstored) = old_item_opt
+            let (stream_stmt, stream_unstored) = old_item_opt
                 .as_ref()
                 .and_then(|_| {
                     stream.and_then(|cap| {
@@ -517,7 +517,6 @@ impl CassandraEngine {
                 if let Some(stmt) = stream_stmt {
                     batch =
                         batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-                    crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
                 }
 
                 let built = match batch.build() {
@@ -528,7 +527,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
+                if let Err(error) = crate::stream_util::run_record_batches(
+                    &self.session,
+                    vec![built],
+                    stream_unstored,
+                    &key_info.account_id,
+                )
+                .await
+                {
                     self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                         .await;
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
@@ -693,7 +699,7 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let (stream_stmt, _stream_unstored) = old_item_opt
+            let (stream_stmt, stream_unstored) = old_item_opt
                 .as_ref()
                 .and_then(|_| {
                     stream.and_then(|cap| {
@@ -805,7 +811,6 @@ impl CassandraEngine {
                 if let Some(stmt) = stream_stmt {
                     batch =
                         batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-                    crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
                 }
 
                 let built = match batch.build() {
@@ -816,7 +821,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
+                if let Err(error) = crate::stream_util::run_record_batches(
+                    &self.session,
+                    vec![built],
+                    stream_unstored,
+                    &key_info.account_id,
+                )
+                .await
+                {
                     self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                         .await;
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
