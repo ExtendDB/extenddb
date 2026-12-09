@@ -51,9 +51,10 @@
 //! * a pause in a store-backed `bulk_load` between a batch's claim check and
 //!   its writes, so a test can let a successor write and delete in that gap
 //!   and see the stalled batch's timestamp lose to the successor's state;
-//! * a lead added to this host's clock reading for a legacy restore copy's
-//!   write timestamp, so a test can restore as a host whose clock leads the
-//!   Cassandra nodes' and see the later writes kept;
+//! * a lead of this host's clock over the Cassandra nodes' (a trail when
+//!   negative) for a restore's write timestamp (a legacy restore copy's and
+//!   each store-backed `bulk_load` batch's), so a test can restore as a host
+//!   whose clock leads or trails the nodes' and see the later writes kept;
 //! * a fault on the lightweight transaction of `insert_backup_row`, and an
 //!   error on the logged batch that writes its index entries, so a test can
 //!   see the serial re-read settle a lost answer and an insert complete the
@@ -164,7 +165,7 @@ mod armed {
         pub(super) restore_batch_size: HashMap<String, usize>,
         pub(super) progress_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) after_restore_claim_check: HashMap<String, Arc<Pause>>,
-        pub(super) restore_clock_lead: HashMap<String, Duration>,
+        pub(super) restore_clock_lead: HashMap<String, chrono::Duration>,
         pub(super) insert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) index_entry_batch_errors: HashMap<String, usize>,
         pub(super) forget_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
@@ -415,26 +416,33 @@ pub(crate) async fn after_restore_claim_check(table_id: &str) {
     let _ = table_id;
 }
 
-/// Make the legacy restore copies of jobs of `account_id` read this host's
-/// clock `lead` ahead when they take their write timestamp, as a host whose
-/// clock leads the Cassandra nodes' reads it.
+/// Make the restores of jobs of `account_id` (a legacy restore copy and each
+/// store-backed `bulk_load` batch) take their write timestamp as a host
+/// whose clock leads the Cassandra nodes' by `lead` takes it, or trails them
+/// when `lead` is negative. The test process and the node read one clock,
+/// and the writes a test makes after the restore read it unshifted, so the
+/// hook moves the restore's reading of the leading clock ahead by the size
+/// of `lead`: this host's reading when `lead` is positive, the
+/// coordinator's when it is negative.
 #[cfg(feature = "test-hooks")]
-pub fn set_restore_clock_lead(account_id: &str, lead: Duration) {
+pub fn set_restore_clock_lead(account_id: &str, lead: chrono::Duration) {
     armed::with_hooks(|hooks| {
         hooks.restore_clock_lead.insert(account_id.to_owned(), lead);
     });
 }
 
-/// The lead in microseconds a test set for the legacy restore copies of jobs
-/// of `account_id` with [`set_restore_clock_lead`]; 0 otherwise.
-pub(crate) fn restore_clock_lead_micros(account_id: &str) -> i64 {
+/// The microseconds to add to this host's and to the coordinator's clock
+/// readings for the restores of jobs of `account_id`, from the lead a test
+/// set with [`set_restore_clock_lead`]; `(0, 0)` otherwise.
+pub(crate) fn restore_clock_leads_micros(account_id: &str) -> (i64, i64) {
     #[cfg(feature = "test-hooks")]
     if let Some(lead) = armed::with_hooks(|hooks| hooks.restore_clock_lead.get(account_id).copied())
     {
-        return i64::try_from(lead.as_micros()).unwrap_or(i64::MAX);
+        let micros = lead.num_microseconds().unwrap_or_default();
+        return (micros.max(0), micros.saturating_neg().max(0));
     }
     let _ = account_id;
-    0
+    (0, 0)
 }
 
 /// Make the next progress lightweight transactions of the store-backed
