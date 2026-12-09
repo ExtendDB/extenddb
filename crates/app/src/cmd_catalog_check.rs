@@ -45,7 +45,7 @@ pub struct CatalogCheckArgs {
 // scatter the logic without improving readability, and each helper would need
 // the same pool and fix parameters threaded through.
 #[allow(clippy::too_many_lines)]
-pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
+pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
     if !std::path::Path::new(&args.config).exists() {
         anyhow::bail!(
             "Config file '{}' not found. Run 'extenddb init' to set up a deployment, \
@@ -93,6 +93,37 @@ pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
     // such row.
     let key_source = crate::util::status_key_source(&app_config, true)?;
 
+    // On another backend, the catalog status as `verify` reads it, before
+    // the diagnostics store opens: the read writes nothing, so a catalog
+    // that no `init` created is refused and not created.
+    if catalog_pool.is_none()
+        && let Some(migrations) = extenddb_storage::migrations::installed()
+    {
+        use extenddb_storage::migrations::{CatalogStatus, MigrationError, Target, advice};
+        let location = app_config.storage.connection_config();
+        let target = Target {
+            key_source: key_source.clone(),
+            ..Target::at(location)
+        };
+        let refusal = match migrations.status(&target).await {
+            Ok(status @ CatalogStatus::Uninitialized) => Some(MigrationError::Status(status)),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(e) = refusal {
+            let shown = config::redact_password(location);
+            let advice = advice::AdviceFor::new(
+                release,
+                shown,
+                Some(migrations),
+                &target,
+                Some(&args.config),
+            );
+            anyhow::bail!("{}", advice::error_message(&e, &advice.advice()));
+        }
+        println!("Connected to catalog.");
+    }
+
     // The backend's own view of its data relations. It connects to the data
     // database the catalog names, and refuses a catalog that names none, as
     // this command always has.
@@ -101,10 +132,6 @@ pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
     )
     .await
     .map_err(|e| anyhow::anyhow!("Cannot open the storage backend's diagnostics: {e}"))?;
-    if catalog_pool.is_none() {
-        // The store of another backend connected to its catalog.
-        println!("Connected to catalog.");
-    }
     // A store that does not implement the comparison gives the reason that
     // checks 1 and 2 print.
     let compared = diag_store.check_storage_relations(&key_source).await;
