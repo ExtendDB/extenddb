@@ -166,6 +166,7 @@ mod armed {
         pub(super) gsi_worker_before_wait: HashMap<String, Arc<Pause>>,
         pub(super) convert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) convert_stops: std::collections::HashSet<String>,
+        pub(super) rollback_write_failures: std::collections::HashSet<(String, String)>,
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_restore_copy: HashMap<String, Arc<Pause>>,
@@ -672,6 +673,35 @@ pub(crate) fn convert_stop(backup_arn: &str) -> Result<(), StorageError> {
         }
     }
     let _ = backup_arn;
+    Ok(())
+}
+
+/// Make the next rollback of the transaction member with partition key `pk`
+/// on a table of `account_id` fail with an error in place of its write, as a
+/// database error on the write would. The member keeps the transaction's
+/// marker. Taken once.
+#[cfg(feature = "test-hooks")]
+pub fn fail_rollback_write(account_id: &str, pk: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .rollback_write_failures
+            .insert((account_id.to_owned(), pk.to_owned()));
+    });
+}
+
+/// The error the rollback write of the member `pk` on a table of
+/// `account_id` fails with, if a test armed [`fail_rollback_write`] for it.
+pub(crate) fn rollback_write_failure(account_id: &str, pk: &str) -> Result<(), StorageError> {
+    #[cfg(feature = "test-hooks")]
+    {
+        let member = (account_id.to_owned(), pk.to_owned());
+        if armed::with_hooks(|hooks| hooks.rollback_write_failures.remove(&member)) {
+            return Err(StorageError::Internal(format!(
+                "test hook: the rollback write of {pk} failed"
+            )));
+        }
+    }
+    let _ = (account_id, pk);
     Ok(())
 }
 
