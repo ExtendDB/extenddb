@@ -2106,6 +2106,76 @@ async fn recovery_for_one_account_leaves_the_indexes_of_other_accounts_alone() {
     assert_eq!(index_rows(&engine, &owner_keyspace, &index_id).await, 1);
 }
 
+/// A recovery pass that finds the live nodes disagreeing on the schema
+/// leaves a CREATING index as it is: the table UpdateTable created stays,
+/// and the index row keeps its null heartbeat, so the next pass takes the
+/// index at once (#1610). A single node always agrees, so the hook fails
+/// the pass's first agreement wait; the engine has a keyspace prefix of its
+/// own, so no other test's pass takes the hook.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_recovery_pass_leaves_an_index_and_its_table_while_the_nodes_disagree() {
+    use extenddb_storage::TableEngine as _;
+    use std::time::Duration;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let isolated = crate::helpers::isolated_engine("gsi_disagree").await;
+    let engine = &isolated.engine;
+    let account =
+        crate::helpers::isolated_account(&isolated, crate::update_item_retry::table_input("t"))
+            .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    engine
+        .process_control_plane_transitions()
+        .await
+        .expect("activate the table");
+    let mut item = Item::new();
+    item.insert("id".to_owned(), AttributeValue::S("x".to_owned()));
+    item.insert("status".to_owned(), AttributeValue::S("s".to_owned()));
+    let maps = ExpressionMaps::default();
+    engine
+        .put_item(&account.key_info, item, false, None, &maps, None)
+        .await
+        .expect("put_item");
+    engine
+        .update_table(&account.key_info.account_id, status_index_creation("t"))
+        .await
+        .expect("add the index");
+    let table_id = account.key_info.table_id.clone();
+    let (_, _, index_id) = index_state(engine, &table_id, "StatusIndex").await;
+    let index_table = extenddb_storage_cassandra::data::ddl::index_table_name(&index_id);
+    let created = schema_table_id(engine, &account.keyspace, &index_table).await;
+    assert!(created.is_some(), "UpdateTable created {index_table}");
+    let pass = || {
+        extenddb_storage_cassandra::workers::recover_stale_gsi_backfills_for_tests(
+            engine,
+            &account.key_info.account_id,
+            Duration::from_secs(120),
+        )
+    };
+
+    extenddb_storage_cassandra::test_hooks::fail_control_plane_agreement(
+        &isolated.config.keyspace_prefix,
+    );
+    pass().await.expect("the pass whose agreement wait fails");
+    let (status, heartbeat, _) = index_state(engine, &table_id, "StatusIndex").await;
+    assert_eq!(
+        (
+            (status.as_str(), heartbeat),
+            schema_table_id(engine, &account.keyspace, &index_table).await
+        ),
+        (("CREATING", None), created),
+        "the pass took the index or dropped its table while the nodes disagreed"
+    );
+
+    pass().await.expect("the next pass");
+    let (status, _, _) = index_state(engine, &table_id, "StatusIndex").await;
+    assert_eq!(status, "ACTIVE", "the next pass");
+    assert_eq!(index_rows(engine, &account.keyspace, &index_id).await, 1);
+}
+
 #[tokio::test]
 async fn test_a_queue_entry_written_over_a_version_ahead_of_the_clock_is_drained() {
     if crate::helpers::skip_without_cassandra() {

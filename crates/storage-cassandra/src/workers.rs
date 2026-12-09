@@ -890,6 +890,15 @@ async fn recover_stale_backfills(
                 }
             };
 
+        // Drop the table only while the live nodes agree on the schema. A
+        // pass that drops it while they disagree leaves the index without a
+        // table for the whole wait below, and each later pass does it again
+        // (#1610). This pass skips the index and writes nothing, so the
+        // table that UpdateTable created stays.
+        if !schema_agreed(engine, &index_name, shutdown).await {
+            continue;
+        }
+
         // Take the index only while its row is as the scan read it: since
         // the scan, another pass (of this server or another) may have taken
         // it, or its backfill may have ended. The heartbeat tells a later
@@ -924,8 +933,8 @@ async fn recover_stale_backfills(
             continue;
         }
         // The CREATE TABLE fails on a node that still has the table. It goes
-        // out after a failed wait too: while the nodes disagree, the index
-        // then lacks a table only when the CREATE fails.
+        // out after a failed wait too, so that the pass does not leave the
+        // index without a table until a later pass.
         schema_agreed(engine, &index_name, shutdown).await;
         if let Err(e) = engine
             .create_index_data_table(
@@ -1054,9 +1063,12 @@ async fn schema_agreed(
     shutdown: &CancellationToken,
 ) -> bool {
     match shutdown
-        .run_until_cancelled(crate::migrations::wait_for_agreement(
-            &engine.session,
-            crate::migrations::AGREEMENT_TIMEOUT,
+        .run_until_cancelled(crate::test_hooks::control_plane_agreement(
+            &engine.keyspace_prefix,
+            crate::migrations::wait_for_agreement(
+                &engine.session,
+                crate::migrations::AGREEMENT_TIMEOUT,
+            ),
         ))
         .await
     {
