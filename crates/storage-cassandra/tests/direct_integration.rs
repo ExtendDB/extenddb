@@ -50,6 +50,20 @@ mod index_delay_reads;
 mod index_propagation_setting;
 #[path = "direct/keyspace_migrations.rs"]
 mod keyspace_migrations;
+#[path = "direct/large_item_deletes.rs"]
+mod large_item_deletes;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_pauses.rs"]
+mod large_item_pauses;
+#[path = "direct/large_item_restore.rs"]
+mod large_item_restore;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_split_faults.rs"]
+mod large_item_split_faults;
+#[path = "direct/large_item_support.rs"]
+mod large_item_support;
+#[path = "direct/large_item_writes.rs"]
+mod large_item_writes;
 #[path = "direct/metadata_engine.rs"]
 mod metadata_engine;
 #[path = "direct/metrics_store.rs"]

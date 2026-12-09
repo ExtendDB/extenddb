@@ -5,8 +5,8 @@
 //! [`RestoreEngine`] methods the engine's restore job calls.
 //!
 //! `bulk_load` writes one verified data file's items into the CREATING
-//! target, each item's base row and every GSI and LSI row in one logged
-//! batch ([`CassandraEngine::put_restored_item_at`], no lightweight
+//! target, each item's base row and every GSI and LSI row in logged batches
+//! at one stamp ([`CassandraEngine::put_restored_item_at`], no lightweight
 //! transaction: a CREATING restore target has no writer but its job),
 //! `RESTORE_WRITE_CONCURRENCY` in flight, in batches of
 //! at most [`RESTORE_BATCH_ITEMS`] items or [`RESTORE_BATCH_BYTES`] of

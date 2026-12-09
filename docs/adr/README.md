@@ -57,6 +57,7 @@ decision, write a new ADR.
 | [0029](0029-crates-io-packaging.md) | The workspace crates go to crates.io together, at one version with exact pins | Accepted |
 | [0031](0031-search-condition-grammar.md) | SearchVectors serves the extended search condition grammar from its own parser, behind a feature and a setting | Proposed |
 | [0032](0032-u0000-on-postgresql-and-mongodb.md) | How the PostgreSQL and MongoDB backends store U+0000 | Accepted |
+| [0033](0033-cassandra-large-write-batches.md) | Cassandra: a large item's write runs as several batches Cassandra accepts | Accepted |
 
 ---
 

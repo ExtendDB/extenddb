@@ -14,7 +14,7 @@ use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_colu
 use super::ddl::data_table_name;
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
-use crate::cassandra_util::{Stmt, batch};
+use crate::cassandra_util::Stmt;
 use crate::stream_util::stream_record_statement;
 
 impl CassandraEngine {
@@ -72,8 +72,8 @@ impl CassandraEngine {
 
     /// The write a store-backed restore makes for one backup item, at the
     /// write timestamp `stamp` (microseconds since the epoch, the domain of
-    /// `version`): the base row and every GSI and LSI row of the item in one
-    /// logged batch carrying `USING TIMESTAMP stamp`, with no lightweight
+    /// `version`): the base row and every GSI and LSI row of the item in
+    /// logged batches carrying `USING TIMESTAMP stamp`, with no lightweight
     /// transaction and no read before it. A CREATING restore target has no
     /// writer but its restore job, whose writes are idempotent upserts of the
     /// backup's items, so the put path's version fence has nothing to
@@ -144,31 +144,31 @@ impl CassandraEngine {
                 ],
             )
         };
-        // The batch carries the timestamp, so the index statements pass none
-        // of their own (Cassandra refuses a batch with both).
-        let mut batch = batch()
-            .with_timestamp(stamp)
-            .add_query(cql, cdrs_tokio::query::QueryValues::SimpleValues(values));
-        if !indexes.is_empty() {
-            super::index::sync_indexes_at(
-                &mut batch,
-                &data_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
-                indexes,
-                None,
-                Some(item),
-                0,
-                None,
-            )?;
-        }
-        let built = batch
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session.run_batch(built).await.map_err(|error| {
-            StorageError::Internal(format!("put_restored_item_at batch: {error}"))
-        })?;
-        Ok(())
+        // Every batch carries the timestamp, so the index statements pass none
+        // of their own (Cassandra refuses a batch with both). A large item's
+        // rows run as several batches, base row first (`data::write_batches`).
+        // A failure between two leaves the item without some index rows, and
+        // the job fails with the error; a resumed or repeated job writes the
+        // item again.
+        let mut units = super::write_batches::Units::default();
+        units.push(cql, cdrs_tokio::query::QueryValues::SimpleValues(values));
+        units.push_index_rows(
+            &data_keyspace,
+            &key_info.key_schema,
+            &key_info.attribute_definitions,
+            indexes,
+            None,
+            Some(item),
+            0,
+            None,
+        )?;
+        self.run_units(
+            &data_keyspace,
+            units,
+            Some(stamp),
+            "put_restored_item_at batch",
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -597,50 +597,24 @@ impl CassandraEngine {
             return Ok(None);
         }
         // The index statements carry the version; the queue rows and the
-        // stream record keep Cassandra's timestamp (`data::version`).
-        let mut batch = batch();
-
-        if !indexes.is_empty() {
-            super::index::sync_indexes_at(
-                &mut batch,
-                data_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
-                indexes,
-                None,
-                Some(&item),
-                sys_delay,
-                Some(version),
-            )?;
-        }
-
-        let async_enqueued = if indexes.is_empty() {
-            0
-        } else {
-            super::index::enqueue_async_indexes(
-                &self.session,
-                &mut batch,
+        // stream record keep Cassandra's timestamp (`data::version`). The
+        // effects run in the order `occ_write` gives them.
+        let (units, async_enqueued) = self
+            .write_effect_units(
                 data_keyspace,
                 key_info,
                 indexes,
                 None,
-                Some(&item),
+                &item,
                 sys_delay,
+                Some(version),
                 version,
+                None,
+                stream_stmt,
             )
-            .await?
-        };
-
-        if let Some(stmt) = stream_stmt {
-            batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-        }
-
-        let built = batch
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session.run_batch(built).await.map_err(|error| {
-            StorageError::Internal(format!("put_item_if_not_exists batch: {error}"))
-        })?;
+            .await?;
+        self.run_units(data_keyspace, units, None, "put_item_if_not_exists batch")
+            .await?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();
