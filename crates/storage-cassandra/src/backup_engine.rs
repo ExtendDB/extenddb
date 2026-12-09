@@ -1299,22 +1299,16 @@ impl CassandraEngine {
             index.propagation_delay_ms = Some(0);
         }
         // One write timestamp for every restored row, read before the first
-        // write: the lower of this host's clock (`data::version`) and the
-        // Cassandra coordinator's, to the millisecond. A later write or
-        // delete through the ACTIVE target takes one of those two clocks, so
-        // it sorts above the restored rows whichever clock leads (#1529). A
+        // write (`restore_write_stamp`: a later write or delete through the
+        // ACTIVE target sorts above it whichever clock leads, #1529). A
         // legacy restore is never resumed (the reconciler marks a dead one
         // FAILED and removes its target), so no successor writes into its
         // target, and the copy needs no fresh reading per item, as the
         // store-backed restore's takeover fence does.
-        let host = crate::data::version::now_micros().saturating_add(
-            crate::test_hooks::restore_clock_lead_micros(&job.account_id),
-        );
-        let coordinator = crate::backup_catalog::coordinator_now_millis(self)
+        let stamp = self
+            .restore_write_stamp(&job.account_id)
             .await
-            .map_err(CopyError::Failed)?
-            .saturating_mul(1_000);
-        let stamp = host.min(coordinator);
+            .map_err(CopyError::Failed)?;
         let account_keyspace = self.account_keyspace(&job.account_id);
         let read_bucket = |bucket: i64| {
             let account_keyspace = &account_keyspace;
