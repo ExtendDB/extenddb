@@ -236,6 +236,9 @@ impl CassandraEngine {
 
 /// The `SET` clause of [`CassandraEngine::update_creating_row`] that moves
 /// a table to ACTIVE. Its caller has created the table's data and index
-/// tables, or read that they exist, and has waited for schema agreement, so
-/// every live node has them (#1606).
+/// tables, or read that they exist, and has waited for schema agreement
+/// (#1606). CreateTable creates them before its wait, so every live node
+/// has them. The control-plane round reads them after its wait, so an
+/// index table whose DDL completes between the two can still be missing
+/// on a live node (#1755).
 pub(crate) const ACTIVATE: &str = "table_status = 'ACTIVE', status_transition_at = null";
