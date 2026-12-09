@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use super::validate_no_reserved_words;
 use crate::error::DynamoDbError;
 use crate::expression::ExpressionKind::{
-    self, Condition, Filter, KeyCondition, Projection, Update,
+    self, Condition, Filter, KeyCondition, Projection, SearchCondition, Update,
 };
 use crate::expression::{
     parse_condition, parse_key_condition, parse_projection, parse_update, tokenize,
@@ -25,6 +25,7 @@ fn read(kind: ExpressionKind, expr: &str) -> String {
             Update => format!("{:?}", parse_update(&tokens)?),
             KeyCondition => format!("{:?}", parse_key_condition(&tokens)?.pk_path),
             Condition | Filter => format!("{:?}", parse_condition(&tokens)?),
+            SearchCondition => unreachable!("read by size_stays_reserved_in_a_search_condition"),
         })
     });
     match parsed {
