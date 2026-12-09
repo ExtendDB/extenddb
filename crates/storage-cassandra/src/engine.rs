@@ -224,8 +224,8 @@ impl CassandraEngine {
                 // The resolver names every node, so the driver never uses the
                 // name `new` takes.
                 let unused = crate::tls::node_name(([0, 0, 0, 0], 0).into());
-                let mut node_builder = NodeRustlsConfigBuilder::new(unused, client_config)
-                    .with_server_name_resolver(name_of)
+                let mut node_builder = NodeRustlsConfigBuilder::new(unused, client_config.clone())
+                    .with_server_name_resolver(name_of.clone())
                     .with_authenticator_provider(authenticator);
                 for contact_point in &config.contact_points {
                     node_builder = node_builder.with_contact_point(contact_point.clone().into());
@@ -235,9 +235,19 @@ impl CassandraEngine {
                     RoundRobinLoadBalancingStrategy::new(),
                     cluster_config,
                 );
-                build_session(builder, config)
-                    .await
-                    .map(CassandraSession::Tls)
+                match build_session(builder, config).await {
+                    Ok(session) => Ok(CassandraSession::Tls(session)),
+                    Err(StorageError::Connection(text)) => Err(StorageError::Connection(
+                        crate::tls::with_handshake_fault(
+                            text,
+                            &config.contact_points,
+                            name_of,
+                            client_config,
+                        )
+                        .await,
+                    )),
+                    Err(e) => Err(e),
+                }
             }
         }
     }

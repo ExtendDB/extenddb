@@ -163,5 +163,60 @@ pub(crate) fn node_name(address: SocketAddr) -> ServerName<'static> {
     ServerName::IpAddress(address.ip().into())
 }
 
+/// `text`, the message of a TLS session build that failed, with the cause a
+/// handshake with an address of the first contact point gives
+/// ([`handshake_fault`]), when one gives a cause. The driver's error names no
+/// handshake failure.
+pub(crate) async fn with_handshake_fault(
+    text: String,
+    contact_points: &[String],
+    name_of: impl Fn(SocketAddr) -> ServerName<'static> + Send + 'static,
+    config: Arc<ClientConfig>,
+) -> String {
+    let Some(first) = contact_points.first() else {
+        return text;
+    };
+    let addresses = cdrs_tokio::cluster::NodeAddress::from(first.as_str())
+        .resolve_address()
+        .await
+        .unwrap_or_default();
+    let fault = tokio::task::spawn_blocking(move || {
+        addresses.into_iter().find_map(|address| {
+            handshake_fault(address, name_of(address), Arc::clone(&config))
+                .map(|fault| format!("The TLS handshake with {address} fails: {fault}."))
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+    match fault {
+        Some(fault) => format!("{text} {fault}"),
+        None => text,
+    }
+}
+
+/// Why a TLS session with the node at `address` fails, from one handshake
+/// with `config` and one read after it, where a node that requires a client
+/// certificate refuses a session without one under TLS 1.3. `None` when
+/// nothing listens there, or when the handshake completes and the node sends
+/// nothing within the wait.
+fn handshake_fault(
+    address: SocketAddr,
+    name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+) -> Option<String> {
+    use std::io::Read as _;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    let tcp = std::net::TcpStream::connect_timeout(&address, WAIT).ok()?;
+    tcp.set_read_timeout(Some(WAIT)).ok()?;
+    tcp.set_write_timeout(Some(WAIT)).ok()?;
+    let connection = rustls::ClientConnection::new(config, name).ok()?;
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
+    match stream.read(&mut [0u8; 1]) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(e.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests;

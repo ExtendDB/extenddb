@@ -39,11 +39,15 @@ fn path_string(path: &Path) -> String {
 
 /// A CA bundle alone gives a configuration that sends no client
 /// certificate; with a client certificate and its key, owner-only, the
-/// configuration sends the certificate.
+/// configuration sends the certificate, and so it does when the key path is
+/// a symlink to that key, which is judged and read by its target.
+#[cfg(unix)]
 #[test]
 fn the_client_certificate_is_sent_only_when_the_section_names_one() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (cert, key) = write_certified_key(dir.path(), 0o600);
+    let link = dir.path().join("key-link.pem");
+    std::os::unix::fs::symlink(&key, &link).expect("symlink to the key");
     let rows = [
         (
             CassandraTlsConfig {
@@ -57,6 +61,15 @@ fn the_client_certificate_is_sent_only_when_the_section_names_one() {
                 ca_path: Some(cert.clone()),
                 client_cert_path: Some(cert.clone()),
                 client_key_path: Some(key),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            CassandraTlsConfig {
+                ca_path: Some(cert.clone()),
+                client_cert_path: Some(cert.clone()),
+                client_key_path: Some(path_string(&link)),
                 ..Default::default()
             },
             true,
