@@ -96,7 +96,7 @@ fn delete_op(table_id: &str, pk: &str) -> serde_json::Value {
 }
 
 /// Write a ledger entry in `state` with `ops`.
-async fn write_entry(
+pub async fn write_entry(
     engine: &CassandraEngine,
     keyspace: &str,
     state: TransactionState,
@@ -261,21 +261,28 @@ async fn a_recovered_commit_registers_the_expiration_of_its_item() {
     plant_marker(&engine, &data_table, "e", txn_id).await;
     recover_and_check(&engine, &keyspace, txn_id, &data_table, "e").await;
 
-    let rows = query_rows::<StorageError>(
+    assert_eq!(
+        ttl_rows(&engine, &keyspace, &table.key_info.table_id).await,
+        [expires],
+        "the expiration of the recovered item"
+    );
+}
+
+/// The expirations queued under `table_id` in `keyspace`.
+pub async fn ttl_rows(engine: &CassandraEngine, keyspace: &str, table_id: &str) -> Vec<i64> {
+    query_rows::<StorageError>(
         &engine.session_arc(),
         &format!(
             "SELECT expires_at FROM {keyspace}.ttl_expirations WHERE table_id = ? ALLOW FILTERING"
         ),
-        cdrs_tokio::query_values!(table.key_info.table_id.as_str()),
+        cdrs_tokio::query_values!(table_id),
         "the TTL queue",
     )
     .await
-    .unwrap();
-    let queued: Vec<i64> = rows
-        .iter()
-        .map(|row| row.get_r_by_name("expires_at").unwrap())
-        .collect();
-    assert_eq!(queued, [expires], "the expiration of the recovered item");
+    .unwrap()
+    .iter()
+    .map(|row| row.get_r_by_name("expires_at").unwrap())
+    .collect()
 }
 
 /// A COMMITTING entry on a table that is deleted and created again under the
