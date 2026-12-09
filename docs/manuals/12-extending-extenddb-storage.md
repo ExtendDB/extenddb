@@ -139,7 +139,7 @@ DynamoDB Streams support:
 | `cleanup_expired_stream_records` | Delete records older than retention period |
 | `assign_shard` | Hash-assign a partition key to a shard |
 | `next_sequence_number` | Generate the next sequence number for a shard |
-| `validate_shard` | Verify a shard exists for a given stream ARN |
+| `validate_shard` | Verify a shard exists for a given stream ARN; return its `EndingSequenceNumber` (`None` while open) |
 | `latest_sequence_number` | Get the latest sequence number in a shard |
 
 Key design decisions:

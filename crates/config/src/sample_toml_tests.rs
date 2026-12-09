@@ -83,8 +83,15 @@ fn storage_section_names_only_the_backend() {
 fn server_section_matches_server_config() {
     let root = support::sample();
     // `throttling_enabled` is `Option<bool>` with no default; the sample shows
-    // `false` as the example and its value is not compared.
-    support::pin_with_default::<ServerConfig>(&root, "server", &["throttling_enabled"]);
+    // `false` as the example and its value is not compared. A dev-mode build
+    // defaults `catalog_upgrade` to `apply`, as the sample says, so that build
+    // checks the value's type only.
+    let examples: &[&str] = if cfg!(feature = "dev-mode") {
+        &["throttling_enabled", "catalog_upgrade"]
+    } else {
+        &["throttling_enabled"]
+    };
+    support::pin_with_default::<ServerConfig>(&root, "server", examples);
 }
 
 #[test]
