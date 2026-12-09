@@ -4,7 +4,7 @@
 //! Hooks of the `ClientRequestToken` path of `TransactWriteItems`, keyed by
 //! the account a test owns:
 //!
-//! * pauses at five points ([`TokenPoint`]), so a test can send the same
+//! * pauses at six points ([`TokenPoint`]), so a test can send the same
 //!   token while the first send holds it, move a send on while a recovery
 //!   pass holds, or drop a send or a recovery pass there, as a client
 //!   disconnect or a crash does;
@@ -30,6 +30,9 @@ pub enum TokenPoint {
     /// In the recovery of a ledger entry, after the first read found it
     /// PREPARING and before the worker moves it to CANCELLING.
     BeforeLedgerClaim,
+    /// In recovery's read of a table by its id, after the catalog row of the
+    /// id gave the table's name and before the key info is read by name.
+    BeforeTableKeyInfo,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -133,6 +136,12 @@ pub(crate) async fn before_recovery_ledger_delete(account_id: &str) {
 /// read as PREPARING.
 pub(crate) async fn before_ledger_claim(account_id: &str) {
     hold(TokenPoint::BeforeLedgerClaim, account_id).await;
+}
+
+/// Hold here if a test armed a pause between recovery's read of a table's
+/// name by its id and its read of the key info by that name.
+pub(crate) async fn before_table_key_info(account_id: &str) {
+    hold(TokenPoint::BeforeTableKeyInfo, account_id).await;
 }
 
 /// Whether a test asked for this token mark of `account_id` to fail; takes

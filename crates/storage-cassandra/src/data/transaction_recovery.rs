@@ -139,8 +139,10 @@ impl CassandraEngine {
 
     /// The key info of the table `table_id`, for the recovery steps, whose
     /// ledger records table ids rather than names. `None` when the catalog
-    /// has no row for the id; the errors of [`Self::fetch_table_key_info`]
-    /// otherwise.
+    /// has no row for the id, or when the row its name reads back holds
+    /// another table id (the table was deleted and created again under the
+    /// same name between the two reads); the errors of
+    /// [`Self::fetch_table_key_info`] otherwise.
     pub(crate) async fn table_key_info_by_id(
         &self,
         table_id: &str,
@@ -160,9 +162,9 @@ impl CassandraEngine {
         };
         let account_id: String = get_column(row, "account_id", "table_key_info_by_id")?;
         let table_name: String = get_column(row, "table_name", "table_key_info_by_id")?;
-        self.fetch_table_key_info(&account_id, &table_name)
-            .await
-            .map(Some)
+        crate::test_hooks::transact_token::before_table_key_info(&account_id).await;
+        let key_info = self.fetch_table_key_info(&account_id, &table_name).await?;
+        Ok((key_info.table_id == table_id).then_some(key_info))
     }
 
     /// The answer of a send that may not commit: the recovery worker took its

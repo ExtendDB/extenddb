@@ -3,8 +3,9 @@
 
 //! Recovery of a ledger entry against the table its operations name (#1718):
 //! a rollback clears its marker while the table's catalog row is DELETING
-//! or the table is reported UPDATING, and a commit registers the expiration
-//! of the item it writes.
+//! or the table is reported UPDATING, a commit registers the expiration of
+//! the item it writes, and a commit on a table deleted and created again
+//! under the same name leaves the new table alone.
 
 use cdrs_tokio::types::IntoRustByName as _;
 use extenddb_core::expression::ExpressionMaps;
@@ -275,4 +276,72 @@ async fn a_recovered_commit_registers_the_expiration_of_its_item() {
         .map(|row| row.get_r_by_name("expires_at").unwrap())
         .collect();
     assert_eq!(queued, [expires], "the expiration of the recovered item");
+}
+
+/// A COMMITTING entry on a table that is deleted and created again under the
+/// same name while recovery holds between its read of the table's name by
+/// id and its read of the key info by that name. The key info read back
+/// belongs to the new table, so recovery treats the entry's table as gone:
+/// it resolves the entry and leaves the new table's row and its marker
+/// alone.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_commit_on_a_table_created_again_under_its_name_leaves_the_new_table_alone() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use extenddb_core::types::DeleteTableInput;
+    use extenddb_storage::TableEngine as _;
+    use extenddb_storage_cassandra::test_hooks::transact_token::{self, TokenPoint};
+    use std::sync::Arc;
+
+    let engine = Arc::new(setup_engine().await);
+    let table = live_table(&engine, "RecoveryRecreated").await;
+    let account = table.key_info.account_id.clone();
+    let keyspace = engine.account_keyspace(&account);
+    let old_data = crate::helpers::data_table(&engine, &table);
+    let ops = serde_json::json!([delete_op(&table.key_info.table_id, "k")]);
+    let txn_id = write_entry(&engine, &keyspace, TransactionState::Committing, &ops).await;
+    plant_marker(&engine, &old_data, "k", txn_id).await;
+
+    let between = transact_token::pause_at(TokenPoint::BeforeTableKeyInfo, &account);
+    let pass = {
+        let engine = Arc::clone(&engine);
+        let keyspace = keyspace.clone();
+        tokio::spawn(async move { engine.recover_transaction(&keyspace, txn_id).await })
+    };
+    crate::transact_token_support::reached(&between).await;
+    engine
+        .delete_table(
+            &account,
+            DeleteTableInput {
+                table_name: table.key_info.table_name.clone(),
+            },
+        )
+        .await
+        .expect("delete the table");
+    let _ = engine.process_control_plane_transitions().await;
+    let again = TestTable::with_account(&engine, &account, &table.key_info.table_name, false).await;
+    activate(&engine).await;
+    assert_ne!(again.key_info.table_id, table.key_info.table_id);
+    let new_data = crate::helpers::data_table(&engine, &again);
+    let other = Uuid::new_v4();
+    plant_marker(&engine, &new_data, "k", other).await;
+
+    between.release();
+    let pass = pass.await.expect("join");
+    assert!(pass.is_ok(), "recovery of the entry: {pass:?}");
+    assert!(
+        engine
+            .read_ledger_entry(&keyspace, txn_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the entry stayed"
+    );
+    assert_eq!(
+        marker(&engine, &new_data, "k").await,
+        Some(other),
+        "the new table's marker"
+    );
 }
