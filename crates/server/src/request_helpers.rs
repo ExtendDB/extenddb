@@ -480,6 +480,14 @@ pub(crate) async fn authorize_request(
         return Ok(authorized_key_info);
     }
 
+    if operation == "Query" {
+        extenddb_engine::refuse_duplicate_key_condition(
+            input,
+            &crate::leading_keys::names_map(input),
+            &state.limits,
+        )?;
+    }
+
     // Bulk operations evaluate operation-specific resources; see
     // `bulk::authorize_bulk`. Every other operation falls through.
     if bulk::authorize_bulk(
