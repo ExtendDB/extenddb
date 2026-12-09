@@ -1,3 +1,4 @@
+// Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
 //! Query, Scan and the PartiQL index reads with key info older than the
@@ -11,21 +12,30 @@
 //! table and answers `ValidationException` "The table does not have the
 //! specified index: nosuch" for an unknown name there. A table created again
 //! under the name answers `ResourceNotFoundException` for both names while it
-//! is `CREATING` (us-east-1, 2026-12-05 and 2026-12-09).
+//! is `CREATING`. Once it is `ACTIVE` it serves `gsi1` when it has it and
+//! answers `ValidationException` "The table does not have the specified
+//! index: gsi1" when it does not (us-east-1, 2026-12-05 and 2026-12-09).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::TableKeyInfo;
+use extenddb_storage::StorageEngine;
+use extenddb_storage::error::StorageError;
 use extenddb_storage::server_components::ServerComponentsOptions;
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
-use crate::{AuthorizedKeyInfo, BackupRuntime, OperationContext, dispatch};
+use crate::{OperationContext, dispatch};
+
+mod data_read_miss;
+
+use data_read_miss::DataReadMiss;
 
 const TABLE: &str = "tbl";
 
-async fn context(delay: &str) -> OperationContext {
+async fn engine(delay: &str) -> (Arc<dyn StorageEngine>, String) {
     let config = extenddb_storage_sqlite::SqliteConfig {
         path: ":memory:".to_owned(),
         pool_size: 1,
@@ -47,19 +57,44 @@ async fn context(delay: &str) -> OperationContext {
         .await
         .expect("the default account is read")
         .expect("the catalog has a default account");
-    OperationContext {
-        storage: components.engine,
-        backup: Arc::new(BackupRuntime::new(1)),
-        limits: Arc::new(LimitsConfig::default()),
-        region: Arc::from("us-east-1"),
-        account_id: Arc::from(account_id),
-        import_paths: Arc::from(Vec::new()),
-        export_paths: Arc::from(Vec::new()),
-        authorized_key_info: AuthorizedKeyInfo::new(),
-        auth_cache: extenddb_auth::AuthCacheRegistry::default(),
-        table_key_info_lookup: None,
-        item_authorizer: None,
+    (components.engine, account_id)
+}
+
+async fn context(delay: &str) -> OperationContext {
+    let (engine, account_id) = engine(delay).await;
+    crate::test_context::context_on(engine, &account_id)
+}
+
+/// Counts the key-info cache invalidations of `TABLE`.
+#[derive(Default)]
+struct Invalidations(AtomicUsize);
+
+impl extenddb_auth::TableKeyInfoCacheInvalidator for Invalidations {
+    fn invalidate<'a>(&'a self, _account_id: &'a str, table_name: &'a str) -> BoxFuture<'a, ()> {
+        if table_name == TABLE {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async {})
     }
+
+    fn invalidate_all(&self) {}
+}
+
+/// A context on [`DataReadMiss`] over SQLite once `TABLE` exists and its key
+/// info is in the snapshot, a counter of the cache invalidations made after
+/// that, and the double.
+async fn on_double() -> (OperationContext, Arc<Invalidations>, Arc<DataReadMiss>) {
+    let (inner, account_id) = engine("0").await;
+    let storage = DataReadMiss::new(inner);
+    let mut ctx = crate::test_context::context_on(storage.clone(), &account_id);
+    let invalidations = Arc::new(Invalidations::default());
+    ctx.auth_cache = extenddb_auth::AuthCacheRegistry::default()
+        .with_table_key_info_invalidator(invalidations.clone());
+    create(&ctx).await;
+    let held = key_info(&ctx).await;
+    ctx.authorized_key_info.insert(TABLE.to_owned(), Some(held));
+    invalidations.0.store(0, Ordering::SeqCst);
+    (ctx, invalidations, storage)
 }
 
 async fn call(
@@ -172,8 +207,10 @@ async fn an_index_read_of_a_deleted_table_is_not_found() {
 }
 
 /// Key info read before a `DeleteTable` and a `CreateTable` of the same name
-/// names the old table id. The new table answers a request that reads its own
-/// key info.
+/// names the old table id. The engine answers as for a missing table, and the
+/// server runs the request once more with a new read of the table (see the
+/// server's `index_read_rerun`). The new table answers a request that reads
+/// its own key info.
 #[tokio::test]
 async fn an_index_read_by_the_id_of_a_replaced_table_is_not_found() {
     let mut ctx = context("0").await;
@@ -230,41 +267,122 @@ async fn a_deleting_table_serves_its_index_and_refuses_an_unknown_one() {
     assert_no_such_index(scan(&ctx, "nosuch").await, "Scan nosuch while DELETING");
 }
 
-/// The PartiQL reads of an index resolve it the same way.
 #[cfg(feature = "partiql")]
-#[tokio::test]
-async fn a_partiql_index_read_by_the_id_of_a_replaced_table_is_not_found() {
+fn allow_all(ctx: &mut OperationContext) {
     struct Allow;
     impl crate::ItemAuthorizer for Allow {
         fn authorize<'a>(&'a self, _access: &'a crate::ItemAccess) -> crate::ItemAuthorization<'a> {
             Box::pin(async { Ok(()) })
         }
     }
-    let mut ctx = context("0").await;
     ctx.item_authorizer = Some(Arc::new(Allow));
-    create(&ctx).await;
-    let old = key_info(&ctx).await;
-    delete(&ctx).await;
-    create(&ctx).await;
-    ctx.authorized_key_info.insert(TABLE.to_owned(), Some(old));
+}
 
-    let select = format!("SELECT * FROM \"{TABLE}\".\"gsi1\" WHERE g = 'x'");
-    assert_not_found(
-        call(&ctx, "ExecuteStatement", json!({"Statement": select})).await,
-        "ExecuteStatement",
-    );
+#[cfg(feature = "partiql")]
+const SELECT_GSI1: &str = "SELECT * FROM \"tbl\".\"gsi1\" WHERE g = 'x'";
+
+#[cfg(feature = "partiql")]
+async fn select(ctx: &OperationContext, statement: &str) -> Result<Value, DynamoDbError> {
+    call(ctx, "ExecuteStatement", json!({"Statement": statement})).await
+}
+
+#[cfg(feature = "partiql")]
+async fn batch_error(ctx: &OperationContext, statement: &str) -> Value {
     let batch = call(
-        &ctx,
+        ctx,
         "BatchExecuteStatement",
-        json!({"Statements": [{"Statement": select}]}),
+        json!({"Statements": [{"Statement": statement}]}),
     )
     .await
     .expect("BatchExecuteStatement");
-    assert_eq!(
-        batch["Responses"][0]["Error"],
-        json!({"Code": "ResourceNotFound", "Message": "Requested resource not found"}),
-        "{batch}"
-    );
+    batch["Responses"][0]["Error"].clone()
+}
+
+/// `ExecuteStatement` with key info of a table since deleted and created
+/// again runs once more on a new read of the table, and answers for it: it
+/// serves `gsi1` when the new table has it and refuses the name when it does
+/// not. `BatchExecuteStatement` reads its tables uncached, so key info older
+/// than the table only comes from a read made just before the recreate; it
+/// answers as for a missing table.
+#[cfg(feature = "partiql")]
+#[tokio::test]
+async fn a_partiql_index_read_by_the_id_of_a_replaced_table_answers_for_the_new_table() {
+    for with_gsi in [true, false] {
+        let mut ctx = context("0").await;
+        allow_all(&mut ctx);
+        create(&ctx).await;
+        let old = key_info(&ctx).await;
+        delete(&ctx).await;
+        if with_gsi {
+            create(&ctx).await;
+        } else {
+            call(
+                &ctx,
+                "CreateTable",
+                json!({
+                    "TableName": TABLE,
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                    "BillingMode": "PAY_PER_REQUEST"
+                }),
+            )
+            .await
+            .expect("CreateTable without gsi1");
+        }
+        ctx.authorized_key_info
+            .insert(TABLE.to_owned(), Some(old.clone()));
+        let answer = select(&ctx, SELECT_GSI1).await;
+        if with_gsi {
+            let body = answer.unwrap_or_else(|e| panic!("ExecuteStatement: {e:?}"));
+            assert_eq!(body["Items"], json!([]), "{body}");
+        } else {
+            match answer {
+                Err(DynamoDbError::ValidationException(msg)) => {
+                    assert_eq!(msg, "The table does not have the specified index");
+                }
+                other => panic!("ExecuteStatement without gsi1: {other:?}"),
+            }
+        }
+        ctx.authorized_key_info.insert(TABLE.to_owned(), Some(old));
+        assert_eq!(
+            batch_error(&ctx, SELECT_GSI1).await,
+            json!({"Code": "ResourceNotFound", "Message": "Requested resource not found"}),
+            "BatchExecuteStatement, gsi1 on the new table: {with_gsi}"
+        );
+    }
+}
+
+/// `ExecuteStatement` with key info of a deleted table answers as on a
+/// missing table, after one more run.
+#[cfg(feature = "partiql")]
+#[tokio::test]
+async fn a_partiql_index_read_of_a_deleted_table_is_not_found() {
+    let (mut ctx, invalidations, _) = on_double().await;
+    allow_all(&mut ctx);
+    delete(&ctx).await;
+    let before = invalidations.0.load(Ordering::SeqCst);
+    assert_not_found(select(&ctx, SELECT_GSI1).await, "ExecuteStatement");
+    assert_eq!(invalidations.0.load(Ordering::SeqCst) - before, 1);
+}
+
+/// A projected call (`COUNT(*)`) on an index of a deleted table is refused
+/// for the call, as on a missing table, and so is one whose table read would
+/// fail: the call is refused ahead of that read.
+#[cfg(feature = "partiql")]
+#[tokio::test]
+async fn a_partiql_count_on_an_index_of_a_deleted_table_is_refused_for_the_call() {
+    let count = "SELECT COUNT(*) FROM \"tbl\".\"gsi1\" WHERE g = 'x'";
+    let mut ctx = context("0").await;
+    allow_all(&mut ctx);
+    let missing = format!("{:?}", select(&ctx, count).await);
+    assert!(missing.contains("ValidationException"), "{missing}");
+
+    let (mut ctx, _, storage) = on_double().await;
+    allow_all(&mut ctx);
+    delete(&ctx).await;
+    assert_eq!(format!("{:?}", select(&ctx, count).await), missing);
+    *storage.table_read_error.lock().unwrap() = Some(StorageError::Transient("read".to_owned()));
+    assert_eq!(format!("{:?}", select(&ctx, count).await), missing);
 }
 
 /// A vector index name with key info from before a recreate answers for the
@@ -306,54 +424,65 @@ async fn a_vector_index_read_by_the_id_of_a_replaced_table_is_not_found() {
     assert_not_found(scan(&ctx, "vix").await, "Scan vix");
 }
 
-/// The table read that decides the answer fails: the request fails with it,
-/// instead of being refused as a missing index. The catalog of
-/// `memory_engine` has no tables, so every catalog read fails.
+/// The Query and Scan data reads resolve the index again. A miss there on a
+/// table that is gone answers for the table and drops its cache entry.
 #[tokio::test]
-async fn a_failed_table_read_is_not_an_index_refusal() {
-    let ctx =
-        crate::test_context::context_on(crate::test_context::memory_engine().await, "000000000000");
-    let key_info = TableKeyInfo {
-        table_name: TABLE.to_owned(),
-        account_id: "000000000000".to_owned(),
-        table_id: "id".to_owned(),
-        ..TableKeyInfo::default()
-    };
-    let missing = extenddb_storage::error::StorageError::IndexNotFound("gsi1".to_owned());
-    let answer = crate::index_helpers::index_read_result::<()>(&ctx, &key_info, Err(missing)).await;
-    assert!(
-        matches!(
-            answer,
-            Err(extenddb_storage::error::StorageError::Internal(_))
-        ),
-        "{answer:?}"
+async fn a_data_read_index_miss_on_a_deleted_table_is_not_found() {
+    let (ctx, invalidations, storage) = on_double().await;
+    storage.gone.store(true, Ordering::SeqCst);
+    assert_not_found(query(&ctx, "gsi1").await, "Query gsi1");
+    assert_not_found(scan(&ctx, "gsi1").await, "Scan gsi1");
+    assert_not_found(
+        call(
+            &ctx,
+            "Scan",
+            json!({
+                "TableName": TABLE,
+                "IndexName": "gsi1",
+                "Segment": 0,
+                "TotalSegments": 2,
+                "ExclusiveStartKey": {"pk": {"S": "a"}, "g": {"S": "x"}}
+            }),
+        )
+        .await,
+        "parallel Scan gsi1 with a start key",
     );
+    assert_eq!(invalidations.0.load(Ordering::SeqCst), 3);
 }
 
-/// The data read's `IndexNotFound` goes through the same check: another id
-/// under the name answers `TableNotFound`, the same id keeps the refusal, and
-/// any other result is passed on.
+/// The table read that decides the answer for a missing index name fails:
+/// the request fails with it, a 503 for a transient or connection fault and a
+/// 500 for any other, and the name is not refused.
 #[tokio::test]
-async fn a_data_read_index_miss_answers_for_the_table() {
-    use extenddb_storage::error::StorageError;
-    let ctx = context("0").await;
-    create(&ctx).await;
-    let old = key_info(&ctx).await;
-    delete(&ctx).await;
-    create(&ctx).await;
-    let new = key_info(&ctx).await;
-    let miss = || Err::<(), _>(StorageError::IndexNotFound("gsi1".to_owned()));
+async fn a_failed_table_read_is_not_an_index_refusal() {
+    let (ctx, invalidations, storage) = on_double().await;
+    for (fault, unavailable) in [
+        (StorageError::Transient("read".to_owned()), true),
+        (StorageError::Connection("read".to_owned()), true),
+        (StorageError::Internal("read".to_owned()), false),
+    ] {
+        *storage.table_read_error.lock().unwrap() = Some(fault.clone());
+        for (what, answer) in [
+            ("Query", query(&ctx, "nosuch").await),
+            ("Scan", scan(&ctx, "nosuch").await),
+        ] {
+            let ok = if unavailable {
+                matches!(answer, Err(DynamoDbError::ServiceUnavailable(_)))
+            } else {
+                matches!(answer, Err(DynamoDbError::InternalServerError(_)))
+            };
+            assert!(ok, "{what} nosuch, {fault:?}: {answer:?}");
+        }
+    }
+    assert_eq!(invalidations.0.load(Ordering::SeqCst), 0);
+}
 
-    let answer = crate::index_helpers::index_read_result(&ctx, &old, miss()).await;
-    assert!(
-        matches!(answer, Err(StorageError::TableNotFound(_))),
-        "{answer:?}"
-    );
-    let answer = crate::index_helpers::index_read_result(&ctx, &new, miss()).await;
-    assert!(
-        matches!(answer, Err(StorageError::IndexNotFound(_))),
-        "{answer:?}"
-    );
-    let answer = crate::index_helpers::index_read_result(&ctx, &old, Ok(7)).await;
-    assert!(matches!(answer, Ok(7)), "{answer:?}");
+/// An index miss on the table the key info names keeps the index refusal and
+/// the cache entry.
+#[tokio::test]
+async fn an_index_miss_on_a_live_table_keeps_its_cache_entry() {
+    let (ctx, invalidations, _) = on_double().await;
+    assert_no_such_index(query(&ctx, "nosuch").await, "Query nosuch");
+    assert_no_such_index(scan(&ctx, "nosuch").await, "Scan nosuch");
+    assert_eq!(invalidations.0.load(Ordering::SeqCst), 0);
 }
