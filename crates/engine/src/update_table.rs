@@ -107,15 +107,6 @@ pub async fn handle_update_table(
         ));
     }
 
-    // Validate: enabling streams requires a view type.
-    if let Some(spec) = &input.stream_specification
-        && spec.stream_enabled
-        && spec.stream_view_type.is_none()
-    {
-        return Err(DynamoDbError::ValidationException(
-            "StreamViewType must be specified when StreamEnabled is true".to_owned(),
-        ));
-    }
     // A disable carries no view type (measured 2026-10-24 on a never-streamed
     // table and on an enabled one alike; checked before the no-stream rule).
     if let Some(spec) = &input.stream_specification
@@ -132,7 +123,7 @@ pub async fn handle_update_table(
         && input.provisioned_throughput.is_none()
     {
         return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: ProvisionedThroughput must be specified when changing BillingMode to PROVISIONED".to_owned(),
+            "One or more parameter values were invalid: ProvisionedThroughput must be specified when BillingMode is PROVISIONED".to_owned(),
         ));
     }
 
@@ -156,18 +147,23 @@ pub async fn handle_update_table(
         return Err(e);
     }
 
+    crate::gsi_updates::validate_gsi_updates(&input)?;
+    validate_stream_specification(&input)?;
+
     // A table-level WarmThroughput stands alone in its request, with the
     // measured per-companion sentences (measured 2026-10-23). Checked before
     // the value rules, as the service does: it fired on requests whose values
     // were otherwise valid. GlobalSecondaryIndexUpdates is accepted beside it.
+    // The index rules and the view type check above come first: the service
+    // answers their sentences beside WarmThroughput, with or without
+    // DeletionProtectionEnabled or BillingMode (measured 2026-11-25).
     extenddb_core::validation::validate_warm_throughput_is_only_operation(&input)?;
-
-    crate::gsi_updates::validate_gsi_updates(&input)?;
 
     // A stream change is refused beside some other changes, and nothing
     // applies (measured 2026-10-24 and 2026-11-11). TableClass gets its
     // only-operation sentence before the table is read, as the service answers
-    // for a missing table. Billing or throughput (the IOPS sentence), an index
+    // for a missing table, and after the view type check above (measured
+    // 2026-12-07). Billing or throughput (the IOPS sentence), an index
     // Create or Delete (the index sentence), and an index WarmThroughput or
     // DeletionProtection (their only-operation sentences) are refused by
     // `stream_change_companion`, after the index checks above and the stream
@@ -296,6 +292,26 @@ pub async fn handle_update_table(
     serialize_output(&output)
 }
 
+/// Enabling a stream requires a view type. The sentence is the service's
+/// ([`extenddb_storage::stream_lineage::STREAM_VIEW_TYPE_REQUIRED`]). The
+/// service reports a defective index Create and a missing
+/// ProvisionedThroughput before this, and this before the warm throughput
+/// rule and the table lookup (measured 2026-10-25 and 2026-11-25), so the call
+/// sits after the billing and index rules and before the warm rule and the
+/// backend call, where it also precedes the already-enabled refusal. The
+/// `CreateTable` form has its own sentence.
+fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoDbError> {
+    if let Some(spec) = &input.stream_specification
+        && spec.stream_enabled
+        && spec.stream_view_type.is_none()
+    {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_storage::stream_lineage::STREAM_VIEW_TYPE_REQUIRED.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The sentence the service refuses a stream change with when the same
 /// `UpdateTable` also changes the table's billing or throughput, creates or
 /// deletes an index, sets an index's `WarmThroughput`, or changes deletion
@@ -389,6 +405,9 @@ fn update_table_err_to_dynamo(
         StorageError::TableNotActive(name) => {
             DynamoDbError::ResourceInUseException(format!("Table {name} is not in ACTIVE state"))
         }
+        // The service words a DELETING table differently from the other
+        // non-ACTIVE statuses (measured 2026-10-24).
+        StorageError::TableBeingDeleted(name) => crate::create_table::table_being_deleted(&name),
         StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: Index already exists: {name}"
         )),

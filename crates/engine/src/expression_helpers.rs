@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token, UpdateAction,
-    check_expression_size, check_expression_size_with, check_path_levels,
-    first_deep_path_in_tokens, parse_condition_with_depth_limit, parse_key_condition,
-    parse_projection, parse_update_from, parse_update_sections, tokenize_for, tokenize_with_limit,
-    validate_condition_semantics, validate_no_reserved_words, validate_update_semantics,
+    check_expression_size, check_expression_size_with, parse_condition_with_depth_limit,
+    parse_key_condition_with_maps, parse_projection, parse_update_from, parse_update_sections,
+    tokenize_for, tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
+    validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -344,6 +344,11 @@ pub fn parse_projection_expr(
 /// `KeyConditionExpression`, then reject a `#name` or `:value` the request
 /// does not define.
 ///
+/// `maps` holds the request's `ExpressionAttributeNames` and
+/// `ExpressionAttributeValues`. The parse reads them to refuse an undefined
+/// reference, a `begins_with` operand of the wrong type and a second
+/// condition on one key attribute.
+///
 /// Errors carry the `KeyConditionExpression` prefix, matching Amazon
 /// `DynamoDB`. The references are checked once the whole expression parses,
 /// in the order they stand in the text, names and values alike (measured
@@ -354,15 +359,17 @@ pub fn parse_projection_expr(
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError::ValidationException` for over-size, syntax,
-/// reserved-word, or undefined-reference errors.
+/// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
+/// reserved-word errors, and for the faults above. A fault in the key
+/// condition's shape is the `Err` inside `Ok`, as
+/// [`parse_key_condition_with_maps`] returns it.
 pub fn parse_key_condition_expr(
     expr: &str,
     maps: &ExpressionMaps,
     limits: &LimitsConfig,
-) -> Result<KeyCondition, DynamoDbError> {
+) -> Result<Result<KeyCondition, DynamoDbError>, DynamoDbError> {
     check_expression_size(expr, ExpressionKind::KeyCondition, limits)?;
-    let (tokens, parsed) = tokenize_for(
+    tokenize_for(
         expr,
         limits.max_expression_tokens,
         ExpressionKind::KeyCondition,
@@ -371,43 +378,9 @@ pub fn parse_key_condition_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        // A key condition has no nested attribute, so a path of too many
-        // levels is refused here, and the service gives its levels.
-        let parsed =
-            parse_key_condition(&tokens).map_err(|err| {
-                match first_deep_path_in_tokens(&tokens).map(check_path_levels) {
-                    Some(Err(message)) if err.message().contains("nested attributes") => {
-                        DynamoDbError::ValidationException(message)
-                    }
-                    _ => err,
-                }
-            })?;
-        Ok((tokens, parsed))
+        parse_key_condition_with_maps(&tokens, maps)
     })
-    .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))?;
-    check_key_condition_refs(&tokens, maps)?;
-    Ok(parsed)
-}
-
-/// The first `#name` or `:value` token, in text order, that `maps` does not
-/// define.
-fn check_key_condition_refs(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), DynamoDbError> {
-    for token in tokens {
-        match token {
-            Token::NameRef(name) if !maps.names.contains_key(name) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid KeyConditionExpression: An expression attribute name used in the document path is not defined; attribute name: #{name}"
-                )));
-            }
-            Token::Placeholder(value) if !maps.values.contains_key(value) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid KeyConditionExpression: An expression attribute value used in expression is not defined; attribute value: :{value}"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))
 }
 
 /// Prefix an expression error with the expression type, matching `DynamoDB`'s format.
@@ -494,6 +467,35 @@ mod tests {
                 if msg.starts_with("Invalid FilterExpression:")),
             "got {err:?}"
         );
+    }
+
+    /// A name that starts with `_` in a filter and in a `PutItem` condition, in
+    /// the parse each runs, with Amazon `DynamoDB`'s answers (measured
+    /// 2026-11-14 and 2026-11-18). The condition of a single-item write counts
+    /// the refusal: `single_item_write_prefix` adds the count, as `PutItem`
+    /// does.
+    #[test]
+    fn a_name_that_starts_with_an_underscore_is_refused_as_the_service_refuses_it() {
+        use ExpressionKind::{Condition, Filter};
+        let limits = LimitsConfig::default();
+        let counted = "1 validation error detected: ";
+        let filter = parse_optional_filter(Some("attribute_exists(_x)"), &limits, false).map(drop);
+        let put = Some("attribute_not_exists(_x)");
+        let condition = resolve_condition(put, None, None, None, None, &limits)
+            .map(drop)
+            .map_err(single_item_write_prefix);
+        let rows = [
+            (filter, "", Filter, "(_x"),
+            (condition, counted, Condition, "(_x"),
+        ];
+        for (answer, count_text, kind, near) in rows {
+            let expected =
+                format!("{count_text}Invalid {kind}: Syntax error; token: \"_\", near: \"{near}\"");
+            assert!(
+                matches!(&answer, Err(DynamoDbError::ValidationException(m)) if *m == expected),
+                "got {answer:?}, expected {expected}"
+            );
+        }
     }
 
     #[test]
@@ -622,6 +624,55 @@ mod tests {
             parse(&format!("pk = :k AND {} junk", deep_path(33)))
                 .is_some_and(|m| !m.contains("nesting levels"))
         );
+        // Index steps count: a and 32 steps are 33 levels.
+        let indexed = |steps: usize| (1..=steps).fold("a".to_owned(), |p, i| format!("{p}[{i}]"));
+        assert_eq!(
+            parse(&format!("pk = :k AND {} = :k", indexed(32))),
+            Some(too_deep("KeyConditionExpression", 33))
+        );
+        // The names are read before the levels are counted.
+        for expr in [
+            format!("pk = :k AND #zz.{} = :k", deep_path(33)),
+            format!("#zz = :k AND {} = :k", deep_path(33)),
+        ] {
+            assert!(
+                parse(&expr).is_some_and(|m| m.contains("not defined") && m.contains("#zz")),
+                "{expr}"
+            );
+        }
+    }
+
+    /// `parse_key_condition_expr` reads the request's `ExpressionAttributeNames`
+    /// and `ExpressionAttributeValues`, keyed with `#` and `:` as a request
+    /// carries them: a duplicate written through `#p` and an undefined `#u`
+    /// each answer the service's message. The core tests cover the other
+    /// rows.
+    #[test]
+    fn key_condition_parse_reads_the_request_maps() {
+        let names: HashMap<String, String> = [("#p".to_owned(), "pk".to_owned())].into();
+        let values: HashMap<String, AttributeValue> = [":a", ":b", ":c"]
+            .into_iter()
+            .map(|k| (k.to_owned(), AttributeValue::S("v".to_owned())))
+            .collect();
+        let maps = build_expression_maps(Some(&names), Some(&values));
+        for (expr, want) in [
+            (
+                "#p = :a AND pk = :b",
+                "Invalid KeyConditionExpression: KeyConditionExpressions must only contain \
+                 one condition per key",
+            ),
+            (
+                "pk = :a AND pk = :b AND #u = :c",
+                "Invalid KeyConditionExpression: An expression attribute name used in the \
+                 document path is not defined; attribute name: #u",
+            ),
+        ] {
+            let got = parse_key_condition_expr(expr, &maps, &LimitsConfig::default());
+            assert!(
+                matches!(&got, Err(DynamoDbError::ValidationException(msg)) if msg == want),
+                "expr {expr}: got {got:?}"
+            );
+        }
     }
 
     /// Size and token limits raised so only the depth limit refuses the

@@ -17,8 +17,8 @@ failed while every single-item operation succeeded.
 
 Dev mode skips only the IAM decision. The input checks the service applies to
 every principal before that decision still run, so the stream ARN scope
-refusals of `tests/test_stream_arn_scope.py` (#450, #451) are asserted here
-against the dev-mode server too.
+refusals of `tests/test_stream_arn_scope.py` (#450, #451) and the `ListStreams`
+refusal of a table ARN (#796) are asserted here against the dev-mode server too.
 
 These require a server built and started in dev mode, so they are gated on
 EXTENDDB_TEST_DEV_MODE and excluded from the backend-agnostic suite, which runs
@@ -205,6 +205,21 @@ def stream_table(dynamodb_client, endpoint_url, unique_table_name):
         dynamodb_client.delete_table(TableName=unique_table_name)
     except ClientError:
         pass
+
+
+def test_list_streams_refuses_a_table_arn_as_its_table_name(stream_table):
+    """ListStreams reads TableName as a name. For an admin, the service answers
+    a table ARN there with this sentence, in the caller's account (measured
+    2026-12-08) and in another account, whether it exists or not (measured
+    2026-11-03 and 2026-12-08, #796). The check runs before the dev-mode
+    return: without it this server lists no streams and answers 200."""
+    arn, _, streams = stream_table
+    region, account = arn.split(":")[3:5]
+    message = "TableName must be at least 3 characters long and at most 255 characters long"
+    for label, owner in (("this account", account), ("another account", OTHER_ACCOUNT)):
+        sent = f"arn:aws:dynamodb:{region}:{owner}:table/no-such-table"
+        err = _error(lambda value: streams.list_streams(TableName=value), sent)
+        assert err == {"Code": "ValidationException", "Message": message}, (label, err)
 
 
 class TestDevModeKeepsStreamArnScope:

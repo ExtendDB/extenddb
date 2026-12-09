@@ -29,33 +29,6 @@ pub fn check_path_levels(levels: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// The level count of the first document path in a parsed token stream that
-/// has more than [`MAX_PATH_LEVELS`] levels, reading in written order.
-#[must_use]
-pub fn first_deep_path_in_tokens(tokens: &[Token]) -> Option<usize> {
-    let mut i = 0;
-    while i < tokens.len() {
-        if !matches!(tokens[i], Token::Ident(_) | Token::NameRef(_)) {
-            i += 1;
-            continue;
-        }
-        let mut levels = 1;
-        i += 1;
-        loop {
-            match (tokens.get(i), tokens.get(i + 1)) {
-                (Some(Token::Dot), Some(Token::Ident(_) | Token::NameRef(_))) => i += 2,
-                (Some(Token::LBracket), Some(Token::Ident(_))) => i += 3,
-                _ => break,
-            }
-            levels += 1;
-        }
-        if levels > MAX_PATH_LEVELS {
-            return Some(levels);
-        }
-    }
-    None
-}
-
 /// Parse a document path from a token stream.
 ///
 /// Handles `ident`, `#name`, `.attr`, and `[index]` syntax. It does not count
