@@ -1,6 +1,22 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
+# Where each expected text comes from (PR 1657 reviews; the author of this file
+# has no AWS credentials in this round and could not run any of them against the service):
+# - The first 40 cases (heads up to 234aad46): measured on us-east-1 on
+#   2026-12-07 by the author, and run against the service by demohan (40 of 40).
+# - The cases added at 48a8ba64 (68 in all): the texts are demohan's twice-measured
+#   answers of the 8 Dec review; demohan ran 68 of 68 on the service.
+# - The cases added at 936e29de (94 in all): the texts come from the 8 Dec review;
+#   LJMart11's review of 9 Dec reports 94 of 94 passing on the service and
+#   on that head, which this author cannot confirm. LeeroyHannigan's review of
+#   the same head counts 26 of the 94 as not run on the service.
+# - Added after 936e29de: the SELECT and DELETE WHERE case (1 of 1 each on
+#   us-east-1 by LJMart11, 9 Dec), and the key condition names, key condition
+#   index-step, TransactWriteItems condition-first and UpdateItem condition
+#   numbers cases, whose order comes from PR 597's 12 Nov measurement as the
+#   9 Dec reviews quote it: UNMEASURED by this author.
+
 """Dual-target wire tests for the nesting limit of a document path in an update.
 
 A document path may have 32 levels: its first attribute and each attribute or
@@ -524,3 +540,83 @@ def test_a_deep_path_in_a_value_or_condition_is_refused_bare_before_the_table_is
             assert transaction_message(dynamodb_client, statement) == (
                 f"Validation failed in TransactStatements[0]: {expected}"
             )
+
+
+def test_a_select_or_delete_where_of_more_than_32_levels_is_refused_with_its_levels(
+    dynamodb_client, table, stored
+):
+    # Measured once each on us-east-1 by LJMart11 (PR 1657 review, 9 Dec).
+    where = f"WHERE pk = '{stored}' AND sk = 's' AND {path(33)} = 1"
+    for statement in (f'SELECT * FROM "{table}" {where}', f'DELETE FROM "{table}" {where}'):
+        assert validation_message(
+            lambda: dynamodb_client.execute_statement(Statement=statement)
+        ) == TOO_DEEP.format(33)
+    assert a_item(dynamodb_client, table, stored)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param(f"pk = :k AND #zz.{path(33)} = :k", id="name-in-deep-path"),
+        pytest.param(f"#zz = :k AND {path(33)} = :k", id="name-ahead-of-deep-path"),
+    ],
+)
+def test_a_key_condition_reads_its_names_before_counting_levels(
+    dynamodb_client, table, stored, expression
+):
+    # Order from the 9 Dec review of PR 1657 (PR 597 measured it on 12 Nov); not run by this author.
+    message = validation_message(
+        lambda: dynamodb_client.query(
+            TableName=table,
+            KeyConditionExpression=expression,
+            ExpressionAttributeValues={":k": {"S": stored}},
+        )
+    )
+    assert "#zz" in message and "nesting levels" not in message
+
+
+def test_a_key_condition_counts_index_steps(dynamodb_client, table, stored):
+    indexed = "a" + "".join(f"[{i}]" for i in range(1, 33))
+    message = validation_message(
+        lambda: dynamodb_client.query(
+            TableName=table,
+            KeyConditionExpression=f"pk = :k AND {indexed} = :k",
+            ExpressionAttributeValues={":k": {"S": stored}},
+        )
+    )
+    assert message == "Invalid KeyConditionExpression: " + TOO_DEEP.format(33)
+
+
+def test_a_transaction_update_reports_its_condition_before_a_deep_update_path(
+    dynamodb_client, table, stored
+):
+    # Order from the 9 Dec review of PR 1657 (PR 597 measured it on 12 Nov); not run by this author.
+    message = validation_message(
+        lambda: dynamodb_client.transact_write_items(
+            TransactItems=[
+                {
+                    "Update": {
+                        "TableName": table,
+                        "Key": {"pk": {"S": stored}, "sk": {"S": "s"}},
+                        "UpdateExpression": f"SET {path(33)} = :v",
+                        "ConditionExpression": "#zz = :v",
+                        "ExpressionAttributeValues": {":v": {"S": "x"}},
+                    }
+                }
+            ]
+        )
+    )
+    assert "#zz" in message and "nesting levels" not in message
+
+
+def test_a_condition_reads_the_numbers_before_counting_levels(dynamodb_client, table, stored):
+    # Main's answer, as the 9 Dec review of PR 1657 reports it; not run against the service.
+    message = validation_message(
+        lambda: dynamodb_client.update_item(
+            TableName=table,
+            Key={"pk": {"S": stored}, "sk": {"S": "s"}},
+            ConditionExpression=f"{path(33)} = :v",
+            ExpressionAttributeValues={":v": {"N": "abc"}},
+        )
+    )
+    assert "abc" in message and "nesting levels" not in message
