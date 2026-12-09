@@ -4,7 +4,9 @@
 //! `extenddb serve` on PostgreSQL prints a `storage: postgres (...)` line
 //! before it connects. That line shows the connection string with its
 //! password hidden, whatever the form of the string: a URL whose password
-//! holds `@` and `:`, libpq's `key=value` form, or a value that is neither.
+//! holds `@` and `:`, a URL whose secret query key holds a tab, line feed or
+//! carriage return, or a value that is no URL, libpq's `key=value` form
+//! included.
 //! No PostgreSQL server is needed: the line is printed before the first
 //! connection.
 
@@ -137,12 +139,42 @@ fn a_socket_url_password_parameter_is_hidden() {
 }
 
 #[test]
-fn a_keyword_form_password_is_hidden() {
-    let line = storage_line(&format!("host=127.0.0.1 user=edb password={SECRET}"), false);
+fn a_query_password_after_a_url_password_is_hidden() {
+    let line = storage_line(
+        &format!("postgresql://u:PW@h.invalid/d?sslmode=require&password={SECRET}"),
+        false,
+    );
     assert_eq!(
         line.trim(),
-        "storage: postgres (host=127.0.0.1 user=edb password=***)"
+        "storage: postgres (postgresql://u:***@h.invalid/d?sslmode=require&password=***)"
     );
+}
+
+#[test]
+fn a_secret_key_split_by_a_tab_or_line_break_is_hidden() {
+    for (key, shown) in [
+        ("pass\tword", "password"),
+        ("pass\nword", "password"),
+        ("password\r", "password"),
+        ("\tpassword", "password"),
+        ("ssl\npass\rword", "sslpassword"),
+    ] {
+        let line = storage_line(
+            &format!("postgresql://u@h.invalid/d?sslmode=require&{key}={SECRET}"),
+            false,
+        );
+        assert_eq!(
+            line.trim(),
+            format!("storage: postgres (postgresql://u@h.invalid/d?sslmode=require&{shown}=***)"),
+            "{key:?}"
+        );
+    }
+}
+
+#[test]
+fn a_keyword_form_string_is_not_shown() {
+    let line = storage_line(&format!("host=127.0.0.1 user=edb password={SECRET}"), false);
+    assert_eq!(line.trim(), "storage: postgres (***)");
 }
 
 #[test]

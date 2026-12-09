@@ -4,89 +4,40 @@
 //! Hide the password of a PostgreSQL connection string before it is shown.
 //!
 //! A connection string reaches the startup banner, logs and error messages
-//! in whatever form the operator wrote it: a `postgres://` or
-//! `postgresql://` URL, libpq's `key=value` form, or a value that is
-//! neither. The rules hide more than the parsers read rather than less:
+//! as the operator wrote it. sqlx reads it with the `url` crate, which first
+//! removes every ASCII tab, line feed and carriage return and the leading C0
+//! controls and spaces, so the rules read the string after the same removal,
+//! and it is shown that way. They hide more than sqlx reads rather than less:
 //!
-//! - In a URL, everything between the user name and the last `@` is the
-//!   password, whatever characters it holds, so a password with a raw `/`,
-//!   `?`, `#`, `:` or `@` is hidden whole. A `password` or `sslpassword`
-//!   query parameter is hidden from its `=` to the end of the string, since
-//!   an unencoded value may hold `&`.
-//! - In the `key=value` form the values of `password` and `sslpassword` are
-//!   hidden.
-//! - A string that is neither is not shown at all, since nothing tells which
-//!   part of it is secret.
+//! - In a `postgres://` or `postgresql://` URL, everything between the user
+//!   name and the last `@` is the password, whatever characters it holds, so
+//!   a password with a raw `/`, `?`, `#`, `:` or `@` is hidden whole. A
+//!   `password` or `sslpassword` query parameter is hidden from its `=` to
+//!   the end of the string, since an unencoded value may hold `&`.
+//! - Any other string is not shown at all. sqlx refuses it, libpq's
+//!   `key=value` form included, and nothing tells which part of it is secret.
 
 /// What replaces a hidden password, and a string that cannot be read.
 pub(crate) const HIDDEN: &str = "***";
 
-/// The keys whose values are secret, in the URL query and the keyword form.
+/// The query keys whose values are secret.
 const SECRET_KEYS: [&str; 2] = ["password", "sslpassword"];
 
 /// `s` with every password it holds replaced by [`HIDDEN`].
 pub(crate) fn redact(s: &str) -> String {
-    let lead = s.len() - s.trim_start().len();
-    let lower = s.to_ascii_lowercase();
+    let s: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let lead = s.len() - s.trim_start_matches(|c: char| c <= ' ').len();
+    let lower = s[lead..].to_ascii_lowercase();
     for scheme in ["postgresql://", "postgres://"] {
-        if lower[lead..].starts_with(scheme) {
-            return redact_url(s, lead + scheme.len());
+        if lower.starts_with(scheme) {
+            return redact_url(&s, lead + scheme.len());
         }
-    }
-    if s.contains('=') {
-        return redact_keywords(s);
     }
     HIDDEN.to_owned()
 }
-
-/// The keywords libpq reads in the `key=value` form. A string with any other
-/// key is not that form, and is not shown.
-const LIBPQ_KEYWORDS: [&str; 44] = [
-    "host",
-    "hostaddr",
-    "port",
-    "dbname",
-    "user",
-    "password",
-    "passfile",
-    "require_auth",
-    "channel_binding",
-    "connect_timeout",
-    "client_encoding",
-    "options",
-    "application_name",
-    "fallback_application_name",
-    "keepalives",
-    "keepalives_idle",
-    "keepalives_interval",
-    "keepalives_count",
-    "tcp_user_timeout",
-    "replication",
-    "gssencmode",
-    "sslmode",
-    "sslnegotiation",
-    "requiressl",
-    "sslcompression",
-    "sslcert",
-    "sslkey",
-    "sslpassword",
-    "sslcertmode",
-    "sslrootcert",
-    "sslcrl",
-    "sslcrldir",
-    "sslsni",
-    "requirepeer",
-    "ssl_min_protocol_version",
-    "ssl_max_protocol_version",
-    "krbsrvname",
-    "gsslib",
-    "gssdelegation",
-    "service",
-    "target_session_attrs",
-    "load_balance_hosts",
-    "min_protocol_version",
-    "max_protocol_version",
-];
 
 /// A URL read as text, hiding every byte that could belong to a secret:
 ///
@@ -159,82 +110,6 @@ fn secret_key_end(rest: &str) -> Option<usize> {
     None
 }
 
-/// A separator in the keyword form: the bytes C `isspace` accepts.
-fn is_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
-
-/// The libpq `key = value` form: keys and values separated by `=` with
-/// optional spaces, values bare or in single quotes with `\` escapes.
-fn redact_keywords(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Copy the whitespace before a key.
-        let start = i;
-        while i < bytes.len() && is_space(bytes[i]) {
-            i += 1;
-        }
-        out.push_str(&s[start..i]);
-        if i >= bytes.len() {
-            break;
-        }
-        // The key, up to `=` or whitespace.
-        let key_start = i;
-        while i < bytes.len() && bytes[i] != b'=' && !is_space(bytes[i]) {
-            i += 1;
-        }
-        let key = &s[key_start..i];
-        if !LIBPQ_KEYWORDS.iter().any(|k| key.eq_ignore_ascii_case(k)) {
-            return HIDDEN.to_owned();
-        }
-        out.push_str(key);
-        // Spaces, `=`, spaces.
-        let sep_start = i;
-        while i < bytes.len() && is_space(bytes[i]) {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            // Not a `key=value` pair: hide it and the rest rather than guess.
-            out.truncate(out.len() - key.len());
-            out.push_str(HIDDEN);
-            return out;
-        }
-        i += 1;
-        while i < bytes.len() && is_space(bytes[i]) {
-            i += 1;
-        }
-        out.push_str(&s[sep_start..i]);
-        // The value, quoted or bare.
-        let value_start = i;
-        if i < bytes.len() && bytes[i] == b'\'' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'\'' {
-                if bytes[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i = (i + 1).min(bytes.len());
-        } else {
-            while i < bytes.len() && !is_space(bytes[i]) {
-                if bytes[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i = i.min(bytes.len());
-        }
-        if SECRET_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k)) {
-            out.push_str(HIDDEN);
-        } else {
-            out.push_str(&s[value_start..i]);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::redact;
@@ -269,16 +144,42 @@ mod tests {
     }
 
     #[test]
-    fn a_keyword_password_is_hidden() {
+    fn a_query_password_after_a_url_password_is_hidden() {
         assert_eq!(
-            redact("host=127.0.0.1 user=edb password=SENTINELPW"),
-            "host=127.0.0.1 user=edb password=***"
+            redact("postgresql://u:PW@h/d?sslmode=require&password=SECRET"),
+            "postgresql://u:***@h/d?sslmode=require&password=***"
         );
-        assert_eq!(
-            redact("host=h password = 'SEN TI\\'NEL' dbname=d"),
-            "host=h password = *** dbname=d"
-        );
-        assert_eq!(redact("PASSWORD=SENTINEL host=h"), "PASSWORD=*** host=h");
+    }
+
+    #[test]
+    fn a_secret_key_split_by_a_tab_or_line_break_is_hidden() {
+        // sqlx drops every tab, LF and CR before it reads the key.
+        for (input, shown) in [
+            (
+                "postgresql://u@h/d?pass\tword=SECRET",
+                "postgresql://u@h/d?password=***",
+            ),
+            (
+                "postgresql://u@h/d?pass\nword=SECRET",
+                "postgresql://u@h/d?password=***",
+            ),
+            (
+                "postgresql://u@h/d?password\r=SECRET",
+                "postgresql://u@h/d?password=***",
+            ),
+            (
+                "postgresql://u@h/d?sslmode=require&\tpassword=SECRET",
+                "postgresql://u@h/d?sslmode=require&password=***",
+            ),
+            (
+                "postgresql://u@h/d?ssl\r\npass\tword=SECRET",
+                "postgresql://u@h/d?sslpassword=***",
+            ),
+            ("post\tgresql://u:SECRET@h/d", "postgresql://u:***@h/d"),
+            ("\n postgresql://u:SEC\tRET@h/d", " postgresql://u:***@h/d"),
+        ] {
+            assert_eq!(redact(input), shown, "{input:?}");
+        }
     }
 
     #[test]
@@ -325,16 +226,6 @@ mod tests {
             redact("postgresql://u@h/d?pass%77ord=SECRET"),
             "postgresql://u@h/d?pass%77ord=***"
         );
-    }
-
-    #[test]
-    fn every_c_space_separates_keywords() {
-        for sep in [" ", "\t", "\n", "\u{0b}", "\u{0c}", "\r"] {
-            let shown = redact(&format!(
-                "host=h{sep}password=SECRET{sep}sslpassword=SECRET2"
-            ));
-            assert!(!shown.contains("SECRET"), "{sep:?}: {shown}");
-        }
     }
 
     #[test]
@@ -393,19 +284,25 @@ mod tests {
     }
 
     #[test]
-    fn a_value_with_an_equals_sign_that_is_no_keyword_string_is_not_shown() {
-        assert_eq!(redact("SECRET="), "***");
-        assert_eq!(redact("U05UTHBsYWluOQ=="), "***");
-        assert_eq!(redact("host=h SECRET=x"), "***");
-        let shown = redact("host=h password SENTINEL");
-        assert!(!shown.contains("SENTINEL"), "{shown}");
-    }
-
-    #[test]
-    fn a_string_that_is_neither_form_is_not_shown() {
-        assert_eq!(redact("SENTINEL7771441"), "***");
-        assert_eq!(redact(""), "***");
-        let shown = redact("host=h SENTINEL");
-        assert!(!shown.contains("SENTINEL"), "{shown}");
+    fn a_string_that_is_no_url_is_not_shown() {
+        // sqlx refuses each of these, the libpq keyword form included.
+        for input in [
+            "SENTINEL7771441",
+            "",
+            "SECRET=",
+            "U05UTHBsYWluOQ==",
+            "host=h SECRET=x",
+            "host=127.0.0.1 user=edb password=SENTINELPW",
+            "host=h password=SEC\\ host=x",
+            "\u{a0}postgresql://u:SECRET@h/d",
+        ] {
+            assert_eq!(redact(input), "***", "{input:?}");
+        }
+        // Nor is a URL of another scheme.
+        assert_eq!(redact("mysql://u:SECRET@h/d"), "***");
     }
 }
+
+#[cfg(test)]
+#[path = "redact_sqlx_tests.rs"]
+mod sqlx_tests;

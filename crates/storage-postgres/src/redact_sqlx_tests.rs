@@ -1,0 +1,246 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! [`redact`] against the password sqlx reads from the same string.
+
+use super::redact;
+use sqlx::postgres::PgConnectOptions;
+
+/// The password sqlx reads from `s`, or `None` when sqlx refuses `s` or
+/// reads no password. `PgConnectOptions` has no getter for it; its `Debug`
+/// output holds it as `password: Some("...")`.
+fn sqlx_password(s: &str) -> Option<String> {
+    let options = s.parse::<PgConnectOptions>().ok()?;
+    let debug = format!("{options:?}");
+    let start = debug.find("password: Some(\"")? + "password: Some(\"".len();
+    let mut value = String::new();
+    let mut chars = debug[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => value.extend(chars.next()),
+            '"' => return Some(value),
+            c => value.push(c),
+        }
+    }
+    None
+}
+
+/// The markers `Z<digits>Q` in `text`.
+fn markers(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for (i, _) in text.match_indices('Z') {
+        let digits = bytes[i + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits > 0 && bytes.get(i + 1 + digits) == Some(&b'Q') {
+            found.push(text[i..i + digits + 2].to_owned());
+        }
+    }
+    found
+}
+
+/// The markers of the password sqlx reads from `s` that `redact(s)` shows.
+fn shown_markers(s: &str) -> Option<Vec<String>> {
+    let password = sqlx_password(s)?;
+    let shown: String = redact(s)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    Some(
+        markers(&password)
+            .into_iter()
+            .filter(|m| shown.contains(m.as_str()))
+            .collect(),
+    )
+}
+
+#[test]
+fn sqlx_reads_a_key_split_by_a_tab_or_line_break_and_redact_hides_it() {
+    let forms = [
+        "postgresql://u@h/d?{KEY}=Z1Q",
+        "postgresql://h/d?sslmode=require&{KEY}=Z1Q",
+        "postgres:///d?host=/tmp&{KEY}=Z1Q",
+        "postgresql://u:PW@h/d?sslmode=require&{KEY}=Z1Q",
+    ];
+    let mut cases = 0;
+    for key in ["password", "sslpassword"] {
+        for c in ['\t', '\n', '\r'] {
+            for at in 0..=key.len() {
+                let split = format!("{}{c}{}", &key[..at], &key[at..]);
+                for form in forms {
+                    let s = form.replace("{KEY}", &split);
+                    let shown = redact(&s);
+                    assert!(!shown.contains("Z1Q"), "{s:?} -> {shown:?}");
+                    if key == "password" {
+                        // sqlx reads the split key as `password`.
+                        assert_eq!(sqlx_password(&s).as_deref(), Some("Z1Q"), "{s:?}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 3 * (9 + 12) * forms.len());
+}
+
+#[test]
+fn sqlx_reads_a_scheme_split_by_a_tab_or_line_break_and_redact_hides_it() {
+    let scheme = "postgresql://";
+    for c in ['\t', '\n', '\r'] {
+        for at in 0..=scheme.len() {
+            let s = format!("{}{c}{}u:Z1Q@h/d", &scheme[..at], &scheme[at..]);
+            assert_eq!(sqlx_password(&s).as_deref(), Some("Z1Q"), "{s:?}");
+            let shown = redact(&s);
+            assert_eq!(shown, "postgresql://u:***@h/d", "{s:?}");
+        }
+    }
+}
+
+#[test]
+fn what_redact_hides_whole_sqlx_refuses() {
+    for s in [
+        "SENTINEL7771441",
+        "",
+        "SECRET=",
+        "host=127.0.0.1 user=edb password=SENTINELPW",
+        "host=h password=SEC\\ host=x",
+        "\u{a0}postgresql://u:SECRET@h/d",
+    ] {
+        assert!(s.parse::<PgConnectOptions>().is_err(), "{s:?}");
+        assert_eq!(redact(s), "***", "{s:?}");
+    }
+}
+
+/// Random strings: half free sequences of URL pieces, half URLs with a user
+/// information password and query pairs whose keys may hold a tab, LF or
+/// CR, both with noise pieces inserted. Each value piece is a unique marker.
+/// No marker of the password sqlx reads appears in what [`redact`] shows.
+#[test]
+fn no_random_string_shows_a_password_sqlx_reads() {
+    const PIECES: [&str; 30] = [
+        "u",
+        ":",
+        "@",
+        "/",
+        "?",
+        "&",
+        "=",
+        "#",
+        "%",
+        "%40",
+        "%26",
+        "%3A",
+        "+",
+        "password",
+        "sslpassword",
+        "Password",
+        "pass",
+        "word",
+        "pass%77ord",
+        "\t",
+        "\n",
+        "\r",
+        " ",
+        "h",
+        "h:5432",
+        "d",
+        "host=",
+        "sslmode=require",
+        "user=",
+        "//",
+    ];
+    const VALUE: [&str; 10] = ["M", "M", "M", "@", ":", "&", "/", "?", "#", "%40"];
+    const KEYS: [&str; 7] = [
+        "password",
+        "password",
+        "sslpassword",
+        "Password",
+        "pass%77ord",
+        "sslmode",
+        "user",
+    ];
+    const SCHEMES: [&str; 5] = [
+        "postgresql://",
+        "postgres://",
+        "POSTGRES://",
+        " postgresql://",
+        "post\tgres://",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % n as u64).unwrap()
+    };
+    let (mut read, mut leaks) = (0, Vec::new());
+    for _ in 0..200_000 {
+        let mut pieces: Vec<&str> = Vec::new();
+        if next(20) > 0 {
+            pieces.push(SCHEMES[next(SCHEMES.len())]);
+        }
+        if next(2) == 0 {
+            for _ in 0..2 + next(14) {
+                pieces.push(if next(5) == 0 {
+                    "M"
+                } else {
+                    PIECES[next(PIECES.len())]
+                });
+            }
+        } else {
+            if next(2) == 0 {
+                pieces.extend(["u", ":"]);
+                pieces.extend((0..1 + next(3)).map(|_| VALUE[next(VALUE.len())]));
+                pieces.push("@");
+            }
+            pieces.extend(["h", "/d"]);
+            for pair in 0..next(4) {
+                pieces.push(if pair == 0 { "?" } else { "&" });
+                let key = KEYS[next(KEYS.len())];
+                let at = next(key.len() + 1);
+                pieces.push(&key[..at]);
+                if next(2) == 0 {
+                    pieces.push(["\t", "\n", "\r"][next(3)]);
+                }
+                pieces.extend([&key[at..], "="]);
+                pieces.extend((0..1 + next(3)).map(|_| VALUE[next(VALUE.len())]));
+            }
+            for _ in 0..next(3) {
+                let at = next(pieces.len() + 1);
+                pieces.insert(at, PIECES[next(PIECES.len())]);
+            }
+        }
+        let mut s = String::new();
+        let mut marker = 0;
+        for piece in pieces {
+            if piece == "M" {
+                marker += 1;
+                s.push_str(&format!("Z{marker}Q"));
+            } else {
+                s.push_str(piece);
+            }
+        }
+        let Some(shown) = shown_markers(&s) else {
+            continue;
+        };
+        if !markers(&sqlx_password(&s).unwrap_or_default()).is_empty() {
+            read += 1;
+        }
+        if !shown.is_empty() {
+            leaks.push(format!("{s:?} -> {:?}", redact(&s)));
+        }
+    }
+    println!("{read} of 200000 strings gave sqlx a marked password");
+    assert!(
+        read > 15_000,
+        "only {read} strings gave sqlx a marked password"
+    );
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
