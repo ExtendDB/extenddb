@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::PathElement;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
+use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection, tokenize_for};
 use extenddb_core::types::{
     IndexType, QueryInput, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
@@ -21,7 +21,7 @@ use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
-    validate_query_select_index_support,
+    unresolved_index_error, validate_query_select_index_support,
 };
 use crate::legacy_filter::{
     desugar_filter, desugar_key_conditions, reject_empty_key_values, reject_query_filter_on_key,
@@ -228,10 +228,19 @@ pub async fn handle_query(
     }
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
-    let key_info = ctx
-        .table_key_info(&input.table_name)
-        .await
-        .map_err(storage_err_to_dynamo)?;
+    // The checks above run ahead of the lookup, but the filter check skips an
+    // empty FilterExpression. On a table that does not exist, Amazon DynamoDB
+    // answers an empty filter with the empty-expression error (measured
+    // 2026-12-03), which the tokenizer gives.
+    let key_info = match ctx.table_key_info(&input.table_name).await {
+        Ok(key_info) => key_info,
+        Err(err) => {
+            if input.filter_expression.as_deref() == Some("") {
+                tokenize_for("", ctx.limits.max_expression_tokens, ExpressionKind::Filter)?;
+            }
+            return Err(storage_err_to_dynamo(err));
+        }
+    };
 
     // GSI/LSI: resolve index metadata if querying a secondary index.
     // Uses table_id from pre-fetched key_info to skip redundant table lookup (P118 #4).
@@ -253,7 +262,7 @@ pub async fn handle_query(
                 Err(err @ StorageError::IndexNotFound(_)) => {
                     match classify_unresolved_index_read(ctx, &key_info, idx_name).await? {
                         VectorIndexReadRefusal::NotFound => {
-                            return Err(storage_err_to_dynamo(err));
+                            return Err(unresolved_index_error(ctx, &key_info, err).await);
                         }
                         // Query refuses a backfilling vector index with the same
                         // message as an active one (measured 2026-08-20; Scan
@@ -733,6 +742,10 @@ fn reject_empty_key_condition_expression(expr: Option<&str>) -> Result<(), Dynam
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "query_missing_table_tests.rs"]
+mod missing_table_tests;
 
 #[cfg(test)]
 mod empty_key_condition_tests {

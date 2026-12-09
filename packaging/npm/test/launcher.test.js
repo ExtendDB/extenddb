@@ -35,6 +35,9 @@
 //      that start() returns, and stops when its pid is killed. In the
 //      process that started it, stop() resolves. The GitHub Action in
 //      action.yml depends on each of these.
+//
+// The startup timeout and the reporting of a failed start are tested with a
+// stand-in server in test/start.test.js.
 
 "use strict";
 

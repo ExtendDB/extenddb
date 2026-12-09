@@ -50,7 +50,8 @@ calls in an async function (top-level `await` is ESM-only).
 | `dbPath` | data dir | SQLite file location (file mode only). |
 | `port` | ephemeral | Fixed port instead of an OS-assigned one. |
 | `binary` | bundled | Path to an `extenddb` binary of this package's release, overriding the bundled one. |
-| `startupTimeoutMs` | `15000` | The time budget of `start()`, shared by the binary's version check and the wait for the server to become healthy. A health probe in flight at the deadline can add up to 1 s. |
+| `startupTimeoutMs` | `15000` | The time budget of `start()`, shared by the binary's version check and the wait for the server to become healthy, counted from launch, or from the last catalog migration line the server prints if that is later. The server prints one every 5 s while it migrates, so a value under 5000 can give up during a migration. A health probe in flight at the deadline can add up to 1 s. |
+| `onProgress` | none | A function called with each catalog migration line the server prints on stderr while it starts. `extenddb start` writes these lines to its stderr. |
 | `detached` | `false` | Leave the server running after the calling process exits. The server's stderr goes to the returned `log` file. |
 
 The returned object carries `endpoint`, `port`, `credentials`, `region`,
@@ -60,7 +61,16 @@ process ID, and `log`, the path of its log file. A process other than the
 caller stops a detached server with `process.kill(pid)`.
 
 When the server does not become healthy within `startupTimeoutMs`, `start()`
-stops the server it spawned before it rejects.
+stops the server it spawned before it rejects. If the server exited first, the
+error's `exitCode` and `signal` are the server's, and `extenddb start` exits
+with the server's exit code.
+
+In file mode, when an older release created the database, the server migrates
+it before serving it. Before its first change it copies the database to
+`<db>.pre-migration-<from>-to-<to>-<time>` in the same directory, `.extenddb/`
+for the default path. A copy from a run that stopped before it changed the
+database is removed by the next migration whose own copy has the same bytes.
+Every other copy stays until you remove it.
 
 `start()` runs only a binary of this package's release. It looks for the
 binary in the `binary` option, then `EXTENDDB_BINARY`, then the platform

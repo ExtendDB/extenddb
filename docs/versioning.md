@@ -10,7 +10,7 @@ These rules apply from 1.0. A 0.x release, 0.1.15 among them, can add configurat
 - A minor release can add operations, configuration keys, CLI flags and catalog migrations. It can deprecate an item. It can carry a breaking catalog migration, and its release notes then say so. A minor release can also raise the minimum Rust version that a build from source needs.
 - A patch release fixes bugs other than the behavior changes under [The DynamoDB API](#what-stays-compatible-within-a-major-version), and it fixes security issues. It adds no configuration key, no breaking catalog migration and no new backup format version. A rollback to an earlier patch release of the same minor release needs only the earlier binary.
 
-The [beta tier](../README.md#storage-backends) adds one exception to these rules. To remove a known limit of a beta backend, a minor release can change the behavior that the README table lists.
+The [beta tier](https://github.com/ExtendDB/extenddb/blob/main/README.md#storage-backends) adds one exception to these rules. To remove a known limit of a beta backend, a minor release can change the behavior that the README table lists.
 
 ## What stays compatible within a major version
 
@@ -30,11 +30,11 @@ Each change to the catalog is a numbered migration. A migration number is never 
 At startup, a production build of `extenddb serve --foreground` reads the catalog status and acts on it:
 
 - Current: the catalog has every migration that the binary carries. The server serves it.
-- Behind: migrations are pending. The server exits 3 and prints the `extenddb migrate --yes` command that applies them.
+- Behind: migrations are pending. Under the default `[server] catalog_upgrade = "refuse"`, the server exits 3 and prints the `extenddb migrate --yes` command that applies them. Under `apply`, or with `serve --migrate`, it applies them and serves.
 - AheadCompatible: the catalog has migrations that the binary does not know, and all of them are additive. The server serves it and logs a warning.
 - AheadIncompatible: one of those unknown migrations is breaking. The server exits 4.
 
-The [catalog status table](manuals/07-upgrade-manual.md#the-catalog-status) gives the other statuses and their exit codes. In daemon mode, `serve` exits 1 when it refuses a catalog, and writes the refusal to syslog.
+The [catalog status table](manuals/07-upgrade-manual.md#the-catalog-status) gives the other statuses and their exit codes. A daemon `serve` reads the catalog before it forks, and the shell gets the exit code and message of that read. [Exit Codes of serve](manuals/07-upgrade-manual.md#exit-codes-of-serve) describes a server that stops after the fork, which writes its message to syslog.
 
 A dev-mode build migrates a Behind catalog at startup, after it copies the database file.
 
@@ -47,8 +47,8 @@ A backup in a backup store carries a format version. A release reads each format
 - The APIs of the Rust crates, the `Storage` trait among them: from 0.1.15 the crates are published to crates.io, to build ExtendDB from them, not as a library interface, and the trait still changes.
 - Preview settings, such as `enable_multipart_keys`.
 - The fields of a `/metrics` response.
-- Backends in the experimental [tier](../README.md#storage-backends).
-- The experimental [WebAssembly build](../README.md#experimental-webassembly-build) and the `extenddb-wasm-adapter` crate: its surface may change or be removed in any release.
+- Backends in the experimental [tier](https://github.com/ExtendDB/extenddb/blob/main/README.md#storage-backends).
+- The experimental [WebAssembly build](https://github.com/ExtendDB/extenddb/blob/main/README.md#experimental-webassembly-build) and the `extenddb-wasm-adapter` crate: its surface may change or be removed in any release.
 
 ## Support
 
@@ -59,7 +59,7 @@ Fixes ship in patch releases. A fix for an earlier minor release gets a patch re
 - After 2.0 ships, the last 1.x minor release gets security fixes for 12 months.
 - The 0.1.x releases get no more fixes; the 3-month rule above starts with the 1.x releases.
 
-Support covers the stable and beta backends. An experimental backend gets fixes in the newest minor release only. To report a security issue, follow [SECURITY.md](../SECURITY.md).
+Support covers the stable and beta backends. An experimental backend gets fixes in the newest minor release only. To report a security issue, follow [SECURITY.md](https://github.com/ExtendDB/extenddb/blob/main/SECURITY.md).
 
 ## Deprecation
 
