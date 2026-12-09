@@ -341,10 +341,12 @@ impl CassandraEngine {
                     }
                     return Ok(None);
                 };
-                // Taken from the version read above, before the fence, so a
-                // create of this key that commits after the delete stamps its
-                // index rows above these tombstones (`version::delete_stamp`).
-                let stamp = super::version::delete_stamp(version)?;
+                // The tombstones are stamped from the version read above,
+                // before the fence, so a create of this key that commits after
+                // the delete stamps its index rows above them
+                // (`version::delete_stamp`). Refused here, before any write,
+                // when that version is the largest bigint.
+                super::version::delete_stamp(version)?;
                 self.update_partition_max_delete_timestamp_at(
                     &data_keyspace,
                     &ddb_table,
@@ -356,29 +358,24 @@ impl CassandraEngine {
                     "DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ? \
                      IF version = ? AND prepared_txn_id = null"
                 );
-                let (effects, enqueued) = self
-                    .unclaimed_delete_effects(
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        &old_item,
-                        sys_delay,
-                        stamp,
-                    )
-                    .await?;
-                let record = self.delete_record(&data_keyspace, key_info, &old_item, stream);
+                let delete = super::delete_effects::UnclaimedDelete {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    old_item: &old_item,
+                    sys_delay,
+                    version,
+                    stream,
+                };
                 let fence = self.occ_delete_lwt(&fence_cql, pk_text.as_ref(), Some(&sk), version);
-                if !self
-                    .run_unclaimed_delete(&data_keyspace, effects, record, fence)
-                    .await?
-                {
+                let Some(enqueued) = self.run_unclaimed_delete(&delete, fence).await? else {
                     // The row moved between the read and the fence. Re-read and
                     // re-evaluate (including any condition) rather than answer
                     // from the stale image.
                     return Err(StorageError::TransactionConflict(
                         "delete_item lost OCC race (sort key)".to_owned(),
                     ));
-                }
+                };
                 if enqueued > 0 {
                     self.gsi_queue.notify_workers();
                 }
@@ -435,11 +432,12 @@ impl CassandraEngine {
                 )
                 .await?;
             } else {
-                use super::index::sk_to_value;
-                let delete_qv = cdrs_tokio::query::QueryValues::SimpleValues(vec![
-                    cdrs_tokio::types::value::Value::from(pk_text.as_str()),
-                    sk_to_value(&sk),
-                ]);
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: Some((&sk, sk_col)),
+                };
                 // Only a claimed row reaches this batch (an unclaimed delete
                 // took the fence above). The batch stays at the pinned mutation
                 // timestamp for the same reason as the claimed write path; the
@@ -470,13 +468,7 @@ impl CassandraEngine {
                     .await
                 {
                     Ok((effects, enqueued)) => self
-                        .run_claimed_delete(
-                            &data_keyspace,
-                            (delete_cql, delete_qv),
-                            effects,
-                            stream_stmt,
-                            mutation_timestamp,
-                        )
+                        .run_claimed_delete(&row, effects, stream_stmt, mutation_timestamp)
                         .await
                         .map(|()| enqueued),
                     Err(error) => Err(error),
@@ -589,7 +581,7 @@ impl CassandraEngine {
                     }
                     return Ok(None);
                 };
-                let stamp = super::version::delete_stamp(version)?;
+                super::version::delete_stamp(version)?;
                 self.update_partition_max_delete_timestamp_at(
                     &data_keyspace,
                     &ddb_table,
@@ -601,26 +593,21 @@ impl CassandraEngine {
                     "DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ? \
                      IF version = ? AND prepared_txn_id = null"
                 );
-                let (effects, enqueued) = self
-                    .unclaimed_delete_effects(
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        &old_item,
-                        sys_delay,
-                        stamp,
-                    )
-                    .await?;
-                let record = self.delete_record(&data_keyspace, key_info, &old_item, stream);
+                let delete = super::delete_effects::UnclaimedDelete {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    old_item: &old_item,
+                    sys_delay,
+                    version,
+                    stream,
+                };
                 let fence = self.occ_delete_lwt(&fence_cql, pk_text.as_ref(), None, version);
-                if !self
-                    .run_unclaimed_delete(&data_keyspace, effects, record, fence)
-                    .await?
-                {
+                let Some(enqueued) = self.run_unclaimed_delete(&delete, fence).await? else {
                     return Err(StorageError::TransactionConflict(
                         "delete_item lost OCC race (pk only)".to_owned(),
                     ));
-                }
+                };
                 if enqueued > 0 {
                     self.gsi_queue.notify_workers();
                 }
@@ -681,9 +668,12 @@ impl CassandraEngine {
                     .await
                     .map_err(|e| StorageError::Internal(format!("Delete failed: {e}")))?;
             } else {
-                let delete_qv = cdrs_tokio::query::QueryValues::SimpleValues(vec![
-                    cdrs_tokio::types::value::Value::from(pk_text.as_str()),
-                ]);
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: None,
+                };
                 // Only a claimed row reaches this batch (an unclaimed delete
                 // took the fence above). The batch stays at the pinned mutation
                 // timestamp for the same reason as the claimed write path; the
@@ -714,13 +704,7 @@ impl CassandraEngine {
                     .await
                 {
                     Ok((effects, enqueued)) => self
-                        .run_claimed_delete(
-                            &data_keyspace,
-                            (delete_cql, delete_qv),
-                            effects,
-                            stream_stmt,
-                            mutation_timestamp,
-                        )
+                        .run_claimed_delete(&row, effects, stream_stmt, mutation_timestamp)
                         .await
                         .map(|()| enqueued),
                     Err(error) => Err(error),

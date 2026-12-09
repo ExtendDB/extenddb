@@ -1,0 +1,184 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A large item's unclaimed delete that loses its fence to a concurrent write.
+//!
+//! Past the batch budget an unclaimed delete runs its index tombstones and GSI
+//! queue rows before the base row's lightweight transaction. A write that
+//! commits between those effects and the fence wins, and the delete is retried
+//! from a fresh read. The winner stores `max(previous + 1, now)` as its
+//! version and stamps its index rows with it, so a writer whose clock reads
+//! below the version it read stamps them one above that version. The test sets
+//! the stored version an hour ahead of the clock to make that so, pauses the
+//! delete before its fence, and lets an update of a non-key attribute win.
+
+use cdrs_tokio::types::IntoRustByName;
+use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::types::{Item, ProjectionType, TableKeyInfo};
+use extenddb_storage::DataEngine;
+use extenddb_storage::error::StorageError;
+use extenddb_storage_cassandra::CassandraEngine;
+use extenddb_storage_cassandra::data::write_batches::fault::pause_delete_before_fence;
+
+use crate::helpers::setup_engine;
+use crate::large_item_support::{Shape, assert_written, create, s, sized_item, stream_capture};
+
+fn keyspace(key_info: &TableKeyInfo) -> String {
+    format!("extenddb_ttl_test_account_{}", key_info.account_id)
+}
+
+fn key_of(item: &Item) -> Item {
+    ["pk", "sk"]
+        .iter()
+        .map(|name| ((*name).to_owned(), item[*name].clone()))
+        .collect()
+}
+
+/// Move the version of the table's one base row to an hour past the clock,
+/// as a write from a host whose clock ran ahead leaves it.
+async fn set_version_ahead(engine: &CassandraEngine, key_info: &TableKeyInfo) -> i64 {
+    let table = format!(
+        "{}.items_{}",
+        keyspace(key_info),
+        key_info.table_id.replace('-', "_")
+    );
+    let rows = engine
+        .session_arc()
+        .query(format!("SELECT pk, version FROM {table}"))
+        .await
+        .unwrap()
+        .response_body()
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    assert_eq!(rows.len(), 1, "one base row");
+    let pk: String = rows[0].get_r_by_name("pk").unwrap();
+    let ahead = chrono::Utc::now().timestamp_micros() + 3_600_000_000;
+    engine
+        .session_arc()
+        .query_with_values(
+            format!("UPDATE {table} SET version = ? WHERE pk = ? AND sk_n = 1"),
+            cdrs_tokio::query_values!(ahead, pk.as_str()),
+        )
+        .await
+        .unwrap();
+    ahead
+}
+
+/// `n = :one`, the condition the delete carries.
+fn n_is_one() -> (Expr, ExpressionMaps) {
+    let mut maps = ExpressionMaps::default();
+    maps.values.insert(":one".to_owned(), s("1"));
+    let condition = Expr::Compare {
+        left: Box::new(Expr::Path(vec![PathElement::Attribute("n".to_owned())])),
+        op: CompareOp::Eq,
+        right: Box::new(Expr::Placeholder(":one".to_owned())),
+    };
+    (condition, maps)
+}
+
+/// `SET n = :two`, which keeps every index key.
+fn set_n_two() -> (Vec<UpdateAction>, ExpressionMaps) {
+    let mut maps = ExpressionMaps::default();
+    maps.values.insert(":two".to_owned(), s("2"));
+    let action = UpdateAction::Set {
+        path: vec![PathElement::Attribute("n".to_owned())],
+        value: Expr::Placeholder(":two".to_owned()),
+    };
+    (vec![action], maps)
+}
+
+/// A conditional delete paused between its effects and its fence, and an
+/// update that commits in that window with its clock behind the item's
+/// version. The update wins, the delete's retry fails its condition, and the
+/// updated item stays in the table, in both indexes, and in the stream.
+async fn a_write_that_wins_the_fence_keeps_its_index_rows(name: &str, shape: Shape) {
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, name, shape).await;
+    let stream = stream_capture(shape);
+    let mut item = sized_item("p1", 100_000, Some("g1"), Some("l1"), None);
+    item.insert("n".to_owned(), s("1"));
+    engine
+        .put_item(
+            &key_info,
+            item.clone(),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            stream.as_ref(),
+        )
+        .await
+        .unwrap();
+    let insert = ("Insert", Some(&item), None);
+    assert_written(&engine, &key_info, shape, &item, &[insert]).await;
+    set_version_ahead(&engine, &key_info).await;
+    let mut updated = item.clone();
+    updated.insert("n".to_owned(), s("2"));
+
+    let (condition, delete_maps) = n_is_one();
+    let (actions, update_maps) = set_n_two();
+    let pause = pause_delete_before_fence(&keyspace(&key_info));
+    let delete = engine.delete_item(
+        &key_info,
+        &key_of(&item),
+        false,
+        Some(&condition),
+        &delete_maps,
+        stream.as_ref(),
+    );
+    let update = async {
+        pause.reached().await;
+        let result = engine
+            .update_item(
+                &key_info,
+                &key_of(&item),
+                &actions,
+                false,
+                false,
+                None,
+                &update_maps,
+                stream.as_ref(),
+            )
+            .await;
+        pause.release();
+        result
+    };
+    let (deleted, written) = tokio::join!(delete, update);
+    written.expect("the update in the delete's window");
+    assert!(
+        matches!(deleted, Err(StorageError::ConditionFailed(_))),
+        "the delete's retry fails its condition: {deleted:?}"
+    );
+    let modify = ("Modify", Some(&updated), Some(&item));
+    assert_written(&engine, &key_info, shape, &updated, &[insert, modify]).await;
+}
+
+#[tokio::test]
+async fn test_a_write_that_wins_a_large_delete_fence_keeps_its_index_rows() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let shape = Shape {
+        gsi: true,
+        gsi_queued: false,
+        lsi: Some(ProjectionType::All),
+        stream: true,
+        ttl: false,
+    };
+    a_write_that_wins_the_fence_keeps_its_index_rows("LargeFenceRace", shape).await;
+}
+
+#[tokio::test]
+async fn test_a_write_that_wins_a_large_delete_fence_keeps_its_queued_gsi_row() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let shape = Shape {
+        gsi: true,
+        gsi_queued: true,
+        lsi: Some(ProjectionType::All),
+        stream: true,
+        ttl: false,
+    };
+    a_write_that_wins_the_fence_keeps_its_index_rows("LargeFenceRaceQueued", shape).await;
+}

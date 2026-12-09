@@ -10,7 +10,9 @@ use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::backup_catalog::RestoreTargetKey;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{BackupCatalog, BulkLoadFile, DataEngine, RestoreEngine};
+use extenddb_storage::{
+    BackupCatalog, BulkLoadFile, DataEngine, MetadataEngine, RestoreEngine, TableEngine,
+};
 use extenddb_storage_cassandra::data::write_batches::fault::stop_split_write_before;
 use futures::StreamExt;
 
@@ -254,4 +256,94 @@ async fn test_a_stopped_restore_load_is_completed_by_loading_the_file_again() {
         query_index(&engine, &key_info, "lsi1", "pk", "p1").await,
         vec![item]
     );
+}
+
+/// A claimed delete on a TTL table keyed by `pk` alone deletes the item's
+/// image, by the table and key, before its record. Stopped before the record,
+/// the item is gone from the table and the GSI with no REMOVE record, and the
+/// key takes a later write.
+#[tokio::test]
+async fn test_a_stopped_claimed_delete_on_a_hash_key_table_deletes_the_image() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let shape = Shape {
+        gsi: true,
+        stream: true,
+        ttl: true,
+        ..NO_INDEX
+    };
+    let engine = setup_engine().await;
+    let account_id = crate::helpers::unique_test_account();
+    crate::helpers::ensure_test_account(&engine, &account_id)
+        .await
+        .unwrap();
+    let _guard = crate::helpers::DropKeyspacesOnDrop(vec![format!(
+        "extenddb_ttl_test_account_{account_id}"
+    )]);
+    let name = "LargeStopClaimedHashDelete";
+    let mut input = table_input(name, shape);
+    input.key_schema.retain(|key| key.attribute_name == "pk");
+    input
+        .attribute_definitions
+        .retain(|attribute| attribute.attribute_name != "sk");
+    engine.create_table(&account_id, input).await.unwrap();
+    crate::backup_engine::activate_tables(&engine).await;
+    let key_info = engine.table_key_info(&account_id, name).await.unwrap();
+    crate::backup_engine::make_gsis_synchronous(&engine, &key_info.table_id, &["gsi1"]).await;
+    engine
+        .update_ttl(&account_id, name, "ttl", true)
+        .await
+        .unwrap();
+    engine
+        .create_ttl_index(&account_id, name, "ttl")
+        .await
+        .unwrap();
+
+    let expiry = future_expiry();
+    let mut item = sized_item("p1", 100_000, Some("g1"), None, Some(&expiry));
+    item.remove("sk");
+    let key: Item = [("pk".to_owned(), item["pk"].clone())]
+        .into_iter()
+        .collect();
+    let stream = stream_capture(shape);
+    let maps = ExpressionMaps::default();
+    engine
+        .put_item(&key_info, item.clone(), false, None, &maps, stream.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        query_index(&engine, &key_info, "gsi1", "g", "g1")
+            .await
+            .len(),
+        1
+    );
+
+    // Batch 0 holds the tombstones and the image's delete, batch 1 the record.
+    stop_split_write_before(&keyspace(&key_info), 1);
+    let stopped = engine
+        .delete_item(&key_info, &key, false, None, &maps, stream.as_ref())
+        .await;
+    assert!(stopped.is_err(), "the stopped delete answers with an error");
+    assert!(
+        engine.get_item(&key_info, &key).await.unwrap().is_none(),
+        "the image is deleted"
+    );
+    assert!(
+        query_index(&engine, &key_info, "gsi1", "g", "g1")
+            .await
+            .is_empty(),
+        "the GSI row is deleted"
+    );
+    let events: Vec<String> =
+        records_for_keys(&engine, &key_info.account_id, &key_info.table_id, &["p1"])
+            .await
+            .into_iter()
+            .map(|(_, event, _)| event)
+            .collect();
+    assert_eq!(events, vec!["Insert".to_owned()], "no REMOVE record");
+    engine
+        .put_item(&key_info, item.clone(), false, None, &maps, None)
+        .await
+        .expect("a later write of the key");
 }

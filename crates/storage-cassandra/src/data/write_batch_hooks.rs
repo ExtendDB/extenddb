@@ -3,9 +3,10 @@
 
 //! A stop or a pause a test arms in the next split write to one account
 //! keyspace, so it can see what a failure between two batches leaves, and
-//! what other requests see while a write is between two batches. Without the
-//! `test-hooks` feature nothing is ever armed and [`stops_at`] answers
-//! `false` at once.
+//! what other requests see while a write is between two batches or a delete
+//! is between its effects and its fence. Without the `test-hooks` feature
+//! nothing is ever armed, [`stops_at`] answers `false` at once and
+//! [`before_fence`] returns at once.
 
 #[cfg(feature = "test-hooks")]
 use std::sync::Arc;
@@ -36,6 +37,7 @@ impl SplitPause {
 enum Armed {
     Stop(usize),
     Pause(usize, Arc<SplitPause>),
+    BeforeFence(Arc<SplitPause>),
 }
 
 #[cfg(feature = "test-hooks")]
@@ -68,6 +70,16 @@ pub fn pause_split_write_before(keyspace: &str, index: usize) -> Arc<SplitPause>
     pause
 }
 
+/// Make the next unclaimed delete in `keyspace` that runs its effects before
+/// its fence wait after those effects, before the fence, until the returned
+/// pause is released. The pause fires once.
+#[cfg(feature = "test-hooks")]
+pub fn pause_delete_before_fence(keyspace: &str) -> Arc<SplitPause> {
+    let pause = Arc::new(SplitPause::default());
+    arm(keyspace, Armed::BeforeFence(Arc::clone(&pause)));
+    pause
+}
+
 /// Remove whatever is armed for `keyspace`, for a test whose write did not
 /// reach the batch it armed.
 #[cfg(feature = "test-hooks")]
@@ -90,7 +102,7 @@ pub(crate) async fn stops_at(keyspace: &str, index: usize) -> bool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let hit = match armed.get(keyspace) {
                 Some(Armed::Stop(at)) | Some(Armed::Pause(at, _)) => *at == index,
-                None => false,
+                Some(Armed::BeforeFence(_)) | None => false,
             };
             if hit { armed.remove(keyspace) } else { None }
         };
@@ -100,9 +112,33 @@ pub(crate) async fn stops_at(keyspace: &str, index: usize) -> bool {
                 pause.reached.notify_one();
                 pause.released.notified().await;
             }
-            None => {}
+            Some(Armed::BeforeFence(_)) | None => {}
         }
     }
     let _ = (keyspace, index);
     false
+}
+
+/// Hold an unclaimed delete in `keyspace` between its effects and its fence
+/// while a pause armed by `pause_delete_before_fence` is unreleased,
+/// disarming it.
+pub(crate) async fn before_fence(keyspace: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let fired = {
+            let mut armed = ARMED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(armed.get(keyspace), Some(Armed::BeforeFence(_))) {
+                armed.remove(keyspace)
+            } else {
+                None
+            }
+        };
+        if let Some(Armed::BeforeFence(pause)) = fired {
+            pause.reached.notify_one();
+            pause.released.notified().await;
+        }
+    }
+    let _ = keyspace;
 }

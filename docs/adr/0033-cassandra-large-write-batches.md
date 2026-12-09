@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-09
 - Deciders: ExtendDB Cassandra plugin contributors
-- Amends: ADR-0010, ADR-0018
+- Amends: ADR-0010, ADR-0018, ADR-0027
 
 ## Context
 
@@ -71,9 +71,11 @@ The paths that go through the units, and their order past the budget:
   claim release. The write then hands the marker to the ordinary outbox, whether
   its batches landed or one failed. Every batch carries the mutation timestamp
   pinned after the claim.
-- **DeleteItem, unclaimed.** The index tombstones and GSI queue rows (stamped
-  one above the version read), the base row's lightweight transaction, then the
-  stream record.
+- **DeleteItem, unclaimed.** The index tombstones and GSI queue rows, stamped
+  with the version read; the base row's lightweight transaction; the stream
+  record. A row whose version is null or a counter from before ADR-0027 runs
+  its tombstones and queue rows after the lightweight transaction, before the
+  record, stamped with the clock as before.
 - **DeleteItem, claimed.** The index tombstones, queue rows and TTL queue
   deletes; the item's image and version deleted with the claim kept; the stream
   record; the row's delete, which deletes the claim.
@@ -109,6 +111,21 @@ rows in one batch (issue #1765).
   delete runs its tombstones before the base row's delete, so a failure never
   leaves index rows of a deleted item, which a retry would not remove because
   it finds no item.
+- A write that wins the fence against a delete paused before it stores
+  `max(previous + 1, now)` and stamps its index rows with it. When the version
+  it read is ahead of its clock that is the version plus one, which ties with
+  tombstones stamped one above the version read, and a tombstone wins a tie:
+  the item stays stored without the index rows it shares with the deleted
+  image, where the one batch after the fence wrote nothing for a losing
+  delete. Stamped with the version read, the tombstones still remove every
+  index row of that image, whose stamps are at most that version, and sit
+  below every stamp a winner can choose. A row with a null or counter version
+  has index rows at coordinator time and a winner takes its own clock reading,
+  so no stamp is below every winner and above those rows; its effects stay
+  after the fence. Measured with a test hook that pauses the delete before its
+  fence while an update whose clock is behind the item's version wins: at one
+  above the version the updated item had no GSI or LSI row, synchronous or
+  queued, twice; at the version read it keeps both.
 - The TTL queue row is the effect nothing else rebuilds. The repair marker makes
   the TTL worker reconcile the key from the item at quorum on every pass while
   it stands, which is the mechanism ADR-0010 already uses for an ambiguous
@@ -125,6 +142,17 @@ rows in one batch (issue #1765).
 - A failure between two batches of a delete leaves the item stored with some
   index rows gone, and the client's retry deletes it, or, on a claimed delete
   past the image's delete, the item deleted with no REMOVE record.
+- An unclaimed delete past the budget that loses its fence leaves its
+  tombstones and queue rows applied. They remove the rows of the image it
+  read that the winning write did not rewrite, which that write also removes,
+  and lose to every row the winner wrote. This is the one case where a
+  tombstone and an index row tie outside one batch (ADR-0027): a tombstone at
+  the version read ties only with the deleted image's own rows.
+- On a row whose version is null or a counter, a delete past the budget runs
+  every batch after the base row's delete. A failure between two of them
+  leaves the item deleted with its remaining index rows in place and no
+  REMOVE record, as a failure of the one batch did before. Such a row takes a
+  version on its next write.
 - A marker is handed over once the write's batches have run. A process that
   stops in the middle leaves it for an hour, during which the worker reconciles
   the key on every pass. A batch that timed out and lands after the hand-over's

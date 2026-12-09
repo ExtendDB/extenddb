@@ -53,6 +53,9 @@ mod keyspace_migrations;
 #[path = "direct/large_item_deletes.rs"]
 mod large_item_deletes;
 #[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_fence_race.rs"]
+mod large_item_fence_race;
+#[cfg(feature = "test-hooks")]
 #[path = "direct/large_item_pauses.rs"]
 mod large_item_pauses;
 #[path = "direct/large_item_restore.rs"]
