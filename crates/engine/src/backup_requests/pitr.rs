@@ -45,7 +45,7 @@ use crate::{OperationContext, serialize_output};
 /// The service's text for a request without the table name member it routes
 /// on: `TableName` on the two continuous-backups operations, and
 /// `SourceTableName` (or `SourceTableArn`) or `TargetTableName` on the
-/// restore.
+/// restores.
 const TABLE_NAME_REQUIRED: &str =
     "The parameter 'TableName' is required but was not present in the request";
 
@@ -68,12 +68,11 @@ const TWO_RESTORE_TIMES: &str = "Invalid Request: Both RestoreDateTime and \
      UseLatestRestorableTime cannot be set for point-in-time restore request. Please \
      specify either RestoreDateTime time or UseLatestRestorableTime";
 
-/// The model's pattern constraint on a table name, in the service's words.
-const NAME_PATTERN_CONSTRAINT: &str =
-    "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
-
 /// The member's string value, or the service's missing-table-name refusal.
-fn table_name_member<'a>(body: &'a Value, member: &str) -> Result<&'a str, DynamoDbError> {
+pub(crate) fn table_name_member<'a>(
+    body: &'a Value,
+    member: &str,
+) -> Result<&'a str, DynamoDbError> {
     body.get(member)
         .and_then(Value::as_str)
         .ok_or_else(|| DynamoDbError::ValidationException(TABLE_NAME_REQUIRED.to_owned()))
@@ -81,46 +80,40 @@ fn table_name_member<'a>(body: &'a Value, member: &str) -> Result<&'a str, Dynam
 
 /// `TableName` on the two continuous-backups operations, checked against the
 /// model's constraints with the deployment's length bounds, as `CreateBackup`
-/// checks its member ([`super::validate_name_member`]). An empty name fails
-/// the pattern as well as the length, since the pattern needs one character:
-/// the service lists both constraints for it (measured: "2 validation errors
-/// detected: Value '' at 'tableName' ..."), where `validate_name_member`
-/// lists only the length. A name that starts with `arn:` is left to the
-/// lookup unchecked, so a table ARN keeps the answer it had before this
-/// check (`TableNotFoundException` naming the ARN).
-fn check_table_name(name: &str, (min, max): (usize, usize)) -> Result<(), DynamoDbError> {
+/// checks its member ([`super::validate_name_member`]). A name that starts
+/// with `arn:` is left to the lookup unchecked, so a table ARN keeps the
+/// answer it had before this check (`TableNotFoundException` naming the ARN).
+fn check_table_name(name: &str, bounds: (usize, usize)) -> Result<(), DynamoDbError> {
     if name.starts_with("arn:") {
         return Ok(());
     }
-    if name.is_empty() {
-        let at = "Value '' at 'tableName' failed to satisfy constraint:";
-        return Err(DynamoDbError::ValidationException(if min > 0 {
-            format!(
-                "2 validation errors detected: {at} Member must have length greater than \
-                 or equal to {min}; {at} {NAME_PATTERN_CONSTRAINT}"
-            )
-        } else {
-            format!("1 validation error detected: {at} {NAME_PATTERN_CONSTRAINT}")
-        }));
-    }
-    super::validate_name_member(name, "tableName", (min, max))
+    super::validate_name_member(name, "tableName", bounds)
 }
 
-/// `SourceTableName` on the restore, checked before the source table is
-/// looked up. A length outside the bounds is the service's "TableName must
-/// be at least <min> characters long and at most <max> characters long"
-/// (measured with an empty name, where the bounds are the model's 3 and
-/// 255; here they are the deployment's), and a name that fails the pattern
-/// is the model's constraint text at `sourceTableName` (measured with a
-/// table ARN as the name).
-fn check_source_table_name(name: &str, (min, max): (usize, usize)) -> Result<(), DynamoDbError> {
-    let length = name.chars().count();
+/// A restore's `SourceTableName` or `TargetTableName`, at the member path
+/// `path`, checked before any table is looked up. A length outside the
+/// bounds is the service's "TableName must be at least <min> characters
+/// long and at most <max> characters long" (the model's 3 and 255 on the
+/// service, the deployment's bounds here). That length counts UTF-16 code
+/// units. A name within the bounds is then checked against the model's
+/// constraints at `path`, which count characters (measured on DynamoDB in
+/// us-east-1 on 20 Nov 2026 for both members).
+///
+/// # Errors
+///
+/// `ValidationException` for a name of a bad length or outside the pattern.
+pub fn check_restore_table_name(
+    name: &str,
+    path: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
+    let length = name.encode_utf16().count();
     if length < min || length > max {
         return Err(DynamoDbError::ValidationException(format!(
             "TableName must be at least {min} characters long and at most {max} characters long"
         )));
     }
-    super::validate_name_member(name, "sourceTableName", (min, max))
+    super::validate_name_member(name, path, (min, max))
 }
 
 /// The service's refusal for a missing member, by its model path.
@@ -237,7 +230,7 @@ fn point_in_time_recovery_enabled(body: &Value) -> Result<bool, DynamoDbError> {
 }
 
 /// The restore's source table name, from `SourceTableName`, checked against
-/// `bounds` ([`check_source_table_name`]), or from `SourceTableArn`, which
+/// `bounds` ([`check_restore_table_name`]), or from `SourceTableArn`, which
 /// must name a table: an index, stream or backup ARN is refused with the
 /// service's text. Exactly one of the two members may be given.
 fn restore_source_table_name(
@@ -248,7 +241,7 @@ fn restore_source_table_name(
     let arn = body.get("SourceTableArn").and_then(Value::as_str);
     match (name, arn) {
         (Some(name), None) => {
-            check_source_table_name(name, bounds)?;
+            check_restore_table_name(name, "sourceTableName", bounds)?;
             Ok(name.to_owned())
         }
         (None, Some(arn)) => crate::import_export::extract_table_name_from_arn(arn),
