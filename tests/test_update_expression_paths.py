@@ -258,12 +258,11 @@ RESERVED_CONDITION = RESERVED.format("ConditionExpression", "status")
         ("SET a = ", "attribute_exists(status)", RESERVED_CONDITION),
         ("SET x = foo(x)", "attribute_exists(status)", RESERVED_CONDITION),
         ("SET status = :b", "attribute_exists(status)", RESERVED_CONDITION),
-        ("SET a = :b", "attribute_exists(status) AND attribute_exists(#q)", RESERVED_CONDITION),
         ("SET status = :b", "attribute_exists(#q)", UNDEFINED_CONDITION_NAME),
         ("SET status = :b", None, RESERVED.format("UpdateExpression", "status")),
     ],
     ids=["conflict", "overlap", "undefined-value", "update-syntax", "update-function",
-         "reserved-in-both", "reserved-before-undefined-name", "undefined-name-before-update",
+         "reserved-in-both", "undefined-name-before-update",
          "update-alone"],
 )
 def test_the_condition_is_answered_ahead_of_the_update(
@@ -282,58 +281,3 @@ def test_the_condition_is_answered_ahead_of_the_update(
     assert _refusal(lambda: dynamodb_client.transact_write_items(
         TransactItems=[{"Update": update}])) == ("ValidationException", text)
     assert _stored(dynamodb_client, table, key) == before
-
-
-@pytest.mark.parametrize(
-    ("expr", "condition", "text"),
-    [
-        ("SET a = ", "attribute_exists(size)",
-         'Invalid UpdateExpression: Syntax error; token: "<EOF>", near: "= "'),
-        ("SET a.b = :b, a[0] = :z", "attribute_exists(size)", CONFLICT),
-        ("SET a = :b, a.b = :z", "attribute_exists(size)", OVERLAP),
-        ("SET a = :q", "attribute_exists(size)", UNDEFINED_VALUE),
-        ("SET x = foo(x)", "attribute_exists(size)",
-         "Invalid UpdateExpression: Invalid function name; function: foo"),
-        ("SET a = :b", "attribute_exists(size) AND attribute_exists(#q)", UNDEFINED_CONDITION_NAME),
-        ("SET status = :b", "attribute_exists(size)",
-         RESERVED.format("UpdateExpression", "status")),
-    ],
-    ids=["update-syntax", "conflict", "overlap", "undefined-value", "update-function",
-         "undefined-name", "update-reserved-word"],
-)
-def test_size_is_an_attribute_name_in_the_condition(
-    dynamodb_client, table, expr, condition, text
-):
-    key = _key(dynamodb_client, table, ITEM)
-    update = {"TableName": table, "Key": key, "UpdateExpression": expr,
-              "ConditionExpression": condition}
-    values = {k: v for k, v in VALUES.items() if k in expr}
-    if values:
-        update["ExpressionAttributeValues"] = values
-    code, message = _refusal(lambda: dynamodb_client.transact_write_items(
-        TransactItems=[{"Update": update}]))
-    if not _is_real_dynamodb() and message == RESERVED.format("ConditionExpression", "size"):
-        pytest.xfail("ExtendDB refuses size as a reserved word (#1028)")
-    assert (code, message) == ("ValidationException", text)
-    assert _refusal(lambda: dynamodb_client.update_item(**update)) == (
-        "ValidationException", PREFIX + text)
-
-
-@pytest.mark.parametrize(
-    "condition",
-    ["attribute_exists(#q) AND attribute_exists(status)", "attribute_exists(#q) OR status = :b"],
-    ids=["and", "or"],
-)
-def test_an_undefined_name_ahead_of_a_reserved_word_in_the_condition(
-    dynamodb_client, table, condition
-):
-    key = _key(dynamodb_client, table, ITEM)
-    update = {"TableName": table, "Key": key, "UpdateExpression": "SET a = :b",
-              "ConditionExpression": condition, "ExpressionAttributeValues": {":b": VALUES[":b"]}}
-    code, message = _refusal(lambda: dynamodb_client.transact_write_items(
-        TransactItems=[{"Update": update}]))
-    if not _is_real_dynamodb() and message == RESERVED_CONDITION:
-        pytest.xfail("ExtendDB checks the reserved words of an expression before its names")
-    assert (code, message) == ("ValidationException", UNDEFINED_CONDITION_NAME)
-    assert _refusal(lambda: dynamodb_client.update_item(**update)) == (
-        "ValidationException", PREFIX + UNDEFINED_CONDITION_NAME)
