@@ -421,7 +421,9 @@ pub mod string_coerce {
 /// This helper names the key in front of the message on one line instead:
 /// `Failed to parse sqlite config: pool_size: invalid u32 value "-1": invalid
 /// digit found in string`. An unknown-field or missing-field message already
-/// names its key and is passed through.
+/// names its key and is passed through, after the table that holds the key
+/// when it is a sub-table: `Failed to parse cassandra config: tls: unknown
+/// field `verify`, ...`.
 ///
 /// # Errors
 ///
@@ -435,10 +437,17 @@ pub fn parse_table<T: serde::de::DeserializeOwned>(
         let path = e.path().to_string();
         let inner = e.into_inner();
         let message = inner.message();
-        if path == "." || message.starts_with("unknown field") {
-            format!("Failed to parse {backend} config: {message}")
-        } else {
-            format!("Failed to parse {backend} config: {path}: {message}")
+        // The path of an unknown field ends with the field, which the
+        // message names, so only the table that holds it is added.
+        let table = path.rsplit_once('.').map(|(table, _)| table);
+        match table {
+            Some(table) if message.starts_with("unknown field") => {
+                format!("Failed to parse {backend} config: {table}: {message}")
+            }
+            _ if path == "." || message.starts_with("unknown field") => {
+                format!("Failed to parse {backend} config: {message}")
+            }
+            _ => format!("Failed to parse {backend} config: {path}: {message}"),
         }
     })
 }

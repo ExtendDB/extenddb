@@ -172,7 +172,7 @@ fn deserialize_refuses_with_the_key_named() {
         ),
         (
             "[tls]\nverify = false",
-            "Failed to parse cassandra config: unknown field `verify`, expected one of `enabled`, \
+            "Failed to parse cassandra config: tls: unknown field `verify`, expected one of `enabled`, \
              `ca_path`, `server_name`, `client_cert_path`, `client_key_path`"
                 .to_owned(),
         ),
