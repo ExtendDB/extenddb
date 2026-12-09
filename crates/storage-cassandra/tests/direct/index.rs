@@ -2327,6 +2327,20 @@ async fn a_backfill_page_ending_in_a_partition_of_tombstones_completes() {
             .await
             .expect("write a batch of tombstones");
     }
+    // A read of the partition fails only on a node whose
+    // `tombstone_failure_threshold` is below TOMBSTONES. On a node set
+    // higher, the read passes, and this test passes without the fix.
+    assert!(
+        engine
+            .session_arc()
+            .query(format!(
+                "SELECT token(pk) FROM {keyspace}.{data_table} WHERE pk = 'm'"
+            ))
+            .await
+            .is_err(),
+        "a read of the partition passed: the node's tombstone_failure_threshold is not below \
+         {TOMBSTONES}"
+    );
 
     // No worker runs: the index is CREATING until a recovery pass runs its
     // backfill, which the pass awaits.
