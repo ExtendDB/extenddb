@@ -578,6 +578,9 @@ mod tests {
         )
         .await
         .expect("raise the catalog's replication");
+        extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session)
+            .await
+            .expect("wait for schema agreement");
         let store = extenddb_storage_cassandra::CassandraCatalogStore::catalog_only(
             Arc::clone(&session),
             isolated.config.keyspace_prefix.clone(),
