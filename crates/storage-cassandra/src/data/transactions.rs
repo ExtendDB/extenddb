@@ -1651,8 +1651,66 @@ impl CassandraEngine {
             CancellationReason::validation_error("Database error".to_owned())
         })?;
 
-        check_lwt_applied(&result, "prepare_item")?;
-        Ok(())
+        match check_lwt_applied(&result, "prepare_item") {
+            // The INSERT does not apply to a row that holds no item and no
+            // transaction, such as a row that holds only
+            // partition_max_delete_timestamp, which recovery of a Delete
+            // wrote on a key with no row before #1684 was fixed. The key
+            // holds no item, so PREPARE takes the row.
+            Err(r) if is_new_item && r.code == "TransactionConflict" => {
+                self.prepare_row_without_item(key_info, key, txn_id, txn_timestamp)
+                    .await
+            }
+            applied => applied,
+        }
+    }
+
+    /// PREPARE a new item on a row that holds no item and no transaction:
+    /// write what the `INSERT ... IF NOT EXISTS` of `prepare_item` writes,
+    /// `IF item_data = null AND prepared_txn_id = null`.
+    async fn prepare_row_without_item(
+        &self,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        txn_id: Uuid,
+        txn_timestamp: i64,
+    ) -> Result<(), CancellationReason> {
+        let to_reason = |e: StorageError| CancellationReason::validation_error(e.to_string());
+        let keyspace = self.account_keyspace(&key_info.account_id);
+        let table = data_table_name(&key_info.table_id);
+        let pk_text = composite_pk_to_text(key, &key_info.key_schema).map_err(to_reason)?;
+        let (sk, sk_col) = resolve_sk(key_info, key).map_err(to_reason)?;
+        let item_text = serde_json::to_value(key)
+            .map_err(|e| CancellationReason::validation_error(e.to_string()))?
+            .to_string();
+        let mut query = format!(
+            "UPDATE {keyspace}.{table} SET item_data = ?, prepared_txn_id = ?, \
+             prepared_txn_timestamp = ?, created_to_prepare = true WHERE pk = ?"
+        );
+        let mut values = vec![
+            cdrs_tokio::types::value::Value::from(item_text),
+            Bytes::new(txn_id.as_bytes().to_vec()).into(),
+            txn_timestamp.into(),
+            cdrs_tokio::types::value::Value::from(pk_text.as_str()),
+        ];
+        if let (Some(sk), Some(sk_col)) = (&sk, &sk_col) {
+            query.push_str(&format!(" AND {sk_col} = ?"));
+            values.push(super::index::sk_to_value(sk));
+        }
+        query.push_str(" IF item_data = null AND prepared_txn_id = null");
+        let result = self
+            .session
+            .run(
+                Stmt::Lwt,
+                &query,
+                cdrs_tokio::query::QueryValues::SimpleValues(values),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("prepare_item row without item: {e}");
+                CancellationReason::validation_error("Database error".to_owned())
+            })?;
+        check_lwt_applied(&result, "prepare_item row without item")
     }
 
     /// COMMIT a single operation: apply changes.

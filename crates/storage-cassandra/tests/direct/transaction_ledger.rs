@@ -319,6 +319,22 @@ enum FirstMember {
     SyncFails,
 }
 
+/// What the key of the member under test holds before recovery in
+/// `test_recovery_tries_every_member_after_one_fails`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyRow {
+    /// No row.
+    NoRow,
+    /// The item `v = "x"`, which holds this transaction's marker.
+    Marked,
+    /// Only `partition_max_delete_timestamp`, which recovery of a Delete
+    /// wrote on a key with no row before #1684 was fixed. On a table with a
+    /// sort key the column is static, and the key has no row.
+    DeleteStamp,
+    /// No item, and the marker of another transaction that is still live.
+    Held,
+}
+
 /// Recovery tries every member of a transaction, also after one fails. The
 /// member under test is a Put of `v = "y"` or a Delete of an item `v = "x"` that
 /// holds this transaction's marker, or a Delete of a key with no row, as the
@@ -327,31 +343,46 @@ enum FirstMember {
 /// error of a member that fails and keeps the ledger entry. A member whose
 /// sync fails does not stop the syncs of the members after it. After the
 /// passes, a committed Delete leaves no row and no index row, and a
-/// TransactWriteItems Put of the key succeeds.
+/// TransactWriteItems Put of the key succeeds. Recovery leaves a row it does
+/// not hold: the row that holds only `partition_max_delete_timestamp`, which
+/// the Put then takes as a key with no item, and the marker of a live
+/// transaction, on which the Put answers TransactionConflict.
 #[tokio::test]
 async fn test_recovery_tries_every_member_after_one_fails() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     use FirstMember::{Absent, Fails, FailsOnce, SyncFails};
+    use KeyRow::{DeleteStamp, Held, Marked, NoRow};
     use TransactionState::{Committing, Preparing};
     let engine = setup_engine().await;
     let maps = ExpressionMaps::default();
     let mut failures = Vec::new();
-    // (state, sort key, GSI on v, first member, second member, its key has a row, v after recovery)
+    // (state, sort key, GSI on v, first member, second member, its key's row, v after recovery)
     for (state, has_sort_key, gsi, first, op, row, recovered) in [
-        (Preparing, false, false, Fails, "PUT", true, Some("x")),
-        (Preparing, true, false, Fails, "PUT", true, Some("x")),
-        (Committing, false, false, Fails, "PUT", true, Some("y")),
-        (Committing, true, false, Fails, "PUT", true, Some("y")),
-        (Committing, false, true, Fails, "DELETE", true, None),
-        (Committing, false, true, SyncFails, "DELETE", true, None),
-        (Committing, false, false, FailsOnce, "DELETE", true, None),
-        (Committing, true, false, FailsOnce, "DELETE", true, None),
-        (Committing, false, false, Absent, "DELETE", false, None),
-        (Committing, true, false, Absent, "DELETE", false, None),
+        (Preparing, false, false, Fails, "PUT", Marked, Some("x")),
+        (Preparing, true, false, Fails, "PUT", Marked, Some("x")),
+        (Committing, false, false, Fails, "PUT", Marked, Some("y")),
+        (Committing, true, false, Fails, "PUT", Marked, Some("y")),
+        (Committing, false, true, Fails, "DELETE", Marked, None),
+        (Committing, false, true, SyncFails, "DELETE", Marked, None),
+        (Committing, false, false, FailsOnce, "DELETE", Marked, None),
+        (Committing, true, false, FailsOnce, "DELETE", Marked, None),
+        (Committing, false, false, Absent, "DELETE", NoRow, None),
+        (Committing, true, false, Absent, "DELETE", NoRow, None),
+        (
+            Committing,
+            false,
+            false,
+            Absent,
+            "DELETE",
+            DeleteStamp,
+            None,
+        ),
+        (Committing, true, false, Absent, "DELETE", DeleteStamp, None),
+        (Committing, false, false, Absent, "DELETE", Held, None),
     ] {
-        let case = format!("{state:?} {op} after {first:?}, sort key {has_sort_key}, row {row}");
+        let case = format!("{state:?} {op} after {first:?}, sort key {has_sort_key}, row {row:?}");
         let table = if gsi {
             crate::helpers::TestTable::with_gsi(&engine, "RecoveryEveryMember", "GsiIdx", "v").await
         } else {
@@ -366,10 +397,15 @@ async fn test_recovery_tries_every_member_after_one_fails() {
         let sk_val = has_sort_key.then_some("s");
         let key = crate::helpers::key("kept", sk_val.map(|s| AttributeValue::S(s.to_owned())));
         let txn_id = Uuid::new_v4();
-        if row {
-            crate::helpers::put(&engine, &table, key.clone()).await;
-            let sk = sk_val.map(cdrs_tokio::types::value::Value::from);
-            crate::helpers::prepare_row(&engine, &table, "kept", sk, txn_id).await;
+        let sk = sk_val.map(cdrs_tokio::types::value::Value::from);
+        match row {
+            NoRow => {}
+            Marked => {
+                crate::helpers::put(&engine, &table, key.clone()).await;
+                crate::helpers::prepare_row(&engine, &table, "kept", sk, txn_id).await;
+            }
+            DeleteStamp => crate::helpers::emptied_partition(&engine, &table, "kept", &[]).await,
+            Held => crate::helpers::claim_row(&engine, &table, "kept", sk).await,
         }
         let index_rows = || {
             gsi_rows_for(
@@ -397,7 +433,7 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             "op": op, "table_id": table.key_info.table_id, "pk": "kept",
             "sk_col": has_sort_key.then_some("sk_s"), "sk_val": sk_val,
             "item_data": (op == "PUT").then_some(&committed),
-            "pre_commit_item_data": row.then(|| serde_json::to_string(&pre).unwrap()),
+            "pre_commit_item_data": (row == Marked).then(|| serde_json::to_string(&pre).unwrap()),
         })];
         if first == SyncFails {
             ops.insert(
@@ -474,7 +510,10 @@ async fn test_recovery_tries_every_member_after_one_fails() {
         .await
         .unwrap()
         .len();
-        if rows != usize::from(recovered.is_some()) {
+        // A row recovery does not hold stays: the marker of a live
+        // transaction, and the row that holds only the delete timestamp.
+        let left = row == Held || (row == DeleteStamp && !has_sort_key);
+        if rows != usize::from(recovered.is_some() || left) {
             failures.push(format!("{case}: {rows} rows of the key"));
         }
         let started = std::time::Instant::now();
@@ -486,10 +525,13 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             return_values_on_ccf: extenddb_core::types::ReturnValuesOnConditionCheckFailure::None,
             stream: None,
         }];
-        if let Err(error) = engine.transact_write_items(&put, None).await {
+        let put = engine.transact_write_items(&put, None).await;
+        let conflict = matches!(&put, Err(StorageError::TransactionCanceled(reasons))
+            if reasons.iter().any(|r| r.code == "TransactionConflict"));
+        if put.is_ok() == (row == Held) || (row == Held && !conflict) {
             let ms = started.elapsed().as_millis();
             failures.push(format!(
-                "{case}: TransactWriteItems Put in {ms} ms: {error:?}"
+                "{case}: TransactWriteItems Put in {ms} ms: {put:?}"
             ));
         }
     }

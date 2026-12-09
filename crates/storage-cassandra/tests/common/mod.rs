@@ -1152,7 +1152,9 @@ pub async fn prepare_row(
 
 /// Writes with CQL partition `pk` as DeleteItem leaves it on a table with a
 /// sort key once its items are gone: the static delete timestamp, and a
-/// deleted row for each sort key in `deleted`.
+/// deleted row for each sort key in `deleted`. On a table without a sort key
+/// and with no `deleted`, it writes the row that recovery of a Delete wrote on
+/// a key with no row before #1684 was fixed: only the delete timestamp.
 pub async fn emptied_partition(
     engine: &CassandraEngine,
     table: &TestTable,
@@ -1161,12 +1163,13 @@ pub async fn emptied_partition(
 ) {
     use cdrs_tokio::types::value::Value;
 
-    let (t, col) = (data_table(engine, table), sort_key_column(table));
+    let t = data_table(engine, table);
     let mut cql = format!(
         "BEGIN UNLOGGED BATCH UPDATE {t} SET partition_max_delete_timestamp = 1 WHERE pk = ?; "
     );
     let mut values = vec![Value::from(pk)];
     for sk in deleted {
+        let col = sort_key_column(table);
         cql.push_str(&format!("DELETE FROM {t} WHERE pk = ? AND {col} = ?; "));
         values.extend([Value::from(pk), sk.clone()]);
     }
