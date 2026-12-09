@@ -2227,6 +2227,7 @@ impl CassandraEngine {
     ///
     /// For items created during PREPARE (`created_to_prepare=true)`: DELETE the item
     /// For existing items: Clear `prepared_txn_id` to restore unprepared state
+    /// For a key with no item: release this transaction's marker row
     async fn rollback_single_operation(
         &self,
         op: &TransactWriteOp<'_>,
@@ -2237,9 +2238,9 @@ impl CassandraEngine {
         // there is nothing to roll back for it. A ConditionCheck on an ABSENT item
         // plants a created_to_prepare marker (see prepare_single_operation) and
         // DOES need cleanup here. The generic logic below handles both: it reads
-        // the row, returns at once if there is no row or another writer's marker
-        // is on it, and otherwise deletes a created_to_prepare row or clears
-        // prepared_txn_id on a pre-existing one.
+        // the row, returns at once if another writer's marker is on it, releases
+        // this txn's marker when the key holds no item, and otherwise deletes a
+        // created_to_prepare row or clears prepared_txn_id on a pre-existing one.
         let key_info = match op {
             TransactWriteOp::Put { key_info, .. }
             | TransactWriteOp::Delete { key_info, .. }
@@ -2263,8 +2264,15 @@ impl CassandraEngine {
         // or with the writer's own, and this transaction writes none after
         // PREPARE, so a row that holds another marker has nothing to roll
         // back: the read does not wait on it as PREPARE's read does.
+        //
+        // The read is at `LOCAL_SERIAL`, as COMMIT's read is: whether it finds
+        // an item decides between the DELETE of PREPARE's placeholder and the
+        // release below. A read at `LOCAL_QUORUM` does not see a PREPARE that
+        // Paxos accepted and did not commit, as when PREPARE's answer was
+        // lost. A read at `LOCAL_SERIAL` completes that proposal first.
         let (sk, sk_col) = resolve_sk(key_info, key)?;
-        let row = select_by_pk(
+        let read = Stmt::SerialRead;
+        let row = super::select_by_pk_at(
             &self.session,
             &keyspace,
             &ddb_table,
@@ -2272,8 +2280,10 @@ impl CassandraEngine {
             pk_text.as_str(),
             sk.as_ref(),
             sk_col.as_deref(),
+            read,
         )
-        .await?;
+        .await?
+        .filter(|_| !crate::test_hooks::rollback_read_missed(&key_info.account_id, &pk_text, read));
         let marker: Option<Uuid> = row
             .as_ref()
             .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten());
@@ -2283,9 +2293,12 @@ impl CassandraEngine {
         let existing: Option<String> =
             row.and_then(|row| row.get_by_name("item_data").ok().flatten());
 
-        // If item doesn't exist, it's already been cleaned up (idempotent)
+        // No item: PREPARE's UPDATE-IF of an unconditional Delete wrote a row
+        // with only the two marker columns, the row shape a TTL claim writes.
+        // Clear both if the marker is ours: clearing `prepared_txn_id` alone
+        // leaves the row, and a later `INSERT ... IF NOT EXISTS` on the key fails.
         if existing.is_none() {
-            return Ok(());
+            return self.release_ttl_claim(key_info, key, txn_id).await;
         }
 
         crate::test_hooks::rollback_write_failure(&key_info.account_id, &pk_text)?;
