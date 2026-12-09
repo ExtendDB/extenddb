@@ -481,16 +481,17 @@ mod tests {
     /// row is 60 s old per CREATE TABLE its CreateTable sends plus 60 s, so
     /// the table never becomes ACTIVE and its name can be created again. A
     /// younger row stays CREATING: its CreateTable may still be creating its
-    /// tables. So does a row without its creation time.
+    /// tables. So does a row without its creation time. A removed table
+    /// keeps no index or tag rows in the catalog.
     #[tokio::test]
     async fn a_round_removes_a_creating_table_whose_tables_were_not_created() {
         if crate::helpers::skip_without_cassandra() {
             return;
         }
         use crate::index_delay_reads::{GSI, table_input};
-        use extenddb_core::types::{DescribeTableInput, TableStatus};
-        use extenddb_storage::TableEngine;
+        use extenddb_core::types::{DescribeTableInput, TableStatus, Tag};
         use extenddb_storage::error::StorageError;
+        use extenddb_storage::{MetadataEngine, TableEngine};
 
         // The case, whether it has a GSI (2 CREATE TABLE statements, else
         // 1), what it drops ("tables": all its tables; "index table"; or
@@ -520,8 +521,13 @@ mod tests {
             } else {
                 account.key_info.account_id.as_str()
             };
+            let mut input = table_input(name, gsi, false);
+            input.tags = Some(vec![Tag {
+                key: "k".to_owned(),
+                value: "v".to_owned(),
+            }]);
             let created = engine
-                .create_table(account_id, table_input(name, gsi, false))
+                .create_table(account_id, input)
                 .await
                 .expect("CreateTable");
             let mut tables = vec![format!("items_{}", created.table_id.replace('-', "_"))];
@@ -566,7 +572,9 @@ mod tests {
                 ),
             )
             .await;
-            created_tables.push((name, gsi, dropped, age, removed, account_id, tables));
+            created_tables.push((
+                name, gsi, dropped, age, removed, account_id, created, tables,
+            ));
         }
         // Past the default delay of 0.25 s, so the rows are due.
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -583,7 +591,31 @@ mod tests {
         }
         expected.sort_unstable();
         assert_eq!(moved, expected);
-        for &(name, gsi, dropped, age, removed, account_id, ref tables) in &created_tables {
+        for &(name, gsi, dropped, age, removed, account_id, ref created, ref tables) in
+            &created_tables
+        {
+            // The catalog's index rows of the table id and tag rows of its
+            // ARN. A table the round leaves keeps its GSI's row and its tag.
+            let rows = (
+                extenddb_storage_cassandra::data::index::fetch_indexes_for_table(
+                    &created.table_id,
+                    &engine.session_arc(),
+                    &engine.catalog_keyspace(),
+                )
+                .await
+                .expect("index rows")
+                .len(),
+                engine
+                    .list_tags(&created.table_arn)
+                    .await
+                    .expect("tags")
+                    .len(),
+            );
+            assert_eq!(
+                rows,
+                (usize::from(gsi && !removed), usize::from(!removed)),
+                "{name}: index and tag rows"
+            );
             let described = engine
                 .describe_table(
                     account_id,
