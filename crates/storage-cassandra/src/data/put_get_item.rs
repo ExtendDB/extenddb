@@ -332,7 +332,6 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let mutation_timestamp = ttl_claim.map(|_| {
                 chrono::Utc::now().timestamp_micros()
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
@@ -360,6 +359,7 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             held.release().await;
             let applied = write_result?;
 
@@ -441,7 +441,6 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let mutation_timestamp = ttl_claim.map(|_| {
                 chrono::Utc::now().timestamp_micros()
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
@@ -469,6 +468,7 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             held.release().await;
             let applied = write_result?;
 

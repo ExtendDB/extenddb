@@ -62,8 +62,8 @@ pub(crate) async fn ttl_claim_backoff(attempt: u32) {
     sleep_below(ttl_claim_window_ms(attempt)).await;
 }
 
-/// The claim of a put or update, from the claim until its release answers
-/// ([`CassandraEngine::hold_ttl_claim`]).
+/// The claim of a put or update, from the moment its batch answers until its
+/// release answers ([`CassandraEngine::hold_ttl_claim`]).
 pub(crate) struct HeldTtlClaim<'a> {
     engine: &'a CassandraEngine,
     key_info: &'a TableKeyInfo,
@@ -230,11 +230,15 @@ impl CassandraEngine {
         }
     }
 
-    /// Hold the claim a put or update took on `key` until
-    /// [`HeldTtlClaim::release`] answers. A request dropped before then, as
-    /// when its client gives up between the batch and the release, releases
-    /// the claim with [`Self::spawn_release_ttl_claim`], so the claim does not
-    /// hold the key until it expires.
+    /// Hold the claim a put or update took on `key` from the moment its batch
+    /// answers until [`HeldTtlClaim::release`] answers. A request dropped at
+    /// the release, as when its client gives up, releases the claim with
+    /// [`Self::spawn_release_ttl_claim`], so the claim does not hold the key
+    /// until it expires. Make the guard only after the batch answers. A
+    /// request dropped while its batch is in flight may have sent the batch
+    /// already, and a release that reached Cassandra before it would let the
+    /// next writer claim the image that the batch replaces. That request
+    /// keeps the claim until the claim expires.
     pub(crate) fn hold_ttl_claim<'a>(
         &'a self,
         key_info: &'a TableKeyInfo,
@@ -1430,7 +1434,7 @@ impl CassandraEngine {
     /// simply does not match. A claimed put or update keeps its claim cells
     /// out of its batch and releases through [`Self::release_ttl_mutation_claim`]
     /// instead (#1541), and through this release only when the request is
-    /// dropped before that release answers ([`HeldTtlClaim`]).
+    /// dropped at that release ([`HeldTtlClaim`]).
     pub(crate) fn spawn_release_ttl_claim(
         &self,
         key_info: &TableKeyInfo,
