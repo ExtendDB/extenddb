@@ -551,7 +551,9 @@ pub(crate) async fn backfill_gsi(
         // partitioner is evaluated on the key text, as `scan_key_in_segment_impl`
         // does: a read of the partition (`SELECT token(pk) ... WHERE pk = ?`)
         // scans every row of it, deleted rows included, and fails past
-        // `tombstone_failure_threshold` (issue #1496); `token(?)` reads no row.
+        // `tombstone_failure_threshold` (issue #1496). `token(?)` reads the one
+        // row of `system.local` and no row of the data table, so it also gives
+        // the token of a partition deleted after the backfill read the page.
         if let Some(last_row) = rows.last() {
             let pk: String = crate::cassandra_util::get_column(last_row, "pk", "backfill_gsi")?;
             crate::test_hooks::before_backfill_token(table_id).await;
