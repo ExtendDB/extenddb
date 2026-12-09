@@ -197,6 +197,7 @@ pub(crate) async fn create(
 }
 
 /// [`create`] for a table keyed by `pk` alone; `shape` has no LSI.
+#[cfg(feature = "test-hooks")]
 pub(crate) async fn create_hash_only(
     engine: &CassandraEngine,
     name: &str,
