@@ -322,6 +322,64 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable() {
     }
 }
 
+/// After a PutItem on a TTL table, the next writer's claim on the item is
+/// seen by the writer after it, with the application clock 50 ms ahead of the
+/// coordinator's, on a table with a sort key and on one without (#1541). Both
+/// branches of `put_item_impl` pin their batch's timestamp, and the batch
+/// used to clear the claim at it, as the UpdateItem test below describes.
+#[tokio::test]
+async fn a_claim_taken_after_a_put_on_a_ttl_table_is_seen_by_the_next_claim() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    for (tag, sort_key) in [("uir5", false), ("uir6", true)] {
+        let (input, key) = claim_table(sort_key);
+        let (isolated, account) = table_fixture(tag, input, true).await;
+        let engine = &isolated.engine;
+        let key_info = &account.key_info;
+        test_hooks::lead_update_item_timestamps(
+            &key_info.account_id,
+            std::time::Duration::from_millis(50),
+        );
+        for round in 0..20 {
+            let item = item_at(&key, round);
+            engine
+                .put_item(
+                    key_info,
+                    item.clone(),
+                    false,
+                    None,
+                    &ExpressionMaps::default(),
+                    None,
+                )
+                .await
+                .expect("put_item");
+            let first = engine
+                .acquire_ttl_mutation_claim(key_info, &key, Some(&item))
+                .await
+                .expect("the first claim after the put applies");
+            let second = engine
+                .acquire_ttl_mutation_claim(key_info, &key, Some(&item))
+                .await;
+            let held = matches!(second, Err(StorageError::TransactionConflict(_)));
+            engine
+                .release_ttl_mutation_claim(key_info, &key, first)
+                .await;
+            if let Ok(claim) = second {
+                engine
+                    .release_ttl_mutation_claim(key_info, &key, claim)
+                    .await;
+            }
+            assert!(
+                held,
+                "sort key {sort_key}, round {round}: a second claim applied on the image a put \
+                 had just written, so the first claim was hidden"
+            );
+        }
+        test_hooks::clear_update_item_losses(&key_info.account_id);
+    }
+}
+
 /// After an `ADD` on a TTL table, the next writer's claim on the item is seen
 /// by the writer after it, with the application clock 50 ms ahead of the
 /// Cassandra coordinator's (#1541).

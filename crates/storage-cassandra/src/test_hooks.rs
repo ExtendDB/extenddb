@@ -80,9 +80,10 @@
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
 //!   attempt waits in, and how many;
-//! * a lead on the timestamp `update_item_impl` pins for its claimed batch,
-//!   the shape of an application host whose clock runs ahead of the
-//!   Cassandra coordinator's, so a test can see what that batch hides.
+//! * a lead on the timestamp `update_item_impl` and `put_item_impl` pin for
+//!   their claimed batch, the shape of an application host whose clock runs
+//!   ahead of the Cassandra coordinator's, so a test can see what that batch
+//!   hides.
 
 use std::time::Duration;
 
@@ -1199,8 +1200,9 @@ pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
     })
 }
 
-/// Stamp the claimed batch of every `update_item_impl` call on tables of
-/// `account_id` `lead` ahead of the clock reading it pins, until
+/// Stamp the claimed batch of every `update_item_impl` and `put_item_impl`
+/// call on tables of `account_id` `lead` ahead of the clock reading it pins,
+/// until
 /// [`clear_update_item_losses`].
 #[cfg(feature = "test-hooks")]
 pub fn lead_update_item_timestamps(account_id: &str, lead: Duration) {
@@ -1262,8 +1264,9 @@ fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: 
     }
 }
 
-/// The microseconds a test asked `update_item_impl` on `account_id` to add to
-/// the timestamp it pins for its claimed batch; 0 when none is armed.
+/// The microseconds a test asked `update_item_impl` and `put_item_impl` on
+/// `account_id` to add to the timestamp they pin for their claimed batch; 0
+/// when none is armed.
 pub(crate) fn update_item_timestamp_lead_micros(account_id: &str) -> i64 {
     #[cfg(feature = "test-hooks")]
     {
