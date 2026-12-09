@@ -2233,10 +2233,15 @@ def _error(resp) -> tuple[str, str]:
 
 
 def test_backup_and_table_names_are_validated(dynamodb_client):
-    """BackupName and TableName on CreateBackup and ListBackups: length 3 to
+    """BackupName and TableName on CreateBackup and ListBackups, and the
+    IndexName of an index override on RestoreTableFromBackup: length 3 to
     255 and [a-zA-Z0-9_.-]+, with the service's texts (measured on DynamoDB;
     the order of the two clauses when both fail was not captured, so it is
-    asserted exactly on ExtendDB and as membership on the service). Sent
+    asserted exactly on ExtendDB and as membership on the service). The
+    restore names a backup that does not exist: the service checks the
+    IndexName before it reads the backup. Its TargetTableName gets the
+    restore's own length text, counted in UTF-16 code units, before the
+    member constraints (measured on 20 Nov 2026). Sent
     signed by hand: botocore refuses a too-short name
     before sending (its validator checks the minimum, not the pattern or
     the maximum). Before the check, a 200 KB name was a 500 on Cassandra and a
@@ -2250,6 +2255,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
     short = "Member must have length greater than or equal to 3"
     long_ = "Member must have length less than or equal to 255"
     pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    length = "TableName must be at least 3 characters long and at most 255 characters long"
     try:
         _simple_source(client, source)
         cases = [
@@ -2284,12 +2290,78 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
              + constraint.format(v="", path="tableName", c=short) + "; "
              + constraint.format(v="", path="tableName", c=pattern)),
         ]
+        # The IndexName of an index override (measured on 18 Nov 2026).
+        missing = (
+            client.describe_table(TableName=source)["Table"]["TableArn"]
+            + "/backup/01700000000000-abcdef12"
+        )
+        emoji = "\U0001F600\U0001F600"
+        for field, key_schema in (
+            ("GlobalSecondaryIndexOverride", [{"AttributeName": "g", "KeyType": "HASH"}]),
+            ("LocalSecondaryIndexOverride", [{"AttributeName": "pk", "KeyType": "HASH"},
+                                             {"AttributeName": "l", "KeyType": "RANGE"}]),
+        ):
+            path = field[0].lower() + field[1:] + ".1.member.indexName"
+            for name, expected in (
+                ("ab", "1 validation error detected: "
+                 + constraint.format(v="ab", path=path, c=short)),
+                (emoji, "2 validation errors detected: "
+                 + constraint.format(v=emoji, path=path, c=short) + "; "
+                 + constraint.format(v=emoji, path=path, c=pattern)),
+                ("g i", "1 validation error detected: "
+                 + constraint.format(v="g i", path=path, c=pattern)),
+            ):
+                entry = {"IndexName": name, "KeySchema": key_schema,
+                         "Projection": {"ProjectionType": "KEYS_ONLY"}}
+                cases.append(("RestoreTableFromBackup",
+                              {"TargetTableName": f"{source}-r", "BackupArn": missing,
+                               field: [entry]},
+                              expected))
+            # A bad TargetTableName is answered before the override's name.
+            cases.append(("RestoreTableFromBackup",
+                          {"TargetTableName": "ab", "BackupArn": missing,
+                           field: [dict(entry, IndexName="g i")]},
+                          length))
+        e = "\U0001F600"
+        for name, expected in (
+            ("ab", length), ("", length), ("a*", length), ("x" * 256, length),
+            (e, length), ("\u00e9\u00e9", length), (e * 128, length),
+            (emoji, "2 validation errors detected: "
+             + constraint.format(v=emoji, path="targetTableName", c=short) + "; "
+             + constraint.format(v=emoji, path="targetTableName", c=pattern)),
+            ("a b", "1 validation error detected: "
+             + constraint.format(v="a b", path="targetTableName", c=pattern)),
+            (e * 64, "1 validation error detected: "
+             + constraint.format(v=e * 64, path="targetTableName", c=pattern)),
+        ):
+            cases.append(("RestoreTableFromBackup",
+                          {"TargetTableName": name, "BackupArn": missing}, expected))
+        # An absent or null TargetTableName is a missing member. Another JSON type is a
+        # SerializationException (measured 20 Nov 2026), and only its type is checked (#1012).
+        for body in ({"BackupArn": missing}, {"BackupArn": missing, "TargetTableName": None}):
+            cases.append(("RestoreTableFromBackup", body,
+                          "The parameter 'TableName' is required but was not present in the request"))
+        serialization = "SerializationException"
+        foreign = missing.replace(missing.split(":")[4], "111122223333", 1)
+        for target in (5, 5.5, True, False, {}, {"S": "a"}, [], ["a"]):
+            cases.append(("RestoreTableFromBackup",
+                          {"BackupArn": missing, "TargetTableName": target}, serialization))
+        for body in (
+            {"TargetTableName": 5},
+            {"BackupArn": "x", "TargetTableName": 5},
+            {"BackupArn": foreign, "TargetTableName": 5},
+            {"BackupArn": missing, "TargetTableName": 5, "BillingModeOverride": "X"},
+        ):
+            cases.append(("RestoreTableFromBackup", body, serialization))
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
+            if expected == serialization:
+                assert code == serialization, (operation, body, resp.text)
+                continue
             assert code == "ValidationException", (operation, body, resp.text)
-            if _is_real_dynamodb():
+            if _is_real_dynamodb() and " detected: " in expected:
                 # The clauses, their count, and the member path; the order of
                 # the two clauses on the service was not captured.
                 head, _, clauses = expected.partition(": ")
