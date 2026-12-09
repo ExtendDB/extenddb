@@ -16,10 +16,6 @@ use crate::cassandra_util::{Stmt, get_column, query_rows};
 use crate::data::transaction_ledger::{LedgerEntry, LedgerOp, TransactionState};
 use extenddb_storage::TransactWriteOp;
 
-/// How many times the worker reads an entry whose state its send moved
-/// between the worker's read and its takeover.
-const CLAIM_ATTEMPTS: usize = 3;
-
 impl CassandraEngine {
     /// Read the ledger entry `txn_id` and take it over from its send. A
     /// PREPARING entry moves to CANCELLING in a conditional write, so its
@@ -27,36 +23,37 @@ impl CassandraEngine {
     /// longer commit: the worker then rolls back a transaction no one else
     /// will finish, and releases its token. An entry already COMMITTING or
     /// CANCELLING is resolved as it stands. `None` when the entry is gone.
+    ///
+    /// A move that does not apply means the send or another recovery pass
+    /// moved the entry on, or deleted it, after the first read. No write
+    /// returns an entry to PREPARING, so the second read finds it past
+    /// PREPARING, or gone.
     pub(super) async fn claim_ledger_entry(
         &self,
         keyspace: &str,
         txn_id: Uuid,
     ) -> Result<Option<LedgerEntry>, StorageError> {
-        for _ in 0..CLAIM_ATTEMPTS {
-            let Some(mut entry) = self.read_ledger_entry(keyspace, txn_id).await? else {
-                return Ok(None);
-            };
-            if TransactionState::from_str(&entry.state) != Some(TransactionState::Preparing) {
-                return Ok(Some(entry));
-            }
-            if self
-                .transition_ledger_state(
-                    keyspace,
-                    txn_id,
-                    TransactionState::Preparing,
-                    TransactionState::Cancelling,
-                )
-                .await?
-            {
-                TransactionState::Cancelling
-                    .as_str()
-                    .clone_into(&mut entry.state);
-                return Ok(Some(entry));
-            }
+        let Some(mut entry) = self.read_ledger_entry(keyspace, txn_id).await? else {
+            return Ok(None);
+        };
+        if TransactionState::from_str(&entry.state) != Some(TransactionState::Preparing) {
+            return Ok(Some(entry));
         }
-        Err(StorageError::Transient(format!(
-            "ledger entry {txn_id} changed state {CLAIM_ATTEMPTS} times during its recovery"
-        )))
+        if self
+            .transition_ledger_state(
+                keyspace,
+                txn_id,
+                TransactionState::Preparing,
+                TransactionState::Cancelling,
+            )
+            .await?
+        {
+            TransactionState::Cancelling
+                .as_str()
+                .clone_into(&mut entry.state);
+            return Ok(Some(entry));
+        }
+        self.read_ledger_entry(keyspace, txn_id).await
     }
 
     /// The operations of `ops` whose table still exists, for a commit. The
