@@ -104,7 +104,8 @@ impl HybridClock {
             // Counter exhausted. On an unclamped clock this needs a million
             // writes inside one millisecond. Under a forward clamp the counter
             // accumulates for the whole clamp interval, so a backwards clock
-            // step of D ms reaches this branch at a million writes per D ms.
+            // step of D ms reaches this branch at a million numbers per D ms
+            // (writes, and GetRecords calls on a shard with nothing held).
             // The sleep lets an unclamped wall clock move on so the physical
             // component stays close to real time; ordering is carried by the
             // floor below, not by the sleep.
@@ -229,7 +230,7 @@ pub fn release_sequence(hlc: &SharedHlc, shard_id: &str, sequence_number: &str) 
 /// write with a higher number can store its record first. A reader that
 /// returned that record would move past the lower number and never see its
 /// record. Below the limit, each number this server took is stored, or its
-/// write stopped before its batch. Three cases are outside this: a batch the
+/// record will not be stored. Three cases are outside this: a batch the
 /// coordinator applies from its batchlog after the write saw a timeout, a TTL
 /// REMOVE whose kept number passed its time before the retry stored it, and
 /// the numbers another server took.
