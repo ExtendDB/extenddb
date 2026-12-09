@@ -204,45 +204,18 @@ async fn lost_ttl_claims_sleep_in_the_shared_window() {
     assert_gave_up_after_the_windows(result, &windows);
 }
 
-/// The item is held by another owner's TTL claim: the sleep after the read
-/// that finds the claim. No hook forces this loss; the test holds the claim.
+/// The item is held by another owner's TTL claim: the sleeps after the reads
+/// that find the claim. No hook forces this loss; the test holds the claim.
+/// An UpdateItem sleeps 40 times. A PutItem and a DeleteItem sleep in the
+/// first 20 of the same windows and then answer `TransactionConflict`: 21
+/// attempts. With 9, a hot item of a TTL table answered far more conflicts
+/// once a put or update held its claim through its Paxos release (#1541).
 #[tokio::test]
 async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     let (isolated, account) = fixture("uir3", true).await;
-    let account_id = account.key_info.account_id.clone();
-    let held = isolated
-        .engine
-        .get_item(&account.key_info, &key())
-        .await
-        .expect("get_item")
-        .expect("the item");
-    isolated
-        .engine
-        .acquire_ttl_mutation_claim(&account.key_info, &key(), Some(&held))
-        .await
-        .expect("claim the item");
-    test_hooks::record_update_item_sleeps(&account_id);
-
-    let result = update_hot(&isolated, &account).await;
-
-    let windows = test_hooks::take_update_item_sleeps(&account_id);
-    assert_gave_up_after_the_windows(result, &windows);
-}
-
-/// A PutItem and a DeleteItem that find the item held by another owner's TTL
-/// claim sleep in the same windows, 20 times, and then answer
-/// `TransactionConflict`: 21 attempts. With 9, a hot item of a TTL table
-/// answered far more conflicts once a put or update held its claim through
-/// its Paxos release (#1541).
-#[tokio::test]
-async fn a_held_ttl_claim_stops_a_put_and_a_delete_after_21_attempts() {
-    if crate::helpers::skip_without_cassandra() {
-        return;
-    }
-    let (isolated, account) = fixture("uir9", true).await;
     let engine = &isolated.engine;
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
@@ -251,36 +224,41 @@ async fn a_held_ttl_claim_stops_a_put_and_a_delete_after_21_attempts() {
         .await
         .expect("get_item")
         .expect("the item");
-    let claim = engine
+    engine
         .acquire_ttl_mutation_claim(key_info, &key(), Some(&held))
         .await
         .expect("claim the item");
-    let mut expected = vec![4, 8, 16, 32, 64, 128];
-    expected.extend(std::iter::repeat_n(256, 14));
-    for delete in [false, true] {
+    // The operation, and the sleeps of a call that loses every attempt.
+    let rows = [("update", 40), ("put", 20), ("delete", 20)];
+    let mut seen = Vec::new();
+    for (op, _) in rows {
         test_hooks::record_update_item_sleeps(&key_info.account_id);
-        let result = if delete {
-            engine
-                .delete_item(key_info, &key(), false, None, &maps, None)
-                .await
-        } else {
-            engine
+        let result = match op {
+            "update" => update_hot(&isolated, &account).await.map(|_| ()),
+            "put" => engine
                 .put_item(key_info, key(), false, None, &maps, None)
                 .await
+                .map(|_| ()),
+            _ => engine
+                .delete_item(key_info, &key(), false, None, &maps, None)
+                .await
+                .map(|_| ()),
         };
         let windows = test_hooks::take_update_item_sleeps(&key_info.account_id);
         assert!(
             matches!(result, Err(StorageError::TransactionConflict(_))),
-            "delete {delete}: {result:?}"
+            "{op}: {result:?}"
         );
-        assert_eq!(
-            windows, expected,
-            "delete {delete}: the sleeps of a call that loses every attempt"
-        );
+        seen.push((op, windows));
     }
-    engine
-        .release_ttl_mutation_claim(key_info, &key(), claim)
-        .await;
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|&(op, sleeps)| (op, expected_windows()[..sleeps].to_vec()))
+        .collect();
+    assert_eq!(
+        seen, expected,
+        "the sleeps of a call that loses every attempt"
+    );
 }
 
 /// The input of a table with a sort key when `sort_key` is set, and the key
