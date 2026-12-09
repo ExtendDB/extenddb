@@ -5,7 +5,8 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    ListTagsOfResourceInput, ListTagsOfResourceOutput, TagResourceInput, UntagResourceInput,
+    ListTagsOfResourceInput, ListTagsOfResourceOutput, TableStatus, TagResourceInput,
+    UntagResourceInput,
 };
 use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
 use serde_json::Value;
@@ -81,6 +82,65 @@ fn table_name_of(resource: &str) -> &str {
     tail.split('/').next().unwrap_or(tail)
 }
 
+/// What [`validate_resource_arn`] answers for a table that is `DELETING`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhileDeleting {
+    /// `ListTagsOfResource`: the table is listed until it is gone.
+    Serve,
+    /// `TagResource` and `UntagResource`: refused as a table still in use.
+    Refuse,
+}
+
+/// Answer a tag operation on a table that is being deleted. The service
+/// answers `TagResource` and `UntagResource` on a `DELETING` table's ARN with
+/// `ResourceInUseException` and the sentence `DeleteTable` and `UpdateTable`
+/// give in that window, and serves `ListTagsOfResource` (measured
+/// 2026-11-03). These are its answers for the first 0.6 to 2.3 s after
+/// `DeleteTable` returns. After that it answers all three with
+/// `ResourceNotFoundException` while `DescribeTable` still reads `DELETING`
+/// (measured 2026-11-20, five runs). ExtendDB keeps the first answers for the
+/// whole window. On the table's stream ARN both writes are served in the same
+/// window (measured 2026-10-26), so `resource` decides: a stream's tags belong
+/// to the stream, which stays describable after its table is deleted. That
+/// holds for the table's latest stream only. Any other label is
+/// `ResourceNotFoundException`, the service's answer for a label that names no
+/// stream (measured 2026-11-20 on a `DELETING` table). The key info carries no
+/// status, and the data plane reads a `DELETING` table as found on PostgreSQL
+/// and SQLite, so the status is read from the catalog
+/// (`table_lifecycle::read_table_description`). A failed read answers as the
+/// key-info read below would: a missing table names the ARN, and any other
+/// error is a fault.
+///
+/// Returns whether the table is `DELETING` and the request is served: the
+/// key-info read reports a `DELETING` row as not found on MongoDB and
+/// Cassandra, so such a request skips it and every backend answers the window
+/// the same way.
+async fn refuse_while_deleting(
+    table_name: &str,
+    arn: &str,
+    resource: &str,
+    ctx: &OperationContext,
+    while_deleting: WhileDeleting,
+) -> Result<bool, DynamoDbError> {
+    let desc = crate::table_lifecycle::read_table_description(table_name, ctx)
+        .await
+        .map_err(|e| arn_storage_error(e, arn))?;
+    if desc.table_status != TableStatus::Deleting {
+        return Ok(false);
+    }
+    if tag_subresource_is_stream(resource) {
+        if desc.latest_stream_arn.as_deref() != Some(arn) {
+            return Err(arn_storage_error(
+                extenddb_storage::error::StorageError::TableNotFound(table_name.to_owned()),
+                arn,
+            ));
+        }
+    } else if while_deleting == WhileDeleting::Refuse {
+        return Err(crate::create_table::table_being_deleted(table_name));
+    }
+    Ok(true)
+}
+
 /// Validate that the ARN refers to an existing table owned by the caller.
 ///
 /// The error classes and messages below match `DynamoDB`, verified against the
@@ -97,6 +157,9 @@ fn table_name_of(resource: &str) -> &str {
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
 /// | Table does not exist | `ResourceNotFoundException` |
+/// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`) |
+/// | Table is `DELETING`, for `ListTagsOfResource` and for the table's latest stream ARN | served |
+/// | Table is `DELETING`, for a stream ARN whose label is not the table's latest stream | `ResourceNotFoundException` |
 ///
 /// Account is checked before the partition, service, and region, matching the
 /// service: a cross-account ARN is denied without revealing whether its other
@@ -110,9 +173,13 @@ fn table_name_of(resource: &str) -> &str {
 /// naming no existing table, and denied on a cross-account ARN (measured). A
 /// stream ARN with another partition, service or region is refused in the
 /// first half, before the tags (measured 2026-11-20).
-async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), DynamoDbError> {
+async fn validate_resource_arn(
+    arn: &str,
+    ctx: &OperationContext,
+    while_deleting: WhileDeleting,
+) -> Result<(), DynamoDbError> {
     let fields = validate_arn_shape_and_account(arn, &ctx.account_id, &ctx.region)?;
-    validate_arn_region_and_table(fields, arn, ctx).await
+    validate_arn_region_and_table(fields, arn, ctx, while_deleting).await
 }
 
 /// First half of [`validate_resource_arn`]: the ARN prefix, its resource kind,
@@ -188,29 +255,44 @@ fn validate_arn_shape_and_account<'a>(
 
 /// Second half of [`validate_resource_arn`]: the partition, service and region,
 /// then the table's existence. `fields` is the first half's parse of `arn`.
+/// `while_deleting` gives the answer for a `DELETING` table.
 async fn validate_arn_region_and_table(
     fields: extenddb_core::arn::ArnFields<'_>,
     arn: &str,
     ctx: &OperationContext,
+    while_deleting: WhileDeleting,
 ) -> Result<(), DynamoDbError> {
     if let Some(err) = deployment_scope_error(&fields, arn, &ctx.region) {
         return Err(err);
     }
 
+    let table_name = table_name_of(fields.resource);
+    // A served request on a DELETING table skips the key-info read, which
+    // reports such a row as not found on MongoDB and Cassandra.
+    if refuse_while_deleting(table_name, arn, fields.resource, ctx, while_deleting).await? {
+        return Ok(());
+    }
     // Verify the table exists via table_key_info (lightweight check).
     ctx.storage
-        .table_key_info(&ctx.account_id, table_name_of(fields.resource))
+        .table_key_info(&ctx.account_id, table_name)
         .await
-        .map_err(|e| match e {
-            extenddb_storage::error::StorageError::TableNotFound(_) => {
-                DynamoDbError::ResourceNotFoundException(format!(
-                    "Requested resource not found: ResourceArn: {arn} not found"
-                ))
-            }
-            other => sanitize_storage_error(other),
-        })?;
+        .map_err(|e| arn_storage_error(e, arn))?;
 
     Ok(())
+}
+
+/// Report a storage error from the table lookup behind a resource ARN: a
+/// missing table names the ARN, as the service does, and anything else is a
+/// fault.
+fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> DynamoDbError {
+    match e {
+        extenddb_storage::error::StorageError::TableNotFound(_) => {
+            DynamoDbError::ResourceNotFoundException(format!(
+                "Requested resource not found: ResourceArn: {arn} not found"
+            ))
+        }
+        other => sanitize_storage_error(other),
+    }
 }
 
 /// Handle `TagResource` — add or overwrite tags on a resource.
@@ -218,6 +300,8 @@ async fn validate_arn_region_and_table(
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
+/// Returns `ResourceInUseException` if the ARN names a table that is being
+/// deleted.
 /// Returns `ValidationException` if the resource ARN is empty or a tag key or
 /// value is outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
@@ -235,8 +319,23 @@ pub async fn handle_tag_resource(
 
     let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
     validate_tags(&input.tags)?;
-    validate_arn_region_and_table(fields, &input.resource_arn, ctx).await?;
+    // The service refuses a key that folds to `aws:` ahead of a DELETING
+    // table's ResourceInUseException (measured 2026-12-08, three runs), and an
+    // absent table ahead of the key. The refusal of a DELETING table is the
+    // only ResourceInUseException this check returns, so it is returned after
+    // the key check.
+    let checked =
+        validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse)
+            .await;
+    let deleting = match checked {
+        Ok(()) => None,
+        Err(refusal @ DynamoDbError::ResourceInUseException(_)) => Some(refusal),
+        Err(other) => return Err(other),
+    };
     validate_folded_tag_prefix(&input.tags)?;
+    if let Some(refusal) = deleting {
+        return Err(refusal);
+    }
 
     ctx.storage
         .tag_resource(&input.resource_arn, &input.tags)
@@ -258,6 +357,8 @@ pub async fn handle_tag_resource(
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
+/// Returns `ResourceInUseException` if the ARN names a table that is being
+/// deleted.
 /// Returns `ValidationException` if the resource ARN is empty or a tag key is
 /// outside the grammar the service accepts.
 /// Returns `InternalServerError` on storage failures.
@@ -276,7 +377,7 @@ pub async fn handle_untag_resource(
 
     let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
     validate_tag_keys(&input.tag_keys)?;
-    validate_arn_region_and_table(fields, &input.resource_arn, ctx).await?;
+    validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse).await?;
 
     ctx.storage
         .untag_resource(&input.resource_arn, &input.tag_keys)
@@ -311,7 +412,11 @@ pub async fn handle_list_tags_of_resource(
         ));
     }
 
-    validate_resource_arn(&input.resource_arn, ctx).await?;
+    // Served while the table is DELETING, with the tags, as the service serves
+    // it in the first seconds of the window (measured 2026-10-25; the later
+    // answers are in `refuse_while_deleting`): the read is not a change to the
+    // resource.
+    validate_resource_arn(&input.resource_arn, ctx, WhileDeleting::Serve).await?;
 
     let tags = ctx
         .storage

@@ -142,7 +142,8 @@ fn table(toml_str: &str) -> toml::Table {
 /// #540: a misspelled key, or a key from another backend's section, fails
 /// at startup instead of silently leaving the default in force. A string
 /// field is never reinterpreted, so a numeric password is still a type
-/// error, and a numeric field in its string form must parse.
+/// error that does not print the value (issue #1441), and a numeric field in
+/// its string form must parse.
 #[test]
 fn deserialize_refuses_with_the_key_named() {
     const KNOWN: &str = "expected one of `contact_points`, `username`, `password`, \
@@ -164,8 +165,8 @@ fn deserialize_refuses_with_the_key_named() {
         ),
         (
             "password = 12345",
-            "Failed to parse cassandra config: password: invalid type: integer `12345`, expected a \
-             string"
+            "Failed to parse cassandra config: password: invalid type, expected a string (the \
+             value is not shown)"
                 .to_owned(),
         ),
     ];
