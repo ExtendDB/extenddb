@@ -125,34 +125,47 @@ async fn test_transact_write_rollback_delete_missing_item() {
 #[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    /// The release of the marker on `missing` fails, as a database error
+    /// would. The rollback goes on to `new`, and the ledger entry stays for
+    /// the recovery worker.
+    ReleaseFails,
     /// The rollback's read of `new` at `LOCAL_QUORUM` finds no row, as a
     /// replica that missed PREPARE's placeholder can answer.
     QuorumReadMisses,
+    /// A TTL claim holds `missing`, and the rollback's read of it finds no
+    /// row, so the release runs on a row that holds another marker, as when
+    /// the claim lands between the read and the release. The claim stays.
+    ClaimBeforeRelease,
 }
 
 /// The rollback of a transaction of an unconditional Delete of the missing
 /// key `missing`, a Put of the new key `new` and a ConditionCheck on `other`
 /// that fails, with one fault in the rollback. The rollback must leave the
 /// keys it releases as they were: GetItem of each finds no item and a PutItem
-/// of each succeeds. Each case runs on a table without a sort key and on a
-/// table with one.
+/// of each succeeds. The ledger entry goes, and stays for the recovery worker
+/// only when a rollback write fails. Each case runs on a table without a sort
+/// key and on a table with one.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn test_transact_write_rollback_release_faults() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    use crate::helpers::key;
+    use crate::helpers::{claim_row, key};
     use crate::transact_write_stream_batch_limit::ledger_entries;
     use crate::transact_write_stream_records::attribute_exists_id;
     use extenddb_storage::error::StorageError;
     use extenddb_storage_cassandra::cassandra_util::Stmt;
-    use extenddb_storage_cassandra::test_hooks::miss_rollback_read;
+    use extenddb_storage_cassandra::test_hooks::{fail_rollback_write, miss_rollback_read};
 
     let engine = setup_engine().await;
     let maps = ExpressionMaps::default();
     let exists = attribute_exists_id();
-    for fault in [Fault::QuorumReadMisses] {
+    for fault in [
+        Fault::ReleaseFails,
+        Fault::QuorumReadMisses,
+        Fault::ClaimBeforeRelease,
+    ] {
         for has_sort_key in [false, true] {
             let case = format!("{fault:?}, sort key {has_sort_key}");
             let table = TestTable::new(&engine, "TxnRollbackRelease", has_sort_key).await;
@@ -161,10 +174,21 @@ async fn test_transact_write_rollback_release_faults() {
             let missing = key("missing", sort.clone());
             let new = key("new", sort.clone());
             let other = key("other", sort);
-            let released = match fault {
+            // The reason of the Delete of `missing`, and the keys the rollback
+            // releases.
+            let (first, released) = match fault {
+                Fault::ReleaseFails => {
+                    fail_rollback_write(account, "missing");
+                    ("None", vec![("new", &new)])
+                }
                 Fault::QuorumReadMisses => {
                     miss_rollback_read(account, "new", Stmt::Read);
-                    [("missing", &missing), ("new", &new)]
+                    ("None", vec![("missing", &missing), ("new", &new)])
+                }
+                Fault::ClaimBeforeRelease => {
+                    claim_row(&engine, &table, "missing", has_sort_key.then(|| "s".into())).await;
+                    miss_rollback_read(account, "missing", Stmt::SerialRead);
+                    ("TransactionConflict", vec![("new", &new)])
                 }
             };
             let ops = [
@@ -195,7 +219,7 @@ async fn test_transact_write_rollback_release_faults() {
             match engine.transact_write_items(&ops, None).await {
                 Err(StorageError::TransactionCanceled(reasons)) => {
                     let codes: Vec<_> = reasons.iter().map(|r| r.code.as_str()).collect();
-                    assert_eq!(codes, ["None", "None", "ConditionalCheckFailed"], "{case}");
+                    assert_eq!(codes, [first, "None", "ConditionalCheckFailed"], "{case}");
                 }
                 other => panic!("{case}: expected a cancellation, got {other:?}"),
             }
@@ -207,8 +231,19 @@ async fn test_transact_write_rollback_release_faults() {
                     .await
                     .unwrap_or_else(|e| panic!("{case}: PutItem of {id}: {e:?}"));
             }
+            if matches!(fault, Fault::ClaimBeforeRelease) {
+                // PutItem refuses a key whose row holds a marker.
+                let put = engine
+                    .put_item(&table.key_info, missing.clone(), false, None, &maps, None)
+                    .await;
+                assert!(
+                    matches!(put, Err(StorageError::TransactionCanceled(_))),
+                    "{case}: PutItem of missing under the claim: {put:?}"
+                );
+            }
             let entries = ledger_entries(&engine, &table.key_info).await;
-            assert_eq!(entries, 0, "{case}: ledger entries");
+            let left = usize::from(matches!(fault, Fault::ReleaseFails));
+            assert_eq!(entries, left, "{case}: ledger entries");
         }
     }
 }

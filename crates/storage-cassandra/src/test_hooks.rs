@@ -681,8 +681,10 @@ pub(crate) fn convert_stop(backup_arn: &str) -> Result<(), StorageError> {
 
 /// Make the next rollback of the transaction member with partition key `pk`
 /// on a table of `account_id` fail with an error in place of its write, as a
-/// database error on the write would. The member keeps the transaction's
-/// marker. Taken once.
+/// database error on the write would. The write is the DELETE or UPDATE of a
+/// row that holds an item, or the release of the marker on a key with no
+/// item, which `release_ttl_claim` also does for the TTL paths. The member
+/// keeps the transaction's marker. Taken once.
 #[cfg(feature = "test-hooks")]
 pub fn fail_rollback_write(account_id: &str, pk: &str) {
     armed::with_hooks(|hooks| {
