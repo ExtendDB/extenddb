@@ -10793,6 +10793,9 @@ async fn test_restore_target_ready_requires_every_index_table() {
         ))
         .await
         .expect("drop the GSI's table");
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(engine.session())
+        .await
+        .expect("wait for schema agreement");
     assert!(
         !engine.restore_target_ready(&key).await.expect("ready"),
         "a target missing its GSI table is not ready"

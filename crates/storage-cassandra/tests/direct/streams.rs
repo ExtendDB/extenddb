@@ -434,10 +434,11 @@ async fn test_validate_shard_ok() {
     )
     .unwrap();
 
-    engine
+    let ending = engine
         .validate_shard(&key_info.account_id, &arn, &shard_id)
         .await
         .unwrap();
+    assert_eq!(ending, None, "an open shard has no ending");
 }
 
 #[tokio::test]
