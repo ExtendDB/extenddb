@@ -1042,6 +1042,13 @@ jobs:
           EXTENDDB_TEST_BACKUP_STORE: filesystem
         run: devtools/run-tests --extenddb --rust-integration --release
 
+      - name: catalog-check command test (SQLite backend)
+        # `extenddb catalog-check` run as the SQLite binary: it refuses a
+        # catalog that no `init` created, and creates no database file
+        # (crates/bin/tests/catalog_check.rs).
+        if: ${{ !cancelled() }}
+        run: cargo test --release -p extenddb --no-default-features --features sqlite --test catalog_check
+
       # The daemonized server logs to syslog; dump it so server-side failures
       # are diagnosable from the job log.
       - name: Dump server syslog on failure
