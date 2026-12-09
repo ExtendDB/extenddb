@@ -125,20 +125,6 @@ impl HybridClock {
         );
         (seq, now_ms)
     }
-
-    /// The number [`generate`](Self::generate) would return now, read without
-    /// moving the clock. It is above every number taken so far.
-    fn peek(&self) -> String {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let (ms, counter) = if now_ms > self.last_timestamp_ms {
-            (now_ms, 0)
-        } else if self.logical_counter < 999_999 {
-            (self.last_timestamp_ms, self.logical_counter + 1)
-        } else {
-            (self.last_timestamp_ms + 1, 0)
-        };
-        format!("{ms:013}{counter:06}{:04}", self.node_id)
-    }
 }
 
 /// Thread-safe `HybridClock` handle.
@@ -233,8 +219,9 @@ pub fn release_sequence(hlc: &SharedHlc, shard_id: &str, sequence_number: &str) 
 
 /// The lowest sequence number of `shard_id` that `get_stream_records` does not
 /// return yet: the lowest unstored number this server holds for the shard, or,
-/// when there is none, the number the clock would give next, read without
-/// moving the clock. A kept number stops holding once its time passes.
+/// when there is none, a new number from the clock. The clock moves to that
+/// number, so a number taken later is above it, also when the wall clock
+/// steps back. A kept number stops holding once its time passes.
 ///
 /// A write takes its number before the batch that stores its record, so a
 /// write with a higher number can store its record first. A reader that
@@ -256,7 +243,7 @@ pub fn read_limit(hlc: &SharedHlc, shard_id: &str) -> String {
         }
         clock.unstored.remove(shard_id);
     }
-    clock.peek()
+    clock.generate()
 }
 
 /// Send `batches`, the last of which stores the stream record whose number
@@ -622,22 +609,17 @@ mod tests {
     }
 
     /// The lowest unstored number of a shard is its read limit until it is
-    /// dropped. A shard with none gets the next number, read without moving
-    /// the clock. A kept number holds after its value is dropped, until it is
-    /// released or its time passes.
+    /// dropped. A shard with none gets a new number, and a number taken after
+    /// the read is above it, also when the wall clock steps back. A kept
+    /// number holds after its value is dropped, until it is released or its
+    /// time passes.
     #[test]
     fn the_lowest_unstored_number_is_the_read_limit_of_its_shard() {
         let hlc: SharedHlc = Arc::new(Mutex::new(HybridClock::new(1)));
         let (first, first_unstored) = take_sequence(&hlc, "a");
         let (second, second_unstored) = take_sequence(&hlc, "a");
         assert_eq!(read_limit(&hlc, "a"), first.sequence_number);
-        let clock_state = |hlc: &SharedHlc| {
-            let clock = hlc.lock().unwrap();
-            (clock.last_timestamp_ms, clock.logical_counter)
-        };
-        let before = clock_state(&hlc);
         let other_shard = read_limit(&hlc, "b");
-        assert_eq!(clock_state(&hlc), before, "the read moved the clock");
         assert!(other_shard > second.sequence_number, "{other_shard}");
         let (third, third_unstored) = take_sequence(&hlc, "b");
         assert!(third.sequence_number >= other_shard, "{third:?}");
@@ -653,6 +635,27 @@ mod tests {
         assert!(read_limit(&hlc, "a") > third.sequence_number, "released");
         keep_sequence(&hlc, "a", &first.sequence_number, Instant::now());
         assert!(read_limit(&hlc, "a") > third.sequence_number, "time passed");
+
+        // The wall clock steps back after a read. The last number is 10 s old,
+        // a read of a shard with no held number gives the limit, and the next
+        // number is taken at a reading 5 s before the read's. That number
+        // still sorts at or above the limit.
+        let stepped: SharedHlc = Arc::new(Mutex::new(HybridClock::new(1)));
+        let old_ms = chrono::Utc::now().timestamp_millis() - 10_000;
+        stepped
+            .lock()
+            .unwrap()
+            .generate_from(old_ms, || unreachable!("no overflow"));
+        let limit = read_limit(&stepped, "a");
+        let limit_ms: i64 = limit[..13].parse().unwrap();
+        let (after_step, _) = stepped
+            .lock()
+            .unwrap()
+            .generate_from(limit_ms - 5_000, || unreachable!("no overflow"));
+        assert!(
+            after_step >= limit,
+            "a number taken 5 s back is below the limit: {after_step} < {limit}"
+        );
     }
 
     #[test]
