@@ -416,8 +416,8 @@
 # settings row with the KEK in this file. Set it only after
 # `extenddb encryption-key switch --yes` completes. A leading `~` expands as
 # in the TLS key path. The configuration refuses a path that is relative
-# after that expansion, because `serve` changes its working directory to `/`
-# when it detaches. An in-memory SQLite catalog refuses this key. No default.
+# after that expansion. An in-memory SQLite catalog refuses this key. No
+# default.
 # key_file = "/etc/extenddb/kek"
 
 # With `key_file` set, refuse to start when the locked key store that holds
@@ -716,8 +716,7 @@
 # user with mode 0700, and sit under directories owned by root or by that
 # user which others cannot write to; the server refuses anything else at
 # startup. A relative path, like a relative `spool_path`, is resolved against
-# the working directory the server was started from (the daemon's own working
-# directory is `/`). No default.
+# the working directory the server was started from. No default.
 # path = "/var/lib/extenddb/backups"
 
 # [backup.store.s3]
