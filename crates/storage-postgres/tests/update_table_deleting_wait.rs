@@ -16,6 +16,10 @@
 //! `lock_timeout`, so a call that does queue behind the lock returns with the
 //! wait it took instead of hanging.
 //!
+//! A status that another transaction commits while `update_table` waits for
+//! the row lock is not seen by the pre-read, so one test pins the locked read's
+//! own status check.
+//!
 //! The last test pins the `READ COMMITTED` isolation `update_table` opens its
 //! transaction with: on a database whose default is `REPEATABLE READ`, an
 //! `UpdateTable` that waits for the row lock while another transaction updates
@@ -160,6 +164,37 @@ async fn poller_hold(db: &PgPool) -> Transaction<'static, Postgres> {
     held
 }
 
+async fn deletion_protection(db: &PgPool) -> bool {
+    sqlx::query_scalar(
+        "SELECT deletion_protection_enabled FROM tables \
+         WHERE account_id = $1 AND table_name = $2",
+    )
+    .bind(ACCOUNT)
+    .bind(TABLE)
+    .fetch_one(db)
+    .await
+    .expect("read deletion protection")
+}
+
+/// Wait until a session on the scratch database queues on a lock, the
+/// `update_table` call under test.
+async fn wait_until_queued(db: &PgPool) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(db)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("update_table never queued on the held row lock");
+}
+
 fn update_input() -> UpdateTableInput {
     UpdateTableInput {
         table_name: TABLE.to_owned(),
@@ -265,16 +300,7 @@ async fn update_table_still_applies_on_an_active_table() {
         .await
         .expect("update the ACTIVE table");
     assert_eq!(desc.table_status, TableStatus::Active);
-    let protected: bool = sqlx::query_scalar(
-        "SELECT deletion_protection_enabled FROM tables \
-         WHERE account_id = $1 AND table_name = $2",
-    )
-    .bind(ACCOUNT)
-    .bind(TABLE)
-    .fetch_one(&s.db)
-    .await
-    .expect("read deletion protection");
-    assert!(protected, "the update was applied");
+    assert!(deletion_protection(&s.db).await, "the update was applied");
     assert_eq!(
         table_status(&s.db).await.as_deref(),
         Some("ACTIVE"),
@@ -298,6 +324,56 @@ async fn update_table_on_a_missing_table_is_not_found() {
         other => panic!("expected TableNotFound for a table that was never created, got {other:?}"),
     }
     s.cleanup().await;
+}
+
+/// A status that another transaction commits while `update_table` waits for
+/// the row lock is refused by the locked read's own check. The pre-read sees
+/// the committed `ACTIVE` row, so only the locked read can catch the change.
+/// Each row commits its status once the call queues on the lock, and the call
+/// gets that status's refusal and changes nothing.
+#[tokio::test]
+async fn a_status_committed_during_the_lock_wait_is_refused_by_the_locked_read() {
+    if base_conn().is_none() {
+        skip("a_status_committed_during_the_lock_wait_is_refused_by_the_locked_read");
+        return;
+    }
+    let rows = [
+        (
+            "DELETING",
+            StorageError::TableBeingDeleted(TABLE.to_owned()),
+        ),
+        ("CREATING", StorageError::TableNotActive(TABLE.to_owned())),
+    ];
+    for (status, refusal) in rows {
+        let s = scratch().await;
+        active_table(&s).await;
+        let mut holder = s.db.begin().await.expect("begin the holding transaction");
+        sqlx::query(
+            "UPDATE tables SET table_status = $3 WHERE account_id = $1 AND table_name = $2",
+        )
+        .bind(ACCOUNT)
+        .bind(TABLE)
+        .bind(status)
+        .execute(&mut *holder)
+        .await
+        .expect("change the status in the holding transaction");
+        let commit_once_queued = async {
+            wait_until_queued(&s.db).await;
+            holder.commit().await.expect("commit the status change");
+        };
+        let (result, ()) = tokio::join!(
+            s.engine.update_table(ACCOUNT, update_input()),
+            commit_once_queued
+        );
+        let got = result.expect_err("the locked read refuses the committed status");
+        assert_eq!(format!("{got:?}"), format!("{refusal:?}"), "{status}");
+        assert!(
+            !deletion_protection(&s.db).await,
+            "{status}: the refused update changed the row"
+        );
+        assert_eq!(table_status(&s.db).await.as_deref(), Some(status));
+        s.cleanup().await;
+    }
 }
 
 /// On a database whose default isolation is REPEATABLE READ, an `UpdateTable`
@@ -340,22 +416,7 @@ async fn update_table_applies_after_a_concurrent_row_update_under_a_repeatable_r
         .await
         .expect("hold the ACTIVE row");
     let call = tokio::spawn(async move { engine.update_table(ACCOUNT, update_input()).await });
-    let mut queued = false;
-    for _ in 0..500 {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
-             WHERE datname = current_database() AND wait_event_type = 'Lock'",
-        )
-        .fetch_one(&s.db)
-        .await
-        .expect("read pg_stat_activity");
-        if waiting > 0 {
-            queued = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(queued, "update_table never queued on the held row lock");
+    wait_until_queued(&s.db).await;
     sqlx::query(
         "UPDATE tables SET item_count = item_count + 1 WHERE account_id = $1 AND table_name = $2",
     )
@@ -374,15 +435,6 @@ async fn update_table_applies_after_a_concurrent_row_update_under_a_repeatable_r
         panic!("expected the update to apply after the concurrent update committed, got {e:?}")
     });
     assert_eq!(desc.table_status, TableStatus::Active);
-    let protected: bool = sqlx::query_scalar(
-        "SELECT deletion_protection_enabled FROM tables \
-         WHERE account_id = $1 AND table_name = $2",
-    )
-    .bind(ACCOUNT)
-    .bind(TABLE)
-    .fetch_one(&s.db)
-    .await
-    .expect("read deletion protection");
-    assert!(protected, "the update was applied");
+    assert!(deletion_protection(&s.db).await, "the update was applied");
     s.cleanup().await;
 }
