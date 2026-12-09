@@ -484,7 +484,14 @@ impl CassandraEngine {
                 // COMMITTING; a row that expired or was released stops the send.
                 if let Some((idempotency_account, token, fingerprint)) = idempotency
                     && !self
-                        .pin_token_row(idempotency_account, token, fingerprint, txn_id)
+                        .set_token_state(
+                            idempotency_account,
+                            token,
+                            fingerprint,
+                            txn_id,
+                            super::idempotency_token::IN_FLIGHT,
+                            "pin_token_row",
+                        )
                         .await?
                 {
                     return Err(self.stand_down(ops, txn_id).await);

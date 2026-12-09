@@ -13,7 +13,7 @@
 //!   token whose send stopped in PREPARE and whose entry recovery cannot
 //!   resolve does not stay held. Before the send moves its entry to
 //!   COMMITTING it rewrites the row without the TTL
-//!   ([`CassandraEngine::pin_token_row`]), so the token of a transaction that
+//!   ([`CassandraEngine::set_token_state`]), so the token of a transaction that
 //!   may commit never expires; a send whose rewrite does not apply (the row
 //!   expired, or recovery released it) does not commit.
 //! * `state = 'COMMITTED'`: the transaction committed. Written without a TTL.
@@ -50,7 +50,7 @@ use crate::cassandra_util::{apply_lwt, get_column, query_lwt, query_optional};
 /// is then free, and the send, if it resumes, cannot pin the row.
 pub(crate) const IN_FLIGHT_TTL_SECS: i32 = 3600;
 
-const IN_FLIGHT: &str = "IN_FLIGHT";
+pub(super) const IN_FLIGHT: &str = "IN_FLIGHT";
 const COMMITTED: &str = "COMMITTED";
 
 /// The most passes one send makes over the token row before it answers
@@ -188,61 +188,31 @@ impl CassandraEngine {
         Err(StorageError::TransactionInProgress)
     }
 
-    /// Rewrite the token row the send of ledger entry `txn_id` holds without
-    /// a TTL, before the send moves its entry to COMMITTING. Returns whether
-    /// the row was still that send's: when it is not (it expired, or
-    /// recovery released it), the send must not commit.
-    pub(crate) async fn pin_token_row(
+    /// Rewrite the token row the send of ledger entry `txn_id` holds in
+    /// flight, with `state`: `IN_FLIGHT` pins the row before the send moves
+    /// its entry to COMMITTING, `COMMITTED` marks it after the commit.
+    /// Returns whether the row was still that send's: when it is not (it
+    /// expired, or recovery released it), the row is left as it is, and a
+    /// send whose pin does not apply must not commit. `context` names the
+    /// step in errors.
+    pub(crate) async fn set_token_state(
         &self,
         account_id: &str,
         token: &str,
         fingerprint: &str,
         txn_id: Uuid,
+        state: &str,
+        context: &str,
     ) -> Result<bool, StorageError> {
-        let keyspace = self.catalog_keyspace();
-        let now = crate::cassandra_util::now_millis();
-        // An UPDATE writes its columns without a TTL; every regular column is
-        // written, so none keeps the reservation's.
-        apply_lwt::<StorageError>(
-            &self.session,
-            &format!(
-                "UPDATE {keyspace}.transaction_tokens \
-                 SET state = ?, txn_id = ?, fingerprint = ?, created_at = ? \
-                 WHERE account_id = ? AND \"token\" = ? IF state = ? AND txn_id = ?"
-            ),
-            cdrs_tokio::query_values!(
-                IN_FLIGHT,
-                txn_id,
-                fingerprint,
-                now,
-                account_id,
-                token,
-                IN_FLIGHT,
-                txn_id
-            ),
-            "pin_token_row",
-        )
-        .await
-    }
-
-    /// Mark committed the token the send of ledger entry `txn_id` holds.
-    /// Returns whether the row was that send's: a row the send no longer
-    /// holds is left as it is.
-    pub(crate) async fn mark_token_committed(
-        &self,
-        account_id: &str,
-        token: &str,
-        fingerprint: &str,
-        txn_id: Uuid,
-    ) -> Result<bool, StorageError> {
-        if crate::test_hooks::transact_token::token_mark_fails(account_id) {
-            return Err(StorageError::Internal(
-                "mark_token_committed: failed by a test hook".to_owned(),
-            ));
+        if state == COMMITTED && crate::test_hooks::transact_token::token_mark_fails(account_id) {
+            return Err(StorageError::Internal(format!(
+                "{context}: failed by a test hook"
+            )));
         }
         let keyspace = self.catalog_keyspace();
         let now = crate::cassandra_util::now_millis();
-        // An UPDATE writes its columns without a TTL. The row's primary key
+        // An UPDATE writes its columns without a TTL; every regular column is
+        // written, so none keeps the reservation's. The row's primary key
         // liveness keeps the reservation's TTL, and a row with a live column
         // outlives it.
         apply_lwt::<StorageError>(
@@ -253,7 +223,7 @@ impl CassandraEngine {
                  WHERE account_id = ? AND \"token\" = ? IF state = ? AND txn_id = ?"
             ),
             cdrs_tokio::query_values!(
-                COMMITTED,
+                state,
                 txn_id,
                 fingerprint,
                 now,
@@ -262,7 +232,7 @@ impl CassandraEngine {
                 IN_FLIGHT,
                 txn_id
             ),
-            "mark_token_committed",
+            context,
         )
         .await
     }
@@ -301,8 +271,15 @@ impl CassandraEngine {
         committed: bool,
     ) -> Result<(), StorageError> {
         let held = if committed {
-            self.mark_token_committed(account_id, token, fingerprint, txn_id)
-                .await?
+            self.set_token_state(
+                account_id,
+                token,
+                fingerprint,
+                txn_id,
+                COMMITTED,
+                "mark_token_committed",
+            )
+            .await?
         } else {
             self.release_token_row(account_id, token, txn_id).await?
         };
