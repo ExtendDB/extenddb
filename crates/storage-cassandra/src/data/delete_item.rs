@@ -34,11 +34,13 @@ pub(crate) const TTL_REQUEST_CLAIM_SECONDS: u32 = 120;
 /// drives recovery is lost.
 pub(crate) const TTL_WORK_CLAIM_SECONDS: u32 = 900;
 
-/// Bounded retries for acquiring a base-row claim. Contention is expected to
-/// be short-lived (a claim is held for the duration of one logged batch), so
-/// a few jittered attempts turn a client-visible conflict back into ordinary
-/// last-writer-wins.
-pub(crate) const TTL_CLAIM_MAX_RETRIES: u32 = 8;
+/// Bounded retries of a PutItem or DeleteItem that loses its OCC race or its
+/// base-row claim, so jittered attempts turn a client-visible conflict back
+/// into ordinary last-writer-wins. A put or update on a TTL table holds its
+/// claim for one logged batch and one Paxos release (#1541), so a hot item
+/// takes more attempts than one batch did (ADR-0020). The 20 sleeps add up
+/// to at most 3,836 ms.
+pub(crate) const TTL_CLAIM_MAX_RETRIES: u32 = 20;
 const TTL_CLAIM_BASE_DELAY_MS: u64 = 4;
 const TTL_CLAIM_EXP_CAP: u32 = 6;
 

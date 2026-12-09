@@ -40,9 +40,9 @@ Version-based OCC via LWT (option 1).
 
 `put_item` and `delete_item` share the loop in `delete_item.rs` (`TTL_CLAIM_MAX_RETRIES`, `ttl_claim_backoff`), which also covers a lost TTL claim:
 
-- **Max retries:** 8, so 9 attempts
+- **Max retries:** 20, so 21 attempts (8 until #1541, for the reason UpdateItem's ceiling rose: a put on a TTL table holds its claim through its Paxos release. With 50 writers putting one item of a TTL table on one node, 9 attempts answered `TransactionConflictException` to 247 to 408 of 1,000 calls, against 28 to 77 before #1541, and 21 attempts to 17 to 61)
 - **Base delay:** 4 ms
-- **Backoff:** full jitter, `sleep = random(0, base * 2^min(attempt, 6))`, so the window grows to 256 ms
+- **Backoff:** full jitter, `sleep = random(0, base * 2^min(attempt, 6))`, so the window grows to 256 ms. The 20 sleeps add up to at most 3,836 ms.
 - **Retry on:** a lost OCC race or claim, reported as `TransactionConflict`; after the last attempt the conflict is returned as `TransactionConflictException`
 
 ## Consequences
@@ -50,7 +50,7 @@ Version-based OCC via LWT (option 1).
 - A `version bigint` column is added to all data tables via migration.
 - `update_item_impl` and the conditional `put_item_impl` path use an OCC retry loop.
 - `commit_put_or_update` in the transaction system sets `version` in the COMMIT UPDATE (to the value ADR-0027 defines).
-- Under high contention (many concurrent writers to the same item), tail latency increases due to retries. The retry ceilings (40 for `UpdateItem`, 8 for `PutItem` and `DeleteItem`) and the bounded backoff window (256 ms for both loops) prevent unbounded latency growth.
+- Under high contention (many concurrent writers to the same item), tail latency increases due to retries. The retry ceilings (40 for `UpdateItem`, 20 for `PutItem` and `DeleteItem`) and the bounded backoff window (256 ms for both loops) prevent unbounded latency growth.
 
 ---
 
