@@ -12,7 +12,7 @@ description: "Upgrading an ExtendDB deployment from one version to the next, wit
 
 1.0.0 carries the same catalog migrations as 0.1.15, 1 to 12. A catalog that 0.1.15 migrated is Current under 1.0.0, so a deployment on 0.1.15 stops its servers and starts the 1.0.0 binary with no `migrate` step, and a rollback to 0.1.15 starts the 0.1.15 binary on the same catalog and configuration while the deployment has not run `extenddb encryption-key switch`. 1.0.0 also refuses to start on a catalog key that is not 32 bytes in base64 (0.1.15 started on one and failed every signed request), keeps the key in locked memory, and adds an optional KEK file outside the catalog (see [the v1.0.0 entry](#v100-the-catalog-key-is-checked-at-startup-and-kept-in-locked-memory-a-kek-file-is-optional)). On Cassandra, 1.0.0 reads and writes at `LOCAL_QUORUM` where 0.1.15 read many of its rows at `ONE`, so a request fails while fewer than a quorum of its keyspace's replicas are up, which at a replication factor of 2 means one replica down: use a replication factor of 3 before the upgrade (see [the v1.0.0 entry](#v100-cassandra-reads-and-writes-at-local_quorum)). The paragraphs below on catalog migrations 1 to 12, and on a rollback to 0.1.14 or an earlier release, are for a deployment on 0.1.14 or an earlier release. The notes on `[backup.store]` and on backups taken by 0.1.14 and earlier releases apply to every deployment.
 
-This release versions the PostgreSQL, SQLite, Cassandra and MongoDB catalogs by a migration ledger and carries catalog migrations 1 to 12, which `extenddb migrate --list` prints. **Every deployment created by 0.1.14 or an earlier release runs `extenddb migrate --yes` once** before a server of this release starts on it: the server refuses a catalog with pending migrations. Migration 1 brings the catalog of every earlier release to migration 1's schema, migration 5 drops `continuous_backups`, a table and on MongoDB a collection (see [Catalog 0.0.5](#catalog-005)), and migration 6 adds the backup catalog index and the restore job records ([below](#migration-6-the-backup-catalog-index)). Migration 7 adds the `stream_pending` table to the PostgreSQL data database, where a write stores its stream record until the record gets its sequence number after the write commits; it does not apply to the other backends. Migration 8 adds the `restore_progress` table to the PostgreSQL data database, where a store-backed restore records each data file it applied; it does not apply on the other backends either.
+This release versions the PostgreSQL, SQLite, Cassandra and MongoDB catalogs by a migration ledger and carries catalog migrations 1 to 12, which `extenddb migrate --list` prints. **Every deployment created by 0.1.14 or an earlier release runs `extenddb migrate --yes` once** before a server of this release starts on it, or starts that server once with `extenddb serve --migrate` ([Applying migrations at startup](#applying-migrations-at-startup)): by default a server refuses a catalog with pending migrations. Migration 1 brings the catalog of every earlier release to migration 1's schema, migration 5 drops `continuous_backups`, a table and on MongoDB a collection (see [Catalog 0.0.5](#catalog-005)), and migration 6 adds the backup catalog index and the restore job records ([below](#migration-6-the-backup-catalog-index)). Migration 7 adds the `stream_pending` table to the PostgreSQL data database, where a write stores its stream record until the record gets its sequence number after the write commits; it does not apply to the other backends. Migration 8 adds the `restore_progress` table to the PostgreSQL data database, where a store-backed restore records each data file it applied; it does not apply on the other backends either.
 
 Migration 9, `warm_throughput`, adds a nullable `warm_throughput` column to the `tables` and `indexes` catalog tables on PostgreSQL, SQLite and Cassandra. It holds the `WarmThroughput` a client sets on a table or a global secondary index, which `DescribeTable` reports; nothing acts on the value (see [Differences from DynamoDB](../differences-from-dynamodb.md)). Tables created before the migration report the defaults for their billing mode. On MongoDB it changes nothing, since the catalog collections have no validator, and the ledger records it as not applicable. Migration 9 is breaking: to go back to a release without it, restore the backup taken before the upgrade (see [Rollback Procedure](#rollback-procedure)).
 
@@ -74,7 +74,7 @@ Running `extenddb migrate --yes` on an up-to-date catalog changes nothing.
 | Status | Meaning | `serve` | `migrate` | `migrate --yes` | `verify` |
 |--------|---------|---------|-----------|-----------------|----------|
 | Current | Every migration this binary carries is recorded | serves | 0 | 0 | 0 |
-| Behind | Migrations are pending | 3 | 3 | applies them, 0 | 3 |
+| Behind | Migrations are pending | 3; applies them and serves under `catalog_upgrade = "apply"` or `--migrate` | 3 | applies them, 0 | 3 |
 | AheadCompatible | The catalog has migrations this binary does not know, all additive | serves, with a warning | 0 | 0 | 0 |
 | AheadIncompatible | The catalog has a migration this binary does not know that is breaking | 4 | 4 | 4 | 4 |
 | NeedsAttention | A pending migration found data that a person must fix; each item is named | 5 | 5 | 5 | 5 |
@@ -82,7 +82,7 @@ Running `extenddb migrate --yes` on an up-to-date catalog changes nothing.
 | WrittenByOlderRelease | A release before 0.1.15 wrote to the catalog after it was migrated | 5 | 5 | 5; `--yes --reconverge` repairs it | 5 |
 | Uninitialized | Not a catalog; `extenddb init` creates one | 1 | 1 | 1 | 1 |
 
-Exit status 6 means the migration lock, or a running server, was still held when `--lock-timeout` ran out; run the command again once it is free. Every refusal prints the command that resolves it. A dev build's `serve` applies a Behind or Uninitialized catalog at startup instead of refusing it. The `serve` codes are those of `serve --foreground`; in daemon mode `serve` exits 1 and writes the refusal to syslog.
+Exit status 6 means the migration lock, or a running server, was still held when `--lock-timeout` ran out (for `serve`, `[server] catalog_upgrade_lock_timeout`), or that a migration held the lock when `serve` registered; run the command again once it is free. Every refusal prints the command that resolves it. A dev build's `serve` applies a Behind catalog at startup instead of refusing it, because `apply` is a dev build's default, and creates a catalog in a missing or empty database file. `serve` has the same codes in daemon mode, which is the default, and with `--foreground`: [Exit codes of serve](#exit-codes-of-serve) gives the one case where they differ.
 
 `verify` also checks the connection to the data database. When that check fails, `verify` exits 1 on a Behind catalog instead of 3, because `migrate --yes` cannot apply the pending migrations while the data database cannot be reached. It still exits 4 or 5 for the statuses that need a person.
 
@@ -112,11 +112,35 @@ Writing a catalog migration is contributor work. The procedure, with a worked ex
 
 For releases that include catalog changes. An upgrade from 0.1.14 or an earlier release to 1.1.0 takes every step. From 0.1.15 or 1.0.0, step 4's `migrate` prints `Up to date` and exits 0, and `migrate --yes` changes nothing. From 0.1.15 or an earlier release, before step 1, check the catalog key as [the v1.0.0 entry](#v100-the-catalog-key-is-checked-at-startup-and-kept-in-locked-memory-a-kek-file-is-optional) describes: `migrate` and `verify` do not check it, and `serve` refuses one that is not 32 bytes. On Cassandra, from 0.1.15 or an earlier release, before step 1, raise each keyspace with a replication factor below 3 as [Keyspace replication](../cassandra-setup.md#keyspace-replication) describes ([v1.0.0](#v100-cassandra-reads-and-writes-at-local_quorum) reads and writes at `LOCAL_QUORUM`). From 1.0.0 neither check is needed: 1.0.0 already refuses such a key and reads and writes at `LOCAL_QUORUM`. On PostgreSQL, from any release, before step 1, make the checks that [the v1.1.0 entry](#v110-postgresql-connections-read-pghostaddr-hostaddr-and-pgpass-as-libpq-does-and-a-source-build-needs-rust-1940) lists under **Before upgrading**. The names below in angle brackets are the ones chosen at `extenddb init`: `<catalog-db>` and `<data-db>` (`--catalog-db`, `--data-db`; defaults `extenddb_catalog` and `extenddb`) and `<owner>`, the application role (`--extenddb-user`, default `extenddb`). `<admin>` is the PostgreSQL role `init` connected as (`--pg-user`).
 
-1. **Stop the server**
+1. **Stop the server, and confirm it is down**
+
+   `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file that it can read, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. Run as a user other than the one that started the server, it may report the server as not running. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config extenddb.toml`. Start it again the same way at the end of the procedure.
+
+   The exit status of `extenddb stop` does not show whether the server is down, so confirm with `extenddb status` before you back up, migrate or touch a file. The block below runs in a subshell, so it reports and stops without closing your shell when the server still answers. `extenddb status` connects to 127.0.0.1 on the port that the config file and the `EXTENDDB__` variables of your shell give. It reports `is not running` for a server that listens on another port. Such a server can be one started with `--port`, one whose `EXTENDDB__SERVER__PORT` variable your shell does not have, or a container that publishes another port. Give such a server's port with `--port`, which `extenddb stop` and `extenddb status` both take. For a server whose `bind_addr` is another address, or one on another host, confirm the stop through whatever runs it instead.
+
+   `extenddb status` sees only the listener. The server closes its listener when its shutdown starts, then keeps its database open while it drains requests, backup jobs and workers. A server of 0.1.15 or a later release takes up to 76 s for this. An earlier release sets no overall limit. So `is not running` can come while the process still runs, and the checks below wait on what the process holds.
 
 ```bash
+(
 extenddb stop --config extenddb.toml
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
+  || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+)
 ```
+
+   On PostgreSQL, also count the sessions of `<owner>` on the two databases. The count does not depend on the port, and it covers servers on other hosts. The block below repeats the count for up to 90 s. It exits 1 at once when `psql` fails, and after 90 s unless the count reaches `0`:
+
+```bash
+(
+n=; for i in $(seq 90); do
+  n=$(psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
+)
+```
+
+   On SQLite, a server of 0.1.14 or a later release holds an exclusive lock on `<database>.lock` beside the database while it runs. The lock does not depend on its port, and the server leaves the file in place when it stops. On Linux, run `test -e /path/to/extenddb.sqlite.lock && flock -w 90 /path/to/extenddb.sqlite.lock true`. It waits up to 90 s for the lock and exits 0 once no ExtendDB process holds it. It exits 1 when the wait ends with the lock still held, and when the path names no lock file: check the path then. A server of 0.1.13 or an earlier release takes no lock, so this check does not apply to it. For such a server, and on Cassandra and MongoDB, check through whatever runs the server that its process is gone, for example with `ps`. If you cannot, wait 90 s after the status check. A server of 0.1.14 or an earlier release can take longer.
 
 2. **Back up the databases** (PostgreSQL; for SQLite see [SQLite](#sqlite) below, for Cassandra see the [rollback procedure](#rollback-procedure))
 
@@ -146,6 +170,8 @@ extenddb migrate --config extenddb.toml
 extenddb migrate --config extenddb.toml --yes
 ```
 
+The server can apply them instead: start it in step 6 with `extenddb serve --migrate --config extenddb.toml`, which applies the pending migrations as `migrate --yes` does before it serves, and run the `verify` of step 5 once it has started ([Applying migrations at startup](#applying-migrations-at-startup)).
+
 `migrate` connects as the application role in the config file, which does all the schema work. On PostgreSQL that role must own every table, view and sequence in the public schema of both databases, and may create tables there, as it does after `init`. A catalog restored by another role (for example from a `pg_dump --no-owner` dump loaded by an admin) is not owned by it, and such a dump carries no grants, so the role cannot read the restored tables either: the preview, `verify` and `migrate --yes` exit 1 with the database's `permission denied for table settings` followed by the catalog database's note. The data database's name is a row of the catalog's `settings`, which the role cannot read, so the commands do not guess it and print a line saying so after the note. Run the catalog database's statements first, and the next run prints the data database's note, or pass `migrate --data-db <name>` to see both notes at once. When the role can read the tables but does not own them, the preview and `verify` print a note per database, and `migrate --yes` refuses with exit status 1 before it takes the lock, printing one note per line. Each note names the objects the role does not own, with their owners, and the statements to run in that database, numbered in the order they run, each with the role that runs it. For each owner a `DO` block, run by that owner or by a superuser, changes the owner of that owner's objects with `ALTER ... OWNER TO` and of nothing else. Where no superuser exists, as on a managed service, PostgreSQL lets an owner give an object only to a role it is a member of, and only when that role may create objects in the object's schema. Call the role that owns the restored objects `<restoring role>`. When it is not a superuser, the note first prints `GRANT "<owner>" TO "<restoring role>"`, run by an administrator that may grant the application role (on PostgreSQL 16, a role with `ADMIN OPTION` on it, which the role that created it holds; the application role cannot grant itself to `<restoring role>`). Then it prints `GRANT CREATE ON SCHEMA public TO "<owner>"` when the application role may not create tables there, run by the public schema's owner, then the `DO` blocks, and last `REVOKE "<owner>" FROM "<restoring role>"`, which takes back the membership the `DO` blocks needed. Skip that last statement if `<restoring role>` was already a member of `<owner>`. A superuser can run every statement as printed. The note does not use `REASSIGN OWNED BY`, which would also give the role the old owner's other databases and its objects in other schemas. A migration that still fails on a privilege (`must be owner of table ...`) stops, commits nothing in that database, and prints the same note. `--pg-user <admin>`, with the password in `EXTENDDB_PG_PASSWORD`, names an admin role for one step only, creating the pgvector extension in the data database, on that database's server; without it `migrate --yes` reports whether pgvector is available and goes on.
 
 `migrate` finds the data database through the name `init` recorded in the catalog's `settings` (`data_database_name`), and connects to it with the connection string `init` recorded beside it (`data_database_connection_string`), which the server connects with. A catalog that has no recorded name falls back to the catalog database name without its `_catalog` suffix. `--data-db <name>` overrides both and uses that database on the recorded connection string's server. When the two rows name different databases and `--data-db` is not given, `migrate`, `verify` and `serve` refuse with exit status 1 and name both; correct the row that is wrong.
@@ -173,7 +199,7 @@ An index that an operator adds to `access_keys`, other than the unique index `ac
 
 Migration 12 groups the documents of `access_keys` in one request, and the runner gives each request 10 s. On a local `mongo:7` replica set, the preview took 8 s on a collection of 1 million keys, and on a collection of 2 million the preview, `verify` and `migrate --yes` stopped after 10 s with `no answer within 10 s`. On a collection that large, delete the extra documents and create the index in `mongosh`, which sets no such limit. This command lists each access key ID stored more than once, with its owners: `db.getSiblingDB("extenddb_catalog").access_keys.aggregate([{ $group: { _id: "$access_key_id", n: { $sum: 1 }, owners: { $addToSet: { account: "$account_id", user: "$user_name" } } } }, { $match: { n: { $gt: 1 } } }], { allowDiskUse: true })`. For an ID of more than one user, delete each document that is not the key owner's, as above. For an ID of one user, keep the document that `findOne({ access_key_id: "<ID>" })` returns, which a credential lookup reads, and delete the others. No note records these deletes. Then create the index with `db.getSiblingDB("extenddb_catalog").access_keys.createIndex({ access_key_id: 1 }, { unique: true }, "majority")`, which fails with a duplicate key error that names an ID while one is still stored more than once. Once the index is built, migration 12 reads only the documents whose access key ID is an array. While the build runs, migration 12 groups every document, so run `migrate --yes` after the command returns.
 
-On Cassandra, `migrate` connects as the role the config file names, which the server connects as too. `--cassandra-user <role>` connects as another role, with its password in `EXTENDDB_CASSANDRA_PASSWORD` or `--cassandra-pass`; a wrong password is reported as a connection timeout. Migration 1 adopts a catalog that 0.1.14 or an earlier release created: it keeps every setting except the `resource_tag_migration` row, which it deletes, and records itself in a ledger in the catalog keyspace and in every account keyspace. On a cluster that runs `CassandraAuthorizer`, `init` grants the application role SELECT, MODIFY, CREATE and ALTER on the catalog keyspace, those four and DROP on the default account's keyspace, and CREATE ON ALL KEYSPACES, which CreateAccount needs to create a keyspace per account and which also lets the role create tables in every keyspace on the cluster; a run of `migrate --yes --cassandra-user <role>` that creates a missing account keyspace grants the application role the five permissions on it. The `init` of 0.1.14 and earlier granted the application role nothing, so a deployment created before 0.1.15 on such a cluster needs the statements below before `migrate`. `migrate --yes` takes the migration lock, a row in the catalog's `settings` table written by lightweight transactions, and then waits for the registration every running server of this release keeps in the catalog's `extenddb_servers` table, and after `--lock-timeout` exits 6 naming each server. A server renews its registration every 5 s, and every second after a renewal failed, and deletes it when it stops, once every background worker has ended (it leaves it to expire when one could not be stopped); a server that was killed leaves it until it expires, at most 45 s after its last renewal. A server tries its renewals for 30 s after the last one that succeeded, so it keeps serving through an outage of 25 to 30 s, depending on when the outage starts, for example while the only replica of the catalog restarts. After that, 30 to 35 s after its last successful renewal, it answers new requests with `ServiceUnavailable` and registers again, as a PostgreSQL server does after its session ends (above), and stops with exit 1 when a migration holds the lock, when the status changed, or when 30 s pass without a registration. A migration needs every replica of the catalog keyspace reachable: the lock is written at `SERIAL`, the registrations are read at `ALL`, and after each schema statement the runner waits until every live node reports the same schema version. `serve` refuses a catalog with pending migrations, exiting 3 under `--foreground` with the pending migrations and the `extenddb migrate --config <config> --yes` command to run. A server of 0.1.14 or an earlier release refuses a migrated catalog.
+On Cassandra, `migrate` connects as the role the config file names, which the server connects as too. `--cassandra-user <role>` connects as another role, with its password in `EXTENDDB_CASSANDRA_PASSWORD` or `--cassandra-pass`; a wrong password is reported as a connection timeout. Migration 1 adopts a catalog that 0.1.14 or an earlier release created: it keeps every setting except the `resource_tag_migration` row, which it deletes, and records itself in a ledger in the catalog keyspace and in every account keyspace. On a cluster that runs `CassandraAuthorizer`, `init` grants the application role SELECT, MODIFY, CREATE and ALTER on the catalog keyspace, those four and DROP on the default account's keyspace, and CREATE ON ALL KEYSPACES, which CreateAccount needs to create a keyspace per account and which also lets the role create tables in every keyspace on the cluster; a run of `migrate --yes --cassandra-user <role>` that creates a missing account keyspace grants the application role the five permissions on it. The `init` of 0.1.14 and earlier granted the application role nothing, so a deployment created before 0.1.15 on such a cluster needs the statements below before `migrate`. `migrate --yes` takes the migration lock, a row in the catalog's `settings` table written by lightweight transactions, and then waits for the registration every running server of this release keeps in the catalog's `extenddb_servers` table, and after `--lock-timeout` exits 6 naming each server. A server renews its registration every 5 s, and every second after a renewal failed, and deletes it when it stops, once every background worker has ended (it leaves it to expire when one could not be stopped); a server that was killed leaves it until it expires, at most 45 s after its last renewal. A server tries its renewals for 30 s after the last one that succeeded, so it keeps serving through an outage of 25 to 30 s, depending on when the outage starts, for example while the only replica of the catalog restarts. After that, 30 to 35 s after its last successful renewal, it answers new requests with `ServiceUnavailable` and registers again, as a PostgreSQL server does after its session ends (above), and stops with exit 1 when a migration holds the lock, when the status changed, or when 30 s pass without a registration. A migration needs every replica of the catalog keyspace reachable: the lock is written at `SERIAL`, the registrations are read at `ALL`, and after each schema statement the runner waits until every live node reports the same schema version. `serve` refuses a catalog with pending migrations, exiting 3 with the pending migrations and the `extenddb migrate --config <config> --yes` command to run, unless it runs under `catalog_upgrade = "apply"` or `--migrate`. A server of 0.1.14 or an earlier release refuses a migrated catalog.
 
 On a deployment created before 0.1.15 on a cluster that runs `CassandraAuthorizer`, this release's `migrate`, `verify` and `serve`, connected as the application role, fail with `Unauthorized ... has no SELECT permission on <table <prefix>_catalog.accounts>` until the role holds its permissions. With every server stopped, run the statements below in `cqlsh` as a superuser; the application role cannot grant them to itself. `<role>` and `<prefix>` are `username` and `keyspace_prefix` under `[storage.cassandra]` in the config file. Each account has its own keyspace, so list the accounts first:
 
@@ -225,6 +251,8 @@ extenddb verify --config extenddb.toml
 `verify` prints the catalog status, and on a Behind catalog the policies migration 2 rewrites, as the preview does. For each migration that recorded notes in the ledger, such as the policies migration 2 rewrote, it prints the number of notes and the first 5; `verify --all-notes` prints every note.
 
 6. **Start the server**
+
+   Start it through whatever runs it, as step 1 stopped it: `sudo systemctl start extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise:
 
 ```bash
 extenddb serve --config extenddb.toml
@@ -431,7 +459,7 @@ It exits 3 and lists the pending migrations, or exits 0 when the volume is curre
 
 The upgrade is not reversible in place when it applies a breaking migration, and every migration in this release is breaking (see [The Catalog Status](#the-catalog-status)). An upgrade from 1.0.0 to 1.1.0 applies no migration and adds no configuration key: to roll it back, stop the 1.1.0 servers and start the 1.0.0 binary on the same catalog and configuration, with `[auth.encryption]` and a switched catalog included. 1.1.0 writes items, catalog rows, access keys, stream records, metrics rows and store-backed backups in the formats 1.0.0 reads. After the rollback, each change under a `v1.1.0:` heading goes back to the 1.0.0 answer, with one addition: a `ClientRequestToken` that 1.1.0 stored for a `TransactWriteItems` or `ExecuteTransaction` request with `ReturnConsumedCapacity` `TOTAL` or `INDEXES`, or `ReturnItemCollectionMetrics` `SIZE`, answers `IdempotentParameterMismatchException` to every retry under 1.0.0 while the backend keeps the token: 10 minutes on PostgreSQL, SQLite and MongoDB, with no expiry on Cassandra ([the v1.1.0 entry](#v110-a-clientrequesttoken-retry-compares-returnconsumedcapacity-and-returnitemcollectionmetrics)). The `catalog-check --fix` of 1.0.0 drops live tables on PostgreSQL, so do not run it. An upgrade from 0.1.15 to 1.0.0 or 1.1.0 applies no migration either: to roll it back, stop the server and start the 0.1.15 binary, with any `[auth.encryption]` section deleted from the configuration. After `extenddb encryption-key switch`, the 0.1.15 binary refuses the catalog: see [The switch to a KEK file: rollback](#the-switch-to-a-kek-file-rollback). A Cassandra keyspace whose replication factor was raised for 1.0.0 can keep it under 0.1.15. If an upgrade fails or must be undone (PostgreSQL; for SQLite see [SQLite](#sqlite) below):
 
-1. Stop the server
+1. Stop the server and confirm it is down, as in step 1 of the General Upgrade Procedure
 2. Restore both databases from the backups into new databases, connected as `<admin>` to the `postgres` database, with the upgraded databases renamed aside rather than dropped:
 
 ```bash
@@ -457,6 +485,62 @@ Until then they hold the upgraded copy: if a restore fails, drop the new, partly
 This manual has no tested rollback for Cassandra. Before migrating, with every server stopped, take a snapshot of the catalog keyspace and every account keyspace on every node with your usual Cassandra tooling; a rollback restores those snapshots, again with every server stopped, before the previous binary starts.
 
 Data written after the upgrade in schema shapes the previous version cannot represent is lost with the restore.
+
+## Applying Migrations at Startup
+
+`serve` reads the catalog's status before it opens the catalog. The `[server]` key `catalog_upgrade` sets what it does with a catalog that is behind it:
+
+| Value | A catalog behind the binary |
+|-------|-----------------------------|
+| `refuse` | `serve` exits 3. The message lists the pending migrations, says which servers to stop and what to back up, gives the `migrate --yes` command, and ends with `or start this server with --migrate`. The default in a production build |
+| `apply` | `serve` applies the pending migrations, then serves. The default in a dev build, which the dev image and the npm launcher run |
+
+`serve --migrate` sets `apply` for one run. `EXTENDDB__SERVER__CATALOG_UPGRADE` sets the key from the environment and overrides the config file, as it does for every key. `serve` refuses any other value with a configuration error.
+
+Under `apply`, `serve` migrates the catalog before it opens it, through the same run as `migrate --yes`:
+
+1. On PostgreSQL it reads the ownership notes before it takes the lock, as `migrate --yes` does. When the application role does not own every table, view and sequence in the public schema of both databases, `serve` exits 1 and prints the same notes, before any change. Step 4 of the [general upgrade procedure](#general-upgrade-procedure) describes the statements each note prints.
+2. It takes the migration lock, which waits for another migration and for running servers to stop. On SQLite it reads the status before each new attempt. On PostgreSQL it tries the lock only after a read finds no session that holds it and a status read finds the catalog still behind. On Cassandra and MongoDB it reads the status once it holds the lock, before it waits for the servers. A read that finds the catalog Current or AheadCompatible means that another process migrated it. The server then ends the wait, releases the lock if it holds it, and starts, having written nothing. On PostgreSQL the session of a server's lock has the name `extenddb serve (startup migration)`, and the session of the lock of `migrate --yes` has the name `extenddb migrate`. When a server refuses to start because a migration holds the lock, its message names that session. On PostgreSQL the run also waits for any statement an earlier migrator left running. On every backend `[server] catalog_upgrade_lock_timeout` bounds the time the run spends in all of these waits together, 60 seconds by default and at most 86400 seconds. On PostgreSQL the status reads before the attempts also count against this timeout. With a timeout of 0 the run tries each once. `EXTENDDB__SERVER__CATALOG_UPGRADE_LOCK_TIMEOUT` sets the timeout from the environment.
+3. It reads the status again under the lock. When the catalog is Current or AheadCompatible by then, because another process migrated it while this one waited, the server releases the lock and starts, having written nothing.
+4. It runs the `detect` step of every pending code migration. When one finds items, `serve` exits 5 and names them, having written nothing.
+5. On SQLite it copies the database, as `migrate --yes` does.
+6. It applies the migrations, releases the lock, registers as the catalog's server, and serves.
+
+When the wait reaches the timeout, the server reads the status once more. It starts on a catalog that another process migrated in the meantime, and exits 6 on any other.
+
+Two servers started together under `apply` migrate the catalog once. One of them applies the migrations. The other finds nothing to apply when it reads the status after that run, and starts without a wait for the first server's registration. On PostgreSQL it reads the status before it takes the lock again, so the first server registers without a refusal, unless its whole run falls inside one status read of the other server. On Cassandra and MongoDB it can take the lock after the first server releases it and before that server registers. The first server then exits 6, and comes back under its restart loop. On SQLite one of them serves and the other exits 6, because one server at a time can hold the database file. On PostgreSQL, Cassandra and MongoDB both can end up serving the catalog, and this release supports one server per catalog ([Multi-Instance Considerations](11-deployment-guide.md#multi-instance-considerations)), so start one.
+
+`serve` prints progress lines on stderr, each starting with `catalog migration: `. At every start, the first line says that it reads the catalog status. Before a run the lines name the catalog's migration and the pending migrations, and say that the server is taking the lock. While the run goes on, a line every 5 seconds says how long it has taken so far. When the run ends, a line names each migration applied, and the last line names the migration the catalog is at. On PostgreSQL the lines that say what the run waits for go to stdout, without the prefix. On SQLite the two lines about the copy of the database, which start with `--- Copying the database` and `--- Copied the database`, have no prefix either. The npm launcher's startup timeout of 15 seconds counts from the last of the prefixed lines.
+
+`serve` binds its port after the status read and the run, so the port accepts no connection while the catalog migrates. It still binds before it forks, so in daemon mode a port that is in use is reported to the invoking shell, after the migrations have been applied. On a platform without daemon mode, `serve` without `--foreground` fails before it reads the catalog.
+
+`apply` changes only what `serve` does with a Behind catalog. Under both values `serve` serves a Current or AheadCompatible catalog, and refuses every other status with its code from the [status table](#the-catalog-status) before it takes the lock: NeedsAttention, Changed and WrittenByOlderRelease with 5, AheadIncompatible with 4, and Uninitialized with 1, except that a dev build creates a catalog in a missing or empty database file. No setting or flag makes `serve` open a catalog in any of these states.
+
+`serve` connects with the credentials in the config file, as `migrate` does, and that role does all the schema work. It takes no admin role. When it applies migrations on PostgreSQL, it also tries to create the pgvector extension as the application role, as `migrate --yes` does without `--pg-user`, and prints the result. When the extension needs a role that may create it, the note names the command to run, `extenddb migrate --yes --pg-user <role>`.
+
+On PostgreSQL, Cassandra and MongoDB, and on SQLite with a server older than 0.1.14, neither `serve --migrate` nor `migrate --yes` detects a running server of a release before 0.1.15. Stop every server before the upgrade from 0.1.14 or an earlier release, as step 1 of the [general upgrade procedure](#general-upgrade-procedure) says.
+
+### Deployment Recipes
+
+- Single host: stop the server and take the backup the general upgrade procedure describes, then start the new binary with `extenddb serve --migrate --config extenddb.toml`, or run `extenddb migrate --config extenddb.toml --yes` before `serve`.
+- Docker Compose: no change. The `extenddb-bootstrap` service runs `migrate --yes` before the server starts.
+- Kubernetes: one replica, the Deployment strategy `Recreate`, and a migration Job applied in the same release as the new Deployment, as below.
+
+On Kubernetes the migration Job uses the serving Secret. On PostgreSQL with `[auth.encryption] key_file` set, the Job also mounts the KEK Secret and sets `EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` and the `securityContext` as the Deployment does ([Containerized](11-deployment-guide.md#containerized)). `migrate` opens the catalog's `data_database_connection_string` row with that KEK. It runs the preview first, which takes no lock, and `migrate --yes` only when the preview exits 3. Its container runs this as its `command`, with `CONFIG` set to the path of the config file:
+
+```sh
+sh -c 'extenddb migrate --config "$CONFIG"; rc=$?; [ "$rc" -eq 3 ] || exit "$rc"; exec extenddb migrate --config "$CONFIG" --yes'
+```
+
+On a release with nothing to apply, the preview exits 0, so the Job succeeds even when a pod of the new release is already serving; `migrate --yes` would wait for that server and exit 6. When migrations are pending, the Job can start while the old pod is still in its termination grace period, because `migrate --yes` waits for that server's registration to end, for up to its `--lock-timeout`. That timeout, 60 seconds by default, has to be longer than the old pod takes to stop. A pod of the new release that starts before the Job finishes exits 3, and Kubernetes restarts it after its CrashLoopBackOff delay, which grows up to 5 minutes, so the new server can start up to 5 minutes after the Job ends.
+
+Do not run the Job as a Helm pre-upgrade hook. Helm runs that hook while the old pod still serves, so from 0.1.15 on its `migrate --yes` would exit 6 on every release that has a migration to apply, and on the upgrade from 0.1.14 or an earlier release it would migrate the catalog while the old server still serves it, because `migrate --yes` cannot see a server of 0.1.14 or an earlier release on PostgreSQL, Cassandra or MongoDB. Run the Job rather than `serve --migrate` in the pod: the port accepts no connection while the catalog migrates, so a liveness probe fails and Kubernetes restarts the pod during a long migration.
+
+### Exit Codes of serve
+
+`serve` exits with the codes of the [status table](#the-catalog-status): 1 for an error, for a store that is not a catalog in a production build, and under `apply` on PostgreSQL when the ownership notes refuse the run; 3 for a catalog behind it under `refuse`; 4 and 5 as listed there; and 6 under `apply` when the lock or a running server outlasted `catalog_upgrade_lock_timeout`. Under both values a server also exits 6, without waiting, when a migration holds the lock as it registers.
+
+In daemon mode, the default, `serve` reads the status before it forks, and under `apply` it migrates before it forks too, so the invoking shell receives these codes and the message on stderr. After the fork the server registers, then reads the lock and the status again. A server that stops there, for example with 6 because a `migrate --yes` started between the two reads of the status, writes its message to syslog. The invoking shell then sees exit status 1 when the server stopped within about 3 seconds of the fork, and 0 when it stopped later. Under `--foreground` every code and message reaches the caller.
 
 ## Version History
 
@@ -490,13 +574,23 @@ The upgrade is not reversible in place: a 0.0.3 PostgreSQL or SQLite binary refu
 #### PostgreSQL
 
 ```bash
+(
 extenddb stop --config extenddb.toml
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
+  || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+# The server can run on after it closes its port: wait until it has no session (step 1)
+n=; for i in $(seq 90); do
+  n=$(psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
 umask 077
 pg_dump -h <host> -U <admin> <catalog-db> > catalog_backup_$(date +%Y%m%d).sql
 export EXTENDDB_PG_PASSWORD='<admin password>'
 extenddb migrate --config extenddb.toml --pg-user <admin>          # exit 3, prints the plan
 extenddb migrate --config extenddb.toml --pg-user <admin> --yes    # applies 003_backup_definitions.sql
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
+)
 ```
 
 The preview reports the version change and the unapplied migration file, `Pending: catalog 0.0.3 -> 0.0.4; data migrations [catalog 003_backup_definitions.sql].`, and exits 3; after `--yes`, a second preview reports everything up to date and exits 0. `migrate` treats any catalog migration file that the catalog's ledger does not record as pending, even when the stored catalog version already matches the binary, and applies it with `--yes`; such files are listed under `data migrations` as `catalog <file>`. <!-- version-literal-ok: names both ends of the upgrade -->
@@ -512,11 +606,22 @@ On its first control-plane pass after the upgrade (at startup), the server remov
 The database is one file plus its `-wal` and `-shm` files beside it. Stop the server before copying them: `migrate --yes` and `serve` take the same exclusive lock on `<database>.lock`, so while a server is up `migrate --yes` waits for up to `--lock-timeout` seconds (60 by default) and then exits 6 (`another extenddb process is already using ...`). `migrate` without `--yes` takes no lock, writes nothing, and runs beside a server. Before its first change `migrate --yes` copies the database to `<database>.pre-migration-<from>-to-<to>-<UTC time>`, readable by its owner only (mode 0600) whatever the database's mode, and prints the copy's path and the database's size before it copies and the time the copy took after. It takes the copy with SQLite's online backup API, which reads the database file and the committed frames of its WAL in one read transaction, so the copy holds every committed write, and its time grows with the database's size. The copy is in rollback-journal mode, so it can be read without a `-shm` file beside it, also from a directory the reader may not write to. A run that stops before it commits anything removes its copy, since the database is unchanged; a run that stops after a step committed keeps its copy and names it in its error. A run that is killed after its copy is complete and before it commits anything leaves the copy; the next run whose own copy has the same bytes removes it once that copy is complete, and names it, also in its error when that run then stops before its first change, unless a `-wal` or `-journal` file beside it shows that a process opened it or the file is a link to the database. Every other copy stays until you remove it. `<database>.lock` stays beside the database after every run and server, also after a refused `serve` or `migrate --yes`. Do not remove it while an ExtendDB process may have it open: a process that then creates and locks a new file of that name does not exclude the process that holds the old one. A stopped server can leave a non-empty `-wal` file, so copy all three.
 
 ```bash
+(
 extenddb stop --config extenddb.toml
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
+  || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+# The server can run on after it closes its port (step 1). 0.1.14 holds the lock;
+# 0.1.13 and earlier take none and leave no lock file, so wait 90 s for them.
+if [ -e /path/to/extenddb.sqlite.lock ]; then
+  flock -w 90 /path/to/extenddb.sqlite.lock true || { echo 'lock still held after 90 s' >&2; exit 1; }
+else
+  sleep 90
+fi
 mkdir pre-upgrade && cp -p /path/to/extenddb.sqlite* pre-upgrade/
 extenddb migrate --config extenddb.toml          # exit 3, prints the plan
 extenddb migrate --config extenddb.toml --yes
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
+)
 ```
 
 The upgrade rebuilds `backup_items` with a stable restore cursor, copying every row into a new table inside one write transaction; the database is locked for writes until it finishes. From 0.1.15, migration 1 makes this rebuild on a database whose `backup_items` has no `id` column. The preview lists migration 1 and does not name the rebuild. `--yes` prints the rebuild as a note under migration 1, and `verify` prints the same note from the ledger:
@@ -528,9 +633,9 @@ The upgrade rebuilds `backup_items` with a stable restore cursor, copying every 
 
 The binaries of 0.1.14 and earlier named the rebuild in the preview, as `Pending: catalog 0.0.3 -> 0.0.4; data migrations [rebuild backup_items (80 rows)].`, and logged its start and end at info.
 
-To roll back, stop the server, put the copied files back in place of the current ones (remove the current `-wal` and `-shm` first), and start the previous binary.
+To roll back, stop the server and confirm it is down (step 1 of the General Upgrade Procedure), put the copied files back in place of the current ones (remove the current `-wal` and `-shm` first), and start the previous binary the same way.
 
-On SQLite, `extenddb serve` reads the catalog's migration ledger before it opens the database and refuses a catalog with pending migrations, exiting 3 under `--foreground` with each pending migration and the `extenddb migrate --config <config> --yes` command to run (in daemon mode it exits 1 and writes the refusal to syslog); a dev build applies them at startup instead, taking the same copy.
+On SQLite, `extenddb serve` reads the catalog's migration ledger before it opens the database and refuses a catalog with pending migrations, exiting 3 with each pending migration and the `extenddb migrate --config <config> --yes` command to run; started with `--migrate`, and in a dev build by default, it applies them at startup instead, taking the same copy.
 
 The `extenddb migrate` command that `serve`, `migrate` and `verify` advise names the config file by its absolute path, quoted for a POSIX shell, so it can be pasted as printed. A relative `path` in `[storage.sqlite]`, such as the `extenddb.sqlite` that `init` writes, resolves against the directory a command runs in. So when the config file names the database by a relative `path`, or names none, the advised command starts with `EXTENDDB__STORAGE__SQLITE__PATH=<absolute path>`, and it reaches the same database from any directory.
 
@@ -539,11 +644,16 @@ On startup the SQLite server ages every RUNNING restore record to the epoch, whi
 #### Cassandra
 
 ```bash
+(
 extenddb stop --config extenddb.toml
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
+  || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+sleep 90   # the server can run on after it closes its port (step 1)
 export EXTENDDB_CASSANDRA_PASSWORD='<password>'
 extenddb migrate --config extenddb.toml --cassandra-user <admin>          # exit 3
 extenddb migrate --config extenddb.toml --cassandra-user <admin> --yes    # applies V005
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
+)
 ```
 
 `<admin>` is the role `init` used (`--cassandra-user`). `EXTENDDB_CASSANDRA_PASSWORD` keeps the password out of process arguments; `--cassandra-pass` still works and wins if both are given. Without a user and password `migrate` connects as the operating-system user with no password, which a cluster using `PasswordAuthenticator` refuses; the error reports a connection timeout.
@@ -572,9 +682,19 @@ Adds vector index metadata:
 Upgrade sequence:
 
 ```bash
+(
 extenddb stop --config extenddb.toml
+{ extenddb status --config extenddb.toml || true; } | grep 'is not running' >/dev/null \
+  || { echo 'server not confirmed stopped; stop it through whatever runs it' >&2; exit 1; }
+# The server can run on after it closes its port: wait until it has no session (step 1)
+n=; for i in $(seq 90); do
+  n=$(psql -h <host> -U <admin> -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('<catalog-db>', '<data-db>') AND usename = '<owner>'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
 extenddb migrate --yes --config extenddb.toml
-extenddb serve --config extenddb.toml
+# Then start the server through whatever runs it, as in step 6 of the General Upgrade Procedure
+)
 ```
 
 Run `extenddb migrate` without `--yes` first to see what is pending; it reports `catalog 0.0.2 -> 0.0.3` and changes nothing.
