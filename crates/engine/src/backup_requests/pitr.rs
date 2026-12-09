@@ -40,7 +40,7 @@
 //! table ARN, with and without `RecoveryPeriodInDays`). The service's order
 //! of authorization against these checks was not measured.
 
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, validation_errors_detected};
 use extenddb_core::types::{
     ContinuousBackupsDescription, DescribeTableInput, PointInTimeRecoveryDescription,
 };
@@ -296,14 +296,9 @@ fn point_in_time_recovery_enabled(
             PERIOD_ON_DISABLE.to_owned(),
         )),
         (Some(flag), []) => Ok(flag),
-        (_, [one]) => Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: {one}"
-        ))),
-        (_, all) => Err(DynamoDbError::ValidationException(format!(
-            "{} validation errors detected: {}",
-            all.len(),
-            all.join("; ")
-        ))),
+        (_, faults) => Err(DynamoDbError::ValidationException(
+            validation_errors_detected(faults),
+        )),
     }
 }
 
