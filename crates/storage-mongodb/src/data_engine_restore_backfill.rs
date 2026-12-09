@@ -17,7 +17,7 @@
 //! holds its documents encoded and decodes one at a time while it converts
 //! it, so a job holds about that much of encoded documents, encoded rows
 //! about as large and the driver's buffers, whatever the item size: a full
-//! batch allocated about five and a half times [`BATCH_BYTES`]. The batch's
+//! batch of items of many small maps allocated 5.7 times [`BATCH_BYTES`]. The batch's
 //! loops yield to the runtime every [`PACE`] documents, so the conversion
 //! does not hold a runtime thread for a whole batch.
 //!

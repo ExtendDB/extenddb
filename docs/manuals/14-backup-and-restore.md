@@ -124,20 +124,22 @@ five runs, and at 1M items 33.8 s in one run, which another run may exceed by up
 secondary indexes stays `CREATING` while that worker fills them from the loaded items. The worker fills at
 most two indexes at once, over every restore the server runs, so one restore's GSI and LSI fill side by
 side and two restores share the two slots. At 100k items with one GSI, and with a GSI and an LSI, the
-restore took 24.9 to 29.4 s over four runs on a 192-core host at a 1-minute load of 13 to 25, of which
-the load took 11.1 to 13.1 s by the catalog's record of its end; the rest is the worker's wait for its next
+restore took 22.0 to 23.9 s over four runs on a 192-core host at a 1-minute load of 4 to 5, of which the
+load took 10.0 to 11.0 s by the catalog's record of its end; the rest is the worker's wait for its next
 cycle and the index fill. The
 worker reads each index's base documents in batches of up to 500 documents and 16 MiB as stored (the
 encoded BSON documents), holds a batch in that form, decodes one document at a time, and writes the
-batch's index rows, about as large, in one insert; with the driver's buffers a batch holds up to about
-five times 16 MiB. The server's resident memory rises further, because the allocator keeps freed memory.
-Its peak during the fill of a GSI and an LSI holding every item (projection `ALL`), two runs each: 382 and
-422 MiB for 300 items of 3,000 small maps (167 KB each), 515 and 546 MiB for 2,000 items of 350 KB
-strings, and 42 and 49 MiB for 500 items of 100 small fields. The worker flips a restored table `ACTIVE`
+batch's index rows, about as large, in one insert; with the driver's buffers a full batch of 97 items of
+3,000 small maps allocated 95 MB, 5.7 times 16 MiB. The server's resident memory rises further, because
+the allocator keeps freed memory.
+Its peak during the fill of a GSI and an LSI holding every item (projection `ALL`), two runs each: 427 and
+478 MiB for 300 items of 3,000 small maps (167 KB each), 525 and 544 MiB for 2,000 items of 350 KB
+strings, and 44 and 49 MiB for 500 items of 100 small fields. The worker flips a restored table `ACTIVE`
 only at the end of its cycle, after every index job of that cycle, the restore jobs first and then any live
-`UpdateTable` index backfill, so a restore whose indexes are full waits for the slowest job of the same
-cycle: with a 30,000-item and a 5,000-item restore and an `UpdateTable` GSI on a 20,000-item table in one
-cycle, the 5,000-item table went `ACTIVE` 0 to 110 s after its indexes were full over four runs, while
+`UpdateTable` index backfill one after another, so a restore whose indexes are full waits for every
+later job of the same cycle, the time of two live backfills summed: with a 30,000-item and a 5,000-item
+restore and an `UpdateTable` GSI on a 20,000-item table in one cycle, the 5,000-item table went `ACTIVE`
+0 to 110 s after its indexes were full over four runs, while
 the live GSI filled (37.1 to 113.5 s from its request, against 38.1 to 51.9 s alone). On a server
 limited to two CPUs, GetItem on another table answered in 4.0 and 4.2 ms at the 99th percentile during the
 fill, against 1.6 ms before it. The Cassandra rows restore a

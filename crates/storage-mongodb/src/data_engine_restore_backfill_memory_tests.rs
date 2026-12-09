@@ -160,8 +160,8 @@ async fn live_restore_backfill_batch_of_many_small_maps_holds_about_its_encoded_
     // the encoded rows (each about as large), with one item's decoded forms
     // at a time: measured at 5.07 times the encoded batch, against 6.07
     // times with a second encoded copy of the batch held and 41 times with
-    // the batch held decoded. The bound is the five and a half times the
-    // documentation gives for a full batch.
+    // the batch held decoded; a full batch of these items allocated 5.7
+    // times its 16 MiB bound. The bound sits between the first two.
     assert!(
         peak * 2 < 11 * encoded as isize,
         "the batch peaked at {peak} bytes for {encoded} encoded bytes of base documents"
