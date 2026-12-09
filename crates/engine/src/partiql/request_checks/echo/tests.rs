@@ -3,7 +3,7 @@
 
 //! Unit tests for the echo of a statement list.
 
-use serde_json::json;
+use serde_json::{Map, json};
 
 use super::*;
 use crate::java_hash_order::bucket;
