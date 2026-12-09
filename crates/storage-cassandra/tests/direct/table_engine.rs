@@ -272,7 +272,8 @@ mod tests {
     }
 
     /// Start CreateTable of `input` in a task, and wait until it is paused
-    /// after its DDL, before its schema agreement wait.
+    /// after its data table DDL, before its index tables' DDL and its
+    /// schema agreement wait.
     #[cfg(feature = "test-hooks")]
     async fn create_table_paused(
         engine: &std::sync::Arc<CassandraEngine>,
@@ -337,11 +338,10 @@ mod tests {
                 .table_status
         };
         let moves = |name: &str, moved: bool| -> Vec<(String, &'static str)> {
-            if moved {
-                vec![(name.to_owned(), "CREATING → active")]
-            } else {
-                Vec::new()
-            }
+            moved
+                .then(|| (name.to_owned(), "CREATING → active"))
+                .into_iter()
+                .collect()
         };
         let active = |moved: bool| if moved { Active } else { Creating };
         for (i, (step, delay, first, answer, second)) in cases.into_iter().enumerate() {
