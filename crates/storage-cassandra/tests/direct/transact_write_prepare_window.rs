@@ -202,7 +202,7 @@ async fn transact(
             stream: None,
         },
     };
-    engine.transact_write_items(&[op], None).await
+    engine.transact_write_items(&[op], None).await.map(drop)
 }
 
 /// Run every case on a table with or without a sort key; the failures, one
