@@ -10620,38 +10620,60 @@ async fn live_versions_by_sk(
         .collect()
 }
 
-/// #1529: a restore whose host reads its clock ahead of the coordinator's
-/// (the test hook adds 60 s) loses none of the writes made through the
-/// ACTIVE target afterwards. The UpdateItem and DeleteItem below are
-/// lightweight transactions, which the coordinator stamps from its own
-/// clock; the restored rows must sort below them, and the GSI and LSI must
-/// agree with the base table.
+/// #1529: a restore loses none of the writes made through the ACTIVE target
+/// afterwards, whichever of this host's clock and the coordinator's leads.
+/// Each row is the target, this host's clock lead over the node's that the
+/// test hook sets (a trail when negative), and whether TTL is on for the
+/// writes. With TTL off the UpdateItem and DeleteItem calls are lightweight
+/// transactions, which the coordinator stamps from its own clock; with TTL
+/// on they are TTL-claimed writes, which write the base row at a reading of
+/// this host's clock (`update_item`, `delete_item`). A stamp of this host's
+/// reading alone fails the first row, and a stamp of the coordinator's
+/// reading alone fails the second.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
-    use extenddb_core::expression::UpdateAction;
+async fn test_writes_after_a_restore_are_kept_whichever_clock_leads() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     let engine = setup_engine().await;
     let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
-    let account_id = account.account_id.clone();
+    for (target, lead_seconds, ttl) in [("Ahead", 60, false), ("Behind", -60, true)] {
+        restore_then_write(&engine, &account.account_id, target, lead_seconds, ttl).await;
+    }
+}
+
+/// One row of the test above: restores 12 composite items into `target`
+/// with the clock lead set, turns TTL on when `ttl` is set, then makes two
+/// UpdateItem and two DeleteItem calls through the ACTIVE target and checks
+/// each item, the GSI Query for the new key and the row counts of the base
+/// table and both indexes.
+#[cfg(feature = "test-hooks")]
+async fn restore_then_write(
+    engine: &CassandraEngine,
+    account_id: &str,
+    target: &str,
+    lead_seconds: i64,
+    ttl: bool,
+) {
+    use extenddb_core::expression::UpdateAction;
+    use extenddb_storage::MetadataEngine as _;
     extenddb_storage_cassandra::test_hooks::set_restore_clock_lead(
-        &account_id,
-        Duration::from_secs(60),
+        account_id,
+        chrono::Duration::seconds(lead_seconds),
     );
     let store = unique_store();
-    let row = available_index_backup(&engine, &account_id, "Music", "nightly", &store).await;
+    let row = available_index_backup(engine, account_id, "Music", target, &store).await;
     let (desc, claim) = engine
         .claim_restore(
-            &account_id,
-            composite_target_input("Ahead"),
+            account_id,
+            composite_target_input(target),
             &manifest_registration(&row, Some("owner:/s")),
         )
         .await
         .expect("register");
     let key = RestoreTargetKey {
-        account_id: account_id.clone(),
+        account_id: account_id.to_owned(),
         table_name: desc.table_name.clone(),
         table_id: desc.table_id.clone(),
     };
@@ -10676,10 +10698,17 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
         Finished::Active
     );
     let key_info = engine
-        .table_key_info(&account_id, "Ahead")
+        .table_key_info(account_id, target)
         .await
         .expect("the ACTIVE target's key info");
-    make_gsis_synchronous(&engine, &key.table_id, &["gix"]).await;
+    make_gsis_synchronous(engine, &key.table_id, &["gix"]).await;
+    if ttl {
+        // TTL needs every GSI synchronous (above).
+        engine
+            .update_ttl(account_id, target, "expires_at", true)
+            .await
+            .expect("turn TTL on");
+    }
 
     // Every item written carries the LSI's key `l`. `Some(g)` is an
     // UpdateItem that sets the GSI's key (item 0 moves its GSI row, item 3
@@ -10738,11 +10767,11 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
         assert_eq!(
             engine.get_item(&key_info, &key_of(i)).await.expect("get"),
             expected,
-            "item {i} carries the write made after the restore"
+            "{target}: item {i} carries the write made after the restore"
         );
     }
     let mut under_new_key: Vec<String> = query_index(
-        &engine,
+        engine,
         &key_info,
         "gix",
         "g",
@@ -10756,16 +10785,22 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
     })
     .collect();
     under_new_key.sort();
-    assert_eq!(under_new_key, ["0", "3"]);
-    assert_eq!(base_rows(&engine, &account_id, &key.table_id).await, 10);
+    assert_eq!(under_new_key, ["0", "3"], "{target}");
+    assert_eq!(
+        base_rows(engine, account_id, &key.table_id).await,
+        10,
+        "{target}"
+    );
     // Items 0, 2, 3, 4, 8 and 10 carry `g`; items 0 and 3 carry `l`.
     assert_eq!(
-        index_rows(&engine, &account_id, &key.table_id, "gix").await,
-        6
+        index_rows(engine, account_id, &key.table_id, "gix").await,
+        6,
+        "{target}"
     );
     assert_eq!(
-        index_rows(&engine, &account_id, &key.table_id, "lix").await,
-        2
+        index_rows(engine, account_id, &key.table_id, "lix").await,
+        2,
+        "{target}"
     );
 }
 
