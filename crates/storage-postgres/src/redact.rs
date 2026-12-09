@@ -228,6 +228,21 @@ mod tests {
     }
 
     #[test]
+    fn a_fully_percent_encoded_secret_key_is_hidden() {
+        // sqlx decodes the key before it matches it, so a key with every byte
+        // percent-encoded is still `password` or `sslpassword`. The longest
+        // such key, `sslpassword` encoded, is 33 bytes.
+        assert_eq!(
+            redact("postgresql://u@h/d?%70%61%73%73%77%6F%72%64=SECRET"),
+            "postgresql://u@h/d?%70%61%73%73%77%6F%72%64=***"
+        );
+        assert_eq!(
+            redact("postgresql://u@h/d?%73%73%6C%70%61%73%73%77%6F%72%64=SECRET"),
+            "postgresql://u@h/d?%73%73%6C%70%61%73%73%77%6F%72%64=***"
+        );
+    }
+
+    #[test]
     fn a_query_password_after_a_url_password_is_hidden() {
         assert_eq!(
             redact("postgresql://u:PW@h/d?sslmode=require&password=SECRET"),
