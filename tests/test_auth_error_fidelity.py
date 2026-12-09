@@ -309,14 +309,16 @@ class TestRequestChecks:
         self.url = endpoint_url or f"https://dynamodb.{self.region}.amazonaws.com/"
 
     def _post(self, body: dict, *, headers: dict | None = None, region: str | None = None,
-              token: str | None = "env", lead: str = "") -> requests.Response:
+              token: str | None = "env", lead: str = "", separator: str = " ",
+              tail: str = "") -> requests.Response:
         """Sign and send one ListTables-style request with botocore's signer.
 
         ``headers`` are added before signing so they are covered. ``region``
         overrides the credential scope. ``token`` "env" uses the environment's
         session token, if any; None sends no token; a string sends that token.
         ``lead`` goes between the algorithm's space and the first part of the
-        Authorization value, which the signature does not cover.
+        Authorization value, which the signature does not cover. ``separator``
+        takes the place of that space, and ``tail`` goes after the value.
         """
         access_key, secret_key, env_token = _env_credentials()
         if token == "env":
@@ -330,7 +332,7 @@ class TestRequestChecks:
         aws_req = AWSRequest(method="POST", url=self.url, data=body_bytes, headers=hdrs)
         SigV4Auth(Credentials(access_key, secret_key, token), "dynamodb", region or self.region).add_auth(aws_req)
         sent = dict(aws_req.headers)
-        sent["Authorization"] = sent["Authorization"].replace(" ", " " + lead, 1)
+        sent["Authorization"] = sent["Authorization"].replace(" ", separator + lead, 1) + tail
         return requests.post(
             self.url,
             data=body_bytes,
@@ -551,6 +553,7 @@ class TestRequestChecks:
             pytest.param(None, f"{_ALG} {_CRED}, garbage, {_SIG}", _EQ, id="no-equal-sign-middle"),
             pytest.param(None, f"{_ALG} Credential", _EQ, id="key-only"),
             pytest.param(None, f"{_ALG}\tgarbage", _EQ, id="tab-after-algorithm"),
+            pytest.param("X-Amz-Date", f"{_ALG},garbage", _EQ, id="comma-after-algorithm"),
             pytest.param(None, f"{_ALG} garbag\u00c3\u00a9", _EQ, id="utf-8-bytes"),
             pytest.param(None, f"{_ALG} garbag\u00e9", _EQ, id="latin-1-byte"),
             pytest.param(None, f"{_ALG} =x", _KEY, id="no-key"),
@@ -599,6 +602,8 @@ class TestRequestChecks:
             pytest.param("X-Amz-Date", f"{_ALG}X {_CRED}, {_SH}, {_SIG}", _UNSUPPORTED.format(f"{_ALG}X"),
                          id="algorithm-with-suffix"),
             pytest.param("X-Amz-Date", "AWS4-X garbage", _EQ, id="no-equal-sign-other-algorithm"),
+            pytest.param("X-Amz-Date", f"AWS4-X,{_CRED}, {_SH}, {_SIG}", _UNSUPPORTED.format("AWS4-X"),
+                         id="comma-after-other-algorithm"),
             pytest.param(None, "AWS4-X", _missing("Credential", "Signature", "SignedHeaders", date=True),
                          id="other-algorithm-only"),
             pytest.param(None, f"AWS4-HMAC-SHA512 {_CRED}, {_SH}, {_SIG}", _missing(date=True),
@@ -638,13 +643,21 @@ class TestRequestChecks:
             pytest.param("X-Amz-Date", "Basic abc", None, id="basic"),
             pytest.param("X-Amz-Date", f"{_ALG} {_CRED} {_SH} {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
                          id="split-by-spaces-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG},{_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
+                         id="comma-after-algorithm-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG}, {_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
+                         id="comma-and-space-after-algorithm-with-date"),
+            pytest.param("X-Amz-Date", f"{_ALG},,{_CRED}, {_SH}, {_SIG}", f"{_ALG} {_CRED}, {_SH}, {_SIG}",
+                         id="two-commas-after-algorithm-with-date"),
         ],
     )
     def test_authorization_answered_as_another(self, date, header, reference):
-        # Measured against the service on 2026-11-21: a value that starts with
-        # neither AWS4- nor "Bearer ", ignoring ASCII case, gets the answer to a
-        # request with no Authorization header. Pairs split by spaces get the
-        # answer to the same pairs split by commas.
+        # Measured against the service on 2026-11-21, and on 2026-12-02 for a
+        # comma and a space, and two commas, after the algorithm: a value that
+        # starts with neither AWS4- nor "Bearer ", ignoring ASCII case, gets
+        # the answer to a request with no Authorization header. Pairs split by
+        # spaces get the answer to the same pairs split by commas. A comma
+        # after the algorithm ends it as a space does.
         assert self._describe(header, date) == self._describe(reference, date)
 
     @pytest.mark.parametrize(
@@ -702,6 +715,48 @@ class TestRequestChecks:
         assert payload["__type"].endswith("#IncompleteSignatureException"), payload
         digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
         assert payload["message"] == want.format(hash=digest), payload
+
+    @pytest.mark.parametrize("separator", [", ", ",,"], ids=["comma-and-space", "two-commas"])
+    def test_item_operation_separators_after_algorithm(self, separator):
+        # Measured against the service on 2026-12-03 with PutItem: a comma and
+        # a space, or two commas, after the algorithm end it, and the parts
+        # that follow are read by position.
+        header = f"{_ALG}{separator}{_CRED_TODAY}, {_SH}, {_SIG}".format(
+            today=time.strftime("%Y%m%d", time.gmtime())
+        )
+        status, payload = self._describe(header, "X-Amz-Date", "PutItem")
+        assert status == 400, (status, payload)
+        assert payload["__type"].endswith("#UnrecognizedClientException"), payload
+        assert payload["message"] == "The security token included in the request is invalid.", payload
+
+    @pytest.mark.parametrize(
+        "separator,tail,want_type,want",
+        [
+            pytest.param(",", ",", "ResourceNotFoundException", "Requested resource not found",
+                         id="comma-trailing-comma"),
+            pytest.param(",", ", Credential=x", "IncompleteSignatureException",
+                         "Credential must have exactly 5 slash-delimited elements, "
+                         "e.g. keyid/date/region/service/term, got 'x'", id="comma-later-credential"),
+            pytest.param(",", " x", "IncompleteSignatureException", _EQ, id="comma-no-equal-sign"),
+            pytest.param(" ", ",", "InvalidSignatureException", None, id="space-trailing-comma"),
+            pytest.param(" ", ", Credential=x", "InvalidSignatureException", None, id="space-later-credential"),
+            pytest.param(" ", " x", "InvalidSignatureException", None, id="space-no-equal-sign"),
+        ],
+    )
+    def test_item_operation_parts_after_the_signature(self, separator, tail, want_type, want):
+        # Measured against the service on 2026-12-08 with PutItem and a valid
+        # signature, twice each: after a comma-ended algorithm the parts after
+        # the signature are read by key, and after a space they are part of the
+        # signature, which then does not match.
+        body = {"TableName": "no-such-table", "Item": {"pk": {"S": "x"}}}
+        resp = self._post(body, headers={"X-Amz-Target": "DynamoDB_20120810.PutItem"},
+                          separator=separator, tail=tail)
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith(f"#{want_type}"), resp.text
+        if want is not None:
+            value = resp.request.headers["Authorization"].strip(" \t")
+            digest = base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
+            assert resp.json()["message"] == want.format(hash=digest), resp.text
 
     def test_session_token_with_a_long_term_key_is_rejected(self):
         _, _, env_token = _env_credentials()
