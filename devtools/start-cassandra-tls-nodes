@@ -86,7 +86,8 @@ def wait_ready(name, since):
         if READY in logs.stdout + logs.stderr:
             return
         time.sleep(2)
-    subprocess.run(["docker", "logs", "--tail", "60", name])
+    # Standard output is the job's $GITHUB_ENV, so the logs go to stderr.
+    subprocess.run(["docker", "logs", "--tail", "60", name], stdout=sys.stderr, stderr=sys.stderr)
     sys.exit(f"{name} did not start listening for CQL clients")
 
 
