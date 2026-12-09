@@ -41,8 +41,9 @@ with `init` and removes them at the end.
 - a server started again keeps running across a `docker restart` of the
   node and across `nodetool disablebinary`, 4 s, `nodetool enablebinary`,
   and its PutItem and GetItem succeed within 30 s after the node accepts
-  CQL again. With cdrs-tokio 9.0.2 they failed with "No nodes available in
-  query plan!" until the server stopped (#1151).
+  CQL again. With cdrs-tokio 9.0.2 the disablebinary case failed in every
+  run with "No nodes available in query plan!", and in one run the server
+  stopped after the restart (#1151).
 
 init's HOME points into a temporary directory, so its TLS certificate is not
 written to the caller's home. The server binds 127.0.0.1 only.
