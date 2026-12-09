@@ -1417,7 +1417,7 @@ async fn the_start_up_warning_names_only_the_deployments_mismatched_keyspaces() 
 /// `from_config` is the only path from `--replication-factor`,
 /// `--datacenter` and the config file to `init`. Its values must reach the
 /// replication factor and datacenter of the bootstrapper, which
-/// `create_catalog_db`, its check of an existing keyspace and the config
+/// `create_catalog_db`'s check of an existing keyspace and the config
 /// section `init` writes read. The test reads the section. The test node is
 /// in `datacenter1`, and a session refuses a datacenter no node is in
 /// (#594), so another datacenter must stop `from_config` with that refusal.
