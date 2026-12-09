@@ -390,6 +390,11 @@ mod tests {
             assert_eq!(created.table_status, answer, "{case}: CreateTable");
             let moved_before = first || answer == Active;
             assert_eq!(status(&name).await, active(moved_before), "{case}: after");
+            // CreateTable makes the row due at its deadline, the delay after
+            // CreateTable started. Wait past it, so that the round finds the
+            // row due also when CreateTable took less time than the delay.
+            let delay_seconds: f64 = delay.parse().expect("delay");
+            tokio::time::sleep(std::time::Duration::from_secs_f64(delay_seconds)).await;
             let moved = engine.process_control_plane_transitions().await;
             assert_eq!(moved.expect("second round"), moves(&name, second), "{case}");
             let after = active(moved_before || second);
