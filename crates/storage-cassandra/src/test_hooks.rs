@@ -996,9 +996,9 @@ pub(crate) async fn after_deleted_write(backup_arn: &str) {
     let _ = backup_arn;
 }
 
-/// Pause the next put or update on tables of `account_id` that holds a TTL
-/// claim, after its batch and before the release of the claim. The pause is
-/// taken once and then disarmed.
+/// Pause the next release of a TTL claim on tables of `account_id`, which a
+/// put or update makes after its batch. The pause is taken once and then
+/// disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
     let pause = std::sync::Arc::new(Pause::new());
@@ -1010,8 +1010,8 @@ pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
     pause
 }
 
-/// Hold here if a test armed a pause before the TTL claim release of a put
-/// or update on tables of `account_id`.
+/// Hold here if a test armed a pause before a TTL claim release on tables of
+/// `account_id`.
 pub(crate) async fn before_ttl_release(account_id: &str) {
     #[cfg(feature = "test-hooks")]
     if let Some(pause) = armed::with_hooks(|hooks| hooks.before_ttl_release.remove(account_id)) {

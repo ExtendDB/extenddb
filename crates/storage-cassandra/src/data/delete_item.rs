@@ -62,47 +62,6 @@ pub(crate) async fn ttl_claim_backoff(attempt: u32) {
     sleep_below(ttl_claim_window_ms(attempt)).await;
 }
 
-/// The claim of a put or update, from the moment its batch answers until its
-/// release answers ([`CassandraEngine::hold_ttl_claim`]).
-pub(crate) struct HeldTtlClaim<'a> {
-    engine: &'a CassandraEngine,
-    key_info: &'a TableKeyInfo,
-    key: &'a Item,
-    claim: Option<uuid::Uuid>,
-}
-
-impl HeldTtlClaim<'_> {
-    /// Release the claim through Paxos. A drop while the release is pending
-    /// releases it again, which does not apply once the first release did.
-    pub(crate) async fn release(mut self) {
-        if self.claim.is_some() {
-            crate::test_hooks::before_ttl_release(&self.key_info.account_id).await;
-        }
-        self.engine
-            .release_ttl_mutation_claim(self.key_info, self.key, self.claim)
-            .await;
-        self.claim = None;
-    }
-}
-
-impl Drop for HeldTtlClaim<'_> {
-    fn drop(&mut self) {
-        // Drop cannot await. With no runtime to spawn the release on, the
-        // claim expires.
-        let (Some(claim), Ok(runtime)) = (self.claim.take(), tokio::runtime::Handle::try_current())
-        else {
-            return;
-        };
-        let (engine, key_info, key) =
-            (self.engine.clone(), self.key_info.clone(), self.key.clone());
-        runtime.spawn(async move {
-            engine
-                .release_ttl_mutation_claim(&key_info, &key, Some(claim))
-                .await;
-        });
-    }
-}
-
 /// The error a single-item write reports when another owner holds the base row.
 ///
 /// On a TTL-enabled table `prepared_txn_id` is ambiguous: it may be a two-phase
@@ -210,18 +169,26 @@ impl ClaimedRowTimes {
     }
 }
 
-/// The base-row claim of a claimed delete, from the moment the claim answers
-/// until the delete releases it. A request that is dropped in between, as
-/// when its client gives up, releases a claim it took itself in a task of its
-/// own, so the claim does not hold the key until it expires (#1632). A drop
-/// leaves a claim that the caller passed in to the caller.
-struct HeldClaim {
-    engine: CassandraEngine,
-    key_info: TableKeyInfo,
-    key: Item,
-    claim: Option<uuid::Uuid>,
+/// The base-row claim of a claimed write, until the write releases it. A
+/// request that is dropped while the guard holds the claim, as when its
+/// client gives up, releases a claim it took itself in a task of its own, so
+/// the claim does not hold the key until it expires (#1632). A drop leaves a
+/// claim that the caller passed in to the caller.
+///
+/// A delete makes the guard when its claim answers, and runs its batch in the
+/// task of [`Self::commit`]. A put or update runs its batch on the request, so
+/// it makes the guard only after the batch answers. A request dropped while
+/// its batch is in flight may have sent the batch already, and a release that
+/// reached Cassandra before it would let the next writer claim the image that
+/// the batch replaces. That request keeps the claim until the claim expires.
+pub(crate) struct HeldClaim {
+    pub(crate) engine: CassandraEngine,
+    pub(crate) key_info: TableKeyInfo,
+    /// The key attributes of the item.
+    pub(crate) key: Item,
+    pub(crate) claim: Option<uuid::Uuid>,
     /// This request took the claim, so a drop releases it.
-    taken_here: bool,
+    pub(crate) taken_here: bool,
 }
 
 impl HeldClaim {
@@ -229,7 +196,10 @@ impl HeldClaim {
     /// answers, so a drop during the release releases it again, which does
     /// not apply once the first release did. A drop after this releases
     /// nothing.
-    async fn release(&mut self) {
+    pub(crate) async fn release(&mut self) {
+        if self.claim.is_some() {
+            crate::test_hooks::before_ttl_release(&self.key_info.account_id).await;
+        }
         self.engine
             .release_ttl_mutation_claim(&self.key_info, &self.key, self.claim)
             .await;
@@ -387,29 +357,6 @@ impl CassandraEngine {
                 table = %key_info.table_name,
                 "TTL claim release failed; the key is unwritable for up to {TTL_REQUEST_CLAIM_SECONDS}s: {error}"
             );
-        }
-    }
-
-    /// Hold the claim a put or update took on `key` from the moment its batch
-    /// answers until [`HeldTtlClaim::release`] answers. A request dropped at
-    /// the release, as when its client gives up, releases the claim in a task
-    /// of its own, so the claim does not hold the key until it expires. Make
-    /// the guard only after the batch answers. A
-    /// request dropped while its batch is in flight may have sent the batch
-    /// already, and a release that reached Cassandra before it would let the
-    /// next writer claim the image that the batch replaces. That request
-    /// keeps the claim until the claim expires.
-    pub(crate) fn hold_ttl_claim<'a>(
-        &'a self,
-        key_info: &'a TableKeyInfo,
-        key: &'a Item,
-        claim: Option<uuid::Uuid>,
-    ) -> HeldTtlClaim<'a> {
-        HeldTtlClaim {
-            engine: self,
-            key_info,
-            key,
-            claim,
         }
     }
     /// The transaction and TTL paths both need to drive a delete with an
