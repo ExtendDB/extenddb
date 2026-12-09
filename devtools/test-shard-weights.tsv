@@ -172,7 +172,7 @@ cli	tests/test_cli_container_readiness.py	22	-	-	-
 cli	tests/test_cli_lifecycle.py	23	-	-	-
 cli	tests/test_cli_migrate_concurrency.py	2	-	-	-
 cli	tests/test_cli_vector_catalog_migration.py	8	-	-	-
-cli	tests/test_gsi_async_queue.py	52	-	-	-
+cli	tests/test_gsi_async_queue.py	58	-	-	-
 rust-integration	authorization	2	2	1	-
 rust-integration	backup_arn_scoping	5	4	4	-
 rust-integration	backup_restore	10	10	11	-
