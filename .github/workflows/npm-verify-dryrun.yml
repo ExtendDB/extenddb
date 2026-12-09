@@ -1,0 +1,73 @@
+# Pre-merge proof of the npm verify legs. npm-build-dryrun.yml proves the
+# build matrix on every pull request that touches the release path; nothing
+# proved the five verify legs before a release ran them. This workflow runs
+# npm-verify-matrix.yml, on a pull request that changes it or its caller,
+# against the release the registry serves as `latest`: the legs install that
+# release and run its launcher suite, so the run tests the pull request's
+# verify legs on all five runners against the released launcher. A launcher
+# change in the pull request is not part of it. The gate and the promote
+# steps of npm-publish.yml stay inline `run:` blocks; the promote probe needs
+# the OIDC identity that only the `npm` environment on main can mint.
+name: npm verify dry run
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/npm-publish.yml'
+      - '.github/workflows/npm-verify-matrix.yml'
+      - '.github/workflows/npm-verify-dryrun.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-verify-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  released:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+      platforms: ${{ steps.meta.outputs.platforms }}
+    steps:
+      - name: Check out with full history (tag resolution and the ancestry check need it)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The release the registry serves as latest
+        id: meta
+        run: |
+          set -euo pipefail
+          LAUNCHER=$(curl -fsSL "https://registry.npmjs.org/@extenddb%2fdev")
+          VERSION=$(jq -r '.["dist-tags"].latest' <<<"$LAUNCHER")
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::@extenddb/dev latest is '${VERSION}', not a release version"; exit 1; }
+          # As in the promote gate, the launcher document at this version
+          # names the platform packages of the release.
+          PLATFORMS=$(jq -r --arg v "$VERSION" '.versions[$v].optionalDependencies | keys[] | ltrimstr("@extenddb/")' <<<"$LAUNCHER" | tr '\n' ' ')
+          git fetch --no-tags origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}" \
+            || { echo "::error::tag v${VERSION} does not exist on origin"; exit 1; }
+          SHA=$(git rev-list -n 1 "refs/tags/v${VERSION}")
+          # The verify legs check this commit out; it must be on main (see the
+          # CodeQL note at the top of npm-verify-matrix.yml).
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$SHA" origin/main \
+            || { echo "::error::v${VERSION} (${SHA}) is not contained in origin/main"; exit 1; }
+          {
+            echo "version=$VERSION"
+            echo "sha=$SHA"
+            echo "platforms=${PLATFORMS% }"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: released
+    uses: ./.github/workflows/npm-verify-matrix.yml
+    with:
+      version: ${{ needs.released.outputs.version }}
+      sha: ${{ needs.released.outputs.sha }}
+      platforms: ${{ needs.released.outputs.platforms }}

@@ -413,12 +413,12 @@ impl CassandraEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<(&str, &str, &str)>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         // T4.1: Request parsing and ledger creation
 
         // Validate: all operations in same account (same keyspace)
         if ops.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let first_account = transact_write_op_account_id(&ops[0]);
@@ -557,8 +557,35 @@ impl CassandraEngine {
                     started_at,
                 )
                 .await?;
+                // The write has committed: mark the token first, so a send of
+                // the same request answers as a replay even if an image below
+                // fails to parse.
                 self.mark_token_committed(idempotency).await;
-                Ok(())
+                // The (old, new) image of each member: PREPARE's read for the
+                // old one, the request's item (Put) or the computed post-image
+                // (Update) for the new one.
+                ops.iter()
+                    .zip(&computed_items)
+                    .map(|(op, (post, pre))| {
+                        let parse = |json: &Option<String>| {
+                            json.as_deref()
+                                .map(serde_json::from_str::<Item>)
+                                .transpose()
+                                .map_err(|e| StorageError::Internal(e.to_string()))
+                        };
+                        let new = match op {
+                            TransactWriteOp::Put { item, .. } => Some((*item).clone()),
+                            TransactWriteOp::Update { .. } => parse(post)?,
+                            TransactWriteOp::Delete { .. }
+                            | TransactWriteOp::ConditionCheck { .. } => None,
+                        };
+                        let old = match op {
+                            TransactWriteOp::ConditionCheck { .. } => None,
+                            _ => parse(pre)?,
+                        };
+                        Ok((old, new))
+                    })
+                    .collect()
             }
             Err(reasons) => {
                 // T4.4: ROLLBACK phase

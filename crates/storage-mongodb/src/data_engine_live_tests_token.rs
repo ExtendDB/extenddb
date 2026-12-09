@@ -120,7 +120,7 @@ async fn live_a_cancellation_keeps_the_token_used_from_its_last_cancellation() {
         token: &token,
         fingerprint,
     };
-    let cancelled = |result: &Result<(), StorageError>| {
+    let cancelled = |result: &Result<_, StorageError>| {
         matches!(result, Err(StorageError::TransactionCanceled(r))
             if r.len() == 1 && r[0].code == "ConditionalCheckFailed")
     };

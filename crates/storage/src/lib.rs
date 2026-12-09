@@ -13,6 +13,9 @@ pub mod backup_catalog;
 pub mod backup_definition;
 pub mod bootstrapper;
 pub mod config;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod config_secret_support;
 pub mod diagnostics;
 pub mod diagnostics_store;
 pub mod error;
@@ -72,9 +75,9 @@ pub use restore_engine::{BulkLoadFile, Finished, RestoreEngine};
 pub use snapshot::{SnapshotEngine, SnapshotInfo, TableSnapshot};
 
 pub use transact::{
-    IdempotencyKey, StoredToken, TransactGetOp, TransactWriteOp, cancelled_token_fingerprint,
-    transact_first_empty_literal, transact_key_check_pass, transact_op_empty_literal_checks,
-    transact_op_key_checks,
+    IdempotencyKey, StoredToken, TransactGetOp, TransactWriteImages, TransactWriteOp,
+    cancelled_token_fingerprint, transact_first_empty_literal, transact_key_check_pass,
+    transact_op_empty_literal_checks, transact_op_key_checks,
 };
 pub use vector_filter::VectorItemFilter;
 
@@ -515,11 +518,14 @@ pub trait DataEngine: Send + Sync {
     /// Returns [`StorageError::Internal`] on any other transaction or query failure.
     /// Returns [`StorageError::IdempotentReplay`] if the token matches a previous request.
     /// Returns [`StorageError::IdempotentMismatch`] if the token exists with different ops.
+    ///
+    /// On success returns the `(old, new)` images of each member, in request
+    /// order, for the engine to rate index writes from.
     fn transact_write_items(
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>>;
+    ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>>;
 
     /// Delete idempotency tokens older than the given age in seconds.
     fn cleanup_expired_idempotency_tokens(
@@ -943,8 +949,8 @@ mod vector_opt_out_tests {
             &self,
             _ops: &[TransactWriteOp<'_>],
             _idempotency: Option<IdempotencyKey<'_>>,
-        ) -> BoxFuture<'_, Result<(), StorageError>> {
-            Box::pin(async { Ok(()) })
+        ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn cleanup_expired_idempotency_tokens(
             &self,

@@ -1250,7 +1250,7 @@ async fn a_cancelled_token_is_used_for_ten_minutes_from_its_last_cancellation() 
         return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
         stream: None,
     }];
-    let cancelled = |result: Result<(), StorageError>| {
+    let cancelled = |result: Result<_, StorageError>| {
         matches!(&result, Err(StorageError::TransactionCanceled(r))
             if r.len() == 1 && r[0].code == "ConditionalCheckFailed")
     };
@@ -1356,7 +1356,10 @@ async fn send_twice_at_once(
     let barrier = &tokio::sync::Barrier::new(2);
     let send = move |key| async move {
         barrier.wait().await;
-        engine.transact_write_items(ops, Some(key)).await
+        engine
+            .transact_write_items(ops, Some(key))
+            .await
+            .map(|_| ())
     };
     let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(send(keys[0]), send(keys[1]))

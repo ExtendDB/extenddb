@@ -43,6 +43,7 @@ async fn put_with_token(
             }),
         )
         .await
+        .map(|_| ())
 }
 
 /// A token beside a key fault, as the service keeps it (measured
@@ -263,7 +264,9 @@ async fn table_with_a_failing_put(
     table
 }
 
-fn condition_failed(result: &Result<(), extenddb_storage::error::StorageError>) -> bool {
+fn condition_failed(
+    result: &Result<extenddb_storage::TransactWriteImages, extenddb_storage::error::StorageError>,
+) -> bool {
     matches!(result, Err(extenddb_storage::error::StorageError::TransactionCanceled(r))
         if r.len() == 1 && r[0].code == "ConditionalCheckFailed")
 }

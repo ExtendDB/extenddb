@@ -36,7 +36,7 @@ use extenddb_core::partiql::params::{
     check_parameter_types, check_parameter_values, modelled_value,
 };
 use extenddb_core::partiql::parser::{MAX_STATEMENT_LENGTH, parse_for_execute_statement};
-use extenddb_core::partiql::values::{check_condition_values, check_written_values};
+use extenddb_core::partiql::values::{check_condition_values_in, check_written_values};
 use extenddb_core::partiql::{Statement, table_name_refusal};
 use extenddb_core::types::AttributeValue;
 
@@ -59,7 +59,7 @@ mod returning;
 mod select;
 mod snapshot;
 #[cfg(test)]
-mod test_context;
+pub(crate) mod test_context;
 mod transaction;
 mod write;
 
@@ -369,7 +369,7 @@ pub(crate) fn check_statement(
     {
         return Err(message.clone());
     }
-    check_condition_values(stmt)?;
+    check_condition_values_in(stmt, source)?;
     check_ordering_operands(stmt, params)?;
     check_written_values(stmt, source)?;
     match stmt {

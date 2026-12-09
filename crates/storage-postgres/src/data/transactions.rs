@@ -13,8 +13,9 @@ use extenddb_core::types::{
 use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
-    IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteOp, transact_first_empty_literal,
-    transact_key_check_pass, transact_op_empty_literal_checks, transact_op_key_checks,
+    IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteImages, TransactWriteOp,
+    transact_first_empty_literal, transact_key_check_pass, transact_op_empty_literal_checks,
+    transact_op_key_checks,
 };
 
 use super::index::{
@@ -98,7 +99,7 @@ impl PostgresEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<TransactWriteImages, StorageError> {
         // Pre-fetch indexes for each unique table involved in the transaction.
         //
         // Vector indexes are read here too, once per table rather than once per op,
@@ -473,7 +474,7 @@ impl PostgresEngine {
             q.notify_workers();
         }
 
-        Ok(())
+        Ok(op_items)
     }
 
     /// Implementation of `DataEngine::cleanup_expired_idempotency_tokens`.

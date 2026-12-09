@@ -14,8 +14,9 @@ use extenddb_core::types::{CancellationReason, Item, ReturnValuesOnConditionChec
 use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
-    IdempotencyKey, TransactGetOp, TransactWriteOp, transact_first_empty_literal,
-    transact_key_check_pass, transact_op_empty_literal_checks, transact_op_key_checks,
+    IdempotencyKey, TransactGetOp, TransactWriteImages, TransactWriteOp,
+    transact_first_empty_literal, transact_key_check_pass, transact_op_empty_literal_checks,
+    transact_op_key_checks,
 };
 
 use super::index::{
@@ -72,7 +73,7 @@ impl SqliteEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<TransactWriteImages, StorageError> {
         // Read the propagation delay BEFORE taking the write lock. It is a
         // runtime setting, not an invariant of this write, so it does not need
         // to be read under the lock, and the lock serialises every write in the
@@ -255,7 +256,7 @@ impl SqliteEngine {
         if needs_notify {
             self.gsi_notify.notify_waiters();
         }
-        Ok(())
+        Ok(op_items)
     }
 
     pub(crate) async fn cleanup_expired_idempotency_tokens_impl(
