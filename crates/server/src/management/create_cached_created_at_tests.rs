@@ -284,3 +284,52 @@ async fn management_create_role_gives_the_role_its_own_creation_time() {
         "the cache serves a creation time that is not the new role's own"
     );
 }
+
+/// A create that fails leaves the cached creation time alone.
+///
+/// The user exists and the cache holds its creation time. A second create of
+/// the same name fails. The user is then removed from the catalog behind the
+/// cache's back, so the cache is the only place that still has the time. It
+/// must still serve it. If the failed create had dropped the entry, the cache
+/// would read the catalog and find nothing.
+#[tokio::test]
+async fn management_failed_create_user_leaves_the_cache_alone() {
+    let f = Fixture::new().await;
+    let state = f.management_state().await;
+    let create = || {
+        iam_user::create_user(
+            State(state.clone()),
+            Fixture::admin_headers(),
+            ConnectInfo(peer("127.0.0.1")),
+            Path(ACCOUNT.to_owned()),
+            axum::Json(serde_json::from_value(json!({"user_name": "frank"})).expect("request")),
+        )
+    };
+    assert_eq!(create().await.status(), StatusCode::CREATED);
+    let cached = f
+        .authz
+        .fetch_user_created_at(ACCOUNT, "frank")
+        .await
+        .expect("read the creation time")
+        .expect("the cache holds the new user");
+
+    assert_ne!(
+        create().await.status(),
+        StatusCode::CREATED,
+        "the name is taken, so the second create must fail"
+    );
+    ManagementStore::delete_user(&*f.catalog, ACCOUNT, "frank")
+        .await
+        .expect("remove the user behind the cache");
+
+    let served = f
+        .authz
+        .fetch_user_created_at(ACCOUNT, "frank")
+        .await
+        .expect("read the creation time");
+    assert_eq!(
+        served.as_deref().map(String::as_str),
+        Some(cached.as_str()),
+        "a failed create dropped the cached creation time"
+    );
+}
