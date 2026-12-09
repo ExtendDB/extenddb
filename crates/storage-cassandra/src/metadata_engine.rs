@@ -840,7 +840,7 @@ impl CassandraEngine {
         require_ready: bool,
     ) -> Result<Vec<(String, String)>, StorageError> {
         let query = format!(
-            "SELECT table_name, table_status, ttl_attribute, ttl_index_ready \
+            "SELECT table_name, table_id, table_status, ttl_attribute, ttl_index_ready \
              FROM {}.tables WHERE account_id = ?",
             self.catalog_keyspace()
         );
@@ -853,6 +853,12 @@ impl CassandraEngine {
         .await?;
         let mut tables = Vec::new();
         for row in rows {
+            // A row with no `table_id` is no table: `drop_ttl_index` wrote it
+            // for a deleted table before the fix for #912.
+            let table_id: Option<String> = row.get_by_name("table_id").ok().flatten();
+            if table_id.is_none() {
+                continue;
+            }
             let status: String =
                 crate::cassandra_util::get_column(&row, "table_status", "ttl_tables_for_account")?;
             let attribute: Option<String> = row.get_by_name("ttl_attribute").ok().flatten();

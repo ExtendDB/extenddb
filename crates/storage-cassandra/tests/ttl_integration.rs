@@ -3822,3 +3822,116 @@ async fn a_ttl_disable_after_a_delete_table_writes_no_catalog_row() {
         listed.table_names
     );
 }
+
+/// The `table_id` of each catalog row of `table_name`, `None` for a row with
+/// no `table_id`.
+async fn catalog_table_ids(
+    engine: &extenddb_storage_cassandra::CassandraEngine,
+    account_id: &str,
+    table_name: &str,
+) -> Vec<Option<String>> {
+    use cdrs_tokio::types::IntoRustByName;
+    engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "SELECT table_id FROM {}.tables WHERE account_id = ? AND table_name = ?",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, table_name),
+        )
+        .await
+        .unwrap()
+        .response_body()
+        .unwrap()
+        .into_rows()
+        .unwrap_or_default()
+        .iter()
+        .map(|row| row.get_by_name("table_id").ok().flatten())
+        .collect()
+}
+
+/// Remove the catalog row of `table_name`. A test calls it before its asserts,
+/// so that a failure leaves no row for the tests after it to read.
+async fn remove_catalog_row(
+    engine: &extenddb_storage_cassandra::CassandraEngine,
+    account_id: &str,
+    table_name: &str,
+) {
+    engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "DELETE FROM {}.tables WHERE account_id = ? AND table_name = ? IF EXISTS",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, table_name),
+        )
+        .await
+        .unwrap();
+}
+
+/// A catalog row with no `table_id`, which `drop_ttl_index` wrote for a deleted
+/// table before the fix for #912, stays after an upgrade. The TTL listing skips
+/// it, so the sweep still removes the expired items of the other tables.
+/// DeleteTable of the name removes it and answers that the table does not
+/// exist, and the name can then be created again.
+#[tokio::test]
+async fn a_catalog_row_with_no_table_id_stops_no_sweep_and_delete_table_removes_it() {
+    use extenddb_core::metrics::MetricsCollector;
+    use extenddb_core::types::{AttributeValue, DeleteTableInput, Item};
+    use extenddb_storage::error::StorageError;
+    use extenddb_storage::{DataEngine, TableEngine};
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let (table, _) = ttl_table_with_expired_item(&engine, "TtlBesideLeftoverRow", 10).await;
+    let account_id = table.key_info.account_id.as_str();
+    let leftover = "TtlLeftoverRow";
+    // The statement of `drop_ttl_index` before the fix. Its condition holds on
+    // a missing row, so it writes a row with no `table_id`.
+    engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "UPDATE {}.tables SET ttl_index_ready = false \
+                 WHERE account_id = ? AND table_name = ? IF ttl_attribute = null",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, leftover),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog_table_ids(&engine, account_id, leftover).await,
+        vec![None]
+    );
+
+    extenddb_storage_cassandra::ttl_worker::sweep_once(&engine, &MetricsCollector::new()).await;
+    let key = Item::from([("id".to_owned(), AttributeValue::S("drain".to_owned()))]);
+    let swept = engine
+        .get_item(&table.key_info, &key)
+        .await
+        .unwrap()
+        .is_none();
+    let deleted = engine
+        .delete_table(
+            account_id,
+            DeleteTableInput {
+                table_name: leftover.to_owned(),
+            },
+        )
+        .await
+        .map(|description| description.table_name);
+    let left = catalog_table_ids(&engine, account_id, leftover).await;
+    remove_catalog_row(&engine, account_id, leftover).await;
+    assert!(
+        swept && matches!(deleted, Err(StorageError::TableNotFound(_))) && left.is_empty(),
+        "expired item of the other table swept: {swept}, DeleteTable: {deleted:?}, \
+         catalog rows left: {left:?}"
+    );
+    // CreateTable of the name works.
+    crate::helpers::TestTable::with_account(&engine, account_id, leftover, false).await;
+}
