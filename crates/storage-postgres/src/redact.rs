@@ -13,15 +13,16 @@
 //! - The user information ends at the last `@` before the first `/`, `?` or
 //!   `#` after `//` (or `\` for a special scheme such as `http`), as the
 //!   `url` crate reads it, and the password runs from its first `:` to that
-//!   `@`. When no `@` stands there but that part holds a `:` outside an IPv6
-//!   literal and an `@` follows, the password may hold a raw `/`, `?` or `#`,
-//!   which the `url` crate reads as the path or the query, so everything from
-//!   that `:` to the last `@` is hidden.
+//!   `@`. When no `@` stands there, a `:` in that part outside an IPv6
+//!   literal, or the last `:` before the first `@`, may start a password
+//!   that holds a raw `/`, `?` or `#`, which the `url` crate reads as the
+//!   path or the query, so everything from the earlier of the two to the
+//!   last `@` is hidden.
 //! - A `password` or `sslpassword` query parameter is hidden from its `=` to
 //!   the end of the string, since an unencoded value may hold `&`.
 //! - A string that is not a `scheme://` URL is not shown at all: nothing
-//!   tells which part of it is secret. sqlx refuses it, libpq's `key=value`
-//!   form included, or reads no password from it.
+//!   tells which part of it is secret. sqlx refuses most such strings,
+//!   libpq's `key=value` form included.
 
 /// What replaces a hidden password, and a string that cannot be read.
 pub(crate) const HIDDEN: &str = "***";
@@ -105,14 +106,20 @@ fn redact_url(s: &str, scheme_end: usize, special: bool) -> String {
     }
     // No user information in the authority. A `:` there, outside an IPv6
     // literal, followed by a later `@` may start a password that holds a raw
-    // `/`, `?` or `#`.
+    // `/`, `?` or `#`. So may the last `:` before the first `@`, wherever it
+    // stands (`postgresql:///u:SEC@h/d`); the earlier of the two is taken.
     let literal_end = match authority.strip_prefix('[') {
         Some(inner) => inner.find(']').map_or(0, |end| end + 2),
         None => 0,
     };
-    let colon = authority[literal_end..]
+    let authority_colon = authority[literal_end..]
         .find(':')
         .map(|colon| literal_end + colon);
+    let before_first_at = rest.find('@').and_then(|at| rest[..at].rfind(':'));
+    let colon = match (authority_colon, before_first_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let (Some(at), Some(colon)) = (rest.rfind('@'), colon) else {
         out.push_str(&hide_from_secret_key(rest));
         return out;
@@ -392,6 +399,23 @@ mod tests {
     }
 
     #[test]
+    fn a_password_the_url_crate_reads_as_the_path_stays_hidden() {
+        // The `url` crate reads `user:password@` after a third `/`, or after
+        // the host, as the path, but the text is hidden all the same.
+        for (input, shown) in [
+            (
+                "postgresql:///extenddb:SNTL7731Xq@127.0.0.1:18690/extenddb_catalog",
+                "postgresql:///extenddb:***@127.0.0.1:18690/extenddb_catalog",
+            ),
+            ("postgresql://h/u:Z1Q@x", "postgresql://h/u:***@x"),
+            ("pg://u?:Z1Q@h", "pg://u?:***@h"),
+            ("postgresql:///u:Z1Q@h/d", "postgresql:///u:***@h/d"),
+        ] {
+            assert_eq!(redact(input), shown, "{input:?}");
+        }
+    }
+
+    #[test]
     fn a_url_of_any_scheme_is_redacted() {
         assert_eq!(
             redact("pg://postgres:devpass@127.0.0.1:18693/postgres"),
@@ -405,6 +429,8 @@ mod tests {
         // A special scheme ends the authority at `\` as well.
         assert_eq!(redact("http://u:SEC@h\\x@y/d"), "http://u:***@h\\x@y/d");
         assert_eq!(redact("pg://u:SEC@h\\x@y/d"), "pg://u:***@y/d");
+        // The special scheme is found in any case.
+        assert_eq!(redact("HTTP://u:SEC@h\\x@y/d"), "HTTP://u:***@h\\x@y/d");
     }
 
     #[test]

@@ -244,9 +244,10 @@ fn server(options: &PgConnectOptions) -> (String, u16, Option<String>, String) {
 /// `@`, `/`, `?` or `#`, with query values that hold them. sqlx reads the
 /// shown string as the same host, port, database and user name as the
 /// original, and no marker of the password is shown. The one exception is a
-/// URL with no user information whose authority holds a `:` (a port) and
-/// whose query holds an `@`: the `:` may start a password with a raw `/`, so
-/// everything from it to the last `@` is hidden. Those are counted apart.
+/// URL with no user information and a `:` (a port, an IPv6 literal or a query
+/// value) before an `@` in its query: the `:` may start a password with a raw
+/// `/`, so everything from it to the last `@` is hidden. Those are counted
+/// apart.
 #[test]
 fn the_shown_url_names_the_server_sqlx_reads() {
     const USERS: [&str; 3] = ["u", "edb", "my%40user"];
@@ -256,7 +257,7 @@ fn the_shown_url_names_the_server_sqlx_reads() {
     const KEYS: [&str; 4] = ["application_name", "options", "host_label", "sslmode"];
     const VALUE: [&str; 9] = ["M", "a", "@", ":", "/", "?", "%40", "node1", "+"];
     let mut next = generator();
-    let (mut compared, mut port_and_at, mut leaks, mut wrong) = (0, 0, Vec::new(), Vec::new());
+    let (mut compared, mut colon_and_at, mut leaks, mut wrong) = (0, 0, Vec::new(), Vec::new());
     for _ in 0..100_000 {
         let mut pieces: Vec<&str> = vec![SCHEMES[next(SCHEMES.len())]];
         let userinfo = next(3) > 0;
@@ -294,9 +295,12 @@ fn the_shown_url_names_the_server_sqlx_reads() {
         {
             leaks.push(format!("{s:?} -> {shown:?}"));
         }
-        let query_at = s.find('?').is_some_and(|q| s[q..].contains('@'));
-        if !userinfo && port && query_at {
-            port_and_at += 1;
+        let after_scheme = s.find("://").map_or(0, |i| i + 3);
+        let colon_before_at = s[after_scheme..]
+            .find('@')
+            .is_some_and(|at| s[after_scheme..after_scheme + at].contains(':'));
+        if !userinfo && colon_before_at {
+            colon_and_at += 1;
             continue;
         }
         compared += 1;
@@ -305,7 +309,9 @@ fn the_shown_url_names_the_server_sqlx_reads() {
             wrong.push(format!("{s:?} -> {shown:?}: {read:?}"));
         }
     }
-    println!("{compared} URLs compared, {port_and_at} with a port and an `@` only in the query");
+    println!(
+        "{compared} URLs compared, {colon_and_at} with no user information and a `:` before an `@`"
+    );
     assert!(compared > 50_000, "only {compared} URLs compared");
     assert!(
         leaks.is_empty(),

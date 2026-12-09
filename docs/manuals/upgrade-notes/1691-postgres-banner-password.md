@@ -4,10 +4,10 @@
 
 The string is now shown as the PostgreSQL driver reads it: without its tabs, line feeds and carriage returns, and without the C0 controls and spaces at either end. A string of the form `scheme://...`, of any scheme, is read as a URL:
 
-- The user information ends at the last `@` before the first `/`, `?` or `#` after `//`, and the password, from the first `:` of the user information to that `@`, is shown as `***`, whatever characters it holds. When no `@` stands before the first `/`, `?` or `#`, but a `:` does and an `@` follows, everything from that `:` to the last `@` is shown as `***`, since a password may hold a raw `/`, `?` or `#`; the host can be hidden with it.
+- The user information ends at the last `@` before the first `/`, `?` or `#` after `//` (or `\` for a special scheme such as `http`), and the password, from the first `:` of the user information to that `@`, is shown as `***`, whatever characters it holds. When no `@` stands before the first `/`, `?` or `#`, a `:` there outside an IPv6 literal, or the last `:` before the first `@`, may start a password that holds a raw `/`, `?` or `#`, so everything from the earlier of the two to the last `@` is shown as `***`; the host can be hidden with it.
 - A `password` or `sslpassword` query parameter (any case, percent-encoded or not) is shown as `***` together with the rest of the string, since an unencoded value may hold `&`.
 
-Any other string, the libpq `key=value` form (`host=... password=...`) included, is shown as `***`. The driver refuses such a string or reads no password from it.
+Any other string, the libpq `key=value` form (`host=... password=...`) included, is shown as `***`. The driver refuses most such strings.
 
 The driver's `ignoring unrecognized connect parameter` warning, which follows the `storage:` line, still prints the key and value of each query parameter the driver does not read, an `sslpassword` value among them.
 
