@@ -18,7 +18,6 @@
 
 use std::time::{Duration, Instant};
 
-use extenddb_core::error::{ErrorMessageKey, error_message};
 use extenddb_core::types::{DeleteTableInput, TableDescription, TableStatus};
 use extenddb_storage::error::StorageError;
 
@@ -64,19 +63,16 @@ impl PostgresEngine {
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-
         if row.table_status == "DELETING" {
             // Already being removed (a deferred drop the control plane
             // retries, or a delay of a second or more): nothing to change.
-            // The rollback releases the row lock. The service's refusal and
-            // message (measured 2026-11-30).
+            // The service answers a DeleteTable of a table that is already
+            // being deleted as a table still in use (measured 2026-10-25,
+            // 2026-10-30 and 2026-11-30). The rollback releases the row lock.
             tx.rollback()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
-            return Err(StorageError::IndexesInUse(error_message(
-                ErrorMessageKey::TableBeingDeleted,
-                &[&row.table_name],
-            )));
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
 
         // Fetch indexes for the response description.
@@ -89,6 +85,25 @@ impl PostgresEngine {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
+
+        // A GSI whose backfill is still running: the service refuses to delete
+        // the table until the index is ACTIVE (measured 2026-10-30, twice on a
+        // table whose index stayed CREATING for 15 minutes, both answers
+        // ResourceInUseException with this text). The row lock above orders
+        // this check against UpdateTable's insert of a CREATING row, which
+        // locks the same table row.
+        //
+        // It comes before the deletion-protection check: on a protected table
+        // with an index being created, the service answers this text, not the
+        // protection ValidationException (measured 2026-10-30, twice before
+        // and twice after `Backfilling` turned true).
+        if index_rows.iter().any(|idx| idx.index_status == "CREATING") {
+            return Err(StorageError::IndexesInUse(
+                "Attempt to change a resource which is still in use: Cannot delete table \
+                 while indexes are being created, updated, or deleted."
+                    .to_owned(),
+            ));
+        }
 
         // REQ: DeletionProtectionEnabled check — real DynamoDB returns ValidationException
         if row.deletion_protection_enabled {
@@ -187,12 +202,13 @@ impl PostgresEngine {
         let data_table_in_use = if delay_secs < 1.0 {
             let relations =
                 crate::data::table_storage_relations(&row.table_id, &index_ids, &vector_index_ids);
-            if self.shared_data_pool {
-                crate::data::storage_in_use(&mut *tx, relations, LockHolders::Readers).await
+            let readers = if self.shared_data_pool {
+                crate::data::storage_holders(&mut *tx, relations, LockHolders::Readers).await
             } else {
-                crate::data::storage_in_use(&self.data_pool, relations, LockHolders::Readers).await
+                crate::data::storage_holders(&self.data_pool, relations, LockHolders::Readers).await
             }
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            !readers.is_empty()
         } else {
             false
         };

@@ -75,7 +75,7 @@ pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
     // after the locked key store is set up, as `verify` reads it (RFC-0000
     // sections 7 and 12). Without `key_file`, the catalog key, which opens no
     // such row.
-    let key_source = crate::util::status_key_source(&app_config)?;
+    let key_source = crate::util::status_key_source(&app_config, true)?;
 
     // The backend's own view of its data relations. It connects to the data
     // database the catalog names, and refuses a catalog that names none, as

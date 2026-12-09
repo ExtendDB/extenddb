@@ -61,9 +61,9 @@ pub async fn create_user(
     }
 
     // Validation stays in the server layer.
-    if !super::is_valid_iam_name(&body.user_name) {
+    if !super::is_valid_path_name(&body.user_name) {
         return op_err_to_response(OpError::Validation(
-            "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at".to_owned(),
+            "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..".to_owned(),
         ));
     }
 

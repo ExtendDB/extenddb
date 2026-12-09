@@ -3,8 +3,9 @@
 
 //! The catalog migrations against a live node: migration 1's definitions,
 //! the status of keyspaces that are not catalogs, the ledger, the migration
-//! lock's lease, the serving registration and CreateAccount's account
-//! migrations. Each test uses keyspaces of its own prefix and drops them.
+//! lock's lease, the serving registration, CreateAccount's account
+//! migrations and the startup policy `serve` runs before it opens the
+//! catalog. Each test uses keyspaces of its own prefix and drops them.
 //! Skipped without a node unless `EXTENDDB_TEST_CASSANDRA=required`.
 //!
 //! With `EXTENDDB_BLESS_EXPECTED=1`,
@@ -17,6 +18,8 @@ mod helpers;
 #[path = "migrations/lock.rs"]
 mod lock;
 mod migrations_support;
+#[path = "migrations/startup.rs"]
+mod startup;
 
 use std::sync::Arc;
 
@@ -1008,6 +1011,7 @@ async fn a_create_account_stopped_before_its_row_leaves_a_current_catalog_a_retr
         backup: "back up the keyspaces",
         config: None,
         assignment: None,
+        serving: false,
     };
     let message = status_message(&status, &advice);
     assert!(
@@ -1867,7 +1871,7 @@ async fn destroy_drops_only_the_keyspaces_of_the_deployment() {
     let (prefix, _drops) = new_prefix("destroy");
     let own = [
         format!("{prefix}_catalog"),
-        format!("{prefix}_account_346032218963"),
+        format!("{prefix}_account_111122223333"),
     ];
     // Another deployment (prefix `<prefix>_test`), and keyspaces that the
     // deployment's `init` never creates.
@@ -1960,7 +1964,7 @@ async fn an_upper_case_prefix_names_the_lower_case_keyspaces() {
     assert_ne!(upper, prefix, "the test needs a prefix with letters");
     let own = [
         format!("{prefix}_catalog"),
-        format!("{prefix}_account_346032218963"),
+        format!("{prefix}_account_111122223333"),
     ];
     let other = format!("{prefix}_reports");
     let _cleanup = helpers::DropKeyspacesOnDrop(
@@ -2044,7 +2048,7 @@ async fn the_workers_list_only_the_account_keyspaces_of_their_deployment() {
     }
     let session = session().await;
     let (prefix, _drops) = new_prefix("w");
-    let own = format!("{prefix}_account_346032218963");
+    let own = format!("{prefix}_account_111122223333");
     let not_own = [
         // The catalog of this deployment.
         format!("{prefix}_catalog"),
@@ -2094,7 +2098,7 @@ async fn destroy_is_applied_on_every_node_when_it_returns() {
     let (prefix, _drops) = new_prefix("onall");
     let own = [
         format!("{prefix}_catalog"),
-        format!("{prefix}_account_346032218963"),
+        format!("{prefix}_account_111122223333"),
     ];
     let other = format!("{prefix}_reports");
     let _cleanup = helpers::DropKeyspacesOnDrop(

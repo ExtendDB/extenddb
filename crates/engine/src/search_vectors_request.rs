@@ -23,14 +23,19 @@ pub(super) const MAX_TOP_K: i64 = 100;
 /// Maximum number of elements in a search vector.
 pub(super) const MAX_SEARCH_VECTOR_LENGTH: usize = 4096;
 /// `SearchVectors` request body.
+///
+/// The fields of the required members are declared in the order in which the
+/// service names the first missing one: `IndexName`, `SearchVector`,
+/// `TableName`, `TopK` (measured on 2026-12-07 in us-east-1). serde names the
+/// first missing field in declaration order, so the order here is the answer.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct SearchVectorsInput {
-    #[serde(rename = "TableName")]
-    pub(super) table_name: String,
     #[serde(rename = "IndexName")]
     pub(super) index_name: String,
     #[serde(rename = "SearchVector")]
     pub(super) search_vector: Vec<AttributeValue>,
+    #[serde(rename = "TableName")]
+    pub(super) table_name: String,
     #[serde(rename = "TopK")]
     pub(super) top_k: i64,
     #[serde(rename = "SearchConditionExpression")]
@@ -63,7 +68,7 @@ pub(super) async fn check(
     account_id: &str,
     limits: &LimitsConfig,
 ) -> Result<Checked, DynamoDbError> {
-    let input = SearchVectorsInput::deserialize(body).map_err(crate::deserialize_error)?;
+    let input = SearchVectorsInput::deserialize(body).map_err(read_error)?;
 
     crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
 
@@ -123,6 +128,29 @@ pub(super) async fn check(
         query_vector,
         parsed,
     })
+}
+
+/// The members that `SearchVectorsInput` requires, in the order it declares
+/// them. serde names the first one that is missing.
+const REQUIRED: [&str; 4] = ["IndexName", "SearchVector", "TableName", "TopK"];
+
+/// The error of a body that does not read as a [`SearchVectorsInput`].
+///
+/// The service answers a body that lacks one of the required members with a
+/// `ValidationException` that reads ``missing field `<member>` ``, followed by
+/// the position of the body's closing brace (measured on 2026-11-24 and
+/// 2026-12-05 in us-east-1). The body reaches this check parsed, so the
+/// position is not known here and the message ends at the member name. Every
+/// other read failure keeps [`crate::deserialize_error`]'s answer.
+fn read_error(e: serde_json::Error) -> DynamoDbError {
+    let msg = e.to_string();
+    if REQUIRED
+        .iter()
+        .any(|member| msg == format!("missing field `{member}`"))
+    {
+        return DynamoDbError::ValidationException(msg);
+    }
+    crate::deserialize_error(e)
 }
 
 /// Validate a `SearchVector` and convert it into `f32`.

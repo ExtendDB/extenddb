@@ -69,10 +69,10 @@ pub fn apply_index_projection(
 
 /// `Select=ALL_ATTRIBUTES` against a GSI whose projection is not `ALL`.
 ///
-/// A Query without an `ExclusiveStartKey` checks this early. With one, the
-/// start key checks come first (measured 2026-10-23: an outside start key on
-/// a KEYS_ONLY GSI with `Select=ALL_ATTRIBUTES` answers the start key
-/// sentence), so the handler calls this again after them.
+/// Query checks this after all of its key condition, Select, empty key
+/// value, `QueryFilter` key and start key checks: the service reports each
+/// of those first (measured 2026-10-23 for an outside start key, which
+/// answers the start key sentence, and 2026-11-12 for the others).
 ///
 /// # Errors
 ///
@@ -124,6 +124,38 @@ pub fn classify_vector_index_read(
             VectorIndexReadRefusal::Backfilling
         }
         _ => VectorIndexReadRefusal::NotFound,
+    }
+}
+
+/// The answer for a GSI or LSI name that `index_info_by_table_id` reported
+/// missing (`err`) on the table `key_info` describes.
+///
+/// The key info can come from the key-info cache, and the cache keeps an entry
+/// read while the table was `DELETING` after the control plane removes the
+/// table, since that removal does not reach the cache. The index rows go with
+/// the table, so a cached entry would turn a read on a table that is gone into
+/// `The table does not have the specified index` until the entry expires. The
+/// catalog is therefore asked for the table again. A table it no longer has is
+/// answered as a read on a missing table (`ResourceNotFoundException`) and its
+/// cache entry is dropped; a table it still has keeps `err`. The extra read
+/// runs only for an index name that does not resolve.
+pub async fn unresolved_index_error(
+    ctx: &OperationContext,
+    key_info: &TableKeyInfo,
+    err: extenddb_storage::error::StorageError,
+) -> DynamoDbError {
+    match ctx
+        .storage
+        .table_key_info(&ctx.account_id, &key_info.table_name)
+        .await
+    {
+        Err(gone @ extenddb_storage::error::StorageError::TableNotFound(_)) => {
+            ctx.auth_cache
+                .invalidate_table_key_info(&ctx.account_id, &key_info.table_name)
+                .await;
+            crate::create_table::storage_err_to_dynamo(gone)
+        }
+        _ => crate::create_table::storage_err_to_dynamo(err),
     }
 }
 

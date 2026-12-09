@@ -361,7 +361,7 @@ impl StreamEngine for CassandraEngine {
         account_id: &str,
         stream_arn: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         let account_id = account_id.to_string();
         let stream_arn = stream_arn.to_string();
         let shard_id = shard_id.to_string();

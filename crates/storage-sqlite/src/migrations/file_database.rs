@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use extenddb_storage::migrations::{
-    CatalogStatus, MigrationBackend, MigrationError, RunReport, Runner,
+    CatalogStatus, MigrationBackend, MigrationError, RunReport, Runner, nothing_to_apply,
 };
 
 use super::{MigrationLock, SqliteMigrations};
@@ -22,7 +22,12 @@ const MAX_LOCK_WAIT: Duration = Duration::from_secs(86_400);
 
 /// Take the lock `extenddb serve` holds on the database file, retrying every
 /// 250 ms while another process holds it, for up to `timeout`. `Ok(None)` for
-/// an in-memory database, which no other process can open.
+/// an in-memory database, which no other process can open. With `waiting`
+/// (a server that starts under `catalog_upgrade = "apply"`), the status is
+/// read on a read-only connection ([`catalog_status`]) before each retry,
+/// and `Ok(None)` also when a read finds the catalog `Current` or
+/// `AheadCompatible`: a server that migrated the catalog and serves it holds
+/// the lock until it stops.
 ///
 /// # Errors
 ///
@@ -31,6 +36,7 @@ const MAX_LOCK_WAIT: Duration = Duration::from_secs(86_400);
 pub async fn lock_for_migration(
     location: &str,
     timeout: Duration,
+    waiting: bool,
 ) -> Result<Option<MigrationLock>, MigrationError> {
     let Some(file) = crate::serve_lock::database_file(location).map_err(MigrationError::Store)?
     else {
@@ -52,6 +58,13 @@ pub async fn lock_for_migration(
                     )));
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                if waiting
+                    && catalog_status(location)
+                        .await
+                        .is_ok_and(|status| nothing_to_apply(&status))
+                {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -97,7 +110,7 @@ pub async fn migrate(
     {
         return Err(in_memory_refusal());
     }
-    let _lock = lock_for_migration(location, lock_timeout).await?;
+    let _lock = lock_for_migration(location, lock_timeout, false).await?;
     run_on_file(location, release).await
 }
 
@@ -132,11 +145,13 @@ pub(crate) async fn migrate_holding(
 /// Decide whether a server may open the file database at `location`, whose
 /// lock the server holds: `Current` and `AheadCompatible` serve (the second
 /// with a warning naming the migrations above this binary's), and in a dev
-/// build `Behind` and an `Uninitialized` file with no tables (missing or
-/// empty) are migrated first. An `Uninitialized` file that holds tables is
-/// another program's database, and is refused as the commands refuse it,
-/// naming `extenddb init`, before anything writes to it. Every other status
-/// refuses with [`MigrationError::Status`], in a dev build too.
+/// build an `Uninitialized` file with no tables (missing or empty) is
+/// created first. An `Uninitialized` file that holds tables is another
+/// program's database, and is refused as the commands refuse it, naming
+/// `extenddb init`, before anything writes to it. Every other status
+/// refuses with [`MigrationError::Status`], in a dev build too: `serve`
+/// applies a catalog behind this binary before it calls the factory, when
+/// its startup policy says to (`[server] catalog_upgrade`).
 ///
 /// # Errors
 ///
@@ -160,17 +175,13 @@ pub(crate) async fn prepare_for_serve(
             log_report(&migrate_holding(location, release, held).await?);
             Ok(())
         }
-        CatalogStatus::Behind { .. } if dev => {
-            log_report(&migrate_holding(location, release, held).await?);
-            Ok(())
-        }
         status => Err(MigrationError::Status(status)),
     }
 }
 
 /// Whether the file database at `location` exists and holds a table, read
 /// on a read-only connection.
-async fn holds_tables(location: &str) -> Result<bool, MigrationError> {
+pub(crate) async fn holds_tables(location: &str) -> Result<bool, MigrationError> {
     let exists = crate::serve_lock::database_file(location)
         .map_err(MigrationError::Store)?
         .is_some_and(|file| file.exists());

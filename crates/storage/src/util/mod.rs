@@ -9,10 +9,12 @@
 mod arn;
 mod backup_id;
 mod catalog_version;
+mod control_chars;
 mod key;
 mod prefix;
 mod scan_segment;
 mod shard_stream;
+mod throughput;
 mod warm_throughput;
 
 pub use arn::{
@@ -26,6 +28,10 @@ pub use backup_id::{
     is_backup_resource_arn, new_backup_id, parse_backup_arn,
 };
 pub use catalog_version::check_stored_catalog_version;
+pub use control_chars::{
+    escape_control, escape_json_keys, escape_json_strings, needs_escape, unescape_control,
+    unescape_json_keys, unescape_json_strings,
+};
 pub use key::SortKeyValue;
 pub use key::{
     composite_pk_to_text, effective_attribute_definitions, encode_netstring_composite,
@@ -35,6 +41,7 @@ pub use key::{
 pub use prefix::string_prefix_upper_bound;
 pub use scan_segment::scan_segment;
 pub use shard_stream::shard_in_stream;
+pub use throughput::{TableThroughputRecord, table_throughput_description};
 pub use warm_throughput::{
     parse_warm_throughput_record, warm_throughput_record_for_create,
     warm_throughput_record_for_update, warm_throughput_record_json, warm_throughput_updating_until,

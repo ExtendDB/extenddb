@@ -50,8 +50,8 @@ pub use runtime::{
 pub use store_identity::{STORE_IDENTITY_KEY, StoreIdentityFile, StoreProblem};
 
 use crate::backup_requests::{
-    canonical_backup_arn, check_backup_arn, create_backup_table_name, required_str,
-    storage_err_to_dynamo,
+    canonical_backup_arn, check_backup_arn, create_backup_table_name, pitr, required_str,
+    storage_err_to_dynamo, table_name_bounds,
 };
 use crate::{OperationContext, serialize_output};
 
@@ -1043,18 +1043,17 @@ pub(crate) async fn finish_backup_delete<S: BackupCatalog + ?Sized>(
 /// [`overrides`].
 const UNSUPPORTED_RESTORE_TABLE_OVERRIDE_FIELDS: [&str; 1] = ["VectorIndexOverride"];
 
-/// The rules that depend only on the request itself: a PROVISIONED override
-/// needs a throughput, and a throughput must be well formed. Checked before
-/// anything is read from storage.
+/// The rules that depend only on the request itself, checked before anything
+/// is read from storage: a PROVISIONED override needs a throughput, and each
+/// throughput member is at least 1, the service model's constraint (both
+/// with the service's texts, measured on DynamoDB on 13 and 14 Nov 2026).
+/// The throughput overrides are checked against the backup's billing mode
+/// when they are applied ([`overrides`]).
 fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), DynamoDbError> {
     if matches!(overrides.billing_mode, Some(BillingMode::Provisioned))
         && overrides.provisioned_throughput.is_none()
     {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: ProvisionedThroughputOverride must \
-             be specified when BillingModeOverride is PROVISIONED"
-                .to_owned(),
-        ));
+        return Err(overrides::throughput_required(None, overrides.billing_mode));
     }
 
     if let Some(throughput) = &overrides.provisioned_throughput
@@ -1065,29 +1064,6 @@ fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), Dyna
         )
     {
         return Err(e);
-    }
-    Ok(())
-}
-
-/// The rule that needs the backup's own billing mode: a throughput override
-/// is only meaningful if the restored table is PROVISIONED.
-fn validate_override_for_source(
-    overrides: &RestoreTableOverrides,
-    source_billing_mode: &str,
-) -> Result<(), DynamoDbError> {
-    let effective = overrides
-        .billing_mode
-        .unwrap_or(if source_billing_mode == "PAY_PER_REQUEST" {
-            BillingMode::PayPerRequest
-        } else {
-            BillingMode::Provisioned
-        });
-    if overrides.provisioned_throughput.is_some() && effective == BillingMode::PayPerRequest {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: ProvisionedThroughputOverride can \
-             only be specified with BillingModeOverride PROVISIONED"
-                .to_owned(),
-        ));
     }
     Ok(())
 }
@@ -1244,10 +1220,10 @@ where
 /// checked by the job once its record exists, the design's 5.3 step 4); the
 /// steps below are the legacy path's: (6) refuse what no backend restores
 /// faithfully from an in-catalog backup (multi-part key, vector indexes);
-/// (7) check the throughput override against the backup's billing mode,
-/// build the target's `CreateTableInput`, and apply the index and on-demand
-/// throughput overrides to it, refusing what the service refuses
-/// ([`overrides`]); (8) validate that input as CreateTable does; (9) refuse
+/// (7) build the target's `CreateTableInput` and apply the overrides to it,
+/// checking the throughput overrides against the backup's billing mode and
+/// refusing what the service refuses ([`overrides`]); (8) validate that
+/// input as CreateTable does; (9) refuse
 /// while a maintenance command holds the catalog's claim
 /// ([`refuse_while_maintenance_held`]), then take the job permit, last among
 /// the checks (`LimitExceededException` for either; the permit when none is
@@ -1286,11 +1262,16 @@ where
     // first (measured on DynamoDB with two invalid inputs).
     let backup_arn = backup_arn_field(body, account_id, region)?;
 
-    // 3. The names' syntax, before the backup is read: the target name, then
-    // each index override's name. DynamoDB answers a bad override name only
-    // after the ARN's account and the target name (measured on 20 Nov 2026).
-    let target_table_name = required_str(body, "TargetTableName", "targetTableName")?;
-    extenddb_core::validation::validate_table_name(target_table_name, limits)?;
+    // 3. The names' syntax, before the backup is read: the target name with
+    // the restore's checks, not CreateTable's, then each index override's
+    // name. DynamoDB answers a bad override name only after the ARN's
+    // account and the target name (measured on 20 Nov 2026).
+    let target_table_name = pitr::table_name_member(body, "TargetTableName")?;
+    pitr::check_restore_table_name(
+        target_table_name,
+        "targetTableName",
+        table_name_bounds(limits),
+    )?;
     index_overrides.check_index_names()?;
 
     // 4. The catalog index first: a row of the healthy configured store is
@@ -1349,9 +1330,8 @@ where
     source.ensure_restorable().map_err(storage_err_to_dynamo)?;
 
     // 7.
-    validate_override_for_source(&overrides, &source.billing_mode)?;
     let mut input = source.restore_input(target_table_name, &overrides);
-    index_overrides.apply(&mut input, overrides.billing_mode)?;
+    index_overrides.apply(&mut input, &overrides)?;
 
     // 8. A stored definition the service would refuse at CreateTable is
     // refused here too (the service re-validates on restore): a backup row

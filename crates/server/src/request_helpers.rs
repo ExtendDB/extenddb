@@ -39,8 +39,11 @@ pub(crate) fn extract_operation(headers: &HeaderMap) -> Result<String, DynamoDbE
 /// Extract the top-level `TableName` from a request body.
 ///
 /// Used to pre-fetch table key info for item operations. Batch and transact
-/// operations embed table names in nested structures and carry no top-level
-/// `TableName`, so this returns `None` for them. The authorization resource is
+/// operations embed table names in nested structures. Batch requests carry no
+/// top-level `TableName`, so this returns `None` for them. TransactGetItems
+/// and TransactWriteItems ignore a stray top-level `TableName` of any type
+/// (#1535), so this returns it for them when it is a string; callers must not
+/// treat it as the table the request acts on. The authorization resource is
 /// derived separately by `authz_resource::authz_targets`, which never falls
 /// back to a `table/*` wildcard.
 pub(crate) fn extract_table_name(input: &Value) -> Option<String> {
@@ -389,12 +392,15 @@ pub(crate) async fn authorize_request(
     // the set of keys that table receives; transaction operations authorize
     // once per item with that item's key. Each target carries the
     // `dynamodb:LeadingKeys` value(s) the service evaluates, extracted per the
-    // table's key schema, and the `dynamodb:Attributes` names of that table's
-    // part of the batch or of that item (see `request_attributes`). The
+    // table's key schema, the `dynamodb:Attributes` names of that table's
+    // part of the batch or of that item (see `request_attributes`), and its
+    // `dynamodb:Select`, `dynamodb:ReturnValues` and
+    // `dynamodb:ReturnConsumedCapacity` values (see `parameter_keys`). The
     // resource ARN per target is unchanged: each is still that table's ARN.
-    // (Measured against live DynamoDB 2026-10-20 and 2026-10-31.) Targets with
-    // the same (action, table, LeadingKeys, Attributes) are evaluated once,
-    // since the decision depends only on those four for a given identity.
+    // (Measured against live DynamoDB 2026-10-20, 2026-10-31 and 2026-11-01.)
+    // Targets with the same action, table and condition key values are
+    // evaluated once, since the decision depends only on those for a given
+    // identity.
     if let Some(tables) = crate::leading_keys::batch_transact_tables(operation, input) {
         // A request outside the operation's count limits is refused before any
         // key info is read or any policy is evaluated, with the engine's own
@@ -458,6 +464,9 @@ pub(crate) async fn authorize_request(
                 let params = extenddb_auth::policy::context::RequestParams {
                     leading_keys: target.leading_keys,
                     attributes: target.attributes,
+                    select: target.parameters.select,
+                    return_values: target.parameters.return_values,
+                    return_consumed_capacity: target.parameters.return_consumed_capacity,
                     ..base_params(request_tags.clone(), request_tag_keys.clone())
                 };
                 authorization::check_authorization(
@@ -473,6 +482,14 @@ pub(crate) async fn authorize_request(
         return Ok(authorized_key_info);
     }
 
+    if operation == "Query" {
+        extenddb_engine::refuse_duplicate_key_condition(
+            input,
+            &crate::leading_keys::names_map(input),
+            &state.limits,
+        )?;
+    }
+
     // Derive the targets the service authorizes this operation against. The
     // resource comes from the field the operation actually carries it in
     // (ResourceArn, StreamArn, BackupArn, TableArn, IndexName, or a table ARN
@@ -484,46 +501,47 @@ pub(crate) async fn authorize_request(
 
     if targets.len() == 1 {
         // Single-resource operations carry the request params the policy engine
-        // reads for item-level condition keys.
-        let params = extenddb_auth::policy::context::RequestParams {
-            leading_keys: crate::leading_keys::single_table_leading_keys(
-                input,
-                operation,
-                key_info.as_ref(),
-                state.limits.max_expression_tokens,
-            ),
-            attributes: crate::request_attributes::single_table_attributes(
-                operation,
-                input,
-                key_info.as_ref(),
-                &state.limits,
-            ),
-            // The service sets no `dynamodb:Attributes` value on a
-            // SearchVectors, so a bare negated operator over the key matches
-            // as it does in IAM (see `request_attributes`).
-            attributes_absent_on_service: operation == "SearchVectors",
-            select: input
-                .get("Select")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            return_values: input
-                .get("ReturnValues")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            return_consumed_capacity: input
-                .get("ReturnConsumedCapacity")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned),
-            ..base_params(request_tags, request_tag_keys)
-        };
-        authorization::check_authorization(
-            state.authz_cache.as_ref(),
-            identity,
-            &targets[0],
-            is_scan,
-            params,
-        )
-        .await?;
+        // reads for item-level condition keys. `dynamodb:Select`,
+        // `dynamodb:ReturnValues` and `dynamodb:ReturnConsumedCapacity` hold
+        // the value the operation uses when the request leaves the parameter
+        // out (see `parameter_keys`). A write that returns the stored item
+        // when its condition fails is authorized a second time, with
+        // `dynamodb:ReturnValues` `ALL_OLD`, when its first authorization
+        // holds another value (see `parameter_keys::condition_failure`).
+        let first = crate::parameter_keys::single_table(operation, input);
+        let failure = crate::parameter_keys::condition_failure(&first, input);
+        for parameters in std::iter::once(first).chain(failure) {
+            let params = extenddb_auth::policy::context::RequestParams {
+                leading_keys: crate::leading_keys::single_table_leading_keys(
+                    input,
+                    operation,
+                    key_info.as_ref(),
+                    state.limits.max_expression_tokens,
+                ),
+                attributes: crate::request_attributes::single_table_attributes(
+                    operation,
+                    input,
+                    key_info.as_ref(),
+                    &state.limits,
+                ),
+                // The service sets no `dynamodb:Attributes` value on a
+                // SearchVectors, so a bare negated operator over the key matches
+                // as it does in IAM (see `request_attributes`).
+                attributes_absent_on_service: operation == "SearchVectors",
+                select: parameters.select,
+                return_values: parameters.return_values,
+                return_consumed_capacity: parameters.return_consumed_capacity,
+                ..base_params(request_tags.clone(), request_tag_keys.clone())
+            };
+            authorization::check_authorization(
+                state.authz_cache.as_ref(),
+                identity,
+                &targets[0],
+                is_scan,
+                params,
+            )
+            .await?;
+        }
     } else {
         // Multi-permission operations (restore). Each pair is authorized with
         // the request-level params; a Deny on any required resource fails the

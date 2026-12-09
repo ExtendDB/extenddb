@@ -173,7 +173,7 @@ async fn race_a_disable(s: &Scratch, name: &str, pks: [&str; 2]) -> Raced {
             .iter()
             .map(|item| put_op(&key_info, item, &maps))
             .collect();
-        engine.transact_write_items(&ops, None).await
+        engine.transact_write_items(&ops, None).await.map(|_| ())
     });
     let writer = blocked_by(&s.db, gate_pid, "advisory").await;
 

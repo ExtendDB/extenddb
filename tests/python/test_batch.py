@@ -9,8 +9,66 @@ unprocessed items, and composite key tables.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from botocore.exceptions import ClientError
+
+from helpers import unique_name
+
+# DynamoDB refuses a BatchWriteItem table with no request or more than 25 in
+# one clause at 'requestItems' that quotes the whole request map (measured
+# 2026-11-25, 2026-11-27, 2026-11-30 and 2026-12-02). It prints each request
+# with its fields or, on some sends, as object hashes, and it lists the tables
+# in an order of its own. Against DynamoDB the test checks the text outside
+# the quoted map byte for byte and that the map names every table. ExtendDB
+# prints each request as the word WriteRequest.
+MAP_VALUE = (
+    "Map value must satisfy constraint: [Member must have length less than or "
+    "equal to 25, Member must have length greater than or equal to 1]"
+)
+
+
+def _assert_write_refusal(
+    message: str, request_items: dict, constraints: list[str], is_extenddb: bool
+) -> None:
+    """The message refuses `request_items` with one clause for each of
+    `constraints`, in order, each quoting the whole request map."""
+    n = len(constraints)
+    head = f"{n} validation error{'s' if n > 1 else ''} detected: "
+    if is_extenddb:
+        quoted = ", ".join(
+            f"{name}=[{', '.join(['WriteRequest'] * len(reqs))}]"
+            for name, reqs in sorted(request_items.items())
+        )
+        assert message == head + "; ".join(
+            f"Value '{{{quoted}}}' at 'requestItems' failed to satisfy constraint: {c}"
+            for c in constraints
+        )
+        return
+    pattern = "; ".join(
+        r"Value '\{((?:(?!' at ).)*)\}' at 'requestItems' failed to satisfy constraint: "
+        + re.escape(c)
+        for c in constraints
+    )
+    match = re.fullmatch(re.escape(head) + pattern, message, re.DOTALL)
+    assert match, message
+    assert all(f"{name}=[" in quoted for quoted in match.groups() for name in request_items), message
+
+
+def _puts(n: int) -> list[dict]:
+    return [{"PutRequest": {"Item": {"pk": {"S": f"k{i}"}}}} for i in range(n)]
+
+
+NESTED_PUT = {
+    "PutRequest": {
+        "Item": {
+            "pk": {"S": "nested"},
+            "doc": {"M": {"inner": {"L": [{"S": "a"}, {"NULL": True}]}}},
+        }
+    }
+}
+DELETES = [{"DeleteRequest": {"Key": {"pk": {"S": f"d{i}"}}}} for i in range(26)]
 
 
 class TestBatchWriteItem:
@@ -89,15 +147,28 @@ class TestBatchWriteItem:
             dynamodb_client.batch_write_item(RequestItems={})
         assert exc.value.response["Error"]["Code"] == "ValidationException"
 
-    def test_batch_write_too_many_items(self, table_factory, dynamodb_client):
-        """More than 25 items is rejected."""
-        name = table_factory()
-        items = [
-            {"PutRequest": {"Item": {"pk": {"S": f"k{i}"}}}} for i in range(26)
-        ]
+    @pytest.mark.parametrize(
+        ("tables", "constraints"),
+        [
+            pytest.param(
+                [("tbl", _puts(25) + [NESTED_PUT])], [MAP_VALUE], id="25_puts_and_a_nested_26th"
+            ),
+            pytest.param([("tbl", DELETES)], [MAP_VALUE], id="26_deletes"),
+            pytest.param([("tbl.dot", _puts(26))], [MAP_VALUE], id="a_dot_in_the_table_name"),
+        ],
+    )
+    def test_batch_write_too_many_items(
+        self, table_factory, dynamodb_client, is_extenddb, tables, constraints
+    ):
+        """More than 25 requests for a table is rejected, with the request map
+        quoted."""
+        names = [table_factory(unique_name(prefix)) for prefix, _ in tables]
+        request_items = {name: reqs for name, (_, reqs) in zip(names, tables)}
         with pytest.raises(ClientError) as exc:
-            dynamodb_client.batch_write_item(RequestItems={name: items})
-        assert exc.value.response["Error"]["Code"] == "ValidationException"
+            dynamodb_client.batch_write_item(RequestItems=request_items)
+        error = exc.value.response["Error"]
+        assert error["Code"] == "ValidationException"
+        _assert_write_refusal(error["Message"], request_items, constraints, is_extenddb)
 
     def test_batch_write_unprocessed_empty(self, table_factory, dynamodb_client):
         """Small batch returns empty UnprocessedItems."""
