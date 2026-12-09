@@ -30,7 +30,7 @@ use extenddb_storage::util::sk_column;
 use std::sync::Arc;
 
 use super::json_to_item;
-use crate::cassandra_util::{CassandraSession, PolicySession, Stmt};
+use crate::cassandra_util::{CassandraSession, FromDbError as _, PolicySession, Stmt};
 
 /// The most rows one read takes while a read goes on through rows that hold
 /// no item, unless the read's own LIMIT is larger.
@@ -180,7 +180,11 @@ where
             }
             Err((context, error)) => {
                 tracing::error!("{context} query failed: {error}");
-                return Err(StorageError::Internal(format!("{context}: {error}")));
+                return Err(StorageError::from_driver(
+                    format!("{context}: {error}"),
+                    Stmt::Read,
+                    &error,
+                ));
             }
         }
     }

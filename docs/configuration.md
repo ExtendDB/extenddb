@@ -126,7 +126,7 @@ Where the key that encrypts stored secrets comes from. Without this section the 
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `key_file` | none | Path of the key-encryption key (KEK) file. When it is set, the server unwraps the data encryption key (DEK) from the `encryption_key_ring` settings row with the KEK in this file. Set it only after `extenddb encryption-key switch --yes` completes. A leading `~` expands as in the TLS key path. The configuration refuses a path that is relative after that expansion, because `serve` changes its working directory to `/` when it detaches. An in-memory SQLite catalog refuses this key. Example: `key_file = "/etc/extenddb/kek"` |
+| `key_file` | none | Path of the key-encryption key (KEK) file. When it is set, the server unwraps the data encryption key (DEK) from the `encryption_key_ring` settings row with the KEK in this file. Set it only after `extenddb encryption-key switch --yes` completes. A leading `~` expands as in the TLS key path. The configuration refuses a path that is relative after that expansion. An in-memory SQLite catalog refuses this key. Example: `key_file = "/etc/extenddb/kek"` |
 | `require_locked_memory` | `true` | With `key_file` set, refuse to start when the locked key store that holds the DEK and the cached signing keys cannot lock its memory. The refusal names the memlock limit it needs. false turns the refusal into a warning. Without `key_file` the server warns and starts in either case. |
 
 ## `[limits]`
@@ -196,7 +196,7 @@ Read when `kind = "filesystem"`.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `path` | none | Root directory for backup objects. It must exist, be owned by the extenddb user with mode 0700, and sit under directories owned by root or by that user which others cannot write to; the server refuses anything else at startup. A relative path, like a relative `spool_path`, is resolved against the working directory the server was started from (the daemon's own working directory is `/`). Example: `path = "/var/lib/extenddb/backups"` |
+| `path` | none | Root directory for backup objects. It must exist, be owned by the extenddb user with mode 0700, and sit under directories owned by root or by that user which others cannot write to; the server refuses anything else at startup. A relative path, like a relative `spool_path`, is resolved against the working directory the server was started from. Example: `path = "/var/lib/extenddb/backups"` |
 
 ## `[backup.store.s3]`
 

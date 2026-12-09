@@ -40,6 +40,12 @@ pub async fn new_role_form(
         (&account_id, Some(&format!("/console/accounts/{eid}"))),
         ("New Role", None),
     ]);
+    // The default principal is the account's root, which every principal of
+    // the account matches. `create_role` refuses a principal ARN that holds a
+    // wildcard, so the default must not carry one.
+    let root_principal = html::escape(
+        &serde_json::Value::String(format!("arn:aws:iam::{account_id}:root")).to_string(),
+    );
 
     let content = format!(
         r#"{crumbs}<h1>Create Role</h1>
@@ -52,7 +58,7 @@ pub async fn new_role_form(
   "Version": "2012-10-17",
   "Statement": [{{
     "Effect": "Allow",
-    "Principal": {{"AWS": "arn:aws:iam::*:user/*"}},
+    "Principal": {{"AWS": {root_principal}}},
     "Action": "sts:AssumeRole"
   }}]
 }}</textarea>
@@ -336,6 +342,12 @@ pub async fn delete_role(
             state
                 .auth_cache
                 .invalidate_role_sessions(&account_id, &role_name)
+                .await;
+            // The creation time is an input to the role's aws:userid (#787),
+            // as in management::iam_role::delete_role.
+            state
+                .auth_cache
+                .invalidate_role_created_at(&account_id, &role_name)
                 .await;
             Redirect::to(&format!("/console/accounts/{account_id}")).into_response()
         }

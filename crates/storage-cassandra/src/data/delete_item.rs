@@ -1513,7 +1513,7 @@ impl CassandraEngine {
             .await
             .map_err(|e| {
                 tracing::error!("update_partition_max_delete_timestamp (null): {e}");
-                StorageError::Internal("Database error".to_owned())
+                StorageError::Internal(format!("update_partition_max_delete_timestamp: {e}"))
             })?;
 
         // Check if LWT was applied
@@ -1545,7 +1545,7 @@ impl CassandraEngine {
                 .await
                 .map_err(|e| {
                     tracing::error!("update_partition_max_delete_timestamp (compare): {e}");
-                    StorageError::Internal("Database error".to_owned())
+                    StorageError::Internal(format!("update_partition_max_delete_timestamp: {e}"))
                 })?;
             // Don't check LWT result - if another delete set a higher timestamp, that's fine
         }
