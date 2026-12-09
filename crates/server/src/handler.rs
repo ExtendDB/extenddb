@@ -176,8 +176,7 @@ pub(crate) async fn handle_request(
     // the checks' time as the dispatch segment.
     let mut checked_search = None;
     if operation == "SearchVectors"
-        && (crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id)
-            .is_ok()
+        && (crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id).is_ok()
             || extenddb_engine::search_vectors_lacks_required_member(&input))
     {
         let check_start = std::time::Instant::now();
