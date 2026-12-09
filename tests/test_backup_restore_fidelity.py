@@ -1078,15 +1078,13 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
 ):
     """A client that sends RestoreTableFromBackup and closes its connection
     before any response (read timeout 1 ms, no retries) leaves no half-made
-    state: either the restore runs and the target reaches ACTIVE with every
-    item, or the request was cancelled before it was registered and the name
-    and the backup are free (a new restore into the name is accepted).
+    state: the restore runs to its end, and the target appears within 30 s
+    and reaches ACTIVE with every item (measured on DynamoDB, 2 of 2 runs).
 
-    The server runs the restore in a task of its own once the request is
-    authenticated and authorized; a disconnect before that cancels the
-    request with nothing created. Before the copy was detached, PostgreSQL
-    lost a restore whose client went away mid-copy and SQLite left its
-    target CREATING until restart.
+    The server runs each request to its end on a task of its own, so a
+    disconnect after the request was sent does not cancel it. Before the
+    copy was detached, PostgreSQL lost a restore whose client went away
+    mid-copy and SQLite left its target CREATING until restart.
     """
     gone = _new_client(
         read_timeout=0.001,
@@ -1106,12 +1104,9 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
                 "the response arrived within 1 ms, so the client never disconnected "
                 "and this test checked nothing"
             )
-        registered = _table_appears(dynamodb_client, target, timeout=30)
-        if not registered:
-            resp = dynamodb_client.restore_table_from_backup(
-                TargetTableName=target, BackupArn=large_backup["backup_arn"]
-            )
-            assert resp["TableDescription"]["TableStatus"] == "CREATING"
+        assert _table_appears(dynamodb_client, target, timeout=30), (
+            f"the restore into {target} did not appear within 30 s of the disconnect"
+        )
         _wait_for_restore(
             dynamodb_client,
             target,
@@ -1120,10 +1115,6 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
             large_backup["created_at"],
         )
         assert _count(dynamodb_client, target) == LARGE_ITEMS
-        print(
-            "disconnected restore: "
-            + ("registered and finished" if registered else "cancelled before registration")
-        )
     finally:
         _cleanup(dynamodb_client, None, target)
 
