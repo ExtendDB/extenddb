@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer};
 ///
 /// `Debug` is written by hand below so that the password is never printed.
 #[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CassandraStorageConfig {
     /// Cassandra contact points (host:port)
