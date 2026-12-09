@@ -26,7 +26,9 @@ impl CassandraEngine {
     /// A move that does not apply means the send or another recovery pass
     /// moved the entry on, or deleted it, after the first read. No write
     /// returns an entry to PREPARING, so the second read finds it past
-    /// PREPARING, or gone.
+    /// PREPARING, or gone. A second read that still finds PREPARING answers
+    /// `Transient` rather than rolling back an entry the worker did not
+    /// take over; no write reaches it today, so no test drives it.
     pub(super) async fn claim_ledger_entry(
         &self,
         keyspace: &str,
@@ -55,7 +57,17 @@ impl CassandraEngine {
                 .clone_into(&mut entry.state);
             return Ok(Some(entry));
         }
-        self.read_ledger_entry(keyspace, txn_id).await
+        let entry = self.read_ledger_entry(keyspace, txn_id).await?;
+        if entry
+            .as_ref()
+            .and_then(|entry| TransactionState::from_str(&entry.state))
+            == Some(TransactionState::Preparing)
+        {
+            return Err(StorageError::Transient(format!(
+                "ledger entry {txn_id} is still PREPARING after a claim that did not apply"
+            )));
+        }
+        Ok(entry)
     }
 
     /// The operations of `ops` whose table still exists, for a commit. The
