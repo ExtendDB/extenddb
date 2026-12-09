@@ -510,8 +510,14 @@ impl CassandraEngine {
                 // T4.3: COMMIT phase
                 let prepared_items: Vec<Option<String>> =
                     computed_items.iter().map(|(c, _)| c.clone()).collect();
-                self.execute_commit_phase(ops, &prepared_items, txn_id, started_at)
-                    .await?;
+                self.execute_commit_phase(
+                    &account_keyspace,
+                    ops,
+                    &prepared_items,
+                    txn_id,
+                    started_at,
+                )
+                .await?;
                 // The (old, new) image of each member: PREPARE's read for the
                 // old one, the request's item (Put) or the computed post-image
                 // (Update) for the new one.
@@ -1125,12 +1131,32 @@ impl CassandraEngine {
     /// anyway.
     async fn execute_commit_phase(
         &self,
+        account_keyspace: &str,
         ops: &[TransactWriteOp<'_>],
         prepared_items: &[Option<String>],
         txn_id: Uuid,
         txn_timestamp: i64,
     ) -> Result<(), StorageError> {
         // The caller moved the entry to COMMITTING (`commit_ledger_entry`).
+        // The recovery worker commits a transaction whose ledger row is
+        // COMMITTING, so a read that fails from here on has not kept the
+        // request from applying.
+        self.commit_members(account_keyspace, ops, prepared_items, txn_id, txn_timestamp)
+            .await
+            .map_err(crate::cassandra_util::written)
+    }
+
+    /// The COMMIT phase after the ledger row is COMMITTING.
+    async fn commit_members(
+        &self,
+        account_keyspace: &str,
+        ops: &[TransactWriteOp<'_>],
+        prepared_items: &[Option<String>],
+        txn_id: Uuid,
+        txn_timestamp: i64,
+    ) -> Result<(), StorageError> {
+        crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(()), Err)?;
+
         // Capture the pre-commit image of every item on a TTL-enabled table.
         // Reconciliation needs it to retire the expiration entry the item had
         // *before* this transaction: unlike an ordinary write, a transactional

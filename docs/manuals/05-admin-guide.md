@@ -54,6 +54,8 @@ whatever supervises it (container runtime, systemd, your shell) or send it
 SIGTERM directly. Alternatively start it with
 `serve --foreground --write-pid-file`, which writes the PID file to the usual
 `run_dir` path so `stop` and `status` work as they do in daemon mode.
+`stop`, `status` and `catalog-check` resolve a relative `run_dir` against the
+directory they run in, so run them in the directory `serve` was started in.
 
 ### Health Check
 
@@ -115,6 +117,8 @@ for backend failures.
 ### extenddb.toml: Static Configuration
 
 Every key of `extenddb.toml`, its default and what it controls is listed on the [Configuration](../configuration.md) page, which is generated from `extenddb.sample.toml` and checked against the configuration structs by the test suite. These settings take effect at the next server start. Scalar keys, the numeric keys of `[storage.sqlite]` and `[storage.cassandra]` included, can also be set through an environment variable. Its name takes the `EXTENDDB__` prefix and `__` between levels (`EXTENDDB__SERVER__PORT=9000`). A list key (`import.paths`, `export.paths`, `storage.cassandra.contact_points`) takes one comma-delimited string (`EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"`). Precedence, highest first, is environment variables, the configuration file, then the built-in defaults; `extenddb serve --port` overrides `server.port` on top of all three.
+
+When the name or value of an `EXTENDDB__` variable is not UTF-8, `extenddb serve` and the other commands that load the configuration stop with an error that names the variable. `extenddb stop` and `extenddb status --port` show no error in that case, as for any other configuration error. `stop` then uses port 18443 unless `--port` gives another, and signals the process named in the default PID file of that port. `status --port`, when that port is in use, reads the default PID file of that port.
 
 #### PostgreSQL connection budget and restores
 
