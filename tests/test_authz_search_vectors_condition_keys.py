@@ -8,17 +8,17 @@ request's ``ReturnConsumedCapacity``, and to ``NONE`` when the request omits
 it. It sets no ``dynamodb:Select`` and no ``dynamodb:ReturnValues``, even on a
 request that carries a ``Select`` or ``ReturnValues`` member, and no
 ``dynamodb:FullTableScan``, ``dynamodb:EnclosingOperation`` or
-``dynamodb:LeadingKeys``. ExtendDB left
-``dynamodb:ReturnConsumedCapacity`` absent when the request omitted it, and
-copied the ``Select`` and ``ReturnValues`` members into their keys.
+``dynamodb:LeadingKeys``. v1.1.0 left ``dynamodb:ReturnConsumedCapacity``
+absent when the request omitted it, and copied the ``Select`` and
+``ReturnValues`` members into their keys.
 
-Every row was measured on DynamoDB in us-east-1 on 2026-12-04 or 2026-12-08,
-each request at least twice with the same answer, under a session policy
-holding the statements of the row's policy. ``allow(...)`` is the only
-statement: an Allow gated on the condition shown. The ``deny(...)`` policies
-allow ``dynamodb:*`` and deny under the condition shown. A statement names
-``dynamodb:SearchVectors`` as its action, or ``dynamodb:*`` for a policy whose
-name ends in ``*``, as it was measured.
+Every row was measured on DynamoDB in us-east-1 on 2026-12-04, 2026-12-08
+or 2026-12-09, each request at least twice with the same answer, under a
+session policy holding the statements of the row's policy. ``allow(...)``
+is the only statement: an Allow gated on the condition shown. The
+``deny(...)`` policies allow ``dynamodb:*`` and deny under the condition
+shown. A statement names ``dynamodb:SearchVectors`` as its action, or
+``dynamodb:*`` for a policy whose name ends in ``*``, as it was measured.
 
 A refusal names the explicit deny for a ``deny(...)`` policy and the missing
 Allow for an ``allow(...)`` policy, as the service's message does. ExtendDB's
@@ -81,7 +81,30 @@ POLICIES = {
     "allow(select IfExists ALL_ATTRIBUTES)*": _allow(
         "StringEqualsIfExists", SELECT, "ALL_ATTRIBUTES", "dynamodb:*"
     ),
+    "allow(rcc IgnoreCase none)": _allow("StringEqualsIgnoreCase", RCC, "none"),
+    "allow(rcc NotEqualsIfExists NONE)": _allow("StringNotEqualsIfExists", RCC, "NONE"),
+    "allow(null rcc true)": _allow("Null", RCC, "true"),
     "deny(rcc=NONE)": _deny("StringEquals", RCC, "NONE"),
+    "deny(rcc Like N*)": _deny("StringLike", RCC, "N*"),
+    "deny(rcc ForAnyValue NONE)": _deny("ForAnyValue:StringEquals", RCC, "NONE"),
+    "deny(null rcc false)": _deny("Null", RCC, "false"),
+    "deny(rcc IfExists TOTAL)": _deny("StringEqualsIfExists", RCC, "TOTAL"),
+    "deny(rcc ForAllValues TOTAL)": _deny("ForAllValues:StringEquals", RCC, "TOTAL"),
+    "deny(rcc NotLike N*)": _deny("StringNotLike", RCC, "N*"),
+    "allow(rcc NotEqualsIgnoreCase none)": _allow("StringNotEqualsIgnoreCase", RCC, "none"),
+    "deny(rcc NotLikeIfExists N*)": _deny("StringNotLikeIfExists", RCC, "N*"),
+    "allow(rcc ForAllValues NotEquals NONE)": _allow(
+        "ForAllValues:StringNotEquals", RCC, "NONE"
+    ),
+    "allow(rcc ForAnyValue NotEquals TOTAL)": _allow(
+        "ForAnyValue:StringNotEquals", RCC, "TOTAL"
+    ),
+    "allow(rcc LikeIfExists T*)": _allow("StringLikeIfExists", RCC, "T*"),
+    "deny(rcc IgnoreCaseIfExists total)": _deny("StringEqualsIgnoreCaseIfExists", RCC, "total"),
+    "deny(rcc ForAnyValue Like N*)": _deny("ForAnyValue:StringLike", RCC, "N*"),
+    "allow(rcc ForAnyValue IfExists TOTAL)": _allow(
+        "ForAnyValue:StringEqualsIfExists", RCC, "TOTAL"
+    ),
     "deny(null rcc)": _deny("Null", RCC, "true"),
     "deny(null select)": _deny("Null", SELECT, "true"),
     "deny(null returnvalues)": _deny("Null", RETURN_VALUES, "true"),
@@ -151,6 +174,47 @@ ROWS = {
         "allow(select IfExists ALL_ATTRIBUTES)*",
         {"Select": "COUNT"},
         True,
+    ),
+    "allow-ignorecase-none-grants-omitted": ("allow(rcc IgnoreCase none)", {}, True),
+    "allow-notequalsifexists-none-refuses-omitted": (
+        "allow(rcc NotEqualsIfExists NONE)",
+        {},
+        False,
+    ),
+    "allow-null-rcc-true-refuses-omitted": ("allow(null rcc true)", {}, False),
+    "deny-like-n-refuses-omitted": ("deny(rcc Like N*)", {}, False),
+    "deny-foranyvalue-none-refuses-omitted": ("deny(rcc ForAnyValue NONE)", {}, False),
+    "deny-null-rcc-false-refuses-omitted": ("deny(null rcc false)", {}, False),
+    "deny-ifexists-total-grants-omitted": ("deny(rcc IfExists TOTAL)", {}, True),
+    "deny-forallvalues-total-grants-omitted": ("deny(rcc ForAllValues TOTAL)", {}, True),
+    "deny-notlike-n-grants-omitted": ("deny(rcc NotLike N*)", {}, True),
+    "allow-notequalsignorecase-none-refuses-omitted": (
+        "allow(rcc NotEqualsIgnoreCase none)",
+        {},
+        False,
+    ),
+    "deny-notlikeifexists-n-grants-omitted": ("deny(rcc NotLikeIfExists N*)", {}, True),
+    "allow-forallvalues-notequals-none-refuses-omitted": (
+        "allow(rcc ForAllValues NotEquals NONE)",
+        {},
+        False,
+    ),
+    "allow-foranyvalue-notequals-total-grants-omitted": (
+        "allow(rcc ForAnyValue NotEquals TOTAL)",
+        {},
+        True,
+    ),
+    "allow-likeifexists-t-refuses-omitted": ("allow(rcc LikeIfExists T*)", {}, False),
+    "deny-ignorecaseifexists-total-grants-omitted": (
+        "deny(rcc IgnoreCaseIfExists total)",
+        {},
+        True,
+    ),
+    "deny-foranyvalue-like-n-refuses-omitted": ("deny(rcc ForAnyValue Like N*)", {}, False),
+    "allow-foranyvalue-ifexists-total-refuses-omitted": (
+        "allow(rcc ForAnyValue IfExists TOTAL)",
+        {},
+        False,
     ),
     "deny-none-refuses-none": ("deny(rcc=NONE)", NONE_, False),
     "deny-none-refuses-omitted": ("deny(rcc=NONE)", {}, False),
