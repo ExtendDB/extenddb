@@ -230,7 +230,7 @@ impl DataEngine for BulkUnsupportedStorage {
         &self,
         _ops: &[TransactWriteOp<'_>],
         _idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unimplemented!()
     }
     fn cleanup_expired_idempotency_tokens(

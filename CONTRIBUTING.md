@@ -284,13 +284,16 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    process still holds the migration lock, and writes the ledger row at
    `QUORUM` after the body, so every statement must be safe to run again
    (`CREATE ... IF NOT EXISTS`, `ALTER TABLE ... ADD IF NOT EXISTS ...`). A
-   statement is `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `INSERT INTO`
-   or `DELETE FROM`, naming its table without a keyspace: the runner writes
-   the keyspace in front of the table (`crates/storage-cassandra/src/migrations/cql.rs`)
-   and refuses a file with any other statement before it runs anything. After
-   each `CREATE` and `ALTER` the runner waits until every live node reports the
-   same schema version. The file is split on the semicolon character, so no
-   comment may hold one. The golden tests are in
+   statement is `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`,
+   `DROP TABLE IF EXISTS`, `INSERT INTO` or `DELETE FROM`, naming its table
+   without a keyspace: the runner writes the keyspace in front of the table
+   (`crates/storage-cassandra/src/migrations/cql.rs`) and refuses a file with
+   any other statement before it runs anything. After each `CREATE`, `ALTER`
+   and `DROP` the runner waits until every live node reports the same schema
+   version. The runner splits the file at each `;` outside string literals
+   (`'...'` and `$$...$$`), quoted identifiers and comments, and refuses a
+   file that ends inside a string literal, a quoted identifier or a `/* */`
+   comment. The golden tests are in
    `crates/storage-cassandra/src/migrations/tests.rs`; the
    `0001_baseline.expected.json` beside each body holds the definitions the
    runner compares the keyspace with the first time migration 1 is applied.

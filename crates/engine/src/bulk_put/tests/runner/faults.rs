@@ -394,7 +394,7 @@ impl DataEngine for FaultingStorage {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         self.inner.transact_write_items(ops, idempotency)
     }
 

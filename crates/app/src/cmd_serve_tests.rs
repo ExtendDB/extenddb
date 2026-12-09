@@ -146,6 +146,16 @@ fn foreground_flag_is_recognized() {
     assert!(args.foreground);
 }
 
+/// `--migrate` applies the catalog's pending migrations for this run;
+/// without it the server follows `[server] catalog_upgrade`.
+#[test]
+fn migrate_flag_is_recognized_and_off_by_default() {
+    assert!(!parse(&["extenddb-serve"]).migrate);
+    let args = parse(&["extenddb-serve", "--migrate", "--foreground"]);
+    assert!(args.migrate);
+    assert!(args.foreground);
+}
+
 #[test]
 fn no_daemon_alias_is_recognized() {
     // The issue proposed either `--foreground` or `--no-daemon`; make

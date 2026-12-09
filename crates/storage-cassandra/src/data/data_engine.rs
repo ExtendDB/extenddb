@@ -253,7 +253,7 @@ impl DataEngine for CassandraEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         let owned_ops: Vec<_> = ops
             .iter()
             .map(|op| match op {

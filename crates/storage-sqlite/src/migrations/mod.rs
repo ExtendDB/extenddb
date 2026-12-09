@@ -64,7 +64,7 @@ pub use {
 };
 // Callers of these are native only: the commands and the server's factory.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use file_database::{in_memory_refusal, log_report, prepare_for_serve};
+pub(crate) use file_database::{holds_tables, in_memory_refusal, log_report, prepare_for_serve};
 
 /// The definitions migration 1 creates in an empty database, which the
 /// post-check compares the database with the first time migration 1 is
