@@ -546,7 +546,7 @@ The server is ready. [First requests](first-requests.md) walks through tables, i
 
 ## Upgrading after a `git pull`
 
-When the new binary carries catalog migrations the deployment has not applied, `serve --foreground` and `verify` exit 3 and name the pending migrations; a daemon `serve` exits 1 with `Server failed to start: daemon process <pid> exited during startup` and writes the refusal to syslog. Stop the server before you migrate: `migrate --yes` waits up to 60 seconds (`--lock-timeout`) for a server of release 0.1.15 or later to stop and then exits 6, and it does not detect a server of an earlier release.
+When the new binary carries catalog migrations the deployment has not applied, `serve` and `verify` exit 3 and name the pending migrations. A daemon `serve` reads the catalog before it forks, so the shell gets the same exit code and message as from `serve --foreground`. Stop the server before you migrate: `migrate --yes` waits up to 60 seconds (`--lock-timeout`) for a server of release 0.1.15 or later to stop and then exits 6, and it does not detect a server of an earlier release.
 
 ```bash
 ./target/release/extenddb stop --config extenddb.toml
@@ -592,7 +592,7 @@ docker exec extenddb-cassandra cqlsh -u cassandra -p cassandra \
 | Symptom | Fix |
 |---|---|
 | `connection refused` on port 18443 | The server is not running: `./target/release/extenddb serve --config extenddb.toml` |
-| A daemon `serve` exits 1 with `Server failed to start: daemon process <pid> exited during startup` and syslog names pending catalog migrations (`serve --foreground` exits 3 and prints them) | Stop any running server, then `./target/release/extenddb migrate --config extenddb.toml --yes`, then start the server |
+| `serve` exits 3 and names pending catalog migrations | Stop any running server, then `./target/release/extenddb migrate --config extenddb.toml --yes`, then start the server |
 | `role "postgres" does not exist` | PostgreSQL runs as your user: omit `--pg-user` |
 | `password authentication failed for user "postgres"` or `Peer authentication failed for user "postgres"` | Give the `postgres` role a password and pass it in `EXTENDDB_PG_PASSWORD` ([Initialize on PostgreSQL](#initialize-on-postgresql)) |
 | `Ident authentication failed for user "postgres"` | The same, and switch the `host` lines of `pg_hba.conf` from `ident` to `scram-sha-256` as [Initialize on PostgreSQL](#initialize-on-postgresql) shows |
