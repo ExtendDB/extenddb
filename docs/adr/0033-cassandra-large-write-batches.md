@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-09
 - Deciders: ExtendDB Cassandra plugin contributors
-- Amends: ADR-0010, ADR-0018, ADR-0027
+- Amends: ADR-0010, ADR-0018
 
 ## Context
 
@@ -71,14 +71,25 @@ The paths that go through the units, and their order past the budget:
   claim release. The write then hands the marker to the ordinary outbox, whether
   its batches landed or one failed. Every batch carries the mutation timestamp
   pinned after the claim.
-- **DeleteItem, unclaimed.** The index tombstones and GSI queue rows, stamped
-  with the version read; the base row's lightweight transaction; the stream
-  record. A row whose version is null or a counter from before ADR-0027 runs
-  its tombstones and queue rows after the lightweight transaction, before the
-  record, stamped with the clock as before.
-- **DeleteItem, claimed.** The index tombstones, queue rows and TTL queue
-  deletes; the item's image and version deleted with the claim kept; the stream
-  record; the row's delete, which deletes the claim.
+- **DeleteItem, unclaimed** (TTL off). A lightweight transaction that holds
+  the row: it sets `prepared_txn_id` to the delete's own owner (a version 8
+  UUID, which no transaction and no TTL claim uses), with the TTL of a request
+  claim, if the row is still at the version read and has no owner. Then one
+  logged batch with the index tombstones, stamped one above the version read
+  as in the one batch (`version::delete_stamp`), the GSI queue rows applied at
+  that stamp, and the delete of the item's image and version; the stream
+  record; the row's delete, which ends the hold. A row whose version is null
+  or a counter takes the same order, with the clock as its tombstones' stamp.
+- **DeleteItem, claimed** (TTL on). The TTL claim is the hold. One logged batch
+  with the index tombstones, the GSI queue rows, the TTL queue delete and the
+  delete of the item's image and version; the stream record; the row's delete,
+  which deletes the claim. Every batch carries the mutation timestamp pinned
+  after the claim.
+- In both delete orders the first batch is built from the item's keys alone
+  (the table's key, each index's key and the TTL attribute): a tombstone and a
+  TTL queue delete need nothing else, and a GSI queue row of a delete carries
+  no new image, so the worker reads only those keys of the old one. That batch
+  is sent as one batch whatever its size.
 - **The TTL sweep's effects** (index tombstones, queue rows, the REMOVE record,
   replayed at the recorded delete timestamp), and its restore of a surviving
   item's index rows. The base row is deleted after them, as before.
@@ -88,7 +99,7 @@ The paths that go through the units, and their order past the budget:
   at the restore's stamp.
 
 BatchWriteItem, PartiQL statements and ImportTable reach these paths through
-PutItem and DeleteItem. Left out: TransactWriteItems and PartiQL
+PutItem, UpdateItem and DeleteItem (PartiQL `UPDATE` through UpdateItem). Left out: TransactWriteItems and PartiQL
 ExecuteTransaction, which send each member's index rows and record in one batch
 (issue #1764), and the GSI backfill of UpdateTable, which sends a page of index
 rows in one batch (issue #1765).
@@ -107,25 +118,35 @@ rows in one batch (issue #1765).
   its retry backoff and answers TransactionConflictException if every attempt
   meets the claim.
 - A write runs its base row before its effects, so a failure never leaves an
-  index row, stream record or queue row for an image that was not stored. A
-  delete runs its tombstones before the base row's delete, so a failure never
-  leaves index rows of a deleted item, which a retry would not remove because
-  it finds no item.
-- A write that wins the fence against a delete paused before it stores
-  `max(previous + 1, now)` and stamps its index rows with it. When the version
-  it read is ahead of its clock that is the version plus one, which ties with
-  tombstones stamped one above the version read, and a tombstone wins a tie:
-  the item stays stored without the index rows it shares with the deleted
-  image, where the one batch after the fence wrote nothing for a losing
-  delete. Stamped with the version read, the tombstones still remove every
-  index row of that image, whose stamps are at most that version, and sit
-  below every stamp a winner can choose. A row with a null or counter version
-  has index rows at coordinator time and a winner takes its own clock reading,
-  so no stamp is below every winner and above those rows; its effects stay
-  after the fence. Measured with a test hook that pauses the delete before its
-  fence while an update whose clock is behind the item's version wins: at one
-  above the version the updated item had no GSI or LSI row, synchronous or
-  queued, twice; at the version read it keeps both.
+  index row, stream record or queue row for an image that was not stored.
+- A delete writes nothing until it holds the row, and then removes the item's
+  image with its index rows, queue rows and TTL queue row in one logged batch.
+  A failure leaves the item stored with every index row and its TTL queue row,
+  or deleted with all of them gone. A delete that ran its tombstones before
+  deleting the base row, with the base row's lightweight transaction after
+  them, wrote them before it knew it would win: a write or a transaction's
+  PREPARE that took the row in between left the item stored without the index
+  rows those tombstones removed, which nothing rewrote. Measured with a test
+  hook that pauses the delete between its read and its next step: a PREPARE
+  that the transaction then rolls back, and an update whose index rows are
+  stamped below the tombstones (its clock behind the item's version, or TTL
+  enabled in the window so the update stamps its clock), each left a
+  100,000-byte item with no GSI and no LSI row. With the hold, the delete
+  that loses the row has written nothing and the item keeps both rows. The
+  delete's tombstones keep the one batch's stamp, one above the version read:
+  no other write lands between the hold and the delete, so any stamp at or
+  above the version read removes the image's rows, and the one above keeps
+  the one batch's argument for a create that follows the delete (ADR-0027).
+  The one batch within the budget is unchanged; whether it stamps the version
+  read or one above makes no difference there, because its fence has already
+  applied when it runs.
+- A delete's hold is a request claim in all but its owner's UUID version. A
+  writer or another delete that meets it retries as it does on a TTL table and
+  answers TransactionConflictException if every attempt meets it; a
+  transaction's PREPARE (`IF prepared_txn_id = null`) does not apply to a held
+  row and cancels with a `TransactionConflict` reason; a held row reads as the
+  item until the first batch, then as absent. Transaction recovery acts only on
+  rows whose owner is a transaction in its ledger, so it leaves a hold alone.
 - The TTL queue row is the effect nothing else rebuilds. The repair marker makes
   the TTL worker reconcile the key from the item at quorum on every pass while
   it stands, which is the mechanism ADR-0010 already uses for an ambiguous
@@ -139,20 +160,26 @@ rows in one batch (issue #1765).
   lightweight transaction. On a TTL-enabled table it is new for items past the
   budget: before, such a write was refused whole. The TTL queue row is repaired;
   a missing index row or stream record is not.
-- A failure between two batches of a delete leaves the item stored with some
-  index rows gone, and the client's retry deletes it, or, on a claimed delete
-  past the image's delete, the item deleted with no REMOVE record.
-- An unclaimed delete past the budget that loses its fence leaves its
-  tombstones and queue rows applied. They remove the rows of the image it
-  read that the winning write did not rewrite, which that write also removes,
-  and lose to every row the winner wrote. This is the one case where a
-  tombstone and an index row tie outside one batch (ADR-0027): a tombstone at
-  the version read ties only with the deleted image's own rows.
-- On a row whose version is null or a counter, a delete past the budget runs
-  every batch after the base row's delete. A failure between two of them
-  leaves the item deleted with its remaining index rows in place and no
-  REMOVE record, as a failure of the one batch did before. Such a row takes a
-  version on its next write.
+- A delete past the budget that fails before its first batch leaves the item
+  stored with its index rows, and the client's retry deletes it. One that
+  fails after it leaves the item deleted with no REMOVE record; nothing writes
+  that record later. On a failure the delete releases its hold; a process that
+  stops while holding the row leaves the hold until its TTL (120 seconds), and
+  until then a write to the key answers TransactionConflictException after its
+  retries.
+- A first batch that timed out can land after the delete released its hold.
+  It then deletes the image and index rows of the item it read, and a write
+  that landed on the key in between keeps its image cells (their timestamps
+  are later) but can lose index rows that tie with the tombstones.
+- Cassandra refuses the first batch, which leaves the item as it was and
+  answers 500, only when the keys of the item's indexes and the GSI queue
+  rows' index definitions pass `batch_size_fail_threshold` (many indexes with
+  large keys).
+- A delete on a table without TTL past the budget takes the hold where the one
+  batch took the fence, then runs three batches where the one batch ran one,
+  and releases the hold with a lightweight transaction off the request's path
+  (LATENCY_PLACEHOLDER). On a table with TTL it runs three batches where the
+  one batch ran one.
 - A marker is handed over once the write's batches have run. A process that
   stops in the middle leaves it for an hour, during which the worker reconciles
   the key on every pass. A batch that timed out and lands after the hand-over's

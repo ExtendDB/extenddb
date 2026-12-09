@@ -4,7 +4,6 @@
 - Date: 2026-10-21
 - Deciders: ExtendDB Cassandra plugin contributors
 - Amends: ADR-0020
-- Amended by: ADR-0033
 
 ## Context
 
@@ -90,9 +89,7 @@ the ledger's image.
 - With timestamps that increase with the version, a later version's index
   mutation beats an earlier version's whatever order the batches arrive in, and
   a tie between a tombstone and a cell can only occur within one batch, which
-  the same-row rule removes. ADR-0033 adds one more: a large delete's
-  tombstones written before its fence carry the version read, and tie only
-  with the rows of the image they delete.
+  the same-row rule removes.
 - `max(previous + 1, now)` keeps the value strictly increasing across the row's
   history by construction and keeps it in the domain of the timestamps Cassandra
   assigns to writes that carry none (TTL expiration, rows written before this
