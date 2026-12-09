@@ -992,7 +992,6 @@ async fn test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was() {
         let table =
             crate::helpers::TestTable::new(&engine, "RecoveryRollbackDelete", has_sort_key).await;
         let keyspace = engine.account_keyspace(&table.key_info.account_id);
-        let data_table = crate::helpers::data_table(&engine, &table);
         let sk_val = has_sort_key.then_some("s");
         for held in [
             DeletedKey::NoItem,
@@ -1014,25 +1013,8 @@ async fn test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was() {
                 DeletedKey::OtherMarker => Uuid::new_v4(),
                 DeletedKey::NoItem | DeletedKey::Item => txn_id,
             };
-            let where_key = match sk_val {
-                Some(sk) => format!("pk = '{pk}' AND sk_s = '{sk}'"),
-                None => format!("pk = '{pk}'"),
-            };
-            let fence = format!(
-                "UPDATE {data_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
-                 WHERE {where_key} IF prepared_txn_id = null"
-            );
-            assert!(
-                extenddb_storage_cassandra::cassandra_util::apply_lwt::<StorageError>(
-                    &engine.session_arc(),
-                    &fence,
-                    cdrs_tokio::query_values!(marker, 1_i64),
-                    "prepare by hand",
-                )
-                .await
-                .unwrap(),
-                "{case}: the fence applied"
-            );
+            let sk = sk_val.map(cdrs_tokio::types::value::Value::from);
+            crate::helpers::prepare_row(&engine, &table, &pk, sk, marker).await;
             let ops = serde_json::json!([{
                 "op": "DELETE",
                 "table_id": table.key_info.table_id,
