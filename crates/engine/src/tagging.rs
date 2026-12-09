@@ -83,7 +83,11 @@ fn table_name_of(resource: &str) -> &str {
     tail.split('/').next().unwrap_or(tail)
 }
 
-/// Validate that the ARN refers to an existing table owned by the caller.
+/// Validate that the ARN names a resource of the caller's: an existing table,
+/// a stream ARN under an existing table, or a stream that `DescribeStream`
+/// resolves after its table is deleted. Under an existing table the stream
+/// label is not checked, where the service answers `ResourceNotFoundException`
+/// for a label the table never had (#452).
 ///
 /// The error classes and messages below match `DynamoDB`, verified against the
 /// service:
@@ -98,7 +102,8 @@ fn table_name_of(resource: &str) -> &str {
 /// | Account differs from the caller's | `AccessDeniedException` |
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
-/// | Table does not exist | `ResourceNotFoundException` |
+/// | Table ARN of a table that does not exist | `ResourceNotFoundException` |
+/// | Stream ARN whose table does not exist and that `DescribeStream` does not resolve | `ResourceNotFoundException` |
 ///
 /// Account is checked before the partition, service, and region, matching the
 /// service: a cross-account ARN is denied without revealing whether its other
@@ -189,7 +194,9 @@ fn validate_arn_shape_and_account<'a>(
 }
 
 /// Second half of [`validate_resource_arn`]: the partition, service and region,
-/// then the table's existence. `fields` is the first half's parse of `arn`.
+/// then the table's existence, and for a stream ARN whose table is missing,
+/// whether `DescribeStream` resolves the stream. `fields` is the first half's
+/// parse of `arn`.
 async fn validate_arn_region_and_table(
     fields: extenddb_core::arn::ArnFields<'_>,
     arn: &str,
@@ -226,7 +233,8 @@ async fn validate_arn_region_and_table(
             .await
             .map(|_| ())
             .map_err(|e| match e {
-                StorageError::TableNotFound(_) => not_found(),
+                // A stream ARN that does not parse names no stream either.
+                StorageError::TableNotFound(_) | StorageError::Validation(_) => not_found(),
                 other => sanitize_storage_error(other),
             }),
         Err(StorageError::TableNotFound(_)) => Err(not_found()),

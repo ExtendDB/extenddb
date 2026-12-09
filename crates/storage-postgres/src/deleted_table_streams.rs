@@ -148,25 +148,36 @@ impl PostgresEngine {
             .collect()
     }
 
-    /// The rows a stream ARN's table name can name, the live table first and
-    /// then the deleted ones, and the shard rows of all of them.
+    /// The rows a stream ARN's table name can name and their shard rows: the
+    /// live table, and only when it does not have the stream `label`, the
+    /// deleted tables of the name after it.
     pub(crate) async fn stream_candidates(
         &self,
         account_id: &str,
         table_name: &str,
+        label: &str,
     ) -> Result<(Vec<(TableStreamRow, serde_json::Value)>, Vec<ShardRow>), StorageError> {
         let mut candidates: Vec<_> = self
             .stream_table_row(account_id, table_name)
             .await?
             .into_iter()
             .collect();
+        let ids: Vec<String> = candidates.iter().map(|(t, _)| t.table_id.clone()).collect();
+        let mut shards = self.stream_shard_rows(&ids).await?;
+        if stream_lineage::table_with_stream(&candidates, &shards, label).is_some() {
+            return Ok((candidates, shards));
+        }
+        let live = candidates.len();
         candidates.extend(
             self.deleted_stream_rows(account_id, Some(table_name))
                 .await?,
         );
-        extenddb_storage::stream_lineage::without_shadowed_deleted(&mut candidates, |(t, _)| t);
-        let ids: Vec<String> = candidates.iter().map(|(t, _)| t.table_id.clone()).collect();
-        let shards = self.stream_shard_rows(&ids).await?;
+        stream_lineage::without_shadowed_deleted(&mut candidates, |(t, _)| t);
+        let ids: Vec<String> = candidates[live..]
+            .iter()
+            .map(|(t, _)| t.table_id.clone())
+            .collect();
+        shards.extend(self.stream_shard_rows(&ids).await?);
         Ok((candidates, shards))
     }
 

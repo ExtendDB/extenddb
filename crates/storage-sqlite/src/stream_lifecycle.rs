@@ -238,25 +238,38 @@ impl SqliteEngine {
             .collect()
     }
 
-    /// The rows a stream ARN's table name can name, the live table first and
-    /// then the deleted ones, and the shard rows of all of them.
+    /// The rows a stream ARN's table name can name and their shard rows: the
+    /// live table, and only when it does not have the stream `label`, the
+    /// deleted tables of the name after it.
     pub(crate) async fn stream_candidates(
         &self,
         account_id: &str,
         table_name: &str,
+        label: &str,
     ) -> Result<(Vec<(TableStreamRow, String)>, Vec<ShardRow>), StorageError> {
+        use extenddb_storage::stream_lineage::{table_with_stream, without_shadowed_deleted};
         let mut candidates: Vec<(TableStreamRow, String)> = self
             .stream_table_row(account_id, table_name)
             .await?
             .into_iter()
             .collect();
+        let mut shards = Vec::new();
+        for (t, _) in &candidates {
+            shards.extend(
+                self.stream_shard_rows(account_id, Some(&t.table_id))
+                    .await?,
+            );
+        }
+        if table_with_stream(&candidates, &shards, label).is_some() {
+            return Ok((candidates, shards));
+        }
+        let live = candidates.len();
         candidates.extend(
             self.deleted_stream_rows(account_id, Some(table_name))
                 .await?,
         );
-        extenddb_storage::stream_lineage::without_shadowed_deleted(&mut candidates, |(t, _)| t);
-        let mut shards = Vec::new();
-        for (t, _) in &candidates {
+        without_shadowed_deleted(&mut candidates, |(t, _)| t);
+        for (t, _) in &candidates[live..] {
             shards.extend(
                 self.stream_shard_rows(account_id, Some(&t.table_id))
                     .await?,

@@ -108,6 +108,17 @@ impl MongoEngine {
             .await
             .map_err(crate::write_conflict::transaction_error)?
             .ok_or_else(|| StorageError::Internal(format!("Table {table_name} not found")))?;
+        // DeleteTable marks the table DELETING before it drops the collection
+        // and closes the shards, so a write that reads it here aborts, which
+        // also undoes its write into a collection already dropped. A disable
+        // stores the specification before it closes the shards, so a write
+        // that reads it records nothing and leaves the close uncontended.
+        if table_doc.get_str("table_status") == Ok("DELETING") {
+            return Err(StorageError::TableNotFound(table_name.to_owned()));
+        }
+        if !crate::stream_lifecycle::spec_of(&table_doc).is_some_and(|s| s.stream_enabled) {
+            return Ok(None);
+        }
         let table_id = table_doc.get_str("table_id").unwrap_or_default();
 
         let shards_coll = self.data_db.collection::<Document>("stream_shards");
@@ -322,7 +333,9 @@ impl StreamEngine for MongoEngine {
         let exclusive_start_shard_id = input.exclusive_start_shard_id.clone();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn_val)?;
-            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
+            let (candidates, shards) = self
+                .stream_candidates(&account_id, &table_name, &stream_label)
+                .await?;
             let (table, table_doc) =
                 stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
                     .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn_val))?;
@@ -491,7 +504,9 @@ impl StreamEngine for MongoEngine {
         let shard_id = shard_id.to_owned();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn_val)?;
-            let (candidates, shards) = self.stream_candidates(&account_id, &table_name).await?;
+            let (candidates, shards) = self
+                .stream_candidates(&account_id, &table_name, &stream_label)
+                .await?;
             stream_lineage::validate_shard(
                 stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
                     .map(|(t, _)| t),

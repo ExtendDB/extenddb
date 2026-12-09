@@ -23,8 +23,12 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active, wait_for_deleted
+from conftest import _is_real_dynamodb, wait_for_active, wait_for_deleted
 from management_helpers import ManagementClient
+
+pytestmark = pytest.mark.skipif(
+    _is_real_dynamodb(), reason="accounts are created through ExtendDB's management API"
+)
 
 ALLOW_ALL = {
     "Version": "2012-10-17",
