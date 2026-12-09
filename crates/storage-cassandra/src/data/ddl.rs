@@ -552,15 +552,19 @@ pub(crate) async fn backfill_gsi(
             break;
         }
 
-        // Get the token of the last pk to use as the next page cursor.
+        // Get the token of the last pk to use as the next page cursor. The
+        // partitioner is evaluated on the key text, as `scan_key_in_segment_impl`
+        // does: a read of the partition (`SELECT token(pk) ... WHERE pk = ?`)
+        // scans every row of it, deleted rows included, and fails past
+        // `tombstone_failure_threshold` (issue #1496). `token(?)` reads the one
+        // row of `system.local` and no row of the data table, so it also gives
+        // the token of a partition deleted after the backfill read the page.
         if let Some(last_row) = rows.last() {
             let pk: String = crate::cassandra_util::get_column(last_row, "pk", "backfill_gsi")?;
-            let token_query = format!(
-                "SELECT token(pk) AS tok FROM {account_keyspace}.{base_table} WHERE pk = ?"
-            );
-            let tok_rows = crate::cassandra_util::query_rows::<StorageError>(
+            crate::test_hooks::before_backfill_token(table_id).await;
+            let tok_rows = crate::cassandra_util::system_read::<StorageError>(
                 session,
-                &token_query,
+                "SELECT token(?) AS tok FROM system.local",
                 cdrs_tokio::query_values!(pk.as_str()),
                 "backfill_gsi_token",
             )
