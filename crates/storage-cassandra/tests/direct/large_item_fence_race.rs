@@ -21,7 +21,9 @@ use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::pause_delete_before_fence;
 
 use crate::helpers::setup_engine;
-use crate::large_item_support::{Shape, assert_written, create, s, sized_item, stream_capture};
+use crate::large_item_support::{
+    Shape, assert_deleted, assert_written, create, s, sized_item, stream_capture,
+};
 
 fn keyspace(key_info: &TableKeyInfo) -> String {
     format!("extenddb_ttl_test_account_{}", key_info.account_id)
@@ -37,6 +39,13 @@ fn key_of(item: &Item) -> Item {
 /// Move the version of the table's one base row to an hour past the clock,
 /// as a write from a host whose clock ran ahead leaves it.
 async fn set_version_ahead(engine: &CassandraEngine, key_info: &TableKeyInfo) -> i64 {
+    let ahead = chrono::Utc::now().timestamp_micros() + 3_600_000_000;
+    set_version(engine, key_info, ahead).await;
+    ahead
+}
+
+/// Set the version of the table's one base row to `version`.
+async fn set_version(engine: &CassandraEngine, key_info: &TableKeyInfo, version: i64) {
     let table = format!(
         "{}.items_{}",
         keyspace(key_info),
@@ -53,16 +62,14 @@ async fn set_version_ahead(engine: &CassandraEngine, key_info: &TableKeyInfo) ->
         .unwrap();
     assert_eq!(rows.len(), 1, "one base row");
     let pk: String = rows[0].get_r_by_name("pk").unwrap();
-    let ahead = chrono::Utc::now().timestamp_micros() + 3_600_000_000;
     engine
         .session_arc()
         .query_with_values(
             format!("UPDATE {table} SET version = ? WHERE pk = ? AND sk_n = 1"),
-            cdrs_tokio::query_values!(ahead, pk.as_str()),
+            cdrs_tokio::query_values!(version, pk.as_str()),
         )
         .await
         .unwrap();
-    ahead
 }
 
 /// `n = :one`, the condition the delete carries.
@@ -181,4 +188,49 @@ async fn test_a_write_that_wins_a_large_delete_fence_keeps_its_queued_gsi_row() 
         ttl: false,
     };
     a_write_that_wins_the_fence_keeps_its_index_rows("LargeFenceRaceQueued", shape).await;
+}
+
+/// A large delete of a row whose version is a write counter, as a row last
+/// written before versions were clock readings holds, removes the item from
+/// the table and both indexes and records one REMOVE.
+#[tokio::test]
+async fn test_a_large_delete_of_a_row_with_a_counter_version_removes_its_index_rows() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let shape = Shape {
+        gsi: true,
+        gsi_queued: false,
+        lsi: Some(ProjectionType::All),
+        stream: true,
+        ttl: false,
+    };
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, "LargeCounterDelete", shape).await;
+    let stream = stream_capture(shape);
+    let maps = ExpressionMaps::default();
+    let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), None);
+    engine
+        .put_item(&key_info, item.clone(), false, None, &maps, stream.as_ref())
+        .await
+        .unwrap();
+    set_version(&engine, &key_info, 7).await;
+    let deleted = engine
+        .delete_item(
+            &key_info,
+            &key_of(&item),
+            true,
+            None,
+            &maps,
+            stream.as_ref(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        deleted.as_ref() == Some(&item),
+        "the delete returns the item"
+    );
+    let insert = ("Insert", Some(&item), None);
+    let remove = ("Remove", None, Some(&item));
+    assert_deleted(&engine, &key_info, shape, &item, &[insert, remove]).await;
 }
