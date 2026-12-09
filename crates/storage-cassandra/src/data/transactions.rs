@@ -615,15 +615,11 @@ impl CassandraEngine {
                 .map_err(key_type_mismatch_cancel)?;
 
                 // Read existing item
-                let TransactionRow {
-                    item: mut existing,
-                    mut version,
-                    mut item_data,
-                    ..
-                } = self
+                let row = self
                     .fetch_item_for_transaction(key_info, item, None)
                     .await
                     .map_err(prepare_read_error_reason)?;
+                let existing = &row.item;
 
                 tracing::debug!(
                     "prepare Put: table={} pk_keys={:?} existing={}",
@@ -680,47 +676,19 @@ impl CassandraEngine {
                 // PREPARE acquisition order (see its doc comment): it removes the
                 // mutual-abort livelock that made repeated waits necessary in the
                 // first place, so a single wait-and-retry here resolves quickly.
-                let mut attempt = 0u32;
-                loop {
-                    attempt += 1;
-                    match self
-                        .prepare_item(
-                            key_info,
-                            item,
-                            txn_id,
-                            txn_timestamp,
-                            existing.is_none(),
-                            version,
-                            item_data.as_deref(),
-                        )
-                        .await
-                    {
-                        Ok(()) => break,
-                        Err(r) if r.code == "TransactionConflict" && attempt < 5 => {
-                            // Lost the INSERT IF NOT EXISTS race (new item),
-                            // another transaction holds the prepare marker on an
-                            // existing row, or a single-item write changed the
-                            // row since the read.
-                            TransactionRow {
-                                item: existing,
-                                version,
-                                item_data,
-                                ..
-                            } = self
-                                .read_again_for_marker(
-                                    key_info,
-                                    item,
-                                    *condition,
-                                    maps,
-                                    *return_values_on_ccf,
-                                )
-                                .await?;
-                        }
-                        // Retries exhausted: surface as a conflict, matching
-                        // DynamoDB's behaviour for persistent write contention.
-                        Err(r) => return Err(r),
-                    }
-                }
+                let existing = self
+                    .prepare_item_with_read_again(
+                        key_info,
+                        item,
+                        txn_id,
+                        txn_timestamp,
+                        true,
+                        row,
+                        *condition,
+                        maps,
+                        *return_values_on_ccf,
+                    )
+                    .await?;
                 Ok((None, Self::pre_commit_json(existing.as_ref())?))
             }
             TransactWriteOp::Delete {
@@ -740,15 +708,11 @@ impl CassandraEngine {
                 .map_err(key_type_mismatch_cancel)?;
 
                 // Read existing item
-                let TransactionRow {
-                    item: mut existing,
-                    mut version,
-                    mut item_data,
-                    ..
-                } = self
+                let row = self
                     .fetch_item_for_transaction(key_info, key, None)
                     .await
                     .map_err(prepare_read_error_reason)?;
+                let existing = &row.item;
 
                 // Evaluate condition
                 let empty = Item::new();
@@ -778,7 +742,7 @@ impl CassandraEngine {
                 // test_deletes_of_missing_items_serialize); it takes the
                 // UPDATE-IF marker below, as a delete of an item that already
                 // exists does on the real row.
-                if condition.is_some() && existing.is_none() {
+                let existing = if condition.is_some() && existing.is_none() {
                     self.check_partition_max_delete_timestamp(key_info, key, txn_timestamp)
                         .await?;
                     let mut attempt = 0u32;
@@ -819,6 +783,7 @@ impl CassandraEngine {
                             Err(r) => return Err(r),
                         }
                     }
+                    None
                 } else {
                     // Delete of an existing item (mark the real row), or an
                     // unconditional delete of a missing item (the UPDATE-IF
@@ -826,43 +791,22 @@ impl CassandraEngine {
                     // removes). When a single-item write or another
                     // transaction changed the row since the read, the marker
                     // fails, and the delete reads the row again and evaluates
-                    // its condition again, as the Put arm does.
-                    let mut attempt = 0u32;
-                    loop {
-                        attempt += 1;
-                        match self
-                            .prepare_item(
-                                key_info,
-                                key,
-                                txn_id,
-                                txn_timestamp,
-                                false,
-                                version,
-                                item_data.as_deref(),
-                            )
-                            .await
-                        {
-                            Ok(()) => break,
-                            Err(r) if r.code == "TransactionConflict" && attempt < 5 => {
-                                TransactionRow {
-                                    item: existing,
-                                    version,
-                                    item_data,
-                                    ..
-                                } = self
-                                    .read_again_for_marker(
-                                        key_info,
-                                        key,
-                                        *condition,
-                                        maps,
-                                        *return_values_on_ccf,
-                                    )
-                                    .await?;
-                            }
-                            Err(r) => return Err(r),
-                        }
-                    }
-                }
+                    // its condition again, as the Put arm does. A delete whose
+                    // read again finds the key absent also takes the UPDATE-IF
+                    // marker on the absent row.
+                    self.prepare_item_with_read_again(
+                        key_info,
+                        key,
+                        txn_id,
+                        txn_timestamp,
+                        false,
+                        row,
+                        *condition,
+                        maps,
+                        *return_values_on_ccf,
+                    )
+                    .await?
+                };
                 Ok((None, Self::pre_commit_json(existing.as_ref())?))
             }
             TransactWriteOp::Update {
@@ -1420,31 +1364,62 @@ impl CassandraEngine {
         .await
     }
 
-    /// Read a Put or Delete member's item again after its PREPARE marker
-    /// failed, waiting for a transaction that holds the row to commit or roll
-    /// back, and evaluate the member's condition over what the key holds now.
-    /// The condition held over the image the first read returned, which a
-    /// single-item write may have replaced or deleted since.
-    async fn read_again_for_marker(
+    /// Plant a Put or Delete member's PREPARE marker on `row`, the row its
+    /// read returned, and return the item of the row the marker holds. When
+    /// the marker fails with `TransactionConflict` (a writer won the INSERT
+    /// race, another transaction holds the row, or a single-item write
+    /// changed the row since the read), read the row again, waiting for a
+    /// transaction that holds it, evaluate the member's condition over what
+    /// the key holds now, and plant the marker again, five markers at most.
+    /// With `insert_when_absent` (a Put), an absent key takes the INSERT
+    /// marker; otherwise it takes the UPDATE-IF marker.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_item_with_read_again(
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
+        txn_id: Uuid,
+        txn_timestamp: i64,
+        insert_when_absent: bool,
+        mut row: TransactionRow,
         condition: Option<&extenddb_core::expression::Expr>,
         maps: &ExpressionMaps,
         return_values_on_ccf: ReturnValuesOnConditionCheckFailure,
-    ) -> Result<TransactionRow, CancellationReason> {
-        let row = self
-            .fetch_item_for_transaction(key_info, key, None)
-            .await
-            .map_err(prepare_read_error_reason)?;
-        eval_condition(
-            condition,
-            row.item.as_ref().unwrap_or(&Item::new()),
-            maps,
-            return_values_on_ccf,
-            row.item.as_ref(),
-        )?;
-        Ok(row)
+    ) -> Result<Option<Item>, CancellationReason> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self
+                .prepare_item(
+                    key_info,
+                    key,
+                    txn_id,
+                    txn_timestamp,
+                    insert_when_absent && row.item.is_none(),
+                    row.version,
+                    row.item_data.as_deref(),
+                )
+                .await
+            {
+                Ok(()) => return Ok(row.item),
+                Err(r) if r.code == "TransactionConflict" && attempt < 5 => {
+                    row = self
+                        .fetch_item_for_transaction(key_info, key, None)
+                        .await
+                        .map_err(prepare_read_error_reason)?;
+                    eval_condition(
+                        condition,
+                        row.item.as_ref().unwrap_or(&Item::new()),
+                        maps,
+                        return_values_on_ccf,
+                        row.item.as_ref(),
+                    )?;
+                }
+                // Retries exhausted: surface as a conflict, matching
+                // DynamoDB's behaviour for persistent write contention.
+                Err(r) => return Err(r),
+            }
+        }
     }
 
     /// Fetch a row for transaction: its `item_data`, whether PREPARE created
