@@ -1091,14 +1091,7 @@ fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     }
 
     // Every key attribute must have a definition
-    for attr in &key_attrs {
-        if !def_names.contains(attr) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: Some index key attributes are not defined in AttributeDefinitions. Keys: [{attr}], AttributeDefinitions: [{}]",
-                format_attr_defs(&input.attribute_definitions)
-            )));
-        }
-    }
+    validate_keys_defined(key_attrs.iter().copied(), &input.attribute_definitions)?;
 
     // Every definition must be used by a key
     for def in &def_names {
@@ -1110,6 +1103,24 @@ fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), Dynamo
         }
     }
 
+    Ok(())
+}
+
+/// Every attribute `keys` names has a definition in `defs`; the first that
+/// has none is named in the `ValidationException`.
+fn validate_keys_defined<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    defs: &[AttributeDefinition],
+) -> Result<(), DynamoDbError> {
+    for key in keys {
+        if !defs.iter().any(|d| d.attribute_name == key) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Some index key attributes are not \
+                 defined in AttributeDefinitions. Keys: [{key}], AttributeDefinitions: [{}]",
+                format_attr_defs(defs)
+            )));
+        }
+    }
     Ok(())
 }
 

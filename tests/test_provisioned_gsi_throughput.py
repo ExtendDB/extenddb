@@ -200,6 +200,12 @@ def test_a_provisioned_gsi_without_throughput_is_refused(
     assert refused_create(dynamodb_client_no_validation, unique_table_name, body) == missing(index)
 
 
+INCLUDE = {"ProjectionType": "INCLUDE"}
+INCLUDE_SENTENCE = f"{INVALID}ProjectionType is INCLUDE, but NonKeyAttributes is not specified"
+# The service lists every undefined key (``Keys: [sk, pk]``) and ExtendDB the first.
+UNDEFINED_PK = (f"{INVALID}Some index key attributes are not defined in AttributeDefinitions. Keys: [", "pk")
+
+
 def at_least_one(path):
     return (
         f"1 validation error detected: Value '0' at '{path}.readCapacityUnits' failed to "
@@ -298,6 +304,114 @@ BEFORE = [
         # The service names the member (globalSecondaryIndexes.2.member.keySchema)
         # and ExtendDB the index (gsi2), each in its own words.
         ("keyschema",),
+    ),
+] + [
+    # Rows measured on 2026-12-09, twice each: the table's key definitions,
+    # the local secondary indexes and each earlier GSI, in the service's order.
+    (
+        "earlier_gsi_projection",
+        table(
+            AttributeDefinitions=defs("pk", "g", "h"),
+            GlobalSecondaryIndexes=[gsi("gsi1", pt=dict(PT), projection=INCLUDE), gsi("gsi2", [hash_("h")])],
+        ),
+        INCLUDE_SENTENCE,
+    ),
+    (
+        "table_key_undefined_before_lsi_projection",
+        with_range(AttributeDefinitions=defs("sk", "g", "l"), LocalSecondaryIndexes=[lsi(projection=INCLUDE)]),
+        UNDEFINED_PK,
+    ),
+    (
+        "table_key_undefined_before_lsi_hash_differs",
+        with_range(AttributeDefinitions=defs("sk", "g", "l"), LocalSecondaryIndexes=[lsi(keys=[hash_("g"), range_("l")])]),
+        UNDEFINED_PK,
+    ),
+    (
+        "table_key_undefined_before_six_lsis",
+        with_range(AttributeDefinitions=defs("sk", "g", "l"), LocalSecondaryIndexes=[lsi(f"lsi{i}") for i in range(6)]),
+        UNDEFINED_PK,
+    ),
+    (
+        "table_key_undefined_before_lsi_without_range",
+        table(AttributeDefinitions=defs("g", "l"), LocalSecondaryIndexes=[lsi()]),
+        UNDEFINED_PK,
+    ),
+    (
+        "lsi_key_undefined_before_lsi_projection",
+        with_range(AttributeDefinitions=defs("pk", "sk", "g"), LocalSecondaryIndexes=[lsi(projection=INCLUDE)]),
+        f"{INVALID}Some index key attributes are not defined in AttributeDefinitions. Keys: [l...",
+    ),
+    (
+        "six_lsis_before_lsi_key_undefined",
+        with_range(AttributeDefinitions=defs("pk", "sk", "g"), LocalSecondaryIndexes=[lsi(f"lsi{i}") for i in range(6)]),
+        (INVALID, "LocalSecondaryIndexes", "exceeds", "limit of 5"),
+    ),
+    (
+        "lsi_projection_before_earlier_gsi_key_undefined",
+        with_range(
+            AttributeDefinitions=defs("pk", "sk", "h", "l"),
+            GlobalSecondaryIndexes=[gsi("gsi1", [hash_("q")], pt=dict(PT)), gsi("gsi2", [hash_("h")])],
+            LocalSecondaryIndexes=[lsi(projection=INCLUDE)],
+        ),
+        INCLUDE_SENTENCE,
+    ),
+    (
+        "lsi_hash_differs_before_earlier_gsi_key_undefined",
+        with_range(
+            AttributeDefinitions=defs("pk", "sk", "h", "l", "g"),
+            GlobalSecondaryIndexes=[gsi("gsi1", [hash_("q")], pt=dict(PT)), gsi("gsi2", [hash_("h")])],
+            LocalSecondaryIndexes=[lsi(keys=[hash_("g"), range_("l")])],
+        ),
+        (INVALID, "KeySchema", "table"),
+    ),
+    (
+        "lsi_projection_before_earlier_gsi_projection",
+        with_range(
+            AttributeDefinitions=defs("pk", "sk", "g", "h", "l"),
+            GlobalSecondaryIndexes=[
+                gsi("gsi1", pt=dict(PT), projection={"ProjectionType": "KEYS_ONLY", "NonKeyAttributes": ["a"]}),
+                gsi("gsi2", [hash_("h")]),
+            ],
+            LocalSecondaryIndexes=[lsi(projection=INCLUDE)],
+        ),
+        INCLUDE_SENTENCE,
+    ),
+    (
+        "earlier_gsi_key_undefined_before_its_projection",
+        table(
+            AttributeDefinitions=defs("pk", "h"),
+            GlobalSecondaryIndexes=[gsi("gsi1", [hash_("q")], pt=dict(PT), projection=INCLUDE), gsi("gsi2", [hash_("h")])],
+        ),
+        f"{INVALID}Some index key attributes are not defined in AttributeDefinitions. Keys: [q]...",
+    ),
+    (
+        "table_key_undefined_before_earlier_gsi_projection",
+        table(
+            AttributeDefinitions=defs("g", "h"),
+            GlobalSecondaryIndexes=[gsi("gsi1", pt=dict(PT), projection=INCLUDE), gsi("gsi2", [hash_("h")])],
+        ),
+        f"{INVALID}Some index key attributes are not defined in AttributeDefinitions. Keys: [pk]...",
+    ),
+    (
+        "first_gsi_projection_before_second_gsi_shape",
+        table(
+            AttributeDefinitions=defs("pk", "g", "h", "k"),
+            GlobalSecondaryIndexes=[
+                gsi("gsi0", [hash_("k")], pt=dict(PT), projection=INCLUDE),
+                gsi("gsi1", [range_("g")], pt=dict(PT)),
+                gsi("gsi2", [hash_("h")]),
+            ],
+        ),
+        INCLUDE_SENTENCE,
+    ),
+    (
+        "lsi_hash_differs_before_earlier_gsi_projection",
+        with_range(
+            AttributeDefinitions=defs("pk", "sk", "g", "h", "l"),
+            GlobalSecondaryIndexes=[gsi("gsi1", pt=dict(PT), projection=INCLUDE), gsi("gsi2", [hash_("h")])],
+            LocalSecondaryIndexes=[lsi(keys=[hash_("g"), range_("l")])],
+        ),
+        (INVALID, "KeySchema", "table"),
     ),
 ]
 

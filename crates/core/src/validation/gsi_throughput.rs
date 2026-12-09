@@ -12,7 +12,7 @@
 //! `OnDemandThroughput` on the index does not stand in for it.
 //!
 //! Where it sits among the other `CreateTable` checks that ExtendDB makes
-//! (same measurements, and the vector index rows on 2026-12-09):
+//! (same measurements, and the vector index and order rows of 2026-12-09):
 //!
 //! - After the checks `validate_create_table_constraints` makes (the table's
 //!   own throughput, a throughput below 1, an index name), after a tag key
@@ -22,12 +22,14 @@
 //!   an empty vector attribute name). Its other rules (`Dimensions` above
 //!   4096, the search schema, the count, the billing mode, conflicting
 //!   dimensions, a defined vector attribute) come after.
-//! - After the faults of the local secondary indexes: their key schema, their
-//!   count, a table without a range key, and their projection.
-//! - After the faults of the GSIs listed before it: their key schema shape and
-//!   key definitions.
-//! - After an undefined key attribute of the table, of a local secondary
-//!   index, or of a GSI listed before it.
+//! - After an undefined key attribute of the table, which the service also
+//!   reports before the local secondary index faults and the GSIs listed
+//!   before this one.
+//! - After the faults of the local secondary indexes, in this order: their
+//!   key schema, their count, a table without a range key, an undefined key,
+//!   and their projection.
+//! - After the faults of each GSI listed before it, index by index: its key
+//!   schema shape, an undefined key, and its projection.
 //! - Before the faults of the index it names: its key schema shape, a key
 //!   attribute with no definition, a key attribute named twice, and its
 //!   projection.
@@ -43,7 +45,7 @@
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
-    check_projection, format_attr_defs, validate_gsi_key_schema_list, validate_lsi_count,
+    check_projection, validate_gsi_key_schema_list, validate_keys_defined, validate_lsi_count,
     validate_lsi_key_schemas, validate_lsi_requires_range_key,
 };
 use crate::error::DynamoDbError;
@@ -58,8 +60,8 @@ use crate::types::{BillingMode, CreateTableInput, KeySchemaElement};
 /// # Errors
 ///
 /// `ValidationException` for the first failed check.
-pub(super) fn validate_gsi_throughput_specified(
-    input: &CreateTableInput,
+pub(super) fn validate_gsi_throughput_specified<'a>(
+    input: &'a CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
     if input.billing_mode.unwrap_or(BillingMode::Provisioned) != BillingMode::Provisioned {
@@ -85,56 +87,34 @@ pub(super) fn validate_gsi_throughput_specified(
         )?;
     }
 
+    let names = |keys: &'a [KeySchemaElement]| keys.iter().map(|k| k.attribute_name.as_str());
+    validate_keys_defined(names(&input.key_schema), &input.attribute_definitions)?;
+
     validate_lsi_key_schemas(input)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
-    for lsi in input.local_secondary_indexes.iter().flatten() {
+    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
+    validate_keys_defined(
+        lsis.iter().flat_map(|l| names(&l.key_schema)),
+        &input.attribute_definitions,
+    )?;
+    for lsi in lsis {
         check_projection(&lsi.projection)?;
     }
 
-    validate_gsi_key_schema_list(&gsis[..position])?;
-
-    let keys = input
-        .key_schema
-        .iter()
-        .chain(gsis[..position].iter().flat_map(|g| &g.key_schema))
-        .chain(
-            input
-                .local_secondary_indexes
-                .iter()
-                .flatten()
-                .flat_map(|l| &l.key_schema),
-        );
-    validate_keys_defined(input, keys)?;
+    // Each GSI listed before it, in turn: its key schema shape, its key
+    // definitions, its projection.
+    for gsi in &gsis[..position] {
+        validate_gsi_key_schema_list(std::slice::from_ref(gsi))?;
+        validate_keys_defined(names(&gsi.key_schema), &input.attribute_definitions)?;
+        check_projection(&gsi.projection)?;
+    }
 
     Err(DynamoDbError::ValidationException(format!(
         "One or more parameter values were invalid: ProvisionedThroughput is not specified \
          for index: {}",
         gsis[position].index_name
     )))
-}
-
-/// Every attribute `keys` names has a definition, with the sentence
-/// `validate_attribute_definitions` writes for the first one that has none.
-fn validate_keys_defined<'a>(
-    input: &CreateTableInput,
-    keys: impl Iterator<Item = &'a KeySchemaElement>,
-) -> Result<(), DynamoDbError> {
-    for key in keys {
-        if !input
-            .attribute_definitions
-            .iter()
-            .any(|d| d.attribute_name == key.attribute_name)
-        {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: Some index key attributes are not \
-                 defined in AttributeDefinitions. Keys: [{}], AttributeDefinitions: [{}]",
-                key.attribute_name,
-                format_attr_defs(&input.attribute_definitions)
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -343,6 +323,38 @@ mod tests {
             message(with_vector(nameless)),
             "VectorAttribute.AttributeName must not be empty"
         );
+    }
+
+    #[test]
+    fn an_earlier_gsi_s_projection_comes_first() {
+        let mut include = gsi("gsi1", hash("g"), true);
+        include["Projection"] = json!({ "ProjectionType": "INCLUDE" });
+        let body = table(json!([include, gsi("gsi2", hash("h"), false)]));
+        assert_eq!(
+            message(body),
+            "One or more parameter values were invalid: ProjectionType is INCLUDE, but \
+             NonKeyAttributes is not specified"
+        );
+    }
+
+    #[test]
+    fn an_undefined_table_key_comes_before_the_local_index_faults() {
+        let mut body = table(json!([gsi("gsi1", hash("g"), false)]));
+        body["KeySchema"] = json!([
+            { "AttributeName": "pk", "KeyType": "HASH" },
+            { "AttributeName": "sk", "KeyType": "RANGE" },
+        ]);
+        body["AttributeDefinitions"] = json!([
+            { "AttributeName": "sk", "AttributeType": "S" },
+            { "AttributeName": "g", "AttributeType": "S" },
+            { "AttributeName": "l", "AttributeType": "S" },
+        ]);
+        body["LocalSecondaryIndexes"] = json!([{
+            "IndexName": "lsi1",
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }, { "AttributeName": "l", "KeyType": "RANGE" }],
+            "Projection": { "ProjectionType": "INCLUDE" },
+        }]);
+        assert!(message(body).contains("Keys: [pk]"));
     }
 
     #[test]
