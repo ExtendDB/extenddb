@@ -15,9 +15,24 @@ The module skips when the target backend does not support SearchVectors.
 
 from __future__ import annotations
 
-import pytest
+import json
+import os
+import uuid
 
-from search_vectors_wire import SEARCH_NOT_SUPPORTED, message, signed_post
+import pytest
+import requests
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+
+from management_helpers import ManagementClient
+from search_vectors_wire import (
+    ENDPOINT_VAR,
+    REGION,
+    SEARCH_NOT_SUPPORTED,
+    message,
+    signed_post,
+)
 
 VECTOR = [{"N": "1"}, {"N": "2"}, {"N": "3"}, {"N": "4"}]
 ABSENT = "edbv-1461b-absent"
@@ -94,3 +109,62 @@ class TestReturnConsumedCapacity:
         resp = search(body(TopK=None, ReturnConsumedCapacity=5))
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("SerializationException"), resp.text
+    def test_control_a_bad_value_with_a_wrong_typed_top_k_is_an_enum_error(self):
+        # The enum refusal answers ahead of a wrong-typed member, as before.
+        resp = search(body(TopK="x", ReturnConsumedCapacity="BAD"))
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("ValidationException"), resp.text
+        assert "Value 'BAD' at 'returnConsumedCapacity'" in message(resp), resp.text
+
+    def test_control_a_bad_value_with_a_missing_and_a_wrong_typed_member(self):
+        resp = search(body(TopK=None, TableName=5, ReturnConsumedCapacity="BAD"))
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("ValidationException"), resp.text
+        assert "Value 'BAD' at 'returnConsumedCapacity'" in message(resp), resp.text
+
+
+class TestPrincipalWithNoPolicy:
+    """The missing member answers before the policy decision as well.
+
+    A user with no policy is refused every operation at authorization, so
+    this row fails if the name gate or the check ran after that decision.
+    """
+
+    def test_no_topk_with_a_bad_table_name_and_no_policy(self):
+        admin_user = os.environ.get("EXTENDDB_ADMIN_USER", "").strip()
+        admin_pass = os.environ.get("EXTENDDB_ADMIN_PASSWORD", "").strip()
+        if not (ENDPOINT_VAR and admin_user and admin_pass):
+            pytest.skip("needs an ExtendDB endpoint and admin credentials")
+        mgmt = ManagementClient(ENDPOINT_VAR, admin_user, admin_pass)
+        account = f"{uuid.uuid4().int % 10**12:012d}"
+        assert mgmt.create_account(account, f"mm1461-{account}").status_code == 201
+        try:
+            user = f"u{uuid.uuid4().hex[:10]}"
+            assert mgmt.create_user(account, user, "TestPass123!").status_code == 201
+            resp = mgmt.create_access_key(account, user)
+            assert resp.status_code == 201, resp.text
+            keys = resp.json()
+            data = json.dumps(body(TableName="bad name!", TopK=None)).encode("utf-8")
+            req = AWSRequest(
+                method="POST",
+                url=ENDPOINT_VAR,
+                data=data,
+                headers={
+                    "X-Amz-Target": "DynamoDB_20120810.SearchVectors",
+                    "Content-Type": "application/x-amz-json-1.0",
+                },
+            )
+            creds = Credentials(keys["access_key_id"], keys["secret_access_key"])
+            SigV4Auth(creds, "dynamodb", REGION).add_auth(req)
+            resp = requests.post(
+                ENDPOINT_VAR,
+                data=data,
+                headers=dict(req.headers),
+                verify=not ENDPOINT_VAR.startswith("https://"),
+                timeout=30,
+            )
+            if resp.status_code == 400 and message(resp) == SEARCH_NOT_SUPPORTED:
+                pytest.skip("target backend does not support SearchVectors")
+            names_missing(resp, "TopK")
+        finally:
+            mgmt.delete_account(account)

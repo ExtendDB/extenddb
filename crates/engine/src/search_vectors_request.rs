@@ -46,33 +46,33 @@ pub(super) struct SearchVectorsInput {
     pub(super) expression_attribute_names: Option<HashMap<String, String>>,
     #[serde(rename = "ExpressionAttributeValues")]
     pub(super) expression_attribute_values: Option<HashMap<String, AttributeValue>>,
-    /// The member's name is checked after the body is read, so that a body
-    /// without a required member answers the missing member first (see
-    /// [`late_capacity`]).
-    #[serde(
-        rename = "ReturnConsumedCapacity",
-        default = "default_capacity",
-        deserialize_with = "late_capacity"
-    )]
-    pub(super) return_consumed_capacity: Result<ReturnConsumedCapacity, String>,
+    #[serde(rename = "ReturnConsumedCapacity", default)]
+    pub(super) return_consumed_capacity: ReturnConsumedCapacity,
 }
 
-/// The value of an absent `ReturnConsumedCapacity`.
-fn default_capacity() -> Result<ReturnConsumedCapacity, String> {
-    Ok(ReturnConsumedCapacity::default())
-}
-
-/// Read `ReturnConsumedCapacity` as a string, and keep a name outside the enum
-/// as the text of its refusal instead of failing the read. The service fails
-/// the read of a name outside the set after its missing-member check, so a
-/// body that lacks a required member answers the member (measured on
-/// 2026-12-08 by the review of #1568). A value that is not a string fails the
-/// read at once, as it does on the service.
-fn late_capacity<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Result<ReturnConsumedCapacity, String>, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    Ok(ReturnConsumedCapacity::deserialize(Value::String(name)).map_err(|e| e.to_string()))
+/// Read the body. A `ReturnConsumedCapacity` outside its set fails the read
+/// first, because serde reads that member before the four required ones, so
+/// the answer stays as it was for a body that has every member. The service
+/// names a missing member ahead of that refusal (measured on 2026-12-08 by
+/// the review of #1568). So when the enum refusal fails the read, the body is
+/// read again without the member, and a missing member found there is the
+/// answer. A body that fails in another way there keeps the enum refusal.
+fn read(body: &Value) -> Result<SearchVectorsInput, serde_json::Error> {
+    let error = match SearchVectorsInput::deserialize(body) {
+        Ok(input) => return Ok(input),
+        Err(error) => error,
+    };
+    if !error.to_string().contains("at 'returnConsumedCapacity'") {
+        return Err(error);
+    }
+    let mut rest = body.clone();
+    if let Some(members) = rest.as_object_mut() {
+        members.remove("ReturnConsumedCapacity");
+    }
+    match SearchVectorsInput::deserialize(&rest) {
+        Err(missing) if is_missing_member(&missing.to_string()) => Err(missing),
+        _ => Err(error),
+    }
 }
 
 /// A `SearchVectors` request whose checks that need no table passed.
@@ -80,7 +80,6 @@ pub(super) struct Checked {
     pub(super) input: SearchVectorsInput,
     pub(super) query_vector: Vec<f32>,
     pub(super) parsed: condition::Parsed,
-    pub(super) return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 /// Check a `SearchVectors` request as far as the checks need no table.
@@ -94,11 +93,7 @@ pub(super) async fn check(
     account_id: &str,
     limits: &LimitsConfig,
 ) -> Result<Checked, DynamoDbError> {
-    let input = SearchVectorsInput::deserialize(body).map_err(read_error)?;
-    let return_consumed_capacity = input
-        .return_consumed_capacity
-        .clone()
-        .map_err(DynamoDbError::ValidationException)?;
+    let input = read(body).map_err(read_error)?;
 
     crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
 
@@ -157,7 +152,6 @@ pub(super) async fn check(
         input,
         query_vector,
         parsed,
-        return_consumed_capacity,
     })
 }
 
@@ -166,7 +160,7 @@ pub(super) async fn check(
 /// gate, because the service names the missing member before it refuses the
 /// table or index name.
 pub(super) fn lacks_required_member(body: &Value) -> bool {
-    SearchVectorsInput::deserialize(body).is_err_and(|e| is_missing_member(&e.to_string()))
+    read(body).is_err_and(|e| is_missing_member(&e.to_string()))
 }
 
 fn is_missing_member(msg: &str) -> bool {

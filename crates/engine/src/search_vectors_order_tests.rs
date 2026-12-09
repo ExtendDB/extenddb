@@ -278,6 +278,25 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     );
     assert!(!crate::search_vectors_lacks_required_member(&complete));
 
+    // The enum refusal still answers ahead of another wrong-typed member, as
+    // it does on main, whether or not a required member is also missing.
+    for (member, wrong) in [("TopK", json!("x")), ("TableName", json!(5))] {
+        let mut typed = request("missing", 4, us(), None);
+        typed["ReturnConsumedCapacity"] = json!("BAD");
+        typed[member] = wrong.clone();
+        let mut lacking = typed.clone();
+        lacking.as_object_mut().unwrap().remove("IndexName");
+        for body in [typed, lacking] {
+            let refused = answer(&ctx, body.clone()).await;
+            assert!(
+                matches!(&refused, DynamoDbError::ValidationException(m)
+                    if m.starts_with("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'")),
+                "{member} {wrong}: {refused:?}"
+            );
+            assert!(!crate::search_vectors_lacks_required_member(&body));
+        }
+    }
+
     let mut wrong_type = request("missing", 4, us(), None);
     wrong_type.as_object_mut().unwrap().remove("TopK");
     wrong_type["ReturnConsumedCapacity"] = json!(5);

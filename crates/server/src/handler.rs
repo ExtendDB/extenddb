@@ -167,18 +167,18 @@ pub(crate) async fn handle_request(
     // the checks need no table: the body, IndexName, SearchVector, TopK, the
     // expression maps, the projection and the search condition. They run once
     // the table name passes `check_table_name_chars`, or at once for a body
-    // that lacks a required member, which the service names before it
-    // refuses a name; otherwise a table name outside its pattern answers first, from `authorize_request`, and no length
-    // check applies to the table name here (#1462). The checked request goes
-    // to the engine at dispatch, so the checks run once. A failure is recorded
-    // in the request metrics as an engine error is: the error, the request
-    // count and the latency segments, the checks' time as the dispatch
-    // segment.
+    // that lacks a required member, which the service names before it refuses
+    // a name. Otherwise a table name outside its pattern answers first, from
+    // `authorize_request`, and no length check applies to the table name here
+    // (#1462). The checked request goes to the engine at dispatch, so the
+    // checks run once. A failure is recorded in the request metrics as an
+    // engine error is: the error, the request count and the latency segments,
+    // the checks' time as the dispatch segment.
     let mut checked_search = None;
     if operation == "SearchVectors"
-        && (extenddb_engine::search_vectors_lacks_required_member(&input)
-            || crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id)
-                .is_ok())
+        && (crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id)
+            .is_ok()
+            || extenddb_engine::search_vectors_lacks_required_member(&input))
     {
         let check_start = std::time::Instant::now();
         match extenddb_engine::check_search_vectors_request(
