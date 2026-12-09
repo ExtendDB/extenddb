@@ -366,6 +366,109 @@ def test_an_alias_is_refused_and_nothing_runs(dynamodb_client, stable, template)
     assert item["Item"] == {"pk": {"S": "al"}}
 
 
+AT_ALIAS = f"{WF}Expected identifier for AT-alias"
+BY_ALIAS = f"{WF}Expected identifier for BY-alias"
+
+
+@pytest.mark.parametrize(
+    ("after_table", "expected"),
+    [
+        ("AT x", ALIASING),
+        ('AT "x"', ALIASING),
+        ("BY x", ALIASING),
+        ("AT x BY y", ALIASING),
+        ("AS u AT x", ALIASING),
+        ("u AT x BY y", ALIASING),
+        ("AT 1", AT_ALIAS),
+        ("AT 1 BY y", AT_ALIAS),
+        ("AS u AT 1", AT_ALIAS),
+        ("u AT 1", AT_ALIAS),
+        ("AT", AT_ALIAS),
+        ("BY 1", BY_ALIAS),
+        ("AT x BY 1", BY_ALIAS),
+        ("BY", BY_ALIAS),
+    ],
+)
+@pytest.mark.parametrize("target", ["table", "absent"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "UPDATE {q} {rest} SET a = 1 WHERE pk = 'at-1'",
+        "DELETE FROM {q} {rest} WHERE pk = 'at-1'",
+    ],
+)
+def test_at_and_by_after_the_table_of_an_update_or_a_delete(
+    dynamodb_client, stable, template, target, after_table, expected
+):
+    table = stable if target == "table" else f"{stable}-absent"
+    statement = template.format(q=f'"{table}"', rest=after_table)
+    dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": "at-1"}})
+    assert _message(dynamodb_client, statement) == expected
+    # The same text through a batch and a transaction.
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"] == [{"Error": {"Code": "ValidationError", "Message": expected}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {expected}"
+    item = dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "at-1"}}, ConsistentRead=True)
+    assert item["Item"] == {"pk": {"S": "at-1"}}
+
+
+LEFTOVER = f"{WF}Unexpected token after expression"
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        # An alias after a FROM path is refused ahead of the path.
+        ("UPDATE {q}.\"\" AT x SET a = 1 WHERE pk = 'p'", ALIASING),
+        ("UPDATE {q}.\"gsi1\".\"z\" AT x SET a = 1 WHERE pk = 'p'", ALIASING),
+        ("UPDATE {q}.\"gsi1\" AT x SET a = 1 WHERE pk = 'p'", ALIASING),
+        ("UPDATE {q}.\"gsi1\" x SET a = 1 WHERE pk = 'p'", ALIASING),
+        ("DELETE FROM {q}.\"\" AT x WHERE pk = 'p'", ALIASING),
+        ("DELETE FROM {q}.\"gsi1\".\"z\" AT x WHERE pk = 'p'", ALIASING),
+        ("DELETE FROM {q}.\"gsi1\" AT x WHERE pk = 'p'", ALIASING),
+        ("DELETE FROM {q}.\"gsi1\" x WHERE pk = 'p'", ALIASING),
+        ("SELECT * FROM {q}.\"gsi1\".\"z\" AT x WHERE pk = 'p'", ALIASING),
+        # An `@` before the name is not a name.
+        ("UPDATE {q} AT @x SET a = 1 WHERE pk = 'p'", AT_ALIAS),
+        ("UPDATE {q} BY @x SET a = 1 WHERE pk = 'p'", BY_ALIAS),
+        ("DELETE FROM {q} AT @x WHERE pk = 'p'", AT_ALIAS),
+        ("DELETE FROM {q} BY @x WHERE pk = 'p'", BY_ALIAS),
+        ("SELECT * FROM {q} AT @x WHERE pk = 'p'", AT_ALIAS),
+        ("SELECT * FROM {q} BY @x WHERE pk = 'p'", BY_ALIAS),
+        # A token after the aliases of a DELETE.
+        ("DELETE FROM {q} AT x AT y WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} AT x foo WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} AT x.y WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} AT x AS y WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} BY x BY y WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} BY x AT y WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} AT x 1 WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} AT x SET a = 1 WHERE pk = 'p'", LEFTOVER),
+        ("DELETE FROM {q} AT x WHERE pk = 'p'", ALIASING),
+        # A SELECT reads AT and BY the same way.
+        ("SELECT * FROM {q} AT 1 WHERE pk = 'p'", AT_ALIAS),
+        ("SELECT * FROM {q} at 1 WHERE pk = 'p'", AT_ALIAS),
+        ('SELECT * FROM {q} AT "x" WHERE pk = \'p\'', ALIASING),
+        ("SELECT * FROM {q} AT", AT_ALIAS),
+        ("SELECT * FROM {q} BY 1 WHERE pk = 'p'", BY_ALIAS),
+    ],
+)
+@pytest.mark.parametrize("target", ["table", "absent"])
+def test_an_alias_is_read_before_the_path_and_what_follows_it(
+    dynamodb_client, stable, target, statement, expected
+):
+    table = stable if target == "table" else f"{stable}-absent"
+    statement = statement.format(q=f'"{table}"')
+    assert _message(dynamodb_client, statement) == expected
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"] == [{"Error": {"Code": "ValidationError", "Message": expected}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {expected}"
+
+
 def test_an_alias_on_a_table_that_does_not_exist(dynamodb_client, stable):
     assert _message(dynamodb_client, f"SELECT * FROM \"{stable}-absent\" t WHERE pk = 'x'") == ALIASING
 

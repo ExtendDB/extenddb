@@ -16,9 +16,8 @@ row of ROWS, one operation per row so the rows have their own metrics rows:
 a GetItem with the TableName ``bad name!`` (refused by the table name gate),
 a Query by the user with no policy (refused by the IAM decision) and a
 PutItem to a table that does not exist (refused by the engine, the control).
-Last it sends a DescribeTable that succeeds, waits for that request's row
-(see ``flushed``), and reads ``UserErrors`` and ``RequestCount`` for each
-row's operation.
+It waits until ``UserErrors`` and ``RequestCount`` of each row's operation
+reach REPEATS (see ``flushed``), and reads them.
 
 Prerequisites:
   - extenddb running on EXTENDDB_TEST_ENDPOINT
@@ -49,7 +48,7 @@ from metrics_helpers import (
 # intervals to reach the metrics table.
 FLUSH_DEADLINE_SECONDS = 180
 POLL_SECONDS = 5
-# After the awaited row, the fixture reads the metrics every SETTLE_SECONDS
+# After the awaited rows, the fixture reads the metrics every SETTLE_SECONDS
 # until two reads in a row are the same; see ``flushed``.
 SETTLE_SECONDS = 5
 
@@ -109,12 +108,21 @@ def _snake(operation: str) -> str:
     return "".join(f"_{c.lower()}" if c.isupper() else c for c in operation).lstrip("_")
 
 
+def _counts(data: dict[str, Any], account_id: str, operation: str) -> dict[str, int]:
+    """The account's UserErrors and RequestCount counts for ``operation``."""
+    return {
+        metric: per_account(data, metric, operation, None, "count").get(account_id, 0)
+        for metric in ("UserErrors", "RequestCount")
+    }
+
+
 @pytest.fixture(scope="module")
 def flushed():
     """The test's requests, persisted by the flush.
 
-    Yields the account id and the metrics an admin reads once the last
-    request's row is in them.
+    Yields the account id and the metrics an admin reads once each count
+    the tests read reaches REPEATS, or once FLUSH_DEADLINE_SECONDS have
+    passed.
     """
     env = require_env()
     endpoint = env[0]
@@ -136,28 +144,27 @@ def flushed():
             for operation, user, expected_type in ROWS:
                 for _ in range(REPEATS):
                     _send(users[user], operation, _request(operation, table), expected_type)
-            # Last, so its row reaching the metrics means the flush tick that
-            # writes this minute's rows has started.
-            owner.describe_table(TableName=table)
 
-            def sentinel_flushed(data: dict[str, Any]) -> bool:
-                counted = per_account(data, "RequestCount", "DescribeTable", None, "count")
-                return counted.get(account_id, 0) >= 1
+            # A flush tick writes only the points older than its interval, so
+            # the row of an earlier request (the DescribeTable requests of
+            # wait_for_active among them) can reach the metrics one tick
+            # before these rows. Wait for each count the tests read.
+            def counted(data: dict[str, Any]) -> bool:
+                return all(
+                    min(_counts(data, account_id, operation).values()) >= REPEATS
+                    for operation, _, _ in ROWS
+                )
 
             deadline = time.monotonic() + FLUSH_DEADLINE_SECONDS
             while True:
                 data = admin_metrics(env)
-                if sentinel_flushed(data) or time.monotonic() > deadline:
+                if counted(data) or time.monotonic() > deadline:
                     break
                 time.sleep(POLL_SECONDS)
-            assert sentinel_flushed(data), (
-                f"within {FLUSH_DEADLINE_SECONDS}s the metrics had no RequestCount "
-                f"row for the DescribeTable of account {account_id}"
-            )
             # One flush tick writes every pending row of the minute, one
             # statement per row, and a read can land partway through it. So
             # read until two reads SETTLE_SECONDS apart are the same: nothing
-            # was written between them, so the tick that wrote the awaited row
+            # was written between them, so the tick that wrote the awaited rows
             # has finished. The server lists the rows in no fixed order, so
             # compare them sorted.
             settle = time.monotonic() + FLUSH_DEADLINE_SECONDS
@@ -168,7 +175,7 @@ def flushed():
                     break
                 assert time.monotonic() < settle, (
                     f"the metrics were still changing {FLUSH_DEADLINE_SECONDS}s "
-                    f"after the awaited row arrived"
+                    f"after the awaited rows arrived"
                 )
                 data = again
             yield account_id, data
@@ -188,10 +195,7 @@ def test_a_refused_request_counts_once_in_user_errors_and_request_count(
     flushed, operation, user, expected_type
 ):
     account_id, data = flushed
-    counts = {
-        metric: per_account(data, metric, operation, None, "count").get(account_id, 0)
-        for metric in ("UserErrors", "RequestCount")
-    }
+    counts = _counts(data, account_id, operation)
     assert counts == {"UserErrors": REPEATS, "RequestCount": REPEATS}, (
         f"{operation} by {user}, refused with {expected_type}: {counts}"
     )

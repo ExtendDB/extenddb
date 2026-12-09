@@ -81,6 +81,14 @@ impl CassandraCredentialStore {
     }
 }
 
+fn lookup_error(error: &cdrs_tokio::error::Error) -> DynamoDbError {
+    <DynamoDbError as crate::cassandra_util::FromDbError>::from_driver(
+        "Internal error during authentication".to_owned(),
+        Stmt::Read,
+        error,
+    )
+}
+
 #[async_trait]
 impl CredentialStore for CassandraCredentialStore {
     async fn lookup_credential(
@@ -116,9 +124,7 @@ impl CassandraCredentialStore {
             .await
             .map_err(|e| {
                 tracing::error!("Credential lookup failed for access key {access_key_id}: {e}");
-                DynamoDbError::InternalServerError(
-                    "Internal error during authentication".to_owned(),
-                )
+                lookup_error(&e)
             })?;
 
         let body = result.response_body().map_err(|e| {
@@ -203,9 +209,7 @@ impl CassandraCredentialStore {
                 tracing::error!(
                     "Session credential lookup failed for access key {access_key_id}: {e}"
                 );
-                DynamoDbError::InternalServerError(
-                    "Internal error during authentication".to_owned(),
-                )
+                lookup_error(&e)
             })?;
 
         let body = result.response_body().map_err(|e| {

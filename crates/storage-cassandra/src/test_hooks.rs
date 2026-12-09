@@ -38,6 +38,10 @@
 //! * a pause at the start of a legacy restore's copy, after its
 //!   registration, so a test can keep the registration in place while
 //!   concurrent restores of the same backup are answered;
+//! * a pause in a legacy restore's copy after it reads its first payload
+//!   bucket and before it writes any item, so a test can make the copy lose
+//!   its claim in that gap and see the check before each item stop the
+//!   writes;
 //! * a pause in `claim_restore_dead` between its read and its takeover
 //!   lightweight transaction, and the batch size of a store-backed
 //!   `bulk_load`;
@@ -47,6 +51,10 @@
 //! * a pause in a store-backed `bulk_load` between a batch's claim check and
 //!   its writes, so a test can let a successor write and delete in that gap
 //!   and see the stalled batch's timestamp lose to the successor's state;
+//! * a lead of this host's clock over the Cassandra nodes' (a trail when
+//!   negative) for a restore's write timestamp (a legacy restore copy's and
+//!   each store-backed `bulk_load` batch's), so a test can restore as a host
+//!   whose clock leads or trails the nodes' and see the later writes kept;
 //! * a fault on the lightweight transaction of `insert_backup_row`, and an
 //!   error on the logged batch that writes its index entries, so a test can
 //!   see the serial re-read settle a lost answer and an insert complete the
@@ -55,6 +63,11 @@
 //!   and an error on the logged batch that removes a row's index entries, so
 //!   a test can see the serial re-read settle a lost removal and a removal
 //!   whose entries stay answer that the row is removed;
+//! * a read that fails as one that no replica ran, after a write of the same
+//!   request (the `gsi_pending` read of `enqueue_async_indexes`, the start of
+//!   a TransactWriteItems commit, and the read that confirms a TTL bucket
+//!   registration), so a test can see that a request that wrote does not
+//!   answer as one that applied nothing;
 //! * a fault on the lightweight transaction of `rewrite_store`, and a stop
 //!   of one row's rewrite after its first write or after its transaction, so
 //!   a test can see the serial re-read settle a lost rewrite and see where a
@@ -152,10 +165,12 @@ mod armed {
         pub(super) restore_batch_size: HashMap<String, usize>,
         pub(super) progress_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) after_restore_claim_check: HashMap<String, Arc<Pause>>,
+        pub(super) restore_clock_lead: HashMap<String, chrono::Duration>,
         pub(super) insert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) index_entry_batch_errors: HashMap<String, usize>,
         pub(super) forget_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) index_entry_removal_errors: HashMap<String, usize>,
+        pub(super) reads_after_write_failed: HashMap<String, usize>,
         pub(super) rewrite_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) rewrite_stops: HashMap<String, RewriteStop>,
         pub(super) before_rewrite_write: HashMap<String, Arc<Pause>>,
@@ -169,6 +184,7 @@ mod armed {
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_restore_copy: HashMap<String, Arc<Pause>>,
+        pub(super) after_legacy_bucket_read: HashMap<String, Arc<Pause>>,
         pub(super) convert_refusals: HashMap<String, usize>,
         pub(super) legacy_keys_page: Option<i32>,
         pub(super) update_item_lost_writes: HashMap<String, usize>,
@@ -400,6 +416,35 @@ pub(crate) async fn after_restore_claim_check(table_id: &str) {
     let _ = table_id;
 }
 
+/// Make the restores of jobs of `account_id` (a legacy restore copy and each
+/// store-backed `bulk_load` batch) take their write timestamp as a host
+/// whose clock leads the Cassandra nodes' by `lead` takes it, or trails them
+/// when `lead` is negative. The test process and the node read one clock,
+/// and the writes a test makes after the restore read it unshifted, so the
+/// hook moves the restore's reading of the leading clock ahead by the size
+/// of `lead`: this host's reading when `lead` is positive, the
+/// coordinator's when it is negative.
+#[cfg(feature = "test-hooks")]
+pub fn set_restore_clock_lead(account_id: &str, lead: chrono::Duration) {
+    armed::with_hooks(|hooks| {
+        hooks.restore_clock_lead.insert(account_id.to_owned(), lead);
+    });
+}
+
+/// The microseconds to add to this host's and to the coordinator's clock
+/// readings for the restores of jobs of `account_id`, from the lead a test
+/// set with [`set_restore_clock_lead`]; `(0, 0)` otherwise.
+pub(crate) fn restore_clock_leads_micros(account_id: &str) -> (i64, i64) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(lead) = armed::with_hooks(|hooks| hooks.restore_clock_lead.get(account_id).copied())
+    {
+        let micros = lead.num_microseconds().unwrap_or_default();
+        return (micros.max(0), micros.saturating_neg().max(0));
+    }
+    let _ = account_id;
+    (0, 0)
+}
+
 /// Make the next progress lightweight transactions of the store-backed
 /// `bulk_load` of jobs of `account_id` answer `WriteOutcome::Unknown`, one
 /// fault per write in the order given: [`ProgressWriteFault::Landed`] runs
@@ -581,6 +626,35 @@ pub(crate) async fn before_legacy_restore_copy(backup_arn: &str) {
         pause.hold().await;
     }
     let _ = backup_arn;
+}
+
+/// Arm a pause in the next legacy restore copy of `backup_arn`, after it has
+/// checked its claim and read its first payload bucket and before it writes
+/// any item, so a test can make the copy lose its claim in that gap. Taken
+/// once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_legacy_restore_bucket_read(backup_arn: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_legacy_bucket_read
+            .insert(backup_arn.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here, after the read of payload bucket 0, if a test armed
+/// [`pause_after_legacy_restore_bucket_read`] for `backup_arn`. The buckets
+/// read ahead of it do not hold: the copy writes bucket 0's items first.
+pub(crate) async fn after_legacy_restore_bucket_read(backup_arn: &str, bucket: i64) {
+    #[cfg(feature = "test-hooks")]
+    if bucket == 0
+        && let Some(pause) =
+            armed::with_hooks(|hooks| hooks.after_legacy_bucket_read.remove(backup_arn))
+    {
+        pause.hold().await;
+    }
+    let _ = (backup_arn, bucket);
 }
 
 /// The fault the next conversion lightweight transaction of `backup_arn`
@@ -802,6 +876,31 @@ pub(crate) fn index_entry_batch_error(backup_arn: &str) -> Option<StorageError> 
         }
     }
     let _ = backup_arn;
+    None
+}
+
+/// Make the next `count` reads that follow a write in the account keyspace
+/// `account_keyspace` fail as reads that no replica ran.
+#[cfg(feature = "test-hooks")]
+pub fn fail_reads_after_write(account_keyspace: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .reads_after_write_failed
+            .insert(account_keyspace.to_owned(), count);
+    });
+}
+
+/// The error of a read after a write in `account_keyspace`, if a test armed
+/// one: `Transient`, as `FromDbError::from_driver` maps a read that no replica
+/// ran.
+pub(crate) fn read_after_write_error(account_keyspace: &str) -> Option<StorageError> {
+    #[cfg(feature = "test-hooks")]
+    if armed::with_hooks(|hooks| take_loss(&mut hooks.reads_after_write_failed, account_keyspace)) {
+        return Some(StorageError::Transient(
+            "test hook: No nodes available in query plan!".to_owned(),
+        ));
+    }
+    let _ = account_keyspace;
     None
 }
 
