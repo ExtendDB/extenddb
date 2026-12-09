@@ -10,6 +10,12 @@ pub enum StorageError {
     TableAlreadyExists(String),
     #[error("Table is not in ACTIVE state: {0}")]
     TableNotActive(String),
+    /// A control-plane change (a second `DeleteTable`, an `UpdateTable`)
+    /// refused because the table is `DELETING`. Distinct from
+    /// [`Self::TableNotActive`] because the service words this status
+    /// differently from the others; the engine owns the sentence.
+    #[error("Table is being deleted: {0}")]
+    TableBeingDeleted(String),
     /// A table name taken by a `CREATING` restore target. Raised by
     /// `RestoreTableFromBackup` into that name (the engine answers
     /// `TableInUseException`), distinct from [`Self::TableAlreadyExists`].
@@ -20,6 +26,12 @@ pub enum StorageError {
     },
     #[error("Index not found: {0}")]
     IndexNotFound(String),
+    /// A read of a GSI that is `CREATING` and backfilling. Query and Scan
+    /// answer `ValidationException` "Cannot read from backfilling global
+    /// secondary index: <name>"; a PartiQL statement reads it as a missing
+    /// index.
+    #[error("Index is backfilling: {0}")]
+    IndexBackfilling(String),
     #[error("Index already exists: {0}")]
     IndexAlreadyExists(String),
     /// A change refused because an index on the resource is mid-transition.
@@ -28,7 +40,10 @@ pub enum StorageError {
     /// DeleteTable refused while indexes build carries the sentence AWS
     /// documents for that case, and a vector index deleted while its creation
     /// is still allocating resources carries the measured phase-dependent
-    /// refusal (2026-08-19). Maps to `ResourceInUseException` verbatim.
+    /// refusal (2026-08-19). An UpdateTable capacity change inside an
+    /// UPDATING window carries the IOPS sentence
+    /// ([`crate::util::capacity_change_in_window`]). Maps to
+    /// `ResourceInUseException` verbatim.
     #[error("{0}")]
     IndexesInUse(String),
     #[error("Deletion protection enabled: {0}")]
