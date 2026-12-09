@@ -186,8 +186,13 @@ impl CassandraEngine {
         account_id: &str,
         table_id: &str,
     ) -> Result<(), StorageError> {
-        crate::data::ttl::clear_ttl_entries(self, &self.account_keyspace(account_id), table_id)
-            .await
+        // A table's catalog row can outlive its account keyspace, which then
+        // holds no TTL entries to clear.
+        let account_keyspace = self.account_keyspace(account_id);
+        if !self.keyspace_exists(&account_keyspace).await? {
+            return Ok(());
+        }
+        crate::data::ttl::clear_ttl_entries(self, &account_keyspace, table_id).await
     }
 
     #[doc(hidden)]

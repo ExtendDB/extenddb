@@ -410,16 +410,17 @@ impl CassandraEngine {
 
     /// Whether the data table of the table `table_id` of `account_id` and
     /// one index table per GSI and LSI the catalog names for it are in
-    /// `system_schema.tables`. The table's row lands before its DDL, which
-    /// creates the data table and then each index table in its own
-    /// statement, so a row can lack some of them while its CreateTable or
-    /// restore registration runs, or after one that failed or stopped in
-    /// between. Unquoted CQL identifiers are stored lowercased.
+    /// `system_schema.tables`, and the number of those GSIs and LSIs. The
+    /// table's row lands before its DDL, which creates the data table and
+    /// then each index table in its own statement, so a row can lack some
+    /// of them while its CreateTable or restore registration runs, or after
+    /// one that failed or stopped in between. Unquoted CQL identifiers are
+    /// stored lowercased.
     pub(crate) async fn tables_created(
         &self,
         account_id: &str,
         table_id: &str,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<(bool, usize), StorageError> {
         let account_keyspace = self.account_keyspace(account_id).to_lowercase();
         let indexes = crate::data::index::fetch_indexes_for_table(
             table_id,
@@ -443,10 +444,10 @@ impl CassandraEngine {
             )
             .await?;
             if rows.is_empty() {
-                return Ok(false);
+                return Ok((false, indexes.len()));
             }
         }
-        Ok(true)
+        Ok((true, indexes.len()))
     }
 }
 
@@ -605,7 +606,9 @@ impl RestoreEngine for CassandraEngine {
         Box::pin(async move {
             // The catalog first, so a bare id reads no other account's table.
             self.restore_target_key_info(key).await?;
-            self.tables_created(&key.account_id, &key.table_id).await
+            self.tables_created(&key.account_id, &key.table_id)
+                .await
+                .map(|(created, _)| created)
         })
     }
 }

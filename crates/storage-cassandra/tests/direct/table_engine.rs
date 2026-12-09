@@ -471,4 +471,185 @@ mod tests {
             (later.table_id, TableStatus::Active)
         );
     }
+
+    /// #650: CreateTable inserts its row before it creates the data table
+    /// and then the index table, so a CreateTable that fails or stops in
+    /// between leaves a CREATING row without them. Each case drops, after
+    /// CreateTable, the tables such a CreateTable did not create, or its
+    /// account's keyspace, and dates the row's creation back. A
+    /// control-plane round removes the row and the tables it has once the
+    /// row is 60 s old per CREATE TABLE its CreateTable sends plus 60 s, so
+    /// the table never becomes ACTIVE and its name can be created again. A
+    /// younger row stays CREATING: its CreateTable may still be creating its
+    /// tables. So does a row without its creation time. A removed table
+    /// keeps no index or tag rows in the catalog.
+    #[tokio::test]
+    async fn a_round_removes_a_creating_table_whose_tables_were_not_created() {
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        use crate::index_delay_reads::{GSI, table_input};
+        use extenddb_core::types::{DescribeTableInput, TableStatus, Tag};
+        use extenddb_storage::error::StorageError;
+        use extenddb_storage::{MetadataEngine, TableEngine};
+
+        // The case, whether it has a GSI (2 CREATE TABLE statements, else
+        // 1), what it drops ("tables": all its tables; "index table"; or
+        // "keyspace": its account's keyspace), its row's age in seconds
+        // (None: no `created_at`), and whether the round removes it.
+        let cases = [
+            ("no_data_table", true, "tables", Some(181), true),
+            ("no_index_table", true, "index table", Some(181), true),
+            ("within_bound", true, "index table", Some(121), false),
+            ("no_gsi", false, "tables", Some(121), true),
+            ("no_gsi_within_bound", false, "tables", Some(61), false),
+            ("no_keyspace", true, "keyspace", Some(181), true),
+            ("no_created_at", true, "tables", None, false),
+        ];
+        let isolated = crate::helpers::isolated_engine("cp_650").await;
+        let engine = &isolated.engine;
+        let account =
+            crate::helpers::isolated_account(&isolated, table_input("seed", false, false)).await;
+        // An account whose keyspace the "keyspace" case drops. Its seed
+        // table loses its tables too, and is too young to be removed.
+        let gone =
+            crate::helpers::isolated_account(&isolated, table_input("gone", false, false)).await;
+        let mut created_tables = Vec::new();
+        for (name, gsi, dropped, age, removed) in cases {
+            let account_id = if dropped == "keyspace" {
+                gone.key_info.account_id.as_str()
+            } else {
+                account.key_info.account_id.as_str()
+            };
+            let mut input = table_input(name, gsi, false);
+            input.tags = Some(vec![Tag {
+                key: "k".to_owned(),
+                value: "v".to_owned(),
+            }]);
+            let created = engine
+                .create_table(account_id, input)
+                .await
+                .expect("CreateTable");
+            let mut tables = vec![format!("items_{}", created.table_id.replace('-', "_"))];
+            if gsi {
+                let index = engine
+                    .index_info_by_table_id(&created.table_id, GSI)
+                    .await
+                    .expect("the GSI");
+                tables.push(extenddb_storage_cassandra::data::ddl::index_table_name(
+                    &index.index_id,
+                ));
+            }
+            if dropped == "keyspace" {
+                engine
+                    .drop_keyspace(&engine.account_keyspace(account_id))
+                    .await
+                    .expect("drop the account keyspace");
+            } else {
+                for table in &tables[usize::from(dropped == "index table")..] {
+                    engine
+                        .session()
+                        .query(format!(
+                            "DROP TABLE {}.{table}",
+                            engine.account_keyspace(account_id)
+                        ))
+                        .await
+                        .expect("DROP TABLE");
+                }
+            }
+            crate::backup_engine::apply(
+                engine,
+                &format!(
+                    "UPDATE {}.tables SET created_at = ? \
+                     WHERE account_id = ? AND table_name = ? IF table_id = ?",
+                    engine.catalog_keyspace()
+                ),
+                cdrs_tokio::query_values!(
+                    age.map(|age| chrono::Utc::now().timestamp_millis() - age * 1000),
+                    account_id,
+                    name,
+                    created.table_id.as_str()
+                ),
+            )
+            .await;
+            created_tables.push((
+                name, gsi, dropped, age, removed, account_id, created, tables,
+            ));
+        }
+        // Past the default delay of 0.25 s, so the rows are due.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+        let mut moved = engine
+            .process_control_plane_transitions()
+            .await
+            .expect("round");
+        moved.sort_unstable();
+        let mut expected = vec![("seed".to_owned(), "CREATING → active")];
+        for &(name, ..) in cases.iter().filter(|&&(.., removed)| removed) {
+            expected.push((name.to_owned(), "CREATING → deleting (tables not created)"));
+            expected.push((name.to_owned(), "DELETING → deleted"));
+        }
+        expected.sort_unstable();
+        assert_eq!(moved, expected);
+        for &(name, gsi, dropped, age, removed, account_id, ref created, ref tables) in
+            &created_tables
+        {
+            // The catalog's index rows of the table id and tag rows of its
+            // ARN. A table the round leaves keeps its GSI's row and its tag.
+            let rows = (
+                extenddb_storage_cassandra::data::index::fetch_indexes_for_table(
+                    &created.table_id,
+                    &engine.session_arc(),
+                    &engine.catalog_keyspace(),
+                )
+                .await
+                .expect("index rows")
+                .len(),
+                engine
+                    .list_tags(&created.table_arn)
+                    .await
+                    .expect("tags")
+                    .len(),
+            );
+            assert_eq!(
+                rows,
+                (usize::from(gsi && !removed), usize::from(!removed)),
+                "{name}: index and tag rows"
+            );
+            let described = engine
+                .describe_table(
+                    account_id,
+                    DescribeTableInput {
+                        table_name: (*name).to_owned(),
+                    },
+                )
+                .await;
+            if !removed {
+                // DescribeTable cannot read a row without `created_at`.
+                let status = described.map(|d| d.table_status);
+                assert!(
+                    age.is_none() || matches!(status, Ok(TableStatus::Creating)),
+                    "{name}: {status:?}"
+                );
+                continue;
+            }
+            assert!(
+                matches!(described, Err(StorageError::TableNotFound(_))),
+                "{name}: {described:?}"
+            );
+            for table in tables {
+                assert!(
+                    !crate::backup_engine::data_table_exists(engine, account_id, table).await,
+                    "{name}: {table} is left"
+                );
+            }
+            // An account without its keyspace cannot create a table.
+            if dropped != "keyspace" {
+                engine
+                    .create_table(account_id, table_input(name, gsi, false))
+                    .await
+                    .expect("CreateTable of the name again");
+            }
+        }
+    }
 }

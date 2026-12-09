@@ -458,6 +458,12 @@ backend is experimental rather than production-ready.
   are known (observed as intermittent integration-test failures) and are being
   worked. Under concurrent load, outcomes may occasionally diverge from
   DynamoDB semantics.
+- **Slow CreateTable.** The control-plane round removes a `CREATING` table
+  that does not have all its Cassandra tables (2 + n) minutes after its
+  CreateTable started. Here n is the number of its GSIs and LSIs. If that
+  CreateTable still runs, its client gets a success for a table that is gone.
+  The Cassandra tables that it creates after the removal stay in the account
+  keyspace.
 - **Single-datacenter writes per table.** Reads and writes use `LOCAL_QUORUM`,
   so a read sees each write that its datacenter acknowledged before the read
   started. Lightweight transactions use `LOCAL_SERIAL`, and are linearizable
