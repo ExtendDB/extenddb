@@ -77,6 +77,9 @@ tokio = { workspace = true, features = ["test-util"] }
 extenddb-storage-sqlite = { path = "../storage-sqlite" }
 # Scratch directories that are removed when a test panics.
 tempfile = "3"
+# A parsed request keeps its members in the order the client wrote them, so
+# the transaction token tests can hold members out of name order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 # The export file's directory sync reads the error number of a failure, and
 # its tests lower the file size limit and check the effective uid.
