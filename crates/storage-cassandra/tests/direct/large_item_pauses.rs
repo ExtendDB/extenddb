@@ -87,10 +87,11 @@ async fn index_table(engine: &CassandraEngine, key_info: &TableKeyInfo, name: &s
     extenddb_storage_cassandra::data::ddl::index_table_name(&id)
 }
 
-/// A delete on a table without TTL runs its index tombstones and GSI queue
-/// rows before the base row's delete. Stopped between the tombstones and the
-/// queue rows, the item is still stored, and the client's retry deletes it
-/// from the table and both indexes with one REMOVE record.
+/// A large delete on a table without TTL holds the row, then removes the
+/// image with its index tombstones and GSI queue rows in one batch. Stopped
+/// before that batch, the item is still stored with its index rows, and the
+/// client's retry deletes it from the table and both indexes with one REMOVE
+/// record.
 #[tokio::test]
 async fn test_a_stopped_unclaimed_delete_is_finished_by_its_retry() {
     if crate::helpers::skip_without_cassandra() {
@@ -115,8 +116,8 @@ async fn test_a_stopped_unclaimed_delete_is_finished_by_its_retry() {
     let insert = ("Insert", Some(&item), None);
     assert_written(&engine, &key_info, shape, &item, &[insert]).await;
 
-    // Batch 0 holds the LSI tombstone, batch 1 the GSI queue row.
-    stop_split_write_before(&keyspace(&key_info), 1);
+    // Batch 0 holds the tombstones, the GSI queue row and the image's delete.
+    stop_split_write_before(&keyspace(&key_info), 0);
     let stopped = engine
         .delete_item(
             &key_info,
@@ -408,7 +409,7 @@ async fn test_a_paused_claimed_write_holds_its_key() {
         stream.as_ref(),
     );
     let others = async {
-        pause.reached().await;
+        crate::large_item_fence_race::reached(&pause).await;
         extenddb_storage_cassandra::ttl_worker::sweep_once(&engine, &MetricsCollector::new()).await;
         let stored = engine.get_item(&key_info, &key_of(&second)).await.unwrap();
         let markers = engine
@@ -548,7 +549,7 @@ async fn test_an_lsi_read_during_a_move_finds_the_item_once() {
             stream.as_ref(),
         ));
         let rows = tokio::select! {
-            () = pause.reached() => {
+            () = crate::large_item_fence_race::reached(&pause) => {
                 let rows = query_index(&engine, &key_info, "lsi1", "pk", "p1").await.len();
                 pause.release();
                 Some(rows)

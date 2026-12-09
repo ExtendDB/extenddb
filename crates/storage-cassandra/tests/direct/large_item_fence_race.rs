@@ -1,16 +1,18 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A large item's unclaimed delete that loses its fence to a concurrent write.
+//! A large item's delete on a table without TTL that loses its row to a
+//! concurrent write before it holds the row.
 //!
-//! Past the batch budget an unclaimed delete runs its index tombstones and GSI
-//! queue rows before the base row's lightweight transaction. A write that
-//! commits between those effects and the fence wins, and the delete is retried
-//! from a fresh read. The winner stores `max(previous + 1, now)` as its
-//! version and stamps its index rows with it, so a writer whose clock reads
-//! below the version it read stamps them one above that version. The test sets
-//! the stored version an hour ahead of the clock to make that so, pauses the
-//! delete before its fence, and lets an update of a non-key attribute win.
+//! Past the batch budget the delete holds the row with a lightweight
+//! transaction at the version it read before it writes anything. A write that
+//! commits between the read and the hold wins, and the delete is retried from
+//! a fresh read. The winner stores `max(previous + 1, now)` as its version and
+//! stamps its index rows with it, so a writer whose clock reads below the
+//! version it read stamps them one above that version, the stamp a delete's
+//! tombstones carry. The test sets the stored version an hour ahead of the
+//! clock to make that so, pauses the delete before its hold, and lets an
+//! update of a non-key attribute win: the delete has written no tombstone.
 
 use cdrs_tokio::types::IntoRustByName;
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement, UpdateAction};
@@ -18,34 +20,48 @@ use extenddb_core::types::{Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::DataEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::CassandraEngine;
-use extenddb_storage_cassandra::data::write_batches::fault::pause_delete_before_fence;
+use extenddb_storage_cassandra::data::write_batches::fault::{
+    SplitPause, pause_delete_before_fence,
+};
 
 use crate::helpers::setup_engine;
 use crate::large_item_support::{
     Shape, assert_deleted, assert_written, create, s, sized_item, stream_capture,
 };
 
-fn keyspace(key_info: &TableKeyInfo) -> String {
+pub(crate) fn keyspace(key_info: &TableKeyInfo) -> String {
     format!("extenddb_ttl_test_account_{}", key_info.account_id)
 }
 
-fn key_of(item: &Item) -> Item {
+pub(crate) fn key_of(item: &Item) -> Item {
     ["pk", "sk"]
         .iter()
         .map(|name| ((*name).to_owned(), item[*name].clone()))
         .collect()
 }
 
+/// Wait for a paused delete to reach its pause, failing the test after 30 s
+/// when it never does.
+pub(crate) async fn reached(pause: &SplitPause) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.reached())
+        .await
+        .expect("the delete reached its pause within 30 s");
+}
+
 /// Move the version of the table's one base row to an hour past the clock,
 /// as a write from a host whose clock ran ahead leaves it.
-async fn set_version_ahead(engine: &CassandraEngine, key_info: &TableKeyInfo) -> i64 {
+pub(crate) async fn set_version_ahead(engine: &CassandraEngine, key_info: &TableKeyInfo) -> i64 {
     let ahead = chrono::Utc::now().timestamp_micros() + 3_600_000_000;
-    set_version(engine, key_info, ahead).await;
+    set_version(engine, key_info, Some(ahead)).await;
     ahead
 }
 
 /// Set the version of the table's one base row to `version`.
-async fn set_version(engine: &CassandraEngine, key_info: &TableKeyInfo, version: i64) {
+pub(crate) async fn set_version(
+    engine: &CassandraEngine,
+    key_info: &TableKeyInfo,
+    version: Option<i64>,
+) {
     let table = format!(
         "{}.items_{}",
         keyspace(key_info),
@@ -62,10 +78,15 @@ async fn set_version(engine: &CassandraEngine, key_info: &TableKeyInfo, version:
         .unwrap();
     assert_eq!(rows.len(), 1, "one base row");
     let pk: String = rows[0].get_r_by_name("pk").unwrap();
+    let sk = if key_info.key_schema.len() == 2 {
+        " AND sk_n = 1"
+    } else {
+        ""
+    };
     engine
         .session_arc()
         .query_with_values(
-            format!("UPDATE {table} SET version = ? WHERE pk = ? AND sk_n = 1"),
+            format!("UPDATE {table} SET version = ? WHERE pk = ?{sk}"),
             cdrs_tokio::query_values!(version, pk.as_str()),
         )
         .await
@@ -73,7 +94,7 @@ async fn set_version(engine: &CassandraEngine, key_info: &TableKeyInfo, version:
 }
 
 /// `n = :one`, the condition the delete carries.
-fn n_is_one() -> (Expr, ExpressionMaps) {
+pub(crate) fn n_is_one() -> (Expr, ExpressionMaps) {
     let mut maps = ExpressionMaps::default();
     maps.values.insert(":one".to_owned(), s("1"));
     let condition = Expr::Compare {
@@ -85,7 +106,7 @@ fn n_is_one() -> (Expr, ExpressionMaps) {
 }
 
 /// `SET n = :two`, which keeps every index key.
-fn set_n_two() -> (Vec<UpdateAction>, ExpressionMaps) {
+pub(crate) fn set_n_two() -> (Vec<UpdateAction>, ExpressionMaps) {
     let mut maps = ExpressionMaps::default();
     maps.values.insert(":two".to_owned(), s("2"));
     let action = UpdateAction::Set {
@@ -134,7 +155,7 @@ async fn a_write_that_wins_the_fence_keeps_its_index_rows(name: &str, shape: Sha
         stream.as_ref(),
     );
     let update = async {
-        pause.reached().await;
+        reached(&pause).await;
         let result = engine
             .update_item(
                 &key_info,
@@ -214,7 +235,7 @@ async fn test_a_large_delete_of_a_row_with_a_counter_version_removes_its_index_r
         .put_item(&key_info, item.clone(), false, None, &maps, stream.as_ref())
         .await
         .unwrap();
-    set_version(&engine, &key_info, 7).await;
+    set_version(&engine, &key_info, Some(7)).await;
     let deleted = engine
         .delete_item(
             &key_info,

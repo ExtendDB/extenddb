@@ -151,6 +151,21 @@ impl Units {
     }
 }
 
+impl Units {
+    /// Every statement as one batch, at `timestamp` when set.
+    fn into_one_batch(self, timestamp: Option<i64>) -> Result<QueryBatch, StorageError> {
+        let mut builder = crate::cassandra_util::batch();
+        if let Some(timestamp) = timestamp {
+            builder = builder.with_timestamp(timestamp);
+        }
+        let mut batch = builder
+            .build()
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
+        batch.request.queries = self.units.into_iter().flatten().collect();
+        Ok(batch)
+    }
+}
+
 /// The statements a builder holds, in order.
 fn statements(builder: BatchQueryBuilder) -> Result<Vec<BatchQuery>, StorageError> {
     Ok(builder
@@ -240,6 +255,33 @@ impl CassandraEngine {
             }
             self.session
                 .run_batch(batch)
+                .await
+                .map_err(|error| StorageError::Internal(format!("{context}: {error}")))?;
+        }
+        Ok(())
+    }
+}
+
+impl CassandraEngine {
+    /// Run each of `steps` that holds a statement as one logged batch,
+    /// whatever its size, in order, stopping at the first that fails. A test
+    /// hook can stop or pause the run before any of them (numbered from 0).
+    pub(super) async fn run_sequence(
+        &self,
+        keyspace: &str,
+        steps: Vec<Units>,
+        timestamp: Option<i64>,
+        context: &str,
+    ) -> Result<(), StorageError> {
+        let steps = steps.into_iter().filter(|units| !units.is_empty());
+        for (index, units) in steps.enumerate() {
+            if fault::stops_at(keyspace, index).await {
+                return Err(StorageError::Internal(format!(
+                    "{context}: batch {index} stopped by a test hook"
+                )));
+            }
+            self.session
+                .run_batch(units.into_one_batch(timestamp)?)
                 .await
                 .map_err(|error| StorageError::Internal(format!("{context}: {error}")))?;
         }

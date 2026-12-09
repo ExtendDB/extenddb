@@ -4,7 +4,7 @@
 //! A stop or a pause a test arms in the next split write to one account
 //! keyspace, so it can see what a failure between two batches leaves, and
 //! what other requests see while a write is between two batches or a delete
-//! is between its effects and its fence. Without the `test-hooks` feature
+//! is between its read and its hold on the row. Without the `test-hooks` feature
 //! nothing is ever armed, [`stops_at`] answers `false` at once and
 //! [`before_fence`] returns at once.
 
@@ -70,9 +70,9 @@ pub fn pause_split_write_before(keyspace: &str, index: usize) -> Arc<SplitPause>
     pause
 }
 
-/// Make the next unclaimed delete in `keyspace` that runs its effects before
-/// its fence wait after those effects, before the fence, until the returned
-/// pause is released. The pause fires once.
+/// Make the next delete in `keyspace` past the batch budget on a table without
+/// TTL wait after its read, before it holds the row, until the returned pause
+/// is released. The pause fires once.
 #[cfg(feature = "test-hooks")]
 pub fn pause_delete_before_fence(keyspace: &str) -> Arc<SplitPause> {
     let pause = Arc::new(SplitPause::default());
@@ -119,9 +119,8 @@ pub(crate) async fn stops_at(keyspace: &str, index: usize) -> bool {
     false
 }
 
-/// Hold an unclaimed delete in `keyspace` between its effects and its fence
-/// while a pause armed by `pause_delete_before_fence` is unreleased,
-/// disarming it.
+/// Hold a delete in `keyspace` between its read and its hold on the row while
+/// a pause armed by `pause_delete_before_fence` is unreleased, disarming it.
 pub(crate) async fn before_fence(keyspace: &str) {
     #[cfg(feature = "test-hooks")]
     {

@@ -6,13 +6,18 @@
 //!
 //! A delete's index tombstones and TTL queue deletes are small, but each GSI
 //! queue row and the stream record carry the old image, so the delete of a
-//! large item reaches Cassandra's batch size threshold as a write does. Past
-//! the budget a delete runs its index tombstones and queue rows before the
-//! base row's delete, so a failure between the batches leaves the item stored
-//! with some index rows gone, and the client's retry, which reads the item
-//! again, finishes the delete. Deleting the base row first would leave index
-//! rows of a deleted item, which a retry never removes because it finds no
-//! item.
+//! large item reaches Cassandra's batch size threshold as a write does.
+//!
+//! Past the budget a delete first holds the row. On a table without TTL a
+//! lightweight transaction makes the delete the row's owner if the row is
+//! still at the version the delete read; on a TTL table the delete's TTL
+//! claim is its hold. No writer, transaction PREPARE or TTL sweep takes a held
+//! row, and a delete that loses the row before holding it has written nothing.
+//! The delete then removes the item's index rows, its GSI queue rows, its TTL
+//! queue row and its image in one batch built from the item's keys alone;
+//! then writes the REMOVE record; then deletes the row, which ends the hold. A
+//! failure before the first batch leaves the item and its index rows as they
+//! were, and a failure after it leaves the item deleted with no REMOVE record.
 
 use cdrs_tokio::query::QueryValues;
 use extenddb_core::types::{Item, TableKeyInfo};
@@ -101,119 +106,228 @@ impl CassandraEngine {
         })
     }
 
-    /// The effects and the base row's delete of an unclaimed delete, around
-    /// `fence`, the lightweight transaction that deletes the base row if it is
-    /// still at the version the delete read. Returns the number of GSI queue
-    /// rows written when the fence applied, and `None` when it did not.
+    /// The effects and the base row's delete of an unclaimed delete. Returns
+    /// the number of GSI queue rows written once the delete has run, and
+    /// `None` when another owner took the row first, in which case it wrote
+    /// nothing.
     ///
     /// While the effects and the stream record total at most
-    /// [`BATCH_BUDGET_BYTES`] they run after the fence as one batch, as
-    /// before, with the tombstones one above the version read
-    /// (`version::delete_stamp`). Past it the effects run before the fence
-    /// and the record after it, and the tombstones and queue rows carry the
-    /// version read itself (`version::pre_fence_delete_stamp`): a write that
-    /// wins the fence stamps its index rows above that version, so they stay.
-    /// A row with a null or counter version has no such stamp, and its effects
-    /// run after the fence, record last.
+    /// [`BATCH_BUDGET_BYTES`] this is the delete as before: `fence`, the
+    /// lightweight transaction that deletes the base row if it is still at the
+    /// version read, then one batch with the tombstones one above that
+    /// version (`version::delete_stamp`) and the record. Past it the delete
+    /// holds the row at the version read and runs [`Self::run_held_delete`].
+    /// The hold keeps every other writer off the row, so the tombstones take
+    /// the same stamp as the one batch.
     pub(super) async fn run_unclaimed_delete<F>(
         &self,
         delete: &UnclaimedDelete<'_>,
+        row: &ClaimedRow<'_>,
         fence: F,
     ) -> Result<Option<usize>, StorageError>
     where
         F: std::future::Future<Output = Result<bool, StorageError>>,
     {
         let keyspace = delete.keyspace;
+        let stamp = super::version::delete_stamp(delete.version)?;
         let mut record = Units::default();
         if let Some(cql) =
             self.delete_record(keyspace, delete.key_info, delete.old_item, delete.stream)
         {
             record.push(cql, QueryValues::SimpleValues(vec![]));
         }
-        let (mut after, mut enqueued) = self
-            .unclaimed_effects_at(delete, super::version::delete_stamp(delete.version)?)
-            .await?;
-        if after.bytes() + record.bytes() > BATCH_BUDGET_BYTES
-            && let Some(stamp) = super::version::pre_fence_delete_stamp(delete.version)
-        {
-            let (before, queued) = self.unclaimed_effects_at(delete, stamp).await?;
-            self.run_units(keyspace, before, None, "delete secondary effects")
+        let effects = DeleteEffects {
+            keyspace,
+            key_info: delete.key_info,
+            indexes: delete.indexes,
+            old_item: Some(delete.old_item),
+            sys_delay: delete.sys_delay,
+            index_stamp: Some(stamp),
+            queue_stamp: stamp,
+            ttl: None,
+        };
+        let (mut units, enqueued) = self.effects_of(&effects, false).await?;
+        if units.bytes() + record.bytes() <= BATCH_BUDGET_BYTES {
+            if !fence.await? {
+                return Ok(None);
+            }
+            units.append(record);
+            self.run_units(keyspace, units, None, "delete secondary effects")
                 .await?;
-            super::write_batches::fault::before_fence(keyspace).await;
-            (after, enqueued) = (Units::default(), queued);
+            return Ok(Some(enqueued));
         }
-        if !fence.await? {
+        super::write_batches::fault::before_fence(keyspace).await;
+        let hold = super::delete_item::delete_hold_id();
+        if !self.hold_row(row, delete.version, hold).await? {
             return Ok(None);
         }
-        after.append(record);
-        self.run_units(keyspace, after, None, "delete secondary effects")
-            .await?;
-        Ok(Some(enqueued))
+        let timestamp = super::version::now_micros();
+        let held = async {
+            let (units, enqueued) = self.effects_of(&effects, true).await?;
+            self.run_held_delete(row, units, record, timestamp, true)
+                .await?;
+            Ok::<_, StorageError>(enqueued)
+        }
+        .await;
+        match held {
+            Ok(enqueued) => {
+                self.spawn_release_ttl_claim(delete.key_info, delete.key, Some(hold));
+                Ok(Some(enqueued))
+            }
+            Err(error) => {
+                self.release_ttl_mutation_claim(delete.key_info, delete.key, Some(hold))
+                    .await;
+                Err(error)
+            }
+        }
     }
 
-    /// The effects of `delete` with tombstones and queue rows at `stamp`.
-    async fn unclaimed_effects_at(
+    /// The effects `effects` describes, from the old item's keys alone when
+    /// `keys_only` ([`keys_of`]).
+    async fn effects_of(
         &self,
-        delete: &UnclaimedDelete<'_>,
-        stamp: i64,
+        effects: &DeleteEffects<'_>,
+        keys_only: bool,
     ) -> Result<(Units, usize), StorageError> {
+        let keys = match effects.old_item {
+            Some(item) if keys_only => Some(keys_of(item, effects)),
+            _ => None,
+        };
         self.delete_effect_units(
-            delete.keyspace,
-            delete.key_info,
-            delete.indexes,
-            Some(delete.old_item),
-            delete.sys_delay,
-            Some(stamp),
-            stamp,
-            None,
+            effects.keyspace,
+            effects.key_info,
+            effects.indexes,
+            keys.as_ref().or(effects.old_item),
+            effects.sys_delay,
+            effects.index_stamp,
+            effects.queue_stamp,
+            effects.ttl,
         )
         .await
     }
 
+    /// Take `row` for `owner` if it is still at `version` and has no owner,
+    /// for as long as a TTL claim lasts. Answers whether it applied.
+    async fn hold_row(
+        &self,
+        row: &ClaimedRow<'_>,
+        version: Option<i64>,
+        owner: uuid::Uuid,
+    ) -> Result<bool, StorageError> {
+        let (cql, values) = row.hold(version, owner);
+        let result = crate::cassandra_util::query_lwt(&self.session, &cql, values)
+            .await
+            .map_err(|error| StorageError::Internal(format!("Hold the row: {error}")))?;
+        crate::cassandra_util::lwt_applied(&result)
+    }
+
     /// The base row's delete and the effects of a claimed delete of `row`, at
-    /// the mutation timestamp pinned after the claim.
+    /// the mutation timestamp pinned after the claim. Returns the number of
+    /// GSI queue rows written.
     ///
     /// Within [`BATCH_BUDGET_BYTES`] this is one batch, the base row's delete
-    /// first, as before. Past it the order is: the effects; the item's image
-    /// and version deleted with the claim kept (the row then holds no item,
-    /// which every read answers as absent); the stream record; the row's
-    /// delete, which also deletes the claim. While the claim is held, another
-    /// writer and the TTL sweeper wait for the key, so no later write's record
-    /// lands before this delete's. A failure before the image's delete leaves
-    /// the item stored with some index rows gone, and the caller releases the
-    /// claim and answers with the error; the client's retry deletes the item.
-    /// A failure after it leaves the item deleted with no REMOVE record, as an
-    /// unclaimed write that fails after its lightweight transaction leaves no
-    /// record.
+    /// first, as before. Past it the claim is the delete's hold, and the
+    /// delete runs [`Self::run_held_delete`] with every batch at the pinned
+    /// timestamp.
     pub(super) async fn run_claimed_delete(
         &self,
         row: &ClaimedRow<'_>,
-        effects: Units,
+        effects: &DeleteEffects<'_>,
         record: Option<String>,
         timestamp: i64,
-    ) -> Result<(), StorageError> {
+    ) -> Result<usize, StorageError> {
         let mut base = Units::default();
-        let (cql, values) = row.delete_row();
+        let (cql, values) = row.delete_row(None);
         base.push(cql, values);
         let mut after = Units::default();
         if let Some(record) = record {
             after.push(record, QueryValues::SimpleValues(vec![]));
         }
-        let mut units;
-        if base.bytes() + effects.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
-            units = base;
-            units.append(effects);
-            units.append(after);
-        } else {
-            units = effects;
-            let (cql, values) = row.delete_image();
-            units.push(cql, values);
-            units.append(after);
-            units.append(base);
+        let (units, enqueued) = self.effects_of(effects, false).await?;
+        if base.bytes() + units.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
+            base.append(units);
+            base.append(after);
+            self.run_units(row.keyspace, base, Some(timestamp), "Batch execution")
+                .await?;
+            return Ok(enqueued);
         }
-        self.run_units(row.keyspace, units, Some(timestamp), "Batch execution")
-            .await
+        let (units, enqueued) = self.effects_of(effects, true).await?;
+        self.run_held_delete(row, units, after, timestamp, false)
+            .await?;
+        Ok(enqueued)
     }
+
+    /// The batches of a delete that holds `row`, in order: `effects` with the
+    /// item's image and version deleted (the row then holds no item, which
+    /// every read answers as absent, and keeps its owner); `record`; the
+    /// row's delete, which also deletes the owner. `timestamp`, pinned after
+    /// the hold, is the write timestamp of the image's and the row's delete
+    /// and, unless `effects_stamped` (their statements carry their own), of
+    /// every batch.
+    ///
+    /// The first batch is one logged batch whatever its size, so the item and
+    /// its index rows go together. Its statements carry keys only, and
+    /// Cassandra refuses it only when those keys pass its threshold, which
+    /// leaves the item as it was.
+    async fn run_held_delete(
+        &self,
+        row: &ClaimedRow<'_>,
+        mut effects: Units,
+        record: Units,
+        timestamp: i64,
+        effects_stamped: bool,
+    ) -> Result<(), StorageError> {
+        let own = effects_stamped.then_some(timestamp);
+        let (cql, values) = row.delete_image(own);
+        effects.push(cql, values);
+        let mut last = Units::default();
+        let (cql, values) = row.delete_row(own);
+        last.push(cql, values);
+        let batch_timestamp = (!effects_stamped).then_some(timestamp);
+        self.run_sequence(
+            row.keyspace,
+            vec![effects, record, last],
+            batch_timestamp,
+            "delete",
+        )
+        .await
+    }
+}
+
+/// The inputs of a delete's index tombstones, GSI queue rows and TTL queue
+/// delete ([`CassandraEngine::delete_effect_units`]).
+pub(super) struct DeleteEffects<'a> {
+    pub(super) keyspace: &'a str,
+    pub(super) key_info: &'a TableKeyInfo,
+    pub(super) indexes: &'a [IndexMeta],
+    pub(super) old_item: Option<&'a Item>,
+    pub(super) sys_delay: u64,
+    pub(super) index_stamp: Option<i64>,
+    pub(super) queue_stamp: i64,
+    pub(super) ttl: Option<(&'a str, uuid::Uuid)>,
+}
+
+/// The attributes of `item` that its delete's effects read: the table's key,
+/// each index's key and the TTL attribute. A GSI queue row of a delete
+/// carries no new image, and the worker reads only these keys of the old one
+/// to remove its row.
+fn keys_of(item: &Item, effects: &DeleteEffects<'_>) -> Item {
+    let named = |keys: &[extenddb_core::types::KeySchemaElement], name: &str| {
+        keys.iter().any(|key| key.attribute_name == name)
+    };
+    item.iter()
+        .filter(|(name, _)| {
+            named(&effects.key_info.key_schema, name)
+                || effects
+                    .indexes
+                    .iter()
+                    .any(|index| named(&index.key_schema, name))
+                || effects
+                    .ttl
+                    .is_some_and(|(attribute, _)| attribute == name.as_str())
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 /// What an unclaimed delete removes: `old_item`, read at `version`, from the
@@ -222,6 +336,7 @@ pub(super) struct UnclaimedDelete<'a> {
     pub(super) keyspace: &'a str,
     pub(super) key_info: &'a TableKeyInfo,
     pub(super) indexes: &'a [IndexMeta],
+    pub(super) key: &'a Item,
     pub(super) old_item: &'a Item,
     pub(super) sys_delay: u64,
     pub(super) version: Option<i64>,
@@ -238,28 +353,60 @@ pub(super) struct ClaimedRow<'a> {
 }
 
 impl ClaimedRow<'_> {
-    /// `DELETE <columns> FROM` the row, every column when `columns` is empty.
-    fn delete(&self, columns: &str) -> (String, QueryValues) {
-        let (keyspace, table) = (self.keyspace, self.table);
-        let mut values = vec![cdrs_tokio::types::value::Value::from(self.pk_text)];
-        let cql = match self.sk {
+    /// The row's key in a `WHERE` clause, its values appended to `values`.
+    fn key(&self, values: &mut Vec<cdrs_tokio::types::value::Value>) -> String {
+        values.push(cdrs_tokio::types::value::Value::from(self.pk_text));
+        match self.sk {
             Some((sk, sk_col)) => {
                 values.push(super::index::sk_to_value(sk));
-                format!("DELETE {columns}FROM {keyspace}.{table} WHERE pk = ? AND {sk_col} = ?")
+                format!("pk = ? AND {sk_col} = ?")
             }
-            None => format!("DELETE {columns}FROM {keyspace}.{table} WHERE pk = ?"),
-        };
+            None => "pk = ?".to_owned(),
+        }
+    }
+
+    /// `DELETE <columns> FROM` the row, every column when `columns` is empty,
+    /// at `timestamp` when set.
+    fn delete(&self, columns: &str, timestamp: Option<i64>) -> (String, QueryValues) {
+        let (keyspace, table) = (self.keyspace, self.table);
+        let using = timestamp
+            .map(|timestamp| format!("USING TIMESTAMP {timestamp} "))
+            .unwrap_or_default();
+        let mut values = Vec::new();
+        let key = self.key(&mut values);
+        let cql = format!("DELETE {columns}FROM {keyspace}.{table} {using}WHERE {key}");
         (cql, QueryValues::SimpleValues(values))
     }
 
-    /// The row's delete, the claim with it.
-    fn delete_row(&self) -> (String, QueryValues) {
-        self.delete("")
+    /// The row's delete, the owner with it.
+    fn delete_row(&self, timestamp: Option<i64>) -> (String, QueryValues) {
+        self.delete("", timestamp)
     }
 
-    /// The item's image and version, with the claim kept.
-    fn delete_image(&self) -> (String, QueryValues) {
-        self.delete("item_data, version ")
+    /// The item's image and version, with the owner kept.
+    fn delete_image(&self, timestamp: Option<i64>) -> (String, QueryValues) {
+        self.delete("item_data, version ", timestamp)
+    }
+
+    /// The lightweight transaction that makes `owner` the row's owner if the
+    /// row is at `version` and has none, for as long as a TTL claim lasts.
+    fn hold(&self, version: Option<i64>, owner: uuid::Uuid) -> (String, QueryValues) {
+        let (keyspace, table) = (self.keyspace, self.table);
+        let seconds = super::delete_item::TTL_REQUEST_CLAIM_SECONDS;
+        let mut values = vec![
+            cdrs_tokio::types::value::Value::from(cdrs_tokio::types::value::Bytes::new(
+                owner.as_bytes().to_vec(),
+            )),
+            cdrs_tokio::types::value::Value::from(chrono::Utc::now().timestamp_millis()),
+        ];
+        let key = self.key(&mut values);
+        values.push(super::version::fence_value(version));
+        let cql = format!(
+            "UPDATE {keyspace}.{table} USING TTL {seconds} \
+             SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
+             WHERE {key} IF version = ? AND prepared_txn_id = null"
+        );
+        (cql, QueryValues::SimpleValues(values))
     }
 }
 
@@ -287,27 +434,56 @@ mod tests {
     #[test]
     fn a_claimed_delete_names_the_row_by_its_table_and_key() {
         let sk = SortKeyValue::S("s1".to_owned());
-        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_image();
+        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_image(None);
         assert_eq!(
             cql,
             "DELETE item_data, version FROM ks.items_t WHERE pk = ? AND sk_s = ?"
         );
         assert_eq!(values(&bound), 2);
-        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_row();
-        assert_eq!(cql, "DELETE FROM ks.items_t WHERE pk = ? AND sk_s = ?");
+        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_row(Some(7));
+        assert_eq!(
+            cql,
+            "DELETE FROM ks.items_t USING TIMESTAMP 7 WHERE pk = ? AND sk_s = ?"
+        );
         assert_eq!(values(&bound), 2);
     }
 
     #[test]
     fn a_claimed_delete_on_a_hash_key_table_names_the_partition_key() {
-        let (cql, bound) = row(None).delete_image();
+        let (cql, bound) = row(None).delete_image(Some(7));
         assert_eq!(
             cql,
-            "DELETE item_data, version FROM ks.items_t WHERE pk = ?"
+            "DELETE item_data, version FROM ks.items_t USING TIMESTAMP 7 WHERE pk = ?"
         );
         assert_eq!(values(&bound), 1);
-        let (cql, bound) = row(None).delete_row();
+        let (cql, bound) = row(None).delete_row(None);
         assert_eq!(cql, "DELETE FROM ks.items_t WHERE pk = ?");
         assert_eq!(values(&bound), 1);
+    }
+
+    #[test]
+    fn a_hold_takes_the_row_at_the_version_read_when_it_has_no_owner() {
+        let sk = SortKeyValue::S("s1".to_owned());
+        let owner = super::super::delete_item::delete_hold_id();
+        let (cql, bound) = row(Some((&sk, "sk_s"))).hold(Some(5), owner);
+        assert_eq!(
+            cql,
+            "UPDATE ks.items_t USING TTL 120 SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
+             WHERE pk = ? AND sk_s = ? IF version = ? AND prepared_txn_id = null"
+        );
+        assert_eq!(values(&bound), 5);
+        let (cql, bound) = row(None).hold(None, owner);
+        assert!(cql.ends_with("WHERE pk = ? IF version = ? AND prepared_txn_id = null"));
+        assert_eq!(values(&bound), 4);
+    }
+
+    #[test]
+    fn a_hold_is_told_apart_from_a_transaction_and_a_ttl_claim() {
+        assert!(super::super::delete_item::is_delete_hold(
+            super::super::delete_item::delete_hold_id()
+        ));
+        assert!(!super::super::delete_item::is_delete_hold(
+            uuid::Uuid::new_v4()
+        ));
     }
 }

@@ -69,10 +69,12 @@ pub(crate) async fn ttl_claim_backoff(attempt: u32) {
 /// again. Only after those retries is the conflict surfaced, as DynamoDB's
 /// `TransactionConflictException` (RFC-0003 §4.3).
 ///
-/// Without TTL the only possible owner is a real transaction, and the existing
-/// `TransactionCanceledException` behaviour is preserved.
-pub(crate) fn concurrent_owner_error(ttl_enabled: bool) -> StorageError {
-    if ttl_enabled {
+/// Without TTL the owner is a transaction, which keeps the existing
+/// `TransactionCanceledException` behaviour, or a large delete's hold
+/// ([`delete_hold_id`]), which is as short-lived as a TTL claim and answers
+/// the same retryable conflict.
+pub(crate) fn concurrent_owner_error(ttl_enabled: bool, owner: uuid::Uuid) -> StorageError {
+    if ttl_enabled || is_delete_hold(owner) {
         return StorageError::TransactionConflict(
             "Item is being modified by a concurrent operation".to_owned(),
         );
@@ -82,6 +84,18 @@ pub(crate) fn concurrent_owner_error(ttl_enabled: bool) -> StorageError {
         message: Some("Item is being modified by a concurrent transaction".to_owned()),
         item: None,
     }])
+}
+
+/// The owner a large delete on a table without TTL writes while it holds the
+/// row: a UUID of version 8, which no transaction and no TTL claim takes (both
+/// are version 4), so another writer that meets it retries.
+pub(crate) fn delete_hold_id() -> uuid::Uuid {
+    uuid::Builder::from_custom_bytes(rand::random::<[u8; 16]>()).into_uuid()
+}
+
+/// Whether `owner` is a large delete's hold ([`delete_hold_id`]).
+pub(crate) fn is_delete_hold(owner: uuid::Uuid) -> bool {
+    owner.get_version_num() == 8
 }
 
 impl CassandraEngine {
@@ -278,8 +292,8 @@ impl CassandraEngine {
                 {
                     return Err(StorageError::ConditionFailed(old_item_opt));
                 }
-            } else if prepared_txn_id_opt.is_some() {
-                return Err(concurrent_owner_error(ttl_config.is_some()));
+            } else if let Some(owner) = prepared_txn_id_opt {
+                return Err(concurrent_owner_error(ttl_config.is_some(), owner));
             }
 
             // Evaluate condition against existing item (or empty if doesn't exist)
@@ -362,13 +376,20 @@ impl CassandraEngine {
                     keyspace: &data_keyspace,
                     key_info,
                     indexes: &indexes,
+                    key,
                     old_item: &old_item,
                     sys_delay,
                     version,
                     stream,
                 };
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: Some((&sk, sk_col)),
+                };
                 let fence = self.occ_delete_lwt(&fence_cql, pk_text.as_ref(), Some(&sk), version);
-                let Some(enqueued) = self.run_unclaimed_delete(&delete, fence).await? else {
+                let Some(enqueued) = self.run_unclaimed_delete(&delete, &row, fence).await? else {
                     // The row moved between the read and the fence. Re-read and
                     // re-evaluate (including any condition) rather than answer
                     // from the stale image.
@@ -454,25 +475,19 @@ impl CassandraEngine {
                 let ttl = ttl_config
                     .as_ref()
                     .map(|config| (config.attribute.as_str(), config.generation));
-                let result = match self
-                    .delete_effect_units(
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        old_item_opt.as_ref(),
-                        sys_delay,
-                        None,
-                        delete_stamp,
-                        ttl,
-                    )
-                    .await
-                {
-                    Ok((effects, enqueued)) => self
-                        .run_claimed_delete(&row, effects, stream_stmt, mutation_timestamp)
-                        .await
-                        .map(|()| enqueued),
-                    Err(error) => Err(error),
+                let effects = super::delete_effects::DeleteEffects {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    old_item: old_item_opt.as_ref(),
+                    sys_delay,
+                    index_stamp: None,
+                    queue_stamp: delete_stamp,
+                    ttl,
                 };
+                let result = self
+                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp)
+                    .await;
                 let async_enqueued = match result {
                     Ok(enqueued) => enqueued,
                     Err(error) => {
@@ -528,8 +543,8 @@ impl CassandraEngine {
                 {
                     return Err(StorageError::ConditionFailed(old_item_opt));
                 }
-            } else if prepared_txn_id_opt.is_some() {
-                return Err(concurrent_owner_error(ttl_config.is_some()));
+            } else if let Some(owner) = prepared_txn_id_opt {
+                return Err(concurrent_owner_error(ttl_config.is_some(), owner));
             }
 
             // Evaluate condition against existing item (or empty if doesn't exist)
@@ -597,13 +612,20 @@ impl CassandraEngine {
                     keyspace: &data_keyspace,
                     key_info,
                     indexes: &indexes,
+                    key,
                     old_item: &old_item,
                     sys_delay,
                     version,
                     stream,
                 };
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: None,
+                };
                 let fence = self.occ_delete_lwt(&fence_cql, pk_text.as_ref(), None, version);
-                let Some(enqueued) = self.run_unclaimed_delete(&delete, fence).await? else {
+                let Some(enqueued) = self.run_unclaimed_delete(&delete, &row, fence).await? else {
                     return Err(StorageError::TransactionConflict(
                         "delete_item lost OCC race (pk only)".to_owned(),
                     ));
@@ -690,25 +712,19 @@ impl CassandraEngine {
                 let ttl = ttl_config
                     .as_ref()
                     .map(|config| (config.attribute.as_str(), config.generation));
-                let result = match self
-                    .delete_effect_units(
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        old_item_opt.as_ref(),
-                        sys_delay,
-                        None,
-                        delete_stamp,
-                        ttl,
-                    )
-                    .await
-                {
-                    Ok((effects, enqueued)) => self
-                        .run_claimed_delete(&row, effects, stream_stmt, mutation_timestamp)
-                        .await
-                        .map(|()| enqueued),
-                    Err(error) => Err(error),
+                let effects = super::delete_effects::DeleteEffects {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    old_item: old_item_opt.as_ref(),
+                    sys_delay,
+                    index_stamp: None,
+                    queue_stamp: delete_stamp,
+                    ttl,
                 };
+                let result = self
+                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp)
+                    .await;
                 let async_enqueued = match result {
                     Ok(enqueued) => enqueued,
                     Err(error) => {

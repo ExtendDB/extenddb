@@ -333,8 +333,11 @@ impl CassandraEngine {
         };
 
         let prepared_txn_id: Option<uuid::Uuid> = row.get_by_name("prepared_txn_id").ok().flatten();
-        if prepared_txn_id.is_some() {
-            return Err(super::delete_item::concurrent_owner_error(ttl_enabled));
+        if let Some(owner) = prepared_txn_id {
+            return Err(super::delete_item::concurrent_owner_error(
+                ttl_enabled,
+                owner,
+            ));
         }
 
         // Static partition metadata can produce a physical row with no logical item.

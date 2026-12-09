@@ -284,19 +284,20 @@ impl CassandraEngine {
                     (
                         item_data.map(json_to_item).transpose()?,
                         version,
-                        prepared_txn_id.is_some(),
+                        prepared_txn_id,
                     )
                 } else {
-                    (None, None, false)
+                    (None, None, None)
                 }
             } else {
-                (None, None, false)
+                (None, None, None)
             };
 
             // Reject if item is part of an in-flight transaction
-            if has_prepared_txn {
+            if let Some(owner) = has_prepared_txn {
                 return Err(super::delete_item::concurrent_owner_error(
                     ttl_config.is_some(),
+                    owner,
                 ));
             }
 
@@ -397,16 +398,17 @@ impl CassandraEngine {
                 (
                     item_data.map(json_to_item).transpose()?,
                     version,
-                    prepared_txn_id.is_some(),
+                    prepared_txn_id,
                 )
             } else {
-                (None, None, false)
+                (None, None, None)
             };
 
             // Reject if item is part of an in-flight transaction
-            if has_prepared_txn {
+            if let Some(owner) = has_prepared_txn {
                 return Err(super::delete_item::concurrent_owner_error(
                     ttl_config.is_some(),
+                    owner,
                 ));
             }
 

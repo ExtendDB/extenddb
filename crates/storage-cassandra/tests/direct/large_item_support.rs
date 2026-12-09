@@ -193,12 +193,35 @@ pub(crate) async fn create(
     name: &str,
     shape: Shape,
 ) -> (TableKeyInfo, DropKeyspacesOnDrop) {
+    create_keyed(engine, name, shape, false).await
+}
+
+/// [`create`] for a table keyed by `pk` alone; `shape` has no LSI.
+pub(crate) async fn create_hash_only(
+    engine: &CassandraEngine,
+    name: &str,
+    shape: Shape,
+) -> (TableKeyInfo, DropKeyspacesOnDrop) {
+    assert!(shape.lsi.is_none(), "an LSI needs a sort key");
+    create_keyed(engine, name, shape, true).await
+}
+
+async fn create_keyed(
+    engine: &CassandraEngine,
+    name: &str,
+    shape: Shape,
+    hash_only: bool,
+) -> (TableKeyInfo, DropKeyspacesOnDrop) {
     let account_id = unique_test_account();
     ensure_test_account(engine, &account_id).await.unwrap();
-    engine
-        .create_table(&account_id, table_input(name, shape))
-        .await
-        .unwrap();
+    let mut input = table_input(name, shape);
+    if hash_only {
+        input.key_schema.retain(|key| key.attribute_name == "pk");
+        input
+            .attribute_definitions
+            .retain(|attribute| attribute.attribute_name != "sk");
+    }
+    engine.create_table(&account_id, input).await.unwrap();
     activate_tables(engine).await;
     let key_info = engine.table_key_info(&account_id, name).await.unwrap();
     if shape.gsi && !shape.gsi_queued {

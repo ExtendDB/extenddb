@@ -141,27 +141,6 @@ pub fn delete_stamp(previous: Option<i64>) -> Result<i64, StorageError> {
     }
 }
 
-/// The write timestamp of the index tombstones and GSI queue rows that a
-/// delete of a row whose version was read as `previous` runs before its
-/// fence (`delete_effects`), or `None` when no stamp is safe there.
-///
-/// A write that commits between those effects and the fence wins it, and
-/// stores `max(previous + 1, now)` as its version and as its index rows'
-/// stamp. That is `previous + 1` when its clock reads below it, so tombstones
-/// at [`delete_stamp`] would tie with those rows and win. At `previous` they
-/// still remove every index row of the image read, whose stamps are at most
-/// `previous` (a tombstone wins a tie), and sit below every stamp a winner
-/// chooses.
-///
-/// A row with a null or counter version has index rows stamped with
-/// coordinator time, and a winner takes its own clock reading, so no stamp
-/// removes the first and stays below the second. Such a delete runs its
-/// effects after the fence.
-#[must_use]
-pub fn pre_fence_delete_stamp(previous: Option<i64>) -> Option<i64> {
-    previous.filter(|previous| *previous >= CLOCK_VERSION_FLOOR)
-}
-
 /// The value bound to the `IF version = ?` fence for a row whose version was
 /// read as `previous`. A null column only matches a null operand, so the
 /// fence binds `Null` rather than a sentinel number.
@@ -227,19 +206,6 @@ mod tests {
         assert!(delete_stamp(Some(7)).unwrap() >= before);
         assert!(delete_stamp(Some(CLOCK_VERSION_FLOOR - 1)).unwrap() >= before);
         assert!(delete_stamp(None).unwrap() >= before);
-    }
-
-    #[test]
-    fn a_delete_before_its_fence_stamps_below_any_winner() {
-        let version = 1_762_000_000_000_000;
-        let stamp = pre_fence_delete_stamp(Some(version)).unwrap();
-        assert_eq!(stamp, version);
-        // A winner whose clock reads below the version it read.
-        assert!(next_row_version_at(Some(version), version - 5_000_000).unwrap() > stamp);
-        assert!(next_row_version_at(Some(version), version + 5_000_000).unwrap() > stamp);
-        assert_eq!(pre_fence_delete_stamp(Some(CLOCK_VERSION_FLOOR - 1)), None);
-        assert_eq!(pre_fence_delete_stamp(Some(7)), None);
-        assert_eq!(pre_fence_delete_stamp(None), None);
     }
 
     #[test]

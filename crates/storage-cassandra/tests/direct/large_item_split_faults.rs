@@ -10,9 +10,7 @@ use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::backup_catalog::RestoreTargetKey;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{
-    BackupCatalog, BulkLoadFile, DataEngine, MetadataEngine, RestoreEngine, TableEngine,
-};
+use extenddb_storage::{BackupCatalog, BulkLoadFile, DataEngine, RestoreEngine};
 use extenddb_storage_cassandra::data::write_batches::fault::stop_split_write_before;
 use futures::StreamExt;
 
@@ -274,31 +272,9 @@ async fn test_a_stopped_claimed_delete_on_a_hash_key_table_deletes_the_image() {
         ..NO_INDEX
     };
     let engine = setup_engine().await;
-    let account_id = crate::helpers::unique_test_account();
-    crate::helpers::ensure_test_account(&engine, &account_id)
-        .await
-        .unwrap();
-    let _guard = crate::helpers::DropKeyspacesOnDrop(vec![format!(
-        "extenddb_ttl_test_account_{account_id}"
-    )]);
-    let name = "LargeStopClaimedHashDelete";
-    let mut input = table_input(name, shape);
-    input.key_schema.retain(|key| key.attribute_name == "pk");
-    input
-        .attribute_definitions
-        .retain(|attribute| attribute.attribute_name != "sk");
-    engine.create_table(&account_id, input).await.unwrap();
-    crate::backup_engine::activate_tables(&engine).await;
-    let key_info = engine.table_key_info(&account_id, name).await.unwrap();
-    crate::backup_engine::make_gsis_synchronous(&engine, &key_info.table_id, &["gsi1"]).await;
-    engine
-        .update_ttl(&account_id, name, "ttl", true)
-        .await
-        .unwrap();
-    engine
-        .create_ttl_index(&account_id, name, "ttl")
-        .await
-        .unwrap();
+    let (key_info, _guard) =
+        crate::large_item_support::create_hash_only(&engine, "LargeStopClaimedHashDelete", shape)
+            .await;
 
     let expiry = future_expiry();
     let mut item = sized_item("p1", 100_000, Some("g1"), None, Some(&expiry));

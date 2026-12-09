@@ -50,6 +50,9 @@ mod index_delay_reads;
 mod index_propagation_setting;
 #[path = "direct/keyspace_migrations.rs"]
 mod keyspace_migrations;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_claim.rs"]
+mod large_item_delete_claim;
 #[path = "direct/large_item_deletes.rs"]
 mod large_item_deletes;
 #[cfg(feature = "test-hooks")]
