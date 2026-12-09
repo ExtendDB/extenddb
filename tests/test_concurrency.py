@@ -203,10 +203,18 @@ class TestAtomicCounterTtl:
     enabled the Cassandra backend answered 200 to increments the item never
     showed, while the same table without TTL lost none, so the two run as one
     parametrized test on a table of their own.
+
+    The test counts the calls answered 200 and does not retry
+    TransactionConflictException, so a backend that gives up on more calls
+    under this contention fails it. DynamoDB answers all 1000 calls 200. On
+    one Cassandra node with TTL, UpdateItem's 41 attempts answered 0 conflicts
+    in 4000 calls, and a build with 21 attempts 3 to 23 per 1000, so
+    MAX_CONFLICTS is 5.
     """
 
     WRITERS = 50
     INCREMENTS = 20
+    MAX_CONFLICTS = 5
 
     @pytest.mark.parametrize("ttl", [True, False], ids=["ttl", "no-ttl"])
     def test_acknowledged_increments_are_all_applied(self, ttl):
@@ -236,21 +244,31 @@ class TestAtomicCounterTtl:
                     time.sleep(0.5)
             client.put_item(TableName=table, Item={"pk": {"S": "hot"}, "c": {"N": "0"}})
 
+            def _add_once(c) -> int:
+                """One ADD: 1 for a 200, 0 for TransactionConflictException."""
+                try:
+                    c.update_item(
+                        TableName=table,
+                        Key={"pk": {"S": "hot"}},
+                        UpdateExpression="ADD c :one",
+                        ExpressionAttributeValues={":one": {"N": "1"}},
+                    )
+                except ClientError as e:
+                    if e.response.get("Error", {}).get("Code") == "TransactionConflictException":
+                        return 0
+                    raise
+                return 1
+
             def _increment(_thread_id: int) -> int:
                 c = _make_client()
-                for _ in range(self.INCREMENTS):
-                    _retry_on_internal_error(
-                        lambda: c.update_item(
-                            TableName=table,
-                            Key={"pk": {"S": "hot"}},
-                            UpdateExpression="ADD c :one",
-                            ExpressionAttributeValues={":one": {"N": "1"}},
-                        )
-                    )
-                return self.INCREMENTS
+                return sum(
+                    _retry_on_internal_error(lambda: _add_once(c))
+                    for _ in range(self.INCREMENTS)
+                )
 
             with ThreadPoolExecutor(max_workers=self.WRITERS) as pool:
                 acknowledged = sum(pool.map(_increment, range(self.WRITERS)))
+            conflicts = self.WRITERS * self.INCREMENTS - acknowledged
 
             resp = client.get_item(
                 TableName=table, Key={"pk": {"S": "hot"}}, ConsistentRead=True
@@ -258,6 +276,10 @@ class TestAtomicCounterTtl:
             counter = int(resp["Item"]["c"]["N"])
             assert counter == acknowledged, (
                 f"{acknowledged} increments were acknowledged and the item shows {counter}"
+            )
+            assert conflicts <= self.MAX_CONFLICTS, (
+                f"{conflicts} of {self.WRITERS * self.INCREMENTS} calls answered "
+                "TransactionConflictException"
             )
         finally:
             client.delete_table(TableName=table)

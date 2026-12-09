@@ -38,6 +38,10 @@
 //! * a pause at the start of a legacy restore's copy, after its
 //!   registration, so a test can keep the registration in place while
 //!   concurrent restores of the same backup are answered;
+//! * a pause in a legacy restore's copy after it reads its first payload
+//!   bucket and before it writes any item, so a test can make the copy lose
+//!   its claim in that gap and see the check before each item stop the
+//!   writes;
 //! * a pause in `claim_restore_dead` between its read and its takeover
 //!   lightweight transaction, and the batch size of a store-backed
 //!   `bulk_load`;
@@ -47,6 +51,9 @@
 //! * a pause in a store-backed `bulk_load` between a batch's claim check and
 //!   its writes, so a test can let a successor write and delete in that gap
 //!   and see the stalled batch's timestamp lose to the successor's state;
+//! * a lead added to this host's clock reading for a legacy restore copy's
+//!   write timestamp, so a test can restore as a host whose clock leads the
+//!   Cassandra nodes' and see the later writes kept;
 //! * a fault on the lightweight transaction of `insert_backup_row`, and an
 //!   error on the logged batch that writes its index entries, so a test can
 //!   see the serial re-read settle a lost answer and an insert complete the
@@ -59,6 +66,9 @@
 //!   of one row's rewrite after its first write or after its transaction, so
 //!   a test can see the serial re-read settle a lost rewrite and see where a
 //!   stopped rewrite leaves the row listed;
+//! * a pause in a put or update on a TTL table between its batch and the
+//!   release of its claim, so a test can drop the request there, as a client
+//!   that gives up does, and see the claim released;
 //! * a pause in one row's `rewrite_store` between the new root's status
 //!   entry and the lightweight transaction, so a test can delete or move
 //!   the row in that gap and see the transaction's conditions and the
@@ -70,10 +80,10 @@
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
 //!   attempt waits in, and how many;
-//! * a lead on the timestamp `update_item_impl` and `delete_item_impl` pin
-//!   for their claimed batch, the shape of an application host whose clock
-//!   runs ahead of the Cassandra coordinator's, so a test can see what that
-//!   batch hides.
+//! * a lead on the timestamp `update_item_impl`, `put_item_impl` and
+//!   `delete_item_impl` pin for their claimed batch, the shape of an
+//!   application host whose clock runs ahead of the Cassandra coordinator's,
+//!   so a test can see what that batch hides.
 
 use std::time::Duration;
 
@@ -156,6 +166,7 @@ mod armed {
         pub(super) restore_batch_size: HashMap<String, usize>,
         pub(super) progress_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) after_restore_claim_check: HashMap<String, Arc<Pause>>,
+        pub(super) restore_clock_lead: HashMap<String, Duration>,
         pub(super) insert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) index_entry_batch_errors: HashMap<String, usize>,
         pub(super) forget_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
@@ -164,6 +175,7 @@ mod armed {
         pub(super) rewrite_stops: HashMap<String, RewriteStop>,
         pub(super) before_rewrite_write: HashMap<String, Arc<Pause>>,
         pub(super) before_deleted_write: HashMap<String, Arc<Pause>>,
+        pub(super) before_ttl_release: HashMap<String, Arc<Pause>>,
         pub(super) after_delete_claim: HashMap<String, Arc<Pause>>,
         pub(super) after_deleted_write: HashMap<String, Arc<Pause>>,
         pub(super) before_tombstone_removal: HashMap<String, Arc<Pause>>,
@@ -173,6 +185,7 @@ mod armed {
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_restore_copy: HashMap<String, Arc<Pause>>,
+        pub(super) after_legacy_bucket_read: HashMap<String, Arc<Pause>>,
         pub(super) convert_refusals: HashMap<String, usize>,
         pub(super) legacy_keys_page: Option<i32>,
         pub(super) update_item_lost_writes: HashMap<String, usize>,
@@ -406,6 +419,28 @@ pub(crate) async fn after_restore_claim_check(table_id: &str) {
     let _ = table_id;
 }
 
+/// Make the legacy restore copies of jobs of `account_id` read this host's
+/// clock `lead` ahead when they take their write timestamp, as a host whose
+/// clock leads the Cassandra nodes' reads it.
+#[cfg(feature = "test-hooks")]
+pub fn set_restore_clock_lead(account_id: &str, lead: Duration) {
+    armed::with_hooks(|hooks| {
+        hooks.restore_clock_lead.insert(account_id.to_owned(), lead);
+    });
+}
+
+/// The lead in microseconds a test set for the legacy restore copies of jobs
+/// of `account_id` with [`set_restore_clock_lead`]; 0 otherwise.
+pub(crate) fn restore_clock_lead_micros(account_id: &str) -> i64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(lead) = armed::with_hooks(|hooks| hooks.restore_clock_lead.get(account_id).copied())
+    {
+        return i64::try_from(lead.as_micros()).unwrap_or(i64::MAX);
+    }
+    let _ = account_id;
+    0
+}
+
 /// Make the next progress lightweight transactions of the store-backed
 /// `bulk_load` of jobs of `account_id` answer `WriteOutcome::Unknown`, one
 /// fault per write in the order given: [`ProgressWriteFault::Landed`] runs
@@ -587,6 +622,35 @@ pub(crate) async fn before_legacy_restore_copy(backup_arn: &str) {
         pause.hold().await;
     }
     let _ = backup_arn;
+}
+
+/// Arm a pause in the next legacy restore copy of `backup_arn`, after it has
+/// checked its claim and read its first payload bucket and before it writes
+/// any item, so a test can make the copy lose its claim in that gap. Taken
+/// once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_legacy_restore_bucket_read(backup_arn: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_legacy_bucket_read
+            .insert(backup_arn.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here, after the read of payload bucket 0, if a test armed
+/// [`pause_after_legacy_restore_bucket_read`] for `backup_arn`. The buckets
+/// read ahead of it do not hold: the copy writes bucket 0's items first.
+pub(crate) async fn after_legacy_restore_bucket_read(backup_arn: &str, bucket: i64) {
+    #[cfg(feature = "test-hooks")]
+    if bucket == 0
+        && let Some(pause) =
+            armed::with_hooks(|hooks| hooks.after_legacy_bucket_read.remove(backup_arn))
+    {
+        pause.hold().await;
+    }
+    let _ = (backup_arn, bucket);
 }
 
 /// The fault the next conversion lightweight transaction of `backup_arn`
@@ -932,6 +996,30 @@ pub(crate) async fn after_deleted_write(backup_arn: &str) {
     let _ = backup_arn;
 }
 
+/// Pause the next put or update on tables of `account_id` that holds a TTL
+/// claim, after its batch and before the release of the claim. The pause is
+/// taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_ttl_release
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause before the TTL claim release of a put
+/// or update on tables of `account_id`.
+pub(crate) async fn before_ttl_release(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_ttl_release.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
 /// Hold here if a test armed a pause for the tombstone removal of
 /// `backup_arn`.
 pub(crate) async fn before_tombstone_removal(backup_arn: &str) {
@@ -1089,8 +1177,9 @@ pub fn lose_update_item_claims(account_id: &str, count: usize) {
     });
 }
 
-/// Record the window of every retry sleep of `update_item_impl` on tables of
-/// `account_id`, and skip the sleeps, until [`take_update_item_sleeps`].
+/// Record the window of every retry sleep of `update_item_impl`,
+/// `put_item_impl` and `delete_item_impl` on tables of `account_id`, and skip
+/// the sleeps, until [`take_update_item_sleeps`].
 #[cfg(feature = "test-hooks")]
 pub fn record_update_item_sleeps(account_id: &str) {
     armed::with_hooks(|hooks| {
@@ -1113,10 +1202,10 @@ pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
     })
 }
 
-/// Stamp the claimed batch of every `update_item_impl` and `delete_item_impl`
-/// call on tables of `account_id`, and the start time of every
-/// `transact_write_items_impl` call in the account, `lead_micros` ahead of
-/// the clock reading it pins (behind it when negative), until
+/// Stamp the claimed batch of every `update_item_impl`, `put_item_impl` and
+/// `delete_item_impl` call on tables of `account_id`, and the start time of
+/// every `transact_write_items_impl` call in the account, `lead_micros` ahead
+/// of the clock reading it pins (behind it when negative), until
 /// [`clear_update_item_losses`].
 #[cfg(feature = "test-hooks")]
 pub fn lead_update_item_timestamps(account_id: &str, lead_micros: i64) {
@@ -1203,9 +1292,10 @@ fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: 
     }
 }
 
-/// The microseconds a test asked `update_item_impl` and `delete_item_impl` on
-/// `account_id` to add to the timestamp they pin for their claimed batch, and
-/// `transact_write_items_impl` to its start time; 0 when none is armed.
+/// The microseconds a test asked `update_item_impl`, `put_item_impl` and
+/// `delete_item_impl` on `account_id` to add to the timestamp they pin for
+/// their claimed batch, and `transact_write_items_impl` to its start time; 0
+/// when none is armed.
 pub(crate) fn update_item_timestamp_lead_micros(account_id: &str) -> i64 {
     #[cfg(feature = "test-hooks")]
     {
