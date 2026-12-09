@@ -2147,19 +2147,25 @@ def test_update_table_on_a_restored_table_reports_no_restore_summary(dynamodb_cl
 def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput(
     dynamodb_client,
 ):
-    """ExtendDB's CreateTable accepts a PROVISIONED table whose GSI has no
-    ProvisionedThroughput, and UpdateTable to PROVISIONED leaves an on-demand
-    table's GSI without one. A backup of either restores with no overrides,
-    and the GSI takes the table's throughput.
+    """ExtendDB's UpdateTable to PROVISIONED leaves an on-demand table's GSI
+    without its own throughput: DescribeTable reports 0/0. A backup written
+    to a filesystem store records 0/0; an in-catalog backup records none on
+    SQLite, PostgreSQL and MongoDB and 0/0 on Cassandra. A backup
+    of it restores with no overrides, and the GSI takes the table's
+    throughput.
 
-    ExtendDB only: the service refuses the CreateTable and the UpdateTable,
-    so it cannot produce such a backup. Before, the restore was refused with
-    "ProvisionedThroughput must be specified for index".
+    ExtendDB only: the service refuses the UpdateTable, so it cannot produce
+    such a backup. Before, the restore was refused with "ProvisionedThroughput
+    must be specified for index". CreateTable now refuses a PROVISIONED GSI
+    without throughput, as the service does, so this test makes the table
+    only through the billing switch. A table that 1.1.0's CreateTable made
+    that way records the same GSI throughput as a switched table in each
+    backup format (measured 2026-12-09), so this covers its backups too.
     """
     client = dynamodb_client
     base = f"restore-gsitp-{uuid.uuid4().hex[:10]}"
-    created, switched = f"{base}-c", f"{base}-s"
-    restored = {created: f"{created}-r", switched: f"{switched}-r"}
+    switched = f"{base}-s"
+    restored = {switched: f"{switched}-r"}
     attrs = [
         {"AttributeName": "pk", "AttributeType": "S"},
         {"AttributeName": "gpk", "AttributeType": "S"},
@@ -2168,21 +2174,12 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
     arns: list = []
     try:
         client.create_table(
-            TableName=created,
-            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
-            AttributeDefinitions=attrs,
-            BillingMode="PROVISIONED",
-            ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 6},
-            GlobalSecondaryIndexes=[gsi],
-        )
-        client.create_table(
             TableName=switched,
             KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
             AttributeDefinitions=attrs,
             BillingMode="PAY_PER_REQUEST",
             GlobalSecondaryIndexes=[gsi],
         )
-        wait_for_active(client, created)
         wait_for_active(client, switched)
         client.update_table(
             TableName=switched,
@@ -2190,12 +2187,12 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
             ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 6},
         )
         wait_for_active(client, switched)
-        for name in (created, switched):
+        for name in (switched,):
             client.put_item(TableName=name, Item={"pk": {"S": "a"}, "gpk": {"S": "g"}})
             arn = _create_backup(client, name)
             arns.append(arn)
             client.restore_table_from_backup(TargetTableName=restored[name], BackupArn=arn)
-        for name in (created, switched):
+        for name in (switched,):
             wait_for_active(client, restored[name], timeout=RESTORE_TIMEOUT_S)
             table = client.describe_table(TableName=restored[name])["Table"]
             assert table["ProvisionedThroughput"]["ReadCapacityUnits"] == 5
@@ -2209,7 +2206,7 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
             for arn in arns:
                 _cleanup(client, arn)
         finally:
-            _cleanup(client, None, restored[created], restored[switched], created, switched)
+            _cleanup(client, None, restored[switched], switched)
 
 
 # ---------------------------------------------------------------------------
