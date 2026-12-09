@@ -154,13 +154,20 @@ impl Drop for UnstoredSequence {
             .hlc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(numbers) = clock.unstored.get_mut(&self.shard_id)
-            && numbers.get(&self.sequence_number) == Some(&None)
-        {
-            numbers.remove(&self.sequence_number);
-            if numbers.is_empty() {
-                clock.unstored.remove(&self.shard_id);
-            }
+        // A number that `keep_sequence` kept stays held.
+        let entry = clock.unstored.get(&self.shard_id);
+        if entry.and_then(|numbers| numbers.get(&self.sequence_number)) == Some(&None) {
+            remove_number(&mut clock, &self.shard_id, &self.sequence_number);
+        }
+    }
+}
+
+/// Remove `sequence_number` from the unstored numbers of `shard_id`.
+fn remove_number(clock: &mut HybridClock, shard_id: &str, sequence_number: &str) {
+    if let Some(numbers) = clock.unstored.get_mut(shard_id) {
+        numbers.remove(sequence_number);
+        if numbers.is_empty() {
+            clock.unstored.remove(shard_id);
         }
     }
 }
@@ -209,12 +216,7 @@ pub fn release_sequence(hlc: &SharedHlc, shard_id: &str, sequence_number: &str) 
     let mut clock = hlc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(numbers) = clock.unstored.get_mut(shard_id) {
-        numbers.remove(sequence_number);
-        if numbers.is_empty() {
-            clock.unstored.remove(shard_id);
-        }
-    }
+    remove_number(&mut clock, shard_id, sequence_number);
 }
 
 /// The lowest sequence number of `shard_id` that `get_stream_records` does not
