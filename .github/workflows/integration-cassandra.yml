@@ -40,12 +40,16 @@ concurrency:
 # second wait loop confirms the node is back up with PasswordAuthenticator
 # active. cassandra-two-nodes keeps the default AllowAllAuthenticator.
 
+# On a push to main by the merge queue the test-only jobs and the summary job
+# are skipped; see the note in integration.yml. cassandra-rust builds only
+# tests/rust, whose target/ rust-cache does not save, so it is skipped too.
+
 jobs:
   cassandra-storage:
-    # Dedicated ExtendDB runner group (Ubuntu 24.04, 4 vCPU / 16 GB, capped at
-    # 20 concurrent). ubuntu-latest is an Amazon-wide shared pool where our jobs
-    # waited 10-90 minutes to start (2026-09-29/30); see integration.yml.
-    runs-on: extenddb_ubuntu-2404_4-core
+    # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
+    # runner group. PR_RUNNER changes the label of pull requests from branches
+    # of this repository. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     services:
       cassandra:
@@ -125,7 +129,7 @@ jobs:
 
   # One release build shared by the jobs that test it; see integration.yml.
   build-cassandra:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -149,13 +153,14 @@ jobs:
           overwrite: true
 
   cassandra-pytest:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # With the PartiQL wire tests the job took up to 42 min 10 s on #411's CI,
     # near the old 45-minute bound; on main it took 30 to 40 min. A run with a
     # cold build cache should take about 44 min; 60 leaves room for a slow
     # runner.
     timeout-minutes: 60
     needs: build-cassandra
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     # Five shards by test file, each with its own Cassandra node;
     # cassandra-integration checks that together they collected every test
     # of the whole suite.
@@ -219,6 +224,24 @@ jobs:
           EXTENDDB_TEST_BACKUP_STORE: none
         run: devtools/run-cassandra-tests -- --pytest --comprehensive --terraform --parallel
 
+      # run-cassandra-tests starts the server daemonized, and a daemonized
+      # server logs to syslog, not the job log. The whole log goes to an
+      # artifact instead of the job log, so a 500 from any point in the
+      # shard keeps its line. Only the server's own lines are saved: init
+      # prints to the job log and not to syslog. A cancelled job (a timeout,
+      # or a cancel of the run) saves it too. tee writes the file because
+      # shellcheck flags a redirect after sudo (SC2024).
+      - name: Save the server log on failure
+        if: failure() || cancelled()
+        run: sudo journalctl -t extenddb --no-pager -o short-iso-precise | tee "$RUNNER_TEMP/server.log" > /dev/null || true
+      # One artifact per attempt, so a re-run keeps the first attempt's log.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: failure() || cancelled()
+        with:
+          name: server-log-cassandra-pytest-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/server.log
+          retention-days: 7
+
       # cassandra-integration checks these lists.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
@@ -231,9 +254,10 @@ jobs:
           overwrite: true
 
   cassandra-rust:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     needs: build-cassandra
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     services:
       cassandra:
         image: cassandra:4.1
@@ -296,7 +320,7 @@ jobs:
         run: devtools/run-cassandra-tests -- --rust-integration
 
   cassandra-production-build:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -314,7 +338,7 @@ jobs:
   # The current schema, serve and migrate on one catalog, and the v0.1.14
   # release against catalogs this binary created and migrated.
   cassandra-catalog-checks:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 60
     needs: build-cassandra
     env:
@@ -450,7 +474,7 @@ jobs:
   # node that did not coordinate it (#637), and two migrators reach the
   # catalog through different coordinators.
   cassandra-two-nodes:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -509,9 +533,10 @@ jobs:
   # init, migrate, serve and CreateAccount with the application role init
   # creates, on a node that enforces permissions.
   cassandra-authorizer:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 45
     needs: build-cassandra
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     services:
       cassandra:
         image: cassandra:4.1
@@ -564,7 +589,7 @@ jobs:
           ${{ job.services.cassandra.id }} 127.0.0.1:9042 18456
 
   cassandra-integration:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 75
     needs:
       - cassandra-storage
@@ -574,7 +599,8 @@ jobs:
       - cassandra-catalog-checks
       - cassandra-two-nodes
       - cassandra-authorizer
-    if: always()
+    # Every job must be in `needs`: merge-group-fail-fast.yml cancels on any failure.
+    if: always() && (github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]')
     steps:
       - run: |
           if [ "${{ needs.cassandra-storage.result }}" != "success" ] || \

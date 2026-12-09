@@ -317,6 +317,7 @@ class TestImportTable:
                     "KeySchema": [
                         {"AttributeName": "pk", "KeyType": "HASH"},
                     ],
+                    "BillingMode": "PAY_PER_REQUEST",
                 },
             })
 

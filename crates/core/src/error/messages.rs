@@ -15,17 +15,53 @@ pub fn validation_error(value: &str, field: &str, constraint: &str) -> String {
 /// Format multiple validation constraint errors in `DynamoDB`'s exact format.
 #[must_use]
 pub fn validation_errors(errors: &[(&str, &str, &str)]) -> String {
-    let count = errors.len();
     let details: Vec<String> = errors
         .iter()
         .map(|(value, field, constraint)| {
             format!("Value '{value}' at '{field}' failed to satisfy constraint: {constraint}")
         })
         .collect();
+    validation_errors_detected(&details)
+}
+
+/// The service's envelope for one or more constraint clauses: `N validation
+/// error(s) detected: ` and the clauses joined by `; `.
+#[must_use]
+pub fn validation_errors_detected(clauses: &[String]) -> String {
+    let count = clauses.len();
     format!(
         "{count} validation error{} detected: {}",
         if count == 1 { "" } else { "s" },
-        details.join("; ")
+        clauses.join("; ")
+    )
+}
+
+/// The service's answer to a `StreamArn` that is not a stream ARN of the
+/// right shape (`DescribeStream` and `GetShardIterator`, measured 2026-10-23,
+/// us-east-1), and to a `GetShardIterator` whose `StreamArn` is absent, null
+/// or empty (measured 2026-11-23). The server checks the shape before
+/// authorization; the `GetShardIterator` handler checks the presence.
+pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
+
+/// The service's answer to a `Query` key condition it cannot serve, such as
+/// `pk > :x` on a key schema whose only HASH attribute is `pk`.
+pub const QUERY_KEY_CONDITION_NOT_SUPPORTED: &str = "Query key condition not supported";
+
+/// The service's answer to a `Query` key condition with no condition on
+/// `attribute`, a key attribute the query needs.
+#[must_use]
+pub fn missed_key_schema_element(attribute: &str) -> String {
+    format!("Query condition missed key schema element: {attribute}")
+}
+
+/// The service's answer to a `Query` key condition on a key schema with
+/// several key attributes when the HASH attributes in `attributes` have no
+/// equality condition.
+#[must_use]
+pub fn hash_attributes_without_equality(attributes: &[&str]) -> String {
+    format!(
+        "HASH key attributes {} must have equality conditions specified in the query",
+        attributes.join(", ")
     )
 }
 
@@ -40,6 +76,18 @@ pub enum ErrorMessageKey {
     TableNotFound,
     TableAlreadyExists,
     TableInUse,
+    /// A control-plane change refused because the table is `DELETING`.
+    /// Measured on the service 2026-10-24 for a second `DeleteTable` and for
+    /// `UpdateTable` during the window, and 2026-11-30 for a second
+    /// `DeleteTable`.
+    TableBeingDeleted,
+    /// `DescribeTimeToLive` refused because the table is in the state
+    /// `args[0]`, `DELETING` or `CREATING`. Measured on the service for
+    /// `DELETING` on 2026-10-25 on three tables, every call inside the window,
+    /// and for `CREATING` on 2026-10-26, five calls, each while `DescribeTable`
+    /// read `CREATING`. `UpdateTimeToLive` has no such refusal: it runs its
+    /// ordinary rules.
+    DescribeTtlInState,
     MissingKeySchema,
     KeySchemaTooMany,
     KeySchemaFirstNotHash,
@@ -81,6 +129,19 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
         }
         ErrorMessageKey::TableInUse => {
             format!("Table is being created, updated, or deleted: {}", args[0])
+        }
+        ErrorMessageKey::TableBeingDeleted => {
+            format!(
+                "Attempt to change a resource which is still in use: Table is being deleted: {}",
+                args[0]
+            )
+        }
+        ErrorMessageKey::DescribeTtlInState => {
+            format!(
+                "Cannot describe time to live while table is in {0} state: \
+                 Current table state is {0}",
+                args[0]
+            )
         }
         ErrorMessageKey::MissingKeySchema => {
             "1 validation error detected: Value null at 'keySchema' failed to satisfy constraint: \

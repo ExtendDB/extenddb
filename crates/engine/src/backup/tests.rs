@@ -39,8 +39,10 @@ use futures::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
+mod override_refusals;
 
 const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
@@ -3255,7 +3257,7 @@ impl RestoreEngine for Fake {
             pass(gate.as_deref()).await;
             // Take one error from the budget, if any is left: a
             // compare-exchange loop, since `fetch_update` is deprecated on
-            // current stable and its replacement is unstable on 1.91.1.
+            // current stable and its replacement is unstable on 1.94.0.
             let mut left = self.count_errors.load(std::sync::atomic::Ordering::Acquire);
             while let Some(next) = left.checked_sub(1) {
                 match self.count_errors.compare_exchange(
@@ -3460,7 +3462,7 @@ impl DataEngine for Fake {
         &self,
         _: &[extenddb_storage::TransactWriteOp<'_>],
         _: Option<extenddb_storage::IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 
@@ -4818,40 +4820,34 @@ fn provisioned_override_with_throughput_is_accepted() {
     }))
     .unwrap();
     validate_override_shape(&overrides).unwrap();
-    validate_override_for_source(&overrides, "PAY_PER_REQUEST").unwrap();
     assert_eq!(overrides.billing_mode, Some(BillingMode::Provisioned));
     assert_eq!(overrides.provisioned_throughput, Some(throughput(5, 5)));
 }
 
 #[test]
-fn provisioned_override_without_throughput_is_refused() {
-    let overrides =
-        parse_restore_table_overrides(&json!({ "BillingModeOverride": "PROVISIONED" })).unwrap();
-    assert!(matches!(
-        validate_override_shape(&overrides).unwrap_err(),
-        DynamoDbError::ValidationException(_)
-    ));
-}
-
-#[test]
-fn throughput_override_under_pay_per_request_is_refused() {
-    let overrides = parse_restore_table_overrides(&json!({
-        "BillingModeOverride": "PAY_PER_REQUEST",
-        "ProvisionedThroughputOverride": { "ReadCapacityUnits": 5, "WriteCapacityUnits": 5 },
-    }))
-    .unwrap();
-    let msg =
-        validation_message(validate_override_for_source(&overrides, "PROVISIONED").unwrap_err());
-    assert!(msg.contains(
-        "ProvisionedThroughputOverride can only be specified with BillingModeOverride PROVISIONED"
-    ));
-}
-
-#[test]
-fn invalid_provisioned_throughput_override_matches_create_table() {
-    let expected = "One or more parameter values were invalid: ReadCapacityUnits and \
-                    WriteCapacityUnits must both be greater than or equal to 1 for table";
-    for (read, write) in [(0, 5), (5, 0), (-1, 5), (5, -1)] {
+fn invalid_provisioned_throughput_override_names_the_override_member() {
+    // DynamoDB's answers, us-east-1, 2026-12-02, each request sent twice,
+    // with a BackupArn that does not exist.
+    for (read, write, expected) in [
+        // RVL8RFABG2FJG4S65OFFT0KSOVVV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            0,
+            5,
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+        // 0NHRH9U4POCH9F5HEL5K0LO74FVV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            5,
+            0,
+            "1 validation error detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+        // F061E1DJNMH92C1I38DPHL0FM3VV4KQNSO5AEMVJF66Q9ASUAAJG
+        (
+            0,
+            0,
+            "2 validation errors detected: Value '0' at 'provisionedThroughputOverride.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughputOverride.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+        ),
+    ] {
         let overrides = parse_restore_table_overrides(&json!({
             "BillingModeOverride": "PROVISIONED",
             "ProvisionedThroughputOverride": { "ReadCapacityUnits": read, "WriteCapacityUnits": write },
@@ -4955,6 +4951,89 @@ async fn a_malformed_index_override_is_refused_before_any_storage_read() {
         "{err:?}"
     );
     assert_eq!(fake.source_reads(), 0);
+}
+
+/// An index override's `IndexName` is checked at the entry's member path
+/// after the `BackupArn` account and the `TargetTableName`, and before the
+/// backup is read. The answers are DynamoDB's for a backup that does not
+/// exist (measured in us-east-1 on 18 and 20 Nov 2026).
+#[tokio::test]
+async fn an_index_override_name_is_checked_before_the_backup_is_read() {
+    let short = "Member must have length greater than or equal to 3";
+    let long = "Member must have length less than or equal to 255";
+    let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+    let target_ab =
+        "TableName must be at least 3 characters long and at most 255 characters long".to_owned();
+    let (emoji, x256): (&str, &str) = ("\u{1F600}\u{1F600}", &"x".repeat(256));
+    for (field, mut entry) in [
+        ("GlobalSecondaryIndexOverride", gsi_entry(None)),
+        ("LocalSecondaryIndexOverride", lsi_entry()),
+    ] {
+        let member = format!("{}{}", field[..1].to_lowercase(), &field[1..]);
+        let at = |name: &str, c: &str| {
+            format!(
+                "Value '{name}' at '{member}.1.member.indexName' failed to satisfy constraint: {c}"
+            )
+        };
+        let one = |name: &str, c: &str| format!("1 validation error detected: {}", at(name, c));
+        let both = format!(
+            "2 validation errors detected: {}; {}",
+            at(emoji, short),
+            at(emoji, pattern)
+        );
+        let (valid, denied) = ("ValidationException", "AccessDeniedException");
+        let (own, other, to) = (ACCOUNT, "111111111111", "MusicRestored");
+        // (IndexName, TargetTableName, account of the BackupArn, answer)
+        for (name, target, account, answer) in [
+            ("ab", to, own, (valid, one("ab", short))),
+            (emoji, to, own, (valid, both)),
+            ("g i", to, own, (valid, one("g i", pattern))),
+            (x256, to, own, (valid, one(x256, long))),
+            ("g i", to, other, (denied, "Access is denied".to_owned())),
+            ("g i", "ab", own, (valid, target_ab.clone())),
+        ] {
+            entry["IndexName"] = json!(name);
+            let fake = Arc::new(Fake::default());
+            let body = restore_body(json!({
+                "TargetTableName": target, "BackupArn": arn(account), field: [entry.clone()],
+            }));
+            let got = match restore(&fake, body).await.unwrap_err() {
+                DynamoDbError::ValidationException(m) => (valid, m),
+                DynamoDbError::AccessDeniedException(m) => (denied, m),
+                other => panic!("{field} {name}: {other:?}"),
+            };
+            assert_eq!(got, answer, "{field} {name} {target}");
+            assert_eq!(fake.source_reads(), 0, "{field} {name}");
+            assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
+        }
+    }
+}
+
+/// A restore's `TargetTableName` is checked against the deployment's table
+/// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
+/// 20, a name of 4 or 21 characters gets the restore's length text with
+/// those bounds, and no backup is read.
+#[tokio::test]
+async fn a_restore_target_name_is_checked_against_the_deployments_bounds() {
+    let limits = LimitsConfig {
+        min_table_name_length: 5,
+        max_table_name_length: 20,
+        ..LimitsConfig::default()
+    };
+    for target in ["abcd".to_owned(), "x".repeat(21)] {
+        let fake = Arc::new(Fake::default());
+        let body = restore_body(json!({ "TargetTableName": target }));
+        let err = restore_table_from_backup(&fake, &runtime(), ACCOUNT, REGION, &limits, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            validation_message(err),
+            "TableName must be at least 5 characters long and at most 20 characters long",
+            "{target}"
+        );
+        assert_eq!(fake.source_reads(), 0, "{target}");
+        assert!(fake.row_reads.lock().unwrap().is_empty(), "{target}");
+    }
 }
 
 /// The backup's GSI and LSI as a client would send them back: the shape
@@ -5332,7 +5411,7 @@ async fn index_override_lists_are_applied() {
 /// The DescribeBackup echo (a console or SDK restore flow) restores exactly
 /// the table the restore creates without it, for both billing modes; sent
 /// with the `{0, 0}` DescribeBackup reports for an on-demand backup's GSI it
-/// is refused as CreateTable refuses `{0, 0}`.
+/// is refused as any GSI throughput on an on-demand restore is.
 #[tokio::test]
 async fn index_overrides_echoing_describe_backup_restore_the_same_table() {
     for def in [definition("PAY_PER_REQUEST"), definition("PROVISIONED")] {
@@ -5358,9 +5437,10 @@ async fn index_overrides_echoing_describe_backup_restore_the_same_table() {
             .await
             .unwrap_err();
             let msg = validation_message(zero_echo);
-            assert!(
-                msg.contains("gsi1") && msg.contains("should not be specified"),
-                "{msg}"
+            assert_eq!(
+                msg,
+                "Invalid Request: Cannot override ProvisionedThroughput unless BillingMode is \
+                 PROVISIONED for index gsi1"
             );
             for g in gsis.as_array_mut().unwrap() {
                 g.as_object_mut().unwrap().remove("ProvisionedThroughput");
@@ -5383,23 +5463,15 @@ async fn index_overrides_echoing_describe_backup_restore_the_same_table() {
 }
 
 /// Measured on DynamoDB: refused by the service and by ExtendDB: an unknown or
-/// changed index definition, a throughput member contradicting the billing
-/// mode, `{0, 0}`. ExtendDB's own: a member it cannot apply.
+/// changed index definition, `{0, 0}`. ExtendDB's own: a member it cannot
+/// apply.
 #[tokio::test]
 async fn index_overrides_the_service_refuses_are_refused() {
-    let entry_with = |key: &str, value: Value| {
-        let mut e = gsi_entry(Some((3, 4)));
-        e[key] = value;
-        e
-    };
-    let cases: [(&str, Value, &str); 13] = [
-        (
-            "an index the backup does not have",
-            json!({ "LocalSecondaryIndexOverride": [], "GlobalSecondaryIndexOverride": [
-                entry_with("IndexName", json!("other")),
-            ] }),
-            "global secondary index other is not in the backup",
-        ),
+    let entry_with =
+        |key: &str, value: Value| override_refusals::with(gsi_entry(Some((3, 4))), key, value);
+    let gsi1 = "Invalid Request: Index gsi1 does not match a secondary index that existed in the \
+                source table and cannot be created during the restore operation";
+    let cases: [(&str, Value, &str); 8] = [
         (
             "listed twice",
             json!({ "GlobalSecondaryIndexOverride": [
@@ -5427,39 +5499,20 @@ async fn index_overrides_the_service_refuses_are_refused() {
             "index lsi1: KeySchema differs from the backup's",
         ),
         (
-            "projection type",
-            json!({ "GlobalSecondaryIndexOverride": [entry_with(
-                "Projection", json!({ "ProjectionType": "KEYS_ONLY" }),
-            )] }),
-            "index gsi1: Projection differs from the backup's",
-        ),
-        (
             "projected attributes",
             json!({ "GlobalSecondaryIndexOverride": [entry_with(
                 "Projection", json!({ "ProjectionType": "ALL", "NonKeyAttributes": ["x"] }),
             )] }),
-            "index gsi1: Projection differs from the backup's",
-        ),
-        (
-            "throughput on an on-demand restore",
-            json!({
-                "BillingModeOverride": "PAY_PER_REQUEST",
-                "GlobalSecondaryIndexOverride": [gsi_entry(Some((3, 4)))],
-            }),
-            "ProvisionedThroughput should not be specified for index: gsi1",
+            gsi1,
         ),
         (
             "{0, 0}",
             json!({ "GlobalSecondaryIndexOverride": [gsi_entry(Some((0, 0)))] }),
-            "ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to 1",
-        ),
-        (
-            "an index on-demand throughput on a PROVISIONED restore",
-            json!({ "GlobalSecondaryIndexOverride": [entry_with(
-                "OnDemandThroughput", json!({ "MaxReadRequestUnits": 10 }),
-            )] }),
-            "index gsi1: OnDemandThroughput can only be specified when the restored table's \
-             BillingMode is PAY_PER_REQUEST",
+            // DynamoDB names `globalSecondaryIndexOverride.1.member...` and
+            // answers before it reads the backup (#1097). ExtendDB checks the
+            // index throughput on the restored definition, so only the
+            // constraint is pinned here.
+            "failed to satisfy constraint: Member must have value greater than or equal to 1",
         ),
         (
             "a warm throughput on a GSI entry",
@@ -5482,18 +5535,6 @@ async fn index_overrides_the_service_refuses_are_refused() {
                 "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
             }] }),
             "index lsi1: member ProvisionedThroughput is not supported",
-        ),
-        (
-            "an LSI the backup does not have",
-            json!({ "LocalSecondaryIndexOverride": [{
-                "IndexName": "lsi2",
-                "KeySchema": [
-                    { "AttributeName": "pk", "KeyType": "HASH" },
-                    { "AttributeName": "lsk", "KeyType": "RANGE" },
-                ],
-                "Projection": { "ProjectionType": "KEYS_ONLY" },
-            }] }),
-            "local secondary index lsi2 is not in the backup",
         ),
         (
             "an LSI listed twice",
@@ -5521,10 +5562,7 @@ async fn index_overrides_the_service_refuses_are_refused() {
         .await
         .unwrap_err(),
     );
-    assert!(
-        msg.ends_with("global secondary index gsi1 is not in the backup"),
-        "{msg}"
-    );
+    assert_eq!(msg, gsi1);
     let plain = restored_input(source(None), json!({})).await.unwrap();
     let empty = restored_input(
         source(None),
@@ -5563,12 +5601,7 @@ async fn a_provisioned_restore_needs_each_gsis_throughput_overridden() {
     // billing switch (what UpdateTable to PAY_PER_REQUEST leaves behind).
     let mut stale = definition("PAY_PER_REQUEST");
     stale.global_secondary_indexes[0].provisioned_throughput = Some(throughput(3, 4));
-    let refused: [(&str, BackupTableDefinition, Value); 6] = [
-        (
-            "no GSI list, on-demand backup",
-            definition("PAY_PER_REQUEST"),
-            provisioned.clone(),
-        ),
+    let refused: [(&str, BackupTableDefinition, Value); 4] = [
         (
             "no GSI list, PROVISIONED backup (the override, not the recorded throughput, decides)",
             definition("PROVISIONED"),
@@ -5588,11 +5621,6 @@ async fn a_provisioned_restore_needs_each_gsis_throughput_overridden() {
             "a GSI entry without throughput, PROVISIONED backup with the override",
             definition("PROVISIONED"),
             with(json!({ "GlobalSecondaryIndexOverride": [gsi_entry(None)] })),
-        ),
-        (
-            "a GSI entry without throughput, PROVISIONED backup without the override",
-            definition("PROVISIONED"),
-            json!({ "GlobalSecondaryIndexOverride": [gsi_entry(None)] }),
         ),
     ];
     for (what, def, body) in refused {
@@ -5652,8 +5680,7 @@ fn on_demand(read: Option<i64>, write: Option<i64>) -> OnDemandThroughput {
 /// Measured on DynamoDB: the service applies `OnDemandThroughputOverride` on an
 /// on-demand restore, changed or with one member, including on a PROVISIONED
 /// backup restored as on-demand; a GSI entry's `OnDemandThroughput` is
-/// accepted (and, ExtendDB's choice, not recorded). On a PROVISIONED restore
-/// the member contradicts the billing mode and is refused.
+/// accepted (and, ExtendDB's choice, not recorded).
 #[tokio::test]
 async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
     let with = |recorded: Option<OnDemandThroughput>| {
@@ -5749,8 +5776,7 @@ async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
     .unwrap();
     assert_eq!(input, plain);
 
-    // Refused: an unknown member, and the member on a PROVISIONED restore
-    // (from a PROVISIONED backup or by override).
+    // Refused: an unknown member.
     let fake = Fake::with_source(with(None));
     let msg = validation_message(
         restore(
@@ -5767,33 +5793,6 @@ async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
         "{msg}"
     );
     assert!(fake.restores().is_empty());
-    for (def, body) in [
-        (
-            definition("PROVISIONED"),
-            json!({ "OnDemandThroughputOverride": { "MaxReadRequestUnits": 1 } }),
-        ),
-        (
-            definition("PAY_PER_REQUEST"),
-            json!({
-                "OnDemandThroughputOverride": {},
-                "BillingModeOverride": "PROVISIONED",
-                "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
-            }),
-        ),
-    ] {
-        let mut def = def;
-        def.global_secondary_indexes.clear();
-        let fake = Fake::with_source(source(Some(def)));
-        let msg = validation_message(restore(&fake, restore_body(body)).await.unwrap_err());
-        assert!(
-            msg.ends_with(
-                "OnDemandThroughputOverride can only be specified when the restored table's \
-                 BillingMode is PAY_PER_REQUEST"
-            ),
-            "{msg}"
-        );
-        assert!(fake.restores().is_empty());
-    }
 }
 
 /// Measured on DynamoDB: the service restores `STANDARD` whatever the source's
@@ -5891,39 +5890,12 @@ async fn billing_overrides_shape_the_restore_input() {
         input.global_secondary_indexes.as_ref().unwrap()[0].provisioned_throughput,
         Some(throughput(3, 4))
     );
-
-    // A throughput override on an on-demand backup without a billing override.
-    let err = restored_input(
-        source(Some(definition("PAY_PER_REQUEST"))),
-        json!({
-            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert!(validation_message(err).contains("can only be specified"));
-}
-
-#[tokio::test]
-async fn provisioned_override_on_an_on_demand_gsi_has_the_services_text() {
-    let err = restored_input(
-        source(Some(definition("PAY_PER_REQUEST"))),
-        json!({
-            "BillingModeOverride": "PROVISIONED",
-            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 5, "WriteCapacityUnits": 5 },
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        validation_message(err),
-        "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to \
-         PROVISIONED for index gsi1"
-    );
 }
 
 #[tokio::test]
 async fn override_shape_is_refused_before_any_storage_read() {
+    let expected = "Invalid Request: Must override ProvisionedThroughput if BillingMode is \
+                    overridden to PROVISIONED";
     let fake = Arc::new(Fake::default());
     let err = restore(
         &fake,
@@ -5931,7 +5903,7 @@ async fn override_shape_is_refused_before_any_storage_read() {
     )
     .await
     .unwrap_err();
-    assert!(validation_message(err).contains("ProvisionedThroughputOverride must"));
+    assert_eq!(validation_message(err), expected);
     assert_eq!(fake.source_reads(), 0);
     // The manifest path refuses the shape the same way, before any store or
     // row read.
@@ -5941,7 +5913,7 @@ async fn override_shape_is_refused_before_any_storage_read() {
     )
     .await
     .unwrap_err();
-    assert!(validation_message(err).contains("ProvisionedThroughputOverride must"));
+    assert_eq!(validation_message(err), expected);
 }
 
 // --- refusals and validation --------------------------------------------------
@@ -6298,7 +6270,8 @@ fn an_unsupported_feature_is_a_validation_exception() {
 
 /// Measured on DynamoDB: `BackupName` and `TableName` are
 /// constrained as the service model says, with the service's texts; both
-/// constraints failing join under `2 validation errors detected:`.
+/// constraints failing join under `2 validation errors detected:`. An empty
+/// name fails both (measured in us-east-1 on 2026-11-20).
 #[test]
 fn backup_and_table_names_are_validated_as_the_model_says() {
     let ok = ["abc", "a.b-c_D", &"x".repeat(255)];
@@ -6319,8 +6292,9 @@ fn backup_and_table_names_are_validated_as_the_model_says() {
             "",
             "backupName",
             format!(
-                "1 validation error detected: {}",
-                constraint("", "backupName", short)
+                "2 validation errors detected: {}; {}",
+                constraint("", "backupName", short),
+                constraint("", "backupName", pattern)
             ),
         ),
         (
@@ -6955,7 +6929,7 @@ async fn describe_backup_survives_a_definition_that_does_not_read() {
         let fake = fake_with_backup("AVAILABLE", source(Some(definition("PROVISIONED"))));
         *fake.source_error.lock().unwrap() = Some(err);
         // The backup operations' mapping reports both as a 500
-        // (`storage_err_to_dynamo` in backup.rs), which SDKs retry.
+        // (`storage_err_to_dynamo` in backup_requests.rs), which SDKs retry.
         match describe_backup(&*fake, ACCOUNT, REGION, &own(&arn_text)).await {
             Err(DynamoDbError::InternalServerError(_)) => {}
             other => panic!("{what} must reach the client as an error: {other:?}"),
@@ -11482,8 +11456,8 @@ mod review_round_2 {
     /// The maintenance refusal comes after every other check: with the claim
     /// held, a create under a `server.region` `check_backup_arn_fits`
     /// refuses and a restore whose throughput override does not fit the
-    /// backup's billing mode (`validate_override_for_source`) each answer
-    /// their own ValidationException, not LimitExceededException.
+    /// backup's billing mode (checked as the overrides are applied) each
+    /// answer their own ValidationException, not LimitExceededException.
     #[tokio::test]
     async fn the_maintenance_refusal_comes_after_the_requests_own_checks() {
         let fake = Fake::with_source(source(Some(definition("PAY_PER_REQUEST"))));
@@ -11516,7 +11490,7 @@ mod review_round_2 {
         let err = restore_on(&fake, &runtime, &body).await.unwrap_err();
         assert!(
             matches!(&err, DynamoDbError::ValidationException(m)
-                if m.contains("ProvisionedThroughputOverride can only be specified")),
+                if m.contains("Cannot override ProvisionedThroughput if BillingMode")),
             "the override rule answers before the claim: {err:?}"
         );
         assert!(
@@ -11993,7 +11967,7 @@ fn music_table() -> TableDescription {
         ],
         attribute_definitions: vec![attr("Artist"), attr("SongTitle"), attr("Genre")],
         table_status: TableStatus::Active,
-        creation_date_time: 1_757_400_000.0,
+        creation_date_time: Some(1_757_400_000.0),
         table_size_bytes: 123_456,
         item_count: 100_000,
         table_arn: source_arn(),

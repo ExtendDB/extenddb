@@ -61,8 +61,11 @@
 //!   projected name, and (measured 2026-11-10) under a Deny on the index's
 //!   sort key, so the index's sort key is not in the key. The other rules for
 //!   a local secondary index follow from that key content.
-//! - `SearchVectors`: the paths in `ProjectionExpression`. A `SearchVectors`
-//!   with no `ProjectionExpression` leaves the key absent.
+//! - `SearchVectors`: the key is absent, whatever `ProjectionExpression` and
+//!   `SearchConditionExpression` name, as on the service (measured
+//!   2026-11-21): a Deny gated on `Null` `true` refused each `SearchVectors`
+//!   sent, a projected one included, and a Deny on an attribute refused none,
+//!   whether the projection or the condition named it.
 //! - `BatchGetItem`: per table, the table's key attributes, `AttributesToGet`,
 //!   and the paths in `ProjectionExpression`, as for `GetItem`. The names in
 //!   `Keys` are not read: on a table that does not exist, under a Deny on the
@@ -118,12 +121,13 @@
 //! key attributes that the key already holds, so the service cannot show
 //! whether it adds names of its own there.
 //!
-//! An expression is read with the tokenizer and parser the engine uses, under
-//! the same size, token and depth limits, so on every operation other than
-//! `SearchVectors` an expression the engine accepts gives all its names here.
-//! `SearchVectors` matches a `#name` against `ExpressionAttributeNames` keys
-//! with their leading `#` removed, so it accepts keys this module does not
-//! resolve, and its `SearchConditionExpression` is not read here (both #729).
+//! This module reads each expression the list above puts in the key with the
+//! engine's tokenizer and parser. The same size, token and depth limits
+//! apply, so an expression the engine accepts gives all its names here. This
+//! module finds a `#name` in `ExpressionAttributeNames` as written. On every
+//! operation the engine refuses a key that is not `#` followed by letters,
+//! digits and underscores. So this module and the engine resolve each
+//! placeholder to the same name.
 //! An expression the parser refuses gives none, and the engine refuses the
 //! same request without reading or writing an item. A key condition also
 //! goes through the engine's reserved-word check when
@@ -172,7 +176,6 @@ pub(crate) fn single_table_attributes(
             names.map_keys(input.get("ScanFilter"));
             names.range_read(input);
         }
-        "SearchVectors" => names.projection(input.get("ProjectionExpression")),
         _ => return None,
     }
     names.finish()
@@ -355,12 +358,14 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// The paths in a `KeyConditionExpression`, read as the engine's key
-    /// condition parser reads it (`parse_key_condition_expr` in
-    /// `crates/engine/src/expression_helpers.rs`): under the size and token
+    /// The paths in a `KeyConditionExpression`, under the size and token
     /// limits, with the reserved-word check when `enforce_reserved_keywords`
-    /// is set, then `parse_key_condition`. A key condition the key condition
-    /// parser refuses gives none.
+    /// is set, then the map-less `parse_key_condition`, which accepts key
+    /// conditions the engine refuses for an undefined reference, a
+    /// `begins_with` operand type or a second condition on one key attribute.
+    /// A key condition `parse_key_condition` refuses gives none. So does one
+    /// with no equality clause, which the parser accepts and the engine
+    /// refuses once it knows the key schema.
     fn key_condition(&mut self, value: Option<&Value>) {
         let Some(text) = self.text(value) else {
             return;
@@ -377,7 +382,7 @@ impl<'a> Names<'a> {
             }
             parse_key_condition(&tokens)
         });
-        let Ok(condition) = parsed else {
+        let Some(condition) = parsed.ok().filter(|kc| !kc.pk_path.is_empty()) else {
             return;
         };
         self.path(&condition.pk_path);

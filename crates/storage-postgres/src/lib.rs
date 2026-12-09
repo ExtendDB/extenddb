@@ -28,11 +28,17 @@ mod operations;
 mod password_hash_store;
 mod pg_util;
 mod restore_engine;
+#[cfg(test)]
+#[path = "../../config/src/sample_toml_support.rs"]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
 mod snapshot_engine;
 #[doc(hidden)]
 pub use snapshot_engine::{
     MIN_NEXT_PAGE_ROWS, MIN_PAGE_ROWS, SNAPSHOT_SLOT_BOUND, map_fetch_error, page_sql_for,
 };
+mod stream_at_timestamp;
 mod stream_engine;
 mod stream_lifecycle;
 #[doc(hidden)]
@@ -43,6 +49,8 @@ mod ttl_worker;
 mod update_table;
 mod vector;
 mod vector_search;
+mod vector_search_filtered;
+mod vector_search_scan;
 mod warm_throughput;
 mod worker_store;
 mod workers;
@@ -65,6 +73,22 @@ pub use catalog_store::PostgresCatalogStore;
 pub use config::PostgresStorageConfig;
 pub use config::parse_connection_string;
 pub use credential_store::DbCredentialStore;
+/// Hold a `catalog-check` comparison between its first catalog read and its
+/// second listing of the data relations.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use data::catalog_check::test_pause::{
+    CatalogCheckPause, CatalogCheckPoint, arm_catalog_check_pause,
+};
+/// GSI builds one engine runs at once, so a test can start one more than that.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use data::gsi_build::GSI_BUILD_SLOTS;
+/// Hold a table's GSI builds at their entry or after a number of backfill pages,
+/// so a test can act while a build is under way.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use data::gsi_build::hold_gsi_backfill_for_tests;
 /// Finish GSI builds left `CREATING`, once. The server runs it from a background
 /// worker; exported for its test.
 pub use data::gsi_build::reconcile_creating_gsis;
@@ -142,16 +166,15 @@ pub fn backend() -> extenddb_storage::Backend {
         },
         operations: &operations::PostgresOperationsEngine,
         storage_config: |table| {
-            let config: PostgresStorageConfig = table
-                .clone()
-                .try_into()
-                .map_err(|e: toml::de::Error| format!("Failed to parse postgres config: {e}"))?;
+            let config: PostgresStorageConfig =
+                extenddb_storage::config::parse_table(table, "postgres")?;
             Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
         },
         settings_store: |connection_string| {
             let connection_string = connection_string.to_string();
             Box::pin(async move {
-                let pool = sqlx::PgPool::connect(&connection_string)
+                let pool = pool_options()
+                    .connect(&connection_string)
                     .await
                     .map_err(|e| {
                         extenddb_storage::settings_store::SettingsStoreError::ConnectionFailed(
@@ -167,7 +190,8 @@ pub fn backend() -> extenddb_storage::Backend {
         management_store: |connection_string| {
             let connection_string = connection_string.to_string();
             Box::pin(async move {
-                let pool = sqlx::PgPool::connect(&connection_string)
+                let pool = pool_options()
+                    .connect(&connection_string)
                     .await
                     .map_err(|e| {
                         extenddb_storage::management_store_factory::ManagementStoreError::ConnectionFailed(
@@ -183,13 +207,17 @@ pub fn backend() -> extenddb_storage::Backend {
         diagnostics_store: |connection_string| {
             let connection_string = connection_string.to_string();
             Box::pin(async move {
-                let pool = sqlx::PgPool::connect(&connection_string)
-                    .await
-                    .map_err(|e| {
-                        extenddb_storage::diagnostics_store::DiagnosticsStoreError::ConnectionFailed(
-                            e.to_string(),
-                        )
-                    })?;
+                use extenddb_storage::diagnostics_store::DiagnosticsStoreError;
+                // Statement logging is off, as on the store's data pool, so a
+                // catalog read that waits on a lock does not print a
+                // slow-statement line in the middle of the command's report.
+                let pool = async {
+                    let options: sqlx::postgres::PgConnectOptions = connection_string.parse()?;
+                    let options = sqlx::ConnectOptions::disable_statement_logging(options);
+                    sqlx::PgPool::connect_with(options).await
+                }
+                .await
+                .map_err(|e| DiagnosticsStoreError::ConnectionFailed(e.to_string()))?;
                 Ok(Box::new(PostgresCatalogStore::new(pool))
                     as Box<dyn extenddb_storage::diagnostics::DiagnosticsStore>)
             })
@@ -204,6 +232,33 @@ use std::sync::Arc;
 use extenddb_storage::error::StorageError;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+
+/// Options for a pool of this backend: each connection runs
+/// [`pin_read_committed`] before the pool hands it out.
+pub(crate) fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new().after_connect(|conn, _meta| Box::pin(pin_read_committed(conn)))
+}
+
+/// Set the session's `default_transaction_isolation` to `read committed`,
+/// over the level the server, the database, the role or the connection
+/// string sets.
+///
+/// The backend's statements are written for READ COMMITTED, where each
+/// statement reads the rows committed before it starts: a put that lost a
+/// create race reads the winner's row, and a statement that waited for a row
+/// lock goes on with the row its holder committed. Under REPEATABLE READ or
+/// SERIALIZABLE a transaction reads the snapshot of its first statement, and
+/// those statements fail with a serialization error (SQLSTATE 40001). A
+/// transaction that needs one snapshot names its level in `BEGIN`, which
+/// overrides this default.
+///
+/// Behind a pooler in transaction mode, see "Transaction isolation" in
+/// `docs/manuals/11-deployment-guide.md`.
+pub(crate) async fn pin_read_committed(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::Executor::execute(conn, "SET default_transaction_isolation = 'read committed'")
+        .await
+        .map(drop)
+}
 
 /// Minimum number of connections allowed per pool.
 ///
@@ -320,6 +375,10 @@ pub struct PostgresEngine {
     /// The permits `snapshot_open_slots` was built with, for the refusal
     /// that names the bound.
     pub(crate) snapshot_slot_limit: usize,
+    /// One permit per GSI build that may run at once (`GSI_BUILD_SLOTS` in
+    /// `data::gsi_build`), taken by `UpdateTable`'s build task and by the
+    /// recovery sweep. Shared by clones.
+    pub(crate) gsi_build_slots: Arc<tokio::sync::Semaphore>,
     /// Whether `data_pool` is the catalog pool (no separate data database).
     /// The snapshot open uses one transaction on that layout, and
     /// `DeleteTable` runs its in-use probe and its synchronous drop on the
@@ -400,7 +459,7 @@ impl PostgresEngine {
 
         // P79/P6: Set min_connections to avoid cold-start latency on first requests.
         let min_conns = pool_size.min(2);
-        let pool = PgPoolOptions::new()
+        let pool = pool_options()
             .max_connections(pool_size)
             .min_connections(min_conns)
             .test_before_acquire(false)
@@ -424,7 +483,7 @@ impl PostgresEngine {
         };
         let mut shared_data_pool = false;
         let data_pool = match row.as_deref() {
-            Some(data_conn) if !data_conn.is_empty() => PgPoolOptions::new()
+            Some(data_conn) if !data_conn.is_empty() => pool_options()
                 .max_connections(pool_size)
                 .min_connections(min_conns)
                 .test_before_acquire(false)
@@ -479,6 +538,9 @@ impl PostgresEngine {
                 pool_size,
             ))),
             snapshot_slot_limit: snapshot_slot_count(pool_size),
+            gsi_build_slots: Arc::new(tokio::sync::Semaphore::new(
+                data::gsi_build::GSI_BUILD_SLOTS,
+            )),
             shared_data_pool,
             #[cfg(feature = "test-hooks")]
             drop_attempts: Arc::default(),
@@ -524,6 +586,16 @@ impl PostgresEngine {
 
     pub fn start_gsi_workers(mut self) -> Self {
         self.gsi_queue = Some(gsi_queue::GsiQueue::spawn(self.data_pool.clone()));
+        self
+    }
+
+    /// Give this engine `slots` GSI build slots instead of `GSI_BUILD_SLOTS`, so
+    /// a test can make builds wait for one. Call it before any build starts.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_gsi_build_slots_for_tests(mut self, slots: usize) -> Self {
+        self.gsi_build_slots = Arc::new(tokio::sync::Semaphore::new(slots));
         self
     }
 
@@ -987,7 +1059,7 @@ fn server_components_factory(
         } else {
             max_catalog_connections
         };
-        let catalog_pool = PgPoolOptions::new()
+        let catalog_pool = pool_options()
             .max_connections(catalog_pool_size)
             .min_connections(catalog_pool_size.min(2))
             .test_before_acquire(false)

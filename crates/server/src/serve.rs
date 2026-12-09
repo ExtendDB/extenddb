@@ -183,11 +183,14 @@ impl std::error::Error for CatalogRefusal {}
 /// (`extenddb backup list` and `purge`): the message, with the command that
 /// resolves the status, and the exit code `migrate` and `verify` use for it
 /// (3 for a catalog behind this binary, 6 while a migration runs).
+/// `serving` marks the refusal of `serve` itself, whose message for a catalog
+/// behind this binary also names `serve --migrate`.
 pub async fn catalog_refusal(
     error: &extenddb_storage::migrations::MigrationError,
     release: &'static str,
     app_config: &config::AppConfig,
     config_path: Option<&str>,
+    serving: bool,
 ) -> CatalogRefusal {
     use extenddb_storage::migrations::{Target, advice, installed};
     // A server started without a config file (a dev server configured
@@ -209,6 +212,7 @@ pub async fn catalog_refusal(
         &named,
         config_path,
     );
+    let advice = if serving { advice.for_server() } else { advice };
     CatalogRefusal {
         exit_code: error.exit_code(),
         message: advice::error_message(error, &advice.advice()),
@@ -246,7 +250,7 @@ const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
 ///
 /// Returns the startup error message when the value is outside the accepted
 /// range, so misconfiguration fails fast instead of reaching the listener.
-fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
+pub fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
     if secs == 0 {
         return Err(
             "Invalid [server] configuration: request_timeout_secs must be at least 1 \
@@ -270,6 +274,9 @@ fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
 /// On any error before the HTTP server starts, and on [`RegistrationLost`]
 /// after it stopped, the PID file is removed and a fatal message is written
 /// to the configured [`LogTarget`].
+///
+/// The runtime this runs on must give its threads at least
+/// [`crate::REQUEST_WORKER_STACK_SIZE`] of stack; see [`crate::start_server`].
 ///
 /// # Errors
 ///
@@ -450,6 +457,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
                 build.version,
                 &app_config,
                 config_path.as_deref(),
+                true,
             )
             .await
             .into());
@@ -733,6 +741,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         .ok()
         .flatten()
         .map_or(config_throttling, |v| v == "true");
+
+    // SearchVectors reads the `search_inequality_filters` setting from this
+    // store, so a change applies without a restart.
+    #[cfg(feature = "search-inequality-filters")]
+    extenddb_engine::install_search_filter_settings(&storage, catalog_store.clone());
 
     let throttle = Arc::new(extenddb_core::throttle::ThrottleManager::new(
         limits.per_account_max_rcu,

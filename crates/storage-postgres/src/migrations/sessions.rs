@@ -46,9 +46,11 @@ pub(crate) const CONNECTION_CHECK: &str = "SET LOCAL client_connection_check_int
 /// Whether the server accepts [`CONNECTION_CHECK`]: PostgreSQL 14 and later,
 /// on a platform that can watch a socket for the peer closing it.
 pub(crate) async fn connection_check_supported(pool: &PgPool) -> bool {
-    let probe = sqlx::raw_sql(&format!("BEGIN; {CONNECTION_CHECK}; ROLLBACK"))
-        .execute(pool)
-        .await;
+    let probe = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; {CONNECTION_CHECK}; ROLLBACK"
+    )))
+    .execute(pool)
+    .await;
     if probe.is_err() {
         let _ = sqlx::raw_sql("ROLLBACK").execute(pool).await;
     }
@@ -436,7 +438,8 @@ fn give_to(
 /// they run and each with the role that runs it ([`give_to`]). Every
 /// migration that alters such an object fails with SQLSTATE 42501, and so
 /// does one that creates a table where the role may not, so the note
-/// refuses `migrate --yes` before it takes the lock.
+/// refuses `migrate --yes`, and a server under `catalog_upgrade = "apply"`,
+/// before they take the lock.
 ///
 /// # Errors
 ///
@@ -509,9 +512,10 @@ pub(crate) async fn ownership_note(
     .join(" ");
     Ok(Some(StatusNote {
         text: format!(
-            "{}. Migrations run as {role}, so migrate --yes refuses to apply any while this \
-             holds. Connected to {name}, run these statements in this order, each as the role \
-             named before it: {steps}",
+            "{}. Migrations run as {role}, so migrate --yes, and serve with --migrate or \
+             catalog_upgrade = \"apply\", refuse to apply any while this holds. Connected to \
+             {name}, run these statements in this order, each as the role named before it: \
+             {steps}",
             found.join("; "),
         ),
         refuses_runs: true,

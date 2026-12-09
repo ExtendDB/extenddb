@@ -27,6 +27,9 @@ pub enum ShardIteratorType {
     Latest,
     AtSequenceNumber,
     AfterSequenceNumber,
+    /// Start at the first record whose creation time is at or after
+    /// `GetShardIteratorInput::timestamp`.
+    AtTimestamp,
 }
 
 /// Stream status.
@@ -119,6 +122,14 @@ pub struct StreamDescription {
     pub stream_arn: String,
     #[serde(rename = "StreamLabel")]
     pub stream_label: String,
+    /// When the stream was requested, epoch seconds. The service returns it
+    /// on every stream, enabled or disabled. Backends leave it `None`; the
+    /// engine derives it from `stream_label` at the response boundary.
+    #[serde(
+        rename = "CreationRequestDateTime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub creation_request_date_time: Option<f64>,
     #[serde(rename = "StreamStatus")]
     pub stream_status: StreamStatus,
     #[serde(rename = "StreamViewType")]
@@ -201,6 +212,10 @@ pub struct GetShardIteratorInput {
     pub shard_iterator_type: ShardIteratorType,
     #[serde(rename = "SequenceNumber", default)]
     pub sequence_number: Option<String>,
+    /// Epoch seconds, fractional milliseconds allowed. Used with
+    /// `AT_TIMESTAMP`; the service refuses it with every other type.
+    #[serde(rename = "Timestamp", default)]
+    pub timestamp: Option<f64>,
 }
 
 /// `GetShardIterator` response.

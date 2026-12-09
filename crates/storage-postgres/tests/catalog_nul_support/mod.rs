@@ -94,10 +94,11 @@ impl Drop for Guard {
                     .await
                 {
                     for n in &names {
-                        let _ =
-                            sqlx::query(&format!("DROP DATABASE IF EXISTS \"{n}\" WITH (FORCE)"))
-                                .execute(&admin)
-                                .await;
+                        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "DROP DATABASE IF EXISTS \"{n}\" WITH (FORCE)"
+                        )))
+                        .execute(&admin)
+                        .await;
                     }
                     admin.close().await;
                 }
@@ -131,7 +132,7 @@ pub async fn scratch(test: &str, options: Options) -> Option<Scratch> {
     };
     let admin = pool(&format!("{base}/postgres"), 1).await;
     for n in [&catalog_name, &data_name] {
-        sqlx::query(&format!("CREATE DATABASE \"{n}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{n}\"")))
             .execute(&admin)
             .await
             .expect("create a scratch database");
@@ -253,7 +254,7 @@ pub fn stored_text(name: &str) -> String {
 
 /// The `jsonb::text` of the documents a query returns, one per row.
 pub async fn documents(pool: &PgPool, sql: &str, bind: &str) -> Vec<String> {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(bind)
         .fetch_all(pool)
         .await
@@ -282,24 +283,33 @@ pub async fn table_documents(catalog: &PgPool, table: &str) -> String {
     out.join(" ")
 }
 
-/// Wait until the table is `ACTIVE` in the catalog.
+/// Wait until the table and each of its indexes are `ACTIVE` in the catalog.
+///
+/// `UpdateTable` returns while a GSI it adds is still `CREATING`. A task of
+/// its own backfills the index after the call and then flips it to `ACTIVE`.
 pub async fn wait_active(catalog: &PgPool, table: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     loop {
-        let status: Option<String> = sqlx::query_scalar(
-            "SELECT table_status FROM tables WHERE account_id = $1 AND table_name = $2",
+        // The table status, and how many of its indexes are not ACTIVE.
+        let status: Option<(String, i64)> = sqlx::query_as(
+            "SELECT t.table_status, (SELECT count(*) FROM indexes i \
+             WHERE i.table_id = t.table_id AND i.index_status <> 'ACTIVE') \
+             FROM tables t WHERE t.account_id = $1 AND t.table_name = $2",
         )
         .bind(ACCOUNT)
         .bind(table)
         .fetch_optional(catalog)
         .await
-        .expect("read the table status");
-        if status.as_deref() == Some("ACTIVE") {
+        .expect("read the table and index statuses");
+        if status
+            .as_ref()
+            .is_some_and(|(table_status, building)| table_status == "ACTIVE" && *building == 0)
+        {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "{table} still {status:?} after 90 s"
+            "{table} still {status:?} (table status, indexes not ACTIVE) after 90 s"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

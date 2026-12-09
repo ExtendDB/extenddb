@@ -28,10 +28,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# On a push to main by the merge queue the test-only jobs and the summary job
+# are skipped; see the note in integration.yml.
+
 jobs:
   # One release build shared by the jobs that test it; see integration.yml.
   build-mongodb:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -55,12 +58,13 @@ jobs:
           overwrite: true
 
   mongodb-pytest:
-    # Dedicated ExtendDB runner group (Ubuntu 24.04, 4 vCPU / 16 GB, capped at
-    # 20 concurrent). ubuntu-latest is an Amazon-wide shared pool where our jobs
-    # waited 10-90 minutes to start (2026-09-29/30); see integration.yml.
-    runs-on: extenddb_ubuntu-2404_4-core
+    # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
+    # runner group. PR_RUNNER changes the label of pull requests from branches
+    # of this repository. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs: build-mongodb
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     # Three shards by test file; mongodb-integration checks that together
     # they collected every test of the whole suite.
     strategy:
@@ -109,7 +113,7 @@ jobs:
   # _data) and drop them; they run in this job because it is the one that
   # exports EXTENDDB_TEST_MONGODB_URI to cargo test.
   mongodb-snapshot:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -153,12 +157,20 @@ jobs:
           EXTENDDB_TEST_MONGODB_STANDALONE_URI: mongodb://127.0.0.1:27019/?directConnection=true
           EXTENDDB_TEST_MONGODB_REQUIRED: "1"
         run: cargo test -p extenddb-storage-mongodb snapshot_engine
+      - name: Run DELETING window tests
+        # What DeleteTable and UpdateTable answer while a table is DELETING,
+        # and that a delete which stopped after its mark is finished. Each
+        # test works in databases of its own on the replica set above.
+        env:
+          EXTENDDB_TEST_MONGODB_URI: mongodb://127.0.0.1:27018/?directConnection=true
+          EXTENDDB_TEST_MONGODB_REQUIRED: "1"
+        run: cargo test -p extenddb-storage-mongodb --lib deleting_window_tests
       - name: Stop MongoDB containers
         if: always()
         run: docker rm -f extenddb-runtests-mongo-27018 extenddb-snapshot-standalone-27019
 
   mongodb-rust:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # The job took up to 38 min 42 s on main's CI in November 2026, near the
     # old 40-minute bound; 55 leaves room for a slow runner.
     timeout-minutes: 55
@@ -190,7 +202,13 @@ jobs:
           # run-mongodb-tests gives the server a filesystem [backup.store]:
           # the Rust backup tests restore the store-backed job's backups.
           EXTENDDB_TEST_BACKUP_STORE: filesystem
-        run: devtools/run-mongodb-tests --rust-live -- --rust --rust-integration
+        # No --rust: it runs the whole workspace's `cargo test`, which the Test
+        # workflow runs on two toolchains. For --rust-integration,
+        # run-mongodb-tests still runs the storage-mongodb tests against this
+        # replica set (records_live and every test target of the crate), and
+        # --rust-live runs the crate's other live tests. mongodb-snapshot runs
+        # the snapshot_engine tests.
+        run: devtools/run-mongodb-tests --rust-live -- --rust-integration
 
   # The store-backed CreateBackup on MongoDB: a server with a filesystem
   # store, the backup selection of the pytest suite with
@@ -200,9 +218,10 @@ jobs:
   # set of its own: the catalog's database names are fixed per replica set,
   # and each of its tests destroys and initializes the catalog.
   mongodb-backup-store:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs: build-mongodb
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -245,9 +264,10 @@ jobs:
   # with its ports on 127.0.0.1 and removes. The schema check uploads the
   # regenerated file to commit when it differs.
   mongodb-catalog:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs: build-mongodb
+    if: github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -283,7 +303,7 @@ jobs:
             extenddb/extenddb-mongodb:0.1.14 27051 18470
 
   mongodb-production-build:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -299,10 +319,11 @@ jobs:
         run: cargo check --release --no-default-features --features mongodb
 
   mongodb-integration:
-    runs-on: extenddb_ubuntu-2404_4-core
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 40
     needs: [mongodb-pytest, mongodb-rust, mongodb-backup-store, mongodb-catalog, mongodb-production-build, mongodb-snapshot]
-    if: always()
+    # Every job must be in `needs`: merge-group-fail-fast.yml cancels on any failure.
+    if: always() && (github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]')
     steps:
       - run: |
           if [ "${{ needs.mongodb-pytest.result }}" != "success" ] || \

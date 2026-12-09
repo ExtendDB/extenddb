@@ -287,6 +287,54 @@ def test_idempotent_replay_and_mismatch(dynamodb_client, ttable):
     )
 
 
+# A replay with the same token and statements is compared on
+# ReturnConsumedCapacity too, an absent field being NONE (measured 2026-11-10,
+# two sends each).
+
+_IDEMPOTENT_MISMATCH = (
+    "IdempotentParameterMismatchException",
+    "Specified idempotent token was used with different request parameters within the idempotency window",
+)
+
+
+def _insert_one(table):
+    pk = f"t5rcc-{uuid.uuid4().hex[:12]}"
+    return [{"Statement": f"INSERT INTO \"{table}\" VALUE {{'pk':'{pk}','sk':'s1','a':1}}"}]
+
+
+@pytest.mark.parametrize(
+    ("first", "replay"),
+    [
+        pytest.param({"ReturnConsumedCapacity": "TOTAL"}, {}, id="total-then-absent"),
+        pytest.param({}, {"ReturnConsumedCapacity": "TOTAL"}, id="absent-then-total"),
+        pytest.param(
+            {"ReturnConsumedCapacity": "TOTAL"},
+            {"ReturnConsumedCapacity": "INDEXES"},
+            id="total-then-indexes",
+        ),
+    ],
+)
+def test_idempotent_replay_with_another_return_consumed_capacity_is_a_mismatch(
+    dynamodb_client, ttable, first, replay
+):
+    token = uuid.uuid4().hex
+    statements = _insert_one(ttable)
+    resp = _txn(dynamodb_client, statements, ClientRequestToken=token, **first)
+    assert resp["Responses"] == []
+    with pytest.raises(ClientError) as excinfo:
+        _txn(dynamodb_client, statements, ClientRequestToken=token, **replay)
+    assert _error(excinfo) == _IDEMPOTENT_MISMATCH
+
+
+def test_idempotent_replay_without_return_consumed_capacity(dynamodb_client, ttable):
+    token = uuid.uuid4().hex
+    statements = _insert_one(ttable)
+    for _ in range(2):
+        resp = _txn(dynamodb_client, statements, ClientRequestToken=token)
+        resp.pop("ResponseMetadata", None)
+        assert resp == {"Responses": []}
+
+
 # --- T6: conflicting keys (request-level) ---------------------------------
 
 
@@ -1210,19 +1258,9 @@ def test_each_member_that_gives_an_index_key_the_wrong_type_has_the_reason(
 # --- ConsumedCapacity of an index ------------------------------------------------
 # A write transaction charges each write to an index at the units an
 # UpdateItem charges it, beside the doubled units of the table (measured
-# 2026-11-05). ExtendDB's TransactWriteItems has no old or new item of an
-# Update or Delete member to rate an index write from, so it reports the
-# table alone, for PartiQL and for the classic operation.
-
-TRANSACTION_INDEX_UNITS = pytest.mark.xfail(
-    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="TransactWriteItems reports no index units",
-    raises=AssertionError,
-    strict=True,
-)
+# 2026-11-05). The same numbers come from PartiQL and the classic operation.
 
 
-@TRANSACTION_INDEX_UNITS
 def test_a_transaction_reports_its_index_units(dynamodb_client, gtable):
     put(dynamodb_client, gtable, "ct17")
     resp = _txn(
@@ -1241,7 +1279,6 @@ def test_a_transaction_reports_its_index_units(dynamodb_client, gtable):
     ]
 
 
-@TRANSACTION_INDEX_UNITS
 def test_a_transaction_total_counts_its_index_units(dynamodb_client, gtable):
     put(dynamodb_client, gtable, "twr")
     put(dynamodb_client, gtable, "tws")
@@ -1261,6 +1298,87 @@ def test_a_transaction_total_counts_its_index_units(dynamodb_client, gtable):
     assert resp["ConsumedCapacity"] == [
         {"TableName": gtable, "CapacityUnits": 6.0, "WriteCapacityUnits": 6.0}
     ]
+
+
+def test_transact_write_items_reports_its_index_units(dynamodb_client, gtable):
+    pk = put(dynamodb_client, gtable, "ct18")
+    resp = dynamodb_client.transact_write_items(
+        TransactItems=[
+            {
+                "Update": {
+                    "TableName": gtable,
+                    "Key": {"pk": {"S": pk}, "sk": {"S": "b"}},
+                    "UpdateExpression": "SET g = :g",
+                    "ExpressionAttributeValues": {":g": {"S": "x"}},
+                }
+            }
+        ],
+        ReturnConsumedCapacity="INDEXES",
+    )
+    assert resp["ConsumedCapacity"] == [
+        {
+            "TableName": gtable,
+            "CapacityUnits": 4.0,
+            "WriteCapacityUnits": 4.0,
+            "Table": {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0},
+            "GlobalSecondaryIndexes": {"gsi": {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}},
+        }
+    ]
+
+
+def test_transact_write_items_total_counts_its_index_units(dynamodb_client, gtable):
+    names = [put(dynamodb_client, gtable, "twi1"), put(dynamodb_client, gtable, "twi2")]
+    resp = dynamodb_client.transact_write_items(
+        TransactItems=[
+            {
+                "Update": {
+                    "TableName": gtable,
+                    "Key": {"pk": {"S": pk}, "sk": {"S": "b"}},
+                    "UpdateExpression": "SET a = :a",
+                    "ExpressionAttributeValues": {":a": {"N": "9"}},
+                }
+            }
+            for pk in names
+        ],
+        ReturnConsumedCapacity="TOTAL",
+    )
+    assert resp["ConsumedCapacity"] == [
+        {"TableName": gtable, "CapacityUnits": 6.0, "WriteCapacityUnits": 6.0}
+    ]
+
+
+def test_transact_write_items_members_that_write_no_index_entry_report_no_index_units(
+    dynamodb_client, gtable
+):
+    """A Put of an item outside the sparse index, a ConditionCheck and a Delete
+    of a missing item write nothing to `gsi`, so the total is the table's."""
+    checked = put(dynamodb_client, gtable, "ct19")
+    run = key("ct19-new")
+    try:
+        resp = dynamodb_client.transact_write_items(
+            TransactItems=[
+                {
+                    "Put": {
+                        "TableName": gtable,
+                        "Item": {"pk": {"S": run}, "sk": {"S": "b"}, "a": {"N": "1"}},
+                    }
+                },
+                {
+                    "ConditionCheck": {
+                        "TableName": gtable,
+                        "Key": {"pk": {"S": checked}, "sk": {"S": "b"}},
+                        "ConditionExpression": "attribute_exists(pk)",
+                    }
+                },
+                {"Delete": {"TableName": gtable, "Key": {"pk": {"S": f"{run}-gone"}, "sk": {"S": "b"}}}},
+            ],
+            ReturnConsumedCapacity="INDEXES",
+        )
+        (capacity,) = resp["ConsumedCapacity"]
+        assert "GlobalSecondaryIndexes" not in capacity
+        assert capacity["CapacityUnits"] == capacity["Table"]["CapacityUnits"]
+    finally:
+        dynamodb_client.delete_item(TableName=gtable, Key={"pk": {"S": run}, "sk": {"S": "b"}})
 
 
 # --- a member with a call an update cannot make ---------------------------------
