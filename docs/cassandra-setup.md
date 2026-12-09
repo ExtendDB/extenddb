@@ -494,7 +494,7 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
 The server always checks the node certificate and the server name, and
 negotiates TLS 1.2 or 1.3. No setting turns a check off. Each key has an
 environment form, `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`
-([Environment Variable Overrides](manuals/05-admin-guide.md#environment-variable-overrides)
+([extenddb.toml: Static Configuration](manuals/05-admin-guide.md#extenddbtoml-static-configuration)
 in the admin guide). `init` and `destroy` read the section from the config file
 only, and refuse to start while one of these variables is set.
 
