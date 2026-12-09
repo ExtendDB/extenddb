@@ -949,12 +949,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     };
 
     let server_result = crate::start_server(listener, state, pid_file, tls_config).await;
-    let requests_ended = requests_ended(&server_result);
 
     // The HTTP server has stopped accepting.
     drain_then_release(
         &backup_runtime_for_reconciler,
-        requests_ended,
+        &server_result,
         JOB_DRAIN_TIMEOUT,
         &shutdown,
         supervisor,
@@ -986,10 +985,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 /// the metrics flush worker writes its final bucket, and the serving
 /// registration is given up once every job and worker has ended: a job
 /// still running at the drain's bound keeps the registration, which expires
-/// by itself ([`stop_then_release`]).
+/// by itself ([`stop_then_release`]). A request still running when the
+/// listener's wait ended (`server_result` is `Ok(false)`) keeps it as well.
 async fn drain_then_release(
     jobs: &extenddb_engine::BackupRuntime,
-    requests_ended: bool,
+    server_result: &anyhow::Result<bool>,
     job_drain: Duration,
     shutdown: &CancellationToken,
     supervisor: Option<tokio::task::JoinHandle<()>>,
@@ -1008,6 +1008,7 @@ async fn drain_then_release(
             SUPERVISOR_TIMEOUT.as_secs()
         );
     }
+    let requests_ended = requests_ended(server_result);
     stop_then_release(workers, registrar, jobs_left == 0 && requests_ended).await;
 }
 
@@ -1443,19 +1444,27 @@ mod tests {
     /// workers stop, and the registration is not released. The same
     /// sequence with the job ending at its cancellation releases it, after
     /// the worker stopped. With no job, a request still running when the
-    /// listener's wait ended keeps the registration as well.
+    /// listener's wait ended keeps the registration as well, and a start
+    /// that failed before the server served, which ran no request, releases
+    /// it.
     #[tokio::test]
     async fn the_shutdown_sequence_keeps_the_registration_while_a_job_outlives_the_drain() {
-        for (job, requests_ended, expected) in [
-            (Job::Stuck, true, vec!["worker stopped"]),
+        for (job, served, expected) in [
+            (Job::Stuck, Ok(true), vec!["worker stopped"]),
             (
                 Job::EndsOnCancel,
-                true,
+                Ok(true),
                 vec!["job ended", "worker stopped", "released"],
             ),
-            (Job::None, false, vec!["worker stopped"]),
-            (Job::None, true, vec!["worker stopped", "released"]),
+            (Job::None, Ok(false), vec!["worker stopped"]),
+            (Job::None, Ok(true), vec!["worker stopped", "released"]),
+            (
+                Job::None,
+                Err("TLS PEM load failed"),
+                vec!["worker stopped", "released"],
+            ),
         ] {
+            let server_result: anyhow::Result<bool> = served.map_err(anyhow::Error::msg);
             let events: Events = Arc::new(Mutex::new(Vec::new()));
             let shutdown = CancellationToken::new();
             let runtime =
@@ -1488,7 +1497,7 @@ mod tests {
             let registrar = Recorder(events.clone());
             super::drain_then_release(
                 &runtime,
-                requests_ended,
+                &server_result,
                 Duration::from_millis(100),
                 &shutdown,
                 None,
@@ -1500,24 +1509,10 @@ mod tests {
             assert_eq!(
                 *events.lock().unwrap(),
                 expected,
-                "{job:?}, requests ended {requests_ended}"
+                "{job:?}, start_server returned {served:?}"
             );
             assert_eq!(runtime.running_jobs(), usize::from(job == Job::Stuck));
         }
-    }
-
-    /// A start that failed before the server served ran no request, so it
-    /// releases the registration; a request still running when the
-    /// listener's wait ended keeps it.
-    #[test]
-    fn a_failed_start_releases_and_a_request_left_running_keeps_the_registration() {
-        let failed: anyhow::Result<bool> = Err(anyhow::anyhow!("TLS PEM load failed"));
-        assert!(super::requests_ended(&failed), "a failed start");
-        assert!(super::requests_ended(&Ok(true)), "the requests ended");
-        assert!(
-            !super::requests_ended(&Ok(false)),
-            "a request still running"
-        );
     }
 
     /// A stop of the workers (the supervisor's, at a registration loss)

@@ -259,20 +259,14 @@ pub async fn start_server(
         tls_enabled,
     );
 
-    listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await?;
+    let served =
+        listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await;
     // The listener has stopped, so no request can start. Wait for the ones
     // still running: the caller releases the serving registration only when
     // they ended.
-    let ended = requests
-        .ended_within(run_to_completion::REQUEST_DRAIN_TIMEOUT)
-        .await;
-    if !ended {
-        tracing::warn!(
-            "Requests were still running {}s after the listener stopped",
-            run_to_completion::REQUEST_DRAIN_TIMEOUT.as_secs()
-        );
-    }
-    Ok(ended)
+    requests
+        .after_listener(served, run_to_completion::REQUEST_DRAIN_TIMEOUT)
+        .await
 }
 
 /// The layers in front of every route, inside out: run the request on a task

@@ -186,6 +186,33 @@ async fn the_wait_for_requests_ends_when_the_last_one_does() {
     assert_eq!(trace.ended.load(Ordering::SeqCst), 1);
 }
 
+/// What the server returns once its listener stopped: the listener's error
+/// as it is, true when no request is running, and false while one still
+/// runs at the bound.
+#[tokio::test]
+async fn after_the_listener_the_server_returns_whether_the_requests_ended() {
+    let requests = Requests::new(2, Duration::from_secs(30));
+    let bound = Duration::from_millis(100);
+    let failed = requests
+        .after_listener(Err(anyhow::anyhow!("TLS PEM load failed")), bound)
+        .await;
+    assert_eq!(failed.unwrap_err().to_string(), "TLS PEM load failed");
+    assert!(
+        requests.after_listener(Ok(()), bound).await.unwrap(),
+        "no request running"
+    );
+    let running = requests.permits.clone().acquire_owned().await.unwrap();
+    assert!(
+        !requests.after_listener(Ok(()), bound).await.unwrap(),
+        "a request still running"
+    );
+    drop(running);
+    assert!(
+        requests.after_listener(Ok(()), bound).await.unwrap(),
+        "the request ended"
+    );
+}
+
 /// With one slot, a second request waits for it, and a second request whose
 /// client leaves while it waits never starts.
 #[tokio::test]

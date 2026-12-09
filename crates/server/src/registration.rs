@@ -616,6 +616,7 @@ mod tests {
                 body["__type"],
                 "com.amazonaws.dynamodb.v20120810#ServiceUnavailable"
             );
+            assert_eq!(body["message"], super::REFUSED, "{path}");
         }
         admission.admit();
         let served = app.oneshot(get("/health")).await.unwrap();

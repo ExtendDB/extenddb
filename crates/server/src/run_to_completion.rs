@@ -63,6 +63,25 @@ impl Requests {
             Ok(Ok(_))
         )
     }
+
+    /// What the server returns once its listener stopped, with `served`
+    /// the listener's result: its error as it is, or whether every request
+    /// ended within `bound`.
+    pub(crate) async fn after_listener(
+        &self,
+        served: anyhow::Result<()>,
+        bound: Duration,
+    ) -> anyhow::Result<bool> {
+        served?;
+        let ended = self.ended_within(bound).await;
+        if !ended {
+            tracing::warn!(
+                "Requests were still running {}s after the listener stopped",
+                bound.as_secs()
+            );
+        }
+        Ok(ended)
+    }
 }
 
 /// Middleware: run the rest of the stack on its own task, holding a slot.
