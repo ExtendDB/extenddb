@@ -3370,19 +3370,22 @@ impl MongoEngine {
         // cursor batch is only a bounded work list; each live item gets its
         // own short transaction below, so a backfill cannot hold write locks
         // across hundreds of base documents.
-        let mut base_cursor = base_coll
+        let mut base_cursor = self
+            .data_db
+            .collection::<bson::RawDocumentBuf>(&base_coll_name)
             .find(filter)
             .with_options(opts)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        // A restore batch also ends at `restore_backfill::BATCH_BYTES` of
-        // base documents, which bounds what its jobs hold at once.
+        // The batch is held encoded, and each document is decoded only while
+        // it is converted, so what the batch holds is its encoded size. A
+        // restore batch also ends at `restore_backfill::BATCH_BYTES` of it.
         let restore = context.mode == GsiBackfillMode::Restore;
         let (mut docs, mut bytes, mut cut_short) = (Vec::new(), 0usize, false);
         while base_cursor.advance().await.map_err(internal_error)? {
             bytes += base_cursor.current().as_bytes().len();
-            docs.push(base_cursor.deserialize_current().map_err(internal_error)?);
+            docs.push(base_cursor.current().to_raw_document_buf());
             restore_backfill::pace(restore, docs.len()).await;
             if restore && bytes >= restore_backfill::BATCH_BYTES {
                 cut_short = true;
@@ -3391,7 +3394,10 @@ impl MongoEngine {
         }
 
         let scanned = docs.len();
-        let last_id = docs.last().and_then(|d| d.get("_id").cloned());
+        let last_id = docs
+            .last()
+            .and_then(|d| d.get("_id").ok().flatten())
+            .and_then(|id| bson::Bson::try_from(id.to_raw_bson()).ok());
 
         // The test gate is outside any transaction. It lets an API test commit
         // a DeleteItem after this batch has been read but before the per-item
@@ -3403,10 +3409,14 @@ impl MongoEngine {
 
         let mut skipped_items = 0usize;
         let mut restore_rows = restore_backfill::RestoreRows::new(&self.data_db, &idx_coll_name);
-        for (n, doc) in docs.iter().enumerate() {
+        for (n, raw) in docs.iter().enumerate() {
             restore_backfill::pace(restore, n).await;
-            let item = match document_to_item(doc) {
-                Ok(item) => item,
+            let decoded = raw
+                .to_document()
+                .map_err(|e| StorageError::Internal(e.to_string()))
+                .and_then(|doc| document_to_item(&doc).map(|item| (doc, item)));
+            let (doc, item) = match decoded {
+                Ok(pair) => pair,
                 Err(error) => {
                     skipped_items += 1;
                     tracing::debug!(
@@ -3447,7 +3457,7 @@ impl MongoEngine {
                     Err(error) => Err(error),
                 }
             } else {
-                self.backfill_gsi_item(&base_coll, &idx_coll, context, doc, &item)
+                self.backfill_gsi_item(&base_coll, &idx_coll, context, &doc, &item)
                     .await
             };
             match written {

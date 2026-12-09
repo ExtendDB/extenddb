@@ -11,9 +11,11 @@
 //! are buffered as encoded documents and sent as one unordered `insert_many`
 //! at the end of the batch; the driver splits one call by the server's
 //! message and write-batch bounds. A restore batch's read of base documents
-//! ends at [`BATCH_BYTES`] as well as at the batch's document count, so a job
-//! holds at most about that much of base documents and about as much again of
-//! rows, whatever the item size. The batch's loops yield to the runtime every
+//! ends at [`BATCH_BYTES`] of encoded documents as well as at the batch's
+//! document count. The batch holds its documents encoded and decodes one at
+//! a time while it converts it, so a job holds about that much of encoded
+//! documents, encoded rows about as large and the driver's buffers, whatever
+//! the item size: about five times [`BATCH_BYTES`] at most for a full batch. The batch's loops yield to the runtime every
 //! [`PACE`] documents, so the conversion does not hold a runtime thread for a
 //! whole batch.
 //!
@@ -176,3 +178,7 @@ mod tests;
 #[cfg(test)]
 #[path = "data_engine_restore_backfill_error_tests.rs"]
 mod error_tests;
+
+#[cfg(test)]
+#[path = "data_engine_restore_backfill_memory_tests.rs"]
+mod memory_tests;
