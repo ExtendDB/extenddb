@@ -10397,19 +10397,6 @@ async fn base_rows(engine: &CassandraEngine, account_id: &str, table_id: &str) -
         .expect("c")
 }
 
-/// Microseconds since the epoch on this host's clock, the domain of the
-/// restore's write timestamps.
-#[cfg(feature = "test-hooks")]
-fn micros_now() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_micros(),
-    )
-    .expect("fits")
-}
-
 /// The batch fence (the module doc of `restore_engine`): a writer paused
 /// between a batch's claim check and the batch's writes, taken over, whose
 /// successor re-applies the batch, flips the target ACTIVE and deletes two
@@ -10481,8 +10468,11 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     // timestamps, finishes, and two items are deleted through the ACTIVE
     // table.
     tokio::time::sleep(Duration::from_millis(1_300)).await;
-    // To the millisecond: a batch's stamp may be the coordinator's reading.
-    let successor_from = micros_now() / 1_000 * 1_000;
+    // By the stamp's own rule, so the bound holds whichever clock leads.
+    let successor_from = engine
+        .restore_write_stamp(&account_id)
+        .await
+        .expect("a reading by the stamp's rule");
     let successor = engine
         .claim_restore_dead(&key, Duration::from_secs(1), Some("successor:/s"))
         .await
