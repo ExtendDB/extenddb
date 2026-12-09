@@ -2152,11 +2152,13 @@ The PostgreSQL documentation for `pg_basebackup` sets these requirements:
 - `pg_hba.conf` allows a replication connection from your host. A line for database `all` does not match a replication connection; it needs `replication` in the database column. The `pgvector/pgvector:pg16` image allows replication connections from the loopback address only: a connection from the container's own non-loopback address failed with `no pg_hba.conf entry for replication connection from host`, and worked once a `host replication all <address>/32 scram-sha-256` line was added and the server reloaded its configuration.
 - With `-X fetch`, the server must still hold all the write-ahead log written during the backup when the backup ends, or the backup fails and is unusable. Set `wal_keep_size` high enough for the log the server writes while the backup runs.
 
-A backup taken while a bulk operation is running holds whatever rows were
-committed when the copy began. The catalog and data databases hold two
-halves of an in-flight operation, so restore both to the same point, or
-cancel every non-terminal operation before the backup. See the Upgrade
-Manual, Bulk Operations During Backup and Restore.
+A bulk operation keeps its cursor in the catalog and the rows it wrote
+beside the table's items. So restore the catalog and the data to the same
+point. A `VACUUM INTO` copy of SQLite and a base backup of PostgreSQL each
+hold the catalog and the data as of one instant. Two `pg_dump` runs taken
+while a server runs hold them at two points. Take the dumps with every
+server stopped, as above, or cancel every non-terminal operation first. See
+the Upgrade Manual, Bulk Operations During Backup and Restore.
 
 ---
 

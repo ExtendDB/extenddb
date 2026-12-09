@@ -531,11 +531,13 @@ the `bulk_write_owners` record that names the claim allowed to write. The
 two are a matched pair: the cursor names how far the data rows and the
 ledger have advanced.
 
-A backup taken while an operation is running holds whatever rows were
-committed when each `pg_dump` read began, which is some prefix of the load
-unrelated to any checkpoint, and the catalog dump holds the cursor as of its
-own read. If the two dumps are not taken at one quiet moment they are
-already a mismatched pair.
+Dumps taken while an operation is running hold whatever rows were committed
+when each `pg_dump` read began. That is some prefix of the load unrelated to
+any checkpoint, and the catalog dump holds the cursor as of its own read. If
+the two dumps are not taken at one quiet moment they are already a
+mismatched pair. A base backup of PostgreSQL and a `VACUUM INTO` copy of
+SQLite hold the catalog and the data as of one instant. The Admin Guide
+gives both in Data Recovery.
 
 On restore, bring both databases back to the same point. Restoring them to
 different points leaves a runner to resume against a mismatched pair. A
@@ -554,7 +556,8 @@ rows behind it:
   again. Those rows are missing from the table while the catalog counters
   report them as processed. This loses data with no error.
 
-Before a backup you intend to restore from, quiesce bulk operations first.
+Before dumps you intend to restore from, stop every server, or quiesce bulk
+operations first.
 Cancel every non-terminal operation (see the Admin Guide, Cancelling a bulk
 operation as the operator), or lower `max_concurrent_bulk_operations` to stop
 new starts and let the running operations finish. Then back up both
