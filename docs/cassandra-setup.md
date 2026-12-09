@@ -1,6 +1,10 @@
-# Cassandra Setup
+---
+description: "Run ExtendDB on Apache Cassandra: a local single-node setup, initialization, the configuration keys, cluster deployment and the backend's known limitations."
+---
 
-> See [NOTICE](NOTICE.md) for important disclaimers.
+# Cassandra setup
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 > **Experimental.** As of October 2026, the Cassandra backend is experimental.
 > Validate it against your workload before you rely on it in production. This
@@ -116,7 +120,7 @@ side, build one binary per backend.
 From release 0.1.15 on, the `extenddb/extenddb-cassandra` image is
 published to Docker Hub, GHCR and ECR Public. It contains this build of
 ExtendDB and no Cassandra server, client or Java runtime; Cassandra stays a
-separate service. [`docker/README-cassandra.md`](../docker/README-cassandra.md) covers
+separate service. [`docker/README-cassandra.md`](https://github.com/ExtendDB/extenddb/blob/main/docker/README-cassandra.md) covers
 running `init`, `serve` and `migrate` with the image, and a local reference
 stack, `docker-compose.cassandra.yml`, that starts a password-authenticated
 Cassandra node next to ExtendDB. The cluster requirements below apply to the
@@ -141,7 +145,7 @@ EXTENDDB_CASSANDRA_PASSWORD=cassandra ./target/release/extenddb init \
 
 The node must run `PasswordAuthenticator` (step 3). `init` always creates its
 application role with a password, so it fails against an unauthenticated
-(`AllowAllAuthenticator`) node — there is no credential-free path.
+(`AllowAllAuthenticator`) node; there is no credential-free path.
 
 > **Authorizer.** The node may run `AllowAllAuthorizer` (the default) or
 > `CassandraAuthorizer`. `init` reads the node's authorizer from
@@ -161,7 +165,7 @@ init creates:
 - The application role ExtendDB uses at serve time (named `extenddb` by
   default; override with `--extenddb-user` / `--extenddb-pass`), with the
   grants above when the node's authorizer is not `AllowAllAuthorizer`
-- Admin user credentials (printed to stdout once — save them)
+- Admin user credentials (printed to stdout once; save them)
 - A self-signed TLS certificate at `~/.extenddb/tls/cert.pem`
 - The config file `extenddb.toml`
 
@@ -203,11 +207,11 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
 
 Fields:
 
-- `contact_points` — one or more `host:port` entries. One reachable node is
+- `contact_points`: one or more `host:port` entries. One reachable node is
   enough; the driver discovers the rest of the cluster.
-- `username` / `password` — the application credentials ExtendDB uses at serve
+- `username` / `password`: the application credentials ExtendDB uses at serve
   time. Required against any authenticated node (which `init` requires anyway).
-- `keyspace_prefix` — prefix for this deployment's keyspaces (default
+- `keyspace_prefix`: prefix for this deployment's keyspaces (default
   `extenddb`). It may hold ASCII letters, digits and `_`, and must start with a
   letter (ExtendDB does not check this). It may hold at most 27 characters, so
   that `<keyspace_prefix>_account_` and a 12-digit id stay within Cassandra's
@@ -216,11 +220,11 @@ Fields:
   keyspace name written without quotes in lower case, so ExtendDB lower-cases
   the prefix in this file, in a connection string and in
   `init --keyspace-prefix`. `Acme` and `acme` are the same prefix.
-- `replication_factor` — keyspace replication factor. `init` creates its own
+- `replication_factor`: keyspace replication factor. `init` creates its own
   keyspaces with `--replication-factor` (default `1`), or with this file's value
   for `init --overwrite`, and writes the same value here; see
   [Keyspace replication](#keyspace-replication) for a multi-node cluster.
-- `datacenter` — the local datacenter name for `NetworkTopologyStrategy`. `init`
+- `datacenter`: the local datacenter name for `NetworkTopologyStrategy`. `init`
   creates its keyspaces in `--datacenter` (default `datacenter1`), or in this
   file's value for `init --overwrite`, and writes the same value here. It must name a datacenter the cluster has, and the names are case sensitive: against a node started
   with another name (for example `CASSANDRA_DC=dc1`), `init`, `serve` and
@@ -232,7 +236,7 @@ Fields:
   datacenter: the schema agreement wait reads `system.local` on every live
   node, and the driver's control connection starts on the first contact
   point that answers.
-- `max_connections` — maximum connections per host.
+- `max_connections`: maximum connections per host.
 - `[storage.cassandra.tls]`: TLS to the nodes; see
   [Connection encryption](#connection-encryption). Without the section the
   server connects in plaintext.
@@ -285,13 +289,13 @@ docker stop cassandra
 
 ## Cluster Deployment
 
-For deployment concerns common to every backend — single-node vs separated
+For deployment concerns common to every backend (single-node vs separated
 topologies, containers, the production checklist, systemd, multi-instance
-limits — see the [Deployment Guide](manuals/11-deployment-guide.md). This
+limits), see the [deployment guide](manuals/11-deployment-guide.md). This
 section covers only what is specific to Cassandra.
 
-> **Not recommended for production yet.** As of October 2026 the Cassandra
-> backend is experimental. It has known limitations — some multi-entity
+> **Not recommended for production.** As of October 2026 the Cassandra
+> backend is experimental. It has known limitations: some multi-entity
 > management operations are not atomic, and a few concurrency issues are still
 > open (see Known Limitations below). Treat a Cassandra deployment as
 > evaluation or pre-production, and test it against your own workload before you
@@ -337,7 +341,7 @@ last.
 
 Cassandra's own `system_auth` keyspace, which holds the roles ExtendDB logs in
 with, starts at `SimpleStrategy` with replication factor 1 whatever `init` is
-given. To raise replication on a cluster — `system_auth` after any `init`, or
+given. To raise replication on a cluster, for `system_auth` after any `init` or for
 the deployment's keyspaces after an `init` at replication factor 1:
 
 1. Set `replication_factor` in `extenddb.toml` (example below), before you
@@ -428,7 +432,7 @@ max_connections = 10
 
 ### Authentication
 
-Run the cluster with authentication enabled — `init` requires
+Run the cluster with authentication enabled: `init` requires
 `PasswordAuthenticator` or stronger, since it creates its application role with
 a password. Give ExtendDB a dedicated application role rather than the
 `cassandra` superuser, and supply its credentials through `username` and
@@ -464,14 +468,17 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
 - `ca_path` is a PEM bundle of the certificate authorities that signed the node
   certificates. Without it, the server checks the node certificates against the
   platform's root certificates, which works when the cluster's CA is installed
-  there.
+  there. A relative `ca_path`, `client_cert_path` or `client_key_path` is made
+  absolute against the working directory when the config is read, after a
+  leading `~` expands. Every command then reads the same file, whatever its
+  working directory is later, and `init` writes the absolute path.
 - `server_name` is the name every node certificate is checked against, a DNS
-  name or an IP address. Without it, the server uses the host of the first
-  contact point. The driver discovers the other nodes from the cluster and
-  connects to them by their addresses, and checks each of their certificates
-  against the same name, so the node certificates need a name they share:
-  issue them with the cluster's name in their Subject Alternative Names, and set
-  `server_name` to it when it is not the first contact point's host.
+  name or an IP address. Without it, each node's certificate is checked against
+  the IP address the server connects to that node at: the addresses of the
+  contact points, and the addresses of the other nodes, which the driver
+  discovers from the cluster. Issue each node a certificate with its IP address
+  in its Subject Alternative Names, or give the certificates a name they share
+  and set `server_name` to it.
 - `client_cert_path` and `client_key_path` are a PEM client certificate and its
   PEM private key (PKCS#8, PKCS#1 or SEC1), for nodes with
   `require_client_auth: true`. Set both or neither. The server applies the
@@ -488,8 +495,29 @@ The server always checks the node certificate and the server name, and
 negotiates TLS 1.2 or 1.3. No setting turns a check off. Each key has an
 environment form, `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`
 ([Environment Variable Overrides](manuals/05-admin-guide.md#environment-variable-overrides)
-in the admin guide). `init` reads its settings from the config file only, so
-the environment forms do not reach `init`.
+in the admin guide). `init` and `destroy` read the section from the config file
+only, and refuse to start while one of these variables is set.
+
+#### Writing the file for init
+
+Without a config file, `init` connects with no TLS section, so a node that
+requires TLS refuses it. Write the file by hand and run
+`init --config <file> --overwrite`. `init` reads these keys from the file and
+refuses a flag that gives another value:
+
+- `contact_points`: required.
+- `username` and `password`: the application role that `init` creates, or
+  uses when it exists. Without them, `init` uses `extenddb` and
+  `extenddb-local-dev`.
+- `replication_factor`: without it, `init` uses 3. On a cluster with fewer
+  than three nodes, `init` then fails with `Cannot achieve consistency level
+  QUORUM` after it creates the role and the catalog keyspace, and it refuses
+  `--replication-factor 1` because the value conflicts with the file.
+- `datacenter`, when the nodes' datacenter is not `datacenter1`, and
+  `keyspace_prefix`, when it is not `extenddb`.
+- `[storage.cassandra.tls]`, with the keys above.
+
+`init` writes the other sections of the file itself.
 
 On the nodes, `client_encryption_options` in `cassandra.yaml` turns TLS on. With
 `optional: true` a node accepts both TLS and plaintext connections on its native
@@ -529,9 +557,12 @@ backend is experimental rather than production-ready.
   started. Lightweight transactions use `LOCAL_SERIAL`, and are linearizable
   within one datacenter. Serve writes for a given table from one Cassandra
   datacenter.
-- **Multi-node ExtendDB needs node-id configuration.** Running more than one
-  ExtendDB instance against the cluster requires a distinct node ID per
-  instance (used to derive stream sequence numbers).
+- **One instance per catalog.** Running more than one ExtendDB instance against
+  one catalog is not supported; see the deployment guide's
+  [Multi-Instance Considerations](manuals/11-deployment-guide.md#multi-instance-considerations).
+  Stream sequence numbers carry a node component derived from each instance's
+  bind address and port, so two instances with the same bind address and port
+  on different hosts would derive the same one.
 - **TTL throughput.** The TTL sweeper is sized for roughly 1,000 expirations
   per table per minute; a table expiring faster accumulates backlog. Enable TTL
   before opening a table to writes, or quiesce it briefly while enable and
@@ -543,14 +574,14 @@ backend is experimental rather than production-ready.
 
 If you do evaluate a deployment, monitor the TTL expiration backlog, Cassandra
 LWT latency, and background-worker health. The design decisions and their
-rationale are documented in the Cassandra ADRs (`docs/adr/0010`–`0021`).
+rationale are documented in the Cassandra ADRs (`docs/adr/0010` to `0021`).
 
 ---
 
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

@@ -39,11 +39,15 @@ fn path_string(path: &Path) -> String {
 
 /// A CA bundle alone gives a configuration that sends no client
 /// certificate; with a client certificate and its key, owner-only, the
-/// configuration sends the certificate.
+/// configuration sends the certificate, and so it does when the key path is
+/// a symlink to that key, which is judged and read by its target.
+#[cfg(unix)]
 #[test]
 fn the_client_certificate_is_sent_only_when_the_section_names_one() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (cert, key) = write_certified_key(dir.path(), 0o600);
+    let link = dir.path().join("key-link.pem");
+    std::os::unix::fs::symlink(&key, &link).expect("symlink to the key");
     let rows = [
         (
             CassandraTlsConfig {
@@ -57,6 +61,15 @@ fn the_client_certificate_is_sent_only_when_the_section_names_one() {
                 ca_path: Some(cert.clone()),
                 client_cert_path: Some(cert.clone()),
                 client_key_path: Some(key),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            CassandraTlsConfig {
+                ca_path: Some(cert.clone()),
+                client_cert_path: Some(cert.clone()),
+                client_key_path: Some(path_string(&link)),
                 ..Default::default()
             },
             true,
@@ -192,7 +205,43 @@ fn a_bad_section_is_refused_with_the_setting_named() {
     let empty = dir.path().join("empty.pem");
     std::fs::write(&empty, "not a certificate\n").expect("write");
     let empty = path_string(&empty);
-    let rows: [(CassandraTlsConfig, &str); 5] = [
+    // A key file the PEM parser refuses, with a line that must not reach
+    // the message, and the fault the message gives instead.
+    let malformed = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("set the key mode");
+        }
+        CassandraTlsConfig {
+            ca_path: Some(cert.clone()),
+            client_cert_path: Some(cert.clone()),
+            client_key_path: Some(path_string(&path)),
+            ..Default::default()
+        }
+    };
+    let begin = "-----BEGIN PRIVATE KEY-----\n";
+    let end = "-----END PRIVATE KEY-----\n";
+    let rows: [(CassandraTlsConfig, &str); 9] = [
+        (
+            malformed("begin.pem", "-----BEGIN PRIVATE KEY Secret1\n"),
+            "begin.pem\": a PEM BEGIN line is malformed",
+        ),
+        (
+            malformed("base64.pem", &format!("{begin}Secret*1\n{end}")),
+            "base64.pem\": a PEM section is not valid base64",
+        ),
+        (
+            malformed("end.pem", &format!("{begin}U2VjcmV0MQ==\n")),
+            "end.pem\": a PEM section has no END line",
+        ),
+        (
+            malformed("none.pem", "Secret1\n"),
+            "none.pem\": the file holds no private key",
+        ),
         (
             CassandraTlsConfig {
                 ca_path: Some(cert.clone()),
@@ -235,37 +284,35 @@ fn a_bad_section_is_refused_with_the_setting_named() {
     ];
     for (section, expected) in rows {
         let err = match &section.server_name {
-            Some(_) => section.server_name(&[]).map(|_| ()).expect_err(expected),
+            Some(_) => section.server_name().map(|_| ()).expect_err(expected),
             None => section.client_config().map(|_| ()).expect_err(expected),
         }
         .to_string();
         assert!(err.contains("[storage.cassandra.tls]"), "{err}");
         assert!(err.contains(expected), "{err}");
+        assert!(!err.contains("Secret") && !err.contains("83, 101"), "{err}");
     }
 }
 
-/// The server name is `server_name`, or the host of the first contact
-/// point: `host:port`, `[v6]:port` or a bare host, a DNS name or an IP
-/// address.
+/// Every node is checked against `server_name` when it is set. Without it
+/// `server_name()` is `None`, and each node is checked against the IP
+/// address the driver connects to it at, IPv4 or IPv6.
 #[test]
-fn the_server_name_defaults_to_the_first_contact_point_host() {
-    let rows = [
-        ("cass1.internal:9042", "cass1.internal"),
-        ("cass1.internal", "cass1.internal"),
-        ("10.0.0.5:9042", "10.0.0.5"),
-        ("[::1]:9042", "::1"),
-    ];
-    for (point, host) in rows {
-        let name = CassandraTlsConfig::default()
-            .server_name(&[point.to_owned()])
-            .expect("a server name");
-        assert_eq!(name.to_str(), host, "{point}");
-    }
+fn each_node_is_checked_against_its_address_without_server_name() {
+    assert_eq!(
+        CassandraTlsConfig::default().server_name().expect("valid"),
+        None
+    );
     let named = CassandraTlsConfig {
         server_name: Some("cluster.internal".to_owned()),
         ..Default::default()
     }
-    .server_name(&["10.0.0.5:9042".to_owned()])
+    .server_name()
+    .expect("valid")
     .expect("a server name");
     assert_eq!(named.to_str(), "cluster.internal");
+    for (address, name) in [("10.0.0.5:9042", "10.0.0.5"), ("[::1]:9042", "::1")] {
+        let address: std::net::SocketAddr = address.parse().expect("an address");
+        assert_eq!(super::node_name(address).to_str(), name, "{address}");
+    }
 }

@@ -131,6 +131,7 @@ pub const DEFAULT_ROOT_DIR_NAME: &str = "backups";
 pub const DEFAULT_SPOOL_DIR_NAME: &str = "backup-spool";
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct BackupConfig {
     /// Uncompressed bytes per data file; a file closes once it reaches this,
@@ -236,22 +237,12 @@ impl BackupConfig {
             && !fs.path.is_absolute()
             && !fs.path.as_os_str().is_empty()
         {
-            let expanded = PathBuf::from(crate::expand_tilde(&fs.path.to_string_lossy()));
-            fs.path = if expanded.is_absolute() {
-                expanded
-            } else {
-                cwd.join(expanded)
-            };
+            fs.path = crate::absolute_path(&fs.path.to_string_lossy(), cwd);
         }
         if let Some(spool) = self.spool_path.as_mut() {
-            let expanded = PathBuf::from(crate::expand_tilde(spool));
-            *spool = if expanded.is_absolute() {
-                expanded
-            } else {
-                cwd.join(expanded)
-            }
-            .to_string_lossy()
-            .into_owned();
+            *spool = crate::absolute_path(spool, cwd)
+                .to_string_lossy()
+                .into_owned();
         }
     }
 

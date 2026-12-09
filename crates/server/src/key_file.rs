@@ -14,7 +14,8 @@
 //!    group or others unless sticky.
 //! 3. and 4. `extenddb_auth::secret_file::open_checked`: the owner, mode and
 //!    ACL checks its module doc lists, on the descriptor the key is read
-//!    from (no ACL off Linux, [`ACL_NOT_READ`]).
+//!    from (no ACL off Linux, `secret_file::acl_not_read`), and a refusal of
+//!    every path on a platform without POSIX ownership and modes.
 //!
 //! The file's format is the key ring's ([`parse_kek_file`]): the 32-byte key
 //! in standard base64 with padding, 44 characters, and at most one trailing
@@ -24,22 +25,10 @@
 
 use std::path::Path;
 
-#[cfg(unix)]
 use extenddb_auth::secret_file::open_checked;
 use extenddb_storage::key_ring::{Kek, parse_kek_file};
 use extenddb_storage::secret_cipher::KEY_LEN;
 use zeroize::Zeroizing;
-
-/// The startup log line on a platform where the file rule reads no ACL, or
-/// `None` on Linux, where it does.
-pub const ACL_NOT_READ: Option<&str> = if cfg!(target_os = "linux") {
-    None
-} else {
-    Some(
-        "The KEK file check reads the file's owner and mode only on this platform; an access \
-         control list on the file is not checked.",
-    )
-};
 
 /// A KEK file at a configured path, read through the file rule each time the
 /// commands ask for it ([`read_key_file`]).
@@ -144,7 +133,7 @@ pub fn key_source(
     let Some(path) = encryption.key_file_path() else {
         return Ok(KeySource::CatalogKey);
     };
-    if let Some(note) = ACL_NOT_READ {
+    if let Some(note) = extenddb_auth::secret_file::acl_not_read("KEK file") {
         tracing::info!("{note}");
     }
     read_key_file(&path).map(KeySource::Kek)
@@ -193,7 +182,6 @@ pub fn same_file_system(a: &Path, b: &Path) -> bool {
 
 /// Checks 3 and 4 and the format, on the file at the canonical path. The
 /// reason starts with a verb, after the file's name.
-#[cfg(unix)]
 fn read_checked(canonical: &Path) -> Result<Kek, String> {
     let mut file = open_checked(canonical)?;
 
@@ -227,15 +215,6 @@ pub fn read_bounded<R: std::io::Read + ?Sized>(
         }
     }
     Ok(filled)
-}
-
-#[cfg(not(unix))]
-fn read_checked(_canonical: &Path) -> Result<Kek, String> {
-    Err(
-        "cannot be checked on this platform: the KEK file rule needs POSIX file ownership \
-         and modes"
-            .to_owned(),
-    )
 }
 
 #[cfg(test)]

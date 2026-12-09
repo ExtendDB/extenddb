@@ -3,8 +3,9 @@
 
 //! `[storage.cassandra.tls]` against nodes that require TLS (issue #472).
 //!
-//! The nodes CI starts are plaintext, so this suite runs only where these
-//! variables point at nodes made for it, and skips otherwise:
+//! The `cassandra-tls` job of `integration-cassandra.yml` starts the nodes
+//! with `devtools/start-cassandra-tls-nodes` and sets these variables. Without
+//! them the suite skips, and under `EXTENDDB_TEST_CASSANDRA=required` it fails:
 //!
 //! - `EXTENDDB_TEST_CASSANDRA_TLS_DIR`: a directory with `ca.pem` (the CA
 //!   the node certificates are signed with), `other-ca.pem` (a CA that
@@ -33,8 +34,24 @@ use extenddb_storage_cassandra::{CassandraBootstrapper, CassandraEngine};
 enum Expect {
     /// The session is built and runs a statement.
     Connects,
-    /// The build fails with a connection error before the 10 s bound.
-    Refused,
+    /// The TLS handshake fails, and the message gives this cause.
+    Refused(&'static str),
+    /// A plaintext session fails against a node that is up.
+    RefusedInPlaintext,
+}
+
+/// The value of `name`, or `None` to skip the suite; under
+/// `EXTENDDB_TEST_CASSANDRA=required` an unset variable fails it.
+fn variable(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok();
+    if value.is_none() {
+        assert!(
+            std::env::var("EXTENDDB_TEST_CASSANDRA").as_deref() != Ok("required"),
+            "EXTENDDB_TEST_CASSANDRA=required and {name} is not set"
+        );
+        eprintln!("skipping: {name} is not set");
+    }
+    value
 }
 
 /// The test config for `contact_point`, with `tls`.
@@ -57,27 +74,23 @@ struct Row {
 }
 
 /// The node certificate is checked against the configured CA and for the
-/// server name, which defaults to the contact point's host; a node that
+/// server name, which defaults to the node's IP address; a node that
 /// requires a client certificate gets one from the section and refuses a
 /// session without it; and a plaintext session is refused by a node that
-/// requires TLS.
+/// requires TLS. A refused row names the handshake's cause, so a node that
+/// is down cannot pass it.
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_sections_against_nodes_that_require_tls() {
-    let Ok(dir) = std::env::var("EXTENDDB_TEST_CASSANDRA_TLS_DIR") else {
-        eprintln!("skipping: EXTENDDB_TEST_CASSANDRA_TLS_DIR is not set");
+    let Some(dir) = variable("EXTENDDB_TEST_CASSANDRA_TLS_DIR") else {
         return;
     };
     let file = |name: &str| Some(format!("{dir}/{name}"));
     let host_of = |point: &str| point.rsplit_once(':').map_or(point, |(h, _)| h).to_owned();
     let mut rows = Vec::new();
-    if let Ok(point) = std::env::var("EXTENDDB_TEST_CASSANDRA_TLS_CONTACT_POINT") {
-        // The same node by its IP, so the default server name is checked
-        // as an IP address too.
-        let port = point.rsplit_once(':').map_or("9042", |(_, p)| p);
-        let by_ip = format!("127.0.0.1:{port}");
+    if let Some(point) = variable("EXTENDDB_TEST_CASSANDRA_TLS_CONTACT_POINT") {
         rows.extend([
             Row {
-                name: "the right CA, the contact point's host as the server name",
+                name: "the right CA, the node's IP address as the server name",
                 contact_point: point.clone(),
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("ca.pem"),
@@ -86,10 +99,11 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 expect: Expect::Connects,
             },
             Row {
-                name: "the right CA, the contact point's IP as the server name",
-                contact_point: by_ip,
+                name: "the right CA, localhost as server_name",
+                contact_point: point.clone(),
                 tls: Some(CassandraTlsConfig {
                     ca_path: file("ca.pem"),
+                    server_name: Some("localhost".to_owned()),
                     ..Default::default()
                 }),
                 expect: Expect::Connects,
@@ -101,7 +115,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                     ca_path: file("other-ca.pem"),
                     ..Default::default()
                 }),
-                expect: Expect::Refused,
+                expect: Expect::Refused("invalid peer certificate: UnknownIssuer"),
             },
             Row {
                 name: "a server name the node certificate is not for",
@@ -111,7 +125,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                     server_name: Some("cassandra.example".to_owned()),
                     ..Default::default()
                 }),
-                expect: Expect::Refused,
+                expect: Expect::Refused("certificate not valid for name \"cassandra.example\""),
             },
             Row {
                 name: "a section with enabled = false against a node that requires TLS",
@@ -121,17 +135,17 @@ async fn tls_sections_against_nodes_that_require_tls() {
                     ca_path: file("ca.pem"),
                     ..Default::default()
                 }),
-                expect: Expect::Refused,
+                expect: Expect::RefusedInPlaintext,
             },
             Row {
                 name: "no section against a node that requires TLS",
                 contact_point: point,
                 tls: None,
-                expect: Expect::Refused,
+                expect: Expect::RefusedInPlaintext,
             },
         ]);
     }
-    if let Ok(point) = std::env::var("EXTENDDB_TEST_CASSANDRA_MTLS_CONTACT_POINT") {
+    if let Some(point) = variable("EXTENDDB_TEST_CASSANDRA_MTLS_CONTACT_POINT") {
         rows.extend([
             Row {
                 name: "the client certificate for a node that requires one",
@@ -151,7 +165,7 @@ async fn tls_sections_against_nodes_that_require_tls() {
                     ca_path: file("ca.pem"),
                     ..Default::default()
                 }),
-                expect: Expect::Refused,
+                expect: Expect::Refused("received fatal alert: CertificateRequired"),
             },
         ]);
     }
@@ -178,21 +192,27 @@ async fn tls_sections_against_nodes_that_require_tls() {
                 eprintln!("{name}: connected and ran a statement");
             }
             (Expect::Connects, Err(e)) => panic!("{name}: refused: {e}"),
-            (Expect::Refused, Ok(_)) => panic!("{name}: connected, must be refused"),
-            (Expect::Refused, Err(StorageError::Connection(message))) => {
+            (_, Ok(_)) => panic!("{name}: connected, must be refused"),
+            (Expect::Refused(cause), Err(StorageError::Connection(message))) => {
                 assert!(
-                    !message.contains("Connection timeout"),
-                    "{name}: refused by the 10 s bound, not by the handshake: {message}"
+                    message.contains("The TLS handshake with ") && message.contains(cause),
+                    "{name}: refused without the cause {cause:?}: {message}"
                 );
-                // The node or the handshake refused it, not a setting the
-                // section names before any connection.
+                eprintln!("{name}: refused: {message}");
+            }
+            (Expect::RefusedInPlaintext, Err(StorageError::Connection(message))) => {
+                // The node is up, so the session failed on the protocol: a
+                // node that requires TLS closes a plaintext connection.
+                let address = row.contact_point.clone();
+                let up = tokio::net::TcpStream::connect(&address).await;
+                assert!(up.is_ok(), "{name}: the node is down: {up:?}: {message}");
                 assert!(
                     message.contains("Failed to build session"),
                     "{name}: refused before a connection: {message}"
                 );
                 eprintln!("{name}: refused: {message}");
             }
-            (Expect::Refused, Err(e)) => panic!("{name}: refused with another error: {e}"),
+            (_, Err(e)) => panic!("{name}: refused with another error: {e}"),
         }
     }
 }
@@ -206,11 +226,10 @@ async fn tls_sections_against_nodes_that_require_tls() {
 /// stays on the node, and a second run reuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn init_and_the_connection_string_commands_connect_over_tls() {
-    let (Ok(dir), Ok(point)) = (
-        std::env::var("EXTENDDB_TEST_CASSANDRA_TLS_DIR"),
-        std::env::var("EXTENDDB_TEST_CASSANDRA_TLS_CONTACT_POINT"),
+    let (Some(dir), Some(point)) = (
+        variable("EXTENDDB_TEST_CASSANDRA_TLS_DIR"),
+        variable("EXTENDDB_TEST_CASSANDRA_TLS_CONTACT_POINT"),
     ) else {
-        eprintln!("skipping: the TLS directory or the TLS contact point is not set");
         return;
     };
     let files = tempfile::tempdir().expect("a temporary directory");

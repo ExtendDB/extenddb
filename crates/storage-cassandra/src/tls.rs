@@ -4,6 +4,7 @@
 //! TLS to the Cassandra nodes: the rustls client configuration that
 //! `[storage.cassandra.tls]` describes (issue #472).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use extenddb_storage::error::StorageError;
@@ -17,29 +18,25 @@ use crate::config::CassandraTlsConfig;
 const SECTION: &str = "[storage.cassandra.tls]";
 
 impl CassandraTlsConfig {
-    /// The name the node certificates are checked against: `server_name`,
-    /// or the host of the first contact point (`host:port`, `[v6]:port` or a
-    /// bare host).
+    /// The name every node certificate is checked against, when
+    /// `server_name` is set. `None` when it is not: each node's certificate
+    /// is then checked against the address the driver connects to
+    /// ([`node_name`]), the contact points and the nodes it discovers alike.
     ///
     /// # Errors
     ///
     /// The name is neither a DNS name nor an IP address.
-    pub(crate) fn server_name(
-        &self,
-        contact_points: &[String],
-    ) -> Result<ServerName<'static>, StorageError> {
-        let (name, key) = match &self.server_name {
-            Some(name) => (name.as_str(), "server_name"),
-            None => (
-                contact_host(contact_points.first().map_or("", String::as_str)),
-                "the first contact point",
-            ),
-        };
-        ServerName::try_from(name.to_owned()).map_err(|e| {
-            StorageError::Connection(format!(
-                "{SECTION}: {key} {name:?} is not a DNS name or an IP address: {e}"
-            ))
-        })
+    pub(crate) fn server_name(&self) -> Result<Option<ServerName<'static>>, StorageError> {
+        self.server_name
+            .as_ref()
+            .map(|name| {
+                ServerName::try_from(name.clone()).map_err(|e| {
+                    StorageError::Connection(format!(
+                        "{SECTION}: server_name {name:?} is not a DNS name or an IP address: {e}"
+                    ))
+                })
+            })
+            .transpose()
     }
 
     /// The rustls client configuration: the roots of `ca_path`, or the
@@ -124,36 +121,101 @@ fn certificates(key: &str, path: &str) -> Result<Vec<CertificateDer<'static>>, S
 /// it, others have no access, and its group has access only when root owns it
 /// and the group is the server's (a Kubernetes Secret volume with `fsGroup`).
 /// The path resolves first, so a symlink is judged by its target, and the key
-/// is read from the descriptor the rule judged.
+/// is read from the descriptor the rule judged. As for the KEK file, the rule
+/// refuses every key on a platform without POSIX ownership and modes, a
+/// platform that reads no ACL gets a log line, and no message carries a byte
+/// of the file.
 fn client_key(key_path: &str) -> Result<PrivateKeyDer<'static>, StorageError> {
-    #[cfg(unix)]
-    {
-        let canonical = std::fs::canonicalize(key_path)
-            .map_err(|e| failed("read", "client_key_path", key_path, &e))?;
-        let file = extenddb_auth::secret_file::open_checked(&canonical).map_err(|reason| {
-            StorageError::Connection(format!("{SECTION}: client_key_path {key_path:?} {reason}"))
-        })?;
-        PrivateKeyDer::from_pem_reader(file)
-            .map_err(|e| failed("read", "client_key_path", key_path, &e))
+    let canonical = std::fs::canonicalize(key_path)
+        .map_err(|e| failed("read", "client_key_path", key_path, &e))?;
+    if let Some(note) = extenddb_auth::secret_file::acl_not_read("client_key_path") {
+        tracing::info!("{SECTION}: {note}");
     }
-    #[cfg(not(unix))]
-    PrivateKeyDer::from_pem_file(key_path)
-        .map_err(|e| failed("read", "client_key_path", key_path, &e))
+    let file = extenddb_auth::secret_file::open_checked(&canonical).map_err(|reason| {
+        StorageError::Connection(format!("{SECTION}: client_key_path {key_path:?} {reason}"))
+    })?;
+    PrivateKeyDer::from_pem_reader(file)
+        .map_err(|e| failed("read", "client_key_path", key_path, &key_fault(&e)))
+}
+
+/// What is wrong with a client key file, in words that hold no byte of it:
+/// the PEM parser's own message quotes a line of the file, or a base64
+/// symbol as a number.
+fn key_fault(error: &rustls::pki_types::pem::Error) -> String {
+    use rustls::pki_types::pem::Error;
+    match error {
+        Error::Io(e) => e.to_string(),
+        Error::NoItemsFound => "the file holds no private key".to_owned(),
+        Error::MissingSectionEnd { .. } => "a PEM section has no END line".to_owned(),
+        Error::IllegalSectionStart { .. } => "a PEM BEGIN line is malformed".to_owned(),
+        Error::Base64Decode(_) => "a PEM section is not valid base64".to_owned(),
+        _ => "the file is not a PEM private key".to_owned(),
+    }
 }
 
 fn failed(verb: &str, key: &str, path: &str, error: &dyn std::fmt::Display) -> StorageError {
     StorageError::Connection(format!("{SECTION}: cannot {verb} {key} {path:?}: {error}"))
 }
 
-/// The host of a contact point: `host:port`, `[v6]:port` or a bare host.
-fn contact_host(contact_point: &str) -> &str {
-    let point = contact_point.trim();
-    if let Some(rest) = point.strip_prefix('[')
-        && let Some((host, _)) = rest.split_once(']')
-    {
-        return host;
+/// The name a node's certificate is checked against when `server_name` is
+/// not set: the IP address the driver connects to it at.
+pub(crate) fn node_name(address: SocketAddr) -> ServerName<'static> {
+    ServerName::IpAddress(address.ip().into())
+}
+
+/// `text`, the message of a TLS session build that failed, with the cause a
+/// handshake with an address of the first contact point gives
+/// ([`handshake_fault`]), when one gives a cause. The driver's error names no
+/// handshake failure.
+pub(crate) async fn with_handshake_fault(
+    text: String,
+    contact_points: &[String],
+    name_of: impl Fn(SocketAddr) -> ServerName<'static> + Send + 'static,
+    config: Arc<ClientConfig>,
+) -> String {
+    let Some(first) = contact_points.first() else {
+        return text;
+    };
+    let addresses = cdrs_tokio::cluster::NodeAddress::from(first.as_str())
+        .resolve_address()
+        .await
+        .unwrap_or_default();
+    let fault = tokio::task::spawn_blocking(move || {
+        addresses.into_iter().find_map(|address| {
+            handshake_fault(address, name_of(address), Arc::clone(&config))
+                .map(|fault| format!("The TLS handshake with {address} fails: {fault}."))
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+    match fault {
+        Some(fault) => format!("{text} {fault}"),
+        None => text,
     }
-    point.rsplit_once(':').map_or(point, |(host, _)| host)
+}
+
+/// Why a TLS session with the node at `address` fails, from one handshake
+/// with `config` and one read after it, where a node that requires a client
+/// certificate refuses a session without one under TLS 1.3. `None` when
+/// nothing listens there, or when the handshake completes and the node sends
+/// nothing within the wait.
+fn handshake_fault(
+    address: SocketAddr,
+    name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+) -> Option<String> {
+    use std::io::Read as _;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    let tcp = std::net::TcpStream::connect_timeout(&address, WAIT).ok()?;
+    tcp.set_read_timeout(Some(WAIT)).ok()?;
+    tcp.set_write_timeout(Some(WAIT)).ok()?;
+    let connection = rustls::ClientConnection::new(config, name).ok()?;
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
+    match stream.read(&mut [0u8; 1]) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(e.to_string()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

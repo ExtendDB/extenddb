@@ -123,9 +123,10 @@ const TTL_RELEASE_MAX_IN_FLIGHT: usize = 1_024;
 // cdrs-tokio's default policy doubles a 1s base up to 60s, and each outage
 // starts a new schedule, so it reaches 60s after about a minute of failed
 // attempts. We cap it at 5s: the waits are about 2s, about 4s, then 4.25 to
-// 5s, then a fixed 5s with no retry limit. The pool and the control
-// connection both use this policy. Declared as constants so they are easy to
-// surface as config later if needed.
+// 5s for each later attempt, with no retry limit (cdrs-tokio 9.1.0 jitters
+// the capped delay too). The pool and the control connection both use this
+// policy. Declared as constants so they are easy to surface as config later
+// if needed.
 const RECONNECT_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 /// Attempts after which the exponential delay has saturated at
@@ -218,19 +219,37 @@ impl CassandraEngine {
                     .map(CassandraSession::Tcp)
             }
             Some(tls) => {
-                let mut node_builder = NodeRustlsConfigBuilder::new(
-                    tls.server_name(&config.contact_points)?,
-                    tls.client_config()?,
-                )
-                .with_authenticator_provider(authenticator);
+                let client_config = tls.client_config()?;
+                let fixed = tls.server_name()?;
+                let name_of = move |address: std::net::SocketAddr| {
+                    fixed
+                        .clone()
+                        .unwrap_or_else(|| crate::tls::node_name(address))
+                };
+                // The resolver names every node, so the driver never uses the
+                // name `new` takes.
+                let unused = crate::tls::node_name(([0, 0, 0, 0], 0).into());
+                let mut node_builder = NodeRustlsConfigBuilder::new(unused, client_config.clone())
+                    .with_server_name_resolver(name_of.clone())
+                    .with_authenticator_provider(authenticator);
                 for contact_point in &config.contact_points {
                     node_builder = node_builder.with_contact_point(contact_point.clone().into());
                 }
                 let cluster_config = node_builder.build().await.map_err(build_failed)?;
                 let builder = RustlsSessionBuilder::new(load_balancing(), cluster_config);
-                build_session(builder, config)
-                    .await
-                    .map(CassandraSession::Tls)
+                match build_session(builder, config).await {
+                    Ok(session) => Ok(CassandraSession::Tls(session)),
+                    Err(StorageError::Connection(text)) => Err(StorageError::Connection(
+                        crate::tls::with_handshake_fault(
+                            text,
+                            &config.contact_points,
+                            name_of,
+                            client_config,
+                        )
+                        .await,
+                    )),
+                    Err(e) => Err(e),
+                }
             }
         }
     }
@@ -482,11 +501,21 @@ where
     // so the hint covers both.
     let tls_hint = match config.tls.as_ref().filter(|tls| tls.enabled) {
         Some(tls) => format!(
-            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that \
-             ca_path signed their certificates, and that the certificates are for {}.",
+            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that {} \
+             signed their certificates, that the certificates are for {}, and {}.",
+            match &tls.ca_path {
+                Some(path) => format!("the CA of ca_path {path:?}"),
+                None => "a CA of the platform's roots (ca_path is not set)".to_owned(),
+            },
             match &tls.server_name {
                 Some(name) => format!("server_name {name:?}"),
-                None => "the host of the first contact point (server_name is not set)".to_owned(),
+                None => "each node's IP address (server_name is not set)".to_owned(),
+            },
+            match &tls.client_cert_path {
+                Some(path) => format!("that the nodes accept the client certificate {path:?}"),
+                None => "whether the nodes require a client certificate \
+                         (client_cert_path is not set)"
+                    .to_owned(),
             }
         ),
         None => String::new(),
@@ -674,5 +703,38 @@ mod pool_size_tests {
     fn clamps_zero_to_one() {
         // A zero-size pool is unusable; we request at least one connection.
         assert_eq!(pool_size_for(0), 1);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{CassandraEngine, CassandraStorageConfig, StorageError};
+
+    /// With nothing listening at the contact point, the session build stops
+    /// at once, with the hint to check the node and the credentials, well
+    /// within the 10 s bound that cdrs-tokio 9.0.2 waited for.
+    #[tokio::test]
+    async fn a_contact_point_that_refuses_connections_fails_at_once() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let config: CassandraStorageConfig =
+            toml::from_str(&format!("contact_points = [\"127.0.0.1:{port}\"]")).expect("config");
+        let started = std::time::Instant::now();
+        let Err(error) = CassandraEngine::create_session(&config).await else {
+            panic!("nothing listens, yet a session was built");
+        };
+        let elapsed = started.elapsed();
+        let StorageError::Connection(text) = error else {
+            panic!("{error:?}");
+        };
+        let hint =
+            format!("Check that Cassandra is running and accessible at [\"127.0.0.1:{port}\"]");
+        assert!(text.contains(&hint), "{text}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{elapsed:?}: {text}"
+        );
     }
 }

@@ -12,7 +12,10 @@ use serde::{Deserialize, Deserializer};
 /// Environment overrides (`EXTENDDB__STORAGE__CASSANDRA__<KEY>`) reach this
 /// deserializer as strings, so the numeric fields accept their string form and
 /// `contact_points` accepts one comma-delimited string (issue #539).
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` is written by hand below so that the password is never printed.
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CassandraStorageConfig {
     /// Cassandra contact points (host:port)
@@ -23,6 +26,10 @@ pub struct CassandraStorageConfig {
     pub username: Option<String>,
 
     /// Password for authentication
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::redact::secret_string::opt_string"
+    )]
     pub password: Option<String>,
 
     /// Keyspace prefix (default: "extenddb"), in lower case. A prefix with an
@@ -80,6 +87,7 @@ pub struct CassandraStorageConfig {
 /// check off. The environment forms are
 /// `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CassandraTlsConfig {
     /// Connect over TLS (default: true when the section is present). `false`
@@ -95,8 +103,8 @@ pub struct CassandraTlsConfig {
     pub ca_path: Option<String>,
 
     /// The name the node certificates are checked against, a DNS name or an
-    /// IP address, for every node of the cluster. Absent: the host of the
-    /// first contact point.
+    /// IP address, for every node of the cluster. Absent: each node's IP
+    /// address, the address the driver connects to it at.
     pub server_name: Option<String>,
 
     /// PEM client certificate for mutual TLS (`require_client_auth` on the
@@ -115,8 +123,7 @@ fn default_tls_enabled() -> bool {
 }
 
 /// A section with every key at its default: TLS on, against the platform's
-/// roots and the host of the first contact point, with no client
-/// certificate.
+/// roots and each node's IP address, with no client certificate.
 impl Default for CassandraTlsConfig {
     fn default() -> Self {
         Self {
@@ -130,6 +137,22 @@ impl Default for CassandraTlsConfig {
 }
 
 impl CassandraTlsConfig {
+    /// `ca_path`, `client_cert_path` and `client_key_path` made absolute
+    /// against `cwd` ([`extenddb_storage::config::absolute_path`]), as the
+    /// backup paths are. An empty path stays empty, for the read to refuse.
+    fn make_paths_absolute(&mut self, cwd: &std::path::Path) {
+        let paths = [
+            &mut self.ca_path,
+            &mut self.client_cert_path,
+            &mut self.client_key_path,
+        ];
+        for path in paths.into_iter().flatten().filter(|path| !path.is_empty()) {
+            *path = extenddb_storage::config::absolute_path(path, cwd)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+
     /// The keys other than `enabled` that are set, with their values, in
     /// the order the section declares them: the connection string's query
     /// and the section `init` writes carry these.
@@ -142,6 +165,28 @@ impl CassandraTlsConfig {
         ]
         .into_iter()
         .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
+    }
+}
+
+/// The password and the cached connection string (which holds it) are hidden,
+/// as in [`ConnectionParts`].
+impl std::fmt::Debug for CassandraStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CassandraStorageConfig")
+            .field("contact_points", &self.contact_points)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("keyspace_prefix", &self.keyspace_prefix)
+            .field("replication_factor", &self.replication_factor)
+            .field("datacenter", &self.datacenter)
+            .field("max_connections", &self.max_connections)
+            .field("tls", &self.tls)
+            .field(
+                "cached_connection_string",
+                &self.cached_connection_string.as_ref().map(|_| "<redacted>"),
+            )
+            .field("instance_id", &self.instance_id)
+            .finish()
     }
 }
 
@@ -318,6 +363,32 @@ impl CassandraStorageConfig {
         location
     }
 
+    /// Refuse a `?` in a contact point or in the keyspace prefix. The
+    /// connection string writes both as they are, and its first `?` starts
+    /// the query that carries `[storage.cassandra.tls]`, so a `?` in either
+    /// would move the query, and a command built from the string could
+    /// connect in plaintext. No host name, address or keyspace name holds a
+    /// `?`.
+    ///
+    /// # Errors
+    ///
+    /// The key and the value that holds the `?`.
+    pub(crate) fn refuse_query_mark(&self) -> Result<(), String> {
+        let refused = |key: &str, value: &str| {
+            Err(format!(
+                "{key}: {value:?} holds a `?`, which no host or keyspace name holds; the \
+                 connection string reads its TLS settings from the first `?`"
+            ))
+        };
+        if let Some(point) = self.contact_points.iter().find(|p| p.contains('?')) {
+            return refused("contact_points", point);
+        }
+        if self.keyspace_prefix.contains('?') {
+            return refused("keyspace_prefix", &self.keyspace_prefix);
+        }
+        Ok(())
+    }
+
     /// Ensure the cached connection string is populated.
     /// Call this after deserialization or construction.
     pub fn ensure_cached_connection_string(&mut self) {
@@ -436,6 +507,15 @@ impl extenddb_storage::config::StorageConfig for CassandraStorageConfig {
         self.max_connections
     }
 
+    /// The TLS section's paths, and the connection string rebuilt, since its
+    /// query carries them.
+    fn make_paths_absolute(&mut self, cwd: &std::path::Path) {
+        if let Some(tls) = self.tls.as_mut() {
+            tls.make_paths_absolute(cwd);
+            self.rebuild_cached_connection_string();
+        }
+    }
+
     fn clone_box(&self) -> Box<dyn extenddb_storage::config::StorageConfig> {
         Box::new(self.clone())
     }
@@ -467,6 +547,9 @@ pub fn deserialize_config(
 ) -> Result<Box<dyn extenddb_storage::config::StorageConfig>, String> {
     let mut config: CassandraStorageConfig =
         extenddb_storage::config::parse_table(table, "cassandra")?;
+    config
+        .refuse_query_mark()
+        .map_err(|e| format!("Failed to parse cassandra config: {e}"))?;
     config.ensure_cached_connection_string();
     Ok(Box::new(config))
 }

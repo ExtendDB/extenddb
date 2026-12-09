@@ -142,7 +142,8 @@ fn table(toml_str: &str) -> toml::Table {
 /// #540: a misspelled key, or a key from another backend's section, fails
 /// at startup instead of silently leaving the default in force. A string
 /// field is never reinterpreted, so a numeric password is still a type
-/// error, and a numeric field in its string form must parse.
+/// error that does not print the value (issue #1441), and a numeric field in
+/// its string form must parse.
 #[test]
 fn deserialize_refuses_with_the_key_named() {
     const KNOWN: &str = "expected one of `contact_points`, `username`, `password`, \
@@ -165,13 +166,13 @@ fn deserialize_refuses_with_the_key_named() {
         ),
         (
             "password = 12345",
-            "Failed to parse cassandra config: password: invalid type: integer `12345`, expected a \
-             string"
+            "Failed to parse cassandra config: password: invalid type, expected a string (the \
+             value is not shown)"
                 .to_owned(),
         ),
         (
             "[tls]\nverify = false",
-            "Failed to parse cassandra config: unknown field `verify`, expected one of `enabled`, \
+            "Failed to parse cassandra config: tls: unknown field `verify`, expected one of `enabled`, \
              `ca_path`, `server_name`, `client_cert_path`, `client_key_path`"
                 .to_owned(),
         ),
@@ -181,9 +182,27 @@ fn deserialize_refuses_with_the_key_named() {
              string was not `true` or `false`"
                 .to_owned(),
         ),
+        (
+            "contact_points = [\"127.0.0.1:18690?tls=false&x=\"]\n[tls]",
+            "Failed to parse cassandra config: contact_points: \"127.0.0.1:18690?tls=false&x=\" \
+             holds a `?`, which no host or keyspace name holds; the connection string reads its \
+             TLS settings from the first `?`"
+                .to_owned(),
+        ),
+        (
+            "keyspace_prefix = \"ext?a=1&tls=false&b=\"\n[tls]",
+            "Failed to parse cassandra config: keyspace_prefix: \"ext?a=1&tls=false&b=\" holds a \
+             `?`, which no host or keyspace name holds; the connection string reads its TLS \
+             settings from the first `?`"
+                .to_owned(),
+        ),
     ];
     for (line, expected) in rows {
-        let doc = format!("contact_points = [\"localhost:9042\"]\n{line}");
+        let doc = if line.starts_with("contact_points") {
+            line.to_owned()
+        } else {
+            format!("contact_points = [\"localhost:9042\"]\n{line}")
+        };
         let err = deserialize_config(&table(&doc)).expect_err(line);
         assert_eq!(err, expected, "{line}");
     }
@@ -377,6 +396,42 @@ fn the_tls_section_parses_with_its_defaults() {
             client_key_path: Some("/etc/extenddb/client-key.pem".to_owned()),
         })
     );
+}
+
+/// `ca_path`, `client_cert_path` and `client_key_path` are made absolute
+/// against the directory given (the shell's at load), `~` first, as the
+/// backup paths are, so a later change of the working directory does not
+/// change the files they name. An absolute or an empty path stays as it is,
+/// `server_name` is not a path, and the connection string carries the new
+/// paths.
+#[test]
+fn the_tls_paths_are_made_absolute_at_load() {
+    use extenddb_storage::config::StorageConfig as _;
+    let tilde = format!("{}/ca.pem", std::env::var("HOME").expect("HOME"));
+    let rows = [
+        ("ca.pem", "/srv/extenddb/ca.pem"),
+        ("certs/ca.pem", "/srv/extenddb/certs/ca.pem"),
+        ("/etc/extenddb/ca.pem", "/etc/extenddb/ca.pem"),
+        ("~/ca.pem", tilde.as_str()),
+        ("", ""),
+    ];
+    for (written, absolute) in rows {
+        let mut config: CassandraStorageConfig = toml::from_str(&format!(
+            "contact_points = [\"localhost:9042\"]\n[tls]\nca_path = \"{written}\"\n\
+             server_name = \"cass.internal\"\nclient_cert_path = \"{written}\"\n\
+             client_key_path = \"{written}\"\n"
+        ))
+        .expect("the section parses");
+        config.ensure_cached_connection_string();
+        config.make_paths_absolute(std::path::Path::new("/srv/extenddb"));
+        let tls = config.tls.clone().expect("the section");
+        for path in [&tls.ca_path, &tls.client_cert_path, &tls.client_key_path] {
+            assert_eq!(path.as_deref(), Some(absolute), "{written:?}");
+        }
+        assert_eq!(tls.server_name.as_deref(), Some("cass.internal"));
+        let parts = CassandraStorageConfig::connection_parts(config.connection_config());
+        assert_eq!(parts.tls, config.tls, "{written:?}");
+    }
 }
 
 /// Issue #472: the connection string carries `[storage.cassandra.tls]`, so a

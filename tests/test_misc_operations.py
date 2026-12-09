@@ -188,6 +188,7 @@ class TestDescribeLimits:
 # with the client, method and members each request needs. The statements read
 # a table that does not exist and the iterator is not valid, so no request
 # changes anything.
+_MISSING_TABLE = f"extenddb-missing-{uuid.uuid4().hex[:8]}"
 _SELECT = f"SELECT * FROM \"extenddb-missing-{uuid.uuid4().hex[:8]}\" WHERE pk = 'a'"
 NO_TABLE_MEMBER = {
     "DescribeLimits": ("dynamodb", "describe_limits", {}),
@@ -204,6 +205,24 @@ NO_TABLE_MEMBER = {
         {"TransactStatements": [{"Statement": _SELECT}]},
     ),
     "GetRecords": ("dynamodbstreams", "get_records", {"ShardIterator": "x" * 8}),
+    "TransactGetItems": (
+        "dynamodb",
+        "transact_get_items",
+        {
+            "TransactItems": [
+                {"Get": {"TableName": _MISSING_TABLE, "Key": {"pk": {"S": "a"}}}}
+            ]
+        },
+    ),
+    "TransactWriteItems": (
+        "dynamodb",
+        "transact_write_items",
+        {
+            "TransactItems": [
+                {"Put": {"TableName": _MISSING_TABLE, "Item": {"pk": {"S": "a"}}}}
+            ]
+        },
+    ),
 }
 # The TableName values sent to each; {own} is the caller's account.
 STRAY_TABLE_NAMES = [
@@ -274,3 +293,47 @@ class TestTableNameWhereTheRequestHasNone:
             name = template.format(region=region, own=own_account)
             body = {**members, "TableName": name}
             assert _answer(client, operation, method, members, body) == expected, repr(name)
+
+    @pytest.mark.parametrize("operation", ["TransactGetItems", "TransactWriteItems"])
+    @pytest.mark.parametrize(
+        "member",
+        [
+            {"TableName": 5},
+            {"TableName": True},
+            {"TableName": None},
+            {"TableName": {"a": 1}},
+            {"TableName": ["a"]},
+            {"NotAMember": "x"},
+            {"Nope": 1},
+            {"tableName": "t"},
+        ],
+        ids=repr,
+    )
+    def test_transact_ignores_a_wrong_typed_or_unknown_member(
+        self, dynamodb_client, operation, member
+    ):
+        """Measured 2026-12-05 in us-east-1, each request twice: both
+        operations ignore every unknown top-level member and a TableName of
+        any type."""
+        _, method, members = NO_TABLE_MEMBER[operation]
+        expected = _answer(dynamodb_client, operation, method, members, members)
+        assert expected[0] == 400
+        assert expected[1]["Error"]["Code"] == "ResourceNotFoundException"
+        body = {**members, **member}
+        assert _answer(dynamodb_client, operation, method, members, body) == expected
+
+    @pytest.mark.parametrize("operation", ["TransactGetItems", "TransactWriteItems"])
+    def test_transact_with_a_stray_table_name_succeeds_on_an_existing_table(
+        self, dynamodb_client, operation
+    ):
+        with scoped_table(dynamodb_client) as table:
+            _, method, members = NO_TABLE_MEMBER[operation]
+            item = {"pk": {"S": "stray-1"}}
+            if operation == "TransactGetItems":
+                members = {"TransactItems": [{"Get": {"TableName": table, "Key": item}}]}
+            else:
+                members = {"TransactItems": [{"Put": {"TableName": table, "Item": item}}]}
+            for name in ("t", "a*", 5, None, {"a": 1}):
+                body = {**members, "TableName": name}
+                status, _ = _answer(dynamodb_client, operation, method, members, body)
+                assert status == 200, repr(name)
