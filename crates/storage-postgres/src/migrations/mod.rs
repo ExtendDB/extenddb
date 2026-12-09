@@ -430,7 +430,7 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
 /// uses the catalog's server and credentials with `data_database`. In a
 /// catalog with a key ring the row is encrypted under the ring's DEK, and
 /// `data_key` opens it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgresTarget {
     /// The catalog database, with the credentials the command was given.
     pub catalog: PgConnectOptions,
@@ -452,6 +452,28 @@ pub struct PostgresTarget {
     /// Whether a run leaves out migration 13's check for other sessions
     /// ([`PostgresTarget::with_other_sessions_allowed`]).
     pub(crate) other_sessions_allowed: bool,
+}
+
+/// `PgConnectOptions` prints its password with `{:?}`, and the connection
+/// string row holds one, so `Debug` prints neither.
+impl std::fmt::Debug for PostgresTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresTarget")
+            .field("catalog", &"<connection options>")
+            .field("data_database", &self.data_database)
+            .field("data_database_given", &self.data_database_given)
+            .field(
+                "data_connection_row",
+                &self
+                    .data_connection_row
+                    .as_ref()
+                    .map(|_| "<connection string>"),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("data_key", &self.data_key)
+            .field("catalog_store_alone", &self.catalog_store_alone)
+            .finish()
+    }
 }
 
 /// What opens the `data_database_connection_string` row of a catalog with a

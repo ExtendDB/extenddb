@@ -498,7 +498,7 @@ impl StreamEngine for MongoEngine {
         account_id: &str,
         stream_arn_val: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         let account_id = account_id.to_owned();
         let stream_arn_val = stream_arn_val.to_owned();
         let shard_id = shard_id.to_owned();

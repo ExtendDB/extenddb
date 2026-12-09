@@ -445,6 +445,11 @@ pub(crate) async fn try_claim_with(
             tracing::warn!("could not open the claim connection for {key}: {e}");
             lock_connection_error(&e)
         })?;
+    // Opened outside the pool, so the pool's setting does not reach it; the
+    // job's conditional writes and heartbeats run on it.
+    crate::pin_read_committed(&mut conn)
+        .await
+        .map_err(|e| lock_connection_error(&e))?;
     // A server-side idle_session_timeout would end this session between
     // heartbeats if it were shorter than the heartbeat period; disable it for
     // this session when the server permits. Some managed PostgreSQL services
@@ -968,6 +973,11 @@ impl PostgresEngine {
     /// exactly one wins. The claim also schedules the row for the ordinary
     /// DELETING removal, so if a drop below fails, the row stays DELETING with
     /// its index rows and the control plane finishes the job later.
+    ///
+    /// The data plane serves a table `DeleteTable` marked until it is gone,
+    /// and reads a claimed target as the restore target it was, which it never
+    /// served: its `table_restores` row is not `DONE` (`DATA_PLANE_STATUS` in
+    /// `data/ddl.rs`).
     ///
     /// The relations dropped are the ones `DeleteTable` drops
     /// (`table_storage_relations`): the data table, every secondary index's

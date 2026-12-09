@@ -13,8 +13,8 @@
 //! serialized item text (a batch closes at the first item that takes its
 //! `item_data` text past the bound, so the batch term of a restore's memory
 //! is bounded in bytes, not only in items). Before each batch's writes it
-//! reads the ExtendDB host's clock for the batch's write timestamp (the
-//! stamp, below) and then runs a lightweight transaction on the record (`confirm_restore_claim`:
+//! reads the batch's write timestamp (the stamp, below) and then runs a
+//! lightweight transaction on the record (`confirm_restore_claim`:
 //! the heartbeat refreshed `IF` the record is RUNNING under the claim's
 //! generation) and ends the file as a lost claim when it is not applied, so
 //! the check is linearized with a takeover's own transaction rather than a
@@ -27,13 +27,18 @@
 //! (the successor's batches carry readings taken after the takeover, its
 //! `finish_restore` and the deletes through the ACTIVE table are later
 //! still), and Cassandra keeps the later cell or tombstone; the stalled
-//! batch changes nothing the successor wrote or removed. The stamp is read
-//! from the ExtendDB host's clock (`data::version::now_micros`, the clock
-//! the item versions already use), while the writes it must lose to are
-//! lightweight transactions and the deletes through the ACTIVE table,
-//! whose write times the Cassandra coordinator sets from its own clock, so
-//! the rule needs the ExtendDB hosts' clocks and the Cassandra nodes' clocks
-//! to agree, as the version scheme already needs the hosts' to. After
+//! batch changes nothing the successor wrote or removed. The stamp is the
+//! lower of two readings: the ExtendDB host's clock
+//! (`data::version::now_micros`, the clock of the item versions and of a
+//! TTL-claimed write's timestamp) and the Cassandra coordinator's
+//! (`backup_catalog::coordinator_now_millis`, to the millisecond; it stamps
+//! the lightweight transactions of the writes and deletes made through the
+//! ACTIVE table). The restored rows therefore sort below every later write
+//! whichever of the two clocks leads (#1529). The successor's readings are
+//! later than the stalled writer's on both clocks while the ExtendDB hosts'
+//! clocks agree with each other, as the version scheme already needs, and
+//! the Cassandra nodes' clocks agree with each other, as Cassandra's own
+//! write ordering already needs. After
 //! each batch it records the file's progress
 //! with a lightweight transaction conditioned on the restore generation and
 //! on the record being RUNNING; `[applied] = false` there is the same lost
@@ -226,6 +231,24 @@ impl CassandraEngine {
         }
     }
 
+    /// The write timestamp of a restore's rows, for the legacy copy and for
+    /// each store-backed batch: the lower of this host's clock
+    /// (`data::version::now_micros`) and the Cassandra coordinator's
+    /// (`backup_catalog::coordinator_now_millis`, to the millisecond). A
+    /// later write through the ACTIVE target takes one of the two clocks, so
+    /// it sorts above the restored rows whichever clock leads (#1529, the
+    /// module doc).
+    pub(crate) async fn restore_write_stamp(&self, account_id: &str) -> Result<i64, StorageError> {
+        let (host_lead, coordinator_lead) =
+            crate::test_hooks::restore_clock_leads_micros(account_id);
+        let host = crate::data::version::now_micros().saturating_add(host_lead);
+        let coordinator = crate::backup_catalog::coordinator_now_millis(self)
+            .await?
+            .saturating_mul(1_000)
+            .saturating_add(coordinator_lead);
+        Ok(host.min(coordinator))
+    }
+
     /// Write one batch of items into the target, each item's base and index
     /// rows in its own logged batch at one write timestamp,
     /// `RESTORE_WRITE_CONCURRENCY` in flight, after confirming the claim.
@@ -239,7 +262,7 @@ impl CassandraEngine {
         indexes: &[crate::data::index::IndexMeta],
         batch: &mut Vec<Item>,
     ) -> Result<u64, StorageError> {
-        let stamp = crate::data::version::now_micros();
+        let stamp = self.restore_write_stamp(&key.account_id).await?;
         self.confirm_restore_claim(key, generation).await?;
         crate::test_hooks::after_restore_claim_check(&key.table_id).await;
         let count = u64::try_from(batch.len()).unwrap_or(u64::MAX);
@@ -432,8 +455,8 @@ impl RestoreEngine for CassandraEngine {
             let generation = claim.generation();
             let key_info = self.restore_target_key_info(target).await?;
             // The target's indexes, once per file (a CREATING target's do not
-            // change), every GSI synchronous as the put path's
-            // `IndexWrites::AllSynchronous` makes them.
+            // change), every GSI synchronous as `put_restored_item_at` takes
+            // them.
             let mut indexes = crate::data::index::fetch_indexes_for_table(
                 &target.table_id,
                 &self.session,

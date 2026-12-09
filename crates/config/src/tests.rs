@@ -52,7 +52,7 @@ fn config_from(file: &str, vars: &[(&str, &str)]) -> config::Config {
     }
     config::Config::builder()
         .add_source(config::File::from_str(file, config::FileFormat::Toml))
-        .add_source(environment(Some(env)))
+        .add_source(environment(env))
         .build()
         .expect("sources build")
 }
@@ -121,4 +121,109 @@ fn storage_section_values_from_the_environment_arrive_as_strings() {
         storage["cassandra"]["contact_points"],
         toml::Value::String("a:9042,b:9042".to_owned())
     );
+}
+
+/// `collect_vars` over an environment of `(name, value)` byte pairs in
+/// order: the settings it reads, or the name (as the error prints it) of
+/// the variable it refuses.
+#[cfg(unix)]
+#[test]
+fn collect_vars_keeps_extenddb_variables_and_refuses_them_when_not_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+    type Vars = &'static [(&'static [u8], &'static [u8])];
+    type Settings = &'static [(&'static str, &'static str)];
+    let cases: [(&str, Vars, Result<Settings, &str>); 13] = [
+        ("other value not UTF-8", &[(b"LANG_X", b"\xff")], Ok(&[])),
+        ("other name not UTF-8", &[(b"LANG_\xff", b"1")], Ok(&[])),
+        ("other variable", &[(b"LANG_X", b"C.UTF-8")], Ok(&[])),
+        (
+            "one underscore",
+            &[(b"EXTENDDB_SERVER__PORT", b"\xff")],
+            Ok(&[]),
+        ),
+        ("prefix inside", &[(b"XEXTENDDB__SERVER", b"\xff")], Ok(&[])),
+        (
+            "setting",
+            &[(b"EXTENDDB__SERVER__PORT", b"9000")],
+            Ok(&[("server.port", "9000")]),
+        ),
+        (
+            "setting in lowercase",
+            &[(b"extenddb__server__port", b"9000")],
+            Ok(&[("server.port", "9000")]),
+        ),
+        (
+            "setting value not UTF-8",
+            &[(b"EXTENDDB__SERVER__REGION", b"us-\xff")],
+            Err(r#""EXTENDDB__SERVER__REGION""#),
+        ),
+        (
+            "setting name not UTF-8",
+            &[(b"EXTENDDB__SERVER__\xff", b"1")],
+            Err(r#""EXTENDDB__SERVER__\xFF""#),
+        ),
+        (
+            "other variable not UTF-8, then a setting",
+            &[
+                (b"LANG_\xff", b"\xff"),
+                (b"EXTENDDB__SERVER__PORT", b"9000"),
+            ],
+            Ok(&[("server.port", "9000")]),
+        ),
+        (
+            "two settings",
+            &[
+                (b"EXTENDDB__SERVER__PORT", b"1"),
+                (b"EXTENDDB__SERVER__REGION", b"eu-west-1"),
+            ],
+            Ok(&[("server.port", "1"), ("server.region", "eu-west-1")]),
+        ),
+        (
+            "one setting in two letter cases",
+            &[
+                (b"EXTENDDB__SERVER__PORT", b"1"),
+                (b"extenddb__server__port", b"2"),
+            ],
+            Ok(&[("server.port", "2")]),
+        ),
+        (
+            "one setting with `.` and with `__`",
+            &[
+                (b"EXTENDDB__SERVER.PORT", b"1"),
+                (b"EXTENDDB__SERVER__PORT", b"2"),
+            ],
+            Ok(&[("server.port", "2")]),
+        ),
+    ];
+    for (row, vars, expected) in cases {
+        let vars = vars.iter().map(|(name, value)| {
+            (
+                OsString::from_vec(name.to_vec()),
+                OsString::from_vec(value.to_vec()),
+            )
+        });
+        let settings: Result<config::Map<String, config::ValueKind>, String> = collect_vars(vars)
+            .map(|settings| {
+                settings
+                    .into_iter()
+                    .map(|(key, value)| (key, value.kind))
+                    .collect()
+            })
+            .map_err(|error| error.to_string());
+        let expected = expected
+            .map(|settings| {
+                settings
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).into()))
+                    .collect()
+            })
+            .map_err(|name| {
+                format!(
+                    "environment variable {name} is not valid UTF-8; every EXTENDDB__ \
+                     variable is a setting, and a setting must be UTF-8 text. Unset it, or \
+                     give it a UTF-8 name and value."
+                )
+            });
+        assert_eq!(settings, expected, "{row}");
+    }
 }

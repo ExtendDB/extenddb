@@ -17,9 +17,10 @@ use super::{def, finish, key, scratch_engine};
 const ACCOUNT: &str = "111111111111";
 
 /// A DeleteTable that stops after the collection drops, while the document
-/// says DELETING, leaves the tags in place; DeleteTable run again removes the
-/// document and the tags together, and a table created again under the name
-/// has none. The table has a stream, and the stop is made by turning
+/// says DELETING, leaves the tags in place; the run of the remaining steps
+/// that the control plane makes for such a delete removes the document and
+/// the tags together, and a table created again under the name has none. The
+/// table has a stream, and the stop is made by turning
 /// `deleted_table_streams` into a view, so the write that keeps the stream
 /// fails in the transaction that removes the document.
 #[tokio::test]
@@ -83,7 +84,10 @@ async fn live_delete_table_keeps_tags_while_deleting() {
     );
 
     kept.drop().await.expect("drop the view");
-    delete().await.expect("delete");
+    engine
+        .finish_table_delete(ACCOUNT, "t", &desc.table_id, &arn)
+        .await
+        .expect("the remaining steps");
     assert!(engine.describe_table_impl(ACCOUNT, "t").await.is_err());
     assert_eq!(engine.list_tags(&arn).await.expect("list"), vec![]);
     engine.create_table(ACCOUNT, input()).await.expect("again");
