@@ -239,10 +239,17 @@ async fn disable_closes_every_shard_and_re_enable_creates_a_new_stream() {
     assert_eq!(arns, [new_arn.as_str(), old_arn.as_str()]);
 
     // Each ARN accepts only its own shards.
-    engine
+    let ending = engine
         .validate_shard(ACCOUNT, &old_arn, &closed.shards[0].shard_id)
         .await
         .unwrap();
+    assert!(ending.is_some(), "a closed shard has an ending");
+    assert_eq!(
+        ending,
+        closed.shards[0]
+            .sequence_number_range
+            .ending_sequence_number
+    );
     for (arn, shard) in [
         (&old_arn, &new.shards[0].shard_id),
         (&new_arn, &closed.shards[0].shard_id),

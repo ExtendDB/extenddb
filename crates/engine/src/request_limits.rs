@@ -20,7 +20,10 @@
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
 //! [`check_batch_counts`] and
 //! [`check_transact_count`], so they apply the checks in one order and return
-//! the same text.
+//! the same text, with one exception. A `BatchGetItem` refusal that names two
+//! or more tables names them in the order its caller lists them. The server
+//! lists the keys of the raw JSON object, and the handler the keys of a
+//! `HashMap`, so the two paths can name the same tables in another order.
 
 use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
@@ -200,7 +203,15 @@ pub(crate) fn check_batch_counts(
             .filter_map(|(fails, constraint)| fails.then_some(constraint))
             .collect();
         if !failed.is_empty() {
-            return Err(quoted_refusal(tables, &failed));
+            // With the table count clause the refusal quotes every entry.
+            // Without it, it quotes the lists only. The handler refuses an
+            // entry that is not a list when it reads the request.
+            let quoted: Vec<_> = tables
+                .iter()
+                .copied()
+                .filter(|&(_, n)| over || n.is_some())
+                .collect();
+            return Err(quoted_refusal(&quoted, &failed));
         }
     }
 
@@ -452,6 +463,11 @@ mod tests {
             bw(&gap(26, 1..10), &both),
             bw(&gap(26, 1..11), &both),
             bw(&mix(26, 5..6, Some((9, 26))), &both),
+            (
+                "BatchWriteItem",
+                json!({"RequestItems": {"a": [], "b": {"x": 1}}}),
+                bw(&[("a", 0)], &[MAP_VALUE]).2,
+            ),
             (
                 bg,
                 bgi(&[("a", 101), ("b", 101)]),

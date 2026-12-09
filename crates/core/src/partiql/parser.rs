@@ -83,7 +83,8 @@ const IS_LEFT_SIDE: &str =
     "The left hand side argument to IS must be a Variable Reference, Literal, or Path";
 
 /// The refusal of a condition check outside an ExecuteTransaction: a bare
-/// expression statement, and `EXISTS(SELECT ...)` in ExecuteStatement.
+/// expression statement, and `EXISTS(SELECT ...)` in ExecuteStatement and
+/// BatchExecuteStatement.
 pub const EXISTS_OUTSIDE_TRANSACTION: &str =
     "EXISTS can only be used in ExecuteTransaction write requests.";
 
@@ -136,16 +137,27 @@ pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), false, inline))
 }
 
-/// [`parse_for_request`] for an ExecuteStatement request, which refuses an
-/// `EXISTS(SELECT ...)` statement ahead of the table name rule and of the
-/// walk of its condition (measured 2026-11-02 with a table name of two
-/// characters and a `+` in the condition).
+/// [`parse_for_request`] for an ExecuteStatement request and for each
+/// statement of a BatchExecuteStatement request. Both refuse an
+/// `EXISTS(SELECT ...)` statement with no syntax error ahead of its other
+/// refusals. [`walk`] gives the order and its measurements.
 ///
 /// # Errors
 ///
 /// As [`parse`].
 pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, inline))
+}
+
+/// The number sets the statement `input` writes, in the order written, each
+/// with its members' texts in the order written and whether the set is inside
+/// the WHERE condition. A statement that does not parse has none.
+pub(crate) fn written_number_sets(input: &str) -> Vec<(bool, Vec<String>)> {
+    let sets = std::sync::Mutex::new(Vec::new());
+    let _ = limits::parse_on_a_fitting_stack(|inline| {
+        parse_attempt_into(input, None, false, inline, &sets)
+    });
+    sets.into_inner().unwrap_or_default()
 }
 
 /// [`parse`] with the full caps on the calling thread, for the tests that
@@ -165,6 +177,24 @@ fn parse_attempt(
     refuse_exists: bool,
     inline: bool,
 ) -> Option<PResult<Statement>> {
+    parse_attempt_into(
+        input,
+        parameters,
+        refuse_exists,
+        inline,
+        &Default::default(),
+    )
+}
+
+/// [`parse_attempt`] that also leaves the number sets the statement wrote in
+/// `sets` (see [`written_number_sets`]).
+fn parse_attempt_into(
+    input: &str,
+    parameters: Option<usize>,
+    refuse_exists: bool,
+    inline: bool,
+    sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
+) -> Option<PResult<Statement>> {
     // A lexing failure carries nothing after the prefix (see the lexer).
     let Ok(tokens) = lex(input) else {
         return Some(Err(ParseError::well_formed("")));
@@ -174,7 +204,7 @@ fn parse_attempt(
         pos: 0,
         next_param: 0,
         parameters,
-        refuse_exists,
+        refuse_exists: false,
         found: Findings::default(),
         select_list_call: None,
         table: None,
@@ -188,7 +218,9 @@ fn parse_attempt(
         operator_refusals: 0,
         brackets: Brackets::Refused,
         bracket_groups: None,
+        number_sets: Vec::new(),
     };
+    p.refuse_exists = refuse_exists && p.at_exists_statement();
 
     // A number literal that cannot be converted fails the whole statement
     // before parsing starts.
@@ -200,6 +232,9 @@ fn parse_attempt(
     if p.nesting.out_of_budget {
         return None;
     }
+    *sets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut p.number_sets);
     // The service reads the whole statement before it checks what the
     // statement names, so a syntax error anywhere wins over an alias, an
     // empty table name or a refused FROM path, and those win over the checks
@@ -219,7 +254,8 @@ struct Parser {
     /// How many parameters the request gives, when the statement is parsed
     /// for a request.
     parameters: Option<usize>,
-    /// Whether an `EXISTS(SELECT ...)` statement is refused (ExecuteStatement).
+    /// Whether the statement is an `EXISTS(SELECT ...)` that the request
+    /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
@@ -259,6 +295,9 @@ struct Parser {
     /// what encloses the condition being read (see
     /// [`Parser::negated_predicate`]).
     bracket_groups: Option<usize>,
+    /// The number sets read so far: whether each is in the WHERE condition and
+    /// its members' texts in the order written.
+    number_sets: Vec<(bool, Vec<String>)>,
 }
 
 impl Parser {
@@ -435,19 +474,52 @@ impl Parser {
         Ok(())
     }
 
+    /// `AT @x` and `BY @x` are "Expected identifier for AT-alias" and "...
+    /// BY-alias" (a SELECT, an UPDATE and a DELETE answer alike).
+    /// The lexer reads `@x` as the name `x` with the span of both, so a name
+    /// whose span is longer than its text had an `@` before it. Once `@` is a
+    /// token of its own (#1386) `name_follows` refuses it and this finds
+    /// nothing.
+    fn refuse_at_sign_alias(&self) -> PResult<()> {
+        let mut at = self.pos;
+        for word in ["AT", "BY"] {
+            let is_word = matches!(self.tokens.get(at).map(|t| &t.kind), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case(word));
+            if !is_word {
+                continue;
+            }
+            let Some(name) = self.tokens.get(at + 1) else {
+                break;
+            };
+            if matches!(&name.kind, TokenKind::Ident(w) if w.chars().count() != name.length) {
+                return Err(ParseError::well_formed(&format!(
+                    "Expected identifier for {word}-alias"
+                )));
+            }
+            at += 2;
+        }
+        Ok(())
+    }
+
     /// The aliases a FROM source may carry: `AS` or a bare name, then `AT`
     /// and `BY` names, each refused like the first (measured 2026-11-02 with
-    /// `AT x` and `BY x` after the table). An alias on the table comes ahead
-    /// of the table name rule (measured 2026-11-02 with and without `AS`).
+    /// `AT x` and `BY x` after the table). `AT` and `BY` need a name after
+    /// them, a quoted one included; anything else, the end of the statement
+    /// included, is a syntax error that names the keyword in upper case
+    /// (measured 2026-11-23: `AT 1`, `at 1`, `AT @x` and `AT` at the end are
+    /// "Expected identifier for AT-alias", `BY 1` and `BY` at the end "...
+    /// BY-alias", and `AT "x"` is an alias).
+    /// An alias on the table comes ahead of the table name rule (measured
+    /// 2026-11-02 with and without `AS`).
     fn source_aliases(&mut self) -> PResult<()> {
         self.optional_alias()?;
+        self.refuse_at_sign_alias()?;
         for word in ["AT", "BY"] {
-            if self.is_keyword(word)
-                && matches!(
-                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                    Some(TokenKind::Ident(s)) if word_class(s) == WordClass::Name
-                )
-            {
+            if self.is_keyword(word) {
+                if !self.name_follows() {
+                    return Err(ParseError::well_formed(&format!(
+                        "Expected identifier for {word}-alias"
+                    )));
+                }
                 self.bump();
                 self.bump();
                 self.defer(ALIASING);
