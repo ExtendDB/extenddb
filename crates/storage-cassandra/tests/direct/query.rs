@@ -379,8 +379,11 @@ async fn test_query_with_decimal_sk_range_and_order() {
     let pk_value = AttributeValue::S("sensor-d".to_string());
 
     // Insert out of order to prove ordering comes from the decimal column, not
-    // insertion order. Mix of fractions and integers.
-    let sort_values = ["10.5", "0.25", "2.5", "2.05", "100", "2.500001"];
+    // insertion order. Mix of fractions and integers. The two negative values
+    // sort above 2.5 when the conversion loses the sign of the unscaled value.
+    let sort_values = [
+        "10.5", "0.25", "2.5", "2.05", "100", "2.500001", "-0.5", "-100",
+    ];
     for sk in sort_values {
         let mut item = BTreeMap::new();
         item.insert("id".to_string(), pk_value.clone());
@@ -398,7 +401,8 @@ async fn test_query_with_decimal_sk_range_and_order() {
             .expect("put_item should succeed");
     }
 
-    // Query: sort > 2.5  → expect 2.500001, 10.5, 100 (NOT 2.5, 2.05, 0.25).
+    // Query: sort > 2.5  → expect 2.500001, 10.5, 100 (NOT 2.5, 2.05, 0.25,
+    // -0.5, -100).
     let key_condition = KeyCondition {
         pk_path: vec![extenddb_core::expression::PathElement::Attribute(
             "id".to_string(),
