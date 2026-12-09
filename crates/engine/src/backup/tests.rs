@@ -3462,7 +3462,7 @@ impl DataEngine for Fake {
         &self,
         _: &[extenddb_storage::TransactWriteOp<'_>],
         _: Option<extenddb_storage::IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 

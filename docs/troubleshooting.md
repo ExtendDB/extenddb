@@ -65,7 +65,7 @@ psql -U $(id -nu) -d postgres -c "CREATE USER extenddb WITH PASSWORD 'extenddb-l
 psql -U $(id -nu) -d postgres -c "CREATE DATABASE extenddb OWNER extenddb;"
 ```
 
-See [Local PostgreSQL setup](local-postgres-setup.md) for full setup instructions.
+See [Install from source](install-from-source.md#install-postgresql) for the PostgreSQL setup.
 
 ### `migration failed: ...`
 
@@ -77,19 +77,19 @@ See [Local PostgreSQL setup](local-postgres-setup.md) for full setup instruction
 
 **Cause:** The catalog's status, read from its migration ledgers, is not one this binary serves: exit 3 means migrations are pending, 4 that the catalog has a breaking migration this binary does not know, 5 that a person must act, and 6 that the migration lock or a running server outlasted `--lock-timeout`. The [status table](manuals/07-upgrade-manual.md#the-catalog-status) of the upgrade manual lists each status with its exit codes.
 
-**Fix:** Run the command the message prints. For pending migrations that is `extenddb migrate --config extenddb.toml --yes`, after the backup the message names.
+**Fix:** Run the command the message prints. For pending migrations that is `extenddb migrate --config extenddb.toml --yes`, after the backup the message names, or start the server with `--migrate`. For `serve`, exit 6 means that the wait outlasted `[server] catalog_upgrade_lock_timeout`, or that a migration held the lock when the server registered; start the server again once the lock is free.
 
 ### `the catalog at <location> is not initialized; create it with 'extenddb init'`
 
 **Cause:** The database holds no catalog: no migration ledger and no `catalog_version` row. `serve`, `migrate` and `verify` exit 1 and change nothing.
 
-**Fix:** Check that the config names the right database. For a new deployment, run `extenddb init` to create the catalog and data databases. See the [full walkthrough](getting-started.md).
+**Fix:** Check that the config names the right database. For a new deployment, run `extenddb init` to create the catalog and data databases. See [Install from source](install-from-source.md#3-initialize-the-deployment).
 
 ### `Database '<name>' already exists. Run 'extenddb destroy --config <config>' first, then re-run 'extenddb init'.`
 
 **Cause:** `extenddb init` detected that the catalog or data database already exists in PostgreSQL. To prevent accidental data loss, `extenddb init` refuses to proceed when either database is present.
 
-**Fix:** If you want to re-initialize from scratch, run `extenddb destroy --config extenddb.toml` first to drop both databases, then run `extenddb init` again. If you want to keep the existing data and just apply migrations, use `extenddb migrate` instead.
+**Fix:** If you want to re-initialize from scratch, run `extenddb destroy --config extenddb.toml --yes` first to drop both databases, then run `extenddb init` again. If you want to keep the existing data and just apply migrations, use `extenddb migrate` instead.
 
 ### `Failed to bind <addr>: Address already in use`
 
@@ -150,7 +150,7 @@ What the server did depends on the rest of the message:
 - **`was accepted but did not take effect`**: the filesystem keeps no file modes (vfat, some SMB and 9p mounts). Keep the key on a filesystem that does, or mount it with an owner-only mode.
 - **`setting it to 0600 failed: <error>`**: run `chmod 600` on the file as its owner.
 
-**Rotate the key if it may have been copied.** While its mode was wider, any local user could read the key. In the four cases where the server could not narrow it, the key stays readable until its mode is fixed, so fix the mode first: a key replaced before that lands at the same mode. Then, if a copy matters, replace the key and certificate by generating a new pair as in [Generating a self-signed certificate manually](getting-started.md#generating-a-self-signed-certificate-manually), with the key at the mode above, and restart the server. Do not rely on `extenddb init` for this: on a deployment that already has a config file, `init` stops at the config check before it reaches the certificate step. Clients that pinned the old certificate through `AWS_CA_BUNDLE` need the new `cert.pem`.
+**Rotate the key if it may have been copied.** While its mode was wider, any local user could read the key. In the four cases where the server could not narrow it, the key stays readable until its mode is fixed, so fix the mode first: a key replaced before that lands at the same mode. Then, if a copy matters, replace the key and certificate by generating a new pair as in [Install from source: Options](install-from-source.md#options), with the key at the mode above, and restart the server. Do not rely on `extenddb init` for this: on a deployment that already has a config file, `init` stops at the config check before it reaches the certificate step. Clients that pinned the old certificate through `AWS_CA_BUNDLE` need the new `cert.pem`.
 
 ### `Config file <path> has permissions <mode>, which is too open.`
 
@@ -198,9 +198,18 @@ use. Do not use symlinks that point outside the allowed directories.
 
 **Cause:** Export refuses to overwrite. Something already exists at the
 requested `FilePath`, so the export stopped rather than truncating it. A symlink
-at that path produces the same error rather than being followed.
+at that path produces the same error rather than being followed. A failed export
+removes its file, so what is there is a completed export, an export to that
+`FilePath` that is still running, a file from somewhere else, a partial file
+from a server that stopped during an export, an empty file from a request
+cancelled while the file was being created, or the file of a failed export that
+the server could not remove (the server logs a warning when that happens).
 
-**Fix:** Export to a new filename, or remove the existing file first.
+**Fix:** Export to a new filename. If an export to that `FilePath` may still be
+running, for example from a client that retried or from a second client, wait
+for it to answer or use another `FilePath` before you remove anything: removing
+its file makes it answer `COMPLETED` with no file at its `FilePath`. Otherwise
+remove the existing file first.
 
 ### `Failed to daemonize: <error>`
 
@@ -336,7 +345,7 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Cause:** The server keeps the key that opens stored secrets and the cached signing keys in memory it locks out of swap and core dumps, sized by `[auth.cache] max_entries` (two 32-byte slots per entry, 640,000 bytes for the default, plus one buffer per runtime worker thread). The process's memlock limit is below that size: 64 KiB is the kernel default before Linux 5.16, and `mlock` of 1 MiB fails with `ENOMEM` under it. With `key_file` set the server refuses to start and names the memlock limit it needs; without `key_file` it logs a warning and starts with the keys in unlocked memory.
 
-**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. On kernels that count `memfd_secret` pages per user, locked pages can also mean that this user's stores together exceed the limit. See the admin guide's Memory locking section. `serve` sets the key store up before it reads the catalog, so a refusal from the catalog (one of the entries above) can follow at the next start once the limit is raised.
+**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. On kernels that count `memfd_secret` pages per user, locked pages can also mean that this user's stores together exceed the limit. See the admin guide's Memory locking section. `serve` checks the catalog, and under `catalog_upgrade = "apply"` migrates it, before it sets the key store up. A catalog refusal (one of the entries above) therefore comes first. This refusal can follow once the catalog is current.
 
 ### The server dies with a bus error at startup
 
@@ -499,7 +508,7 @@ If the health check fails, start ExtendDB. If it succeeds, check your `--endpoin
 
 **Cause:** The background transition poller processes status changes when notified by CreateTable/DeleteTable, or on a 60-second defensive sweep. If the server was stopped while a table was in a transitional state, the transition completes on the next server startup.
 
-A second cause, on PostgreSQL only, is a session holding any lock on one of the table's relations (the base data table, a GSI or LSI data table, or a vector-index data table): a reader (a table snapshot, an in-catalog backup, a Scan or Query, `pg_dump`, any client transaction that read the table), an open write transaction, an index build, or `VACUUM`. DeleteTable then returns `DELETING` instead of dropping the tables in the request: at once for a reader, and after about a second for any other holder, which is how long its drops wait before they give up. The poller then checks the table for holders about once a second without waiting on them, and drops it at the first check that finds none, so the table disappears within about a second of the last holder's release however many tables are waiting this way, also when the server was restarted in between. A table snapshot or an in-catalog backup that ends also wakes the poller, which then checks at once. Until then a CreateTable of the same name is refused with `ResourceInUseException`, and a DeleteTable of the table returns its description with `TableStatus: DELETING`. A table that stays `DELETING` for longer has a long-running holder. To find it, list the table's relations on the catalog database:
+A second cause, on PostgreSQL only, is a session holding any lock on one of the table's relations (the base data table, a GSI or LSI data table, or a vector-index data table): a reader (a table snapshot, an in-catalog backup, a Scan or Query, `pg_dump`, any client transaction that read the table), an open write transaction, an index build, or `VACUUM`. DeleteTable then returns `DELETING` instead of dropping the tables in the request: at once for a reader, and after about a second for any other holder, which is how long its drops wait before they give up. The poller then checks the table for holders about once a second without waiting on them, and drops it at the first check that finds none, so the table disappears within about a second of the last holder's release however many tables are waiting this way, also when the server was restarted in between. A table snapshot or an in-catalog backup that ends also wakes the poller, which then checks at once. Until then a CreateTable of the same name is refused with `ResourceInUseException`, and a DeleteTable of the table is refused with `ResourceInUseException` (`Table is being deleted: <table_name>`). A table that stays `DELETING` for longer has a long-running holder. To find it, list the table's relations on the catalog database:
 
 ```sql
 SELECT '_ddb_' || t.table_id FROM tables t
@@ -1029,29 +1038,48 @@ Keys imported earlier keep working while import is disabled.
 
 ## Import/Export Errors
 
-### `Source path does not exist: <path>`
+An export that fails removes its file, so it can be retried with the same
+`FilePath`. A server that stops during an export can still leave a partial file
+there, a request cancelled while the file is being created can leave an empty
+one, and a file the server could not remove stays where it is; the server logs a
+warning with the path and the error when that happens.
 
-**Cause:** The `FileSource.Path` in an `ImportTable` request points to a file or directory that does not exist on the server's filesystem.
+An export syncs its file and the directory that holds it before it answers
+`COMPLETED`. When the server cannot open that directory (for example, it can
+write to the directory but not read it) or the filesystem cannot sync a
+directory, the export completes without the directory sync and the server logs
+a warning. Without that sync, a crash of the host soon after the answer can lose
+the file's directory entry.
+
+### `Path does not exist or is not accessible`
+
+**Cause:** The `FileSource.Path` in an `ImportTable` request points to a file or directory that does not exist on the server's filesystem, or that the ExtendDB process cannot reach.
 
 **Fix:** Verify the path is correct and accessible to the ExtendDB process. Paths are relative to the server's working directory.
 
-### `Cannot open source file: <error>`
+### `Cannot open source file`
 
 **Cause:** The import source file exists but cannot be opened (permission denied, is a directory, etc.).
 
 **Fix:** Check file permissions. The ExtendDB process must have read access to the file.
 
-### `Invalid JSON at line N: <error>`
+### `Invalid JSON at line N`
 
 **Cause:** A line in the DYNAMODB_JSON import file is not valid JSON.
 
 **Fix:** Each line must be a valid JSON object. The format is one item per line: `{"Item": {"pk": {"S": "val"}, ...}}` or bare `{"pk": {"S": "val"}, ...}`.
 
+### `Cannot create export file`
+
+**Cause:** The parent directory exists, but the server could not create the file in it: no write permission on the directory, a read-only filesystem, or a filesystem with no free inodes. A filesystem whose data space is full can still create the file, and the export then answers `Cannot write export file`.
+
+**Fix:** Give the ExtendDB process write access to the destination directory, or free inodes on the filesystem by removing files, then export again.
+
 ### `Cannot write export file`
 
-**Cause:** The export destination path is not writable (permission denied, disk full, etc.).
+**Cause:** The server created the export file but could not write, flush or sync it, or sync the directory that holds it: a full disk, the file size limit, an I/O error, or the server's limit on open files. On macOS the server syncs the file with `F_FULLFSYNC`, which some network volumes, such as SMB mounts, refuse with `ENOTSUP`, so an export to such a volume gets this error. The export removes the file before it answers. If the server cannot remove it, the file stays and the server logs a warning with the path and the error.
 
-**Fix:** Check that the ExtendDB process has write access to the destination directory. The server creates the account directory (`<export root>/<account id>`) at the account's first export; any other directory in `FilePath` must already exist, or the export fails with `Parent directory does not exist or is not accessible`.
+**Fix:** Check that the disk has room and that the ExtendDB process can write to the destination directory, then export again. On macOS, export to a local volume rather than a network volume that refuses `F_FULLFSYNC`. The same `FilePath` can be used, unless the server logged that it could not remove the file; remove that file first. Only the account directory, `<root>/<account id>/`, is created for you. An export whose parent directory does not exist is refused with `Parent directory does not exist or is not accessible`, so create any other directory in the path first.
 
 ### `Permission denied` opening an export file or directory after upgrading to v0.1.15
 
@@ -1059,11 +1087,17 @@ Keys imported earlier keep working while import is disabled.
 
 **Fix:** Read the file as the server's user or as root, copy it out of the container with `docker cp <container>:<path> .`, or run the container as the reader's uid (`--user`). The upgrade manual's [v0.1.15 entry](manuals/07-upgrade-manual.md#v0115-export-files-are-created-0600-and-the-import-and-export-directories-the-server-creates-0700) gives the details, and how to keep a group's access to import files.
 
-### `Invalid table ARN: <arn>`
+### `One or more parameter values were invalid: tableArn is not a valid ARN`
 
-**Cause:** The `TableArn` in an `ExportTableToPointInTime` request is not a valid DynamoDB table ARN.
+**Cause:** The `TableArn` in an `ExportTableToPointInTime` request is not a well-formed DynamoDB table ARN. The server refuses it before authorization.
 
 **Fix:** Use the full ARN format: `arn:aws:dynamodb:<region>:<account>:table/<name>`. You can get the ARN from `DescribeTable`.
+
+### `Invalid Request: Table ARN is invalid.`
+
+**Cause:** The `TableArn` in an `ExportTableToPointInTime` request is the ARN of an index, a stream or a backup of a table rather than the ARN of the table.
+
+**Fix:** Use the table's own ARN, `arn:aws:dynamodb:<region>:<account>:table/<name>`, which `DescribeTable` returns.
 
 ## GSI Async Update Behavior
 
