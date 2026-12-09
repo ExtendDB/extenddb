@@ -385,9 +385,9 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Fix:** If permission denied, run `extenddb stop` as the same user that started ExtendDB. If the process already exited, the stale PID file will be cleaned up on the next `extenddb stop` invocation.
 
-### `extenddb (pid <pid>) did not exit within 76s after SIGTERM`
+### `extenddb (pid <pid>) did not exit within 106s after SIGTERM`
 
-**Cause:** The server received SIGTERM but did not shut down within the 76-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck draining long-running requests or waiting on a database operation.
+**Cause:** The server received SIGTERM but did not shut down within the 106-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for requests still running to end, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck on a request or a backup job that outlived its bound, or waiting on a database operation.
 
 **Fix:** Send SIGKILL to force termination: `kill -9 <pid>`. Check PostgreSQL for long-running queries that may be blocking shutdown.
 
