@@ -22,7 +22,7 @@ use crate::helpers::{TestTable, setup_engine};
 
 /// Move the tables of the test to ACTIVE once their CREATING window ends
 /// (there is no control plane worker in the direct tests).
-async fn activate(engine: &CassandraEngine) {
+pub async fn activate(engine: &CassandraEngine) {
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     engine
         .process_control_plane_transitions()
@@ -57,7 +57,7 @@ async fn status(engine: &CassandraEngine, table: &TestTable) -> extenddb_core::t
 }
 
 /// Plant the marker of `txn_id` on key `pk` of `data_table`, as PREPARE does.
-async fn plant_marker(engine: &CassandraEngine, data_table: &str, pk: &str, txn_id: Uuid) {
+pub async fn plant_marker(engine: &CassandraEngine, data_table: &str, pk: &str, txn_id: Uuid) {
     assert!(
         apply_lwt::<StorageError>(
             &engine.session_arc(),
