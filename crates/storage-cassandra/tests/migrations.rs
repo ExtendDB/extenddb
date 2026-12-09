@@ -1415,13 +1415,15 @@ async fn the_start_up_warning_names_only_the_deployments_mismatched_keyspaces() 
 }
 
 /// `from_config` is the only path from `--replication-factor`,
-/// `--datacenter` and the config file to `init`. The test node is in
-/// `datacenter1`, and a session refuses a datacenter no node is in (#594),
-/// so that refusal shows that the test's datacenter reached the session
-/// `init` opens. The unit tests of the bootstrapper check the config section
-/// `init` writes.
+/// `--datacenter` and the config file to `init`. Its values must reach the
+/// replication factor and datacenter of the bootstrapper, which
+/// `create_catalog_db`, its check of an existing keyspace and the config
+/// section `init` writes read. The test reads the section. The test node is
+/// in `datacenter1`, and a session refuses a datacenter no node is in
+/// (#594), so another datacenter must stop `from_config` with that refusal.
 #[tokio::test]
 async fn init_takes_the_replication_from_the_flags_and_the_config_file() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
     use extenddb_storage_cassandra::CassandraBootstrapper;
 
     if helpers::skip_without_cassandra() {
@@ -1432,68 +1434,68 @@ async fn init_takes_the_replication_from_the_flags_and_the_config_file() {
     let user = config.username.clone().unwrap_or_default();
     let password = config.password.clone().unwrap_or_default();
     let dir = tempfile::tempdir().expect("a temporary directory");
+    let (prefix, _drops) = new_prefix("rfinit");
 
-    // The flags, with no config file: `init`.
-    let (prefix, _drops) = new_prefix("rfflags");
-    let args: Vec<String> = [
-        "--cassandra-contact-points",
-        contact_point.as_str(),
-        "--cassandra-user",
-        user.as_str(),
-        "--cassandra-pass",
-        password.as_str(),
-        "--keyspace-prefix",
-        prefix.as_str(),
-        "--replication-factor",
-        "3",
-        "--datacenter",
-        "dc-x",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    let missing = dir.path().join("no-such-file.toml");
-    let from_flags =
-        CassandraBootstrapper::from_config(missing.to_str().expect("utf-8"), &args).await;
-
-    // The config file: `init --overwrite`.
-    let (file_prefix, _file_drops) = new_prefix("rffile");
-    let path = dir.path().join("extenddb.toml");
-    std::fs::write(
-        &path,
-        format!(
-            "[storage.cassandra]\n\
-             contact_points = [\"{contact_point}\"]\n\
-             keyspace_prefix = \"{file_prefix}\"\n\
-             replication_factor = 2\n\
-             datacenter = \"dc-y\"\n"
-        ),
-    )
-    .expect("write the config file");
-    let args: Vec<String> = [
-        "--cassandra-user",
-        user.as_str(),
-        "--cassandra-pass",
-        password.as_str(),
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    let from_file = CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args).await;
-
-    for (what, from_config, datacenter) in [
-        ("the flags", from_flags, "dc-x"),
-        ("the file", from_file, "dc-y"),
+    // `init` takes the flags, with no config file, and `init --overwrite`
+    // takes the config file.
+    for (what, in_file, replication_factor, datacenter) in [
+        ("the flags", false, 3, "datacenter1"),
+        ("the flags", false, 3, "dc-x"),
+        ("the file", true, 2, "datacenter1"),
+        ("the file", true, 2, "dc-y"),
     ] {
-        let Err(err) = from_config else {
-            panic!("{what}: init connected with datacenter {datacenter}, which the node lacks");
+        let rf = replication_factor.to_string();
+        let mut args = vec!["--cassandra-user", &user, "--cassandra-pass", &password];
+        let path = if in_file {
+            let path = dir.path().join("extenddb.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[storage.cassandra]\n\
+                     contact_points = [\"{contact_point}\"]\n\
+                     keyspace_prefix = \"{prefix}\"\n\
+                     replication_factor = {replication_factor}\n\
+                     datacenter = \"{datacenter}\"\n"
+                ),
+            )
+            .expect("write the config file");
+            path
+        } else {
+            args.extend([
+                "--cassandra-contact-points",
+                &contact_point,
+                "--keyspace-prefix",
+                &prefix,
+                "--replication-factor",
+                &rf,
+                "--datacenter",
+                datacenter,
+            ]);
+            dir.path().join("no-such-file.toml")
         };
-        let err = err.to_string();
-        assert!(
-            err.contains(&format!("datacenter = \"{datacenter}\""))
-                && err.contains("this cluster's datacenters are datacenter1"),
-            "{what}: {err}"
-        );
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        match CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args).await {
+            Ok(bootstrapper) if datacenter == "datacenter1" => {
+                let section = bootstrapper.generate_backend_config_section();
+                assert!(
+                    section.contains(&format!("replication_factor = {replication_factor} "))
+                        && section.contains(&format!("datacenter = \"{datacenter}\"")),
+                    "{what}: {section}"
+                );
+            }
+            Ok(_) => {
+                panic!("{what}: init connected with datacenter {datacenter}, which the node lacks")
+            }
+            Err(err) => {
+                let err = err.to_string();
+                assert!(
+                    datacenter != "datacenter1"
+                        && err.contains(&format!("datacenter = \"{datacenter}\""))
+                        && err.contains("this cluster's datacenters are datacenter1"),
+                    "{what}, datacenter {datacenter}: {err}"
+                );
+            }
+        }
     }
 }
 
