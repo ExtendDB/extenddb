@@ -16,7 +16,7 @@
 //! report down, and that does not answer the version read within the
 //! request timeout, is still in the topology the next statement is routed
 //! over, so its schema is unknown and the wait goes on; when the agreement
-//! timeout passes the error names it. cdrs-tokio 9.0.2 has no agreement wait
+//! timeout passes the error names it. cdrs-tokio 9.1.0 has no agreement wait
 //! of its own.
 
 use std::time::{Duration, Instant};

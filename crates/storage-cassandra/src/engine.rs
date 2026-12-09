@@ -119,9 +119,10 @@ const TTL_RELEASE_MAX_IN_FLIGHT: usize = 1_024;
 // cdrs-tokio's default policy doubles a 1s base up to 60s, and each outage
 // starts a new schedule, so it reaches 60s after about a minute of failed
 // attempts. We cap it at 5s: the waits are about 2s, about 4s, then 4.25 to
-// 5s, then a fixed 5s with no retry limit. The pool and the control
-// connection both use this policy. Declared as constants so they are easy to
-// surface as config later if needed.
+// 5s for each later attempt, with no retry limit (cdrs-tokio 9.1.0 jitters
+// the capped delay too). The pool and the control connection both use this
+// policy. Declared as constants so they are easy to surface as config later
+// if needed.
 const RECONNECT_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 /// Attempts after which the exponential delay has saturated at

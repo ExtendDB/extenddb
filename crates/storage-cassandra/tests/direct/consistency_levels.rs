@@ -34,10 +34,10 @@
 //!   any level. These tests show only that the two kinds do not wait for
 //!   those replicas.
 //!
-//! The tests use their own session with `FallthroughRetryPolicy`. The
-//! driver's default policy sends a statement that gets an Unavailable error
-//! to the next node. When no node is left, the driver returns "No nodes
-//! available in query plan!", not the Unavailable error.
+//! The tests use their own session with `FallthroughRetryPolicy`, so a
+//! statement that gets an Unavailable error is not sent again. The
+//! driver's default policy sends it to the next node, and when no node is
+//! left, cdrs-tokio 9.1.0 returns the last node's error.
 
 #[cfg(test)]
 mod tests {
