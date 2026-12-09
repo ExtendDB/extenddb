@@ -314,36 +314,52 @@ pub fn validate_unused_attributes(
         collect_action_refs(action, &mut used_names, &mut used_values);
     }
 
-    for key in names.keys() {
-        if !used_names.contains(key.strip_prefix('#').unwrap_or(key)) {
-            let display_key = if key.starts_with('#') {
+    // The service lists every unused key in one set (`keys: {:x, :y, :z}`).
+    // Its order is a hash artifact no client can depend on; the keys are
+    // sorted here so the message is the same on every backend and process.
+    let mut unused_names: Vec<String> = names
+        .keys()
+        .filter(|key| !used_names.contains(key.strip_prefix('#').unwrap_or(key)))
+        .map(|key| {
+            if key.starts_with('#') {
                 key.clone()
             } else {
                 format!("#{key}")
-            };
-            return Err(DynamoDbError::ValidationException(format!(
-                "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{display_key}}}"
-            )));
-        }
+            }
+        })
+        .collect();
+    if !unused_names.is_empty() {
+        unused_names.sort();
+        return Err(DynamoDbError::ValidationException(format!(
+            "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{}}}",
+            unused_names.join(", ")
+        )));
     }
-    for key in values.keys() {
-        if !used_values.contains(key.strip_prefix(':').unwrap_or(key)) {
-            let display_key = if key.starts_with(':') {
+    let mut unused_values: Vec<String> = values
+        .keys()
+        .filter(|key| !used_values.contains(key.strip_prefix(':').unwrap_or(key)))
+        .map(|key| {
+            if key.starts_with(':') {
                 key.clone()
             } else {
                 format!(":{key}")
-            };
-            return Err(DynamoDbError::ValidationException(format!(
-                "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{display_key}}}"
-            )));
-        }
+            }
+        })
+        .collect();
+    if !unused_values.is_empty() {
+        unused_values.sort();
+        return Err(DynamoDbError::ValidationException(format!(
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{}}}",
+            unused_values.join(", ")
+        )));
     }
     Ok(())
 }
 
 /// Refuse an `UpdateExpression` whose document paths overlap or conflict, as
-/// `DynamoDB` does before it reads the item (measured 2026-11-25, us-east-1, on
-/// `UpdateItem` and `TransactWriteItems`).
+/// `DynamoDB` does ahead of the table lookup and the key checks (measured
+/// 2026-11-25 and 2026-12-09, us-east-1, on `UpdateItem` and
+/// `TransactWriteItems`).
 ///
 /// Two paths, compared after `#name` resolution, meet when they share every
 /// step until one ends (they overlap) or until a step where one names a map
@@ -356,7 +372,7 @@ pub fn validate_unused_attributes(
 /// Returns `DynamoDbError::ValidationException` with the `Invalid
 /// UpdateExpression:` prefix for two paths that meet. Returns the errors of
 /// `resolve_paths` unchanged, without that prefix: an undefined `#name`, and a
-/// path that starts with an index. [`validate_update_refs`] refuses an undefined
+/// path that starts with an index. The semantic pass refuses an undefined
 /// `#name` ahead of this check.
 pub fn validate_update_paths(
     actions: &[super::ast::UpdateAction],
@@ -387,141 +403,42 @@ pub fn validate_update_paths(
     Ok(())
 }
 
-/// A `#name` or `:value` reference, without its sigil.
-enum Ref<'a> {
-    Name(&'a str),
-    Value(&'a str),
-}
-
-/// The references of `expr` in expression order, left to right.
-fn refs_in_order<'a>(expr: &'a super::ast::Expr, out: &mut Vec<Ref<'a>>) {
-    use super::ast::Expr;
-    match expr {
-        Expr::Path(elements) => path_refs_in_order(elements, out),
-        Expr::Placeholder(name) => out.push(Ref::Value(name)),
-        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
-            refs_in_order(left, out);
-            refs_in_order(right, out);
-        }
-        Expr::And(l, r) | Expr::Or(l, r) => {
-            refs_in_order(l, out);
-            refs_in_order(r, out);
-        }
-        Expr::Not(inner) => refs_in_order(inner, out),
-        Expr::Function { args, .. } => {
-            for arg in args {
-                refs_in_order(arg, out);
-            }
-        }
-        Expr::Between { operand, low, high } => {
-            refs_in_order(operand, out);
-            refs_in_order(low, out);
-            refs_in_order(high, out);
-        }
-        Expr::In { operand, list } => {
-            refs_in_order(operand, out);
-            for item in list {
-                refs_in_order(item, out);
-            }
-        }
-    }
-}
-
-fn path_refs_in_order<'a>(elements: &'a [PathElement], out: &mut Vec<Ref<'a>>) {
-    for el in elements {
-        if let PathElement::Attribute(name) = el
-            && let Some(name) = name.strip_prefix('#')
-        {
-            out.push(Ref::Name(name));
-        }
-    }
-}
-
-/// The references of `action` in the order the service reads them: the path,
-/// then the value.
-fn action_refs_in_order<'a>(action: &'a super::ast::UpdateAction, out: &mut Vec<Ref<'a>>) {
-    use super::ast::UpdateAction;
-    match action {
-        UpdateAction::Set { path, value }
-        | UpdateAction::Add { path, value }
-        | UpdateAction::Delete { path, value } => {
-            path_refs_in_order(path, out);
-            refs_in_order(value, out);
-        }
-        UpdateAction::Remove { path } => path_refs_in_order(path, out),
-    }
-}
-
-/// Refuse the first `#name` or `:value` that the request does not define, as
-/// `DynamoDB` does ahead of the update path check (measured 2026-12-01,
-/// us-east-1, on `UpdateItem` and `TransactWriteItems`). The service reads
-/// the `ConditionExpression` first, then each update action in order, its
-/// path and then its value, and reports the first undefined reference in that
-/// order, names and values alike. The handlers check the `#name`s of the
-/// update paths earlier, so a name there is refused before this runs, except a
-/// name after the first step of a path on `TransactWriteItems`.
-///
-/// # Errors
-///
-/// Returns `DynamoDbError::ValidationException` with the `Invalid
-/// ConditionExpression:` or `Invalid UpdateExpression:` prefix.
-pub fn validate_update_refs(
-    condition: Option<&super::ast::Expr>,
-    actions: &[super::ast::UpdateAction],
-    maps: &ExpressionMaps,
-) -> Result<(), DynamoDbError> {
-    let mut refs = Vec::new();
-    if let Some(condition) = condition {
-        refs_in_order(condition, &mut refs);
-    }
-    first_undefined(&refs, maps, "ConditionExpression")?;
-    refs.clear();
-    for action in actions {
-        action_refs_in_order(action, &mut refs);
-    }
-    first_undefined(&refs, maps, "UpdateExpression")
-}
-
-fn first_undefined(
-    refs: &[Ref<'_>],
-    maps: &ExpressionMaps,
-    kind: &str,
-) -> Result<(), DynamoDbError> {
-    for r in refs {
-        match r {
-            Ref::Name(name) => {
-                maps.resolve_name(name).map_err(|e| {
-                    DynamoDbError::ValidationException(format!("Invalid {kind}: {}", e.message()))
-                })?;
-            }
-            Ref::Value(value) => {
-                maps.resolve_value_for(value, kind)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn collect_expr_refs(
     expr: &super::ast::Expr,
     names: &mut std::collections::HashSet<String>,
     values: &mut std::collections::HashSet<String>,
 ) {
-    let mut refs = Vec::new();
-    refs_in_order(expr, &mut refs);
-    insert_refs(refs, names, values);
-}
-
-fn insert_refs(
-    refs: Vec<Ref<'_>>,
-    names: &mut std::collections::HashSet<String>,
-    values: &mut std::collections::HashSet<String>,
-) {
-    for r in refs {
-        match r {
-            Ref::Name(name) => names.insert(name.to_owned()),
-            Ref::Value(value) => values.insert(value.to_owned()),
-        };
+    use super::ast::Expr;
+    match expr {
+        Expr::Path(elements) => collect_path_refs(elements, names),
+        Expr::Placeholder(name) => {
+            values.insert(name.clone());
+        }
+        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            collect_expr_refs(left, names, values);
+            collect_expr_refs(right, names, values);
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            collect_expr_refs(l, names, values);
+            collect_expr_refs(r, names, values);
+        }
+        Expr::Not(inner) => collect_expr_refs(inner, names, values),
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_expr_refs(arg, names, values);
+            }
+        }
+        Expr::Between { operand, low, high } => {
+            collect_expr_refs(operand, names, values);
+            collect_expr_refs(low, names, values);
+            collect_expr_refs(high, names, values);
+        }
+        Expr::In { operand, list } => {
+            collect_expr_refs(operand, names, values);
+            for item in list {
+                collect_expr_refs(item, names, values);
+            }
+        }
     }
 }
 
@@ -533,12 +450,36 @@ fn insert_refs(
 /// against the `ExpressionMaps` yields the set of attribute values that will
 /// be stored, so their nesting depth must be validated.
 pub fn collect_value_placeholders(expr: &super::ast::Expr, out: &mut Vec<String>) {
-    let mut refs = Vec::new();
-    refs_in_order(expr, &mut refs);
-    out.extend(refs.into_iter().filter_map(|r| match r {
-        Ref::Value(value) => Some(value.to_owned()),
-        Ref::Name(_) => None,
-    }));
+    use super::ast::Expr;
+    match expr {
+        Expr::Placeholder(name) => out.push(name.clone()),
+        Expr::Path(_) => {}
+        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            collect_value_placeholders(left, out);
+            collect_value_placeholders(right, out);
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            collect_value_placeholders(l, out);
+            collect_value_placeholders(r, out);
+        }
+        Expr::Not(inner) => collect_value_placeholders(inner, out),
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_value_placeholders(a, out);
+            }
+        }
+        Expr::Between { operand, low, high } => {
+            collect_value_placeholders(operand, out);
+            collect_value_placeholders(low, out);
+            collect_value_placeholders(high, out);
+        }
+        Expr::In { operand, list } => {
+            collect_value_placeholders(operand, out);
+            for i in list {
+                collect_value_placeholders(i, out);
+            }
+        }
+    }
 }
 
 fn collect_action_refs(
@@ -546,18 +487,26 @@ fn collect_action_refs(
     names: &mut std::collections::HashSet<String>,
     values: &mut std::collections::HashSet<String>,
 ) {
-    let mut refs = Vec::new();
-    action_refs_in_order(action, &mut refs);
-    insert_refs(refs, names, values);
+    use super::ast::UpdateAction;
+    match action {
+        UpdateAction::Set { path, value }
+        | UpdateAction::Add { path, value }
+        | UpdateAction::Delete { path, value } => {
+            collect_path_refs(path, names);
+            collect_expr_refs(value, names, values);
+        }
+        UpdateAction::Remove { path } => collect_path_refs(path, names),
+    }
 }
 
 fn collect_path_refs(elements: &[PathElement], names: &mut std::collections::HashSet<String>) {
-    let mut refs = Vec::new();
-    path_refs_in_order(elements, &mut refs);
-    names.extend(refs.into_iter().filter_map(|r| match r {
-        Ref::Name(name) => Some(name.to_owned()),
-        Ref::Value(_) => None,
-    }));
+    for el in elements {
+        if let PathElement::Attribute(name) = el
+            && let Some(ref_name) = name.strip_prefix('#')
+        {
+            names.insert(ref_name.to_owned());
+        }
+    }
 }
 
 /// Collect `#name` and `:value` references from a `KeyCondition`.
@@ -644,7 +593,7 @@ pub fn validate_begins_with_operands(
 
 /// Return the DynamoDB type code for an AttributeValue (S, N, B, BOOL, NULL,
 /// L, M, SS, NS, BS). Used in operand-type validation messages.
-pub(crate) fn attribute_type_code(val: &AttributeValue) -> &'static str {
+pub fn attribute_type_code(val: &AttributeValue) -> &'static str {
     match val {
         AttributeValue::S(_) => "S",
         AttributeValue::N(_) => "N",
@@ -1131,9 +1080,10 @@ mod tests {
         }
     }
 
-    /// The first undefined reference DynamoDB names (us-east-1, 2026-12-01,
-    /// each request sent twice): the condition first, then each action's path
-    /// and value in order, names and values alike.
+    /// The first undefined reference DynamoDB names (us-east-1, 2026-12-01 and
+    /// 2026-12-09, each request sent twice, on `UpdateItem` and
+    /// `TransactWriteItems`): the condition first, then each action's path and
+    /// value in order, names and values alike.
     #[test]
     fn update_refs_name_the_first_undefined_reference() {
         let names: HashMap<String, String> = [("a".to_owned(), "a".to_owned())].into();
@@ -1168,14 +1118,63 @@ mod tests {
             ("SET #u = #z", None, name(upd, "u")),
             ("SET x = :q + #z", None, value(upd, "q")),
         ] {
-            let actions = crate::expression::parse_update(&tokenize(update).unwrap()).unwrap();
+            let tokens = tokenize(update).unwrap();
+            let parsed = crate::expression::update_parser::parse_update_sections(
+                &tokens,
+                Some(update),
+                crate::limits::LimitsConfig::default().max_expression_depth,
+            )
+            .unwrap();
             let condition = condition.map(|c| parse_condition(&tokenize(c).unwrap()).unwrap());
-            match validate_update_refs(condition.as_ref(), &actions, &maps) {
+            let checked = condition
+                .as_ref()
+                .map_or(Ok(()), |c| {
+                    crate::expression::validate_condition_semantics(
+                        c,
+                        &maps,
+                        crate::expression::ExpressionKind::Condition,
+                    )
+                })
+                .and_then(|()| crate::expression::validate_update_semantics(&parsed, &maps));
+            match checked {
                 Err(DynamoDbError::ValidationException(m)) => {
                     assert_eq!(m, expected, "{update} / {condition:?}");
                 }
                 other => panic!("{update}: expected a refusal, got {other:?}"),
             }
+        }
+    }
+    // The service lists every unused key in one set, in an order that is a hash
+    // artifact. ExtendDB sorts the keys so the message is the same on every
+    // backend and process; this is ExtendDB's own choice, not a measurement.
+    // Each round builds fresh maps, which iterate in a fresh random order, so a
+    // missing sort cannot pass by luck.
+    #[test]
+    fn unused_keys_are_listed_sorted() {
+        let none = std::collections::HashSet::new();
+        let unused = |names: &HashMap<String, String>, values: &HashMap<String, AttributeValue>| {
+            match validate_unused_attributes(names, values, &[], &[], &none, &none) {
+                Err(DynamoDbError::ValidationException(msg)) => msg,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        for _ in 0..20 {
+            let names: HashMap<String, String> = ["#z", "#a", "#m"]
+                .iter()
+                .map(|k| ((*k).to_owned(), "x".to_owned()))
+                .collect();
+            let values: HashMap<String, AttributeValue> = [":z", ":a", ":m"]
+                .iter()
+                .map(|k| ((*k).to_owned(), AttributeValue::N("1".to_owned())))
+                .collect();
+            assert_eq!(
+                unused(&HashMap::new(), &values),
+                "Value provided in ExpressionAttributeValues unused in expressions: keys: {:a, :m, :z}"
+            );
+            assert_eq!(
+                unused(&names, &HashMap::new()),
+                "Value provided in ExpressionAttributeNames unused in expressions: keys: {#a, #m, #z}"
+            );
         }
     }
 }

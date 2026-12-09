@@ -13,7 +13,7 @@ use extenddb_core::expression::{self, ExpressionMaps};
 use extenddb_core::types::{CancellationReason, Item, ReturnValuesOnConditionCheckFailure};
 use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{IdempotencyKey, TransactGetOp, TransactWriteOp};
+use extenddb_storage::{IdempotencyKey, TransactGetOp, TransactWriteImages, TransactWriteOp};
 
 use super::index::{IndexMeta, enqueue_async_indexes, fetch_indexes_for_table, sync_indexes};
 use super::tx_helpers::{
@@ -67,7 +67,7 @@ impl SqliteEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<TransactWriteImages, StorageError> {
         // Read the propagation delay BEFORE taking the write lock. It is a
         // runtime setting, not an invariant of this write, so it does not need
         // to be read under the lock, and the lock serialises every write in the
@@ -235,7 +235,7 @@ impl SqliteEngine {
         if needs_notify {
             self.gsi_notify.notify_waiters();
         }
-        Ok(())
+        Ok(op_items)
     }
 
     pub(crate) async fn cleanup_expired_idempotency_tokens_impl(
