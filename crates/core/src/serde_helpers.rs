@@ -89,9 +89,7 @@ enum MapKind {
 /// `ExpressionAttributeNames`. Both are visited in the order a Java `HashMap`
 /// of the map yields them (see [`crate::map_order::hash_map_order`]). The
 /// service checks the values of `ExpressionAttributeValues` in that order.
-/// For the keys and the names the order is `ExtendDB`'s choice: for two
-/// malformed keys of `ExpressionAttributeValues` and for two empty names,
-/// the service named either member from one send to the next.
+/// For the keys and the names the order is `ExtendDB`'s choice.
 fn deserialize_placeholder_map<'de, D, T>(
     deserializer: D,
     prefix: char,
