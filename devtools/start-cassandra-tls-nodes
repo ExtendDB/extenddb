@@ -41,7 +41,12 @@ ENCRYPTION = """client_encryption_options:
 
 
 def run(*args, **kwargs):
-    return subprocess.run(args, check=True, capture_output=True, text=True, **kwargs).stdout
+    try:
+        return subprocess.run(args, check=True, capture_output=True, text=True, **kwargs).stdout
+    except subprocess.CalledProcessError as e:
+        # Standard output is the job's $GITHUB_ENV, so the error goes to stderr.
+        sys.stderr.write(e.stderr or "")
+        raise
 
 
 def make_certificates(directory):
@@ -96,11 +101,13 @@ def configure(name, directory, require):
     run("docker", "cp", f"{name}:/etc/cassandra/cassandra.yaml", yaml)
     text = open(yaml).read()
     text = re.sub(r"(?m)^authenticator: .*$", "authenticator: PasswordAuthenticator", text)
-    text, count = re.subn(r"(?ms)^client_encryption_options:\n(?:(?:  .*|#.*|)\n)*",
+    text, count = re.subn(r"(?m)^client_encryption_options:\n(?:(?:  .*|#.*|)\n)*",
                           ENCRYPTION.format(require=require), text, count=1)
     if count != 1:
         sys.exit(f"{name}: no client_encryption_options block in cassandra.yaml")
     open(yaml, "w").write(text)
+    # The node runs as the cassandra user, and the file holds no key.
+    os.chmod(yaml, 0o644)
     run("docker", "cp", yaml, f"{name}:/etc/cassandra/cassandra.yaml")
     run("docker", "exec", name, "mkdir", "-p", "/etc/cassandra/certs")
     for file in ("node.pem", "ca.pem"):
@@ -109,12 +116,14 @@ def configure(name, directory, require):
 
 
 def main():
+    # The keys are owner-only from the moment openssl writes them.
+    os.umask(0o077)
     if len(sys.argv) != 4:
         sys.exit(__doc__)
     directory, prefix, port = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.argv[3])
     make_certificates(directory)
     nodes = [(f"{prefix}-tls", port, "false"), (f"{prefix}-mtls", port + 1, "true")]
-    started = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for name, node_port, _ in nodes:
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
         run("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{node_port}:9042",
@@ -124,7 +133,7 @@ def main():
         wait_ready(name, started)
     for name, _, require in nodes:
         configure(name, directory, require)
-    restarted = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    restarted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for name, _, _ in nodes:
         run("docker", "restart", name)
     for name, _, _ in nodes:
