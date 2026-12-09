@@ -205,10 +205,6 @@ async fn gsis_added_at_once_answer_every_item_while_active() {
                 break;
             }
         }
-        println!(
-            "{servers} server(s): every index ACTIVE {:?} after the UpdateTables began",
-            all_active_since.map(|since| since - started)
-        );
         shutdown.cancel();
         for worker in workers {
             worker.await.expect("the worker does not panic");
