@@ -38,6 +38,10 @@
 //! * a pause at the start of a legacy restore's copy, after its
 //!   registration, so a test can keep the registration in place while
 //!   concurrent restores of the same backup are answered;
+//! * a pause in a legacy restore's copy after it reads its first payload
+//!   bucket and before it writes any item, so a test can make the copy lose
+//!   its claim in that gap and see the check before each item stop the
+//!   writes;
 //! * a pause in `claim_restore_dead` between its read and its takeover
 //!   lightweight transaction, and the batch size of a store-backed
 //!   `bulk_load`;
@@ -47,9 +51,10 @@
 //! * a pause in a store-backed `bulk_load` between a batch's claim check and
 //!   its writes, so a test can let a successor write and delete in that gap
 //!   and see the stalled batch's timestamp lose to the successor's state;
-//! * a lead added to this host's clock reading for a store-backed
-//!   `bulk_load`'s write timestamp, so a test can restore as a host whose
-//!   clock leads the Cassandra nodes' and see the later writes kept;
+//! * a lead added to this host's clock reading for a restore's write
+//!   timestamp (a legacy restore copy's and each store-backed `bulk_load`
+//!   batch's), so a test can restore as a host whose clock leads the
+//!   Cassandra nodes' and see the later writes kept;
 //! * a fault on the lightweight transaction of `insert_backup_row`, and an
 //!   error on the logged batch that writes its index entries, so a test can
 //!   see the serial re-read settle a lost answer and an insert complete the
@@ -173,6 +178,7 @@ mod armed {
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_restore_copy: HashMap<String, Arc<Pause>>,
+        pub(super) after_legacy_bucket_read: HashMap<String, Arc<Pause>>,
         pub(super) convert_refusals: HashMap<String, usize>,
         pub(super) legacy_keys_page: Option<i32>,
         pub(super) update_item_lost_writes: HashMap<String, usize>,
@@ -404,9 +410,10 @@ pub(crate) async fn after_restore_claim_check(table_id: &str) {
     let _ = table_id;
 }
 
-/// Make the store-backed `bulk_load` of jobs of `account_id` read this host's
-/// clock `lead` ahead when it takes each batch's write timestamp, as a host
-/// whose clock leads the Cassandra nodes' reads it.
+/// Make the restores of jobs of `account_id` (a legacy restore copy and each
+/// store-backed `bulk_load` batch) read this host's clock `lead` ahead when
+/// they take their write timestamp, as a host whose clock leads the
+/// Cassandra nodes' reads it.
 #[cfg(feature = "test-hooks")]
 pub fn set_restore_clock_lead(account_id: &str, lead: Duration) {
     armed::with_hooks(|hooks| {
@@ -414,8 +421,8 @@ pub fn set_restore_clock_lead(account_id: &str, lead: Duration) {
     });
 }
 
-/// The lead in microseconds a test set for the store-backed `bulk_load` of
-/// jobs of `account_id` with [`set_restore_clock_lead`]; 0 otherwise.
+/// The lead in microseconds a test set for the restores of jobs of
+/// `account_id` with [`set_restore_clock_lead`]; 0 otherwise.
 pub(crate) fn restore_clock_lead_micros(account_id: &str) -> i64 {
     #[cfg(feature = "test-hooks")]
     if let Some(lead) = armed::with_hooks(|hooks| hooks.restore_clock_lead.get(account_id).copied())
@@ -607,6 +614,35 @@ pub(crate) async fn before_legacy_restore_copy(backup_arn: &str) {
         pause.hold().await;
     }
     let _ = backup_arn;
+}
+
+/// Arm a pause in the next legacy restore copy of `backup_arn`, after it has
+/// checked its claim and read its first payload bucket and before it writes
+/// any item, so a test can make the copy lose its claim in that gap. Taken
+/// once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_legacy_restore_bucket_read(backup_arn: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_legacy_bucket_read
+            .insert(backup_arn.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here, after the read of payload bucket 0, if a test armed
+/// [`pause_after_legacy_restore_bucket_read`] for `backup_arn`. The buckets
+/// read ahead of it do not hold: the copy writes bucket 0's items first.
+pub(crate) async fn after_legacy_restore_bucket_read(backup_arn: &str, bucket: i64) {
+    #[cfg(feature = "test-hooks")]
+    if bucket == 0
+        && let Some(pause) =
+            armed::with_hooks(|hooks| hooks.after_legacy_bucket_read.remove(backup_arn))
+    {
+        pause.hold().await;
+    }
+    let _ = (backup_arn, bucket);
 }
 
 /// The fault the next conversion lightweight transaction of `backup_arn`
