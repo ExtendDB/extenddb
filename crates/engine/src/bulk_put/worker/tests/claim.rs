@@ -4,7 +4,7 @@
 //! Tests for the claim loop: the concurrency and per-account bounds, the
 //! self-process re-claim exclusion, slot release on error, the distinct
 //! owner id, the claim liveness and error metrics, and the abort of a run
-//! still running at the drain deadline.
+//! still running when the loop stops.
 
 use std::sync::atomic::AtomicBool;
 
@@ -484,53 +484,73 @@ impl Drop for DropFlag {
     }
 }
 
-/// A run that never returns and never reads the token is aborted at the
-/// drain deadline: the claim loop returns within `RUN_DRAIN` and a margin,
-/// and the run's future has been dropped by the time it does.
+/// A run that never returns and never reads the token is aborted when the
+/// loop stops. On the token, the claim loop returns within `RUN_DRAIN` and a
+/// margin, and the run's future has been dropped by the time it does. When
+/// the server's worker stop aborts the loop task itself, as it does to a
+/// worker still running after its drain, the run is aborted with the loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_run_still_running_at_the_drain_deadline_is_aborted() {
-    let storage = engine().await;
-    let table_id = create_table(&storage, ACCOUNT_A, "orders").await;
-    start_op(&storage, ACCOUNT_A, "orders", &table_id, 1000, Vec::new()).await;
-    let started = Arc::new(AtomicBool::new(false));
-    let dropped = Arc::new(AtomicBool::new(false));
-    let run_started = Arc::clone(&started);
-    let run_dropped = Arc::clone(&dropped);
-    let token = CancellationToken::new();
-    let store: Arc<dyn BulkOperationStore> = storage.clone();
-    let handle = tokio::spawn(claim_loop(
-        store,
-        1,
-        1,
-        Duration::from_secs(60),
-        Duration::from_millis(25),
-        "worker-test".to_owned(),
-        Arc::new(MetricsCollector::new()),
-        token.clone(),
-        move |_record: BulkOperationRecord, _owner: String| {
-            let started = Arc::clone(&run_started);
-            let flag = DropFlag(Arc::clone(&run_dropped));
-            Box::pin(async move {
-                let _flag = flag;
-                started.store(true, Ordering::SeqCst);
-                std::future::pending::<()>().await;
-                Ok(())
-            }) as BoxFuture<'static, Result<(), RunnerError>>
-        },
-    ));
-    let running = wait_until(Duration::from_secs(2), || {
-        let started = Arc::clone(&started);
-        async move { started.load(Ordering::SeqCst) }
-    })
-    .await;
-    assert!(running, "the run must start");
-    token.cancel();
-    tokio::time::timeout(RUN_DRAIN + Duration::from_secs(2), handle)
-        .await
-        .expect("the loop returns within the drain and a margin")
-        .expect("loop panicked");
-    assert!(
-        dropped.load(Ordering::SeqCst),
-        "the held run's future must be dropped before the loop returns"
-    );
+async fn a_run_still_running_when_the_loop_stops_is_aborted() {
+    for abort_loop in [false, true] {
+        let storage = engine().await;
+        let table_id = create_table(&storage, ACCOUNT_A, "orders").await;
+        start_op(&storage, ACCOUNT_A, "orders", &table_id, 1000, Vec::new()).await;
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let run_started = Arc::clone(&started);
+        let run_dropped = Arc::clone(&dropped);
+        let token = CancellationToken::new();
+        let store: Arc<dyn BulkOperationStore> = storage.clone();
+        let handle = tokio::spawn(claim_loop(
+            store,
+            1,
+            1,
+            Duration::from_secs(60),
+            Duration::from_millis(25),
+            "worker-test".to_owned(),
+            Arc::new(MetricsCollector::new()),
+            token.clone(),
+            move |_record: BulkOperationRecord, _owner: String| {
+                let started = Arc::clone(&run_started);
+                let flag = DropFlag(Arc::clone(&run_dropped));
+                Box::pin(async move {
+                    let _flag = flag;
+                    started.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), RunnerError>>
+            },
+        ));
+        let running = wait_until(Duration::from_secs(2), || {
+            let started = Arc::clone(&started);
+            async move { started.load(Ordering::SeqCst) }
+        })
+        .await;
+        assert!(running, "the run must start (abort_loop {abort_loop})");
+        if abort_loop {
+            handle.abort();
+            let _ = handle.await;
+            // The aborted loop drops its runs' set, which aborts the run; the
+            // runtime drops the run's future at its next poll.
+            let gone = wait_until(Duration::from_secs(2), || {
+                let dropped = Arc::clone(&dropped);
+                async move { dropped.load(Ordering::SeqCst) }
+            })
+            .await;
+            assert!(
+                gone,
+                "the held run's future must be dropped with the aborted loop"
+            );
+        } else {
+            token.cancel();
+            tokio::time::timeout(RUN_DRAIN + Duration::from_secs(2), handle)
+                .await
+                .expect("the loop returns within the drain and a margin")
+                .expect("loop panicked");
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "the held run's future must be dropped before the loop returns"
+            );
+        }
+    }
 }

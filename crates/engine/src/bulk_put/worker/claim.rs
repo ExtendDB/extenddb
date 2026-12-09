@@ -87,9 +87,11 @@ pub(super) async fn claim_loop<F, Fut>(
     // The runs this loop spawned. At shutdown the loop waits for them: each
     // run sees the same token, checkpoints at its next row and releases its
     // lease, so the next process resumes it at once from where it stopped.
-    let mut runs: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // A `JoinSet` aborts its runs when it drops, so when the server's worker
+    // stop aborts this loop after its drain, the runs are aborted with it.
+    let mut runs = tokio::task::JoinSet::new();
     while tick(&token, interval).await {
-        runs.retain(|run| !run.is_finished());
+        while runs.try_join_next().is_some() {}
         let pass_start = Instant::now();
         let mut errored = false;
         loop {
@@ -160,7 +162,7 @@ pub(super) async fn claim_loop<F, Fut>(
                 operation: operation.clone(),
             };
             let fut = run_one(record, claim_owner);
-            runs.push(tokio::spawn(async move {
+            runs.spawn(async move {
                 let _slot = guard;
                 if let Err(error) = fut.await {
                     // The operation stays non-terminal; the next claim after
@@ -173,7 +175,7 @@ pub(super) async fn claim_loop<F, Fut>(
                         "bulk operation run failed"
                     );
                 }
-            }));
+            });
         }
         // One completed claim pass: record a worker success unless a claim
         // failed this pass (which recorded a worker error above). This is the
@@ -187,17 +189,11 @@ pub(super) async fn claim_loop<F, Fut>(
     // A run still running at the deadline is aborted, and the loop awaits it,
     // so no run outlives the loop. An aborted run keeps its lease until the
     // lease lapses, and a later claim resumes it from its last checkpoint.
-    let deadline = tokio::time::Instant::now() + RUN_DRAIN;
-    let mut aborted = Vec::new();
-    for mut run in runs {
-        if tokio::time::timeout_at(deadline, &mut run).await.is_err() {
-            run.abort();
-            aborted.push(run);
-        }
-    }
-    for run in aborted {
-        let _ = run.await;
-    }
+    let _ = tokio::time::timeout(RUN_DRAIN, async {
+        while runs.join_next().await.is_some() {}
+    })
+    .await;
+    runs.shutdown().await;
 }
 
 /// How long the claim loop waits at shutdown for its runs to checkpoint and
