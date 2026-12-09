@@ -9,6 +9,6 @@ The string is now shown as the PostgreSQL driver reads it: without its tabs, lin
 
 Any other string, the libpq `key=value` form (`host=... password=...`) included, is shown as `***`. The driver refuses most such strings.
 
-The driver's `ignoring unrecognized connect parameter` warning, which follows the `storage:` line, still prints the key and value of each query parameter the driver does not read, an `sslpassword` value among them.
+The driver's `ignoring unrecognized connect parameter` warning still prints the key and value of each query parameter the driver does not read, an `sslpassword` value among them.
 
 **Who is affected.** Operators who read the startup line or the log. No catalog migration or configuration change is required.
