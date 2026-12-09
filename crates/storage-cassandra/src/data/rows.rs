@@ -18,9 +18,7 @@
 //! many rows, down to one, and the later reads in the same call stay at that
 //! size. After a read of the call timed out, the scan also reads on past
 //! rows that hold items, until it has its LIMIT and one more item or a read
-//! is short. Each new call starts again at its full size, so a page that
-//! made one call per read with an item would wait out the timeout once per
-//! halving in each of those calls.
+//! is short.
 
 use cdrs_tokio::error::Error as CdrsError;
 use cdrs_tokio::frame::message_error::ErrorType;
