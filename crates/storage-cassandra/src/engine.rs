@@ -219,7 +219,9 @@ impl CassandraEngine {
                 let client_config = tls.client_config()?;
                 let fixed = tls.server_name()?;
                 let name_of = move |address: std::net::SocketAddr| {
-                    fixed.clone().unwrap_or_else(|| crate::tls::node_name(address))
+                    fixed
+                        .clone()
+                        .unwrap_or_else(|| crate::tls::node_name(address))
                 };
                 // The resolver names every node, so the driver never uses the
                 // name `new` takes.

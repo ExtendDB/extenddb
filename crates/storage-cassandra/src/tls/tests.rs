@@ -299,7 +299,10 @@ fn a_bad_section_is_refused_with_the_setting_named() {
 /// address the driver connects to it at, IPv4 or IPv6.
 #[test]
 fn each_node_is_checked_against_its_address_without_server_name() {
-    assert_eq!(CassandraTlsConfig::default().server_name().expect("valid"), None);
+    assert_eq!(
+        CassandraTlsConfig::default().server_name().expect("valid"),
+        None
+    );
     let named = CassandraTlsConfig {
         server_name: Some("cluster.internal".to_owned()),
         ..Default::default()
