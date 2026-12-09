@@ -38,6 +38,9 @@ impl CassandraEngine {
         if TransactionState::from_str(&entry.state) != Some(TransactionState::Preparing) {
             return Ok(Some(entry));
         }
+        if let Some(account_id) = self.account_of_keyspace(keyspace) {
+            crate::test_hooks::transact_token::before_ledger_claim(account_id).await;
+        }
         if self
             .transition_ledger_state(
                 keyspace,

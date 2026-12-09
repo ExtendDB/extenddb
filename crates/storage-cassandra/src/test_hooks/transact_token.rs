@@ -4,9 +4,10 @@
 //! Hooks of the `ClientRequestToken` path of `TransactWriteItems`, keyed by
 //! the account a test owns:
 //!
-//! * pauses at four points ([`TokenPoint`]), so a test can send the same
-//!   token while the first send holds it, or drop a send or a recovery pass
-//!   there, as a client disconnect or a crash does;
+//! * pauses at five points ([`TokenPoint`]), so a test can send the same
+//!   token while the first send holds it, move a send on while a recovery
+//!   pass holds, or drop a send or a recovery pass there, as a client
+//!   disconnect or a crash does;
 //! * a count of token marks that fail before they reach Cassandra, to
 //!   exercise a commit whose token mark fails;
 //! * the TTL of a row in flight, in place of `IN_FLIGHT_TTL_SECS`.
@@ -26,6 +27,9 @@ pub enum TokenPoint {
     /// In the recovery of a ledger entry, after its token row is resolved
     /// and before the entry is deleted.
     BeforeRecoveryLedgerDelete,
+    /// In the recovery of a ledger entry, after the first read found it
+    /// PREPARING and before the worker moves it to CANCELLING.
+    BeforeLedgerClaim,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -123,6 +127,12 @@ pub(crate) async fn before_stale_row_delete(account_id: &str) {
 /// Hold here if a test armed a pause before recovery deletes an entry.
 pub(crate) async fn before_recovery_ledger_delete(account_id: &str) {
     hold(TokenPoint::BeforeRecoveryLedgerDelete, account_id).await;
+}
+
+/// Hold here if a test armed a pause before recovery claims an entry it
+/// read as PREPARING.
+pub(crate) async fn before_ledger_claim(account_id: &str) {
+    hold(TokenPoint::BeforeLedgerClaim, account_id).await;
 }
 
 /// Whether a test asked for this token mark of `account_id` to fail; takes

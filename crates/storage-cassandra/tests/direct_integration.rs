@@ -116,6 +116,9 @@ mod transact_write_stream_size_sweep;
 #[path = "direct/transact_write_stream_tables.rs"]
 mod transact_write_stream_tables;
 #[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_token_claim.rs"]
+mod transact_write_token_claim;
+#[cfg(feature = "test-hooks")]
 #[path = "direct/transact_write_token_in_flight.rs"]
 mod transact_write_token_in_flight;
 #[cfg(feature = "test-hooks")]
