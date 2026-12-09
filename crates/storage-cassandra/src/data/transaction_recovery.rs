@@ -10,7 +10,8 @@ use extenddb_storage::error::StorageError;
 use uuid::Uuid;
 
 use crate::CassandraEngine;
-use crate::cassandra_util::{get_column, query_rows};
+use crate::cassandra_util::PolicySession as _;
+use crate::cassandra_util::{Stmt, get_column, query_rows};
 use crate::data::transaction_ledger::{LedgerEntry, LedgerOp, TransactionState};
 use extenddb_storage::TransactWriteOp;
 
@@ -57,9 +58,11 @@ impl CassandraEngine {
         )))
     }
 
-    /// The operations of `ops` whose table still exists. An operation on a
-    /// deleted table has nothing left to commit or roll back, so recovery
-    /// leaves it out and resolves the rest of the entry, and its token.
+    /// The operations of `ops` whose table still exists, for a commit. The
+    /// commit steps read the table's catalog row, so an operation on a table
+    /// whose key schema no longer reads back has nothing left to commit:
+    /// recovery leaves it out and resolves the rest of the entry, and its
+    /// token.
     pub(super) async fn ops_on_live_tables(
         &self,
         ops: Vec<LedgerOp>,
@@ -73,6 +76,46 @@ impl CassandraEngine {
                     "transaction recovery: table {} is gone; its operation is skipped",
                     op.table_id
                 );
+            }
+        }
+        Ok(live)
+    }
+
+    /// The operations of `ops` whose data table still exists in `keyspace`,
+    /// for a rollback. A rollback reads no catalog row: it clears the marker
+    /// of the operation on the data table, whatever the table's status, so
+    /// the key is writable again. Only an operation whose data table was
+    /// dropped has nothing left to roll back; recovery leaves it out and
+    /// resolves the rest of the entry, and its token.
+    pub(super) async fn ops_with_data_tables(
+        &self,
+        keyspace: &str,
+        ops: Vec<LedgerOp>,
+    ) -> Result<Vec<LedgerOp>, StorageError> {
+        let mut live = Vec::with_capacity(ops.len());
+        for op in ops {
+            let table = crate::data::ddl::data_table_name(&op.table_id);
+            let rows = self
+                .session
+                .run(
+                    Stmt::SystemRead,
+                    "SELECT table_name FROM system_schema.tables \
+                     WHERE keyspace_name = ? AND table_name = ?",
+                    cdrs_tokio::query_values!(keyspace, table.as_str()),
+                )
+                .await
+                .map_err(|e| StorageError::Internal(format!("ops_with_data_tables: {e}")))?
+                .response_body()
+                .map_err(|e| StorageError::Internal(format!("ops_with_data_tables: {e}")))?
+                .into_rows()
+                .unwrap_or_default();
+            if rows.is_empty() {
+                tracing::info!(
+                    "transaction recovery: data table of {} is gone; its rollback is skipped",
+                    op.table_id
+                );
+            } else {
+                live.push(op);
             }
         }
         Ok(live)

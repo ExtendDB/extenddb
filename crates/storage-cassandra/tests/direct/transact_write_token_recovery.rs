@@ -414,3 +414,81 @@ async fn a_send_whose_row_expired_in_prepare_does_not_commit() {
         Some("1")
     );
 }
+
+/// The worker rolls back a PREPARING entry with one operation on a key
+/// that holds its marker and one on a data table that was dropped (here a
+/// table id with no data table in the keyspace). The marker is cleared, the
+/// dropped table's operation is left out, and the entry is deleted.
+#[tokio::test]
+async fn recovery_rolls_back_an_entry_whose_data_table_is_gone() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use cdrs_tokio::types::IntoRustByName as _;
+    use extenddb_storage_cassandra::cassandra_util::{apply_lwt, query_rows};
+    use extenddb_storage_cassandra::data::transaction_ledger::TransactionState;
+
+    let engine = setup_engine().await;
+    let table = TestTable::new(&engine, "RollbackTableGone", false).await;
+    let keyspace = engine.account_keyspace(&table.key_info.account_id);
+    let data_table = crate::helpers::data_table(&engine, &table);
+    let txn_id = uuid::Uuid::new_v4();
+    assert!(
+        apply_lwt::<StorageError>(
+            &engine.session_arc(),
+            &format!(
+                "UPDATE {data_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
+                 WHERE pk = 'k' IF prepared_txn_id = null"
+            ),
+            cdrs_tokio::query_values!(txn_id, 1_i64),
+            "prepare by hand",
+        )
+        .await
+        .unwrap()
+    );
+    let op = |table_id: &str| {
+        serde_json::json!({
+            "op": "DELETE", "table_id": table_id, "pk": "k",
+            "sk_col": null, "sk_val": null, "item_data": null,
+        })
+    };
+    let gone = uuid::Uuid::new_v4().to_string();
+    let ops = serde_json::json!([op(&table.key_info.table_id), op(&gone)]).to_string();
+    engine
+        .write_ledger_entry(
+            &keyspace,
+            txn_id,
+            TransactionState::Preparing,
+            0,
+            None,
+            None,
+            &ops,
+        )
+        .await
+        .unwrap();
+
+    engine
+        .recover_transaction(&keyspace, txn_id)
+        .await
+        .expect("recovery of the entry whose data table is gone");
+    assert!(
+        engine
+            .read_ledger_entry(&keyspace, txn_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the entry stayed"
+    );
+    let rows = query_rows::<StorageError>(
+        &engine.session_arc(),
+        &format!("SELECT prepared_txn_id FROM {data_table} WHERE pk = 'k'"),
+        cdrs_tokio::query_values!(),
+        "marker",
+    )
+    .await
+    .unwrap();
+    let marker: Option<uuid::Uuid> = rows
+        .first()
+        .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten());
+    assert_eq!(marker, None, "the marker stayed");
+}

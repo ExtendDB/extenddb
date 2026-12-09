@@ -2329,12 +2329,13 @@ impl CassandraEngine {
             return Ok(()); // already cleaned up
         };
 
-        let ops = self.ops_on_live_tables(entry.parse_ops()?).await?;
+        let ops = entry.parse_ops()?;
         let state = TransactionState::from_str(&entry.state);
         let txn_timestamp = entry.started_at;
 
         match state {
             Some(TransactionState::Committing) => {
+                let ops = self.ops_on_live_tables(ops).await?;
                 let mut committed: Vec<Option<i64>> = Vec::with_capacity(ops.len());
                 for op in &ops {
                     match self
@@ -2406,6 +2407,7 @@ impl CassandraEngine {
             }
             // PREPARING or CANCELLING (or unknown) → rollback
             _ => {
+                let ops = self.ops_with_data_tables(keyspace, ops).await?;
                 for op in &ops {
                     if let Err(e) = self.recover_rollback_op(keyspace, op, txn_id).await {
                         tracing::error!("recover_transaction rollback op {txn_id}: {e}");
