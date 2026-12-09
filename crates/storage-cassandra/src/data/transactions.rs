@@ -2288,6 +2288,8 @@ impl CassandraEngine {
             return Ok(());
         }
 
+        crate::test_hooks::rollback_write_failure(&key_info.account_id, &pk_text)?;
+
         // Try DELETE first (for items created during PREPARE with created_to_prepare=true).
         // If that fails, fall back to clearing prepared_txn_id (for pre-existing items).
         let delete_result = if let Some((sk_name, sk_type)) = sk_info(&key_info.key_schema, &key_info.attribute_definitions) {
