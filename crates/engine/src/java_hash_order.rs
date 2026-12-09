@@ -36,7 +36,7 @@ pub(crate) fn print_order(members: &Map<String, Value>) -> Vec<(&String, &Value)
 }
 
 /// The bucket of `key` in a Java `HashMap` table of `buckets` buckets.
-fn bucket(key: &str, buckets: usize) -> usize {
+pub(crate) fn bucket(key: &str, buckets: usize) -> usize {
     // Java's `String.hashCode`: 31 times the hash plus each UTF-16 unit,
     // wrapping at 32 bits.
     let hash = key.encode_utf16().fold(0_u32, |hash, unit| {

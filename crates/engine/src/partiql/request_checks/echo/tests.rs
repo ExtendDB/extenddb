@@ -6,6 +6,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::java_hash_order::bucket;
 
 /// What `write` writes for `value` into a fresh echo.
 fn written(write: fn(&mut Echo, &Value), value: &Value) -> String {

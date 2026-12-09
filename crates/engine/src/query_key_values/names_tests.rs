@@ -343,8 +343,14 @@ fn the_empty_name_follows_the_order_of_the_service_map() {
         (r##"{"#d": null, "#b": null}"##.to_owned(), Some("#d")),
         (r##"{"#a": null, "#e": null}"##.to_owned(), None),
         (r##"{"#e": null, "#a": null}"##.to_owned(), None),
-        (seven(["#a", "#b", "#c", "#d", "#e", "#f", "#z"]), Some("#z")),
-        (seven(["#z", "#f", "#e", "#d", "#c", "#b", "#a"]), Some("#z")),
+        (
+            seven(["#a", "#b", "#c", "#d", "#e", "#f", "#z"]),
+            Some("#z"),
+        ),
+        (
+            seven(["#z", "#f", "#e", "#d", "#c", "#b", "#a"]),
+            Some("#z"),
+        ),
     ] {
         let parsed: Map<String, Value> = serde_json::from_str(&names).expect("names are JSON");
         let first = parsed.keys().next().expect("a name").clone();
