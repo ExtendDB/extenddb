@@ -251,14 +251,16 @@ async fn test_scan_past_emptied_partitions_with_many_deleted_rows() {
 /// A call in which a read timed out reads on past the items at the size
 /// that answered, until it has its Limit and one more item or a read is
 /// short. With the first read timed out by a test hook, a call with Limit
-/// 128 reads to the end and answers the 5 items with no key; with Limit 3
-/// it answers 3 items and the third one's key.
+/// 128 reads to the end at 64 rows a read, in 5 range reads, and answers
+/// the 5 items with no key. A call with Limit 3 reads 2 rows at a time,
+/// stops at its fourth item after 2 range reads, and answers 3 items and
+/// the third one's key.
 ///
 /// CI runs the test again on a node that times a range read out after 20 ms
 /// (`nodetool settimeout range 20`). There any read of a call can time out,
 /// so the answer of each call, and its range reads, depend on the node's
-/// speed; the test checks the hook cases and that a paged Scan answers each
-/// item once.
+/// speed; the test checks the answers of the hook cases, not their range
+/// reads, and that a paged Scan answers each item once.
 #[tokio::test]
 async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     if crate::helpers::skip_without_cassandra() {
@@ -277,24 +279,30 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
         .for_each_concurrent(8, |pk| emptied_partition(&engine, &table, pk, &deleted))
         .await;
 
+    let short_timeout = range_request_timeout_ms(&engine).await < 1_000;
     #[cfg(feature = "test-hooks")]
-    for (limit, n, key_of) in [(128, 5, None), (3, 3, Some(2))] {
+    for (limit, n, key_of, want_reads) in [(128, 5, None, 5), (3, 3, Some(2), 2)] {
         extenddb_storage_cassandra::test_hooks::time_out_reads(
             &crate::helpers::data_table(&engine, &table),
             1,
         );
+        let before = range_reads(&engine, &table).await;
         let (items, last_key) = engine
             .scan(&table.key_info, Some(limit), None, None, None, None)
             .await
             .expect("scan after a read timed out");
+        let reads = range_reads(&engine, &table).await - before;
         let want_key = key_of.map(|i: usize| key(&live[i], sort()));
         assert_eq!(
             (ids(&items), last_key),
             (live[..n].to_vec(), want_key),
             "limit {limit}"
         );
+        if !short_timeout {
+            assert_eq!(reads, want_reads, "range reads of the call, limit {limit}");
+        }
     }
-    if range_request_timeout_ms(&engine).await < 1_000 {
+    if short_timeout {
         for limit in [Some(128), Some(1000)] {
             let items = scan_all(&engine, &table, limit, None).await;
             assert_eq!(ids(&items), live, "limit {limit:?}");
