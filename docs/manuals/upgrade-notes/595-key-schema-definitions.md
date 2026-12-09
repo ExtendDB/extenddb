@@ -1,0 +1,12 @@
+### CreateTable and an UpdateTable index `Create` check the key schema against `AttributeDefinitions`
+
+**What changed** (#595, fixes #554 and #555). CreateTable and an UpdateTable GSI `Create` now answer `ValidationException` with DynamoDB's texts for these requests:
+
+- A name defined twice in `AttributeDefinitions` gets `Attribute Name is duplicated: <name>`. 1.1.0 accepted it, or answered another check.
+- A key schema with more keys than there are definitions gets `Invalid KeySchema: Some index key attribute have no definition`. 1.1.0 accepted it when the keys repeat a name, and answered another text otherwise.
+- An UpdateTable GSI `Create` whose HASH and RANGE elements name one attribute, in either order, gets `Both the Hash Key and the Range Key element in the KeySchema have the same name`. 1.1.0 did not refuse it in validation.
+- A key with no definition gets a list of every key of the key schema and every definition, in DynamoDB's order. 1.1.0 named only the first key with no definition.
+
+A request with more than one fault can get another error than from 1.1.0, in the order DynamoDB reports the faults.
+
+**Who is affected.** A client that sends one of these requests gets the new answer after the upgrade. A table that 1.1.0 created with a name defined twice, or with more index keys than definitions, keeps working, and RestoreTableFromBackup restores its backups. No catalog migration or configuration change is required.
