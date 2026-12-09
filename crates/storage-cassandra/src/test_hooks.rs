@@ -66,6 +66,9 @@
 //!   of one row's rewrite after its first write or after its transaction, so
 //!   a test can see the serial re-read settle a lost rewrite and see where a
 //!   stopped rewrite leaves the row listed;
+//! * a pause in a put or update on a TTL table between its batch and the
+//!   release of its claim, so a test can drop the request there, as a client
+//!   that gives up does, and see the claim released;
 //! * a pause in one row's `rewrite_store` between the new root's status
 //!   entry and the lightweight transaction, so a test can delete or move
 //!   the row in that gap and see the transaction's conditions and the
@@ -171,6 +174,7 @@ mod armed {
         pub(super) rewrite_stops: HashMap<String, RewriteStop>,
         pub(super) before_rewrite_write: HashMap<String, Arc<Pause>>,
         pub(super) before_deleted_write: HashMap<String, Arc<Pause>>,
+        pub(super) before_ttl_release: HashMap<String, Arc<Pause>>,
         pub(super) after_delete_claim: HashMap<String, Arc<Pause>>,
         pub(super) after_deleted_write: HashMap<String, Arc<Pause>>,
         pub(super) before_tombstone_removal: HashMap<String, Arc<Pause>>,
@@ -988,6 +992,30 @@ pub(crate) async fn after_deleted_write(backup_arn: &str) {
         pause.hold().await;
     }
     let _ = backup_arn;
+}
+
+/// Pause the next put or update on tables of `account_id` that holds a TTL
+/// claim, after its batch and before the release of the claim. The pause is
+/// taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_ttl_release
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause before the TTL claim release of a put
+/// or update on tables of `account_id`.
+pub(crate) async fn before_ttl_release(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_ttl_release.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
 }
 
 /// Hold here if a test armed a pause for the tombstone removal of

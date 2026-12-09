@@ -81,8 +81,20 @@ async fn put_item(isolated: &IsolatedEngine, account: &IsolatedAccount) {
 /// An engine of its own with one table, the item `hot` written, and TTL
 /// enabled on the table when `ttl` is set.
 async fn fixture(tag: &str, ttl: bool) -> (IsolatedEngine, IsolatedAccount) {
+    let (isolated, account) = table_fixture(tag, table_input("UpdateRetry"), ttl).await;
+    put_item(&isolated, &account).await;
+    (isolated, account)
+}
+
+/// An engine of its own with the table `input` describes, and TTL enabled on
+/// the table when `ttl` is set.
+async fn table_fixture(
+    tag: &str,
+    input: CreateTableInput,
+    ttl: bool,
+) -> (IsolatedEngine, IsolatedAccount) {
     let isolated = isolated_engine(tag).await;
-    let account = isolated_account(&isolated, table_input("UpdateRetry")).await;
+    let account = isolated_account(&isolated, input).await;
     let engine = &isolated.engine;
     if ttl {
         let (account_id, table_name) = (&account.key_info.account_id, &account.key_info.table_name);
@@ -110,7 +122,6 @@ async fn fixture(tag: &str, ttl: bool) -> (IsolatedEngine, IsolatedAccount) {
             .await
             .unwrap();
     }
-    put_item(&isolated, &account).await;
     (isolated, account)
 }
 
@@ -219,6 +230,96 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
 
     let windows = test_hooks::take_update_item_sleeps(&account_id);
     assert_gave_up_after_the_windows(result, &windows);
+}
+
+/// The input of a table with a sort key when `sort_key` is set, and the key
+/// of its item `hot`.
+fn claim_table(sort_key: bool) -> (CreateTableInput, Item) {
+    let mut input = table_input("ClaimTable");
+    let mut key = key();
+    if sort_key {
+        input.key_schema.push(KeySchemaElement {
+            attribute_name: "sk".to_string(),
+            key_type: KeyType::Range,
+        });
+        input.attribute_definitions.push(AttributeDefinition {
+            attribute_name: "sk".to_string(),
+            attribute_type: ScalarAttributeType::S,
+        });
+        key.insert("sk".to_string(), AttributeValue::S("s".to_string()));
+    }
+    (input, key)
+}
+
+/// `key` with `n` set to `round`.
+fn item_at(key: &Item, round: usize) -> Item {
+    let mut item = key.clone();
+    item.insert("n".to_string(), AttributeValue::N(round.to_string()));
+    item
+}
+
+/// A put or update on a TTL table whose caller gives up between its batch and
+/// its release, as a client that closes the connection does, leaves the key
+/// writable: the dropped request releases its claim in a task of its own
+/// instead of holding the key until the claim expires.
+#[tokio::test]
+async fn a_write_dropped_before_its_release_leaves_the_key_writable() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    for (tag, sort_key) in [("uir7", false), ("uir8", true)] {
+        let (input, key) = claim_table(sort_key);
+        let (isolated, account) = table_fixture(tag, input, true).await;
+        let engine = &isolated.engine;
+        let key_info = &account.key_info;
+        let maps = ExpressionMaps::default();
+        // The update helper writes the key without a sort key.
+        let updates: &[bool] = if sort_key { &[false] } else { &[false, true] };
+        for (round, &update) in updates.iter().enumerate() {
+            let label = format!("sort key {sort_key}, update {update}");
+            let pause = test_hooks::pause_before_ttl_release(&key_info.account_id);
+            let dropped = if update {
+                tokio::select! {
+                    _ = update_hot(&isolated, &account) => false,
+                    () = pause.reached() => true,
+                }
+            } else {
+                let write =
+                    engine.put_item(key_info, item_at(&key, round), false, None, &maps, None);
+                tokio::select! {
+                    _ = write => false,
+                    () = pause.reached() => true,
+                }
+            };
+            pause.release();
+            assert!(
+                dropped,
+                "{label}: the write answered before its caller gave up"
+            );
+            let mut writable = None;
+            for _ in 0..20 {
+                let stored = engine.get_item(key_info, &key).await.expect("get_item");
+                match engine
+                    .acquire_ttl_mutation_claim(key_info, &key, stored.as_ref())
+                    .await
+                {
+                    Ok(claim) => {
+                        writable = Some(claim);
+                        break;
+                    }
+                    Err(StorageError::TransactionConflict(_)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(error) => panic!("{label}: claim: {error:?}"),
+                }
+            }
+            let claim = writable
+                .unwrap_or_else(|| panic!("{label}: the key is held 2 s after the caller gave up"));
+            engine
+                .release_ttl_mutation_claim(key_info, &key, claim)
+                .await;
+        }
+    }
 }
 
 /// After an `ADD` on a TTL table, the next writer's claim on the item is seen

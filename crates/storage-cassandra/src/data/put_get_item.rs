@@ -330,6 +330,7 @@ impl CassandraEngine {
             } else {
                 None
             };
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
 
             let write_result = self
@@ -354,8 +355,7 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                .await;
+            held.release().await;
             let applied = write_result?;
 
             if !applied {
@@ -436,6 +436,7 @@ impl CassandraEngine {
             } else {
                 None
             };
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
 
             let write_result = self
@@ -460,8 +461,7 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                .await;
+            held.release().await;
             let applied = write_result?;
 
             if !applied {

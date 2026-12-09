@@ -62,6 +62,40 @@ pub(crate) async fn ttl_claim_backoff(attempt: u32) {
     sleep_below(ttl_claim_window_ms(attempt)).await;
 }
 
+/// The claim of a put or update, from the claim until its release answers
+/// ([`CassandraEngine::hold_ttl_claim`]).
+pub(crate) struct HeldTtlClaim<'a> {
+    engine: &'a CassandraEngine,
+    key_info: &'a TableKeyInfo,
+    key: &'a Item,
+    claim: Option<uuid::Uuid>,
+}
+
+impl HeldTtlClaim<'_> {
+    /// Release the claim through Paxos. A drop while the release is pending
+    /// releases it again, which does not apply once the first release did.
+    pub(crate) async fn release(mut self) {
+        if self.claim.is_some() {
+            crate::test_hooks::before_ttl_release(&self.key_info.account_id).await;
+        }
+        self.engine
+            .release_ttl_mutation_claim(self.key_info, self.key, self.claim)
+            .await;
+        self.claim = None;
+    }
+}
+
+impl Drop for HeldTtlClaim<'_> {
+    fn drop(&mut self) {
+        // Drop cannot await. With no runtime to spawn the release on, the
+        // claim expires.
+        if self.claim.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+            self.engine
+                .spawn_release_ttl_claim(self.key_info, self.key, self.claim.take());
+        }
+    }
+}
+
 /// The error a single-item write reports when another owner holds the base row.
 ///
 /// On a TTL-enabled table `prepared_txn_id` is ambiguous: it may be a two-phase
@@ -191,6 +225,25 @@ impl CassandraEngine {
                 table = %key_info.table_name,
                 "TTL claim release failed; the key is unwritable for up to {TTL_REQUEST_CLAIM_SECONDS}s: {error}"
             );
+        }
+    }
+
+    /// Hold the claim a put or update took on `key` until
+    /// [`HeldTtlClaim::release`] answers. A request dropped before then, as
+    /// when its client gives up between the batch and the release, releases
+    /// the claim with [`Self::spawn_release_ttl_claim`], so the claim does not
+    /// hold the key until it expires.
+    pub(crate) fn hold_ttl_claim<'a>(
+        &'a self,
+        key_info: &'a TableKeyInfo,
+        key: &'a Item,
+        claim: Option<uuid::Uuid>,
+    ) -> HeldTtlClaim<'a> {
+        HeldTtlClaim {
+            engine: self,
+            key_info,
+            key,
+            claim,
         }
     }
     /// The transaction and TTL paths both need to drive a delete with an
@@ -1374,7 +1427,8 @@ impl CassandraEngine {
     /// round back on the request; if the tombstone already won, the condition
     /// simply does not match. A claimed put or update keeps its claim cells
     /// out of its batch and releases through [`Self::release_ttl_mutation_claim`]
-    /// instead (#1541).
+    /// instead (#1541), and through this release only when the request is
+    /// dropped before that release answers ([`HeldTtlClaim`]).
     pub(crate) fn spawn_release_ttl_claim(
         &self,
         key_info: &TableKeyInfo,
@@ -1430,8 +1484,9 @@ impl CassandraEngine {
         };
         let session = self.session_arc();
         tokio::spawn(async move {
-            // Failure is benign: either the in-batch nulls already released, or
-            // the claim's own TTL bounds the residue.
+            // Failure is benign: either the claim is already released (by a
+            // delete's tombstone or by the request's own release), or the
+            // claim's own TTL bounds the residue.
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 crate::cassandra_util::query_lwt(&session, &query, values),
