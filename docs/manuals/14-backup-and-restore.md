@@ -124,8 +124,8 @@ five runs, and at 1M items 33.8 s in one run, which another run may exceed by up
 secondary indexes stays `CREATING` while that worker fills them from the loaded items. The worker fills at
 most two indexes at once, over every restore the server runs, so one restore's GSI and LSI fill side by
 side and two restores share the two slots. At 100k items with one GSI, and with a GSI and an LSI, the
-restore took 23.4 to 32.6 s over four runs on a 192-core host at a 1-minute load of 5 to 9, of which the
-load took 11.1 to 11.4 s by the catalog's record of its end; the rest is the worker's wait for its next
+restore took 24.9 to 29.4 s over four runs on a 192-core host at a 1-minute load of 13 to 25, of which
+the load took 11.1 to 13.1 s by the catalog's record of its end; the rest is the worker's wait for its next
 cycle and the index fill. The
 worker reads each index's base documents in batches of up to 500 documents and 16 MiB as stored (the
 encoded BSON documents), holds a batch in that form, decodes one document at a time, and writes the
