@@ -85,7 +85,16 @@ pub async fn create_role(
         .create_role(&account_id, &body.role_name, &body.trust_policy)
         .await
     {
-        Ok(()) => (StatusCode::CREATED, "IAM role created").into_response(),
+        Ok(()) => {
+            // A request signed before a delete can leave a cached "no such
+            // role" for this name. Drop it, so the new role's first session
+            // request reads its own creation time into `aws:userid`.
+            state
+                .auth_cache
+                .invalidate_role_created_at(&account_id, &body.role_name)
+                .await;
+            (StatusCode::CREATED, "IAM role created").into_response()
+        }
         Err(e) => op_err_to_response(OpError::from_storage(e)),
     }
 }

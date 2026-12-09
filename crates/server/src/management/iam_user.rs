@@ -96,7 +96,16 @@ pub async fn create_user(
         .create_user(&account_id, &body.user_name, password_hash.as_deref())
         .await
     {
-        Ok(()) => (StatusCode::CREATED, "IAM user created").into_response(),
+        Ok(()) => {
+            // A request signed before a delete can leave a cached "no such
+            // user" for this name. Drop it, so the new user's first request
+            // reads its own creation time into `aws:userid`.
+            state
+                .auth_cache
+                .invalidate_user_created_at(&account_id, &body.user_name)
+                .await;
+            (StatusCode::CREATED, "IAM user created").into_response()
+        }
         Err(e) => op_err_to_response(OpError::from_storage(e)),
     }
 }

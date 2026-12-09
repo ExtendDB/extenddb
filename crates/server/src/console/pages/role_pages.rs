@@ -161,11 +161,20 @@ pub async fn create_role(
         .create_role(&account_id, &form.role_name, &tp)
         .await
     {
-        Ok(()) => Redirect::to(&format!(
-            "/console/accounts/{}/roles/{}",
-            account_id, form.role_name
-        ))
-        .into_response(),
+        Ok(()) => {
+            // Drop a cached "no such role" for this name, so the new role's
+            // first session request reads its own creation time into
+            // `aws:userid`.
+            state
+                .auth_cache
+                .invalidate_role_created_at(&account_id, &form.role_name)
+                .await;
+            Redirect::to(&format!(
+                "/console/accounts/{}/roles/{}",
+                account_id, form.role_name
+            ))
+            .into_response()
+        }
         Err(e) => {
             let nav = html::nav_bar(&identity_label(&session.identity));
             let content = format!(

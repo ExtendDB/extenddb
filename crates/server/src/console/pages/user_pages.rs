@@ -159,11 +159,19 @@ pub async fn create_user(
         .create_user(&account_id, &form.user_name, password_hash.as_deref())
         .await
     {
-        Ok(()) => Redirect::to(&format!(
-            "/console/accounts/{}/users/{}",
-            account_id, form.user_name
-        ))
-        .into_response(),
+        Ok(()) => {
+            // Drop a cached "no such user" for this name, so the new user's
+            // first request reads its own creation time into `aws:userid`.
+            state
+                .auth_cache
+                .invalidate_user_created_at(&account_id, &form.user_name)
+                .await;
+            Redirect::to(&format!(
+                "/console/accounts/{}/users/{}",
+                account_id, form.user_name
+            ))
+            .into_response()
+        }
         Err(e) => {
             let nav = html::nav_bar(&identity_label(&session.identity));
             let content = format!(
