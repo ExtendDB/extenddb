@@ -276,11 +276,16 @@ class TestValidation:
         # A cancel that lands before the input is listed leaves both byte
         # members absent; one that lands after carries ProcessedInputBytes 0
         # (measured on the service: 3.2 s or less after Start, and 3.9 s or
-        # more).
-        if "TotalInputBytes" in terminal:
+        # more). Here a worker can claim the operation and checkpoint rows
+        # before the cancel arrives. ProcessedInputBytes then counts the
+        # bytes read up to the checkpoint at which the run reads the
+        # cancel, as the usage guide says.
+        if "TotalInputBytes" not in terminal:
+            assert "ProcessedInputBytes" not in terminal
+        elif terminal["ProcessedItemCount"] == 0:
             assert terminal["ProcessedInputBytes"] == 0
         else:
-            assert "ProcessedInputBytes" not in terminal
+            assert 0 < terminal["ProcessedInputBytes"] <= terminal["TotalInputBytes"]
         # The cancel lands within milliseconds of the start and the run
         # takes seconds, so a worker that stopped at the next boundary has
         # processed far fewer than all rows. A server that finished the
