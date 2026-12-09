@@ -916,12 +916,14 @@ impl PostgresEngine {
         // moment the infrastructure is already unhappy, which is the worst time to
         // leave a table's index propagation paused for a request the client already
         // knows failed.
-        // Every step that can refuse or fail the request has passed, so the
+        // Every step that can refuse or fail the request has passed. So the
         // build is counted from here, with the table row still held, until
-        // this function returns, its backfill included: a start called
-        // during it, or one that waited on the row and reads the index
-        // `ACTIVE` after it, is refused. A request refused or failed above
-        // never moved the count.
+        // this function returns. A start called in that time is refused, and
+        // so is one called before it that reads the indexes after the
+        // commit. The backfill runs after the return, in the task spawned
+        // below, and a start reads the index `CREATING` until the backfill
+        // sets it `ACTIVE`. A request refused or failed above never moved
+        // the count.
         let _index_build =
             creates_gsi.then(|| crate::bulk_operation_store::BuildGuard::begin(&table_id));
         if let Err(e) = tx

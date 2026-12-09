@@ -792,8 +792,11 @@ transaction that acts. On PostgreSQL the Start reads the `tables` row `FOR SHARE
 are not `ACTIVE`, and `UpdateTable` reads it `FOR UPDATE` and counts the table's non-terminal bulk operations; both
 rows live in the catalog database. On SQLite both checks run inside `BEGIN IMMEDIATE` under the engine's write lock.
 A GSI build in the same process is also counted in memory, so a Start called during a build, or waiting behind one,
-is refused. On PostgreSQL the build is counted from just before its catalog commit, while `UpdateTable` still holds
-the `tables` row, so a creation that is refused or fails before its commit refuses no Start. A Start whose `tables`
+is refused. On PostgreSQL the build is counted from immediately before its catalog commit, while `UpdateTable` still
+holds the `tables` row, to the return of `UpdateTable`. So a creation that is refused or fails before its commit
+refuses no Start. The backfill runs after the return in a task of its own, and a Start reads the index `CREATING`
+until the backfill sets it `ACTIVE`. A Start called during the backfill is accepted only when its transaction reads
+the index after that. A Start whose `tables`
 row is gone, because `DeleteTable` removed it after the handler's lookup, is refused as for a `DELETING` table.
 
 On PostgreSQL an `UpdateTable` that creates a GSI takes a second connection for the index's data table while it

@@ -18,9 +18,13 @@
 //! Builds in this process are therefore also counted per table in memory: a
 //! start takes a [`BuildMark`] when it is called, before any await, and is
 //! refused when a build was running then or began before its transaction
-//! read the indexes. A build is counted from just before its catalog commit,
-//! so an `UpdateTable` that fails before it moves no count. Builds in another
-//! process are seen through the stored status.
+//! read the indexes. A build is counted from immediately before its catalog
+//! commit to the return of `UpdateTable`, so an `UpdateTable` that fails
+//! before the commit moves no count. The backfill runs after that return, in
+//! a task of its own. A start sees it through the stored status, as it sees
+//! builds in another process: the index stays `CREATING` until the backfill
+//! ends. A start called during the backfill whose transaction reads the
+//! index after it turned `ACTIVE` is accepted.
 //!
 //! The start transaction waits for the account's advisory lock under a
 //! `lock_timeout`, then takes the table row `FOR SHARE NOWAIT`. An
@@ -111,10 +115,11 @@ impl Drop for BuildMark {
     }
 }
 
-/// Held by `UpdateTable` that creates a global secondary index from just
-/// before its catalog commit, while it still holds the table row
-/// `FOR UPDATE`, until it returns, the build included. Dropping it ends the
-/// build in the count.
+/// Held by `UpdateTable` that creates a global secondary index from
+/// immediately before its catalog commit, while it still holds the table row
+/// `FOR UPDATE`, until it returns. The backfill runs after the return and is
+/// not counted: the stored `CREATING` status of the index covers it.
+/// Dropping it ends the build in the count.
 pub(crate) struct BuildGuard {
     table_id: String,
 }
