@@ -25,6 +25,7 @@ mod leading_keys;
 mod listener;
 pub mod management;
 mod metrics_endpoint;
+mod parameter_keys;
 pub mod rate_limit;
 mod registration;
 mod repeated_headers;
@@ -34,12 +35,14 @@ mod request_parse;
 mod request_syntax;
 mod request_tags;
 mod response;
+mod run_to_completion;
 mod serve;
 mod table_name_gate;
 mod throttle_helpers;
 mod workers;
 
 pub use request_parse::REQUEST_WORKER_STACK_SIZE;
+pub use run_to_completion::REQUEST_DRAIN_TIMEOUT;
 pub use serve::{
     BuildInfo, CatalogRefusal, JOB_DRAIN_TIMEOUT, LogTarget, RegistrationLost, ServeParams,
     WORKER_STOP_TIMEOUT, catalog_refusal, check_request_timeout_secs, log_to_syslog_raw, serve,
@@ -149,6 +152,11 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// stop after the serving registration was lost; both drain the listener
 /// the same way and remove the PID file.
 ///
+/// Each request runs to its end on a task of its own, even when its client
+/// has gone. Once the listener stops, this waits up to
+/// `REQUEST_DRAIN_TIMEOUT` for the requests still running and returns
+/// whether they all ended.
+///
 /// The runtime this runs on must give its threads at least
 /// [`REQUEST_WORKER_STACK_SIZE`] of stack: an authenticated request body nested
 /// to the parser's ceiling recurses to that depth on the handling thread, and
@@ -158,7 +166,7 @@ pub async fn start_server(
     state: AppState,
     pid_file: Option<PathBuf>,
     tls: Option<ServerTlsConfig>,
-) -> Result<(), anyhow::Error> {
+) -> Result<bool, anyhow::Error> {
     // SP-WIRE-007: DynamoDB request body limit is 16 MB.
     const DYNAMODB_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -181,21 +189,6 @@ pub async fn start_server(
     let config_entries = state.config_entries.clone();
     let admission = state.admission.clone();
     let shared = Arc::new(state);
-
-    // Security headers applied to all responses.
-    let security_layers = ServiceBuilder::new()
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::REFERRER_POLICY,
-            HeaderValue::from_static("strict-origin-when-cross-origin"),
-        ));
 
     let mut app = Router::new()
         .route("/", post(handler::handle_request))
@@ -255,10 +248,64 @@ pub async fn start_server(
             );
     }
 
+    let requests = run_to_completion::Requests::new(
+        run_to_completion::MAX_REQUESTS_IN_FLIGHT,
+        request_timeout,
+    );
+    let app = with_request_layers(
+        app,
+        admission.clone(),
+        requests.clone(),
+        request_timeout,
+        tls_enabled,
+    );
+
+    let served =
+        listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await;
+    // The listener has stopped, so no request can start. Wait for the ones
+    // still running: the caller releases the serving registration only when
+    // they ended.
+    requests
+        .after_listener(served, run_to_completion::REQUEST_DRAIN_TIMEOUT)
+        .await
+}
+
+/// The layers in front of every route, inside out: run the request on a task
+/// of its own, refuse it while the serving registration is lost, refuse a
+/// repeated header, add the security headers, bound the body read, and add
+/// HSTS under TLS.
+pub(crate) fn with_request_layers(
+    app: Router,
+    admission: registration::Admission,
+    requests: run_to_completion::Requests,
+    request_timeout: Duration,
+    tls_enabled: bool,
+) -> Router {
+    // Security headers applied to all responses.
+    let security_layers = ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ));
+
+    // Every route runs on a task of its own, so a client that closes the
+    // connection does not stop a request part way through its writes.
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        requests,
+        run_to_completion::run_to_completion,
+    ));
     // While the serving registration is lost, every route answers
     // ServiceUnavailable before its handler runs.
     let app = app.layer(axum::middleware::from_fn_with_state(
-        admission.clone(),
+        admission,
         registration::refuse_while_unregistered,
     ));
 
@@ -275,16 +322,14 @@ pub async fn start_server(
         .layer(RequestBodyTimeoutLayer::new(request_timeout));
 
     // Add HSTS header only when TLS is enabled.
-    let app = if tls_enabled {
+    if tls_enabled {
         app.layer(SetResponseHeaderLayer::overriding(
             axum::http::header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=63072000; includeSubDomains"),
         ))
     } else {
         app
-    };
-
-    listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await
+    }
 }
 
 /// GET /health — REQ-OBS-006.

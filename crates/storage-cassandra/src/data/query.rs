@@ -677,6 +677,7 @@ impl CassandraEngine {
         let mut rows = rows;
         let mut read_limit = fetch_limit;
         let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
+        let mut timeouts = 0;
         // Whether `rows` holds only sort keys and write times.
         let mut passing = false;
         let (items, full) = loop {
@@ -728,7 +729,7 @@ impl CassandraEngine {
             read_limit = wanted.min(ceiling);
             passing = !take;
             let (session, read_on, values) = (&session, &read_on, &values);
-            rows = read_halving(&mut read_limit, &mut ceiling, move |limit| {
+            rows = read_halving(&mut read_limit, &mut ceiling, &mut timeouts, move |limit| {
                 let values = values.clone();
                 async move {
                     let cql = format!("{read_on} LIMIT {limit}");
