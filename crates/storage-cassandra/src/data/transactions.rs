@@ -2615,7 +2615,8 @@ impl CassandraEngine {
     /// Commit a single operation during recovery.
     ///
     /// PUT/UPDATE: write `item_data`, clear `prepared_txn_id`, set `last_committed_txn_timestamp`.
-    /// DELETE: update `partition_max_delete_timestamp`, then delete the row.
+    /// DELETE: on a table with a sort key, update the static
+    /// `partition_max_delete_timestamp` first; then delete the row.
     /// CHECK: delete the `created_to_prepare` marker if PREPARE planted one for an
     /// absent item; no-op if the checked item already existed.
     /// UPDATE with no `item_data`: a removal-only update on an absent key, which

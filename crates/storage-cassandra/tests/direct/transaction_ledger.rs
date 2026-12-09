@@ -319,6 +319,22 @@ enum FirstMember {
     SyncFails,
 }
 
+/// What the table of the member under test in
+/// `test_recovery_tries_every_member_after_one_fails` has besides its key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Extra {
+    /// Nothing.
+    Plain,
+    /// A synchronous GSI on `v`.
+    Gsi,
+    /// TTL on `expires_at`.
+    Ttl,
+}
+
+/// The `expires_at` of the committed image in
+/// `test_recovery_tries_every_member_after_one_fails`: 2100-01-01.
+const EXPIRES_AT: i64 = 4_102_444_800;
+
 /// What the key of the member under test holds before recovery in
 /// `test_recovery_tries_every_member_after_one_fails`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -330,7 +346,7 @@ enum KeyRow {
     /// Only `partition_max_delete_timestamp`, which recovery of a Delete
     /// wrote on a key with no row before #1684 was fixed. On a table with a
     /// sort key the column is static, and the key has no row.
-    DeleteStamp,
+    Stamp,
     /// No item, and the marker of another transaction that is still live.
     Held,
 }
@@ -340,10 +356,12 @@ enum KeyRow {
 /// holds this transaction's marker, or a Delete of a key with no row, as the
 /// live commit leaves it before a crash (#1684). A PREPARING entry leaves the
 /// item `v = "x"` and a COMMITTING entry commits it. Recovery returns the
-/// error of a member that fails and keeps the ledger entry. A member whose
-/// sync fails does not stop the syncs of the members after it. After the
-/// passes, a committed Delete leaves no row and no index row, and a
-/// TransactWriteItems Put of the key succeeds. Recovery leaves a row it does
+/// error of a member that fails and keeps the ledger entry. The members that
+/// commit are synced: a committed Put moves its index row to `v = "y"` and
+/// queues its TTL entry, and a Delete on a table with a sort key leaves the
+/// partition's delete timestamp. A member whose sync fails does not stop the
+/// syncs of the members after it. After the passes, a committed Delete leaves
+/// no row and no index row, and a TransactWriteItems Put of the key succeeds. Recovery leaves a row it does
 /// not hold: the row that holds only `partition_max_delete_timestamp`, which
 /// the Put then takes as a key with no item, and the marker of a live
 /// transaction, on which the Put answers TransactionConflict.
@@ -352,37 +370,35 @@ async fn test_recovery_tries_every_member_after_one_fails() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    use Extra::{Gsi, Plain, Ttl};
     use FirstMember::{Absent, Fails, FailsOnce, SyncFails};
-    use KeyRow::{DeleteStamp, Held, Marked, NoRow};
+    use KeyRow::{Held, Marked, NoRow, Stamp};
     use TransactionState::{Committing, Preparing};
     let engine = setup_engine().await;
     let maps = ExpressionMaps::default();
     let mut failures = Vec::new();
-    // (state, sort key, GSI on v, first member, second member, its key's row, v after recovery)
-    for (state, has_sort_key, gsi, first, op, row, recovered) in [
-        (Preparing, false, false, Fails, "PUT", Marked, Some("x")),
-        (Preparing, true, false, Fails, "PUT", Marked, Some("x")),
-        (Committing, false, false, Fails, "PUT", Marked, Some("y")),
-        (Committing, true, false, Fails, "PUT", Marked, Some("y")),
-        (Committing, false, true, Fails, "DELETE", Marked, None),
-        (Committing, false, true, SyncFails, "DELETE", Marked, None),
-        (Committing, false, false, FailsOnce, "DELETE", Marked, None),
-        (Committing, true, false, FailsOnce, "DELETE", Marked, None),
-        (Committing, false, false, Absent, "DELETE", NoRow, None),
-        (Committing, true, false, Absent, "DELETE", NoRow, None),
-        (
-            Committing,
-            false,
-            false,
-            Absent,
-            "DELETE",
-            DeleteStamp,
-            None,
-        ),
-        (Committing, true, false, Absent, "DELETE", DeleteStamp, None),
-        (Committing, false, false, Absent, "DELETE", Held, None),
+    // (state, sort key, table, first member, second member, its key's row, v after recovery)
+    for (state, has_sort_key, extra, first, op, row, recovered) in [
+        (Preparing, false, Plain, Fails, "PUT", Marked, Some("x")),
+        (Preparing, true, Plain, Fails, "PUT", Marked, Some("x")),
+        (Committing, false, Plain, Fails, "PUT", Marked, Some("y")),
+        (Committing, true, Plain, Fails, "PUT", Marked, Some("y")),
+        (Committing, false, Gsi, Fails, "PUT", Marked, Some("y")),
+        (Committing, false, Ttl, Fails, "PUT", Marked, Some("y")),
+        (Committing, false, Gsi, Fails, "DELETE", Marked, None),
+        (Committing, false, Gsi, SyncFails, "DELETE", Marked, None),
+        (Committing, false, Plain, FailsOnce, "DELETE", Marked, None),
+        (Committing, true, Plain, FailsOnce, "DELETE", Marked, None),
+        (Committing, false, Plain, Absent, "DELETE", NoRow, None),
+        (Committing, true, Plain, Absent, "DELETE", NoRow, None),
+        (Committing, false, Plain, Absent, "DELETE", Stamp, None),
+        (Committing, true, Plain, Absent, "DELETE", Stamp, None),
+        (Committing, false, Plain, Absent, "DELETE", Held, None),
     ] {
-        let case = format!("{state:?} {op} after {first:?}, sort key {has_sort_key}, row {row:?}");
+        let case = format!(
+            "{state:?} {op} after {first:?}, sort key {has_sort_key}, {extra:?}, row {row:?}"
+        );
+        let gsi = extra == Gsi;
         let table = if gsi {
             crate::helpers::TestTable::with_gsi(&engine, "RecoveryEveryMember", "GsiIdx", "v").await
         } else {
@@ -392,6 +408,18 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             activate_with_sync_gsi(&engine, &table.key_info.table_id, "GsiIdx").await;
         } else {
             crate::stream_disable::activate(&engine).await;
+        }
+        if extra == Ttl {
+            use extenddb_storage::MetadataEngine as _;
+            let (account, name) = (&table.key_info.account_id, &table.key_info.table_name);
+            engine
+                .update_ttl(account, name, "expires_at", true)
+                .await
+                .expect("enable TTL");
+            engine
+                .create_ttl_index(account, name, "expires_at")
+                .await
+                .expect("create the TTL queue");
         }
         let keyspace = engine.account_keyspace(&table.key_info.account_id);
         let sk_val = has_sort_key.then_some("s");
@@ -404,7 +432,7 @@ async fn test_recovery_tries_every_member_after_one_fails() {
                 crate::helpers::put(&engine, &table, key.clone()).await;
                 crate::helpers::prepare_row(&engine, &table, "kept", sk, txn_id).await;
             }
-            DeleteStamp => crate::helpers::emptied_partition(&engine, &table, "kept", &[]).await,
+            Stamp => crate::helpers::emptied_partition(&engine, &table, "kept", &[]).await,
             Held => crate::helpers::claim_row(&engine, &table, "kept", sk).await,
         }
         let index_rows = || {
@@ -427,6 +455,10 @@ async fn test_recovery_tries_every_member_after_one_fails() {
         pre.insert("v".to_owned(), AttributeValue::S("x".to_owned()));
         let mut committed = key.clone();
         committed.insert("v".to_owned(), AttributeValue::S("y".to_owned()));
+        committed.insert(
+            "expires_at".to_owned(),
+            AttributeValue::N(EXPIRES_AT.to_string()),
+        );
         let committed = serde_json::to_string(&committed).unwrap();
         let first_table_id = Uuid::new_v4().to_string();
         let mut ops = vec![serde_json::json!({
@@ -455,7 +487,7 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             .await
             .unwrap();
         let mut passes = vec![engine.recover_transaction(&keyspace, txn_id).await];
-        if gsi && !index_rows().await.is_empty() {
+        if gsi && index_rows().await != Vec::from_iter(recovered) {
             failures.push(format!(
                 "{case}: index rows after pass 1: {:?}",
                 index_rows().await
@@ -512,9 +544,49 @@ async fn test_recovery_tries_every_member_after_one_fails() {
         .len();
         // A row recovery does not hold stays: the marker of a live
         // transaction, and the row that holds only the delete timestamp.
-        let left = row == Held || (row == DeleteStamp && !has_sort_key);
+        let left = row == Held || (row == Stamp && !has_sort_key);
         if rows != usize::from(recovered.is_some() || left) {
             failures.push(format!("{case}: {rows} rows of the key"));
+        }
+        use cdrs_tokio::types::IntoRustByName as _;
+        if extra == Ttl {
+            let queued: Vec<i64> =
+                extenddb_storage_cassandra::cassandra_util::query_rows::<StorageError>(
+                    &engine.session_arc(),
+                    &format!(
+                        "SELECT expires_at FROM {keyspace}.ttl_expirations \
+                         WHERE table_id = ? ALLOW FILTERING"
+                    ),
+                    cdrs_tokio::query_values!(table.key_info.table_id.as_str()),
+                    "TTL queue",
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get_r_by_name("expires_at").unwrap())
+                .collect();
+            if queued != Vec::from_iter((recovered == Some("y")).then_some(EXPIRES_AT)) {
+                failures.push(format!("{case}: TTL queue {queued:?}"));
+            }
+        }
+        if has_sort_key && op == "DELETE" {
+            let stamp: Option<i64> =
+                extenddb_storage_cassandra::cassandra_util::query_rows::<StorageError>(
+                    &engine.session_arc(),
+                    &format!(
+                        "SELECT partition_max_delete_timestamp FROM {} WHERE pk = 'kept' LIMIT 1",
+                        crate::helpers::data_table(&engine, &table)
+                    ),
+                    cdrs_tokio::query_values!(),
+                    "partition delete timestamp",
+                )
+                .await
+                .unwrap()
+                .first()
+                .and_then(|row| row.get_by_name("partition_max_delete_timestamp").unwrap());
+            if stamp.is_none() {
+                failures.push(format!("{case}: no partition delete timestamp"));
+            }
         }
         let started = std::time::Instant::now();
         let put = vec![extenddb_storage::TransactWriteOp::Put {
