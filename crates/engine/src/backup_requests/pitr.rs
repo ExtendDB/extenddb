@@ -66,7 +66,7 @@ const PERIOD_ON_DISABLE: &str =
     "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery.";
 
 /// The model's bounds on `RecoveryPeriodInDays`.
-const RECOVERY_PERIOD_DAYS: (i64, i64) = (1, 35);
+const RECOVERY_PERIOD_DAYS: (i32, i32) = (1, 35);
 
 /// The service's text for a restore that names its source both ways.
 const SOURCE_NAMED_TWICE: &str =
@@ -221,45 +221,22 @@ async fn require_table_exists(
     }
 }
 
-/// `PointInTimeRecoverySpecification.RecoveryPeriodInDays` that is neither
-/// absent, null nor a number: the service fails to read it as an integer and
-/// answers `SerializationException`. Here the check runs in the handler, after
-/// authorization and the `TableName` name and ARN checks, and before the
-/// handler's other checks (the service's answer measured on DynamoDB in us-east-1 on 9 Dec 2026, two samples each, on a
+/// `PointInTimeRecoverySpecification.RecoveryPeriodInDays`, read as the
+/// service reads an int32 member ([`crate::int32_member::read`]): a number
+/// is truncated toward zero and saturated to the int32 range (measured: 0.5,
+/// -0 and -0.5 read as 0, 36.5 as 36, 1e20 and 2147483648 as 2147483647,
+/// -2147483649 as -2147483648), absent and null are `None`, and a member of
+/// another JSON type is the service's `SerializationException`. Here it runs
+/// in the handler, after authorization and the `TableName` name and ARN
+/// checks, and before the handler's other checks (the service's answer
+/// measured on DynamoDB in us-east-1 on 9 Dec 2026, two samples each, on a
 /// missing table, on one that exists, and with a bad or missing `TableName`
 /// or flag). A list gets no message.
-fn check_recovery_period_type(body: &Value) -> Result<(), DynamoDbError> {
-    let period = body
-        .get("PointInTimeRecoverySpecification")
-        .and_then(|spec| spec.get("RecoveryPeriodInDays"));
-    let message = match period {
-        None | Some(Value::Null | Value::Number(_)) => return Ok(()),
-        Some(Value::String(_)) => "STRING_VALUE cannot be converted to Integer",
-        Some(Value::Bool(true)) => "TRUE_VALUE cannot be converted to Integer",
-        Some(Value::Bool(false)) => "FALSE_VALUE cannot be converted to Integer",
-        Some(Value::Array(_)) => "",
-        Some(Value::Object(_)) => "Start of structure or map found where not expected",
-    };
-    Err(DynamoDbError::SerializationException(message.to_owned()))
-}
-
-/// A numeric `RecoveryPeriodInDays` as the service reads it into an integer:
-/// a fraction truncated toward zero, then a value outside the 32-bit signed
-/// range saturated to its end (measured: 0.5, -0 and -0.5 read as 0, 36.5
-/// as 36, 1e20 and 2147483648 as 2147483647, -2147483649 as -2147483648).
-// The float is clamped to the 32-bit range before the cast, so the cast is
-// exact.
-#[allow(clippy::cast_possible_truncation)]
-fn recovery_period_days(days: &serde_json::Number) -> i64 {
-    let (low, high) = (i64::from(i32::MIN), i64::from(i32::MAX));
-    if let Some(days) = days.as_i64() {
-        return days.clamp(low, high);
-    }
-    if days.as_u64().is_some() {
-        return high;
-    }
-    let days = days.as_f64().unwrap_or_default().trunc();
-    days.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64
+fn recovery_period(body: &Value) -> Result<Option<i32>, DynamoDbError> {
+    crate::int32_member::read(
+        body.get("PointInTimeRecoverySpecification")
+            .and_then(|spec| spec.get("RecoveryPeriodInDays")),
+    )
 }
 
 /// `PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled`, which the
@@ -267,7 +244,7 @@ fn recovery_period_days(days: &serde_json::Number) -> i64 {
 ///
 /// A request without the specification is refused with the service's text
 /// for the missing member. Within it, a `RecoveryPeriodInDays` outside the
-/// model's 1 to 35, read as [`recovery_period_days`] reads it and named by
+/// model's 1 to 35, `period` as [`recovery_period`] reads it and named by
 /// that value, and a missing flag are each a constraint failure, the period's
 /// first, reported together when both fail (measured). The JSON
 /// strings `"true"` and `"false"` are taken as the booleans (the service
@@ -276,15 +253,14 @@ fn recovery_period_days(days: &serde_json::Number) -> i64 {
 /// absent (measured). Then a disable that gives a numeric
 /// `RecoveryPeriodInDays` is refused with the service's text, before the
 /// table is looked up (measured on a table that does not exist).
-fn point_in_time_recovery_enabled(body: &Value) -> Result<bool, DynamoDbError> {
+fn point_in_time_recovery_enabled(
+    body: &Value,
+    period: Option<i32>,
+) -> Result<bool, DynamoDbError> {
     let spec = body
         .get("PointInTimeRecoverySpecification")
         .filter(|v| !v.is_null())
         .ok_or_else(|| member_null("pointInTimeRecoverySpecification"))?;
-    let period = match spec.get("RecoveryPeriodInDays") {
-        Some(Value::Number(days)) => Some(recovery_period_days(days)),
-        _ => None,
-    };
     let mut faults = Vec::new();
     if let Some(days) = period {
         let (min, max) = RECOVERY_PERIOD_DAYS;
@@ -404,10 +380,10 @@ pub(crate) async fn handle_update_continuous_backups(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    check_recovery_period_type(&body)?;
+    let period = recovery_period(&body)?;
     let table_name = table_name_member(&body, "TableName")?;
     check_table_name(table_name, super::table_name_bounds(&ctx.limits))?;
-    let pitr_enabled = point_in_time_recovery_enabled(&body)?;
+    let pitr_enabled = point_in_time_recovery_enabled(&body, period)?;
     require_table_exists(ctx, table_name).await?;
     if pitr_enabled {
         return Err(pitr_unsupported_error());

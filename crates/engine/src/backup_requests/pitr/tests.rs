@@ -5,9 +5,9 @@ use super::{
     NO_RESTORE_TIME, SOURCE_NAMED_TWICE, TABLE_NAME_REQUIRED, TWO_RESTORE_TIMES,
     check_restore_time_members, default_continuous_backups_description,
     pitr_restore_unavailable_error, pitr_unsupported_error, point_in_time_recovery_enabled,
-    refuse_before_authorization, restore_source_table_name, table_name_member,
+    recovery_period, refuse_before_authorization, restore_source_table_name, table_name_member,
 };
-use super::{check_recovery_period_type, check_restore_table_name, check_table_name};
+use super::{check_restore_table_name, check_table_name};
 use extenddb_core::error::DynamoDbError;
 use serde_json::json;
 
@@ -18,6 +18,11 @@ const REFUSAL: &str = "Point-in-time recovery is not supported by this storage b
 
 /// The model's table name length bounds, the deployment default.
 const BOUNDS: (usize, usize) = (3, 255);
+
+/// The specification's flag, with the period read as the handler reads it.
+fn enabled(body: &serde_json::Value) -> Result<bool, DynamoDbError> {
+    point_in_time_recovery_enabled(body, recovery_period(body)?)
+}
 
 fn validation_message(result: Result<impl std::fmt::Debug, DynamoDbError>) -> String {
     match result {
@@ -170,7 +175,7 @@ fn the_recovery_specification_and_its_flag_are_required() {
         json!({ "TableName": "t", "PointInTimeRecoverySpecification": null }),
     ] {
         assert_eq!(
-            validation_message(point_in_time_recovery_enabled(&body)),
+            validation_message(enabled(&body)),
             "1 validation error detected: Value null at 'pointInTimeRecoverySpecification' \
              failed to satisfy constraint: Member must not be null",
             "{body}"
@@ -179,7 +184,7 @@ fn the_recovery_specification_and_its_flag_are_required() {
     for spec in [json!({}), json!({ "PointInTimeRecoveryEnabled": null })] {
         let body = json!({ "TableName": "t", "PointInTimeRecoverySpecification": spec });
         assert_eq!(
-            validation_message(point_in_time_recovery_enabled(&body)),
+            validation_message(enabled(&body)),
             "1 validation error detected: Value null at \
              'pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled' \
              failed to satisfy constraint: Member must not be null",
@@ -191,7 +196,7 @@ fn the_recovery_specification_and_its_flag_are_required() {
             "TableName": "t",
             "PointInTimeRecoverySpecification": { "PointInTimeRecoveryEnabled": flag },
         });
-        assert_eq!(point_in_time_recovery_enabled(&body).unwrap(), flag);
+        assert_eq!(enabled(&body).unwrap(), flag);
     }
 }
 
@@ -248,11 +253,7 @@ fn the_recovery_period_is_checked_with_the_flag() {
     ];
     for (spec, expected) in rows {
         let body = json!({ "TableName": "t", "PointInTimeRecoverySpecification": spec });
-        assert_eq!(
-            validation_message(point_in_time_recovery_enabled(&body)),
-            expected,
-            "{body}"
-        );
+        assert_eq!(validation_message(enabled(&body)), expected, "{body}");
     }
     for (spec, expected) in [
         (
@@ -273,11 +274,7 @@ fn the_recovery_period_is_checked_with_the_flag() {
         ),
     ] {
         let body = json!({ "TableName": "t", "PointInTimeRecoverySpecification": spec });
-        assert_eq!(
-            point_in_time_recovery_enabled(&body).unwrap(),
-            expected,
-            "{body}"
-        );
+        assert_eq!(enabled(&body).unwrap(), expected, "{body}");
     }
 }
 
@@ -321,11 +318,7 @@ fn a_numeric_period_is_read_as_a_32_bit_integer() {
                 r#"{{"TableName":"t","PointInTimeRecoverySpecification":{{"PointInTimeRecoveryEnabled":{flag},"RecoveryPeriodInDays":{days}}}}}"#
             ))
             .expect("parses");
-            assert_eq!(
-                &validation_message(point_in_time_recovery_enabled(&body)),
-                expected,
-                "{body}"
-            );
+            assert_eq!(&validation_message(enabled(&body)), expected, "{body}");
         }
         for days in ["1", "1.0", "1e1", "35", "35.5", "35.9"] {
             let body: serde_json::Value = serde_json::from_str(&format!(
@@ -333,13 +326,9 @@ fn a_numeric_period_is_read_as_a_32_bit_integer() {
             ))
             .expect("parses");
             if flag {
-                assert!(point_in_time_recovery_enabled(&body).unwrap(), "{body}");
+                assert!(enabled(&body).unwrap(), "{body}");
             } else {
-                assert_eq!(
-                    validation_message(point_in_time_recovery_enabled(&body)),
-                    on_disable,
-                    "{body}"
-                );
+                assert_eq!(validation_message(enabled(&body)), on_disable, "{body}");
             }
         }
     }
@@ -374,7 +363,7 @@ fn a_period_that_is_not_a_number_is_a_serialization_error() {
                    {"PointInTimeRecoveryEnabled": false, "RecoveryPeriodInDays": days}}),
             json!({"PointInTimeRecoverySpecification": {"RecoveryPeriodInDays": days}}),
         ] {
-            match check_recovery_period_type(&body) {
+            match recovery_period(&body).map(|_| ()) {
                 Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, expected, "{body}"),
                 other => panic!("expected SerializationException, got {other:?} for {body}"),
             }
@@ -386,7 +375,7 @@ fn a_period_that_is_not_a_number_is_a_serialization_error() {
         json!({"PointInTimeRecoverySpecification": {"RecoveryPeriodInDays": null}}),
         json!({"PointInTimeRecoverySpecification": {"RecoveryPeriodInDays": 0.5}}),
     ] {
-        assert!(check_recovery_period_type(&body).is_ok(), "{body}");
+        assert!(recovery_period(&body).map(|_| ()).is_ok(), "{body}");
     }
 }
 
@@ -400,11 +389,7 @@ fn the_recovery_flag_as_a_true_or_false_string_is_the_boolean() {
             "TableName": "t",
             "PointInTimeRecoverySpecification": { "PointInTimeRecoveryEnabled": flag },
         });
-        assert_eq!(
-            point_in_time_recovery_enabled(&body).unwrap(),
-            expected,
-            "{flag}"
-        );
+        assert_eq!(enabled(&body).unwrap(), expected, "{flag}");
     }
     for flag in [
         json!("TRUE"),
@@ -420,7 +405,7 @@ fn the_recovery_flag_as_a_true_or_false_string_is_the_boolean() {
             "PointInTimeRecoverySpecification": { "PointInTimeRecoveryEnabled": flag },
         });
         assert_eq!(
-            validation_message(point_in_time_recovery_enabled(&body)),
+            validation_message(enabled(&body)),
             "1 validation error detected: Value null at \
              'pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled' \
              failed to satisfy constraint: Member must not be null",
