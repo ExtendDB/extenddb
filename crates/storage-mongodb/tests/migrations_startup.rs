@@ -68,7 +68,7 @@ async fn apply_migrates_a_released_catalog_and_refuse_writes_nothing() {
         .await
         .expect("applied");
     let report = prepared.run.expect("a run");
-    assert_eq!(report.applied.len(), 14, "{report:?}");
+    assert_eq!(report.applied.len(), 15, "{report:?}");
     assert_eq!(
         d.status().await,
         CatalogStatus::Current {
@@ -279,7 +279,7 @@ async fn two_prepare_to_serve_runs_under_apply_migrate_once() {
     applied.sort_unstable();
     assert_eq!(
         applied,
-        [0, 14],
+        [0, 15],
         "one migrates, and the other applies nothing"
     );
     assert!(
