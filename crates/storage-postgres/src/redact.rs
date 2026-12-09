@@ -38,6 +38,9 @@ const SPECIAL_SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "ftp", "file"]
 
 /// `s` with every password it holds replaced by [`HIDDEN`].
 pub(crate) fn redact(s: &str) -> String {
+    // A `://` that only the removal below joins was no `://` to the parser
+    // of earlier releases, which hid from the scheme's `:`.
+    let split_scheme = !s.contains("://");
     let s: String = s
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
@@ -57,7 +60,7 @@ pub(crate) fn redact(s: &str) -> String {
     let special = SPECIAL_SCHEMES
         .iter()
         .any(|k| scheme.eq_ignore_ascii_case(k));
-    redact_url(s, colon + 3, special)
+    redact_url(s, colon + 3, special, split_scheme)
 }
 
 /// A URL read as text from `scheme_end`, the byte after `//`, hiding every
@@ -68,7 +71,7 @@ pub(crate) fn redact(s: &str) -> String {
 /// and `u:P?password=SE@C` are both possible), so everything from the
 /// earlier of the two starts is hidden. That can hide the host as well; it
 /// never shows a secret.
-fn redact_url(s: &str, scheme_end: usize, special: bool) -> String {
+fn redact_url(s: &str, scheme_end: usize, special: bool, split_scheme: bool) -> String {
     // After `//` a special scheme skips any further `/` and `\`.
     let scheme_end = if special {
         s.len() - s[scheme_end..].trim_start_matches(['/', '\\']).len()
@@ -98,6 +101,7 @@ fn redact_url(s: &str, scheme_end: usize, special: bool) -> String {
                 out.push(':');
                 out.push_str(HIDDEN);
             }
+            (None, None) if split_scheme => out.push_str(HIDDEN),
             (None, None) => out.push_str(&rest[..at]),
         }
         out.push('@');
@@ -115,7 +119,9 @@ fn redact_url(s: &str, scheme_end: usize, special: bool) -> String {
     let authority_colon = authority[literal_end..]
         .find(':')
         .map(|colon| literal_end + colon);
-    let before_first_at = rest.find('@').and_then(|at| rest[..at].rfind(':'));
+    let before_first_at = rest
+        .find('@')
+        .and_then(|at| rest[..at].rfind(':').or(split_scheme.then_some(0)));
     let colon = match (authority_colon, before_first_at) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -133,7 +139,9 @@ fn redact_url(s: &str, scheme_end: usize, special: bool) -> String {
         }
         _ => {
             out.push_str(&rest[..colon]);
-            out.push(':');
+            if rest[colon..].starts_with(':') {
+                out.push(':');
+            }
             out.push_str(HIDDEN);
             if key_before_at.is_none() {
                 out.push('@');
@@ -410,6 +418,11 @@ mod tests {
             ("postgresql://h/u:Z1Q@x", "postgresql://h/u:***@x"),
             ("pg://u?:Z1Q@h", "pg://u?:***@h"),
             ("postgresql:///u:Z1Q@h/d", "postgresql:///u:***@h/d"),
+            // A tab or line break inside `://` hid, in earlier releases,
+            // everything from the scheme's `:` to the first `@`.
+            ("postgresql:/\t/edb@h/d", "postgresql://***@h/d"),
+            ("http:\n///Z1Q]@x", "http:///***@x"),
+            ("postgresql:/\t/h/Z1Q@x", "postgresql://***@x"),
         ] {
             assert_eq!(redact(input), shown, "{input:?}");
         }
