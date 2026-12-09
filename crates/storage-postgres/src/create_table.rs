@@ -531,24 +531,28 @@ impl PostgresEngine {
         // Commit catalog metadata first, then create data tables on data_pool.
         // If data DDL fails, the catalog entry is cleaned up (see below).
 
-        // Initialize stream shards and label if streams are enabled on this table.
+        // Initialize stream shards and label if streams are enabled on this
+        // table. The shards exist no later than the label is visible: on a
+        // shared database they go in this transaction, as `stream_shards` has
+        // a foreign key to `tables` there; on a separate data database they
+        // commit there before this transaction does.
         let stream_label = match input
             .stream_specification
             .as_ref()
             .filter(|s| s.stream_enabled)
             .and_then(|s| s.stream_view_type)
         {
-            Some(view_type) => Some(
-                Self::init_stream_shards(
-                    &mut tx,
-                    &self.data_pool,
-                    account_id,
-                    &input.table_name,
-                    &table_id,
-                    view_type,
-                )
-                .await?,
-            ),
+            Some(view_type) => {
+                let label =
+                    Self::set_new_stream_label(&mut tx, account_id, &input.table_name).await?;
+                if self.shared_data_pool {
+                    Self::insert_stream_shards_in(&mut tx, &table_id, &label, view_type).await?;
+                } else {
+                    Self::insert_stream_shards(&self.data_pool, &table_id, &label, view_type)
+                        .await?;
+                }
+                Some(label)
+            }
             None => None,
         };
 
@@ -632,6 +636,13 @@ impl PostgresEngine {
                 .bind(&input.table_name)
                 .execute(&self.pool)
                 .await;
+            // On a shared database the foreign key's cascade removes the shards.
+            if stream_label.is_some() && !self.shared_data_pool {
+                let _ = sqlx::query("DELETE FROM stream_shards WHERE table_id = $1")
+                    .bind(&table_id)
+                    .execute(&self.data_pool)
+                    .await;
+            }
             return Err(e);
         }
 
