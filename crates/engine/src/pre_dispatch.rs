@@ -132,7 +132,7 @@ impl ParsedRequest<'_> {
     ///
     /// The refusal's error for a point-in-time recovery request it refuses.
     pub fn admit(self) -> Result<Value, DynamoDbError> {
-        match crate::refuse_point_in_time_recovery(self.operation, &self.body) {
+        match crate::refuse_point_in_time_recovery(self.operation) {
             Some(refusal) => Err(refusal),
             None => Ok(self.body),
         }

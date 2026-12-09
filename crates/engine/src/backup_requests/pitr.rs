@@ -162,11 +162,9 @@ fn pitr_restore_unavailable_error() -> DynamoDbError {
 /// is authorized: every `RestoreTableToPointInTime`. `None` for every other
 /// request, which is then authorized and handled as before;
 /// `UpdateContinuousBackups` included, whose enable is refused by its handler
-/// once the table is found. It reads only the operation name; the body
-/// parameter keeps the signature of the public
-/// [`crate::refuse_point_in_time_recovery`].
+/// once the table is found. It reads only the operation name.
 #[must_use]
-pub fn refuse_before_authorization(operation: &str, _body: &Value) -> Option<DynamoDbError> {
+pub fn refuse_before_authorization(operation: &str) -> Option<DynamoDbError> {
     match operation {
         "RestoreTableToPointInTime" => Some(pitr_restore_unavailable_error()),
         _ => None,

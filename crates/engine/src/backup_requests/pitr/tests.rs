@@ -90,7 +90,7 @@ fn a_restore_is_refused_before_authorization() {
                "TargetTableName": "Copy"}),
     ];
     for body in &restores {
-        let err = refuse_before_authorization("RestoreTableToPointInTime", body).expect("refused");
+        let err = refuse_before_authorization("RestoreTableToPointInTime").expect("refused");
         assert_eq!(
             err.full_error_type(),
             "com.amazonaws.dynamodb.v20120810#PointInTimeRecoveryUnavailableException",
@@ -135,7 +135,7 @@ fn a_restore_is_refused_before_authorization() {
     ];
     for (operation, body) in &passed {
         assert!(
-            refuse_before_authorization(operation, body).is_none(),
+            refuse_before_authorization(operation).is_none(),
             "{operation} {body}"
         );
     }
