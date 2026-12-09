@@ -21,8 +21,9 @@ UpdateExpression:
     `SET a = :v SET b = :q` reports `:q` and `SET a = :v SET b = :v ADD n :s`
     reports the repeated `SET`.
   - Every unused name or value is listed in one set.
-  - UpdateItem and TransactWriteItems check the ConditionExpression before
-    the UpdateExpression.
+  - UpdateItem and TransactWriteItems answer a fault of the
+    ConditionExpression (syntax, a reserved word, an undefined name or value,
+    an operand type) ahead of a fault of the UpdateExpression.
 
 ConditionExpression and FilterExpression:
   - the six condition functions are matched as written; `if_not_exists` and

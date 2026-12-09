@@ -546,9 +546,10 @@ fn parse_write_expressions(
     // an earlier item's).
     validate_value_map_nesting(values)?;
 
-    // The service checks an Update item's ConditionExpression before its
-    // UpdateExpression (syntax, the ordered semantic walk, then the paths), as
-    // on UpdateItem (measured 2026-12-09); then the unused names and values;
+    // The service answers a fault of an Update item's ConditionExpression (a
+    // syntax error, a reserved word, an undefined name or value, an operand
+    // type) ahead of any fault of its UpdateExpression, as on UpdateItem
+    // (measured 2026-12-09); then the unused names and values;
     // then, for a Put, the item's size and the item's nesting (measured: an
     // oversize Put with an unused value reports the value, an oversize item
     // one reports its size ahead of the next item's defects, and one item with
