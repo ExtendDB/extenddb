@@ -25,6 +25,7 @@ mod leading_keys;
 mod listener;
 pub mod management;
 mod metrics_endpoint;
+mod parameter_keys;
 #[cfg(unix)]
 pub mod pid_file;
 pub mod rate_limit;
@@ -44,7 +45,7 @@ mod workers;
 pub use request_parse::REQUEST_WORKER_STACK_SIZE;
 pub use serve::{
     BuildInfo, CatalogRefusal, JOB_DRAIN_TIMEOUT, LogTarget, RegistrationLost, ServeParams,
-    WORKER_STOP_TIMEOUT, catalog_refusal, log_to_syslog_raw, serve,
+    WORKER_STOP_TIMEOUT, catalog_refusal, check_request_timeout_secs, log_to_syslog_raw, serve,
 };
 
 use std::path::PathBuf;
