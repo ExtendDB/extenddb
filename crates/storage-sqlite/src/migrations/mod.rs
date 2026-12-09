@@ -320,6 +320,10 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
             "SQLite stores U+0000 in strings as written, so its stored form of strings does not \
              change",
         ),
+        MigrationId::TransactionTokens => Migration::NotApplicable(
+            "a SQLite TransactWriteItems records its token inside the transaction that \
+             writes its items, so no other send reads the token before that transaction ends",
+        ),
     }
 }
 

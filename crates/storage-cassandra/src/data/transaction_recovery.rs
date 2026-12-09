@@ -1,0 +1,134 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the recovery worker does to a ledger entry before it commits or
+//! rolls it back: take the entry over from its send, and leave out the
+//! operations on tables that no longer exist. Also what a send does when the
+//! worker took its entry over, and the logged delete of a resolved entry.
+
+use extenddb_storage::error::StorageError;
+use uuid::Uuid;
+
+use crate::CassandraEngine;
+use crate::cassandra_util::{get_column, query_rows};
+use crate::data::transaction_ledger::{LedgerEntry, LedgerOp, TransactionState};
+use extenddb_storage::TransactWriteOp;
+
+/// How many times the worker reads an entry whose state its send moved
+/// between the worker's read and its takeover.
+const CLAIM_ATTEMPTS: usize = 3;
+
+impl CassandraEngine {
+    /// Read the ledger entry `txn_id` and take it over from its send. A
+    /// PREPARING entry moves to CANCELLING in a conditional write, so its
+    /// send, whose move to COMMITTING is conditioned on PREPARING, can no
+    /// longer commit: the worker then rolls back a transaction no one else
+    /// will finish, and releases its token. An entry already COMMITTING or
+    /// CANCELLING is resolved as it stands. `None` when the entry is gone.
+    pub(super) async fn claim_ledger_entry(
+        &self,
+        keyspace: &str,
+        txn_id: Uuid,
+    ) -> Result<Option<LedgerEntry>, StorageError> {
+        for _ in 0..CLAIM_ATTEMPTS {
+            let Some(mut entry) = self.read_ledger_entry(keyspace, txn_id).await? else {
+                return Ok(None);
+            };
+            if TransactionState::from_str(&entry.state) != Some(TransactionState::Preparing) {
+                return Ok(Some(entry));
+            }
+            if self
+                .transition_ledger_state(
+                    keyspace,
+                    txn_id,
+                    TransactionState::Preparing,
+                    TransactionState::Cancelling,
+                )
+                .await?
+            {
+                TransactionState::Cancelling
+                    .as_str()
+                    .clone_into(&mut entry.state);
+                return Ok(Some(entry));
+            }
+        }
+        Err(StorageError::Transient(format!(
+            "ledger entry {txn_id} changed state {CLAIM_ATTEMPTS} times during its recovery"
+        )))
+    }
+
+    /// The operations of `ops` whose table still exists. An operation on a
+    /// deleted table has nothing left to commit or roll back, so recovery
+    /// leaves it out and resolves the rest of the entry, and its token.
+    pub(super) async fn ops_on_live_tables(
+        &self,
+        ops: Vec<LedgerOp>,
+    ) -> Result<Vec<LedgerOp>, StorageError> {
+        let mut live = Vec::with_capacity(ops.len());
+        for op in ops {
+            if self.table_exists_by_id(&op.table_id).await? {
+                live.push(op);
+            } else {
+                tracing::info!(
+                    "transaction recovery: table {} is gone; its operation is skipped",
+                    op.table_id
+                );
+            }
+        }
+        Ok(live)
+    }
+
+    /// Whether the table `table_id` has a catalog row whose key schema
+    /// reads back, as the recovery steps read it.
+    async fn table_exists_by_id(&self, table_id: &str) -> Result<bool, StorageError> {
+        let rows = query_rows::<StorageError>(
+            &self.session,
+            &format!(
+                "SELECT account_id, table_name FROM {}.tables WHERE table_id = ?",
+                self.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(table_id),
+            "table_exists_by_id",
+        )
+        .await?;
+        let Some(row) = rows.first() else {
+            return Ok(false);
+        };
+        let account_id: String = get_column(row, "account_id", "table_exists_by_id")?;
+        let table_name: String = get_column(row, "table_name", "table_exists_by_id")?;
+        match self.fetch_table_key_info(&account_id, &table_name).await {
+            Ok(_) => Ok(true),
+            Err(StorageError::TableNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The answer of a send that may not commit: the recovery worker took its
+    /// ledger entry over, or its token row expired or was released before
+    /// the send pinned it. The send clears the markers it planted, leaves the
+    /// entry and the token to the worker, and answers `Transient`, which the
+    /// engine answers as 503 and the SDKs retry. The retry runs once the
+    /// token is free.
+    pub(super) async fn stand_down(
+        &self,
+        ops: &[TransactWriteOp<'_>],
+        txn_id: Uuid,
+    ) -> StorageError {
+        for op in ops {
+            if let Err(e) = self.rollback_single_operation(op, txn_id).await {
+                tracing::warn!("transact_write: marker of txn {txn_id} left to recovery: {e}");
+            }
+        }
+        StorageError::Transient(format!(
+            "transaction {txn_id} lost its ledger entry or its token before it committed"
+        ))
+    }
+
+    /// Delete a ledger entry whose transaction has resolved, logging a
+    /// failure: the recovery worker deletes an entry left behind.
+    pub(super) async fn delete_ledger_entry_logged(&self, account_keyspace: &str, txn_id: Uuid) {
+        if let Err(e) = self.delete_ledger_entry(account_keyspace, txn_id).await {
+            tracing::warn!("transact_write: ledger entry {txn_id} left: {e}");
+        }
+    }
+}

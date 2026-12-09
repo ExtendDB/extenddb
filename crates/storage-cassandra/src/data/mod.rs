@@ -19,6 +19,7 @@ mod condition;
 mod data_engine;
 pub mod ddl;
 mod delete_item;
+mod idempotency_token;
 pub mod index;
 mod put_get_item;
 mod query;
@@ -28,6 +29,7 @@ mod scan;
 mod sk_range;
 mod transact_stream;
 pub mod transaction_ledger;
+mod transaction_recovery;
 mod transactions;
 pub(crate) mod ttl;
 mod update_item;
@@ -35,6 +37,7 @@ pub mod version;
 
 use condition::check_condition;
 use extenddb_core::expression;
+pub(crate) use idempotency_token::IN_FLIGHT_TTL_SECS;
 
 /// Resolve an expression (placeholder) to an `AttributeValue`.
 pub(crate) fn resolve_expr_to_av(

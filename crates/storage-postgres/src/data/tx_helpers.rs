@@ -492,14 +492,36 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
 /// accounts is stored and matched independently. Returns `Ok(())` for new
 /// tokens (inserted), `Err(IdempotentReplay)` for matching replays,
 /// `Err(IdempotentMismatch)` for fingerprint conflicts.
+///
+/// A concurrent send of the same token holds the row's lock until its
+/// transaction ends, and the insert waits for it. When that send committed,
+/// the insert's conflict arm updates nothing, and the `SELECT` arm, which
+/// reads the snapshot the statement took before the wait, does not see the
+/// row either. The statement then runs again: at READ COMMITTED a new
+/// statement takes a new snapshot and reads the committed row, so the send
+/// answers as a replay instead of applying the transaction a second time.
 pub(super) async fn check_idempotency_token_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: &str,
     token: &str,
     fingerprint: &str,
 ) -> Result<(), StorageError> {
-    let row: Option<(String, bool)> = sqlx::query_as(
-        r"WITH ins AS (
+    // The second run sees the committed row; the third is a margin.
+    check_idempotency_token_passes(tx, account_id, token, fingerprint, 3).await
+}
+
+/// [`check_idempotency_token_in_tx`] with at most `passes` runs of the
+/// statement, for the tests of the bound.
+pub(super) async fn check_idempotency_token_passes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+    token: &str,
+    fingerprint: &str,
+    passes: usize,
+) -> Result<(), StorageError> {
+    for _ in 0..passes {
+        let row: Option<(String, bool)> = sqlx::query_as(
+            r"WITH ins AS (
             INSERT INTO idempotency_tokens (account_id, token, fingerprint)
             VALUES ($1, $2, $3)
             ON CONFLICT (account_id, token) DO UPDATE
@@ -516,17 +538,24 @@ pub(super) async fn check_idempotency_token_in_tx(
             AND created_at > NOW() - INTERVAL '10 minutes'
             AND NOT EXISTS (SELECT 1 FROM ins)
           LIMIT 1",
-    )
-    .bind(account_id)
-    .bind(token)
-    .bind(fingerprint)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db_error)?;
+        )
+        .bind(account_id)
+        .bind(token)
+        .bind(fingerprint)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?;
 
-    match row {
-        Some((_, true)) | None => Ok(()),
-        Some((stored, false)) if stored == fingerprint => Err(StorageError::IdempotentReplay),
-        Some((_, false)) => Err(StorageError::IdempotentMismatch),
+        match row {
+            Some((_, true)) => return Ok(()),
+            Some((stored, false)) if stored == fingerprint => {
+                return Err(StorageError::IdempotentReplay);
+            }
+            Some((_, false)) => return Err(StorageError::IdempotentMismatch),
+            None => {}
+        }
     }
+    Err(StorageError::Transient(
+        "the idempotency token row was neither inserted nor read".to_owned(),
+    ))
 }

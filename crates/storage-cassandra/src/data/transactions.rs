@@ -22,7 +22,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::CassandraEngine;
-use crate::cassandra_util::{Stmt, get_column, query_optional};
+use crate::cassandra_util::{Stmt, get_column};
 use crate::data::ddl::data_table_name;
 use crate::data::transaction_ledger::{LedgerOp, TransactionState};
 use crate::data::{
@@ -420,20 +420,16 @@ impl CassandraEngine {
 
         let account_keyspace = self.account_keyspace(first_account);
 
-        // Check the account-scoped idempotency token before creating the ledger.
+        // A token 1.1.0 or earlier stored answers here, before this send
+        // writes anything (see `idempotency_token`).
         if let Some((idempotency_account, token, fingerprint)) = idempotency {
             if idempotency_account != first_account {
                 return Err(StorageError::Validation(
                     "Idempotency account does not match transaction account".to_owned(),
                 ));
             }
-            self.check_idempotency_token(
-                &self.catalog_keyspace(),
-                idempotency_account,
-                token,
-                fingerprint,
-            )
-            .await?;
+            self.check_legacy_token(idempotency_account, token, fingerprint)
+                .await?;
         }
 
         // Generate unique transaction ID
@@ -457,6 +453,18 @@ impl CassandraEngine {
         )
         .await?;
 
+        // The token is reserved after the ledger entry exists, so a send
+        // that finds it in flight can tell a live holder from one that ended.
+        if let Some((idempotency_account, token, fingerprint)) = idempotency
+            && let Err(e) = self
+                .reserve_idempotency_token(idempotency_account, token, fingerprint, txn_id)
+                .await
+        {
+            self.delete_ledger_entry_logged(&account_keyspace, txn_id)
+                .await;
+            return Err(e);
+        }
+
         // T4.2: PREPARE phase - returns computed item_data for UPDATE ops
         let prepare_result = self.execute_prepare_phase(ops, txn_id, started_at).await;
 
@@ -472,24 +480,36 @@ impl CassandraEngine {
                     }
                     ledger_op.pre_commit_item_data = pre_commit.clone();
                 }
-                // Update ledger blob with full data before transitioning to COMMITTING
-                self.update_ledger_blob(&account_keyspace, txn_id, &ledger_ops)
-                    .await?;
+                // The token row loses its TTL before the entry can reach
+                // COMMITTING; a row that expired or was released stops the send.
+                if let Some((idempotency_account, token, fingerprint)) = idempotency
+                    && !self
+                        .pin_token_row(idempotency_account, token, fingerprint, txn_id)
+                        .await?
+                {
+                    return Err(self.stand_down(ops, txn_id).await);
+                }
+                // Store the full ledger and move it to COMMITTING in one
+                // conditional write. It does not apply when the recovery
+                // worker took the entry over: the worker is rolling the
+                // transaction back and owns its token, so this send undoes
+                // its own markers and does not commit.
+                if !self
+                    .commit_ledger_entry(&account_keyspace, txn_id, &ledger_ops)
+                    .await?
+                {
+                    return Err(self.stand_down(ops, txn_id).await);
+                }
                 // T4.3: COMMIT phase
                 let prepared_items: Vec<Option<String>> =
                     computed_items.iter().map(|(c, _)| c.clone()).collect();
-                self.execute_commit_phase(
-                    &account_keyspace,
-                    ops,
-                    &prepared_items,
-                    txn_id,
-                    started_at,
-                )
-                .await?;
+                self.execute_commit_phase(ops, &prepared_items, txn_id, started_at)
+                    .await?;
                 // The (old, new) image of each member: PREPARE's read for the
                 // old one, the request's item (Put) or the computed post-image
                 // (Update) for the new one.
-                ops.iter()
+                let images: extenddb_storage::TransactWriteImages = ops
+                    .iter()
                     .zip(&computed_items)
                     .map(|(op, (post, pre))| {
                         let parse = |json: &Option<String>| {
@@ -510,7 +530,34 @@ impl CassandraEngine {
                         };
                         Ok((old, new))
                     })
-                    .collect()
+                    .collect::<Result<_, StorageError>>()?;
+                // The transaction committed. The token is marked committed
+                // before the ledger entry goes; a mark or a delete that fails
+                // leaves both to the recovery worker, which marks the token
+                // when it resolves the COMMITTING entry, and the send still
+                // answers the commit.
+                if let Some((idempotency_account, token, fingerprint)) = idempotency {
+                    crate::test_hooks::transact_token::before_token_resolved(idempotency_account)
+                        .await;
+                    if let Err(e) = self
+                        .resolve_idempotency_token(
+                            idempotency_account,
+                            token,
+                            fingerprint,
+                            txn_id,
+                            true,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            "transact_write: token of committed txn {txn_id} not marked: {e}"
+                        );
+                        return Ok(images);
+                    }
+                }
+                self.delete_ledger_entry_logged(&account_keyspace, txn_id)
+                    .await;
+                Ok(images)
             }
             Err(reasons) => {
                 // T4.4: ROLLBACK phase
@@ -518,22 +565,43 @@ impl CassandraEngine {
                     "transact_write: PREPARE failed ({} reasons), rolling back txn {txn_id}",
                     reasons.len()
                 );
-                if let Err(e) = self
+                let rolled_back = match self
                     .execute_rollback_phase(&account_keyspace, ops, txn_id)
                     .await
                 {
-                    // Rollback failures are recoverable by the background worker.
-                    // Do not replace the original cancellation error.
-                    tracing::error!("transact_write: rollback failed for txn {txn_id}: {e}");
-                }
-                // B5: release the token so a retry with the same token can proceed.
-                if let Some((idempotency_account, token, _)) = idempotency {
-                    self.delete_idempotency_token(
-                        &self.catalog_keyspace(),
-                        idempotency_account,
-                        token,
-                    )
-                    .await;
+                    Ok(()) => true,
+                    Err(e) => {
+                        // Rollback failures are recoverable by the background
+                        // worker, which keeps the ledger entry. Do not replace
+                        // the original cancellation error.
+                        tracing::error!("transact_write: rollback failed for txn {txn_id}: {e}");
+                        false
+                    }
+                };
+                // Release the token so a retry with the same token runs, then
+                // delete the ledger entry.
+                if let Some((idempotency_account, token, fingerprint)) = idempotency {
+                    crate::test_hooks::transact_token::before_token_resolved(idempotency_account)
+                        .await;
+                    if let Err(e) = self
+                        .resolve_idempotency_token(
+                            idempotency_account,
+                            token,
+                            fingerprint,
+                            txn_id,
+                            false,
+                        )
+                        .await
+                    {
+                        // The recovery worker releases it with the entry.
+                        tracing::warn!("transact_write: token of txn {txn_id} not released: {e}");
+                    } else if rolled_back {
+                        self.delete_ledger_entry_logged(&account_keyspace, txn_id)
+                            .await;
+                    }
+                } else if rolled_back {
+                    self.delete_ledger_entry_logged(&account_keyspace, txn_id)
+                        .await;
                 }
                 // Key faults leave PREPARE under internal reason codes; the
                 // shared resolver applies the service's precedence across
@@ -1050,16 +1118,12 @@ impl CassandraEngine {
     /// anyway.
     async fn execute_commit_phase(
         &self,
-        account_keyspace: &str,
         ops: &[TransactWriteOp<'_>],
         prepared_items: &[Option<String>],
         txn_id: Uuid,
         txn_timestamp: i64,
     ) -> Result<(), StorageError> {
-        // Update ledger state to 'committing'
-        self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
-            .await?;
-
+        // The caller moved the entry to COMMITTING (`commit_ledger_entry`).
         // Capture the pre-commit image of every item on a TTL-enabled table.
         // Reconciliation needs it to retire the expiration entry the item had
         // *before* this transaction: unlike an ordinary write, a transactional
@@ -1118,9 +1182,7 @@ impl CassandraEngine {
             }
         }
 
-        // Delete transaction from ledger
-        self.delete_ledger_entry(account_keyspace, txn_id).await?;
-
+        // The caller resolves the token row, then deletes the ledger entry.
         Ok(())
     }
 
@@ -1131,9 +1193,16 @@ impl CassandraEngine {
         ops: &[TransactWriteOp<'_>],
         txn_id: Uuid,
     ) -> Result<(), StorageError> {
-        // Update ledger state to 'rollback' (uses CANCELLING state)
-        self.update_ledger_state(account_keyspace, txn_id, TransactionState::Cancelling)
-            .await?;
+        // Move the entry to CANCELLING. It does not apply when the recovery
+        // worker moved it first; the worker rolls back too, and both
+        // rollbacks are conditional on this transaction's markers.
+        self.transition_ledger_state(
+            account_keyspace,
+            txn_id,
+            TransactionState::Preparing,
+            TransactionState::Cancelling,
+        )
+        .await?;
 
         // TODO: Execute ROLLBACK operations for each item in parallel
         // For now, sequential execution
@@ -1146,9 +1215,7 @@ impl CassandraEngine {
             }
         }
 
-        // Delete transaction from ledger
-        self.delete_ledger_entry(account_keyspace, txn_id).await?;
-
+        // The caller resolves the token row, then deletes the ledger entry.
         Ok(())
     }
 }
@@ -1259,100 +1326,6 @@ impl CassandraEngine {
                 })
             })
             .collect()
-    }
-
-    /// Check and reserve an account-scoped idempotency token.
-    ///
-    /// Returns `Ok(())` when the token is freshly reserved.
-    /// Returns `Err(IdempotentReplay)` / `Err(IdempotentMismatch)` when already present.
-    async fn check_idempotency_token(
-        &self,
-        keyspace: &str,
-        account_id: &str,
-        token: &str,
-        fingerprint: &str,
-    ) -> Result<(), StorageError> {
-        let select_query = format!(
-            "SELECT fingerprint FROM {keyspace}.idempotency_tokens_by_account \
-             WHERE account_id = ? AND \"token\" = ?"
-        );
-
-        // Fast path: token already present (common on retry).
-        if let Some(row) = query_optional::<StorageError>(
-            &self.session,
-            &select_query,
-            cdrs_tokio::query_values!(account_id, token),
-            "check_idempotency_token",
-        )
-        .await?
-        {
-            let stored_fp: String = get_column(&row, "fingerprint", "check_idempotency_token")?;
-            return if stored_fp == fingerprint {
-                Err(StorageError::IdempotentReplay)
-            } else {
-                Err(StorageError::IdempotentMismatch)
-            };
-        }
-
-        // Reserve with LWT to handle concurrent requests racing on the same token.
-        let insert_query = format!(
-            "INSERT INTO {keyspace}.idempotency_tokens_by_account \
-             (account_id, \"token\", fingerprint, created_at) VALUES (?, ?, ?, ?) IF NOT EXISTS"
-        );
-        let now = crate::cassandra_util::now_millis();
-        let result = crate::cassandra_util::apply_lwt(
-            &self.session,
-            &insert_query,
-            cdrs_tokio::query_values!(account_id, token, fingerprint, now),
-            "check_idempotency_token insert",
-        )
-        .await?;
-
-        if !result {
-            // Lost the LWT race — read back to return the right error.
-            let row = query_optional::<StorageError>(
-                &self.session,
-                &select_query,
-                cdrs_tokio::query_values!(account_id, token),
-                "check_idempotency_token recheck",
-            )
-            .await?;
-            if let Some(row) = row {
-                let stored_fp: String =
-                    get_column(&row, "fingerprint", "check_idempotency_token recheck")?;
-                return if stored_fp == fingerprint {
-                    Err(StorageError::IdempotentReplay)
-                } else {
-                    Err(StorageError::IdempotentMismatch)
-                };
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Delete a previously reserved idempotency token.
-    ///
-    /// Called on every cancellation path to prevent token poisoning (B5): a
-    /// token reserved before the ledger is committed must be released if the
-    /// transaction is cancelled, so a retry with the same token can proceed.
-    async fn delete_idempotency_token(&self, keyspace: &str, account_id: &str, token: &str) {
-        let delete_query = format!(
-            "DELETE FROM {keyspace}.idempotency_tokens_by_account \
-             WHERE account_id = ? AND \"token\" = ?"
-        );
-        if let Err(e) = crate::cassandra_util::execute::<StorageError>(
-            &self.session,
-            &delete_query,
-            cdrs_tokio::query_values!(account_id, token),
-            "delete_idempotency_token",
-        )
-        .await
-        {
-            // Non-fatal: the token will eventually expire via Cassandra TTL.
-            // Log so it is visible in ops, but do not replace the original error.
-            tracing::warn!("delete_idempotency_token failed (token will expire): {e}");
-        }
     }
 
     /// Fetch an item for transaction (reads `item_data` and `prepared_txn_id`).
@@ -2243,7 +2216,7 @@ impl CassandraEngine {
     ///
     /// For items created during PREPARE (`created_to_prepare=true)`: DELETE the item
     /// For existing items: Clear `prepared_txn_id` to restore unprepared state
-    async fn rollback_single_operation(
+    pub(super) async fn rollback_single_operation(
         &self,
         op: &TransactWriteOp<'_>,
         txn_id: Uuid,
@@ -2350,12 +2323,12 @@ impl CassandraEngine {
         keyspace: &str,
         txn_id: Uuid,
     ) -> Result<(), StorageError> {
-        let entry = match self.read_ledger_entry(keyspace, txn_id).await? {
-            Some(e) => e,
-            None => return Ok(()), // already cleaned up
+        // Take the entry over from its send (see `transaction_recovery`).
+        let Some(entry) = self.claim_ledger_entry(keyspace, txn_id).await? else {
+            return Ok(()); // already cleaned up
         };
 
-        let ops = entry.parse_ops()?;
+        let ops = self.ops_on_live_tables(entry.parse_ops()?).await?;
         let state = TransactionState::from_str(&entry.state);
         let txn_timestamp = entry.started_at;
 
@@ -2439,6 +2412,19 @@ impl CassandraEngine {
                     }
                 }
             }
+        }
+
+        // The token the send held is marked committed or released before
+        // the entry goes, as the send itself does (see `idempotency_token`).
+        if let (Some(token), Some(fingerprint), Some(account_id)) = (
+            entry.client_token.as_deref(),
+            entry.request_fingerprint.as_deref(),
+            self.account_of_keyspace(keyspace),
+        ) {
+            let committed = state == Some(TransactionState::Committing);
+            self.resolve_idempotency_token(account_id, token, fingerprint, txn_id, committed)
+                .await?;
+            crate::test_hooks::transact_token::before_recovery_ledger_delete(account_id).await;
         }
 
         self.delete_ledger_entry(keyspace, txn_id).await

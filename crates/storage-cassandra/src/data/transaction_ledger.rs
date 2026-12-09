@@ -159,59 +159,66 @@ impl CassandraEngine {
         Ok(())
     }
 
-    /// Update ledger state.
-    pub async fn update_ledger_state(
+    /// Move the ledger entry from state `from` to `to`, a lightweight
+    /// transaction conditioned on `from`. Returns whether it applied. The
+    /// send and the recovery worker both move an entry through this, so the
+    /// one that moves it first decides the transaction: an entry the worker
+    /// moved from PREPARING to CANCELLING cannot then be committed by its
+    /// send. A statement that does not apply writes nothing, so it never
+    /// recreates an entry that was deleted.
+    pub async fn transition_ledger_state(
         &self,
         keyspace: &str,
         txn_id: Uuid,
-        new_state: TransactionState,
-    ) -> Result<(), StorageError> {
-        let query = format!("UPDATE {keyspace}.transaction_ledger SET state = ? WHERE txn_id = ?");
-
-        self.session
-            .run(
-                Stmt::Write,
-                &query,
-                cdrs_tokio::query_values!(
-                    new_state.as_str(),
-                    Bytes::new(txn_id.as_bytes().to_vec())
-                ),
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("update_ledger_state: {e}");
-                StorageError::Internal("Database error".to_owned())
-            })?;
-
-        Ok(())
+        from: TransactionState,
+        to: TransactionState,
+    ) -> Result<bool, StorageError> {
+        crate::cassandra_util::apply_lwt::<StorageError>(
+            &self.session,
+            &format!(
+                "UPDATE {keyspace}.transaction_ledger SET state = ? WHERE txn_id = ? IF state = ?"
+            ),
+            cdrs_tokio::query_values!(
+                to.as_str(),
+                Bytes::new(txn_id.as_bytes().to_vec()),
+                from.as_str()
+            ),
+            "transition_ledger_state",
+        )
+        .await
     }
 
-    /// Update the items blob in the ledger (called after PREPARE succeeds, before COMMITTING).
+    /// Store the full `LedgerOp` list and move the entry from PREPARING to
+    /// COMMITTING in one lightweight transaction (called after PREPARE
+    /// succeeds). Returns whether it applied: `false` when the recovery
+    /// worker took the entry over, or deleted it, and the send must not
+    /// commit.
     ///
-    /// This stores the full `LedgerOp` list so the recovery worker has everything
-    /// it needs to resume a COMMIT or execute a ROLLBACK without any in-memory state.
-    pub async fn update_ledger_blob(
+    /// The list gives the recovery worker everything it needs to resume a
+    /// COMMIT or execute a ROLLBACK without any in-memory state.
+    pub async fn commit_ledger_entry(
         &self,
         keyspace: &str,
         txn_id: Uuid,
         ops: &[LedgerOp],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let blob = serde_json::to_string(ops)
             .map_err(|e| StorageError::Internal(format!("serialize ledger ops: {e}")))?;
-        let query =
-            format!("UPDATE {keyspace}.transaction_ledger SET items_blob = ? WHERE txn_id = ?");
-        self.session
-            .run(
-                Stmt::Write,
-                &query,
-                cdrs_tokio::query_values!(blob, Bytes::new(txn_id.as_bytes().to_vec())),
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("update_ledger_blob: {e}");
-                StorageError::Internal("Database error".to_owned())
-            })?;
-        Ok(())
+        crate::cassandra_util::apply_lwt::<StorageError>(
+            &self.session,
+            &format!(
+                "UPDATE {keyspace}.transaction_ledger SET items_blob = ?, state = ? \
+                 WHERE txn_id = ? IF state = ?"
+            ),
+            cdrs_tokio::query_values!(
+                blob,
+                TransactionState::Committing.as_str(),
+                Bytes::new(txn_id.as_bytes().to_vec()),
+                TransactionState::Preparing.as_str()
+            ),
+            "commit_ledger_entry",
+        )
+        .await
     }
 
     /// Read a transaction ledger entry by ID.
@@ -254,6 +261,24 @@ impl CassandraEngine {
             request_fingerprint,
             items_blob,
         }))
+    }
+
+    /// Whether the ledger entry `txn_id` exists, read at `LOCAL_QUORUM`: the
+    /// level the entry's deletion is written at.
+    pub async fn ledger_entry_exists(
+        &self,
+        keyspace: &str,
+        txn_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let query = format!("SELECT txn_id FROM {keyspace}.transaction_ledger WHERE txn_id = ?");
+        let row = query_optional::<StorageError>(
+            &self.session,
+            &query,
+            cdrs_tokio::query_values!(Bytes::new(txn_id.as_bytes().to_vec())),
+            "ledger_entry_exists",
+        )
+        .await?;
+        Ok(row.is_some())
     }
 
     /// Scan for old transactions (for recovery worker).

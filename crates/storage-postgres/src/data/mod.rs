@@ -165,6 +165,8 @@ mod query;
 mod query_scan;
 mod transactions;
 mod tx_helpers;
+#[cfg(test)]
+mod tx_helpers_token_tests;
 mod update_item;
 pub mod vector_index;
 

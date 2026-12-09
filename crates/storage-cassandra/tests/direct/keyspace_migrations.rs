@@ -46,7 +46,8 @@ struct Schema {
 /// Migration 1's catalog body: the tables, index and columns of the
 /// catalog migrations V001 to V005 of 0.1.14 and earlier, apart from
 /// `continuous_backups` and `metrics`, which migrations 5 and 10 drop (see [`DROPPED`]), and with
-/// `account_metrics`, which migration 10 creates in place of `metrics`. The
+/// `account_metrics`, which migration 10 creates in place of `metrics`, and
+/// `transaction_tokens`, which migration 14 creates. The
 /// runner's ledger and the serving registrations are in neither list.
 const CATALOG: Schema = Schema {
     tables: &[
@@ -73,6 +74,7 @@ const CATALOG: Schema = Schema {
         "settings",
         "tables",
         "tags",
+        "transaction_tokens",
     ],
     indexes: &["tables_table_id_idx"],
     added_columns: &[

@@ -198,6 +198,8 @@ mod armed {
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
 
+pub mod transact_token;
+
 /// Make the jobs of `account_id` heartbeat every `interval` instead of
 /// `JOB_HEARTBEAT_INTERVAL`.
 #[cfg(feature = "test-hooks")]

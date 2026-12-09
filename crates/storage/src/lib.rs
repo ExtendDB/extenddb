@@ -514,6 +514,12 @@ pub trait DataEngine: Send + Sync {
     /// Returns [`StorageError::Internal`] on any other transaction or query failure.
     /// Returns [`StorageError::IdempotentReplay`] if the token matches a previous request.
     /// Returns [`StorageError::IdempotentMismatch`] if the token exists with different ops.
+    /// Returns [`StorageError::TransactionInProgress`] (Cassandra) if an
+    /// earlier send of the token has neither committed nor cancelled.
+    /// Returns [`StorageError::Transient`] when PostgreSQL's token statement
+    /// neither inserts nor reads the token in three passes, and on Cassandra
+    /// when the transaction recovery worker took the transaction over, or its
+    /// token row expired, before it committed.
     ///
     /// On success returns the `(old, new)` images of each member, in request
     /// order, for the engine to rate index writes from.

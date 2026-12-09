@@ -133,11 +133,31 @@ async fn test_update_ledger_state() {
         .await
         .unwrap();
 
+    // A transition from a state the entry is not in does not apply.
+    assert!(
+        !engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Cancelling,
+                TransactionState::Committing
+            )
+            .await
+            .unwrap()
+    );
+
     // Update state to committing
-    engine
-        .update_ledger_state(&keyspace, txn_id, TransactionState::Committing)
-        .await
-        .expect("Update state failed");
+    assert!(
+        engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Preparing,
+                TransactionState::Committing
+            )
+            .await
+            .expect("Update state failed")
+    );
 
     // Verify state changed
     let entry = engine
@@ -148,10 +168,17 @@ async fn test_update_ledger_state() {
     assert_eq!(entry.state, "COMMITTING");
 
     // Update to cancelling
-    engine
-        .update_ledger_state(&keyspace, txn_id, TransactionState::Cancelling)
-        .await
-        .unwrap();
+    assert!(
+        engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Committing,
+                TransactionState::Cancelling
+            )
+            .await
+            .unwrap()
+    );
 
     let entry = engine
         .read_ledger_entry(&keyspace, txn_id)
@@ -159,6 +186,27 @@ async fn test_update_ledger_state() {
         .unwrap()
         .unwrap();
     assert_eq!(entry.state, "CANCELLING");
+
+    // A transition of a deleted entry does not apply and leaves no entry.
+    engine.delete_ledger_entry(&keyspace, txn_id).await.unwrap();
+    assert!(
+        !engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Cancelling,
+                TransactionState::Committing
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        engine
+            .read_ledger_entry(&keyspace, txn_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
