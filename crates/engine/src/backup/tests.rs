@@ -43,6 +43,7 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 mod override_refusals;
+mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
@@ -27679,7 +27680,9 @@ async fn the_report_of_other_stores_names_status_entries_with_no_row() {
 
 /// The tombstone duty's removal names the store it listed the row with: a
 /// row a move rewrote to another store after the duty's fence is left for
-/// that store's duties.
+/// that store's duties. The prefix deletion before the removal runs in the
+/// configured store, the one the duty listed the row and its empty prefix
+/// in (the cycle's only store), once, under the row's own prefix.
 #[tokio::test]
 async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let mem = Arc::new(MemStore::default());
@@ -27699,6 +27702,7 @@ async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let cycle = cycle_on(&fake, &runtime).await;
     assert!(cycle.tombstones_removed.is_empty(), "{cycle:?}");
     assert_eq!(fake.rows.lock().unwrap()[&tombstone].store, old_store());
+    assert_eq!(*mem.deletes.lock().unwrap(), [prefix_of(&tombstone)]);
     assert_eq!(*fake.remove_attempts.lock().unwrap(), [tombstone]);
 }
 

@@ -154,8 +154,12 @@
 //!     the listing shows objects; a DELETED row whose prefix lists objects
 //!     has its prefix deleted; a FAILED or DELETED row whose prefix lists
 //!     nothing and whose `completed_at` is older than `failed_row_retention`
-//!     (the completed clock) is removed. Every age is the database's
-//!     comparison; the engine holds no clock.
+//!     (the completed clock) has its prefix deleted and then is removed: the
+//!     deletion takes what a listing hides (a put stopped mid-write leaves a
+//!     filesystem store's `.put-*.tmp` or an S3 multipart upload), which
+//!     nothing names once the row is gone, and a deletion that fails or does
+//!     not finish keeps the row for the next cycle. Every age is the
+//!     database's comparison; the engine holds no clock.
 //!   - Each deletion of a prefix and each removal of a tombstone, the
 //!     DELETING rows' included, runs the deletion fence first
 //!     ([`super::StoreFence`]): `extenddb-store.json` is re-read, and a
@@ -259,6 +263,9 @@ use super::job::JobEnv;
 use super::job::failure::{Written, write_status};
 use super::restore::{self, OTHER_STORE, TARGET_NOT_EMPTY};
 use super::{BackupRuntime, ConfiguredStore, StoreFence};
+
+mod tombstone_prefix;
+use tombstone_prefix::clear_hidden_entries;
 
 /// The two durations a reconciler reads from `[backup]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2149,8 +2156,10 @@ async fn delete_prefix_if_listed<S: BackupCatalog + ?Sized>(
 
 /// The tombstone duty (module doc): FAILED and DELETED rows whose
 /// `completed_at` is older than `retention` and whose prefix lists nothing
-/// are removed, each removal within [`DUTY_DELETION_BOUND`] of the claim's
-/// read; one that outlasts it stops the duty for this cycle.
+/// are removed once the store's deletion of the prefix has finished (it
+/// removes what the listing hides), the deletion and the removal within
+/// [`DUTY_DELETION_BOUND`] of the claim's read; one that outlasts it stops
+/// the duty for this cycle.
 async fn remove_tombstones<S: BackupCatalog + ?Sized>(
     duty: Duty<'_, S>,
     identity: &StoreIdentity,
@@ -2197,6 +2206,16 @@ async fn remove_tombstones<S: BackupCatalog + ?Sized>(
                 Fenced::Skip => continue,
                 Fenced::OutOfTime => return Ok(removed),
             };
+            // A listing does not show what a put stopped mid-write left
+            // (a filesystem store's `.put-*.tmp`, an in-progress S3
+            // multipart upload), and once the row is gone nothing names
+            // the prefix, so the prefix is deleted whole first, within the
+            // same deadline.
+            match clear_hidden_entries(store, &row, status, &prefix, deadline).await {
+                Acted::Done => {}
+                Acted::Skipped => continue,
+                Acted::OutOfTime => return Ok(removed),
+            }
             // Conditioned on the store the duty listed the row with: a row
             // `--move-store` moved since is the configured store's to
             // finish.
