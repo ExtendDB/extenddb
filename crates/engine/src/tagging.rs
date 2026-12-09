@@ -295,6 +295,51 @@ fn arn_storage_error(e: extenddb_storage::error::StorageError, arn: &str) -> Dyn
     }
 }
 
+/// True for a stream ARN in the caller's account. On such an ARN the service
+/// checks the length bounds of the tag members before the ARN's partition,
+/// service, region and table segment and before the table lookup, and after
+/// the account (measured 2026-12-09; see
+/// [`extenddb_core::validation::stream_tag`]). Another account's ARN is
+/// refused before it reaches the engine.
+fn stream_in_account(arn: &str, account_id: &str) -> bool {
+    extenddb_core::validation::is_stream_tag_arn(arn)
+        && extenddb_core::arn::fields(arn).is_some_and(|f| f.account == account_id)
+}
+
+/// The size of a tag operation's `ResourceArn`, read from the raw body so a
+/// request whose other members do not deserialize gets it too, as on the
+/// service (a 1601-byte ARN with no `Tags` or no `TagKeys`, measured
+/// 2026-12-09). The server checks it earlier, in its pre-catalog gate.
+fn check_body_arn_size(body: &Value) -> Result<(), DynamoDbError> {
+    match body.get("ResourceArn").and_then(Value::as_str) {
+        Some(arn) => extenddb_core::validation::check_tag_resource_arn_size(arn),
+        None => Ok(()),
+    }
+}
+
+/// The request checks a tag operation makes before any other check of its
+/// `ResourceArn`, after the size ([`check_body_arn_size`]): on a stream ARN
+/// in the caller's account the `lengths` bounds, then that the stream ARN's
+/// table segment and
+/// label can name a stream. The server answers that last case with `Invalid
+/// StreamArn` before the engine runs whenever the bounds pass; the check here
+/// keeps such an ARN from reaching storage on every path.
+fn check_tag_request_arn(
+    arn: &str,
+    account_id: &str,
+    lengths: impl FnOnce() -> Result<(), DynamoDbError>,
+) -> Result<(), DynamoDbError> {
+    if stream_in_account(arn, account_id) {
+        lengths()?;
+        if !extenddb_core::validation::stream_arn_segments_valid(arn) {
+            return Err(DynamoDbError::ValidationException(
+                "Invalid StreamArn".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Handle `TagResource` — add or overwrite tags on a resource.
 ///
 /// # Errors
@@ -309,6 +354,7 @@ pub async fn handle_tag_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    check_body_arn_size(&body)?;
     let input: TagResourceInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     if input.resource_arn.is_empty() {
@@ -317,6 +363,9 @@ pub async fn handle_tag_resource(
         ));
     }
 
+    check_tag_request_arn(&input.resource_arn, &ctx.account_id, || {
+        extenddb_core::validation::check_stream_tag_lengths(&input.resource_arn, &input.tags)
+    })?;
     let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
     validate_tags(&input.tags)?;
     // The service refuses a key that folds to `aws:` ahead of a DELETING
@@ -366,6 +415,7 @@ pub async fn handle_untag_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    check_body_arn_size(&body)?;
     let input: UntagResourceInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -375,6 +425,12 @@ pub async fn handle_untag_resource(
         ));
     }
 
+    check_tag_request_arn(&input.resource_arn, &ctx.account_id, || {
+        extenddb_core::validation::check_stream_tag_key_lengths(
+            &input.resource_arn,
+            &input.tag_keys,
+        )
+    })?;
     let fields = validate_arn_shape_and_account(&input.resource_arn, &ctx.account_id, &ctx.region)?;
     validate_tag_keys(&input.tag_keys)?;
     validate_arn_region_and_table(fields, &input.resource_arn, ctx, WhileDeleting::Refuse).await?;
@@ -403,6 +459,7 @@ pub async fn handle_list_tags_of_resource(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    check_body_arn_size(&body)?;
     let input: ListTagsOfResourceInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -411,6 +468,8 @@ pub async fn handle_list_tags_of_resource(
             "ResourceArn must not be empty".to_owned(),
         ));
     }
+
+    check_tag_request_arn(&input.resource_arn, &ctx.account_id, || Ok(()))?;
 
     // Served while the table is DELETING, with the tags, as the service serves
     // it in the first seconds of the window (measured 2026-10-25; the later

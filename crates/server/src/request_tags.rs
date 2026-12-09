@@ -104,6 +104,58 @@ pub(crate) fn validate_request_tags(operation: &str, input: &Value) -> Result<()
     }
 }
 
+/// The checks `table_name_gate` makes on a tag operation's `ResourceArn`
+/// before the catalog is read: first the 1600-byte size, which the service
+/// answers before the account check on every resource kind (measured
+/// 2026-12-09), then [`crate::arn_gate::check_tag_resource_arn`], with the tag
+/// checks it makes for a table ARN whose table segment fails the pattern. A
+/// stream ARN whose length bounds fail passes the second step, so the
+/// cross-account refusal and the IAM decision answer it first and the engine
+/// then reports the bounds. With the bounds met, a stream ARN with a table
+/// segment outside the pattern or U+0000 in its label is still refused here
+/// with `Invalid StreamArn`, before the IAM decision, as before; what the
+/// service answers there to a principal denied the action was not measured.
+///
+/// # Errors
+///
+/// `ValidationException` from the size, ARN or tag checks.
+pub(crate) fn check_tag_resource_arn(
+    operation: &str,
+    input: &Value,
+    arn: &str,
+) -> Result<(), DynamoDbError> {
+    extenddb_core::validation::check_tag_resource_arn_size(arn)?;
+    if stream_tag_lengths_fail(operation, input, arn) {
+        return Ok(());
+    }
+    crate::arn_gate::check_tag_resource_arn(arn, || validate_request_tags(operation, input))
+}
+
+/// True when `arn` is a stream ARN and it, or the `Tags` (`TagResource`) or
+/// `TagKeys` (`UntagResource`) member, fails the length bounds the service
+/// checks on a stream ARN. No message is built here. A member that does not
+/// parse is left to the engine.
+fn stream_tag_lengths_fail(operation: &str, input: &Value, arn: &str) -> bool {
+    use extenddb_core::validation::{
+        is_stream_tag_arn, stream_tag_key_lengths_fail, stream_tag_lengths_fail,
+    };
+    use serde::Deserialize;
+    if !is_stream_tag_arn(arn) {
+        return false;
+    }
+    match operation {
+        "TagResource" => input
+            .get("Tags")
+            .map(Vec::<extenddb_core::types::Tag>::deserialize)
+            .is_some_and(|tags| tags.is_ok_and(|t| stream_tag_lengths_fail(arn, &t))),
+        "UntagResource" => input
+            .get("TagKeys")
+            .map(Vec::<String>::deserialize)
+            .is_some_and(|keys| keys.is_ok_and(|k| stream_tag_key_lengths_fail(arn, &k))),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

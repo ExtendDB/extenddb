@@ -112,9 +112,7 @@ pub(crate) fn check_table_name_chars(
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
             with_str(input, "ResourceArn", |arn| {
-                arn_gate::check_tag_resource_arn(arn, || {
-                    crate::request_tags::validate_request_tags(operation, input)
-                })
+                crate::request_tags::check_tag_resource_arn(operation, input, arn)
             })
         }
         "DescribeStream" | "GetShardIterator" => {
