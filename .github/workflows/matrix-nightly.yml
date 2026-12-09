@@ -501,6 +501,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Start a three-node cluster
+        id: cluster
         # As cassandra-two-nodes starts two, with 1 GB of heap per node on
         # the 16 GB runner. PasswordAuthenticator is set in cassandra.yaml
         # before the first start of each node, as cassandra-storage runs
@@ -526,6 +527,9 @@ jobs:
                 echo "cassandra-rf3-$node ready after ${i} tries"
                 break
               fi
+              if [ "$i" = 120 ]; then
+                echo "cassandra-rf3-$node did not become ready" >&2; exit 1
+              fi
               sleep 2
             done
           done
@@ -544,7 +548,8 @@ jobs:
           EXTENDDB_TEST_CASSANDRA: required
           EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR: 3
       - name: TTL integration tests at RF 3
-        if: ${{ !cancelled() }}
+        # Also after the direct tests fail, but not without the cluster.
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         run: cargo test -p extenddb-storage-cassandra --test ttl_integration -- --test-threads=1
         env:
           EXTENDDB_TEST_CASSANDRA: required
