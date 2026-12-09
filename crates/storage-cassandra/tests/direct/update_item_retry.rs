@@ -320,6 +320,14 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable() {
                     () = pause.reached() => true,
                 }
             };
+            if !update {
+                let stored = engine.get_item(key_info, &key).await.expect("get_item");
+                assert_eq!(
+                    stored,
+                    Some(item_at(&key, round)),
+                    "{label}: the row at the release"
+                );
+            }
             pause.release();
             assert!(
                 dropped,
