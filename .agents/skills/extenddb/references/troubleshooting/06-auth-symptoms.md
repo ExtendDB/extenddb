@@ -19,7 +19,7 @@ Verify you are using the exact secret key returned when the access key was creat
 **Not to be confused with:**
 - `UnrecognizedClientException` — the access key ID is unknown to extenddb. An unknown or mistyped access key ID does NOT produce `InvalidSignatureException`; it produces `UnrecognizedClientException`. Do not tell the user that a wrong access key ID could surface as `InvalidSignatureException`.
 - `AccessDeniedException` — the user is authenticated but not authorized. If the signature is valid and the access key ID is known, the request reaches IAM policy evaluation; a missing Allow there produces `AccessDeniedException`, not `InvalidSignatureException`.
-- Clock skew, expired session tokens, region mismatches, and proxy header rewriting are NOT documented extenddb causes for this error. Do not add them as secondary diagnostics.
+- Clock skew, expired session tokens, and proxy header rewriting are NOT documented extenddb causes for this error. Do not add them as secondary diagnostics.
 
 **Source:** `docs/troubleshooting.md`, section "`InvalidSignatureException: The request signature we calculated does not match the signature you provided`", last synced 2026-05-12.
 

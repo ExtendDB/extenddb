@@ -31,6 +31,9 @@ use extenddb_core::validation::{
     validate_item_size, validate_key_sizes,
 };
 
+mod creation_parameters;
+use creation_parameters::validate_table_creation_parameters;
+
 /// The `ImportTable` work after the enabled check: create the table from
 /// `TableCreationParameters`, then read the items from the local file named by
 /// `FileSource` and insert them.
@@ -42,6 +45,12 @@ pub(super) async fn import_table(
 
     let start_time = epoch_seconds();
     let tcp = &input.table_creation_parameters;
+    let create_input = create_table_input_from_params(tcp);
+
+    // The service refuses parameters CreateTable would refuse before it reads
+    // the source: a bad name with an S3 bucket that does not exist is the
+    // name's refusal (measured 2026-11-02 and 2026-12-04).
+    validate_table_creation_parameters(&create_input, &ctx.limits)?;
 
     // Validate and canonicalize the source path before creating anything. Files
     // are namespaced per account, so a caller can only read beneath its own
@@ -68,8 +77,6 @@ pub(super) async fn import_table(
             ctx.limits.max_import_file_bytes
         )));
     }
-
-    let create_input = create_table_input_from_params(tcp);
 
     let table_desc = ctx
         .storage
@@ -322,49 +329,32 @@ pub(super) async fn export_table(
 
     let mut file = create_export_file(&output_path).await?;
 
-    let mut item_count: i64 = 0;
-    let max_export_items = ctx.limits.max_export_item_count;
-    let mut exclusive_start_key: Option<Item> = None;
-    loop {
-        let (items, last_key) = ctx
-            .storage
-            .scan(
-                &key_info,
-                Some(1000),
-                exclusive_start_key.as_ref(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .map_err(storage_err_to_dynamo)?;
-
-        item_count += i64::from(u16::try_from(items.len()).unwrap_or(u16::MAX));
-
-        if u64::try_from(item_count).unwrap_or(u64::MAX) > max_export_items {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Export item count exceeds maximum ({max_export_items})"
-            )));
-        }
-
-        for item in &items {
-            // One encoding for the export line and the backup data file.
-            let line = extenddb_core::backup_format::encode_item_line(item).map_err(|e| {
-                tracing::error!(internal_error = %e, "failed to serialize export item");
-                DynamoDbError::InternalServerError("Internal server error".to_owned())
-            })?;
-            tokio::io::AsyncWriteExt::write_all(&mut file, &line)
-                .await
-                .map_err(|_| {
-                    DynamoDbError::ValidationException("Cannot write export file".to_owned())
-                })?;
-        }
-
-        if last_key.is_none() {
-            break;
-        }
-        exclusive_start_key = last_key;
-    }
+    // The file at `output_path` is this export's own: `create_new` made it.
+    // `write_export_file` answers once every line is flushed and synced, and
+    // on any error or a dropped future removes the file while `output_path`
+    // still names it.
+    let item_count = crate::export_file::write_export_file(
+        &mut file,
+        &output_path,
+        ctx.limits.max_export_item_count,
+        |exclusive_start_key: Option<Item>| {
+            let (storage, key_info) = (&ctx.storage, &key_info);
+            async move {
+                storage
+                    .scan(
+                        key_info,
+                        Some(1000),
+                        exclusive_start_key.as_ref(),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(storage_err_to_dynamo)
+            }
+        },
+    )
+    .await?;
 
     let end_time = epoch_seconds();
     let export_arn = format!("{}:export/{}", input.table_arn, uuid::Uuid::new_v4());
@@ -417,9 +407,8 @@ fn create_table_input_from_params(tcp: &TableCreationParameters) -> CreateTableI
         table_throughput_mode: None,
         provisioned_throughput: tcp.provisioned_throughput.clone(),
         // TableCreationParameters has no table-level WarmThroughput, and an
-        // imported index's is cleared the same way: ImportTable does not run
-        // CreateTable's validation, so a value kept here would be stored
-        // unchecked. Imported tables and indexes report the defaults.
+        // imported index's is cleared the same way. Imported tables and
+        // indexes report the defaults.
         global_secondary_indexes: tcp.global_secondary_indexes.clone().map(|gsis| {
             gsis.into_iter()
                 .map(|gsi| extenddb_core::types::GsiInput {
@@ -475,7 +464,7 @@ fn epoch_seconds() -> f64 {
 }
 
 #[cfg(test)]
-mod import_warm_throughput_tests {
+mod import_table_tests {
     use super::*;
 
     /// An imported index's WarmThroughput is not stored, as the table's is
