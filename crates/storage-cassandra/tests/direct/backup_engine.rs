@@ -10468,11 +10468,6 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     // timestamps, finishes, and two items are deleted through the ACTIVE
     // table.
     tokio::time::sleep(Duration::from_millis(1_300)).await;
-    // By the stamp's own rule, so the bound holds whichever clock leads.
-    let successor_from = engine
-        .restore_write_stamp(&account_id)
-        .await
-        .expect("a reading by the stamp's rule");
     let successor = engine
         .claim_restore_dead(&key, Duration::from_secs(1), Some("successor:/s"))
         .await
@@ -10529,6 +10524,7 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     // The stalled writer lands its batch now. Its progress write then finds
     // the record no longer its own (the lost claim); its writes carry the
     // timestamp read before its check, so they change nothing.
+    let successor_versions = live_versions_by_sk(&engine, &account_id, &key.table_id).await;
     pause.release();
     let out = stalled.await.expect("the owner's task");
     assert!(
@@ -10561,13 +10557,10 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     }
     let versions = live_versions_by_sk(&engine, &account_id, &key.table_id).await;
     assert_eq!(versions.keys().collect::<Vec<_>>(), ["1", "3"]);
-    for (sk, version) in &versions {
-        assert!(
-            *version >= successor_from,
-            "item {sk} carries the successor's version ({version}), not the stalled writer's \
-             (before {successor_from})"
-        );
-    }
+    assert_eq!(
+        versions, successor_versions,
+        "items 1 and 3 carry the successor's versions, not the stalled writer's"
+    );
     // The surviving LSI row (item 3's) carries its base row's version.
     assert_eq!(
         stamps_by_attr(&engine, &account_id, &key.table_id, "sk", Some("lix")).await,

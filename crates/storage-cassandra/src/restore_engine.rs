@@ -237,9 +237,8 @@ impl CassandraEngine {
     /// (`backup_catalog::coordinator_now_millis`, to the millisecond). A
     /// later write through the ACTIVE target takes one of the two clocks, so
     /// it sorts above the restored rows whichever clock leads (#1529, the
-    /// module doc). Public so a direct test can take a bound by this rule.
-    #[doc(hidden)]
-    pub async fn restore_write_stamp(&self, account_id: &str) -> Result<i64, StorageError> {
+    /// module doc).
+    pub(crate) async fn restore_write_stamp(&self, account_id: &str) -> Result<i64, StorageError> {
         let (host_lead, coordinator_lead) =
             crate::test_hooks::restore_clock_leads_micros(account_id);
         let host = crate::data::version::now_micros().saturating_add(host_lead);
