@@ -197,3 +197,46 @@ async fn the_size_counts_a_name_at_each_use_before_a_missing_table() {
         "{missing:?}"
     );
 }
+
+/// A body that lacks a required member answers a ValidationException that
+/// names the member, ahead of a missing table. The service answers it so, with
+/// the position of the body's closing brace after the member name (measured on
+/// 2026-11-24, 2026-12-05 and 2026-12-07 in us-east-1). With several members
+/// missing, it names the first in the order `IndexName`, `SearchVector`,
+/// `TableName`, `TopK`, which is the order `SearchVectorsInput` declares them.
+#[tokio::test]
+async fn a_body_without_a_required_member_answers_validation_before_a_missing_table() {
+    let dir = TempDir::new().unwrap();
+    let ctx = context(&dir).await;
+    let rows: [(&[&str], &str); 15] = [
+        (&["TopK"], "TopK"),
+        (&["TableName"], "TableName"),
+        (&["IndexName"], "IndexName"),
+        (&["SearchVector"], "SearchVector"),
+        (&["TableName", "TopK"], "TableName"),
+        (&["SearchVector", "TopK"], "SearchVector"),
+        (&["TableName", "IndexName"], "IndexName"),
+        (&["TableName", "SearchVector"], "SearchVector"),
+        (&["IndexName", "SearchVector"], "IndexName"),
+        (&["IndexName", "TopK"], "IndexName"),
+        (&["TableName", "IndexName", "SearchVector"], "IndexName"),
+        (&["TableName", "IndexName", "TopK"], "IndexName"),
+        (&["TableName", "SearchVector", "TopK"], "SearchVector"),
+        (&["IndexName", "SearchVector", "TopK"], "IndexName"),
+        (
+            &["TableName", "IndexName", "SearchVector", "TopK"],
+            "IndexName",
+        ),
+    ];
+    for (removed, named) in rows {
+        let mut body = request("missing", 4, us(), None);
+        for member in removed {
+            body.as_object_mut().unwrap().remove(*member);
+        }
+        let refused = answer(&ctx, body).await;
+        assert!(
+            validation(&format!("missing field `{named}`"))(&refused),
+            "without {removed:?}: {refused:?}"
+        );
+    }
+}

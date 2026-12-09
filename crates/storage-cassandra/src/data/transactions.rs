@@ -401,12 +401,12 @@ impl CassandraEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<(&str, &str, &str)>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         // T4.1: Request parsing and ledger creation
 
         // Validate: all operations in same account (same keyspace)
         if ops.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let first_account = transact_write_op_account_id(&ops[0]);
@@ -485,7 +485,32 @@ impl CassandraEngine {
                     txn_id,
                     started_at,
                 )
-                .await
+                .await?;
+                // The (old, new) image of each member: PREPARE's read for the
+                // old one, the request's item (Put) or the computed post-image
+                // (Update) for the new one.
+                ops.iter()
+                    .zip(&computed_items)
+                    .map(|(op, (post, pre))| {
+                        let parse = |json: &Option<String>| {
+                            json.as_deref()
+                                .map(serde_json::from_str::<Item>)
+                                .transpose()
+                                .map_err(|e| StorageError::Internal(e.to_string()))
+                        };
+                        let new = match op {
+                            TransactWriteOp::Put { item, .. } => Some((*item).clone()),
+                            TransactWriteOp::Update { .. } => parse(post)?,
+                            TransactWriteOp::Delete { .. }
+                            | TransactWriteOp::ConditionCheck { .. } => None,
+                        };
+                        let old = match op {
+                            TransactWriteOp::ConditionCheck { .. } => None,
+                            _ => parse(pre)?,
+                        };
+                        Ok((old, new))
+                    })
+                    .collect()
             }
             Err(reasons) => {
                 // T4.4: ROLLBACK phase
@@ -2019,7 +2044,8 @@ impl CassandraEngine {
     /// marks a row that exists only because a PREPARE planted it, and rollback
     /// deletes such a row: `rollback_single_operation` and `recover_rollback_op`
     /// run `DELETE .. IF prepared_txn_id = ? AND created_to_prepare = true`
-    /// before they fall back to clearing `prepared_txn_id`. A committed row that
+    /// before they fall back to clearing the marker: `prepared_txn_id`, and in
+    /// `recover_rollback_op` also `prepared_txn_timestamp`. A committed row that
     /// kept the flag would match that DELETE when a later transaction that
     /// touched the key was cancelled, and the committed item would be lost.
     /// Clearing the flag here makes the DELETE skip the row.
@@ -2822,7 +2848,8 @@ impl CassandraEngine {
     /// Rollback a single operation during recovery.
     ///
     /// Tries DELETE with `IF prepared_txn_id = ? AND created_to_prepare = true` first.
-    /// Falls back to clearing `prepared_txn_id` for pre-existing items.
+    /// Falls back to clearing both marker columns: a row with no `item_data` that
+    /// keeps `prepared_txn_timestamp` makes a later `INSERT ... IF NOT EXISTS` fail.
     /// CHECK: same as above — deletes a marker planted for an absent checked item,
     /// a no-op if the checked item already existed.
     async fn recover_rollback_op(
@@ -2834,7 +2861,8 @@ impl CassandraEngine {
         // CHECK falls through to the generic logic below: a created_to_prepare
         // marker (planted when the checked item was absent) is deleted; a
         // pre-existing checked item was never prepared, so neither the DELETE nor
-        // the prepared_txn_id-clear UPDATE below applies to it — both are no-ops.
+        // the UPDATE below that clears both marker columns applies to it, and
+        // both are no-ops.
         let table = data_table_name(&op.table_id);
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
         let sk = ledger_sk(op)?;
@@ -2845,7 +2873,7 @@ impl CassandraEngine {
                  IF prepared_txn_id = ? AND created_to_prepare = true",
             );
             let uq = format!(
-                "UPDATE {keyspace}.{table} SET prepared_txn_id = null \
+                "UPDATE {keyspace}.{table} SET prepared_txn_id = null, prepared_txn_timestamp = null \
                  WHERE pk = ? AND {sk_col} = ? IF prepared_txn_id = ?",
             );
             let dr =
@@ -2862,7 +2890,7 @@ impl CassandraEngine {
                  IF prepared_txn_id = ? AND created_to_prepare = true",
             );
             let uq = format!(
-                "UPDATE {keyspace}.{table} SET prepared_txn_id = null \
+                "UPDATE {keyspace}.{table} SET prepared_txn_id = null, prepared_txn_timestamp = null \
                  WHERE pk = ? IF prepared_txn_id = ?",
             );
             let dr = self
@@ -2885,7 +2913,7 @@ impl CassandraEngine {
             return Ok(());
         }
 
-        // Item was pre-existing - clear the transaction marker
+        // Not a created_to_prepare row: clear the transaction marker
         let result = if let Some((sk_val, _sk_col)) = &sk {
             query_with_pk_sk_txnid(&self.session, &update_query, &op.pk, sk_val, txn_id_bytes).await
         } else {

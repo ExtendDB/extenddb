@@ -356,6 +356,115 @@ fn at_and_by_after_a_table_are_aliases() {
 }
 
 #[test]
+fn at_and_by_after_the_table_of_an_update_or_a_delete_are_read_as_in_a_select() {
+    // Measured 2026-12-07 on a table that does not exist and on a real one,
+    // each statement twice.
+    let at = "Statement wasn't well formed, can't be processed: Expected identifier for AT-alias";
+    let by = "Statement wasn't well formed, can't be processed: Expected identifier for BY-alias";
+    for (rest, expected) in [
+        ("AT x", ALIASING),
+        ("AT \"x\"", ALIASING),
+        ("BY x", ALIASING),
+        ("AT x BY y", ALIASING),
+        ("AS u AT x", ALIASING),
+        ("u AT x BY y", ALIASING),
+        ("AT 1", at),
+        ("AT 1 BY y", at),
+        ("AS u AT 1", at),
+        ("u AT 1", at),
+        ("AT", at),
+        ("BY 1", by),
+        ("AT x BY 1", by),
+        ("BY", by),
+    ] {
+        for sql in [
+            format!("UPDATE \"t\" {rest} SET a = 1 WHERE pk = 'p'"),
+            format!("DELETE FROM \"t\" {rest} WHERE pk = 'p'"),
+        ] {
+            assert_eq!(err(&sql), expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn an_alias_after_the_table_path_of_an_update_or_a_delete_is_refused_ahead_of_the_path() {
+    // An UPDATE and a DELETE answer as a SELECT does.
+    for path in [
+        "\"t\".\"\"",
+        "\"t\".\"gsi1\".\"z\"",
+        "\"t\".\"gsi1\"",
+        "\"t\".\"\".\"z\"",
+    ] {
+        for rest in ["AT x", "BY x", "u", "AS u", "u AT x"] {
+            for sql in [
+                format!("UPDATE {path} {rest} SET a = 1 WHERE pk = 'p'"),
+                format!("DELETE FROM {path} {rest} WHERE pk = 'p'"),
+                format!("SELECT * FROM {path} {rest} WHERE pk = 'p'"),
+            ] {
+                assert_eq!(err(&sql), ALIASING, "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn at_and_by_with_an_at_sign_name_are_refused_as_an_alias_with_no_name() {
+    // The same in a SELECT, an UPDATE and a DELETE.
+    let at = "Statement wasn't well formed, can't be processed: Expected identifier for AT-alias";
+    let by = "Statement wasn't well formed, can't be processed: Expected identifier for BY-alias";
+    for (rest, expected) in [("AT @x", at), ("BY @x", by), ("AT x BY @y", by)] {
+        for sql in [
+            format!("UPDATE \"t\" {rest} SET a = 1 WHERE pk = 'p'"),
+            format!("DELETE FROM \"t\" {rest} WHERE pk = 'p'"),
+            format!("SELECT * FROM \"t\" {rest} WHERE pk = 'p'"),
+        ] {
+            assert_eq!(err(&sql), expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_token_after_the_aliases_of_a_delete_is_a_leftover_token() {
+    let leftover =
+        "Statement wasn't well formed, can't be processed: Unexpected token after expression";
+    for rest in [
+        "AT x AT y",
+        "AT x foo",
+        "AT x.y",
+        "AT x AS y",
+        "BY x BY y",
+        "BY x AT y",
+        "AT x 1",
+        "AT x SET a = 1",
+    ] {
+        let sql = format!("DELETE FROM \"t\" {rest} WHERE pk = 'p'");
+        assert_eq!(err(&sql), leftover, "{sql}");
+    }
+    for rest in ["AT x WHERE pk = 'p'", "AT x;", "AT x RETURNING ALL OLD *"] {
+        let sql = format!("DELETE FROM \"t\" {rest}");
+        assert_eq!(err(&sql), ALIASING, "{sql}");
+    }
+}
+
+#[test]
+fn at_and_by_after_the_table_of_a_select_need_a_name() {
+    // The same texts as an UPDATE and a DELETE.
+    let at = "Statement wasn't well formed, can't be processed: Expected identifier for AT-alias";
+    let by = "Statement wasn't well formed, can't be processed: Expected identifier for BY-alias";
+    for (rest, expected) in [
+        ("AT 1", at),
+        ("at 1", at),
+        ("AT", at),
+        ("BY 1", by),
+        ("BY", by),
+        ("AT \"x\"", ALIASING),
+    ] {
+        let sql = format!("SELECT * FROM \"t\" {rest}");
+        assert_eq!(err(&sql), expected, "{sql}");
+    }
+}
+
+#[test]
 fn an_alias_is_refused_ahead_of_an_empty_index_name() {
     assert_eq!(
         err("SELECT * FROM \"t\".\"\" x WHERE pk = 'p'"),
