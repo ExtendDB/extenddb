@@ -12,7 +12,7 @@ description: "Upgrading an ExtendDB deployment from one version to the next, wit
 
 1.0.0 carries the same catalog migrations as 0.1.15, 1 to 12. A catalog that 0.1.15 migrated is Current under 1.0.0, so a deployment on 0.1.15 stops its servers and starts the 1.0.0 binary with no `migrate` step, and a rollback to 0.1.15 starts the 0.1.15 binary on the same catalog and configuration while the deployment has not run `extenddb encryption-key switch`. 1.0.0 also refuses to start on a catalog key that is not 32 bytes in base64 (0.1.15 started on one and failed every signed request), keeps the key in locked memory, and adds an optional KEK file outside the catalog (see [the v1.0.0 entry](#v100-the-catalog-key-is-checked-at-startup-and-kept-in-locked-memory-a-kek-file-is-optional)). On Cassandra, 1.0.0 reads and writes at `LOCAL_QUORUM` where 0.1.15 read many of its rows at `ONE`, so a request fails while fewer than a quorum of its keyspace's replicas are up, which at a replication factor of 2 means one replica down: use a replication factor of 3 before the upgrade (see [the v1.0.0 entry](#v100-cassandra-reads-and-writes-at-local_quorum)). The paragraphs below on catalog migrations 1 to 12, and on a rollback to 0.1.14 or an earlier release, are for a deployment on 0.1.14 or an earlier release. The notes on `[backup.store]` and on backups taken by 0.1.14 and earlier releases apply to every deployment.
 
-This release versions the PostgreSQL, SQLite, Cassandra and MongoDB catalogs by a migration ledger and carries catalog migrations 1 to 12, which `extenddb migrate --list` prints. **Every deployment created by 0.1.14 or an earlier release runs `extenddb migrate --yes` once** before a server of this release starts on it, or starts that server once with `extenddb serve --migrate` ([Applying migrations at startup](#applying-migrations-at-startup)): by default a server refuses a catalog with pending migrations. Migration 1 brings the catalog of every earlier release to migration 1's schema, migration 5 drops `continuous_backups`, a table and on MongoDB a collection (see [Catalog 0.0.5](#catalog-005)), and migration 6 adds the backup catalog index and the restore job records ([below](#migration-6-the-backup-catalog-index)). Migration 7 adds the `stream_pending` table to the PostgreSQL data database, where a write stores its stream record until the record gets its sequence number after the write commits; it does not apply to the other backends. Migration 8 adds the `restore_progress` table to the PostgreSQL data database, where a store-backed restore records each data file it applied; it does not apply on the other backends either.
+This release versions the PostgreSQL, SQLite, Cassandra and MongoDB catalogs by a migration ledger and carries catalog migrations 1 to 14, which `extenddb migrate --list` prints. **Every deployment created by 0.1.14 or an earlier release runs `extenddb migrate --yes` once** before a server of this release starts on it, or starts that server once with `extenddb serve --migrate` ([Applying migrations at startup](#applying-migrations-at-startup)): by default a server refuses a catalog with pending migrations. Migration 1 brings the catalog of every earlier release to migration 1's schema, migration 5 drops `continuous_backups`, a table and on MongoDB a collection (see [Catalog 0.0.5](#catalog-005)), and migration 6 adds the backup catalog index and the restore job records ([below](#migration-6-the-backup-catalog-index)). Migration 7 adds the `stream_pending` table to the PostgreSQL data database, where a write stores its stream record until the record gets its sequence number after the write commits; it does not apply to the other backends. Migration 8 adds the `restore_progress` table to the PostgreSQL data database, where a store-backed restore records each data file it applied; it does not apply on the other backends either.
 
 Migration 9, `warm_throughput`, adds a nullable `warm_throughput` column to the `tables` and `indexes` catalog tables on PostgreSQL, SQLite and Cassandra. It holds the `WarmThroughput` a client sets on a table or a global secondary index, which `DescribeTable` reports; nothing acts on the value (see [Differences from DynamoDB](../differences-from-dynamodb.md)). Tables created before the migration report the defaults for their billing mode. On MongoDB it changes nothing, since the catalog collections have no validator, and the ledger records it as not applicable. Migration 9 is breaking: to go back to a release without it, restore the backup taken before the upgrade (see [Rollback Procedure](#rollback-procedure)).
 
@@ -23,6 +23,10 @@ Migration 11 rewrites the attribute names that a PostgreSQL deployment stores in
 Migration 12, `unique_access_key_ids`, gives the MongoDB `access_keys` collection a unique index on the access key ID (see step 4 of the [general upgrade procedure](#general-upgrade-procedure)); it does not apply on the other backends.
 
 1.2.0 adds migration 13, `escape_control_chars`, which re-encodes the item documents that a PostgreSQL deployment stored before it, so that a document can hold U+0000, and runs only with every server of an earlier release stopped (see v1.2.0: U+0000 in strings on PostgreSQL and MongoDB in [Behavior Changes by Release](#behavior-changes-by-release)). It does not apply on the other backends, where `extenddb migrate --yes` records it as not applicable. A deployment on 0.1.15, 1.0.0 or 1.1.0 runs `extenddb migrate --yes` once for it, on every backend.
+
+Migration 14, `bulk_operations`, adds the bulk put items tables on PostgreSQL and SQLite; Cassandra and MongoDB record it as not applicable.
+
+Migration 14 is breaking on PostgreSQL and SQLite. A 1.1.0 server refuses the migrated catalog (`AheadIncompatible`), so a rollback to 1.1.0 restores the backup taken before the upgrade. MongoDB and Cassandra record the migration as not applicable, and 1.1.0 serves their migrated catalogs with a warning.
 
 Configure `[backup.store]` before the release that stops creating in-catalog backups. The [Backup and Restore manual](14-backup-and-restore.md) covers choosing and securing a store, the recovery figures, the restore drill, catalog-loss recovery and what to do with in-catalog backups. This section says what the upgrade changes. In this release, CreateBackup and RestoreTableFromBackup work as follows:
 
@@ -86,7 +90,7 @@ Exit status 6 means the migration lock, or a running server, was still held when
 
 `verify` also checks the connection to the data database. When that check fails, `verify` exits 1 on a Behind catalog instead of 3, because `migrate --yes` cannot apply the pending migrations while the data database cannot be reached. It still exits 4 or 5 for the statuses that need a person.
 
-A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 13 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, migration 11, which rewrites stored attribute names on PostgreSQL, and migration 13, which re-encodes stored strings on PostgreSQL, are not convergent: the repair skips them and prints a line for each that says so (see the v0.1.14 notes below).
+A migration is additive when the previous release serves the catalog correctly with it applied, and breaking otherwise. Migrations 1 to 7 and 9 to 14 are breaking. Migration 8 creates a table in the PostgreSQL data database that the previous release never reads; on PostgreSQL it is declared breaking only because the job that proves an additive declaration against the old binary does not yet exist (CONTRIBUTING, step 4 of adding a migration), and on SQLite, MongoDB and Cassandra it does not apply (`migrate --list` prints it as not applicable, and `migrate` counts it as additive). Do not run a server of 0.1.14 or an earlier release against a migrated catalog. A binary of those releases that writes to a migrated catalog (its `migrate --yes`, or a SQLite dev server) leaves it WrittenByOlderRelease. `migrate --yes --reconverge` repairs it by running the convergent migrations again. Migration 2, which rewrites stored policies, migration 11, which rewrites stored attribute names on PostgreSQL, and migration 13, which re-encodes stored strings on PostgreSQL, are not convergent: the repair skips them and prints a line for each that says so (see the v0.1.14 notes below).
 
 ### Migration 6: the backup catalog index
 
@@ -541,6 +545,49 @@ Do not run the Job as a Helm pre-upgrade hook. Helm runs that hook while the old
 `serve` exits with the codes of the [status table](#the-catalog-status): 1 for an error, for a store that is not a catalog in a production build, and under `apply` on PostgreSQL when the ownership notes refuse the run; 3 for a catalog behind it under `refuse`; 4 and 5 as listed there; and 6 under `apply` when the lock or a running server outlasted `catalog_upgrade_lock_timeout`. Under both values a server also exits 6, without waiting, when a migration holds the lock as it registers.
 
 In daemon mode, the default, `serve` reads the status before it forks, and under `apply` it migrates before it forks too, so the invoking shell receives these codes and the message on stderr. After the fork the server registers, then reads the lock and the status again. A server that stops there, for example with 6 because a `migrate --yes` started between the two reads of the status, writes its message to syslog. The invoking shell then sees exit status 1 when the server stopped within about 3 seconds of the fork, and 0 when it stopped later. Under `--foreground` every code and message reaches the caller.
+
+## Bulk Operations During Backup and Restore
+
+A bulk operation's progress lives in both databases. The catalog holds its
+row in `bulk_operations` and its input files in `bulk_operation_input_files`:
+status, counters, resume cursor, and lease. The data database holds the rows
+the operation wrote, the `bulk_row_outcomes` ledger, which records each row
+written past the last checkpoint with its outcome and what it replaced, and
+the `bulk_write_owners` record that names the claim allowed to write. The
+two are a matched pair: the cursor names how far the data rows and the
+ledger have advanced.
+
+Dumps taken while an operation is running hold whatever rows were committed
+when each `pg_dump` read began. That is some prefix of the load unrelated to
+any checkpoint, and the catalog dump holds the cursor as of its own read. If
+the two dumps are not taken at one quiet moment they are already a
+mismatched pair. A base backup of PostgreSQL and a `VACUUM INTO` copy of
+SQLite hold the catalog and the data as of one instant. The Admin Guide
+gives both in Data Recovery.
+
+On restore, bring both databases back to the same point. Restoring them to
+different points leaves a runner to resume against a mismatched pair. A
+resumed runner reads the input from the cursor forward and never re-reads the
+rows behind it:
+
+- Catalog behind the data (the rollback procedure above restores only the
+  catalog). The cursor moves back, so the runner applies the input rows
+  after it again. The ledger keeps only the rows past the latest checkpoint,
+  so it does not cover them. A plain put writes the same item again. A
+  condition row is evaluated again against the item now in the table, so it
+  can fail where it passed before, and the operation's counters and reports
+  come from the second evaluation.
+- Data behind the catalog. The cursor stays ahead of the rows the data
+  restore removed, so the runner starts past them and never writes them
+  again. Those rows are missing from the table while the catalog counters
+  report them as processed. This loses data with no error.
+
+Before dumps you intend to restore from, stop every server, or quiesce bulk
+operations first.
+Cancel every non-terminal operation (see the Admin Guide, Cancelling a bulk
+operation as the operator), or lower `max_concurrent_bulk_operations` to stop
+new starts and let the running operations finish. Then back up both
+databases, and on restore bring both back to the same point.
 
 ## Version History
 

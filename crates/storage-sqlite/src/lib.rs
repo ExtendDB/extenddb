@@ -166,6 +166,7 @@ mod backup_catalog;
 // `Bootstrapper`; its `destroy` takes the serve lock, compiled off wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod bootstrapper;
+mod bulk_operation_store;
 mod catalog_store;
 pub mod config;
 mod create_table;

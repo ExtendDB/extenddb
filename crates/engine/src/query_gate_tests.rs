@@ -16,7 +16,6 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType, TableKeyInfo,
 };
@@ -24,7 +23,7 @@ use extenddb_storage_sqlite::SqliteEngine;
 
 use super::handle_query;
 use crate::query_key_values::KEY_CONDITION_TYPE_MISMATCH;
-use crate::{AuthorizedKeyInfo, BackupRuntime, OperationContext};
+use crate::{AuthorizedKeyInfo, OperationContext};
 
 /// A context whose authorization snapshot holds table `kvt` with `key_schema`
 /// and `definitions`, so the request reads no catalog. Every request here is
@@ -66,19 +65,9 @@ async fn context(
     };
     let mut authorized_key_info = AuthorizedKeyInfo::new();
     authorized_key_info.insert("kvt".to_owned(), Some(info));
-    OperationContext {
-        storage: Arc::new(storage),
-        backup: Arc::new(BackupRuntime::new(1)),
-        limits: Arc::new(LimitsConfig::default()),
-        region: Arc::from("us-east-1"),
-        account_id: Arc::from("000000000000"),
-        import_paths: Arc::from(Vec::new()),
-        export_paths: Arc::from(Vec::new()),
-        authorized_key_info,
-        auth_cache: extenddb_auth::AuthCacheRegistry::default(),
-        table_key_info_lookup: None,
-        item_authorizer: None,
-    }
+    let mut ctx = crate::test_context::context_on(Arc::new(storage), "000000000000");
+    ctx.authorized_key_info = authorized_key_info;
+    ctx
 }
 
 /// The `ValidationException` text `body` answers.

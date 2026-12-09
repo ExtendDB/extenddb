@@ -99,10 +99,15 @@ wasm-bindgen-test = "0.3.80"
 # the crate, its dependencies and `wasm-bindgen-test`; every other target gets
 # the full set.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The checksum test, and the bulk operation store contract tests, which build
+# a real engine on a throwaway database file and drive it through the shared
+# cases in `extenddb-storage`.
 extenddb-storage = { path = "../storage", features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # `tests/backup_job_panic.rs` drives the engine's CreateBackup job and
-# reconciler against a `SqliteEngine` (the engine depends on `extenddb-storage`,
-# not on this crate, so the edge is acyclic).
+# reconciler against a `SqliteEngine`. The engine's normal dependencies name
+# `extenddb-storage`, not this crate, so the build has no cycle (the engine's
+# own tests use this crate as a dev-dependency).
 extenddb-engine = { path = "../engine" }
 extenddb-backup-store = { path = "../backup-store" }
 # The slow-statement test sets sqlx's threshold, a `log` level, and prints

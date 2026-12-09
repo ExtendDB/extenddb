@@ -429,6 +429,13 @@
 [limits]
 # The defaults match the DynamoDB service quotas. Override them only to test
 # edge cases.
+#
+# The bulk operation keys govern `StartBulkPutItems` and the workers that
+# drive it. The defaults of `max_concurrent_bulk_operations`,
+# `max_bulk_input_bytes`, `max_bulk_input_files`,
+# `max_bulk_input_object_bytes` and `max_bulk_client_token_chars` are
+# DynamoDB's quotas. The other bulk keys are ExtendDB's own, and DynamoDB has
+# no equivalent.
 
 # Maximum size of one item in bytes, attribute names and values included.
 # max_item_size_bytes = 409600
@@ -479,6 +486,136 @@
 # false, base tables follow the DynamoDB rule of one HASH key and at most one
 # RANGE key. Global secondary indexes allow multi-part keys regardless.
 # allow_multipart_table_keys = false
+
+# Non-terminal (`IN_PROGRESS` or `CANCELLING`) bulk operations one account
+# may have in each `PerformanceTier`. `STANDARD` and `ACCELERATED` count
+# separately, and each tier counts the operations of every client of the
+# account. At the limit, `StartBulkPutItems` in that tier answers
+# `LimitExceededException`. The default is the hosted service's quota of 5
+# per tier.
+# max_concurrent_bulk_operations = 5
+
+# Days a terminal bulk operation record is kept before the retention worker
+# purges it. Floored at 1 with a log line naming the key. A purge pass runs
+# at startup and daily after that. The record and its ledger rows are
+# removed; report files are not, see
+# [Reclaiming bulk report files](./manuals/05-admin-guide.md#reclaiming-bulk-report-files)
+# in the administration guide.
+# bulk_operation_retention_days = 30
+
+# Bulk operations one process runs at once. Floored at 1. Each running
+# operation that reads a zstd input can hold up to 128 MiB of decoder
+# memory, the largest decompression window a frame may declare and still be
+# read, so the worst case is this value times 128 MiB above the process's
+# baseline.
+# bulk_operation_worker_concurrency = 4
+
+# Of the concurrent runs, at most this many per account, so one account
+# cannot hold every slot. Floored at 1.
+# bulk_operation_worker_per_account = 2
+
+# Lease a runner holds on its bulk operation, in seconds, renewed at every
+# checkpoint, and every third of the lease while an input object's open or
+# read, the output check at the first report record, a report write or the
+# manifest write waits. After a crash, another process claims the operation
+# once the lease expires and resumes it from the last checkpoint, and no row
+# is written twice. A resume that finds the checkpoint where the previous
+# claim found it logs a WARN line; the tenth in a row ends the operation
+# without reading input and logs an ERROR line naming the outcome: `FAILED`
+# with `InternalServerError`, `FAILED` with the deleted-table failure when
+# the table is gone, or `CANCELLED` when a cancel is pending. On PostgreSQL
+# the lease is read and written on the database server's clock, so a
+# difference between the clocks of ExtendDB processes does not shorten it,
+# and the database ends a bulk operation transaction or bulk write batch
+# left idle for 10 seconds, so a stopped process releases the operation row,
+# and the row that names the claim allowed to write, within that time.
+# Floored at 1.
+# bulk_operation_lease_seconds = 60
+
+# Rows per checkpoint of a bulk operation. The runner persists its cursor,
+# counters, and report records after this many consumed lines. Floored at 1
+# and capped at 10,000; a value outside that range is adjusted at startup and
+# the server logs the adjustment naming the key.
+# bulk_put_batch_size = 25
+
+# Rows per storage transaction of a bulk operation. The runner hands this
+# many admitted rows to storage in one batch, so one commit covers them
+# instead of one per row. The batch also flushes at every checkpoint, so this
+# value is bounded by `bulk_put_batch_size`: raising it alone above the
+# checkpoint size has no effect (the server logs the clamp at startup); raise
+# both to widen the transaction. Capped at 100. Measured on PostgreSQL, a
+# 100-row transaction runs about 30 to 40 percent faster than a 25-row one on
+# plain input and about 28 percent faster on an indexed table, and it holds
+# its row locks about four times as long: online `PutItem` to a key inside an
+# in-flight batch waits for the batch's commit, and its p99.9 roughly doubled
+# from 25 to 100 in measurement. On SQLite the batch holds the process write
+# lock for its whole transaction, so every online write waits for it whatever
+# its key; measured, the default of 25 raised online write p99 from about
+# 1 ms to about 15 ms while a bulk load ran, and the default write pacer
+# (80,000 units per second) is above SQLite's write capacity so it does not
+# hold the load back. A SQLite deployment serving latency-sensitive online
+# writes during bulk loads should lower this key (1 to 10) or
+# `bulk_put_write_units_per_second`.
+# bulk_put_write_batch_rows = 25
+
+# Ceiling on the listed (compressed) input bytes of one bulk operation. It
+# applies on top of the documented quota of the operation's
+# `PerformanceTier`: 100 GB for `STANDARD` and 1 TB for `ACCELERATED`, where
+# 1 GB is 2^30 bytes. Above the lower of the two the operation ends `FAILED`
+# with `SizeLimitExceeded`. The default is the `ACCELERATED` quota, so each
+# tier's own quota binds.
+# max_bulk_input_bytes = 1099511627776
+
+# Listed input object count per bulk operation. Above it the operation ends
+# `FAILED` with `S3ObjectsCountLimitExceeded`, as the hosted service does at
+# its 50,000 quota. The listing stops one object past the cap and the
+# operation records no file, so a lower value bounds the catalog rows one
+# operation holds. On the filesystem store the walk examines only the entries
+# whose path can hold a key under the prefix. When it examines more than four
+# times this value of them, the operation ends the same way.
+# max_bulk_input_files = 50000
+
+# Size of one enumerated input object. Above it the Start is accepted and the
+# operation ends `FAILED` with `InputObjectTooLarge`, as the hosted service
+# does at 5 GiB.
+# max_bulk_input_object_bytes = 5368709120
+
+# Longest accepted `ClientToken` on `StartBulkPutItems` in characters
+# (Unicode code points), the unit DynamoDB counts. The default is the
+# DynamoDB limit. A longer token answers `ValidationException` naming the
+# configured limit.
+# max_bulk_client_token_chars = 1024
+
+# Longest accepted bulk input line in bytes. A longer line abandons the rest
+# of its file.
+# max_bulk_line_bytes = 4194304
+
+# Physical lines one bulk operation may consume, blank lines included.
+# Exceeding it fails the operation.
+# max_bulk_item_count = 100000000
+
+# Report records kept per bulk operation, both report kinds together. Records
+# beyond it are dropped and counted: `DescribeBulkOperation` returns the
+# count in `DroppedReportRecordCount`, the runner logs it when the operation
+# ends, and the terminal transition records it in `BulkReportRecordsDropped`.
+# The service documents no such cap. On SQLite the records of an operation
+# that has ended are deleted after its terminal transition, 2,000 per
+# statement, so other writes wait for one statement at a time.
+# max_bulk_report_records = 1000000
+
+# Serialized bytes of report records kept per bulk operation. A record whose
+# bytes would take the kept bytes past it is dropped and counted as for
+# `max_bulk_report_records`. The service documents no such cap.
+# max_bulk_report_bytes = 1073741824
+
+# Ceiling on bulk writes in one process, in write request units per second
+# (1 KB of item, rounded up, per unit). Shared by every operation the process
+# runs; bulk loads are held to this rate so request traffic on the same
+# server keeps the rest of the storage write path. The default equals
+# `per_account_max_wcu`. Lower it on a server that also serves
+# latency-sensitive traffic; `0` disables the ceiling. A request's own
+# `MaxWriteRequestUnits` paces that operation on top of it.
+# bulk_put_write_units_per_second = 80000
 
 # Maximum attribute name size in bytes.
 # max_attribute_name_bytes = 65535
@@ -785,3 +922,69 @@
 # Directories exports may write to, for example /var/lib/extenddb/exports.
 # Empty means exports are denied.
 # paths = []
+
+# [bulk]
+# Outside dev mode, bulk operations are disabled by default (secure default):
+# with no [bulk] section, `StartBulkPutItems` answers that bulk operations are
+# disabled. In dev mode with no [bulk] section, the filesystem store runs at
+# ./.extenddb/buckets under the directory `serve` was started in. The bulk put
+# operations read their input files and write their error reports through one
+# store, independent of [import] and [export]. The administration guide's
+# [Bulk operation store](./manuals/05-admin-guide.md#bulk-operation-store) and
+# [S3 store](./manuals/05-admin-guide.md#s3-store) sections say what the
+# server does with these keys.
+
+# Which store the section selects: "filesystem" or "s3", in any letter case.
+# store = "filesystem"
+
+# [bulk.filesystem]
+# The filesystem store reads and writes beneath one root. The layout is
+# {path}/{account id}/{S3Bucket}/...: the server creates {path} and the
+# per-account directories; the caller creates the bucket directories beneath
+# its own subtree and stages files there.
+#
+# Whoever can write beneath {path}/{account id} can feed data into any table
+# that account starts a load on, so an account's subtree is as trusted as the
+# mechanism that populates it.
+
+# The filesystem store's root. Required when `store = "filesystem"`. A
+# relative path is resolved against the working directory the server was
+# started from (the daemon's own working directory is `/`). No default.
+# path = "/var/lib/extenddb/buckets"
+
+# [bulk.s3]
+# The S3 store reads and writes the buckets the requests name, in AWS S3 or in
+# an S3-compatible service at `endpoint_url`, with the credentials of the
+# standard AWS credential chain (environment variables, the shared config and
+# credentials files, web identity, container and instance credentials). This
+# file holds no credentials, and [bulk.s3] is checked at startup whatever
+# store selects. A `store = "s3"` with no [bulk.s3] section takes every
+# default.
+#
+# Every caller reaches the buckets the server's credentials reach, as far as
+# its ExtendDB policies allow s3:ListBucket, s3:GetObject and s3:PutObject on
+# them; nothing else separates ExtendDB accounts on this store, and dev mode
+# evaluates no policy.
+
+# The region the S3 store signs for, and the first region a bucket is tried
+# in. One host label: lowercase letters, digits and hyphens, beginning and
+# ending with a letter or a digit. Unset, it is [server] region. No default
+# of its own.
+# region = "us-east-1"
+
+# An S3-compatible service: an absolute `http` or `https` URL with a host, an
+# optional port and an optional path. A URL with user information, a query or
+# a fragment refuses startup. So does an `http` URL whose host is not
+# loopback (127.x.y.z, ::1 or localhost), unless `allow_insecure_endpoint` is
+# true. Unset, the store sends its requests to AWS S3 for the region. No
+# default.
+# endpoint_url = "https://objects.example.internal:9000"
+
+# Accept an `http` `endpoint_url` whose host is not loopback; the server then
+# logs a warning at startup. Requests and responses to such an endpoint cross
+# the network unencrypted.
+# allow_insecure_endpoint = false
+
+# Address buckets in the URL path instead of the host name. Most
+# S3-compatible services need it set to true.
+# force_path_style = false

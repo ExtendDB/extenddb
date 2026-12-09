@@ -62,6 +62,28 @@ tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt", "io", "io-util"] }
 # The chunks the backup writer hands to the upload (`backup/job/writer.rs`).
 bytes = { workspace = true }
+# Used only by the bulk put subsystem (`bulk_put` in lib.rs), which is
+# compiled only off wasm32, as the backup subsystem is: it reads and writes
+# the bulk store (S3 or a filesystem root) and runs background workers.
+flate2 = "1"
+ruzstd = "0.9.1"
+md-5 = "0.10"
+rand = { workspace = true }
+# The bulk put S3 store: the shared S3 clients and the server's AWS
+# credentials, and the S3 client types the store's calls use.
+extenddb-s3 = { workspace = true }
+aws-sdk-s3 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# The bulk input and report layout is POSIX-only: the component walk and
+# handle-relative write discipline need openat/mkdirat/renameat/fcntl with
+# O_NOFOLLOW/O_NONBLOCK, all through rustix without unsafe. Pinned exactly
+# to the version already in Cargo.lock.
+rustix = { version = "=1.1.4", features = ["fs"] }
+# The export file's directory sync reads the error number of a failure, and
+# its tests lower the file size limit and check the effective uid.
+# `tests/private_modes.rs` sets umask 0.
+libc = { workspace = true }
 
 # The workspace `full` tokio feature pulls in `mio` (networking), which has no
 # wasm32 target. The engine's own wasm32 code names one tokio item,
@@ -71,15 +93,28 @@ bytes = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["rt"] }
 
 [dev-dependencies]
-# `start_paused` for the tests of timers that must not depend on the wall clock.
+# The runner behaviour tests drive a real storage engine. The engine crate
+# is backend-agnostic at runtime (it receives Arc<dyn StorageEngine>), so a
+# concrete backend appears here only as a test dependency; the sqlite
+# in-memory database gives each test an isolated engine with no file on
+# disk.
+extenddb-storage-sqlite = { path = "../storage-sqlite", features = ["memory"] }
+# The runner cases that must hold on both backends also run on a throwaway
+# PostgreSQL database when EXTENDDB_TEST_PG_CONNECTION_STRING names a
+# server; sqlx creates and drops that database.
+extenddb-storage-postgres = { path = "../storage-postgres" }
+sqlx = { workspace = true }
+# `test-util` gives the write pacer tests a paused clock, so a one-second
+# bucket is measured without a one-second sleep, and `start_paused` to the
+# tests of timers that must not depend on the wall clock.
 tokio = { workspace = true, features = ["test-util"] }
-# A storage engine for the tests that need an `OperationContext`.
-extenddb-storage-sqlite = { path = "../storage-sqlite" }
+# The S3 store's fault tests answer canned S3 responses through the SDK's
+# replay HTTP client, and build SDK configurations without reading the
+# environment.
+aws-smithy-http-client = { workspace = true, features = ["test-util"] }
+aws-config = { workspace = true }
+# The test hooks of the shared S3 clients (`S3Clients::new`, `with_retry`,
+# `RetryPolicy::NONE`).
+extenddb-s3 = { path = "../s3", features = ["test-util"] }
 # Scratch directories that are removed when a test panics.
 tempfile = "3"
-
-# The export file's directory sync reads the error number of a failure, and
-# its tests lower the file size limit and check the effective uid.
-# `tests/private_modes.rs` sets umask 0.
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }

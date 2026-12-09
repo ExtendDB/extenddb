@@ -203,7 +203,11 @@ impl Engine {
     /// refuses those operations before dispatch. Imports and exports
     /// are disabled (empty allow-lists — the browser has no filesystem). The
     /// backup runtime is present only off wasm, where the engine's backup
-    /// handlers read it; on wasm the engine refuses those operations.
+    /// handlers read it; on wasm the engine refuses those operations. The
+    /// bulk store fields are also present only off wasm, and are empty:
+    /// natively `StartBulkPutItems` answers that bulk operations are
+    /// disabled, and the other three bulk operations read the `SQLite` catalog.
+    /// On wasm the engine refuses all four.
     fn operation_context(&self) -> OperationContext {
         OperationContext {
             storage: Arc::clone(&self.storage),
@@ -214,10 +218,17 @@ impl Engine {
             account_id: Arc::clone(&self.account_id),
             import_paths: Arc::from(Vec::<Arc<PathBuf>>::new()),
             export_paths: Arc::from(Vec::<Arc<PathBuf>>::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            bulk: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bulk_authorizer: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bulk_principal: None,
             authorized_key_info: HashMap::new(),
             auth_cache: extenddb_auth::AuthCacheRegistry::empty(),
             table_key_info_lookup: None,
             item_authorizer: None,
+            metrics: Arc::new(extenddb_core::metrics::MetricsCollector::new()),
         }
     }
 }

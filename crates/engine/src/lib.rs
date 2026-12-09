@@ -27,6 +27,12 @@ mod backup_requests;
 pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
 mod batch_get_item;
 mod batch_write_item;
+// The bulk put subsystem reads its inputs from and writes its reports to an
+// S3 or filesystem store and runs background workers, none of which has a
+// wasm32 target, so it is compiled only off wasm, like `backup`; on wasm32
+// `dispatch` refuses its four operations with a ValidationException.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bulk_put;
 pub mod capacity_helpers;
 mod create_table;
 mod decimal_digits;
@@ -95,6 +101,8 @@ use partiql::PartiqlExecutor;
 
 pub use batch_get_item::handle_batch_get_item;
 pub use batch_write_item::handle_batch_write_item;
+#[cfg(not(target_arch = "wasm32"))]
+pub use bulk_put::worker::{bulk_operation_retention_worker, bulk_operation_worker};
 pub use create_table::handle_create_table;
 pub use create_table::storage_err_to_dynamo;
 pub use delete_item::handle_delete_item;
@@ -174,6 +182,10 @@ pub fn is_known_operation(operation: &str) -> bool {
             | "GetRecords"
             | "ImportTable"
             | "ExportTableToPointInTime"
+            | "StartBulkPutItems"
+            | "DescribeBulkOperation"
+            | "ListBulkOperations"
+            | "CancelBulkOperation"
             | "CreateBackup"
             | "DescribeBackup"
             | "ListBackups"
@@ -459,6 +471,24 @@ pub struct OperationContext {
     /// Allowed directories for export file operations. Empty means exports
     /// are disabled (secure default).
     pub export_paths: Arc<[Arc<PathBuf>]>,
+    /// The `[bulk]` store, resolved once at startup. Bulk operations read
+    /// inputs and write reports through it; on the filesystem store they
+    /// live beneath `{root}/{account id}/{S3Bucket}/...`. `None` means bulk
+    /// operations are disabled (secure default). Independent of
+    /// `import_paths` and `export_paths`, which serve `ImportTable` and
+    /// `ExportTableToPointInTime` only. Absent in the wasm build, which does
+    /// not compile the bulk put subsystem.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bulk: Option<Arc<bulk_put::store::BulkStore>>,
+    /// Evaluates the S3 actions a bulk operation performs as its caller.
+    /// `None` in developer mode, where every such check is skipped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bulk_authorizer: Option<Arc<dyn bulk_put::authorize::BulkAuthorizer>>,
+    /// The caller of a `StartBulkPutItems` request, captured by the server
+    /// and recorded on the operation; `None` for other operations and in
+    /// developer mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bulk_principal: Option<bulk_put::authorize::BulkPrincipal>,
     /// The `TableKeyInfo` the auth layer read for this request (P118
     /// optimization #2). Populated for single-table item operations, `Query`,
     /// `Scan`, and the batch and transaction operations; empty for table-level
@@ -478,6 +508,10 @@ pub struct OperationContext {
     /// (the statements of the PartiQL operations), which the server does not
     /// authorize before dispatch. `None` refuses every such read and write.
     pub item_authorizer: Option<Arc<dyn ItemAuthorizer>>,
+    /// Metrics collector for handler-recorded counters that the server layer
+    /// cannot derive from the response body, such as `BulkOperationsStarted`,
+    /// which only the start handler can tell apart from an idempotent replay.
+    pub metrics: Arc<extenddb_core::metrics::MetricsCollector>,
 }
 
 impl OperationContext {
@@ -614,6 +648,22 @@ pub async fn dispatch(
             .await
             .map(DispatchResult::body_only),
         #[cfg(not(target_arch = "wasm32"))]
+        "StartBulkPutItems" => bulk_put::handlers::handle_start_bulk_put_items(body, ctx)
+            .await
+            .map(DispatchResult::body_only),
+        #[cfg(not(target_arch = "wasm32"))]
+        "DescribeBulkOperation" => bulk_put::handlers::handle_describe_bulk_operation(body, ctx)
+            .await
+            .map(DispatchResult::body_only),
+        #[cfg(not(target_arch = "wasm32"))]
+        "ListBulkOperations" => bulk_put::handlers::handle_list_bulk_operations(body, ctx)
+            .await
+            .map(DispatchResult::body_only),
+        #[cfg(not(target_arch = "wasm32"))]
+        "CancelBulkOperation" => bulk_put::handlers::handle_cancel_bulk_operation(body, ctx)
+            .await
+            .map(DispatchResult::body_only),
+        #[cfg(not(target_arch = "wasm32"))]
         "CreateBackup" => backup::handle_create_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
@@ -654,15 +704,15 @@ pub async fn dispatch(
         // An arm above that is compiled only off wasm32 leaves its operation
         // known on wasm32 (`is_known_operation` is the same on every target)
         // but unserved there. Today these are the four store-backed backup
-        // operations: the `backup` module does not build for wasm32, because
-        // it uses the backup store's S3 client, whose network stack needs mio,
-        // and tokio's file I/O. Such an operation is refused with a
-        // ValidationException that names the build, not answered as unknown,
-        // and an arm gated the same way later is refused here too. This arm
-        // is compiled for wasm32 only because its message names wasm32: off
-        // wasm32, a known operation without an arm (an arm with a cfg of its
-        // own can leave one) answers UnknownOperationException from the last
-        // arm.
+        // operations and the four bulk operations: the `backup` and
+        // `bulk_put` modules do not build for wasm32, because they use an S3
+        // client, whose network stack needs mio, and tokio's file I/O. Such
+        // an operation is refused with a ValidationException that names the
+        // build, not answered as unknown, and an arm gated the same way later
+        // is refused here too. This arm is compiled for wasm32 only because
+        // its message names wasm32: off wasm32, a known operation without an
+        // arm (an arm with a cfg of its own can leave one) answers
+        // UnknownOperationException from the last arm.
         #[cfg(target_arch = "wasm32")]
         _ if is_known_operation(operation) => Err(DynamoDbError::ValidationException(
             extenddb_core::error::webassembly_unsupported_message(

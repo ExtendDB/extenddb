@@ -128,6 +128,11 @@ pub(crate) fn find(operation: &str, input: &Value, account_id: &str) -> Option<O
             batch_or_transaction(operation, input, account_id)
         }
         "ListStreams" | "ImportTable" | "ListTables" => None,
+        // `request_helpers/bulk.rs` answers another account's ARN itself, before any policy.
+        "StartBulkPutItems"
+        | "DescribeBulkOperation"
+        | "CancelBulkOperation"
+        | "ListBulkOperations" => None,
         _ if crate::table_name_gate::has_no_table_member(operation) => None,
         // An index query names the index ARN, built from the table ARN as
         // written (measured: `.../table/<T>/index/<I>`). SearchVectors names

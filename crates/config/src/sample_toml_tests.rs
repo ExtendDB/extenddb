@@ -12,22 +12,23 @@ use std::collections::BTreeSet;
 use crate::backup::{BackupConfig, BackupStoreConfig, FilesystemStoreConfig, S3StoreConfig};
 use crate::sample_toml_support as support;
 use crate::{
-    AppConfig, AuthCacheConfigToml, AuthConfig, EncryptionConfig, ImportExportPathConfig,
-    LoggingConfig, ServerConfig, TlsConfig,
+    AppConfig, AuthCacheConfigToml, AuthConfig, BulkConfig, BulkFilesystemConfig, BulkS3Config,
+    EncryptionConfig, ImportExportPathConfig, LoggingConfig, S3_CREDENTIAL_KEYS, ServerConfig,
+    TlsConfig,
 };
 use extenddb_core::limits::LimitsConfig;
 
 /// The top-level keys and the sections of the sample are the fields of
 /// `AppConfig`, under their serde names (`import` and `export` for
-/// `import_config` and `export_config`). The sections are its eight
-/// struct-valued fields; the tests below pin each one's keys.
+/// `import_config` and `export_config`). The sections are its nine
+/// struct-valued fields; the tests below pin the keys of each one.
 #[test]
 fn root_keys_are_the_app_config_fields() {
     let root = support::sample();
     assert_eq!(
         support::table_keys(&root),
         [
-            "auth", "backup", "export", "import", "limits", "logging", "server", "storage"
+            "auth", "backup", "bulk", "export", "import", "limits", "logging", "server", "storage"
         ]
     );
     let keys: BTreeSet<String> = root.keys().cloned().collect();
@@ -38,8 +39,8 @@ fn root_keys_are_the_app_config_fields() {
 /// shows them as none with an example) are exactly the keys the pin tests
 /// exclude from value comparison plus the keys with no struct default at all:
 /// `backend` (read by the custom `StorageConfig` deserializer), the three
-/// optional top-level keys, the two required backend keys and the two
-/// required backup store keys.
+/// optional top-level keys, the two required backend keys, the two
+/// required backup store keys and the bulk filesystem store's root.
 #[test]
 fn no_default_marker_matches_the_example_keys() {
     let mut expected: Vec<&str> = vec![
@@ -54,6 +55,8 @@ fn no_default_marker_matches_the_example_keys() {
         "backup.spool_path",
         "backup.store.s3.region",
         "backup.store.s3.endpoint",
+        "bulk.s3.region",
+        "bulk.s3.endpoint_url",
         // No struct default.
         "storage.backend",
         "docs_dir",
@@ -63,6 +66,7 @@ fn no_default_marker_matches_the_example_keys() {
         "storage.cassandra.contact_points",
         "backup.store.filesystem.path",
         "backup.store.s3.bucket",
+        "bulk.filesystem.path",
     ];
     expected.sort_unstable();
     assert_eq!(support::no_default_keys(), expected);
@@ -155,4 +159,33 @@ fn import_and_export_sections_match_path_config() {
     let root = support::sample();
     support::pin_with_default::<ImportExportPathConfig>(&root, "import", &[]);
     support::pin_with_default::<ImportExportPathConfig>(&root, "export", &[]);
+}
+
+/// `path` has no default and `region` and `endpoint_url` have none of their
+/// own, so the sample's values for them are examples and are not compared.
+/// `BulkS3Config` reads the six credential keys only so that startup can
+/// refuse them by name, and the sample leaves them out, so `[bulk.s3]` is
+/// compared without them: once with the values serde gives missing keys and
+/// once with the default a missing section takes.
+#[test]
+fn bulk_sections_match_the_bulk_config() {
+    let root = support::sample();
+    support::pin::<BulkConfig>(&root, "bulk", &[]);
+    support::pin::<BulkFilesystemConfig>(&root, "bulk.filesystem", &["path"]);
+    let mut fields = support::struct_fields::<BulkS3Config>();
+    for key in S3_CREDENTIAL_KEYS {
+        assert!(fields.remove(key), "{key} is not a field of BulkS3Config");
+    }
+    let missing_keys: BulkS3Config = toml::Value::Table(toml::Table::new())
+        .try_into()
+        .expect("every key of [bulk.s3] is optional");
+    let sample = support::section(&root, "bulk.s3", &[]);
+    let examples = ["region", "endpoint_url"];
+    for (what, value) in [
+        ("bulk.s3", missing_keys),
+        ("bulk.s3 (section left out)", BulkS3Config::default()),
+    ] {
+        let defaults = support::defaults(&value);
+        support::assert_pinned(what, &sample, &fields, &defaults, &examples);
+    }
 }

@@ -320,6 +320,15 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
             "SQLite stores U+0000 in strings as written, so its stored form of strings does not \
              change",
         ),
+        MigrationId::BulkOperations => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations",
+                "0014_bulk_operations.sql"
+            )],
+        },
     }
 }
 
@@ -382,4 +391,4 @@ mod released_tests;
 #[cfg(test)]
 mod serve_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
