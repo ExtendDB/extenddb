@@ -35,9 +35,11 @@ const TTL_SWEEP_RENEW_EVERY: usize = 64;
 /// every cycle until the generation is empty, so this only bounds one pass.
 const DRAIN_BATCH_SIZE: usize = 100;
 /// How long this server holds the REMOVE number that a stopped attempt's queue
-/// row saved: twice the 900 s sweep lease, so the retry that runs once the
-/// lease lapses still finds the number held. When another server runs the
-/// retry, this server's reads of the shard wait for this time at most.
+/// row saved, counted from the last attempt on this server: twice the 900 s
+/// sweep lease, so the retry that runs once the lease lapses still finds the
+/// number held. When another server runs the retry, GetRecords on this server
+/// returns no record of that shard above the number for this time after the
+/// last attempt here.
 const SAVED_REMOVE_HOLD: Duration = Duration::from_secs(2 * 900);
 /// Interval between full audits of a TTL-enabled table's expiration queue.
 ///
@@ -836,8 +838,9 @@ fn saved_remove_number(
 }
 
 /// Hold the REMOVE number `work_data` saved after this attempt returns or is
-/// dropped, for [`SAVED_REMOVE_HOLD`] at most: a later attempt stores the
-/// record at that number.
+/// dropped: a later attempt stores the record at that number. It stays held
+/// until an attempt on this server stores the record or aborts the work, or
+/// [`SAVED_REMOVE_HOLD`] after the last attempt on this server.
 fn keep_saved_number(
     storage: &CassandraEngine,
     key_info: &extenddb_core::types::TableKeyInfo,
