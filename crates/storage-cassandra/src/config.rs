@@ -12,7 +12,10 @@ use serde::{Deserialize, Deserializer};
 /// Environment overrides (`EXTENDDB__STORAGE__CASSANDRA__<KEY>`) reach this
 /// deserializer as strings, so the numeric fields accept their string form and
 /// `contact_points` accepts one comma-delimited string (issue #539).
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` is written by hand below so that the password is never printed.
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CassandraStorageConfig {
     /// Cassandra contact points (host:port)
@@ -23,6 +26,10 @@ pub struct CassandraStorageConfig {
     pub username: Option<String>,
 
     /// Password for authentication
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::redact::secret_string::opt_string"
+    )]
     pub password: Option<String>,
 
     /// Keyspace prefix (default: "extenddb"), in lower case. A prefix with an
@@ -76,6 +83,7 @@ pub struct CassandraStorageConfig {
 /// check off. The environment forms are
 /// `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct CassandraTlsConfig {
     /// Connect over TLS (default: true when the section is present). `false`
@@ -138,6 +146,28 @@ impl CassandraTlsConfig {
         ]
         .into_iter()
         .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
+    }
+}
+
+/// The password and the cached connection string (which holds it) are hidden,
+/// as in [`ConnectionParts`].
+impl std::fmt::Debug for CassandraStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CassandraStorageConfig")
+            .field("contact_points", &self.contact_points)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("keyspace_prefix", &self.keyspace_prefix)
+            .field("replication_factor", &self.replication_factor)
+            .field("datacenter", &self.datacenter)
+            .field("max_connections", &self.max_connections)
+            .field("tls", &self.tls)
+            .field(
+                "cached_connection_string",
+                &self.cached_connection_string.as_ref().map(|_| "<redacted>"),
+            )
+            .field("instance_id", &self.instance_id)
+            .finish()
     }
 }
 

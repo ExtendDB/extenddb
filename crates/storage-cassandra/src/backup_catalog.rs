@@ -94,8 +94,9 @@
 //! new entry's key) has that entry written again with its own store id and
 //! is not counted; and only otherwise is the new entry removed.
 //!
-//! A conditional write whose error is the driver's `Io` or `Timeout`, or the
-//! server's `WriteTimeout` or `WriteFailure`, has an unknown outcome
+//! A conditional write whose error is the driver's `Io` or `Timeout`, its
+//! error for a connection that closed while the write waited for its answer,
+//! or the server's `WriteTimeout` or `WriteFailure`, has an unknown outcome
 //! (`WriteOutcome::Unknown`: the Paxos round may still commit); every other
 //! error is `Err`.
 //!
@@ -221,6 +222,12 @@ pub async fn heartbeat_backup_row(
     crate::cassandra_util::lwt_applied(&result)
 }
 
+/// The driver's error for a request whose connection closed before the
+/// answer came. cdrs-tokio 9.1.0 closes a connection that does not answer a
+/// heartbeat within 10 s and fails each request on it with this text, also a
+/// request the node has already received.
+const CONNECTION_CLOSED: &str = "Connection closed while waiting for response!";
+
 /// Whether a write's outcome cannot be told from its error: the statement
 /// may have reached a replica before the answer was lost. A write timeout
 /// or failure on a lightweight transaction is the Paxos round not completing
@@ -228,6 +235,7 @@ pub async fn heartbeat_backup_row(
 fn outcome_unknown(error: &DriverError) -> bool {
     match error {
         DriverError::Io(_) | DriverError::Timeout(_) => true,
+        DriverError::General(text) => text == CONNECTION_CLOSED,
         DriverError::Server { body, .. } => matches!(
             body.ty,
             ErrorType::WriteTimeout(_) | ErrorType::WriteFailure(_)
@@ -3455,6 +3463,42 @@ mod tests {
         assert!(!outcome_unknown(&server_error(ErrorType::Invalid)));
         assert!(!outcome_unknown(&server_error(ErrorType::Syntax)));
         assert!(!outcome_unknown(&DriverError::General("x".to_owned())));
+    }
+
+    /// The error of a request that the node received and never answered,
+    /// when the driver closes the connection as it does after a missed
+    /// heartbeat (`mark_broken`), is an unknown outcome.
+    #[tokio::test]
+    async fn a_request_on_a_connection_the_driver_closes_is_unknown() {
+        use cdrs_tokio::cluster::KeyspaceHolder;
+        use cdrs_tokio::compression::Compression;
+        use cdrs_tokio::frame::frame_decoder::LegacyFrameDecoder;
+        use cdrs_tokio::frame::frame_encoder::LegacyFrameEncoder;
+        use cdrs_tokio::frame::{Envelope, Version};
+        use cdrs_tokio::transport::{CdrsTransport, TransportTcp};
+        use tokio::io::AsyncReadExt;
+
+        let (stream, mut node) = tokio::io::duplex(4096);
+        let transport = TransportTcp::with_stream(
+            stream,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9042),
+            std::sync::Arc::new(KeyspaceHolder::new(tokio::sync::watch::channel(None).0)),
+            None,
+            None,
+            Compression::None,
+            Box::new(LegacyFrameEncoder::default()),
+            Box::new(LegacyFrameDecoder::default()),
+            1,
+        )
+        .expect("transport");
+        let envelope = Envelope::new_req_options(Version::V4);
+        let (answer, ()) = tokio::join!(transport.write_envelope(&envelope, true), async {
+            let mut header = [0; 9];
+            node.read_exact(&mut header).await.expect("the request");
+            transport.mark_broken();
+        });
+        let error = answer.expect_err("no answer");
+        assert!(outcome_unknown(&error), "{error}");
     }
 
     #[test]
