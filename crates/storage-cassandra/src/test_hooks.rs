@@ -893,7 +893,7 @@ pub(crate) fn read_timeout(query: &str) -> Option<cdrs_tokio::error::Error> {
 /// A server error of `code`, `ReadTimeout` (0x1200) or `ReadFailure`
 /// (0x1300), decoded from a reply body at `LOCAL_QUORUM` with no replica
 /// answering.
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn read_error(code: i32) -> cdrs_tokio::error::Error {
     use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType};
     let body: &[u8] = if code == 0x1200 {

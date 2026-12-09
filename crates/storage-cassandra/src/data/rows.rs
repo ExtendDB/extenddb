@@ -200,3 +200,44 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_hooks::read_error;
+
+    /// `read_halving` from 1,025 rows, over a read that answers the error
+    /// `code` when it asks for more than `answers` rows: the sizes it asks
+    /// for, the size and the ceiling it leaves, the timeouts it counts, and
+    /// whether it answers rows. A read that times out at every size answers
+    /// the error at one row.
+    #[tokio::test]
+    async fn a_read_that_fails_or_times_out_runs_again_with_half_the_rows() {
+        let halving: &[usize] = &[1025, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1];
+        // (error code, most rows that answer, sizes asked, timeouts, rows)
+        let cases: [(i32, usize, &[usize], usize, bool); 3] = [
+            (0x1200, 64, &halving[..5], 4, true),
+            (0x1300, 512, &halving[..2], 0, true),
+            (0x1200, 0, halving, 10, false),
+        ];
+        for (code, answers, sizes, want_timeouts, rows) in cases {
+            let (mut limit, mut ceiling, mut timeouts, mut asked) = (1025, 1025, 0, Vec::new());
+            let result = read_halving(&mut limit, &mut ceiling, &mut timeouts, |size| {
+                asked.push(size);
+                let answer = if size <= answers {
+                    Ok(Vec::new())
+                } else {
+                    Err(("read", read_error(code)))
+                };
+                async move { answer }
+            })
+            .await;
+            let last = *sizes.last().expect("a size");
+            assert_eq!(
+                (asked.as_slice(), limit, ceiling, timeouts, result.is_ok()),
+                (sizes, last, last, want_timeouts, rows),
+                "{code:#x}"
+            );
+        }
+    }
+}
