@@ -92,10 +92,9 @@ async fn an_input_file_swapped_for_a_symlink_after_start_fails_with_access_denie
     h.write_input("part-000.json", &file_of(&plain_rows(3)));
     let files = h.enumerate().await;
 
-    let elsewhere =
-        std::env::temp_dir().join(format!("eb-bulk-elsewhere-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    std::fs::write(elsewhere.join("part-000.json"), file_of(&plain_rows(3))).unwrap();
+    // A directory outside the store root, removed when the case ends.
+    let elsewhere = Root::new();
+    std::fs::write(elsewhere.0.join("part-000.json"), file_of(&plain_rows(3))).unwrap();
     let input = h
         .store
         .0
@@ -103,7 +102,7 @@ async fn an_input_file_swapped_for_a_symlink_after_start_fails_with_access_denie
         .join(IN_BUCKET)
         .join("part-000.json");
     std::fs::remove_file(&input).unwrap();
-    std::os::unix::fs::symlink(elsewhere.join("part-000.json"), &input).unwrap();
+    std::os::unix::fs::symlink(elsewhere.0.join("part-000.json"), &input).unwrap();
 
     let record = h
         .run_to_end(files, input_config(false), both_reports(), config())
