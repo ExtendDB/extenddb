@@ -124,6 +124,22 @@
 # to the current instant and a value near `u64::MAX` overflows that addition.
 # request_timeout_secs = 30
 
+# What `serve` does with a catalog behind the binary: `refuse` exits 3 and
+# names the pending migrations, and `apply` runs them at startup as
+# `migrate --yes` does. A dev-mode build defaults to `apply`.
+# `serve --migrate` sets `apply` for one run. Under both values `serve`
+# refuses a catalog that is NeedsAttention, Changed, WrittenByOlderRelease,
+# AheadIncompatible or Uninitialized, except that a dev-mode build creates a
+# catalog in a missing or empty database file; see the
+# [upgrade manual](./manuals/07-upgrade-manual.md#applying-migrations-at-startup).
+# catalog_upgrade = "refuse"
+
+# Under `apply`, the seconds a `serve` run may spend in all its waits together
+# (for the migration lock, for running servers, and on PostgreSQL for an
+# earlier migrator's statements) before it exits 6; 0 makes one attempt; at
+# most 86400.
+# catalog_upgrade_lock_timeout = 60
+
 # Developer-mode builds only. A single string of comma-separated bare host
 # names (no port, scheme or wildcard) a browser request may use, beyond an IP
 # address, `localhost` and any `.localhost` name. A dev-mode server refuses a

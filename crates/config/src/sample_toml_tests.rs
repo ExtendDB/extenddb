@@ -85,12 +85,15 @@ fn server_section_matches_server_config() {
     let root = support::sample();
     // `throttling_enabled` is `Option<bool>` and `dev_allowed_hosts` is
     // `Option<String>`, both with no default; the sample shows an example for
-    // each and their values are not compared.
-    support::pin_with_default::<ServerConfig>(
-        &root,
-        "server",
-        &["throttling_enabled", "dev_allowed_hosts"],
-    );
+    // each and their values are not compared. A dev-mode build defaults
+    // `catalog_upgrade` to `apply`, as the sample says, so that build checks
+    // the value's type only.
+    let examples: &[&str] = if cfg!(feature = "dev-mode") {
+        &["throttling_enabled", "catalog_upgrade", "dev_allowed_hosts"]
+    } else {
+        &["throttling_enabled", "dev_allowed_hosts"]
+    };
+    support::pin_with_default::<ServerConfig>(&root, "server", examples);
 }
 
 #[test]

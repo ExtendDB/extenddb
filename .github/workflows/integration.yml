@@ -398,8 +398,9 @@ jobs:
       # Artifacts do not keep file modes.
       - run: chmod +x target/release/extenddb
 
-      # The migration lock between serve and migrate, on a catalog of its own
-      # (port 18450), before the suite's server starts.
+      # The migration lock between serve and migrate, on a catalog of its own,
+      # before the suite's server starts. The script serves on ports 18450 and
+      # 18451; the next step uses 18451 after this one has ended.
       - name: Check serve and migrate on one catalog
         run: devtools/check-sqlite-catalog-lock ./target/release/extenddb 18450
 
@@ -838,13 +839,14 @@ jobs:
       # storage layer directly against this job's PostgreSQL. The PutItem create
       # race tests hold a create open in an outside transaction, the
       # write-transaction conflict tests force a deadlock, the stream clock test
-      # holds a row lock open while a write waits on it, and the backup restore
-      # cases need catalog rows the current binary would not write; all need
-      # direct access. The online GSI build tests reorder queue rows by hand and
-      # pause writers with a test hook. The LSI query plan test reads the
-      # statement the engine sent from pg_stat_activity and explains it, which
-      # the wire cannot show. They build their own throwaway databases; the
-      # connection string is the server, not a database. `--tests` runs
+      # holds a row lock open while a write waits on it, the backup restore
+      # cases need catalog rows the current binary would not write, and the
+      # DELETING window tests hold a table DELETING with no poller to finish it;
+      # all need direct access. The online GSI build tests reorder queue rows by
+      # hand and pause writers with a test hook. The LSI query plan test reads
+      # the statement the engine sent from pg_stat_activity and explains it,
+      # which the wire cannot show. They build their own throwaway databases;
+      # the connection string is the server, not a database. `--tests` runs
       # every target of the crate, so a new test file needs no edit here, and
       # EXTENDDB_TEST_PG_REQUIRED turns a test's skip for a missing connection
       # string into a failure.
@@ -958,6 +960,7 @@ jobs:
           --test migrations_fresh --test migrations_released --test migrations_crash
           --test migrations_golden --test migrations_guards --test migrations_runs
           --test migrations_name_escape
+          --test migrations_startup
 
       # The daemonized server logs to syslog; dump it so server-side failures
       # are diagnosable from the job log.
