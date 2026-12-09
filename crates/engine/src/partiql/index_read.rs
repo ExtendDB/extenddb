@@ -131,47 +131,16 @@ fn unprojected<'a>(
 
 /// The top-level attribute name of every path a WHERE term references.
 pub(super) fn where_roots<'a>(expr: &'a WhereExpr, out: &mut Vec<&'a str>) {
-    match expr {
-        WhereExpr::Compare(a, _, b)
-        | WhereExpr::BeginsWith(a, b)
-        | WhereExpr::Contains(a, b)
-        | WhereExpr::AttributeType(a, b) => {
-            operand_roots(a, out);
-            operand_roots(b, out);
-        }
-        WhereExpr::Between(a, low, high) => {
-            operand_roots(a, out);
-            operand_roots(low, out);
-            operand_roots(high, out);
-        }
-        WhereExpr::In(a, items) => {
-            operand_roots(a, out);
-            for item in items {
-                operand_roots(item, out);
-            }
-        }
-        WhereExpr::Function(_, args) => args.iter().for_each(|a| operand_roots(a, out)),
-        WhereExpr::IsMissing(p, _) => out.push(p.root.as_str()),
-        WhereExpr::IsType(a, _, _) => operand_roots(a, out),
-        WhereExpr::And(a, b) | WhereExpr::Or(a, b) => {
-            where_roots(a, out);
-            where_roots(b, out);
-        }
-        WhereExpr::Not(a) | WhereExpr::ComparedWithBoolean(a, _) => where_roots(a, out),
-    }
+    let mut paths = Vec::new();
+    expr.collect_paths(&mut paths);
+    out.extend(paths.into_iter().map(|p| p.root.as_str()));
 }
 
 /// The top-level attribute name of every path an operand references.
 pub(super) fn operand_roots<'a>(op: &'a Operand, out: &mut Vec<&'a str>) {
-    match op {
-        Operand::Path(p) => out.push(p.root.as_str()),
-        Operand::Arith(a, _, b) => {
-            operand_roots(a, out);
-            operand_roots(b, out);
-        }
-        Operand::Function(_, args) => args.iter().for_each(|a| operand_roots(a, out)),
-        Operand::Literal(_) | Operand::Parameter(_) => {}
-    }
+    let mut paths = Vec::new();
+    op.collect_paths(&mut paths);
+    out.extend(paths.into_iter().map(|p| p.root.as_str()));
 }
 
 #[cfg(test)]
