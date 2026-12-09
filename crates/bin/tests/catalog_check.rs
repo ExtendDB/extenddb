@@ -11,17 +11,22 @@
 //! it the test reports a skip and passes, and `EXTENDDB_TEST_PG_REQUIRED`
 //! turns the skip into a failure.
 //!
-//! On the Cassandra binary: the command opens no PostgreSQL connection, and
-//! after `init` it exits 0 and prints each check that did not run. The test
-//! of `init` uses the node at `EXTENDDB_TEST_CASSANDRA_CONTACT_POINT` (default
-//! 127.0.0.1:9042) as the `cassandra` superuser, as the Cassandra storage
-//! tests do; without a node it reports a skip and passes, and
-//! `EXTENDDB_TEST_CASSANDRA=required` turns the skip into a failure.
+//! On the Cassandra and MongoDB binaries: the command opens no PostgreSQL
+//! connection. On the Cassandra binary, after `init` it exits 0 and prints
+//! each check that did not run. The test of `init` uses the node at
+//! `EXTENDDB_TEST_CASSANDRA_CONTACT_POINT` (default 127.0.0.1:9042) as the
+//! `cassandra` superuser, as the Cassandra storage tests do; without a node it
+//! reports a skip and passes, and `EXTENDDB_TEST_CASSANDRA=required` turns the
+//! skip into a failure.
 //!
 //! On the Cassandra, MongoDB and SQLite binaries: the command refuses a
-//! catalog that no `init` created. The MongoDB row uses the replica set at
-//! `EXTENDDB_TEST_MONGODB_URI`, a URI without a password, on which no `init`
-//! created the catalog database, and skips without it.
+//! catalog that no `init` created. On the SQLite binary, after `init` it
+//! prints each check that did not run, also for a catalog in journal mode
+//! DELETE and for a read-only catalog file, and it writes nothing to the
+//! file. The MongoDB row uses the replica set at `EXTENDDB_TEST_MONGODB_URI`,
+//! a URI without a password, on which no `init` created the catalog database;
+//! without it the row reports a skip, and `EXTENDDB_TEST_MONGODB_REQUIRED`
+//! turns the skip into a failure, as for the MongoDB storage tests.
 
 #![cfg(any(
     feature = "postgres",
@@ -177,17 +182,19 @@ async fn catalog_check_prints_each_finding_and_exits_with_status_1() {
     );
 }
 
-/// The Cassandra role's password, which no PostgreSQL endpoint may receive.
-#[cfg(feature = "cassandra")]
-const CASSANDRA_PASSWORD: &str = "catalog-check-role-password";
+/// The role's password, which no PostgreSQL endpoint may receive.
+#[cfg(any(feature = "cassandra", feature = "mongodb"))]
+const ROLE_PASSWORD: &str = "catalog-check-role-password";
 
 /// With `PGHOST` and `PGPORT` naming a listener, the command connects to it
-/// zero times. The config names a contact point where no node listens, so
-/// the test needs no node. The role name is a valid URL scheme, as the
-/// default role name `extenddb` is.
-#[cfg(feature = "cassandra")]
+/// zero times. No row needs a server: the Cassandra config names a contact
+/// point where no node listens, with a role name that is a valid URL scheme,
+/// as the default role name `extenddb` is, and the MongoDB URI has no port,
+/// so a PostgreSQL client takes the port from `PGPORT`. The row of this
+/// binary's backend runs.
+#[cfg(any(feature = "cassandra", feature = "mongodb"))]
 #[test]
-fn catalog_check_on_cassandra_opens_no_postgresql_connection() {
+fn catalog_check_opens_no_postgresql_connection() {
     let postgres = std::net::TcpListener::bind("127.0.0.1:0").expect("a PostgreSQL endpoint");
     postgres
         .set_nonblocking(true)
@@ -195,38 +202,55 @@ fn catalog_check_on_cassandra_opens_no_postgresql_connection() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port");
-    let dir = ConfigDir::new();
-    let config = dir.0.join("extenddb.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "[server]\nrun_dir = {:?}\n\n[storage.cassandra]\ncontact_points = [\"{closed}\"]\n\
-             username = \"catalogcheck\"\npassword = \"{CASSANDRA_PASSWORD}\"\n",
-            dir.0.join("run").display().to_string(),
+    let rows = [
+        (
+            cfg!(feature = "cassandra"),
+            format!(
+                "[storage.cassandra]\ncontact_points = [\"{closed}\"]\nusername = \
+                 \"catalogcheck\"\npassword = \"{ROLE_PASSWORD}\"\n"
+            ),
         ),
-    )
-    .expect("write the config");
-
-    let output = catalog_check(&config, false)
-        .env("PGHOST", "127.0.0.1")
-        .env(
-            "PGPORT",
-            postgres.local_addr().expect("its port").port().to_string(),
+        (
+            cfg!(feature = "mongodb"),
+            format!(
+                "[storage.mongodb]\nconnection_string = \
+                 \"mongodb://catalogcheck:{ROLE_PASSWORD}@127.0.0.1/\"\n"
+            ),
+        ),
+    ];
+    for (_, section) in rows.iter().filter(|row| row.0) {
+        let dir = ConfigDir::new();
+        let config = dir.0.join("extenddb.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\nrun_dir = {:?}\n\n{section}",
+                dir.0.join("run").display().to_string(),
+            ),
         )
-        .env_remove("PGHOSTADDR")
-        .output()
-        .expect("run catalog-check");
-    let printed = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    match postgres.accept() {
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Ok((_, peer)) => panic!("catalog-check connected to PGHOST from {peer}: {printed}"),
-        Err(e) => panic!("accept on the PostgreSQL endpoint: {e}"),
+        .expect("write the config");
+
+        let output = catalog_check(&config, false)
+            .env("PGHOST", "127.0.0.1")
+            .env(
+                "PGPORT",
+                postgres.local_addr().expect("its port").port().to_string(),
+            )
+            .env_remove("PGHOSTADDR")
+            .output()
+            .expect("run catalog-check");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        match postgres.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok((_, peer)) => panic!("catalog-check connected to PGHOST from {peer}: {printed}"),
+            Err(e) => panic!("accept on the PostgreSQL endpoint: {e}"),
+        }
+        assert!(!printed.contains(ROLE_PASSWORD), "{printed}");
     }
-    assert!(!printed.contains(CASSANDRA_PASSWORD), "{printed}");
 }
 
 /// The contact point of the test node, or `None` after a skip message when
@@ -275,7 +299,7 @@ fn catalog_check_on_cassandra_prints_the_checks_that_did_not_run() {
         ])
         .args(["--extenddb-user", &prefix, "--bind-addr", "127.0.0.1"])
         .env("EXTENDDB_CASSANDRA_PASSWORD", "cassandra")
-        .env("EXTENDDB_APP_PASSWORD", CASSANDRA_PASSWORD)
+        .env("EXTENDDB_APP_PASSWORD", ROLE_PASSWORD)
         .env("HOME", &dir.0)
         .stdin(Stdio::null())
         .output()
@@ -290,43 +314,108 @@ fn catalog_check_on_cassandra_prints_the_checks_that_did_not_run() {
         .env("HOME", &dir.0)
         .output()
         .expect("run catalog-check");
+    assert_run("after init", &checked, &checks_not_run(), 0);
+}
+
+/// What the command prints after `init` on a backend other than PostgreSQL:
+/// each check, with the reason it did not run.
+#[cfg(any(feature = "cassandra", feature = "mongodb", feature = "sqlite"))]
+fn checks_not_run() -> String {
     let store = "checking data relations against the catalog is not implemented for this \
                  storage backend";
     let postgres = "this check runs on PostgreSQL only";
-    assert_run(
-        "after init",
-        &checked,
-        &format!(
-            "=== extenddb catalog-check ===\nConnected to catalog.\n\n--- Checking for orphaned \
-             data tables...\n  NOT RUN: {store}\n--- Checking for missing data tables...\n  NOT \
-             RUN: {store}\n--- Checking for orphaned index catalog entries...\n  NOT RUN: \
-             {postgres}\n--- Checking for stuck transitions...\n  NOT RUN: {postgres}\n\n=== 0 \
-             issue(s) found; 4 check(s) did not run ===\n"
-        ),
-        0,
-    );
+    format!(
+        "=== extenddb catalog-check ===\nConnected to catalog.\n\n--- Checking for orphaned data \
+         tables...\n  NOT RUN: {store}\n--- Checking for missing data tables...\n  NOT RUN: \
+         {store}\n--- Checking for orphaned index catalog entries...\n  NOT RUN: {postgres}\n--- \
+         Checking for stuck transitions...\n  NOT RUN: {postgres}\n\n=== 0 issue(s) found; 4 \
+         check(s) did not run ===\n"
+    )
 }
 
-/// The `[storage]` section of a catalog that no `init` created, and the
-/// location the refusal names; `None` skips the row.
-#[cfg(any(feature = "cassandra", feature = "mongodb", feature = "sqlite"))]
-type Uninitialized = fn(&Path) -> Option<(String, String)>;
+/// The `[storage]` section of a SQLite catalog that `init` created in `dir`,
+/// in journal mode DELETE when `delete`, with a read-only file when
+/// `read_only`.
+#[cfg(feature = "sqlite")]
+fn sqlite_catalog(dir: &Path, delete: bool, read_only: bool) -> String {
+    let file = dir.join("data.sqlite");
+    let init = Command::new(env!("CARGO_BIN_EXE_extenddb"))
+        .args(["init", "--backend", "sqlite", "--config"])
+        .arg(dir.join("init.toml"))
+        .arg("--sqlite-path")
+        .arg(&file)
+        .args(["--bind-addr", "127.0.0.1"])
+        .env("HOME", dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run init");
+    assert!(
+        init.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    if delete {
+        let url = format!("sqlite://{}", file.display());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            use sqlx::Connection;
+            let mut catalog = sqlx::SqliteConnection::connect(&url)
+                .await
+                .expect("open the catalog");
+            sqlx::query("PRAGMA journal_mode = DELETE")
+                .execute(&mut catalog)
+                .await
+                .expect("journal mode DELETE");
+            catalog.close().await.expect("close the catalog");
+        });
+    }
+    if read_only {
+        let mut permissions = std::fs::metadata(&file).expect("the catalog").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("a read-only catalog");
+    }
+    format!(
+        "[storage.sqlite]\npath = {:?}\n",
+        file.display().to_string()
+    )
+}
 
-/// A catalog that no `init` created: the command refuses it with the
-/// message `verify` prints and exits 1, and creates no SQLite file. One row
-/// for each backend other than PostgreSQL; the row of this binary's backend
-/// runs.
+/// The `[storage]` section of a catalog, and the location the refusal names
+/// for a catalog that no `init` created, or `None` for one that `init`
+/// created; `None` instead of the pair skips the row.
+#[cfg(any(feature = "cassandra", feature = "mongodb", feature = "sqlite"))]
+type Catalog = fn(&Path) -> Option<(String, Option<String>)>;
+
+/// The command writes nothing to the catalog. It refuses a catalog that no
+/// `init` created with the message `verify` prints and exits 1, and creates
+/// no SQLite file. After `init` on SQLite it prints each check that did not
+/// run, exits 0, and the catalog file keeps its bytes. One row for each
+/// catalog; the rows of this binary's backend run.
 #[cfg(any(feature = "cassandra", feature = "mongodb", feature = "sqlite"))]
 #[test]
-fn catalog_check_refuses_a_catalog_that_no_init_created() {
-    let rows: [(bool, &str, Uninitialized); 3] = [
+fn catalog_check_writes_nothing_to_the_catalog() {
+    let sqlite = cfg!(all(feature = "sqlite", not(feature = "sqlite-memory")));
+    let rows: &[(bool, &str, Catalog)] = &[
+        (sqlite, "sqlite, no file", |dir| {
+            let file = dir.join("missing.sqlite").display().to_string();
+            Some((format!("[storage.sqlite]\npath = {file:?}\n"), Some(file)))
+        }),
+        #[cfg(feature = "sqlite")]
+        (sqlite, "sqlite, after init", |dir| {
+            Some((sqlite_catalog(dir, false, false), None))
+        }),
+        #[cfg(feature = "sqlite")]
+        (sqlite, "sqlite, journal mode DELETE", |dir| {
+            Some((sqlite_catalog(dir, true, false), None))
+        }),
+        #[cfg(feature = "sqlite")]
         (
-            cfg!(all(feature = "sqlite", not(feature = "sqlite-memory"))),
-            "sqlite",
-            |dir| {
-                let file = dir.join("missing.sqlite").display().to_string();
-                Some((format!("[storage.sqlite]\npath = {file:?}\n"), file))
-            },
+            sqlite,
+            "sqlite, journal mode DELETE, read-only file",
+            |dir| Some((sqlite_catalog(dir, true, true), None)),
         ),
         (cfg!(feature = "cassandra"), "cassandra", |_| {
             let node = cassandra_node()?;
@@ -336,23 +425,34 @@ fn catalog_check_refuses_a_catalog_that_no_init_created() {
                     "[storage.cassandra]\ncontact_points = [\"{node}\"]\nusername = \
                      \"cassandra\"\npassword = \"cassandra\"\nkeyspace_prefix = \"{prefix}\"\n"
                 ),
-                format!("cassandra:***@{node}/{prefix}"),
+                Some(format!("cassandra:***@{node}/{prefix}")),
             ))
         }),
         (cfg!(feature = "mongodb"), "mongodb", |_| {
-            let Ok(uri) = std::env::var("EXTENDDB_TEST_MONGODB_URI") else {
-                eprintln!("skipping: EXTENDDB_TEST_MONGODB_URI is not set");
+            let uri = std::env::var("EXTENDDB_TEST_MONGODB_URI")
+                .ok()
+                .filter(|uri| !uri.trim().is_empty());
+            assert!(
+                uri.is_some() || std::env::var_os("EXTENDDB_TEST_MONGODB_REQUIRED").is_none(),
+                "EXTENDDB_TEST_MONGODB_REQUIRED is set but EXTENDDB_TEST_MONGODB_URI is not; the \
+                 MongoDB row must run, not skip"
+            );
+            let Some(uri) = uri else {
+                eprintln!(
+                    "skipping: EXTENDDB_TEST_MONGODB_URI is not set (set \
+                     EXTENDDB_TEST_MONGODB_REQUIRED=1 to fail instead)"
+                );
                 return None;
             };
             Some((
                 format!("[storage.mongodb]\nconnection_string = {uri:?}\n"),
-                uri,
+                Some(uri),
             ))
         }),
     ];
-    for (_, backend, catalog) in rows.into_iter().filter(|row| row.0) {
+    for &(_, row, catalog) in rows.iter().filter(|row| row.0) {
         let dir = ConfigDir::new();
-        let Some((section, location)) = catalog(&dir.0) else {
+        let Some((section, refused)) = catalog(&dir.0) else {
             continue;
         };
         let config = dir.0.join("extenddb.toml");
@@ -364,24 +464,34 @@ fn catalog_check_refuses_a_catalog_that_no_init_created() {
             ),
         )
         .expect("write the config");
+        let file = dir.0.join("data.sqlite");
+        let before = std::fs::read(&file).ok();
         let output = catalog_check(&config, false)
             .output()
             .expect("run catalog-check");
-        assert_run(backend, &output, "=== extenddb catalog-check ===\n", 1);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr).lines().last(),
-            Some(
-                format!(
-                    "Error: the catalog at {location} is not initialized; create it with \
-                     'extenddb init'"
-                )
-                .as_str()
-            ),
-            "{backend}: stderr"
+        if let Some(location) = refused {
+            assert_run(row, &output, "=== extenddb catalog-check ===\n", 1);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).lines().last(),
+                Some(
+                    format!(
+                        "Error: the catalog at {location} is not initialized; create it with \
+                         'extenddb init'"
+                    )
+                    .as_str()
+                ),
+                "{row}: stderr"
+            );
+        } else {
+            assert_run(row, &output, &checks_not_run(), 0);
+        }
+        assert!(
+            std::fs::read(&file).ok() == before,
+            "{row}: catalog-check changed the catalog file"
         );
         assert!(
             !dir.0.join("missing.sqlite").exists(),
-            "{backend}: catalog-check created the database file"
+            "{row}: catalog-check created the database file"
         );
     }
 }
