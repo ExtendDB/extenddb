@@ -98,6 +98,18 @@ Cassandra backend. Keyspaces are created with NetworkTopologyStrategy in the con
 | `datacenter` | `"datacenter1"` | Datacenter name used in NetworkTopologyStrategy. |
 | `max_connections` | `10` | Maximum connections per host. |
 
+## `[storage.cassandra.tls]`
+
+TLS between the server and the Cassandra nodes. Without this section the server connects in plaintext, and the role's password and item data cross the network in clear text. The section turns TLS on, so its header stays commented here. The node certificate is always checked, against `ca_path` or the platform's root certificates. The setup guide's [Connection encryption](./cassandra-setup.md#connection-encryption) section gives the node configuration.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Connect over TLS. false keeps the section and connects in plaintext. |
+| `ca_path` | none | PEM bundle of the certificate authorities that signed the node certificates. Unset: the platform's root certificates. Example: `ca_path = "/etc/extenddb/cassandra-ca.pem"` |
+| `server_name` | none | The name every node certificate is checked against, a DNS name or an IP address. Unset: the host of the first contact point. Example: `server_name = "cassandra.example.internal"` |
+| `client_cert_path` | none | PEM client certificate for nodes that require one (require_client_auth), set with client_key_path. Example: `client_cert_path = "/etc/extenddb/cassandra-client.pem"` |
+| `client_key_path` | none | PEM private key of client_cert_path. Root or the server's user owns it, and other users have no access. Example: `client_key_path = "/etc/extenddb/cassandra-client-key.pem"` |
+
 ## `[auth]`
 
 Authentication is mandatory. Run `extenddb init` to create the encryption key and the admin user before the first start.

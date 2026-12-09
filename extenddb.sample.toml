@@ -341,6 +341,34 @@
 # Maximum connections per host.
 # max_connections = 10
 
+# [storage.cassandra.tls]
+# TLS between the server and the Cassandra nodes. Without this section the
+# server connects in plaintext, and the role's password and item data cross
+# the network in clear text. The section turns TLS on, so its header stays
+# commented here. The node certificate is always checked, against `ca_path`
+# or the platform's root certificates. The setup guide's
+# [Connection encryption](./cassandra-setup.md#connection-encryption) section
+# gives the node configuration.
+
+# Connect over TLS. false keeps the section and connects in plaintext.
+# enabled = true
+
+# PEM bundle of the certificate authorities that signed the node
+# certificates. Unset: the platform's root certificates. No default.
+# ca_path = "/etc/extenddb/cassandra-ca.pem"
+
+# The name every node certificate is checked against, a DNS name or an IP
+# address. Unset: the host of the first contact point. No default.
+# server_name = "cassandra.example.internal"
+
+# PEM client certificate for nodes that require one (require_client_auth),
+# set with client_key_path. No default.
+# client_cert_path = "/etc/extenddb/cassandra-client.pem"
+
+# PEM private key of client_cert_path. Root or the server's user owns it,
+# and other users have no access. No default.
+# client_key_path = "/etc/extenddb/cassandra-client-key.pem"
+
 [auth]
 # Authentication is mandatory. Run `extenddb init` to create the encryption
 # key and the admin user before the first start.
