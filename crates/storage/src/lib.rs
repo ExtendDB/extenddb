@@ -393,6 +393,8 @@ pub trait TableEngine: Send + Sync {
     ///
     /// Returns [`StorageError::IndexNotFound`] if the index does not exist.
     /// Returns [`StorageError::TableNotFound`] if the table does not exist.
+    /// Returns [`StorageError::IndexBackfilling`] if the index is a GSI that
+    /// `UpdateTable` added and is still building (PostgreSQL).
     fn index_info(
         &self,
         account_id: &str,
@@ -404,7 +406,8 @@ pub trait TableEngine: Send + Sync {
     ///
     /// Saves one catalog roundtrip vs `index_info` when the caller already
     /// has `TableKeyInfo` (P118 optimization #4). Backends that don't override
-    /// this will fall back to the standard `index_info` path.
+    /// this will fall back to the standard `index_info` path. The errors are
+    /// those of `index_info`.
     fn index_info_by_table_id(
         &self,
         table_id: &str,
