@@ -1063,6 +1063,27 @@ async fn bootstrapper_with(
     replication_factor: u32,
     datacenter: &str,
 ) -> extenddb_storage_cassandra::CassandraBootstrapper {
+    try_bootstrapper_with(
+        prefix,
+        app_user,
+        app_password,
+        replication_factor,
+        datacenter,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("bootstrapper: {e:?}"))
+}
+
+/// [`bootstrapper_with`], or the error of a bootstrapper that does not
+/// connect.
+async fn try_bootstrapper_with(
+    prefix: &str,
+    app_user: &str,
+    app_password: &str,
+    replication_factor: u32,
+    datacenter: &str,
+) -> extenddb_storage::management_store::OpResult<extenddb_storage_cassandra::CassandraBootstrapper>
+{
     let mut config = helpers::test_config();
     config.keyspace_prefix = prefix.to_owned();
     config.replication_factor = replication_factor;
@@ -1084,9 +1105,7 @@ async fn bootstrapper_with(
         catalog_db: format!("{prefix}_catalog"),
         data_db: String::new(),
     };
-    extenddb_storage_cassandra::CassandraBootstrapper::new(&config, bootstrap)
-        .await
-        .unwrap_or_else(|e| panic!("bootstrapper: {e:?}"))
+    extenddb_storage_cassandra::CassandraBootstrapper::new(&config, bootstrap).await
 }
 
 /// `init`'s default account step creates and migrates the account's
@@ -1159,7 +1178,9 @@ async fn the_default_account_step_run_again_keeps_one_account_and_completes_its_
 /// `init` does, refuses it when its RF or datacenter differs from the ones
 /// this `init` was given. `CREATE KEYSPACE IF NOT EXISTS` keeps the existing
 /// keyspace's RF and datacenter, so without the check `init` would write the
-/// new values to `extenddb.toml` while the keyspace kept the old ones.
+/// new values to `extenddb.toml` while the keyspace kept the old ones. The
+/// test node has no other datacenter, so an `init` given one is refused at
+/// connect (#594).
 #[tokio::test]
 async fn init_refuses_a_catalog_keyspace_with_another_replication_factor_or_datacenter() {
     use extenddb_storage::bootstrapper::Bootstrapper;
@@ -1185,42 +1206,48 @@ async fn init_refuses_a_catalog_keyspace_with_another_replication_factor_or_data
     .await;
 
     for (replication_factor, datacenter) in [(2, "datacenter1"), (1, "dc2")] {
-        let err = bootstrapper_with(&prefix, &user, &password, replication_factor, datacenter)
-            .await
-            .create_catalog_db()
-            .await
-            .expect_err("a catalog keyspace with another RF or datacenter is refused");
-        let err = format!("{err:?}");
-        assert!(
-            err.contains(&catalog) && err.contains("'datacenter1': '1'"),
-            "RF {replication_factor} in {datacenter}: {err}"
-        );
-
-        // `ensure_app_user`, `init`'s first step, refuses the keyspace
-        // before it creates the application role.
         let role = format!("{prefix}_app");
-        let refused = bootstrapper_with(
-            &prefix,
-            &role,
-            "a-new-password",
-            replication_factor,
-            datacenter,
-        )
-        .await
-        .ensure_app_user()
-        .await;
+        let (create, ensure) =
+            match try_bootstrapper_with(&prefix, &user, &password, replication_factor, datacenter)
+                .await
+            {
+                Ok(bootstrapper) => {
+                    let create = bootstrapper
+                        .create_catalog_db()
+                        .await
+                        .expect_err("a catalog keyspace with another RF is refused");
+                    // `ensure_app_user`, `init`'s first step, refuses the
+                    // keyspace before it creates the application role.
+                    let ensure = bootstrapper_with(
+                        &prefix,
+                        &role,
+                        "a-new-password",
+                        replication_factor,
+                        datacenter,
+                    )
+                    .await
+                    .ensure_app_user()
+                    .await
+                    .expect_err("ensure_app_user refuses the keyspace");
+                    (format!("{create:?}"), format!("{ensure:?}"))
+                }
+                Err(e) => (format!("{e:?}"), format!("{e:?}")),
+            };
         let roles = role_rows(&session, &role).await;
         if roles > 0 {
             cql(&session, &format!("DROP ROLE IF EXISTS {role}")).await;
         }
-        let err = format!(
-            "{:?}",
-            refused.expect_err("ensure_app_user refuses the keyspace")
-        );
-        assert!(
-            err.contains(&catalog) && err.contains("'datacenter1': '1'"),
-            "ensure_app_user, RF {replication_factor} in {datacenter}: {err}"
-        );
+        let expected = if datacenter == "dc2" {
+            ["dc2", "this cluster's datacenters are datacenter1"]
+        } else {
+            [catalog.as_str(), "'datacenter1': '1'"]
+        };
+        for (step, err) in [("create_catalog_db", create), ("ensure_app_user", ensure)] {
+            assert!(
+                expected.iter().all(|part| err.contains(part)),
+                "{step}, RF {replication_factor} in {datacenter}: {err}"
+            );
+        }
         assert_eq!(roles, 0, "the refused init created the role {role}");
     }
 
@@ -1385,36 +1412,15 @@ async fn the_start_up_warning_names_only_the_deployments_mismatched_keyspaces() 
             "{warning}"
         );
     }
-
-    // A datacenter the cluster lacks: one warning, naming every keyspace of
-    // the deployment and no other keyspace.
-    config.datacenter = "dc-missing".to_owned();
-    let warnings = startup_replication_warnings(&session, &config).await;
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    let warning = &warnings[0];
-    assert!(warning.contains("datacenter = \"dc-missing\""), "{warning}");
-    for keyspace in [
-        format!("{prefix}_catalog"),
-        format!("{prefix}_account_111111111111"),
-        format!("{prefix}_account_222222222222"),
-    ] {
-        assert!(warning.contains(&keyspace), "{keyspace}: {warning}");
-    }
-    for other in ["_account_catalog", "x_catalog", "_account_12345"] {
-        assert!(
-            !warning.contains(&format!("{prefix}{other}")),
-            "{other}: {warning}"
-        );
-    }
 }
 
 /// `from_config` is the only path from `--replication-factor`,
-/// `--datacenter` and the config file to `init`. Its values must reach both
-/// the config section `init` writes and the `CREATE KEYSPACE` it sends. The
-/// test node is in `datacenter1`. Cassandra's `NetworkTopologyStrategy`
-/// refuses a `CREATE KEYSPACE` that names a datacenter no node is in, with
-/// `Unrecognized strategy option {<name>}`. So that error shows that the
-/// test's datacenter reached the statement.
+/// `--datacenter` and the config file to `init`. Its values must reach the
+/// replication factor and datacenter of the bootstrapper, which
+/// `create_catalog_db`'s check of an existing keyspace and the config
+/// section `init` writes read. The test reads the section. The test node is
+/// in `datacenter1`, and a session refuses a datacenter no node is in
+/// (#594), so another datacenter must stop `from_config` with that refusal.
 #[tokio::test]
 async fn init_takes_the_replication_from_the_flags_and_the_config_file() {
     use extenddb_storage::bootstrapper::Bootstrapper;
@@ -1428,79 +1434,68 @@ async fn init_takes_the_replication_from_the_flags_and_the_config_file() {
     let user = config.username.clone().unwrap_or_default();
     let password = config.password.clone().unwrap_or_default();
     let dir = tempfile::tempdir().expect("a temporary directory");
+    let (prefix, _drops) = new_prefix("rfinit");
 
-    // The flags, with no config file: `init`.
-    let (prefix, _drops) = new_prefix("rfflags");
-    let args: Vec<String> = [
-        "--cassandra-contact-points",
-        contact_point.as_str(),
-        "--cassandra-user",
-        user.as_str(),
-        "--cassandra-pass",
-        password.as_str(),
-        "--keyspace-prefix",
-        prefix.as_str(),
-        "--replication-factor",
-        "3",
-        "--datacenter",
-        "dc-x",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    let missing = dir.path().join("no-such-file.toml");
-    let from_flags = CassandraBootstrapper::from_config(missing.to_str().expect("utf-8"), &args)
-        .await
-        .unwrap_or_else(|e| panic!("from_config with the flags: {e:?}"));
-
-    // The config file: `init --overwrite`.
-    let (file_prefix, _file_drops) = new_prefix("rffile");
-    let path = dir.path().join("extenddb.toml");
-    std::fs::write(
-        &path,
-        format!(
-            "[storage.cassandra]\n\
-             contact_points = [\"{contact_point}\"]\n\
-             keyspace_prefix = \"{file_prefix}\"\n\
-             replication_factor = 2\n\
-             datacenter = \"dc-y\"\n"
-        ),
-    )
-    .expect("write the config file");
-    let args: Vec<String> = [
-        "--cassandra-user",
-        user.as_str(),
-        "--cassandra-pass",
-        password.as_str(),
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    let from_file = CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args)
-        .await
-        .unwrap_or_else(|e| panic!("from_config with the file: {e:?}"));
-
-    for (what, bootstrapper, replication_factor, datacenter) in [
-        ("the flags", &from_flags, 3, "dc-x"),
-        ("the file", &from_file, 2, "dc-y"),
+    // `init` takes the flags, with no config file, and `init --overwrite`
+    // takes the config file.
+    for (what, in_file, replication_factor, datacenter) in [
+        ("the flags", false, 3, "datacenter1"),
+        ("the flags", false, 3, "dc-x"),
+        ("the file", true, 2, "datacenter1"),
+        ("the file", true, 2, "dc-y"),
     ] {
-        let section = bootstrapper.generate_backend_config_section();
-        assert!(
-            section.contains(&format!("replication_factor = {replication_factor} "))
-                && section.contains(&format!("datacenter = \"{datacenter}\"")),
-            "{what}: {section}"
-        );
-        let err = format!(
-            "{:?}",
-            bootstrapper
-                .create_catalog_db()
-                .await
-                .expect_err("a keyspace in a datacenter the node lacks is refused")
-        );
-        assert!(
-            err.contains(&format!("Unrecognized strategy option {{{datacenter}}}")),
-            "{what}: {err}"
-        );
+        let rf = replication_factor.to_string();
+        let mut args = vec!["--cassandra-user", &user, "--cassandra-pass", &password];
+        let path = if in_file {
+            let path = dir.path().join("extenddb.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[storage.cassandra]\n\
+                     contact_points = [\"{contact_point}\"]\n\
+                     keyspace_prefix = \"{prefix}\"\n\
+                     replication_factor = {replication_factor}\n\
+                     datacenter = \"{datacenter}\"\n"
+                ),
+            )
+            .expect("write the config file");
+            path
+        } else {
+            args.extend([
+                "--cassandra-contact-points",
+                &contact_point,
+                "--keyspace-prefix",
+                &prefix,
+                "--replication-factor",
+                &rf,
+                "--datacenter",
+                datacenter,
+            ]);
+            dir.path().join("no-such-file.toml")
+        };
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        match CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args).await {
+            Ok(bootstrapper) if datacenter == "datacenter1" => {
+                let section = bootstrapper.generate_backend_config_section();
+                assert!(
+                    section.contains(&format!("replication_factor = {replication_factor} "))
+                        && section.contains(&format!("datacenter = \"{datacenter}\"")),
+                    "{what}: {section}"
+                );
+            }
+            Ok(_) => {
+                panic!("{what}: init connected with datacenter {datacenter}, which the node lacks")
+            }
+            Err(err) => {
+                let err = err.to_string();
+                assert!(
+                    datacenter != "datacenter1"
+                        && err.contains(&format!("datacenter = \"{datacenter}\""))
+                        && err.contains("this cluster's datacenters are datacenter1"),
+                    "{what}, datacenter {datacenter}: {err}"
+                );
+            }
+        }
     }
 }
 

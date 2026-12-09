@@ -4,26 +4,33 @@
 //! Cassandra-specific utility functions.
 
 use cdrs_tokio::cluster::session::Session;
-use cdrs_tokio::cluster::{RustlsConnectionManager, TcpConnectionManager};
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
+use cdrs_tokio::cluster::{ConnectionManager, RustlsConnectionManager, TcpConnectionManager};
+use cdrs_tokio::load_balancing::TopologyAwareLoadBalancingStrategy;
 use cdrs_tokio::query::QueryValues;
-use cdrs_tokio::transport::{TransportRustls, TransportTcp};
+use cdrs_tokio::transport::{CdrsTransport, TransportRustls, TransportTcp};
 use cdrs_tokio::types::rows::Row;
 use std::sync::Arc;
 
 /// A driver session over plain TCP.
-pub type TcpSession = Session<
-    TransportTcp,
-    TcpConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
->;
+pub type TcpSession =
+    Session<TransportTcp, TcpConnectionManager, LoadBalancing<TransportTcp, TcpConnectionManager>>;
 
 /// A driver session over TLS (`[storage.cassandra.tls]`).
 pub type TlsSession = Session<
     TransportRustls,
     RustlsConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportRustls, RustlsConnectionManager>,
+    LoadBalancing<TransportRustls, RustlsConnectionManager>,
 >;
+
+/// The load balancing of every session (#594), [`load_balancing`].
+pub type LoadBalancing<T, CM> = TopologyAwareLoadBalancingStrategy<T, CM>;
+
+/// [`LoadBalancing`] as every session uses it. This crate sends no token, so
+/// each plan holds the nodes the session calls local.
+#[must_use]
+pub fn load_balancing<T: CdrsTransport, CM: ConnectionManager<T>>() -> LoadBalancing<T, CM> {
+    TopologyAwareLoadBalancingStrategy::new(None, false)
+}
 
 /// The session to the cluster. The driver's TCP and TLS sessions are two
 /// types; this is the one the rest of the crate holds, and [`on_session`]

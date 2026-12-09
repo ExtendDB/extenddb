@@ -20,10 +20,9 @@ use cdrs_tokio::authenticators::StaticPasswordAuthenticatorProvider;
 use cdrs_tokio::cluster::NodeTcpConfigBuilder;
 use cdrs_tokio::cluster::connection_pool::ConnectionPoolConfigBuilder;
 use cdrs_tokio::cluster::session::{SessionBuilder, TcpSessionBuilder};
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::CassandraSession;
-use extenddb_storage_cassandra::cassandra_util::{get_column, system_read};
+use extenddb_storage_cassandra::cassandra_util::{get_column, load_balancing, system_read};
 use extenddb_storage_cassandra::migrations::{migrate_account, migrate_catalog_keyspace};
 
 /// Connections per node, the `max_connections` default.
@@ -129,7 +128,7 @@ async fn pooled_session() -> Arc<CassandraSession> {
         .with_local_size(POOL_SIZE)
         .with_remote_size(POOL_SIZE)
         .build();
-    let session = TcpSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster)
+    let session = TcpSessionBuilder::new(load_balancing(), cluster)
         .with_connection_pool_config(pool)
         .build()
         .await

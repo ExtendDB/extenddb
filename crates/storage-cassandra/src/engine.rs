@@ -16,7 +16,10 @@ use cdrs_tokio::cluster::session::{
     RustlsSessionBuilder, Session, SessionBuilder, TcpSessionBuilder,
 };
 use cdrs_tokio::cluster::{NodeRustlsConfigBuilder, NodeTcpConfigBuilder};
-use cdrs_tokio::load_balancing::{LoadBalancingStrategy, RoundRobinLoadBalancingStrategy};
+use cdrs_tokio::load_balancing::LoadBalancingStrategy;
+use cdrs_tokio::load_balancing::node_distance_evaluator::{
+    NodeDistanceEvaluator, TopologyAwareNodeDistanceEvaluator,
+};
 use cdrs_tokio::query_values;
 use cdrs_tokio::retry::ExponentialReconnectionPolicy;
 use cdrs_tokio::transport::CdrsTransport;
@@ -24,6 +27,7 @@ use cdrs_tokio::transport::CdrsTransport;
 use extenddb_storage::error::StorageError;
 
 pub use crate::cassandra_util::CassandraSession;
+use crate::cassandra_util::load_balancing;
 use crate::config::CassandraStorageConfig;
 
 /// Cassandra storage engine.
@@ -199,7 +203,7 @@ impl CassandraEngine {
         let build_failed =
             |e| StorageError::Connection(format!("Failed to build cluster config: {e}"));
 
-        // Round-robin load balancing on both transports; the rest of the
+        // The same load balancing on both transports; the rest of the
         // session settings are the same too (`build_session`).
         match config.tls.as_ref().filter(|tls| tls.enabled) {
             None => {
@@ -209,8 +213,7 @@ impl CassandraEngine {
                     node_builder = node_builder.with_contact_point(contact_point.clone().into());
                 }
                 let cluster_config = node_builder.build().await.map_err(build_failed)?;
-                let builder =
-                    TcpSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster_config);
+                let builder = TcpSessionBuilder::new(load_balancing(), cluster_config);
                 build_session(builder, config)
                     .await
                     .map(CassandraSession::Tcp)
@@ -233,10 +236,7 @@ impl CassandraEngine {
                     node_builder = node_builder.with_contact_point(contact_point.clone().into());
                 }
                 let cluster_config = node_builder.build().await.map_err(build_failed)?;
-                let builder = RustlsSessionBuilder::new(
-                    RoundRobinLoadBalancingStrategy::new(),
-                    cluster_config,
-                );
+                let builder = RustlsSessionBuilder::new(load_balancing(), cluster_config);
                 match build_session(builder, config).await {
                     Ok(session) => Ok(CassandraSession::Tls(session)),
                     Err(StorageError::Connection(text)) => Err(StorageError::Connection(
@@ -447,8 +447,17 @@ impl CassandraEngine {
     }
 }
 
+/// The node distance evaluator of a session: the nodes of `datacenter` are
+/// local, and every other node is remote.
+fn node_distance(datacenter: &str) -> Box<dyn NodeDistanceEvaluator + Send + Sync> {
+    Box::new(TopologyAwareNodeDistanceEvaluator::new(
+        datacenter.to_owned(),
+    ))
+}
+
 /// The session `builder` gives with the engine's pool size, reconnection
-/// policy and 10 s connect bound, on either transport.
+/// policy, 10 s connect bound and [`node_distance`], on either transport.
+/// It refuses a cluster that has no node in `datacenter`.
 async fn build_session<T, CM, LB, B>(
     builder: B,
     config: &CassandraStorageConfig,
@@ -484,6 +493,7 @@ where
             RECONNECT_MAX_DELAY,
             RECONNECT_MAX_ATTEMPTS,
         )))
+        .with_node_distance_evaluator(node_distance(&config.datacenter))
         .build();
 
     // The driver's error names neither a refused password nor a failed TLS
@@ -516,13 +526,33 @@ where
         config.contact_points
     );
     let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));
-    tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
+    let session = tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
         .await
         .map_err(|_| fail(format!("Connection timeout after {CONNECTION_TIMEOUT:?}")))?
         // The driver fails the build at once when no contact point
         // accepts a connection, a refused password included, and its
         // error names neither cause.
-        .map_err(|e| fail(format!("Failed to build session: {e}")))
+        .map_err(|e| fail(format!("Failed to build session: {e}")))?;
+
+    // The keyspaces replicate in `datacenter` only, and a coordinator in
+    // another datacenter answers LOCAL_QUORUM and LOCAL_ONE with
+    // Unavailable (#594), so the session sends statements to the nodes of
+    // `datacenter` only. A cluster with no node there cannot hold the
+    // keyspaces: Cassandra refuses a keyspace in a datacenter no node is in.
+    let cluster = session.cluster_metadata();
+    if cluster.datacenter(&config.datacenter).is_none() {
+        let mut datacenters: Vec<&str> = cluster.datacenters().keys().map(String::as_str).collect();
+        datacenters.sort_unstable();
+        return Err(StorageError::Connection(format!(
+            "The config sets datacenter = \"{}\", but this cluster's datacenters are {}. \
+             Set datacenter in [storage.cassandra] (or init's --datacenter) to the \
+             datacenter of the keyspaces. Do not change the keyspaces to match the config \
+             (docs/cassandra-setup.md, Keyspace replication).",
+            config.datacenter,
+            datacenters.join(", ")
+        )));
+    }
+    Ok(session)
 }
 
 /// Map the configured `max_connections` to the per-node pool size we request
@@ -623,6 +653,38 @@ mod propagation_delay_tests {
 // - RateLimitStore
 // - AuthorizationStore
 // - CatalogStore (composite trait)
+
+#[cfg(test)]
+mod node_distance_tests {
+    use cdrs_tokio::cluster::NodeInfo;
+    use cdrs_tokio::cluster::topology::NodeDistance;
+
+    /// A session with `datacenter = "dc1"` treats the nodes of `dc1` as
+    /// local and every other node as remote (#594).
+    #[test]
+    fn a_session_treats_only_the_nodes_of_its_datacenter_as_local() {
+        let evaluator = super::node_distance("dc1");
+        for (datacenter, distance) in [
+            ("dc1", NodeDistance::Local),
+            ("dc2", NodeDistance::Remote),
+            ("datacenter1", NodeDistance::Remote),
+        ] {
+            let node = NodeInfo::new(
+                uuid::Uuid::nil(),
+                "127.0.0.1:9042".parse().expect("an address"),
+                None,
+                datacenter.to_owned(),
+                Vec::new(),
+                "rack1".to_owned(),
+            );
+            assert_eq!(
+                evaluator.compute_distance(&node),
+                Some(distance),
+                "{datacenter}"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod pool_size_tests {

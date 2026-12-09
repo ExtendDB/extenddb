@@ -64,6 +64,8 @@ pub struct Deployment {
     /// `[storage.cassandra.tls]`, from the config or from the connection
     /// string's `?tls=` query, which the config's connection string carries.
     pub tls: Option<CassandraTlsConfig>,
+    /// `datacenter`, from the config or the string's `datacenter=` query.
+    pub datacenter: String,
 }
 
 impl std::fmt::Debug for Deployment {
@@ -75,6 +77,7 @@ impl std::fmt::Debug for Deployment {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("app_role", &self.app_role)
             .field("tls", &self.tls)
+            .field("datacenter", &self.datacenter)
             .finish()
     }
 }
@@ -90,6 +93,7 @@ impl Deployment {
             password: config.password.clone(),
             app_role: config.username.clone(),
             tls: config.tls.clone(),
+            datacenter: config.datacenter.clone(),
         }
     }
 
@@ -119,6 +123,7 @@ impl Deployment {
             password,
             app_role: parts.username,
             tls: parts.tls,
+            datacenter: parts.datacenter,
         })
     }
 
@@ -156,6 +161,7 @@ impl Deployment {
         config.username.clone_from(&self.username);
         config.password.clone_from(&self.password);
         config.tls.clone_from(&self.tls);
+        config.datacenter.clone_from(&self.datacenter);
         CassandraEngine::create_session(&config)
             .await
             .map(Arc::new)
@@ -447,39 +453,6 @@ pub(crate) async fn replication_differs(
             )
         }),
     )
-}
-
-/// The datacenters of the cluster's nodes: the `data_center` of the node
-/// that answers in `system.local`, and of each node in its
-/// `system.peers_v2`.
-///
-/// # Errors
-///
-/// A read fails.
-pub(crate) async fn cluster_datacenters(
-    session: &CassandraSession,
-) -> Result<std::collections::BTreeSet<String>, MigrationError> {
-    let context = "read the cluster's datacenters";
-    let mut datacenters = std::collections::BTreeSet::new();
-    for cql in [
-        "SELECT data_center FROM system.local",
-        "SELECT data_center FROM system.peers_v2",
-    ] {
-        for row in rows(
-            session,
-            cql,
-            cdrs_tokio::query_values!(),
-            Consistency::One,
-            context,
-        )
-        .await?
-        {
-            if let Some(datacenter) = nullable::<String>(&row, "data_center", context)? {
-                datacenters.insert(datacenter);
-            }
-        }
-    }
-    Ok(datacenters)
 }
 
 /// The deployment's keyspaces (the catalog and every account keyspace) whose
