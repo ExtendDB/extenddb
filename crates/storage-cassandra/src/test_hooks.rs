@@ -31,6 +31,9 @@
 //! * a pause in `claim_dead_backup` between its `LOCAL_SERIAL` read and its
 //!   takeover LWT, so a test can land the owner's beat in that gap and see
 //!   the LWT's `heartbeat_at = <read>` condition refuse the takeover;
+//! * a count of the reads of one data table that answer a `ReadTimeout`
+//!   without reaching Cassandra, so a test can see what a Scan does after a
+//!   read timed out on any node, however fast;
 //! * a pause in a store-backed registration between the target's creation
 //!   and its `active_restores` lightweight transaction, so a test can move
 //!   the backup to DELETING in that gap and see the transaction's own
@@ -70,9 +73,6 @@
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
 //!   attempt waits in, and how many.
-//! * a count of the reads of one data table that answer a `ReadTimeout`
-//!   without reaching Cassandra, so a test can see what a Scan does after a
-//!   read timed out on any node, however fast.
 
 use std::time::Duration;
 
@@ -150,6 +150,7 @@ mod armed {
         pub(super) lose_maintenance_insert_answer: bool,
         pub(super) before_maintenance_takeover: Option<Arc<Pause>>,
         pub(super) before_takeover_write: HashMap<String, Arc<Pause>>,
+        pub(super) read_timeouts: HashMap<String, usize>,
         pub(super) before_restore_takeover: HashMap<String, Arc<Pause>>,
         pub(super) before_restore_registration: HashMap<String, Arc<Pause>>,
         pub(super) restore_batch_size: HashMap<String, usize>,
@@ -177,7 +178,6 @@ mod armed {
         pub(super) update_item_lost_writes: HashMap<String, usize>,
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
-        pub(super) read_timeouts: HashMap<String, usize>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
