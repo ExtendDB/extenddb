@@ -11,6 +11,8 @@ mod backup_id;
 mod catalog_version;
 mod control_chars;
 mod key;
+#[cfg(test)]
+mod key_merge_tests;
 mod prefix;
 mod scan_segment;
 mod shard_stream;

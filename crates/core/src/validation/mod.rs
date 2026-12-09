@@ -843,7 +843,8 @@ fn validate_stream_specification(input: &CreateTableInput) -> Result<(), DynamoD
 }
 
 /// Format `KeySchema` elements in `DynamoDB`'s Java-toString style for error messages.
-fn format_key_schema_value(ks: &[KeySchemaElement]) -> String {
+#[must_use]
+pub fn format_key_schema_value(ks: &[KeySchemaElement]) -> String {
     let elements: Vec<String> = ks
         .iter()
         .map(|e| {
