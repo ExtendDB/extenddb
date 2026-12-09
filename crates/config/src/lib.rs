@@ -89,7 +89,9 @@ pub struct ServerConfig {
     /// Seconds a connection may take to deliver its request headers, and
     /// seconds a request body may go without delivering data, before the
     /// server closes the connection. Bounds how long a stalled or malicious
-    /// client can hold a connection open. Default 30.
+    /// client can hold a connection open. The same value bounds how long a
+    /// request waits for one of the server's request slots before it is
+    /// answered `ServiceUnavailable` without running. Default 30.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
     /// What `serve` does with a catalog that is behind this binary: refuse
