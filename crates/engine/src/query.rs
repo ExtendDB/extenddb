@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::PathElement;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection, tokenize_for};
+use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
 use extenddb_core::types::{
     IndexType, QueryInput, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
@@ -60,8 +60,14 @@ pub async fn handle_query(
     // time in validate_query_request_body.
     let has_cond_op = input.conditional_operator.is_some();
 
-    // An explicitly empty KeyConditionExpression is rejected up front, before
-    // the expression-parameter-usage checks (matching real DynamoDB).
+    // An empty FilterExpression, then an empty KeyConditionExpression, is
+    // rejected up front, before the expression-parameter-usage checks
+    // (matching real DynamoDB; see `expression_helpers::empty`). Beside an
+    // invalid Select string, `validate_query_request_body` refused it already.
+    crate::expression_helpers::empty::refuse_empty_expression(
+        input.filter_expression.as_deref(),
+        ExpressionKind::Filter,
+    )?;
     reject_empty_key_condition_expression(input.key_condition_expression.as_deref())?;
 
     // Build expression maps from request (used for expression-based parameters)
@@ -76,10 +82,7 @@ pub async fn handle_query(
         .key_condition_expression
         .as_ref()
         .is_some_and(|s| !s.is_empty());
-    let has_filter_expr = input
-        .filter_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_filter_expr = input.filter_expression.is_some();
     let has_proj_expr = input
         .projection_expression
         .as_ref()
@@ -118,7 +121,7 @@ pub async fn handle_query(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) if !expr.is_empty() => (
+                Some(expr) => (
                     Some(crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
@@ -128,7 +131,7 @@ pub async fn handle_query(
                     )?),
                     None,
                 ),
-                _ => (None, None),
+                None => (None, None),
             }
         };
     if let Some(kc) = input.key_conditions.as_ref() {
@@ -228,19 +231,10 @@ pub async fn handle_query(
     }
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
-    // The checks above run ahead of the lookup, but the filter check skips an
-    // empty FilterExpression. On a table that does not exist, Amazon DynamoDB
-    // answers an empty filter with the empty-expression error (measured
-    // 2026-12-03), which the tokenizer gives.
-    let key_info = match ctx.table_key_info(&input.table_name).await {
-        Ok(key_info) => key_info,
-        Err(err) => {
-            if input.filter_expression.as_deref() == Some("") {
-                tokenize_for("", ctx.limits.max_expression_tokens, ExpressionKind::Filter)?;
-            }
-            return Err(storage_err_to_dynamo(err));
-        }
-    };
+    let key_info = ctx
+        .table_key_info(&input.table_name)
+        .await
+        .map_err(storage_err_to_dynamo)?;
 
     // GSI/LSI: resolve index metadata if querying a secondary index.
     // Uses table_id from pre-fetched key_info to skip redundant table lookup (P118 #4).

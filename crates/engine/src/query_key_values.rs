@@ -37,9 +37,9 @@ use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-mod unreadable;
+pub(crate) mod unreadable;
 
-use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+use unreadable::{unreadable, unreadable_value_checks};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -121,8 +121,7 @@ const SELECT: &[&str] = &[
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
 pub fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    query_request_checks(body)
-        .map_err(|check| shape_fault_first::<QueryInput>(&readable_for_shape_check(body), check))
+    crate::expression_helpers::empty::with_deferred_select::<QueryInput>(body, query_request_checks)
 }
 
 /// When a request-time check has failed with `check`, the deserializer's

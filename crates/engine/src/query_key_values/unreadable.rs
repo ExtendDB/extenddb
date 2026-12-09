@@ -23,7 +23,7 @@ use super::{
 /// value an `L` or `M` holds (measured 2026-11-19: `{"S": null}` beside a
 /// `Limit` of 0 answers `Value '0' at 'limit'`, as `{"X": "1"}` does). A value
 /// of another JSON type is a shape fault instead.
-pub(super) fn unreadable(value: &Value) -> bool {
+pub(crate) fn unreadable(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Object(map) => {
@@ -54,7 +54,7 @@ pub(super) fn unreadable(value: &Value) -> bool {
 /// 2026-11-11: `{"L": [null, "x"]}`, `{"L": [{"X": "1"}, {"N": 5}]}` and
 /// `{"L": [null, {"B": "!!"}]}`, and `{"S": 5, "X": "1"}` and `{"S": 5, "N":
 /// "1"}` beside a `Limit` of 0, all answer `SerializationException`.
-pub(super) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
+pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
     match body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object)
