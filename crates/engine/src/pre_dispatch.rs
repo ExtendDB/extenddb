@@ -29,7 +29,7 @@
 //! `admit` runs only on a request whose operation is known, with the body the
 //! entry point parsed. The refusal `admit` applies,
 //! [`crate::refuse_point_in_time_recovery`], is also public on its own and
-//! checks whatever body it is given.
+//! reads only the operation name.
 
 use extenddb_core::error::{DynamoDbError, malformed_body_error};
 use serde_json::Value;
@@ -122,10 +122,11 @@ impl ParsedRequest<'_> {
     /// the body to dispatch.
     ///
     /// Today that is point-in-time recovery: every `RestoreTableToPointInTime`
-    /// and an `UpdateContinuousBackups` that enables it are refused through
-    /// [`crate::refuse_point_in_time_recovery`]. The refusal reads only the
-    /// body, so the server applies it after authentication and before it
-    /// authorizes the request or reads a table.
+    /// is refused through [`crate::refuse_point_in_time_recovery`]. The
+    /// refusal reads only the operation name, so the server applies it after
+    /// authentication and before it authorizes the request or reads a table.
+    /// An `UpdateContinuousBackups` that enables recovery is admitted: its
+    /// handler refuses it once the table is found.
     ///
     /// # Errors
     ///
@@ -178,8 +179,9 @@ mod tests {
         assert_eq!(err.message(), malformed_body_error(&parse_error).message());
     }
 
-    /// A well-formed point-in-time restore and an enable pass the first step
-    /// and are refused by the second.
+    /// A well-formed point-in-time restore passes the first step and is
+    /// refused by the second. An enable is admitted, so that it is authorized
+    /// and its table is looked up before its handler refuses it.
     #[test]
     fn admit_refuses_point_in_time_recovery() {
         let restore = parse_request("RestoreTableToPointInTime", b"{}").expect("parses");
@@ -198,12 +200,7 @@ mod tests {
             br#"{"TableName":"T","PointInTimeRecoverySpecification":{"PointInTimeRecoveryEnabled":true}}"#,
         )
         .expect("parses");
-        let err = enable.admit().unwrap_err();
-        assert!(
-            matches!(err, DynamoDbError::ContinuousBackupsUnavailableException(_)),
-            "{}",
-            error_type(&err)
-        );
+        assert!(enable.admit().is_ok(), "an enable is admitted");
     }
 
     /// Every other request is admitted with the body it was parsed from.

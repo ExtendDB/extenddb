@@ -7,7 +7,7 @@ use super::{
     pitr_restore_unavailable_error, pitr_unsupported_error, point_in_time_recovery_enabled,
     refuse_before_authorization, restore_source_table_name, table_name_member,
 };
-use super::{check_restore_table_name, check_table_name};
+use super::{check_recovery_period_type, check_restore_table_name, check_table_name};
 use extenddb_core::error::DynamoDbError;
 use serde_json::json;
 
@@ -73,11 +73,11 @@ fn the_restore_refusal_is_the_typed_point_in_time_recovery_exception() {
     assert_eq!(err.message(), REFUSAL);
 }
 
-/// Before authorization, every restore and every enable is refused, whatever
-/// the request names; a disable, a malformed specification and every other
+/// Before authorization, every restore is refused, whatever the request
+/// names; an enable, a disable, a malformed specification and every other
 /// operation go on to authorization.
 #[test]
-fn a_restore_and_an_enable_are_refused_before_authorization() {
+fn a_restore_is_refused_before_authorization() {
     let restores = [
         json!({}),
         json!({"SourceTableName": "Music", "TargetTableName": "Copy", "UseLatestRestorableTime": true}),
@@ -93,18 +93,18 @@ fn a_restore_and_an_enable_are_refused_before_authorization() {
         );
         assert_eq!(err.message(), REFUSAL, "{body}");
     }
-    for flag in [json!(true), json!("true")] {
-        let body = json!({"TableName": "Music",
-                          "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": flag}});
-        let err = refuse_before_authorization("UpdateContinuousBackups", &body).expect("refused");
-        assert_eq!(
-            err.full_error_type(),
-            "com.amazonaws.dynamodb.v20120810#ContinuousBackupsUnavailableException",
-            "{body}"
-        );
-        assert_eq!(err.message(), REFUSAL, "{body}");
-    }
     let passed = [
+        (
+            "UpdateContinuousBackups",
+            json!({"TableName": "Music",
+            "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}}),
+        ),
+        (
+            "UpdateContinuousBackups",
+            json!({"TableName": "Music",
+            "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": "true",
+                                                 "RecoveryPeriodInDays": 7}}),
+        ),
         (
             "UpdateContinuousBackups",
             json!({"TableName": "Music",
@@ -192,6 +192,201 @@ fn the_recovery_specification_and_its_flag_are_required() {
             "PointInTimeRecoverySpecification": { "PointInTimeRecoveryEnabled": flag },
         });
         assert_eq!(point_in_time_recovery_enabled(&body).unwrap(), flag);
+    }
+}
+
+/// `RecoveryPeriodInDays` outside 1 to 35 fails its constraint, before a
+/// missing flag and in one message with it; a numeric period on a disable is
+/// refused; a null period is absent (measured on DynamoDB in us-east-1 on
+/// 9 Dec 2026, two samples each).
+#[test]
+fn the_recovery_period_is_checked_with_the_flag() {
+    let at = "at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy \
+              constraint: Member must have value";
+    let flag_null = "Value null at 'pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled' \
+                     failed to satisfy constraint: Member must not be null";
+    let on_disable = "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery.";
+    let rows = [
+        (
+            json!({"PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": 0}),
+            format!("1 validation error detected: Value '0' {at} greater than or equal to 1"),
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": 36}),
+            format!("1 validation error detected: Value '36' {at} less than or equal to 35"),
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": false, "RecoveryPeriodInDays": 0}),
+            format!("1 validation error detected: Value '0' {at} greater than or equal to 1"),
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": false, "RecoveryPeriodInDays": 36}),
+            format!("1 validation error detected: Value '36' {at} less than or equal to 35"),
+        ),
+        (
+            json!({"RecoveryPeriodInDays": 0}),
+            format!(
+                "2 validation errors detected: Value '0' {at} greater than or equal to 1; {flag_null}"
+            ),
+        ),
+        (
+            json!({"RecoveryPeriodInDays": 7}),
+            format!("1 validation error detected: {flag_null}"),
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": false, "RecoveryPeriodInDays": 7}),
+            on_disable.to_owned(),
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": false, "RecoveryPeriodInDays": 35}),
+            on_disable.to_owned(),
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": "false", "RecoveryPeriodInDays": 7}),
+            on_disable.to_owned(),
+        ),
+    ];
+    for (spec, expected) in rows {
+        let body = json!({ "TableName": "t", "PointInTimeRecoverySpecification": spec });
+        assert_eq!(
+            validation_message(point_in_time_recovery_enabled(&body)),
+            expected,
+            "{body}"
+        );
+    }
+    for (spec, expected) in [
+        (
+            json!({"PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": 1}),
+            true,
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": 35}),
+            true,
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": null}),
+            true,
+        ),
+        (
+            json!({"PointInTimeRecoveryEnabled": false, "RecoveryPeriodInDays": null}),
+            false,
+        ),
+    ] {
+        let body = json!({ "TableName": "t", "PointInTimeRecoverySpecification": spec });
+        assert_eq!(
+            point_in_time_recovery_enabled(&body).unwrap(),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+/// A numeric period is read as the service reads it: truncated toward zero,
+/// then saturated to the 32-bit range, and named by that value; a value read
+/// as 1 to 35 is in range, also on a disable (measured on DynamoDB in
+/// us-east-1 on 9 Dec 2026, two samples each, enable and disable alike).
+#[test]
+fn a_numeric_period_is_read_as_a_32_bit_integer() {
+    let at = "at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy \
+              constraint: Member must have value";
+    let below = |v: &str| {
+        format!("1 validation error detected: Value '{v}' {at} greater than or equal to 1")
+    };
+    let above =
+        |v: &str| format!("1 validation error detected: Value '{v}' {at} less than or equal to 35");
+    let rows = [
+        ("0.5", below("0")),
+        ("0.99", below("0")),
+        ("-0", below("0")),
+        ("-0.0", below("0")),
+        ("-0.5", below("0")),
+        ("-1.5", below("-1")),
+        ("-2147483648", below("-2147483648")),
+        ("-2147483649", below("-2147483648")),
+        ("-9223372036854775809", below("-2147483648")),
+        ("36.0", above("36")),
+        ("36.5", above("36")),
+        ("100.5", above("100")),
+        ("1000.0", above("1000")),
+        ("1e20", above("2147483647")),
+        ("1e30", above("2147483647")),
+        ("2147483647", above("2147483647")),
+        ("2147483648", above("2147483647")),
+        ("9223372036854775808", above("2147483647")),
+    ];
+    let on_disable = "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery.";
+    for flag in [true, false] {
+        for (days, expected) in &rows {
+            let body: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"TableName":"t","PointInTimeRecoverySpecification":{{"PointInTimeRecoveryEnabled":{flag},"RecoveryPeriodInDays":{days}}}}}"#
+            ))
+            .expect("parses");
+            assert_eq!(
+                &validation_message(point_in_time_recovery_enabled(&body)),
+                expected,
+                "{body}"
+            );
+        }
+        for days in ["1", "1.0", "1e1", "35", "35.5", "35.9"] {
+            let body: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"TableName":"t","PointInTimeRecoverySpecification":{{"PointInTimeRecoveryEnabled":{flag},"RecoveryPeriodInDays":{days}}}}}"#
+            ))
+            .expect("parses");
+            if flag {
+                assert!(point_in_time_recovery_enabled(&body).unwrap(), "{body}");
+            } else {
+                assert_eq!(
+                    validation_message(point_in_time_recovery_enabled(&body)),
+                    on_disable,
+                    "{body}"
+                );
+            }
+        }
+    }
+}
+
+/// A period that is not a number is the service's `SerializationException`,
+/// whatever else the request holds; absent, null and numeric periods pass
+/// (measured on DynamoDB in us-east-1 on 9 Dec 2026, two samples each).
+#[test]
+fn a_period_that_is_not_a_number_is_a_serialization_error() {
+    let rows = [
+        (json!("7"), "STRING_VALUE cannot be converted to Integer"),
+        (json!("x"), "STRING_VALUE cannot be converted to Integer"),
+        (json!(true), "TRUE_VALUE cannot be converted to Integer"),
+        (json!(false), "FALSE_VALUE cannot be converted to Integer"),
+        (json!([7]), ""),
+        (json!([]), ""),
+        (
+            json!({"a": 1}),
+            "Start of structure or map found where not expected",
+        ),
+        (
+            json!({}),
+            "Start of structure or map found where not expected",
+        ),
+    ];
+    for (days, expected) in rows {
+        for body in [
+            json!({"TableName": "t", "PointInTimeRecoverySpecification":
+                   {"PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": days}}),
+            json!({"TableName": "a", "PointInTimeRecoverySpecification":
+                   {"PointInTimeRecoveryEnabled": false, "RecoveryPeriodInDays": days}}),
+            json!({"PointInTimeRecoverySpecification": {"RecoveryPeriodInDays": days}}),
+        ] {
+            match check_recovery_period_type(&body) {
+                Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, expected, "{body}"),
+                other => panic!("expected SerializationException, got {other:?} for {body}"),
+            }
+        }
+    }
+    for body in [
+        json!({"TableName": "t"}),
+        json!({"PointInTimeRecoverySpecification": "x"}),
+        json!({"PointInTimeRecoverySpecification": {"RecoveryPeriodInDays": null}}),
+        json!({"PointInTimeRecoverySpecification": {"RecoveryPeriodInDays": 0.5}}),
+    ] {
+        assert!(check_recovery_period_type(&body).is_ok(), "{body}");
     }
 }
 
