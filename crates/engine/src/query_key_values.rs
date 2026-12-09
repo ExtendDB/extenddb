@@ -123,7 +123,7 @@ const SELECT: &[&str] = &[
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
 pub fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    crate::expression_helpers::empty::with_deferred_select::<QueryInput>(body, query_request_checks)
+    shape_fault_ahead_of(body, query_request_checks(body))
 }
 
 /// The `Select` enum check, with the shape fault rule of

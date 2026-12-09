@@ -54,7 +54,7 @@ pub(crate) fn unreadable(value: &Value) -> bool {
 /// 2026-11-11: `{"L": [null, "x"]}`, `{"L": [{"X": "1"}, {"N": 5}]}` and
 /// `{"L": [null, {"B": "!!"}]}`, and `{"S": 5, "X": "1"}` and `{"S": 5, "N":
 /// "1"}` beside a `Limit` of 0, all answer `SerializationException`.
-pub(crate) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
+pub(super) fn readable_for_shape_check(body: &Value) -> Cow<'_, Value> {
     match body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object)
