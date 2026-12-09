@@ -346,6 +346,32 @@ impl CassandraStorageConfig {
         location
     }
 
+    /// Refuse a `?` in a contact point or in the keyspace prefix. The
+    /// connection string writes both as they are, and its first `?` starts
+    /// the query that carries `[storage.cassandra.tls]`, so a `?` in either
+    /// would move the query, and a command built from the string could
+    /// connect in plaintext. No host name, address or keyspace name holds a
+    /// `?`.
+    ///
+    /// # Errors
+    ///
+    /// The key and the value that holds the `?`.
+    pub(crate) fn refuse_query_mark(&self) -> Result<(), String> {
+        let refused = |key: &str, value: &str| {
+            Err(format!(
+                "{key}: {value:?} holds a `?`, which no host or keyspace name holds; the \
+                 connection string reads its TLS settings from the first `?`"
+            ))
+        };
+        if let Some(point) = self.contact_points.iter().find(|p| p.contains('?')) {
+            return refused("contact_points", point);
+        }
+        if self.keyspace_prefix.contains('?') {
+            return refused("keyspace_prefix", &self.keyspace_prefix);
+        }
+        Ok(())
+    }
+
     /// Ensure the cached connection string is populated.
     /// Call this after deserialization or construction.
     pub fn ensure_cached_connection_string(&mut self) {
@@ -493,6 +519,9 @@ pub fn deserialize_config(
 ) -> Result<Box<dyn extenddb_storage::config::StorageConfig>, String> {
     let mut config: CassandraStorageConfig =
         extenddb_storage::config::parse_table(table, "cassandra")?;
+    config
+        .refuse_query_mark()
+        .map_err(|e| format!("Failed to parse cassandra config: {e}"))?;
     config.ensure_cached_connection_string();
     Ok(Box::new(config))
 }

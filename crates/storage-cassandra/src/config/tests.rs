@@ -182,9 +182,27 @@ fn deserialize_refuses_with_the_key_named() {
              string was not `true` or `false`"
                 .to_owned(),
         ),
+        (
+            "contact_points = [\"127.0.0.1:18690?tls=false&x=\"]\n[tls]",
+            "Failed to parse cassandra config: contact_points: \"127.0.0.1:18690?tls=false&x=\" \
+             holds a `?`, which no host or keyspace name holds; the connection string reads its \
+             TLS settings from the first `?`"
+                .to_owned(),
+        ),
+        (
+            "keyspace_prefix = \"ext?a=1&tls=false&b=\"\n[tls]",
+            "Failed to parse cassandra config: keyspace_prefix: \"ext?a=1&tls=false&b=\" holds a \
+             `?`, which no host or keyspace name holds; the connection string reads its TLS \
+             settings from the first `?`"
+                .to_owned(),
+        ),
     ];
     for (line, expected) in rows {
-        let doc = format!("contact_points = [\"localhost:9042\"]\n{line}");
+        let doc = if line.starts_with("contact_points") {
+            line.to_owned()
+        } else {
+            format!("contact_points = [\"localhost:9042\"]\n{line}")
+        };
         let err = deserialize_config(&table(&doc)).expect_err(line);
         assert_eq!(err, expected, "{line}");
     }

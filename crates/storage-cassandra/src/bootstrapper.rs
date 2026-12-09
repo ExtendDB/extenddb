@@ -375,6 +375,9 @@ impl CassandraBootstrapper {
             cached_connection_string: None,
             instance_id: None,
         };
+        cassandra_config
+            .refuse_query_mark()
+            .map_err(StorageError::Internal)?;
         cassandra_config.ensure_cached_connection_string();
 
         // The message alone, not `{e:?}`, which nested the variant name into it.
@@ -1568,6 +1571,25 @@ mod tests {
         assert!(
             !err.contains(FILE_PASS) && !err.contains(CLI_PASS),
             "the error carries a password: {err}"
+        );
+    }
+
+    /// `init` refuses a contact point with a `?` from its flag before it
+    /// connects, as the loader refuses one from the file: the connection
+    /// string `init_target()` carries would read the rest as its TLS query.
+    #[tokio::test]
+    async fn init_refuses_a_question_mark_in_the_contact_point_flag() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("absent.toml");
+        let args = ["--cassandra-contact-points", "127.0.0.1:18690?tls=false&x="].map(String::from);
+        let err =
+            match CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args).await {
+                Ok(_) => panic!("a contact point with a `?` must be refused"),
+                Err(e) => e.to_string(),
+            };
+        assert!(
+            err.contains("contact_points: \"127.0.0.1:18690?tls=false&x=\" holds a `?`"),
+            "{err}"
         );
     }
 
