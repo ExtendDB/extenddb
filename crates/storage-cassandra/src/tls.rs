@@ -124,21 +124,36 @@ fn certificates(key: &str, path: &str) -> Result<Vec<CertificateDer<'static>>, S
 /// it, others have no access, and its group has access only when root owns it
 /// and the group is the server's (a Kubernetes Secret volume with `fsGroup`).
 /// The path resolves first, so a symlink is judged by its target, and the key
-/// is read from the descriptor the rule judged.
+/// is read from the descriptor the rule judged. As for the KEK file, the rule
+/// refuses every key on a platform without POSIX ownership and modes, a
+/// platform that reads no ACL gets a log line, and no message carries a byte
+/// of the file.
 fn client_key(key_path: &str) -> Result<PrivateKeyDer<'static>, StorageError> {
-    #[cfg(unix)]
-    {
-        let canonical = std::fs::canonicalize(key_path)
-            .map_err(|e| failed("read", "client_key_path", key_path, &e))?;
-        let file = extenddb_auth::secret_file::open_checked(&canonical).map_err(|reason| {
-            StorageError::Connection(format!("{SECTION}: client_key_path {key_path:?} {reason}"))
-        })?;
-        PrivateKeyDer::from_pem_reader(file)
-            .map_err(|e| failed("read", "client_key_path", key_path, &e))
+    let canonical = std::fs::canonicalize(key_path)
+        .map_err(|e| failed("read", "client_key_path", key_path, &e))?;
+    if let Some(note) = extenddb_auth::secret_file::acl_not_read("client_key_path") {
+        tracing::info!("{SECTION}: {note}");
     }
-    #[cfg(not(unix))]
-    PrivateKeyDer::from_pem_file(key_path)
-        .map_err(|e| failed("read", "client_key_path", key_path, &e))
+    let file = extenddb_auth::secret_file::open_checked(&canonical).map_err(|reason| {
+        StorageError::Connection(format!("{SECTION}: client_key_path {key_path:?} {reason}"))
+    })?;
+    PrivateKeyDer::from_pem_reader(file)
+        .map_err(|e| failed("read", "client_key_path", key_path, &key_fault(&e)))
+}
+
+/// What is wrong with a client key file, in words that hold no byte of it:
+/// the PEM parser's own message quotes a line of the file, or a base64
+/// symbol as a number.
+fn key_fault(error: &rustls::pki_types::pem::Error) -> String {
+    use rustls::pki_types::pem::Error;
+    match error {
+        Error::Io(e) => e.to_string(),
+        Error::NoItemsFound => "the file holds no private key".to_owned(),
+        Error::MissingSectionEnd { .. } => "a PEM section has no END line".to_owned(),
+        Error::IllegalSectionStart { .. } => "a PEM BEGIN line is malformed".to_owned(),
+        Error::Base64Decode(_) => "a PEM section is not valid base64".to_owned(),
+        _ => "the file is not a PEM private key".to_owned(),
+    }
 }
 
 fn failed(verb: &str, key: &str, path: &str, error: &dyn std::fmt::Display) -> StorageError {

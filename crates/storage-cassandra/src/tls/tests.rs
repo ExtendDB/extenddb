@@ -192,7 +192,43 @@ fn a_bad_section_is_refused_with_the_setting_named() {
     let empty = dir.path().join("empty.pem");
     std::fs::write(&empty, "not a certificate\n").expect("write");
     let empty = path_string(&empty);
-    let rows: [(CassandraTlsConfig, &str); 5] = [
+    // A key file the PEM parser refuses, with a line that must not reach
+    // the message, and the fault the message gives instead.
+    let malformed = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("set the key mode");
+        }
+        CassandraTlsConfig {
+            ca_path: Some(cert.clone()),
+            client_cert_path: Some(cert.clone()),
+            client_key_path: Some(path_string(&path)),
+            ..Default::default()
+        }
+    };
+    let begin = "-----BEGIN PRIVATE KEY-----\n";
+    let end = "-----END PRIVATE KEY-----\n";
+    let rows: [(CassandraTlsConfig, &str); 9] = [
+        (
+            malformed("begin.pem", "-----BEGIN PRIVATE KEY Secret1\n"),
+            "begin.pem\": a PEM BEGIN line is malformed",
+        ),
+        (
+            malformed("base64.pem", &format!("{begin}Secret*1\n{end}")),
+            "base64.pem\": a PEM section is not valid base64",
+        ),
+        (
+            malformed("end.pem", &format!("{begin}U2VjcmV0MQ==\n")),
+            "end.pem\": a PEM section has no END line",
+        ),
+        (
+            malformed("none.pem", "Secret1\n"),
+            "none.pem\": the file holds no private key",
+        ),
         (
             CassandraTlsConfig {
                 ca_path: Some(cert.clone()),
@@ -241,6 +277,7 @@ fn a_bad_section_is_refused_with_the_setting_named() {
         .to_string();
         assert!(err.contains("[storage.cassandra.tls]"), "{err}");
         assert!(err.contains(expected), "{err}");
+        assert!(!err.contains("Secret") && !err.contains("83, 101"), "{err}");
     }
 }
 

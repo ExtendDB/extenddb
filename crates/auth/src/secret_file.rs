@@ -22,8 +22,19 @@
 //! KEK file and the Cassandra client key
 //! (`[storage.cassandra.tls] client_key_path`) are read through it.
 
-#[cfg(unix)]
 use std::path::Path;
+
+/// The log line about the file that `what` names, for a platform where the
+/// rule reads no ACL; `None` on Linux, where it reads one.
+#[must_use]
+pub fn acl_not_read(what: &str) -> Option<String> {
+    (!cfg!(target_os = "linux")).then(|| {
+        format!(
+            "The {what} check reads the file's owner and mode only on this platform; an \
+             access control list on the file is not checked."
+        )
+    })
+}
 
 /// Open the file at `canonical`, a path with no symlink in it, and judge it
 /// by the rule on the descriptor. The reason starts with a verb, after the
@@ -62,6 +73,20 @@ pub fn open_checked(canonical: &Path) -> Result<std::fs::File, String> {
     let acl = read_acl(&file)?;
     judge(&facts, acl.as_deref(), effective_ids())?;
     Ok(file)
+}
+
+/// On a platform without POSIX file ownership and modes the rule cannot
+/// judge a file, so it refuses every one.
+///
+/// # Errors
+///
+/// Always.
+#[cfg(not(unix))]
+pub fn open_checked(_canonical: &Path) -> Result<std::fs::File, String> {
+    Err(
+        "cannot be checked on this platform: the file rule needs POSIX file ownership and modes"
+            .to_owned(),
+    )
 }
 
 /// What checks 3 and 4 read of the descriptor's `fstat`.
