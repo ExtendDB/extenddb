@@ -42,6 +42,10 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+// The export file writer of `import_export`'s file I/O, which the WebAssembly
+// build does not compile.
+#[cfg(not(target_arch = "wasm32"))]
+mod export_file;
 mod expression_helpers;
 mod get_item;
 mod gsi_updates;

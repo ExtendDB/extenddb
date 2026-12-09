@@ -74,12 +74,16 @@ rand = { workspace = true }
 extenddb-s3 = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
 # The bulk input and report layout is POSIX-only: the component walk and
 # handle-relative write discipline need openat/mkdirat/renameat/fcntl with
 # O_NOFOLLOW/O_NONBLOCK, all through rustix without unsafe. Pinned exactly
 # to the version already in Cargo.lock.
-[target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.4", features = ["fs"] }
+# The export file's directory sync reads the error number of a failure, and
+# its tests lower the file size limit and check the effective uid.
+# `tests/private_modes.rs` sets umask 0.
+libc = { workspace = true }
 
 # The workspace `full` tokio feature pulls in `mio` (networking), which has no
 # wasm32 target. The engine's own wasm32 code names one tokio item,
@@ -114,7 +118,3 @@ aws-config = { workspace = true }
 extenddb-s3 = { path = "../s3", features = ["test-util"] }
 # Scratch directories that are removed when a test panics.
 tempfile = "3"
-
-# `tests/private_modes.rs` sets umask 0.
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
