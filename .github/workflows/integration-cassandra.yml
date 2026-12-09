@@ -113,6 +113,14 @@ jobs:
         run: cargo test -p extenddb-storage-cassandra --test ttl_integration -- --test-threads=1
         env:
           EXTENDDB_TEST_CASSANDRA: required
+      - name: The catalog-check command test
+        # `extenddb catalog-check` run as the Cassandra binary: it opens no
+        # PostgreSQL connection, and after `init` it exits 0 and prints the
+        # checks that did not run (crates/bin/tests/catalog_check.rs).
+        if: ${{ !cancelled() }}
+        run: cargo test -p extenddb --no-default-features --features cassandra --test catalog_check
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
       - name: Direct storage-trait integration tests
         # Ported from the plug-in repo's tests/rust suite. Each test
         # provisions its own account and keyspace, and a GSI backfill
