@@ -47,7 +47,7 @@ fn attribute_not_exists_id() -> Expr {
 }
 
 /// `attribute_exists(id)`, a condition that holds for a key that is present.
-pub(crate) fn attribute_exists_id() -> Expr {
+fn attribute_exists_id() -> Expr {
     Expr::Function {
         name: "attribute_exists".to_owned(),
         args: vec![Expr::Path(vec![PathElement::Attribute("id".to_owned())])],
