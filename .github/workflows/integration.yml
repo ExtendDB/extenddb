@@ -857,8 +857,10 @@ jobs:
       # `extenddb catalog-check` run as the binary on the deployment the
       # catalog_check tests above build: the lines it prints, its exit code,
       # and its refusal of a catalog without the data database setting.
-      - name: Run the catalog-check command test
-        run: cargo test --release -p extenddb --test catalog_check
+      # serve_banner_redaction: the lines `serve` prints only once the catalog
+      # check passes, on a deployment it builds with `extenddb init`.
+      - name: Run the catalog-check and connection string command tests
+        run: cargo test --release -p extenddb --test catalog_check --test serve_banner_redaction
 
   # The runtime-detection proof: the same binary, against a PostgreSQL with no
   # pgvector, must refuse vector indexes over the wire. Today the job above runs
