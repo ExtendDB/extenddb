@@ -6,6 +6,7 @@
 //! operations on tables that no longer exist. Also what a send does when the
 //! worker took its entry over, and the logged delete of a resolved entry.
 
+use extenddb_core::types::TableKeyInfo;
 use extenddb_storage::error::StorageError;
 use uuid::Uuid;
 
@@ -124,6 +125,21 @@ impl CassandraEngine {
     /// Whether the table `table_id` has a catalog row whose key schema
     /// reads back, as the recovery steps read it.
     async fn table_exists_by_id(&self, table_id: &str) -> Result<bool, StorageError> {
+        match self.table_key_info_by_id(table_id).await {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) | Err(StorageError::TableNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The key info of the table `table_id`, for the recovery steps, whose
+    /// ledger records table ids rather than names. `None` when the catalog
+    /// has no row for the id; the errors of [`Self::fetch_table_key_info`]
+    /// otherwise.
+    pub(crate) async fn table_key_info_by_id(
+        &self,
+        table_id: &str,
+    ) -> Result<Option<TableKeyInfo>, StorageError> {
         let rows = query_rows::<StorageError>(
             &self.session,
             &format!(
@@ -131,19 +147,17 @@ impl CassandraEngine {
                 self.catalog_keyspace()
             ),
             cdrs_tokio::query_values!(table_id),
-            "table_exists_by_id",
+            "table_key_info_by_id",
         )
         .await?;
         let Some(row) = rows.first() else {
-            return Ok(false);
+            return Ok(None);
         };
-        let account_id: String = get_column(row, "account_id", "table_exists_by_id")?;
-        let table_name: String = get_column(row, "table_name", "table_exists_by_id")?;
-        match self.fetch_table_key_info(&account_id, &table_name).await {
-            Ok(_) => Ok(true),
-            Err(StorageError::TableNotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        let account_id: String = get_column(row, "account_id", "table_key_info_by_id")?;
+        let table_name: String = get_column(row, "table_name", "table_key_info_by_id")?;
+        self.fetch_table_key_info(&account_id, &table_name)
+            .await
+            .map(Some)
     }
 
     /// The answer of a send that may not commit: the recovery worker took its
