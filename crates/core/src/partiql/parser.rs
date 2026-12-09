@@ -195,7 +195,7 @@ fn parse_attempt(
 /// `sets` (see [`written_number_sets`]).
 fn parse_attempt_into(
     input: &str,
-    parameters: Option<usize>,
+    parameters: Option<&[AttributeValue]>,
     refuse_exists: bool,
     inline: bool,
     sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
