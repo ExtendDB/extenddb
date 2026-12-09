@@ -481,7 +481,7 @@ mod tests {
     /// row is 60 s old per CREATE TABLE its CreateTable sends plus 60 s, so
     /// the table never becomes ACTIVE and its name can be created again. A
     /// younger row stays CREATING: its CreateTable may still be creating its
-    /// tables.
+    /// tables. So does a row without its creation time.
     #[tokio::test]
     async fn a_round_removes_a_creating_table_whose_tables_were_not_created() {
         if crate::helpers::skip_without_cassandra() {
@@ -494,15 +494,16 @@ mod tests {
 
         // The case, whether it has a GSI (2 CREATE TABLE statements, else
         // 1), what it drops ("tables": all its tables; "index table"; or
-        // "keyspace": its account's keyspace), its row's age in seconds, and
-        // whether the round removes it.
+        // "keyspace": its account's keyspace), its row's age in seconds
+        // (None: no `created_at`), and whether the round removes it.
         let cases = [
-            ("no_data_table", true, "tables", 181, true),
-            ("no_index_table", true, "index table", 181, true),
-            ("within_bound", true, "index table", 121, false),
-            ("no_gsi", false, "tables", 121, true),
-            ("no_gsi_within_bound", false, "tables", 61, false),
-            ("no_keyspace", true, "keyspace", 181, true),
+            ("no_data_table", true, "tables", Some(181), true),
+            ("no_index_table", true, "index table", Some(181), true),
+            ("within_bound", true, "index table", Some(121), false),
+            ("no_gsi", false, "tables", Some(121), true),
+            ("no_gsi_within_bound", false, "tables", Some(61), false),
+            ("no_keyspace", true, "keyspace", Some(181), true),
+            ("no_created_at", true, "tables", None, false),
         ];
         let isolated = crate::helpers::isolated_engine("cp_650").await;
         let engine = &isolated.engine;
@@ -558,14 +559,14 @@ mod tests {
                     engine.catalog_keyspace()
                 ),
                 cdrs_tokio::query_values!(
-                    chrono::Utc::now().timestamp_millis() - age * 1000,
+                    age.map(|age| chrono::Utc::now().timestamp_millis() - age * 1000),
                     account_id,
                     name,
                     created.table_id.as_str()
                 ),
             )
             .await;
-            created_tables.push((name, gsi, dropped, removed, account_id, tables));
+            created_tables.push((name, gsi, dropped, age, removed, account_id, tables));
         }
         // Past the default delay of 0.25 s, so the rows are due.
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -582,7 +583,7 @@ mod tests {
         }
         expected.sort_unstable();
         assert_eq!(moved, expected);
-        for &(name, gsi, dropped, removed, account_id, ref tables) in &created_tables {
+        for &(name, gsi, dropped, age, removed, account_id, ref tables) in &created_tables {
             let described = engine
                 .describe_table(
                     account_id,
@@ -592,9 +593,10 @@ mod tests {
                 )
                 .await;
             if !removed {
+                // DescribeTable cannot read a row without `created_at`.
                 let status = described.map(|d| d.table_status);
                 assert!(
-                    matches!(status, Ok(TableStatus::Creating)),
+                    age.is_none() || matches!(status, Ok(TableStatus::Creating)),
                     "{name}: {status:?}"
                 );
                 continue;

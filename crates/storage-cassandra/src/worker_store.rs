@@ -93,20 +93,23 @@ impl CassandraEngine {
                 .get_r_by_name("table_id")
                 .map_err(|e| StorageError::Internal(format!("Failed to parse table_id: {e}")))?;
 
-            let created_ms: i64 = row.get_by_name("created_ms").ok().flatten().unwrap_or(0);
-            let age = std::time::Duration::from_millis(
-                u64::try_from(chrono::Utc::now().timestamp_millis() - created_ms).unwrap_or(0),
-            );
+            let created_ms: Option<i64> = row.get_by_name("created_ms").ok().flatten();
+            let age = created_ms.map(|created_ms| {
+                std::time::Duration::from_millis(
+                    u64::try_from(chrono::Utc::now().timestamp_millis() - created_ms).unwrap_or(0),
+                )
+            });
 
             // A row without all its tables (#650) goes to DELETING, and the
             // pass below removes it, once it is UNLOCKED_DDL_TIMEOUT old per
             // CREATE TABLE of its CreateTable plus one, as it may run that long.
+            // A row whose created_at cannot be read has no age and stays CREATING.
             let (created, indexes) = self.tables_created(&account_id, &table_id).await?;
             let bound = crate::migrations::UNLOCKED_DDL_TIMEOUT
                 .saturating_mul(u32::try_from(indexes + 2).unwrap_or(u32::MAX));
             let (set, transition) = if created {
                 (ACTIVATE, "CREATING → active")
-            } else if age < bound {
+            } else if age.is_none_or(|age| age < bound) {
                 continue;
             } else {
                 (
