@@ -386,7 +386,7 @@ impl StreamEngine for BulkUnsupportedStorage {
         _account_id: &str,
         _stream_arn: &str,
         _shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         unimplemented!()
     }
     fn latest_sequence_number(

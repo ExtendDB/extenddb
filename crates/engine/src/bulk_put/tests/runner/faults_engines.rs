@@ -451,7 +451,7 @@ impl StreamEngine for FaultingStorage {
         account_id: &str,
         stream_arn: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         self.inner.validate_shard(account_id, stream_arn, shard_id)
     }
 
