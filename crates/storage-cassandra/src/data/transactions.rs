@@ -2267,8 +2267,9 @@ impl CassandraEngine {
         //
         // The read is at `LOCAL_SERIAL`, as COMMIT's read is: whether it finds
         // an item decides between the DELETE of PREPARE's placeholder and the
-        // release below, so a replica that missed PREPARE's write must not
-        // answer it.
+        // release below. A read at `LOCAL_QUORUM` does not see a PREPARE that
+        // Paxos accepted and did not commit, as when PREPARE's answer was
+        // lost. A read at `LOCAL_SERIAL` completes that proposal first.
         let (sk, sk_col) = resolve_sk(key_info, key)?;
         let read = Stmt::SerialRead;
         let row = super::select_by_pk_at(

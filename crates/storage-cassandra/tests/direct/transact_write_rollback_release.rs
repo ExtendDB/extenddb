@@ -129,8 +129,8 @@ enum Fault {
     /// would. The rollback goes on to `new`, and the ledger entry stays for
     /// the recovery worker.
     ReleaseFails,
-    /// The rollback's read of `new` at `LOCAL_QUORUM` finds no row, as a
-    /// replica that missed PREPARE's placeholder can answer.
+    /// The rollback's read of `new` at `LOCAL_QUORUM` finds no row, as it can
+    /// when Paxos accepted PREPARE's placeholder and did not commit it.
     QuorumReadMisses,
     /// A TTL claim holds `missing`, and the rollback's read of it finds no
     /// row, so the release runs on a row that holds another marker, as when

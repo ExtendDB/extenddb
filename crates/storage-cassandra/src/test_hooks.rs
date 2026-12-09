@@ -712,10 +712,11 @@ pub(crate) fn rollback_write_failure(account_id: &str, pk: &str) -> Result<(), S
 
 /// Make the next rollback read of the transaction member with partition key
 /// `pk` on a table of `account_id` find no row if it is a read of kind
-/// `read`. With [`Stmt::Read`] the read answers as a replica that missed
-/// PREPARE's write can answer at `LOCAL_QUORUM`. With the kind the rollback
-/// reads at, the rollback writes to a row that changed after its read.
-/// Taken once, by the next rollback read of the member.
+/// `read`. With [`Stmt::Read`] the read answers as a read at `LOCAL_QUORUM`
+/// can when Paxos accepted PREPARE's write and did not commit it. With the
+/// kind the rollback reads at, the rollback writes to a row that changed
+/// after its read. Taken by the next rollback read of the member that finds
+/// a row.
 #[cfg(feature = "test-hooks")]
 pub fn miss_rollback_read(account_id: &str, pk: &str, read: Stmt) {
     armed::with_hooks(|hooks| {
