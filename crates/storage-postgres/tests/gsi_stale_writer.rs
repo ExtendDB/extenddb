@@ -55,9 +55,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -115,10 +115,12 @@ async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(2)
@@ -127,7 +129,7 @@ async fn scratch() -> Scratch {
         .expect("connect to the scratch database");
     // One scratch database stands in for both the catalog and the data database.
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -202,7 +204,13 @@ async fn create_table(s: &Scratch) -> TableKeyInfo {
         .expect("read the key info")
 }
 
-/// Add GSI `gidx` keyed on `g` (S) and, when `range`, `r` (N).
+/// Add GSI `gidx` keyed on `g` (S) and, when `range`, `r` (N), and wait for the
+/// backfill to finish.
+///
+/// Since issue #654 `UpdateTable` returns while the index is still `CREATING`
+/// and the backfill runs in a detached task. This helper waits for `ACTIVE`,
+/// which is where the old in-request build left the index before `UpdateTable`
+/// returned, so the join points in these tests keep their original timing.
 async fn add_gsi(s: &Scratch, range: bool) {
     let mut defs = vec![serde_json::json!({"AttributeName": "g", "AttributeType": "S"})];
     let mut schema = vec![serde_json::json!({"AttributeName": "g", "KeyType": "HASH"})];
@@ -224,6 +232,13 @@ async fn add_gsi(s: &Scratch, range: bool) {
         .update_table(ACCOUNT, input)
         .await
         .expect("add the GSI");
+    for _ in 0..200 {
+        if ids(&s.db).await.2 == "ACTIVE" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the detached GSI backfill did not reach ACTIVE");
 }
 
 fn item(n: u32, g: Option<&str>, r: Option<u32>) -> Item {
@@ -261,9 +276,9 @@ async fn ids(db: &PgPool) -> (String, String, String) {
 
 /// `(base_pk, base_sk, g)` for every row of the index.
 async fn index_rows(db: &PgPool, index_id: &str) -> BTreeSet<(String, String, String)> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT base_pk, base_sk_n::text, pk FROM \"_ddb_{index_id}\""
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the index table");
@@ -272,10 +287,10 @@ async fn index_rows(db: &PgPool, index_id: &str) -> BTreeSet<(String, String, St
 
 /// `(pk, sk, g)` for every base item carrying `g`.
 async fn expected_rows(db: &PgPool, table_id: &str) -> BTreeSet<(String, String, String)> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT pk, sk_n::text, item_data->'g'->>'S' FROM \"_ddb_{table_id}\" \
          WHERE item_data ? 'g'"
-    ))
+    )))
     .fetch_all(db)
     .await
     .expect("read the base table");

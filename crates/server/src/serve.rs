@@ -183,11 +183,14 @@ impl std::error::Error for CatalogRefusal {}
 /// (`extenddb backup list` and `purge`): the message, with the command that
 /// resolves the status, and the exit code `migrate` and `verify` use for it
 /// (3 for a catalog behind this binary, 6 while a migration runs).
+/// `serving` marks the refusal of `serve` itself, whose message for a catalog
+/// behind this binary also names `serve --migrate`.
 pub async fn catalog_refusal(
     error: &extenddb_storage::migrations::MigrationError,
     release: &'static str,
     app_config: &config::AppConfig,
     config_path: Option<&str>,
+    serving: bool,
 ) -> CatalogRefusal {
     use extenddb_storage::migrations::{Target, advice, installed};
     // A server started without a config file (a dev server configured
@@ -209,6 +212,7 @@ pub async fn catalog_refusal(
         &named,
         config_path,
     );
+    let advice = if serving { advice.for_server() } else { advice };
     CatalogRefusal {
         exit_code: error.exit_code(),
         message: advice::error_message(error, &advice.advice()),
@@ -246,7 +250,7 @@ const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
 ///
 /// Returns the startup error message when the value is outside the accepted
 /// range, so misconfiguration fails fast instead of reaching the listener.
-fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
+pub fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
     if secs == 0 {
         return Err(
             "Invalid [server] configuration: request_timeout_secs must be at least 1 \
@@ -270,6 +274,9 @@ fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
 /// On any error before the HTTP server starts, and on [`RegistrationLost`]
 /// after it stopped, the PID file is removed and a fatal message is written
 /// to the configured [`LogTarget`].
+///
+/// The runtime this runs on must give its threads at least
+/// [`crate::REQUEST_WORKER_STACK_SIZE`] of stack; see [`crate::start_server`].
 ///
 /// # Errors
 ///
@@ -450,6 +457,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
                 build.version,
                 &app_config,
                 config_path.as_deref(),
+                true,
             )
             .await
             .into());
@@ -734,6 +742,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         .flatten()
         .map_or(config_throttling, |v| v == "true");
 
+    // SearchVectors reads the `search_inequality_filters` setting from this
+    // store, so a change applies without a restart.
+    #[cfg(feature = "search-inequality-filters")]
+    extenddb_engine::install_search_filter_settings(&storage, catalog_store.clone());
+
     let throttle = Arc::new(extenddb_core::throttle::ThrottleManager::new(
         limits.per_account_max_rcu,
         limits.per_account_max_wcu,
@@ -940,6 +953,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     // The HTTP server has stopped accepting.
     drain_then_release(
         &backup_runtime_for_reconciler,
+        &server_result,
         JOB_DRAIN_TIMEOUT,
         &shutdown,
         supervisor,
@@ -971,9 +985,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 /// the metrics flush worker writes its final bucket, and the serving
 /// registration is given up once every job and worker has ended: a job
 /// still running at the drain's bound keeps the registration, which expires
-/// by itself ([`stop_then_release`]).
+/// by itself ([`stop_then_release`]). A request still running when the
+/// listener's wait ended (`server_result` is `Ok(false)`) keeps it as well.
 async fn drain_then_release(
     jobs: &extenddb_engine::BackupRuntime,
+    server_result: &anyhow::Result<bool>,
     job_drain: Duration,
     shutdown: &CancellationToken,
     supervisor: Option<tokio::task::JoinHandle<()>>,
@@ -992,7 +1008,17 @@ async fn drain_then_release(
             SUPERVISOR_TIMEOUT.as_secs()
         );
     }
-    stop_then_release(workers, registrar, jobs_left == 0).await;
+    let requests_ended = requests_ended(server_result);
+    stop_then_release(workers, registrar, jobs_left == 0 && requests_ended).await;
+}
+
+/// Whether the requests ended, from what `start_server` returned. Only
+/// `Ok(false)`, a request still running when the wait ended, keeps the
+/// registration. An `Err` comes from before the server served (the
+/// listener's setup or the TLS PEM load; the accept loop retries its
+/// errors), so no request ran.
+fn requests_ended(server_result: &anyhow::Result<bool>) -> bool {
+    !matches!(server_result, Ok(false))
 }
 
 /// How long shutdown waits for the backup jobs' failure paths, before the
@@ -1176,8 +1202,9 @@ async fn stop_set(set: WorkerSet, drain: Duration, abort: Duration) -> bool {
 /// that waits for the servers starts once the registration is gone, so
 /// releasing it while a worker or a backup job runs would let the migration
 /// run beside work that still writes to the catalog. When a worker could
-/// not be stopped, or `jobs_ended` is false (a backup job outlived its
-/// drain), the registration is not released and expires by itself. The
+/// not be stopped, or `jobs_ended` is false (a backup job or a request
+/// outlived its drain), the registration is not released and expires by
+/// itself. The
 /// stop and the release are bounded.
 async fn stop_then_release(
     workers: &BackgroundWorkers,
@@ -1200,8 +1227,8 @@ async fn stop_then_release(
     }
     if !jobs_ended {
         tracing::warn!(
-            "A backup job may still run, so the serving registration is not released; it expires \
-             by itself"
+            "A backup job or a request may still run, so the serving registration is not \
+             released; it expires by itself"
         );
         return;
     }
@@ -1400,35 +1427,62 @@ mod tests {
         assert_eq!(*events.lock().unwrap(), ["worker stopped"]);
     }
 
+    /// What one row of the shutdown sequence test runs as its backup job.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Job {
+        /// No job.
+        None,
+        /// A job in a store call that does not return.
+        Stuck,
+        /// A job that ends at its cancellation.
+        EndsOnCancel,
+    }
+
     /// The shutdown sequence `serve` runs after its listener stops, with a
     /// job that outlives a short drain bound: the job's token is cancelled,
     /// the drain gives up at its bound, the server's token fires, the
     /// workers stop, and the registration is not released. The same
     /// sequence with the job ending at its cancellation releases it, after
-    /// the worker stopped.
+    /// the worker stopped. With no job, a request still running when the
+    /// listener's wait ended keeps the registration as well, and a start
+    /// that failed before the server served, which ran no request, releases
+    /// it.
     #[tokio::test]
     async fn the_shutdown_sequence_keeps_the_registration_while_a_job_outlives_the_drain() {
-        for (ends_on_cancel, expected) in [
-            (false, vec!["worker stopped"]),
-            (true, vec!["job ended", "worker stopped", "released"]),
+        for (job, served, expected) in [
+            (Job::Stuck, Ok(true), vec!["worker stopped"]),
+            (
+                Job::EndsOnCancel,
+                Ok(true),
+                vec!["job ended", "worker stopped", "released"],
+            ),
+            (Job::None, Ok(false), vec!["worker stopped"]),
+            (Job::None, Ok(true), vec!["worker stopped", "released"]),
+            (
+                Job::None,
+                Err("TLS PEM load failed"),
+                vec!["worker stopped", "released"],
+            ),
         ] {
+            let server_result: anyhow::Result<bool> = served.map_err(anyhow::Error::msg);
             let events: Events = Arc::new(Mutex::new(Vec::new()));
             let shutdown = CancellationToken::new();
             let runtime =
                 extenddb_engine::BackupRuntime::new(4).with_shutdown(shutdown.child_token());
             let token = runtime.shutdown();
-            runtime.spawn_job({
-                let events = events.clone();
-                async move {
-                    if ends_on_cancel {
-                        token.cancelled().await;
-                        events.lock().unwrap().push("job ended");
-                    } else {
-                        // A job in a store call that does not return.
-                        std::future::pending::<()>().await;
+            if job != Job::None {
+                runtime.spawn_job({
+                    let events = events.clone();
+                    async move {
+                        if job == Job::EndsOnCancel {
+                            token.cancelled().await;
+                            events.lock().unwrap().push("job ended");
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
                     }
-                }
-            });
+                });
+            }
             let workers = {
                 let events = events.clone();
                 workers(&shutdown, move |token| {
@@ -1443,6 +1497,7 @@ mod tests {
             let registrar = Recorder(events.clone());
             super::drain_then_release(
                 &runtime,
+                &server_result,
                 Duration::from_millis(100),
                 &shutdown,
                 None,
@@ -1451,8 +1506,12 @@ mod tests {
             )
             .await;
             assert!(shutdown.is_cancelled());
-            assert_eq!(*events.lock().unwrap(), expected, "{ends_on_cancel}");
-            assert_eq!(runtime.running_jobs(), usize::from(!ends_on_cancel));
+            assert_eq!(
+                *events.lock().unwrap(),
+                expected,
+                "{job:?}, start_server returned {served:?}"
+            );
+            assert_eq!(runtime.running_jobs(), usize::from(job == Job::Stuck));
         }
     }
 

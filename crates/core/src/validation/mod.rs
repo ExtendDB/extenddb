@@ -1,14 +1,20 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
+mod gsi_throughput;
+mod key_size;
 pub mod number;
 pub mod restorable_item;
+pub mod tag;
 pub mod vector_item;
+mod vector_members;
 pub mod warm_throughput;
 
+pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
 };
+pub use tag::{validate_folded_tag_prefix, validate_tag_keys, validate_tags, validate_tags_member};
 pub use vector_item::{
     MAX_HASH_KEY_SIZE, MAX_INLINE_FILTER_SIZE, validate_vector_write,
     validate_vector_write_changed, vector_components, vector_norm,
@@ -75,51 +81,139 @@ pub fn validate_table_name_chars(name: &str) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
-/// Validate an index name per `DynamoDB` rules: 3–255 chars, `[a-zA-Z0-9_.-]+`.
+/// The service model's constraints on a name member, `min` to `max`
+/// characters of the table-name alphabet, with the service's texts, the
+/// length clause first. DynamoDB lists the two clauses of an index name in
+/// either order.
 ///
-/// Same character rules as table names. Defense-in-depth: prevents SQL injection
-/// via index names that are interpolated into DDL identifiers in storage-postgres.
+/// The length is counted in characters (Unicode scalar values). DynamoDB
+/// counts an index name this way: it refuses two U+1F600 as shorter than 3
+/// and accepts the length of 128 of them (measured in us-east-1 on
+/// 2026-11-14).
+///
+/// An empty value is outside the pattern, which needs one character.
+/// DynamoDB answers an empty index name, `BackupName` or `TableName` with
+/// the length clause and the pattern clause (measured in us-east-1 on
+/// 2026-11-18 and 2026-11-20).
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` if the name is too short, too long, or contains
-/// invalid characters.
-pub fn validate_index_name(name: &str) -> Result<(), DynamoDbError> {
-    if name.len() < 3 || name.len() > 255 {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{name}' at 'indexName' failed to satisfy constraint: \
-             Member must have length greater than or equal to 3 and less than or equal to 255"
-        )));
+/// `ValidationException` with one clause per failed constraint.
+pub fn validate_name_member(
+    value: &str,
+    path: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
+    let length = value.chars().count();
+    let too_short = format!("Member must have length greater than or equal to {min}");
+    let too_long = format!("Member must have length less than or equal to {max}");
+    let mut failed = Vec::new();
+    if length < min {
+        failed.push((value, path, too_short.as_str()));
+    } else if length > max {
+        failed.push((value, path, too_long.as_str()));
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
-    {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{name}' at 'indexName' failed to satisfy constraint: \
-             Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
-        )));
+    if value.is_empty() || validate_table_name_chars(value).is_err() {
+        failed.push((
+            value,
+            path,
+            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ));
     }
-    Ok(())
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        crate::error::validation_errors(&failed),
+    ))
 }
 
-/// Validate a `CreateTable` request.
+/// Validate an index name: 3 to 255 characters of `[a-zA-Z0-9_.-]`. Each
+/// failed constraint is reported at `location`, the member path of the name
+/// (`globalSecondaryIndexes.<n>.member.indexName`, 1-based), as DynamoDB
+/// reports it for the GSI, LSI and vector index members of CreateTable and
+/// UpdateTable (measured in us-east-1 on 2026-11-06, 2026-11-14 and
+/// 2026-11-18).
 ///
-/// When `allow_multipart_table_keys` is `true`, base tables may have up to 4 HASH
-/// and 4 RANGE key schema elements (preview extension). GSIs always allow multi-part
-/// keys regardless of this flag.
+/// Defense-in-depth: prevents SQL injection via index names that are
+/// interpolated into DDL identifiers in storage-postgres. A name that passes
+/// is ASCII, so its length in bytes is its length in characters.
+///
+/// # Errors
+///
+/// `ValidationException` from [`validate_name_member`].
+pub fn validate_index_name(name: &str, location: &str) -> Result<(), DynamoDbError> {
+    validate_name_member(name, location, (3, 255))
+}
+
+#[cfg(test)]
+mod index_name_tests;
+
+/// Validate a `CreateTable` request: the table name, then
+/// [`validate_create_table_constraints`], then
+/// [`validate_create_table_definition`]. `handle_create_table` calls the two
+/// groups itself, with its tag check between them; `RestoreTableFromBackup`
+/// calls this.
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed check.
 pub fn validate_create_table(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
+    validate_create_table_constraints(input)?;
+    validate_create_table_definition(input, limits)
+}
+
+/// The `CreateTable` checks the service makes before a tag key that reads
+/// `aws:` once U+017F is read as `s`: each index name, the table's throughput
+/// against its billing mode, and the throughput minimum of a provisioned
+/// table's GSIs (measured 2026-11-24).
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed check.
+pub fn validate_create_table_constraints(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    for (position, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
+        validate_index_name(
+            &gsi.index_name,
+            &format!("globalSecondaryIndexes.{}.member.indexName", position + 1),
+        )?;
+    }
+    for (position, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
+        validate_index_name(
+            &lsi.index_name,
+            &format!("localSecondaryIndexes.{}.member.indexName", position + 1),
+        )?;
+    }
+    validate_provisioned_throughput(input)
+}
+
+/// The rest of the `CreateTable` checks, which the service makes after that
+/// tag key. Measured on 2026-11-20 and 2026-11-24: two HASH keys, a third key
+/// schema element, an undefined or unused attribute definition, a GSI's
+/// throughput on an on-demand table and `StreamEnabled` without a view type.
+/// Measured on 2026-12-09: a provisioned table's GSI with no throughput.
+///
+/// When `allow_multipart_table_keys` is `true`, base tables may have up to 4 HASH
+/// and 4 RANGE key schema elements (preview extension). GSIs always allow multi-part
+/// keys regardless of this flag.
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed check.
+pub fn validate_create_table_definition(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
+    gsi_throughput::validate_gsi_throughput_specified(input, limits)?;
     validate_gsi_key_schemas(input)?;
     validate_lsi_key_schemas(input)?;
     validate_attribute_definitions(input)?;
-    validate_provisioned_throughput(input)?;
     validate_gsi_provisioned_throughput(input)?;
-    validate_gsi_throughput_minimum(input)?;
     validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
@@ -180,10 +274,74 @@ pub fn validate_projected_attribute_total(projected: usize) -> Result<(), Dynamo
     Ok(())
 }
 
-/// Refuse a GSI throughput below 1 read or write unit, when one is given.
-/// Used by CreateTable for a PROVISIONED table and by UpdateTable's GSI
-/// creation. A PROVISIONED GSI given no throughput is accepted here, as
-/// before; the service's exact text for this case was not captured.
+/// The constraint the service names for a capacity figure below 1.
+const AT_LEAST_ONE: &str = "Member must have value greater than or equal to 1";
+
+/// Add a `(value, member path)` fault for each capacity figure below 1,
+/// `writeCapacityUnits` first, as the service lists them. `prefix` is the
+/// request path to the `ProvisionedThroughput`.
+fn below_minimum_faults(
+    read_capacity_units: i64,
+    write_capacity_units: i64,
+    prefix: &str,
+    faults: &mut Vec<(String, String)>,
+) {
+    for (value, unit) in [
+        (write_capacity_units, "writeCapacityUnits"),
+        (read_capacity_units, "readCapacityUnits"),
+    ] {
+        if value < 1 {
+            faults.push((value.to_string(), format!("{prefix}.{unit}")));
+        }
+    }
+}
+
+/// One `ValidationException` naming the faults, or `None` when there is
+/// none. The service names and counts the first 10 only (measured 2026-12-02
+/// with 20 and 21 indexes below 1).
+fn below_minimum_error(faults: &[(String, String)]) -> Option<DynamoDbError> {
+    if faults.is_empty() {
+        return None;
+    }
+    let clauses: Vec<(&str, &str, &str)> = faults
+        .iter()
+        .take(10)
+        .map(|(value, path)| (value.as_str(), path.as_str(), AT_LEAST_ONE))
+        .collect();
+    Some(DynamoDbError::ValidationException(
+        crate::error::validation_errors(&clauses),
+    ))
+}
+
+/// DynamoDB's `ValidationException` for a `ReadCapacityUnits` or
+/// `WriteCapacityUnits` below 1, or `None` when both are at least 1.
+///
+/// `prefix` is the request path to the `ProvisionedThroughput`, such as
+/// `"provisionedThroughput"` for UpdateTable or
+/// `"provisionedThroughputOverride"` for RestoreTableFromBackup. The service
+/// writes one constraint clause per member below 1, `writeCapacityUnits`
+/// first, and counts them in the lead sentence.
+pub fn provisioned_below_minimum_error(
+    read_capacity_units: i64,
+    write_capacity_units: i64,
+    prefix: &str,
+) -> Option<DynamoDbError> {
+    let mut faults = Vec::new();
+    below_minimum_faults(
+        read_capacity_units,
+        write_capacity_units,
+        prefix,
+        &mut faults,
+    );
+    below_minimum_error(&faults)
+}
+
+/// Refuse an `UpdateTable` GSI `Create` throughput below 1 read or write
+/// unit, naming the index. This keeps ExtendDB's older text; the service
+/// names `globalSecondaryIndexUpdates.<n>.member.create.provisionedThroughput`
+/// members. `CreateTable` names each index member in
+/// [`validate_provisioned_throughput`]. A GSI given no throughput is accepted,
+/// as before.
 ///
 /// # Errors
 ///
@@ -202,19 +360,6 @@ pub fn validate_index_throughput_minimum(
         }
         _ => Ok(()),
     }
-}
-
-/// [`validate_index_throughput_minimum`] for every GSI of a PROVISIONED
-/// table. A PAY_PER_REQUEST table's GSIs may carry no throughput at all,
-/// which [`validate_gsi_provisioned_throughput`] checks.
-fn validate_gsi_throughput_minimum(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    if input.billing_mode.unwrap_or(BillingMode::Provisioned) == BillingMode::PayPerRequest {
-        return Ok(());
-    }
-    for gsi in input.global_secondary_indexes.iter().flatten() {
-        validate_index_throughput_minimum(&gsi.index_name, gsi.provisioned_throughput.as_ref())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -415,6 +560,11 @@ fn validate_vector_index_attribute_definitions(
     Ok(())
 }
 
+use vector_members::{
+    validate_vector_attribute_named, validate_vector_index_dimensions_at_least_one,
+    validate_vector_index_projection_present,
+};
+
 /// `member_path` is the request-model path to the index element, without the
 /// trailing leaf: `vectorIndexes.{n}.member` on CreateTable and
 /// `vectorIndexUpdates.{n}.member.create` on UpdateTable, both 1-based.
@@ -426,39 +576,10 @@ fn validate_one_vector_index(
     vi: &crate::types::VectorIndexSpecification,
     member_path: &str,
 ) -> Result<(), DynamoDbError> {
-    // Projection is required by the service. Reported with the service's own
-    // message, which numbers the offending list element from 1, not 0. Measured
-    // on 2026-08-06 by bypassing botocore's client-side check so the request
-    // reached the service:
-    //   Value null at 'vectorIndexes.1.member.projection' failed to satisfy
-    //   constraint: Member must not be null
-    // and re-measured on the update path 2026-08-24:
-    //   Value null at 'vectorIndexUpdates.1.member.create.projection' ...
-    if vi.projection.is_none() {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value null at \
-             '{member_path}.projection' failed to satisfy constraint: \
-             Member must not be null"
-        )));
-    }
-    validate_index_name(&vi.index_name)?;
+    validate_vector_index_projection_present(vi, member_path)?;
+    validate_index_name(&vi.index_name, &format!("{member_path}.indexName"))?;
     validate_search_schema_shape(vi.search_schema.as_deref())?;
-    // The two bounds are reported by DIFFERENT layers with different messages.
-    // Dimensions below 1 never reaches the semantic check on the service: the
-    // request model rejects it first, with the smithy-style single-fault
-    // message. Measured 2026-08-24 in us-east-1 with botocore's client-side
-    // validation disabled so Dimensions=0 reached the service:
-    //   1 validation error detected: Value '0' at
-    //   'vectorIndexes.1.member.dimensions' failed to satisfy constraint:
-    //   Member must have value greater than or equal to 1
-    if vi.dimensions < 1 {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{}' at \
-             '{member_path}.dimensions' failed to satisfy constraint: \
-             Member must have value greater than or equal to 1",
-            vi.dimensions
-        )));
-    }
+    validate_vector_index_dimensions_at_least_one(vi, member_path)?;
     if vi.dimensions > 4096 {
         // Verified against the service 2026-08-05: Dimensions=4097 and 8192
         // both return exactly this message.
@@ -468,12 +589,7 @@ fn validate_one_vector_index(
                 .to_owned(),
         ));
     }
-    if vi.vector_attribute.attribute_name.is_empty() {
-        return Err(DynamoDbError::ValidationException(
-            "VectorAttribute.AttributeName must not be empty".to_owned(),
-        ));
-    }
-    Ok(())
+    validate_vector_attribute_named(vi)
 }
 
 fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError> {
@@ -581,7 +697,13 @@ pub fn validate_vector_index_updates(
             validate_vector_index_attribute_definitions(create, attribute_definitions)?;
         }
         if let Some(delete) = update.delete.as_ref() {
-            validate_index_name(&delete.index_name)?;
+            validate_index_name(
+                &delete.index_name,
+                &format!(
+                    "vectorIndexUpdates.{}.member.delete.indexName",
+                    position + 1
+                ),
+            )?;
         }
     }
     // One online index action per call, enforced with the online-index
@@ -602,6 +724,34 @@ pub fn validate_vector_index_updates(
     Ok(())
 }
 
+/// Validates a single index projection against real DynamoDB rules:
+/// `INCLUDE` requires a non-empty `NonKeyAttributes`, while `KEYS_ONLY`
+/// and `ALL` must not carry `NonKeyAttributes`.
+fn check_projection(projection: &crate::types::Projection) -> Result<(), DynamoDbError> {
+    let has_attrs = projection
+        .non_key_attributes
+        .as_ref()
+        .is_some_and(|attrs| !attrs.is_empty());
+    let message = match projection.projection_type {
+        crate::types::ProjectionType::Include if !has_attrs => {
+            Some("ProjectionType is INCLUDE, but NonKeyAttributes is not specified")
+        }
+        crate::types::ProjectionType::KeysOnly if has_attrs => {
+            Some("ProjectionType is KEYS_ONLY, but NonKeyAttributes is specified")
+        }
+        crate::types::ProjectionType::All if has_attrs => {
+            Some("ProjectionType is ALL, but NonKeyAttributes is specified")
+        }
+        _ => None,
+    };
+    if let Some(message) = message {
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: {message}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate that INCLUDE-projection secondary indexes specify `NonKeyAttributes`.
 ///
 /// Real `DynamoDB` rejects a GSI or LSI whose `ProjectionType` is `INCLUDE`
@@ -612,43 +762,14 @@ pub fn validate_vector_index_updates(
 ///
 /// Returns `DynamoDbError::ValidationException` for any such index.
 fn validate_index_projections(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    use crate::types::{Projection, ProjectionType};
-
-    // Validates a single index projection against real DynamoDB rules:
-    // `INCLUDE` requires a non-empty `NonKeyAttributes`, while `KEYS_ONLY`
-    // and `ALL` must not carry `NonKeyAttributes`.
-    fn check(projection: &Projection) -> Result<(), DynamoDbError> {
-        let has_attrs = projection
-            .non_key_attributes
-            .as_ref()
-            .is_some_and(|attrs| !attrs.is_empty());
-        let message = match projection.projection_type {
-            ProjectionType::Include if !has_attrs => {
-                Some("ProjectionType is INCLUDE, but NonKeyAttributes is not specified")
-            }
-            ProjectionType::KeysOnly if has_attrs => {
-                Some("ProjectionType is KEYS_ONLY, but NonKeyAttributes is specified")
-            }
-            ProjectionType::All if has_attrs => {
-                Some("ProjectionType is ALL, but NonKeyAttributes is specified")
-            }
-            _ => None,
-        };
-        if let Some(message) = message {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: {message}"
-            )));
-        }
-        Ok(())
-    }
     if let Some(gsis) = &input.global_secondary_indexes {
         for gsi in gsis {
-            check(&gsi.projection)?;
+            check_projection(&gsi.projection)?;
         }
     }
     if let Some(lsis) = &input.local_secondary_indexes {
         for lsi in lsis {
-            check(&lsi.projection)?;
+            check_projection(&lsi.projection)?;
         }
     }
     // Vector indexes were omitted from this function, so a vector index could
@@ -663,7 +784,7 @@ fn validate_index_projections(input: &CreateTableInput) -> Result<(), DynamoDbEr
     if let Some(vis) = &input.vector_indexes {
         for vi in vis {
             if let Some(projection) = &vi.projection {
-                check(projection)?;
+                check_projection(projection)?;
             }
         }
     }
@@ -813,11 +934,17 @@ fn validate_multipart_key_schema(
 /// Validate GSI key schemas: 1–4 HASH elements followed by 0–4 RANGE elements.
 /// Multi-part keys are always allowed on GSIs.
 fn validate_gsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    let Some(gsis) = &input.global_secondary_indexes else {
-        return Ok(());
-    };
+    validate_gsi_key_schema_list(
+        input
+            .global_secondary_indexes
+            .as_deref()
+            .unwrap_or_default(),
+    )
+}
+
+/// [`validate_gsi_key_schemas`] for the given indexes.
+fn validate_gsi_key_schema_list(gsis: &[crate::types::GsiInput]) -> Result<(), DynamoDbError> {
     for gsi in gsis {
-        validate_index_name(&gsi.index_name)?;
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: No defined key schema for index: {}",
@@ -843,7 +970,6 @@ fn validate_lsi_key_schemas(input: &CreateTableInput) -> Result<(), DynamoDbErro
     };
     let table_hash_key = &input.key_schema[0].attribute_name;
     for lsi in lsis {
-        validate_index_name(&lsi.index_name)?;
         match lsi.key_schema.as_slice() {
             [hash, range] => {
                 if hash.key_type != KeyType::Hash {
@@ -965,14 +1091,7 @@ fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     }
 
     // Every key attribute must have a definition
-    for attr in &key_attrs {
-        if !def_names.contains(attr) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: Some index key attributes are not defined in AttributeDefinitions. Keys: [{attr}], AttributeDefinitions: [{}]",
-                format_attr_defs(&input.attribute_definitions)
-            )));
-        }
-    }
+    validate_keys_defined(key_attrs.iter().copied(), &input.attribute_definitions)?;
 
     // Every definition must be used by a key
     for def in &def_names {
@@ -987,6 +1106,24 @@ fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     Ok(())
 }
 
+/// Every attribute `keys` names has a definition in `defs`; the first that
+/// has none is named in the `ValidationException`.
+fn validate_keys_defined<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    defs: &[AttributeDefinition],
+) -> Result<(), DynamoDbError> {
+    for key in keys {
+        if !defs.iter().any(|d| d.attribute_name == key) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Some index key attributes are not \
+                 defined in AttributeDefinitions. Keys: [{key}], AttributeDefinitions: [{}]",
+                format_attr_defs(defs)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn format_attr_defs(defs: &[AttributeDefinition]) -> String {
     defs.iter()
         .map(|d| d.attribute_name.clone())
@@ -994,7 +1131,9 @@ fn format_attr_defs(defs: &[AttributeDefinition]) -> String {
         .join(", ")
 }
 
-/// Validate table-level throughput against the effective billing mode.
+/// Validate table-level throughput against the effective billing mode. On a
+/// PROVISIONED table that has a `ProvisionedThroughput`, also refuse a figure
+/// below 1 of any GSI.
 ///
 /// # Errors
 ///
@@ -1010,10 +1149,31 @@ pub fn validate_provisioned_throughput(input: &CreateTableInput) -> Result<(), D
                     "No provisioned throughput specified for the table".to_owned(),
                 ));
             };
-            if pt.read_capacity_units < 1 || pt.write_capacity_units < 1 {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must both be greater than or equal to 1 for table".to_owned(),
-                ));
+            // The service names the capacity figures below 1 in one message:
+            // the GSIs in position order, then the table (measured 2026-12-02,
+            // us-east-1).
+            let mut faults = Vec::new();
+            for (i, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
+                if let Some(t) = &gsi.provisioned_throughput {
+                    below_minimum_faults(
+                        t.read_capacity_units,
+                        t.write_capacity_units,
+                        &format!(
+                            "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                            i + 1
+                        ),
+                        &mut faults,
+                    );
+                }
+            }
+            below_minimum_faults(
+                pt.read_capacity_units,
+                pt.write_capacity_units,
+                "provisionedThroughput",
+                &mut faults,
+            );
+            if let Some(e) = below_minimum_error(&faults) {
+                return Err(e);
             }
         }
         BillingMode::PayPerRequest => {
@@ -1234,6 +1394,11 @@ pub enum AttributeNameRequestForm {
     /// A `PutRequest` of a `BatchWriteItem` request. It carries no
     /// expression maps.
     BatchRequest,
+    /// A `SearchVectors` request: `Attribute name is too large, must be less
+    /// than 65536 bytes for key #n`, without the `1 validation error
+    /// detected: ` prefix (measured on DynamoDB 2026-11-24). Its callers pass
+    /// no `ExpressionAttributeValues`.
+    SearchRequest,
 }
 
 /// Validate that no attribute name exceeds the maximum allowed size (REQ-LIM-004).
@@ -1283,7 +1448,10 @@ pub fn validate_expression_attribute_name_sizes(
     limits: &LimitsConfig,
     form: AttributeNameRequestForm,
 ) -> Result<(), DynamoDbError> {
-    if form == AttributeNameRequestForm::SingleItem {
+    if matches!(
+        form,
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest
+    ) {
         check_expression_attribute_names(names, limits, form)?;
         check_expression_attribute_values(values, limits, form)
     } else {
@@ -1379,9 +1547,9 @@ fn attribute_name_too_large(limits: &LimitsConfig, form: AttributeNameRequestFor
     );
     match form {
         AttributeNameRequestForm::SingleItem => format!("1 validation error detected: {sentence}"),
-        AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
-            sentence
-        }
+        AttributeNameRequestForm::TransactionMember
+        | AttributeNameRequestForm::BatchRequest
+        | AttributeNameRequestForm::SearchRequest => sentence,
     }
 }
 
@@ -1396,7 +1564,9 @@ fn expression_attribute_name_too_large(
 ) -> String {
     let refusal = attribute_name_too_large(limits, form);
     match form {
-        AttributeNameRequestForm::SingleItem => format!("{refusal} for key {placeholder}"),
+        AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest => {
+            format!("{refusal} for key {placeholder}")
+        }
         AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
             format!("{map} contains invalid value: {refusal} for key {placeholder}")
         }
@@ -1467,6 +1637,14 @@ pub fn validate_item_keys(
 
 /// Validate that a key map contains exactly the key attributes and nothing else.
 ///
+/// A key with an attribute missing, an attribute of the wrong type, or an
+/// extra attribute is refused with `The provided key element does not match
+/// the schema` on every key-shaped API (GetItem, DeleteItem, UpdateItem, the
+/// batch and transaction key paths; measured against Amazon DynamoDB
+/// 2026-10-14). Only `PutItem`, whose key arrives inside the item, names the
+/// attribute (see [`validate_item_keys`]). An empty key value keeps its own
+/// message.
+///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` if the key has extra/missing attributes or wrong types.
@@ -1475,31 +1653,53 @@ pub fn validate_key_only(
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
+    validate_key_shape(key, key_schema, attr_defs, true)
+}
+
+/// [`validate_key_only`] without the empty-value rule: the count, the missing
+/// attribute and the type of every key attribute, and nothing else. The
+/// transaction key pass uses it because the service reports an empty key value
+/// only after every shape error of the same item, even one on a later key
+/// attribute (measured 2026-10-27).
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` if the key has extra/missing attributes or wrong types.
+pub fn validate_key_shape_only(
+    key: &Item,
+    key_schema: &[KeySchemaElement],
+    attr_defs: &[AttributeDefinition],
+) -> Result<(), DynamoDbError> {
+    validate_key_shape(key, key_schema, attr_defs, false)
+}
+
+fn validate_key_shape(
+    key: &Item,
+    key_schema: &[KeySchemaElement],
+    attr_defs: &[AttributeDefinition],
+    reject_empty: bool,
+) -> Result<(), DynamoDbError> {
     // Must contain exactly the key attributes
     let expected_count = key_schema.len();
     if key.len() != expected_count {
-        return Err(DynamoDbError::ValidationException(
-            "The provided key element does not match the schema".to_owned(),
-        ));
+        return Err(key_schema_mismatch());
     }
 
     for ks in key_schema {
-        let value = key.get(&ks.attribute_name).ok_or_else(|| {
-            DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: Missing the key {} in the item",
-                ks.attribute_name
-            ))
-        })?;
-        validate_key_attribute_type(&ks.attribute_name, value, attr_defs)?;
-        validate_no_empty_key_value(&ks.attribute_name, value)?;
+        let value = key
+            .get(&ks.attribute_name)
+            .ok_or_else(key_schema_mismatch)?;
+        validate_key_attribute_type(&ks.attribute_name, value, attr_defs)
+            .map_err(remap_key_shape_errors)?;
+        if reject_empty {
+            validate_no_empty_key_value(&ks.attribute_name, value)?;
+        }
     }
     Ok(())
 }
 
-/// Batch-specific key validation: uses `DynamoDB`'s batch error message for type mismatches.
-///
-/// Real `DynamoDB` returns "The provided key element does not match the schema" for
-/// batch operations, not the single-item "Type mismatch" message.
+/// Key validation for the batch and transaction key paths. Same rules and
+/// message as [`validate_key_only`]; kept as a separate name for the callers.
 ///
 /// # Errors
 ///
@@ -1509,10 +1709,12 @@ pub fn validate_batch_key_only(
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    validate_key_only(key, key_schema, attr_defs).map_err(remap_key_type_mismatch)
+    validate_key_only(key, key_schema, attr_defs)
 }
 
-/// Batch-specific item key validation: uses `DynamoDB`'s batch error message for type mismatches.
+/// `BatchWriteItem` Put key validation: a missing or mistyped key attribute
+/// inside the item is `The provided key element does not match the schema`,
+/// where `PutItem` names the attribute (measured 2026-10-14).
 ///
 /// # Errors
 ///
@@ -1522,20 +1724,24 @@ pub fn validate_batch_item_keys(
     key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    validate_item_keys(item, key_schema, attr_defs).map_err(remap_key_type_mismatch)
+    validate_item_keys(item, key_schema, attr_defs).map_err(remap_key_shape_errors)
 }
 
-/// Remap key type-mismatch errors to the batch/transaction-specific message.
-///
-/// Real `DynamoDB` uses "The provided key element does not match the schema"
-/// for batch and transaction operations, not the single-item "Type mismatch"
-/// message.
-fn remap_key_type_mismatch(err: DynamoDbError) -> DynamoDbError {
+fn key_schema_mismatch() -> DynamoDbError {
+    DynamoDbError::ValidationException(
+        "The provided key element does not match the schema".to_owned(),
+    )
+}
+
+/// Remap the item-shaped key messages (`Missing the key`, `Type mismatch for
+/// key`) to the key-shaped `The provided key element does not match the
+/// schema`.
+fn remap_key_shape_errors(err: DynamoDbError) -> DynamoDbError {
     match &err {
-        DynamoDbError::ValidationException(msg) if msg.contains("Type mismatch for key ") => {
-            DynamoDbError::ValidationException(
-                "The provided key element does not match the schema".to_owned(),
-            )
+        DynamoDbError::ValidationException(msg)
+            if msg.contains("Type mismatch for key ") || msg.contains("Missing the key ") =>
+        {
+            key_schema_mismatch()
         }
         _ => err,
     }
@@ -1587,7 +1793,7 @@ fn validate_key_attribute_type(
 ///
 /// Returns `DynamoDbError::ValidationException` if `value` is an empty string
 /// (`S("")`) or empty binary (`B(<empty>)`).
-fn validate_no_empty_key_value(
+pub fn validate_no_empty_key_value(
     attr_name: &str,
     value: &AttributeValue,
 ) -> Result<(), DynamoDbError> {
@@ -2150,39 +2356,18 @@ fn check_key_size(
     value: &AttributeValue,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let size = key_value_byte_size(value);
+    let size = key_size::key_value_byte_size(value);
     let max_size = match ks.key_type {
         KeyType::Hash => limits.max_partition_key_size_bytes,
         KeyType::Range => limits.max_sort_key_size_bytes,
     };
     if size > max_size {
-        let msg = match ks.key_type {
-            KeyType::Hash => format!(
-                "One or more parameter values were invalid: \
-                 Size of hashkey has exceeded the maximum size limit of{max_size} bytes"
-            ),
-            KeyType::Range => format!(
-                "One or more parameter values were invalid: \
-                 Aggregated size of all range keys has exceeded the size limit of {max_size} bytes"
-            ),
-        };
-        return Err(DynamoDbError::ValidationException(msg));
+        return Err(match ks.key_type {
+            KeyType::Hash => key_size::hash_key_too_large(max_size),
+            KeyType::Range => key_size::range_keys_too_large(max_size),
+        });
     }
     Ok(())
-}
-
-/// Get the byte size of a key attribute value.
-///
-/// For `N` keys this uses the digit-string length. Amazon DynamoDB caps a
-/// number at 38 significant digits, so the string length is always far below
-/// the key-size limit and the proxy is exact for the rejection decision.
-fn key_value_byte_size(value: &AttributeValue) -> usize {
-    match value {
-        AttributeValue::S(s) => s.len(),
-        AttributeValue::N(n) => n.len(),
-        AttributeValue::B(b) => b.len(),
-        _ => 0,
-    }
 }
 
 /// Validate that an item does not exceed the maximum allowed size.
@@ -2537,6 +2722,26 @@ where
         check_attribute_value_depth(v, 0)?;
     }
     Ok(())
+}
+
+/// Validate the nesting of one `ExpressionAttributeValues` value of a
+/// transaction item. The service accepts a value with as many wrappers as an
+/// item may hold plus one, and refuses one more (measured 2026-10-27: a
+/// `ConditionCheck` value 32 `M` wrappers deep is accepted, 33 is refused,
+/// while a `Put` item attribute 32 deep is refused). A value that is stored
+/// then meets the item limit, which is checked separately.
+pub fn validate_expression_value_nesting_depth(
+    value: &AttributeValue,
+) -> Result<(), DynamoDbError> {
+    match value {
+        AttributeValue::M(map) => map
+            .values()
+            .try_for_each(|v| check_attribute_value_depth(v, 0)),
+        AttributeValue::L(list) => list
+            .iter()
+            .try_for_each(|v| check_attribute_value_depth(v, 0)),
+        _ => Ok(()),
+    }
 }
 
 fn check_attribute_value_depth(
@@ -3303,24 +3508,293 @@ mod tests {
     #[test]
     fn gsi_throughput_below_one_is_rejected_on_provisioned() {
         let limits = LimitsConfig::default();
-        for pt in [(0, 0), (0, 5), (5, 0), (-1, 5), (5, -1)] {
-            let err = validate_create_table(&provisioned_with_gsi(Some(pt)), &limits).unwrap_err();
+        // Literal oracle strings (not rebuilt by the production algorithm), so
+        // a wrong order, noun, prefix or value echo would fail here.
+        let both = "2 validation errors detected: Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1; Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let read0 = "1 validation error detected: Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let write0 = "1 validation error detected: Value '0' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let read_neg = "1 validation error detected: Value '-1' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        let write_neg = "1 validation error detected: Value '-1' at \
+            'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+            satisfy constraint: Member must have value greater than or equal to 1";
+        for ((read, write), expected) in [
+            ((0, 0), both),
+            ((0, 5), read0),
+            ((5, 0), write0),
+            ((-1, 5), read_neg),
+            ((5, -1), write_neg),
+        ] {
+            let err = validate_create_table(&provisioned_with_gsi(Some((read, write))), &limits)
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected, "{:?}", (read, write));
+        }
+    }
+
+    #[test]
+    fn table_throughput_below_one_is_rejected_on_provisioned() {
+        let limits = LimitsConfig::default();
+        let provisioned = |read: i64, write: i64| {
+            let mut input = base_input(
+                vec![make_ks("pk", KeyType::Hash)],
+                vec![make_ad("pk", ScalarAttributeType::S)],
+            );
+            input.billing_mode = Some(BillingMode::Provisioned);
+            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+                read_capacity_units: read,
+                write_capacity_units: write,
+            });
+            input
+        };
+        // Both members below 1: two clauses, writeCapacityUnits first.
+        assert_eq!(
+            validate_create_table(&provisioned(0, 0), &limits)
+                .unwrap_err()
+                .to_string(),
+            "2 validation errors detected: Value '0' at \
+             'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1; Value '0' at \
+             'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        );
+        assert_eq!(
+            validate_create_table(&provisioned(0, 5), &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '0' at 'provisionedThroughput.readCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert_eq!(
+            validate_create_table(&provisioned(5, 0), &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '0' at 'provisionedThroughput.writeCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert_eq!(
+            validate_create_table(&provisioned(-1, 5), &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '-1' at 'provisionedThroughput.readCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert!(validate_create_table(&provisioned(1, 1), &limits).is_ok());
+    }
+
+    #[test]
+    fn gsi_throughput_below_one_names_the_offending_index_position() {
+        let limits = LimitsConfig::default();
+        // First GSI valid, second below 1: the error names index 2.
+        let mut input = provisioned_with_gsi(Some((3, 4)));
+        let good = input.global_secondary_indexes.as_ref().unwrap()[0].clone();
+        let mut bad = good.clone();
+        bad.index_name = "second-gsi".to_owned();
+        bad.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+            read_capacity_units: 5,
+            write_capacity_units: 0,
+        });
+        input.global_secondary_indexes = Some(vec![good, bad]);
+        assert_eq!(
+            validate_create_table(&input, &limits)
+                .unwrap_err()
+                .to_string(),
+            "1 validation error detected: Value '0' at \
+             'globalSecondaryIndexes.2.member.provisionedThroughput.writeCapacityUnits' failed to \
+             satisfy constraint: Member must have value greater than or equal to 1"
+        );
+    }
+
+    /// The table's throughput and each GSI's, and DynamoDB's answer to the
+    /// CreateTable (us-east-1, 2026-12-02, each request sent twice; one
+    /// request id each): every figure below 1 in one message, the GSIs in
+    /// position order, then the table.
+    #[test]
+    fn every_throughput_below_one_is_named_in_one_message() {
+        let limits = LimitsConfig::default();
+        type Figures<'a> = ((i64, i64), &'a [(i64, i64)], &'a str);
+        let cases: [Figures; 6] = [
+            // 8LST1QDV5DUS7669HMA9TVQ3TRVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 5),
+                &[(5, 0)],
+                "2 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // C84JLKS4M0I79F6DQOE84TTU0NVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                &[(0, 5), (5, 0)],
+                "2 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // FUGVSA9J2LHIGPA6NTJH3MB20FVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                &[(0, 0), (0, 7)],
+                "3 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // ECJ6QNC017E7A6PSFNQPGG814VVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 1),
+                &[(1, 1), (0, 7)],
+                "2 validation errors detected: Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // DV6G086VOTKH19S6S1F2008EM3VV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 0),
+                &[(0, 0)],
+                "4 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // NOB1NS2I4DAS9SJAFI756Q7V47VV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                &[(1, 1), (1, 1), (0, -1)],
+                "2 validation errors detected: Value '-1' at 'globalSecondaryIndexes.3.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+        ];
+        for ((read, write), gsis, expected) in cases {
+            let mut input = provisioned_with_gsi(None);
+            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+                read_capacity_units: read,
+                write_capacity_units: write,
+            });
+            let template = input.global_secondary_indexes.take().unwrap().remove(0);
+            input.global_secondary_indexes = Some(
+                gsis.iter()
+                    .enumerate()
+                    .map(|(i, &(r, w))| GsiInput {
+                        index_name: format!("gsi{}", i + 1),
+                        provisioned_throughput: Some(crate::types::ProvisionedThroughput {
+                            read_capacity_units: r,
+                            write_capacity_units: w,
+                        }),
+                        ..template.clone()
+                    })
+                    .collect(),
+            );
             assert_eq!(
-                err.to_string(),
-                "One or more parameter values were invalid: ReadCapacityUnits and \
-                 WriteCapacityUnits must both be greater than or equal to 1 for index: my-gsi",
-                "{pt:?}"
+                validate_create_table(&input, &limits)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "table {:?}, GSIs {gsis:?}",
+                (read, write)
+            );
+        }
+    }
+
+    /// With more than 10 figures below 1 the service names and counts the
+    /// first 10 (us-east-1, 2026-12-02, each request sent twice; one request
+    /// id each).
+    #[test]
+    fn at_most_ten_throughput_faults_are_named() {
+        let limits = LimitsConfig::default();
+        type Case<'a> = ((i64, i64), (i64, i64), usize, &'a str);
+        let cases: [Case; 2] = [
+            // 304SUTC21FJ84B055SFDRQ81F3VV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (1, 1),
+                (0, 0),
+                20,
+                "10 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.4.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.4.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.5.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.5.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+            // 1JER8L1TAQBLBJ6NP2AP6HOAEVVV4KQNSO5AEMVJF66Q9ASUAAJG
+            (
+                (0, 1),
+                (0, 1),
+                21,
+                "10 validation errors detected: Value '0' at 'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.2.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.3.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.4.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.5.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.6.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.7.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.8.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.9.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '0' at 'globalSecondaryIndexes.10.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1",
+            ),
+        ];
+        for ((read, write), (gsi_read, gsi_write), count, expected) in cases {
+            let mut input = provisioned_with_gsi(None);
+            input.provisioned_throughput = Some(crate::types::ProvisionedThroughput {
+                read_capacity_units: read,
+                write_capacity_units: write,
+            });
+            let template = input.global_secondary_indexes.take().unwrap().remove(0);
+            input.global_secondary_indexes = Some(
+                (1..=count)
+                    .map(|i| GsiInput {
+                        index_name: format!("gsi{i}"),
+                        provisioned_throughput: Some(crate::types::ProvisionedThroughput {
+                            read_capacity_units: gsi_read,
+                            write_capacity_units: gsi_write,
+                        }),
+                        ..template.clone()
+                    })
+                    .collect(),
+            );
+            assert_eq!(
+                validate_create_table(&input, &limits)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "{count} GSIs"
             );
         }
     }
 
     #[test]
-    fn gsi_throughput_of_one_or_none_is_accepted_on_provisioned() {
+    fn gsi_throughput_of_one_is_accepted_and_none_refused_on_provisioned() {
         let limits = LimitsConfig::default();
         assert!(validate_create_table(&provisioned_with_gsi(Some((1, 1))), &limits).is_ok());
-        // Accepted as before; RestoreTableFromBackup gives such an index the
-        // table's throughput.
-        assert!(validate_create_table(&provisioned_with_gsi(None), &limits).is_ok());
+        // Refused, as the service does (measured 2026-12-09, us-east-1).
+        assert_eq!(
+            validate_create_table(&provisioned_with_gsi(None), &limits)
+                .unwrap_err()
+                .to_string(),
+            "One or more parameter values were invalid: ProvisionedThroughput is not specified \
+             for index: my-gsi"
+        );
+    }
+
+    #[test]
+    fn provisioned_below_minimum_error_matches_the_service() {
+        // One member below 1: a single clause naming that member.
+        assert_eq!(
+            provisioned_below_minimum_error(5, 0, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "1 validation error detected: Value '0' at 'provisionedThroughput.writeCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        assert_eq!(
+            provisioned_below_minimum_error(-1, 5, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "1 validation error detected: Value '-1' at 'provisionedThroughput.readCapacityUnits' \
+             failed to satisfy constraint: Member must have value greater than or equal to 1"
+        );
+        // Both below 1: two clauses, writeCapacityUnits first, plural lead.
+        assert_eq!(
+            provisioned_below_minimum_error(0, 0, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "2 validation errors detected: Value '0' at \
+             'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1; Value '0' at \
+             'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        );
+        // Both at least 1: no error.
+        assert!(provisioned_below_minimum_error(1, 1, "provisionedThroughput").is_none());
+        // Extreme i64 echoes verbatim (Long member), not a float.
+        assert_eq!(
+            provisioned_below_minimum_error(i64::MIN, 5, "provisionedThroughput")
+                .unwrap()
+                .to_string(),
+            "1 validation error detected: Value '-9223372036854775808' at \
+             'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        );
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub mod index;
 mod put_get_item;
 mod query;
 mod query_helpers;
+mod rows;
 mod scan;
 mod sk_range;
 mod transact_stream;
@@ -97,10 +98,12 @@ async fn run(
     kind: Stmt,
     values: cdrs_tokio::query::QueryValues,
 ) -> Result<cdrs_tokio::frame::Envelope, StorageError> {
+    use crate::cassandra_util::FromDbError as _;
+
     session
         .run(kind, query, values)
         .await
-        .map_err(|e| StorageError::Internal(format!("Query failed: {e}")))
+        .map_err(|e| StorageError::from_driver(format!("Query failed: {e}"), kind, &e))
 }
 
 /// Execute a statement of `kind` with `(pk, sk)` bound parameters.

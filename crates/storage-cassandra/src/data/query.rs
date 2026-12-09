@@ -49,12 +49,6 @@ enum PaginationBinds {
     BasePkAndSk { pk_text: String, sk: SortKeyValue },
 }
 
-/// Compute upper bound for `begins_with` on strings.
-/// Appends the maximum Unicode codepoint to create an exclusive upper bound.
-pub(super) fn string_upper_bound(prefix: &str) -> String {
-    format!("{prefix}\u{10FFFF}")
-}
-
 /// Compute upper bound for `begins_with` on binary data.
 /// Returns `None` when the prefix is empty or all-0xFF (no finite upper bound).
 pub(super) fn binary_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -203,9 +197,10 @@ impl CassandraEngine {
         // The start key's sort value, kept for the two-query path; the single
         // query folds it into `sk_range` here.
         let pagination_sk_opt = if let Some(start_key) = exclusive_start_key {
-            if let Some((_, sk_type)) = sk_info_opt {
-                // Table/index has sort key
-                let sk_name = &query_key_schema[1].attribute_name;
+            if let Some((sk_name, sk_type)) = sk_info_opt {
+                // Table/index has a sort key: the RANGE attribute, which on an
+                // index with several HASH attributes is not the second key
+                // schema element (issue #673).
                 if let Some(start_sk_val) = start_key.get(sk_name) {
                     let sk_val = parse_sk(start_sk_val, sk_type)?;
                     if needs_two_query_pagination {
