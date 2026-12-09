@@ -1059,6 +1059,24 @@ impl CassandraEngine {
         // Update ledger state to 'committing'
         self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
             .await?;
+        // The recovery worker commits a transaction whose ledger row is
+        // COMMITTING, so a read that fails from here on has not kept the
+        // request from applying.
+        self.commit_members(account_keyspace, ops, prepared_items, txn_id, txn_timestamp)
+            .await
+            .map_err(crate::cassandra_util::written)
+    }
+
+    /// The COMMIT phase after the ledger row is COMMITTING.
+    async fn commit_members(
+        &self,
+        account_keyspace: &str,
+        ops: &[TransactWriteOp<'_>],
+        prepared_items: &[Option<String>],
+        txn_id: Uuid,
+        txn_timestamp: i64,
+    ) -> Result<(), StorageError> {
+        crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(()), Err)?;
 
         // Capture the pre-commit image of every item on a TTL-enabled table.
         // Reconciliation needs it to retire the expiration entry the item had
@@ -2026,7 +2044,8 @@ impl CassandraEngine {
     /// marks a row that exists only because a PREPARE planted it, and rollback
     /// deletes such a row: `rollback_single_operation` and `recover_rollback_op`
     /// run `DELETE .. IF prepared_txn_id = ? AND created_to_prepare = true`
-    /// before they fall back to clearing `prepared_txn_id`. A committed row that
+    /// before they fall back to clearing the marker: `prepared_txn_id`, and in
+    /// `recover_rollback_op` also `prepared_txn_timestamp`. A committed row that
     /// kept the flag would match that DELETE when a later transaction that
     /// touched the key was cancelled, and the committed item would be lost.
     /// Clearing the flag here makes the DELETE skip the row.
@@ -2829,7 +2848,8 @@ impl CassandraEngine {
     /// Rollback a single operation during recovery.
     ///
     /// Tries DELETE with `IF prepared_txn_id = ? AND created_to_prepare = true` first.
-    /// Falls back to clearing `prepared_txn_id` for pre-existing items.
+    /// Falls back to clearing both marker columns: a row with no `item_data` that
+    /// keeps `prepared_txn_timestamp` makes a later `INSERT ... IF NOT EXISTS` fail.
     /// CHECK: same as above — deletes a marker planted for an absent checked item,
     /// a no-op if the checked item already existed.
     async fn recover_rollback_op(
@@ -2841,7 +2861,8 @@ impl CassandraEngine {
         // CHECK falls through to the generic logic below: a created_to_prepare
         // marker (planted when the checked item was absent) is deleted; a
         // pre-existing checked item was never prepared, so neither the DELETE nor
-        // the prepared_txn_id-clear UPDATE below applies to it — both are no-ops.
+        // the UPDATE below that clears both marker columns applies to it, and
+        // both are no-ops.
         let table = data_table_name(&op.table_id);
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
         let sk = ledger_sk(op)?;
@@ -2852,7 +2873,7 @@ impl CassandraEngine {
                  IF prepared_txn_id = ? AND created_to_prepare = true",
             );
             let uq = format!(
-                "UPDATE {keyspace}.{table} SET prepared_txn_id = null \
+                "UPDATE {keyspace}.{table} SET prepared_txn_id = null, prepared_txn_timestamp = null \
                  WHERE pk = ? AND {sk_col} = ? IF prepared_txn_id = ?",
             );
             let dr =
@@ -2869,7 +2890,7 @@ impl CassandraEngine {
                  IF prepared_txn_id = ? AND created_to_prepare = true",
             );
             let uq = format!(
-                "UPDATE {keyspace}.{table} SET prepared_txn_id = null \
+                "UPDATE {keyspace}.{table} SET prepared_txn_id = null, prepared_txn_timestamp = null \
                  WHERE pk = ? IF prepared_txn_id = ?",
             );
             let dr = self
@@ -2892,7 +2913,7 @@ impl CassandraEngine {
             return Ok(());
         }
 
-        // Item was pre-existing - clear the transaction marker
+        // Not a created_to_prepare row: clear the transaction marker
         let result = if let Some((sk_val, _sk_col)) = &sk {
             query_with_pk_sk_txnid(&self.session, &update_query, &op.pk, sk_val, txn_id_bytes).await
         } else {

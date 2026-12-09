@@ -33,8 +33,8 @@ mod update_parser;
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
-    KeyClauseOperand, KeyCondition, SortKeyCondition, key_condition_clause_operands,
-    parse_key_condition,
+    KeyClauseOperand, KeyCondition, SortKeyCondition, has_duplicate_key_condition,
+    key_condition_clause_operands, parse_key_condition, parse_key_condition_with_maps,
 };
 pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
 pub use parser::{parse_condition, parse_condition_with_depth_limit};
@@ -43,10 +43,9 @@ pub use projection::{
 };
 pub use reserved_words::validate_no_reserved_words;
 pub use resolver::{
-    ExpressionMaps, attribute_type_code, collect_key_condition_refs, collect_value_placeholders,
-    resolve_element_name, resolve_name_ref, resolve_path, validate_begins_with_operands,
-    validate_expression_param_usage, validate_ordering_operand_types, validate_unused_attributes,
-    validate_update_paths,
+    ExpressionMaps, attribute_type_code, collect_value_placeholders, resolve_element_name,
+    resolve_name_ref, resolve_path, validate_begins_with_operands, validate_expression_param_usage,
+    validate_ordering_operand_types, validate_unused_attributes, validate_update_paths,
 };
 pub use search_condition::{
     MAX_INLINE_FILTER_CONDITIONS, MAX_PARTITION_KEY_CONDITIONS, MAX_SEARCH_CONDITIONS,

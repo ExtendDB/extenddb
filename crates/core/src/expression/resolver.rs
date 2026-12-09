@@ -509,53 +509,6 @@ fn collect_path_refs(elements: &[PathElement], names: &mut std::collections::Has
     }
 }
 
-/// Collect `#name` and `:value` references from a `KeyCondition`.
-///
-/// Returns `(used_names, used_values)` sets suitable for passing to
-/// `validate_unused_attributes`.
-#[must_use]
-pub fn collect_key_condition_refs(
-    kc: &super::key_condition::KeyCondition,
-) -> (
-    std::collections::HashSet<String>,
-    std::collections::HashSet<String>,
-) {
-    let mut names = std::collections::HashSet::new();
-    let mut values = std::collections::HashSet::new();
-
-    collect_path_refs(&kc.pk_path, &mut names);
-    collect_expr_refs(&kc.pk_value, &mut names, &mut values);
-
-    if let Some(ref sk) = kc.sk_condition {
-        match sk {
-            super::key_condition::SortKeyCondition::Compare { path, value, .. } => {
-                collect_path_refs(path, &mut names);
-                collect_expr_refs(value, &mut names, &mut values);
-            }
-            super::key_condition::SortKeyCondition::Between { path, low, high } => {
-                collect_path_refs(path, &mut names);
-                collect_expr_refs(low, &mut names, &mut values);
-                collect_expr_refs(high, &mut names, &mut values);
-            }
-            super::key_condition::SortKeyCondition::BeginsWith { path, prefix } => {
-                collect_path_refs(path, &mut names);
-                collect_expr_refs(prefix, &mut names, &mut values);
-            }
-        }
-    }
-
-    for (path, expr) in &kc.extra_pk_conditions {
-        collect_path_refs(path, &mut names);
-        collect_expr_refs(expr, &mut names, &mut values);
-    }
-    for (path, expr) in &kc.extra_sk_conditions {
-        collect_path_refs(path, &mut names);
-        collect_expr_refs(expr, &mut names, &mut values);
-    }
-
-    (names, values)
-}
-
 /// Validate `begins_with` operand types in a parsed expression.
 ///
 /// `DynamoDB` rejects `begins_with(path, value)` upfront when `value` is not
@@ -569,18 +522,8 @@ pub fn validate_begins_with_operands(
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     match expr {
-        Expr::Function { name, args } if name == "begins_with" => {
-            if args.len() == 2
-                && let Expr::Placeholder(ref placeholder) = args[1]
-                && let Some(val) = maps.values.get(placeholder)
-                && !matches!(val, AttributeValue::S(_) | AttributeValue::B(_))
-            {
-                let type_code = attribute_type_code(val);
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Incorrect operand type for operator or function; operator or function: begins_with, operand type: {type_code}"
-                )));
-            }
-            Ok(())
+        Expr::Function { name, args } if name == "begins_with" && args.len() == 2 => {
+            check_begins_with_operand(&args[1], maps, "")
         }
         Expr::And(left, right) | Expr::Or(left, right) => {
             validate_begins_with_operands(left, maps)?;
@@ -589,6 +532,25 @@ pub fn validate_begins_with_operands(
         Expr::Not(inner) => validate_begins_with_operands(inner, maps),
         _ => Ok(()),
     }
+}
+
+/// Refuse a `begins_with` operand that is a `:value` other than a string or a
+/// binary value, with `prefix` ahead of the message.
+pub(crate) fn check_begins_with_operand(
+    operand: &Expr,
+    maps: &ExpressionMaps,
+    prefix: &str,
+) -> Result<(), DynamoDbError> {
+    if let Expr::Placeholder(placeholder) = operand
+        && let Some(val) = maps.values.get(placeholder)
+        && !matches!(val, AttributeValue::S(_) | AttributeValue::B(_))
+    {
+        let type_code = attribute_type_code(val);
+        return Err(DynamoDbError::ValidationException(format!(
+            "{prefix}Incorrect operand type for operator or function; operator or function: begins_with, operand type: {type_code}"
+        )));
+    }
+    Ok(())
 }
 
 /// Return the DynamoDB type code for an AttributeValue (S, N, B, BOOL, NULL,
