@@ -260,7 +260,10 @@ this build the server's refusal of every request while a Cassandra, MongoDB or
 PostgreSQL backend registers again with its catalog, or the
 `AccessDeniedException` "User: is not authorized to perform this operation" it
 gives a request that passes its signature check and `admit` when its state has
-no catalog store, which `extenddb serve` never builds. The server's name checks
+no catalog store, which `extenddb serve` never builds. Nor has it the server's
+bound of 4096 requests running at once: the server answers a request that
+waits longer than the request timeout for a slot with `ServiceUnavailable`
+"The server is busy. Retry the request.". The server's name checks
 of a `RestoreTableToPointInTime` never run: the body parse refuses one whose
 body does not parse, the server's authentication one it does not accept, and
 `admit` every other one, first (this build authenticates nothing, so here

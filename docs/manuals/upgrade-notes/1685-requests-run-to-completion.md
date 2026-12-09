@@ -4,4 +4,4 @@
 
 At most 4096 requests run at once; a request beyond that waits for a slot, for up to the request timeout (`server.request_timeout_secs`), and is then answered `ServiceUnavailable` "The server is busy. Retry the request."; `/health` answers without a slot. On shutdown the server waits up to 30 s for the requests still running after its 5 s connection drain, and keeps its serving registration, to expire by itself, while one may still run; `extenddb stop` now waits up to 106 s.
 
-**Who is affected.** Clients with short read timeouts or that cancel requests. No catalog migration or configuration change is required.
+**Who is affected.** Clients with short read timeouts or that cancel requests, and container deployments: a container runtime's stop grace period needs to be at least 106 s, or the runtime kills the server while it waits for its requests or stops its workers. The repository's compose files set `stop_grace_period: 110s`. No catalog migration is required.
