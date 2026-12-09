@@ -2357,3 +2357,107 @@ async fn a_backfill_page_ending_in_a_partition_of_tombstones_completes() {
         "the index rows after the backfill"
     );
 }
+
+/// A backfill over several pages indexes every item (#1496). The table
+/// holds 1,200 items, one per partition, so the backfill reads three pages,
+/// and each page starts after the token of the last key of the page before.
+/// A wrong token skips or repeats items and the index still goes ACTIVE: a
+/// fixed token gives at most two distinct pages, 1,000 items.
+///
+/// Before the token of the first page is read, the test deletes the last
+/// partition of that page. The token is taken from the key, so the backfill
+/// reads the next pages. A token read from the deleted partition would
+/// return no row and end the backfill after the first page, with the index
+/// ACTIVE.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_backfill_over_several_pages_indexes_every_item() {
+    use cdrs_tokio::types::IntoRustByName as _;
+    use extenddb_storage::TableEngine as _;
+    use std::time::Duration;
+
+    const ITEMS: usize = 1_200;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let config = test_config();
+    let engine = Arc::new(CassandraEngine::new(&config, "us-east-1").await.unwrap());
+    let table = crate::helpers::TestTable::new(&engine, "BackfillPages", false).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    engine
+        .process_control_plane_transitions()
+        .await
+        .expect("activate the table");
+    for n in 0..ITEMS {
+        let mut item = crate::helpers::key(&format!("p{n:04}"), None);
+        item.insert("status".to_owned(), AttributeValue::S("s".to_owned()));
+        crate::helpers::put(&engine, &table, item).await;
+    }
+
+    // The first page of the backfill is the first 500 rows in token order.
+    let data_table = crate::helpers::data_table(&engine, &table);
+    let first_page = extenddb_storage_cassandra::cassandra_util::query_rows::<
+        extenddb_storage::error::StorageError,
+    >(
+        &engine.session_arc(),
+        &format!("SELECT pk FROM {data_table} LIMIT 500"),
+        cdrs_tokio::query_values!(),
+        "the first page",
+    )
+    .await
+    .expect("read the first page");
+    let last_key: String = first_page
+        .last()
+        .and_then(|row| row.get_by_name("pk").ok().flatten())
+        .expect("the last key of the first page");
+
+    let pause = extenddb_storage_cassandra::test_hooks::pause_before_backfill_token(
+        &table.key_info.table_id,
+    );
+    engine
+        .update_table(
+            &table.key_info.account_id,
+            status_index_creation(&table.key_info.table_name),
+        )
+        .await
+        .expect("add the index");
+    let pass = tokio::spawn({
+        let engine = engine.clone();
+        let account_id = table.key_info.account_id.clone();
+        async move {
+            extenddb_storage_cassandra::workers::recover_stale_gsi_backfills_for_tests(
+                &engine,
+                &account_id,
+                Duration::from_secs(120),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(180), pause.reached())
+        .await
+        .expect("the backfill indexes its first page within 180 s");
+    // Written without the engine, the delete leaves the index row that the
+    // first page wrote for the item, so the index holds one row per item
+    // written.
+    engine
+        .session_arc()
+        .query(format!("DELETE FROM {data_table} WHERE pk = '{last_key}'"))
+        .await
+        .expect("delete the last partition of the first page");
+    pause.release();
+    tokio::time::timeout(Duration::from_secs(180), pass)
+        .await
+        .expect("the recovery pass ends within 180 s")
+        .expect("the recovery pass does not panic")
+        .expect("the recovery pass");
+
+    let (status, _, index_id) = index_state(&engine, &table.key_info.table_id, "StatusIndex").await;
+    assert_eq!(status, "ACTIVE", "the backfill did not complete");
+    let keyspace = engine.account_keyspace(&table.key_info.account_id);
+    assert_eq!(
+        index_rows(&engine, &keyspace, &index_id).await,
+        ITEMS as i64,
+        "the index rows after a backfill of {ITEMS} items, one per partition"
+    );
+}

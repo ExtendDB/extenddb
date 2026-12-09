@@ -20,6 +20,9 @@
 //!   delete (the legacy `delete` and `start_backup_delete`), so a test can
 //!   register a restore in that gap and see the claim's own
 //!   `active_restores = null` condition refuse the delete;
+//! * a pause in a GSI backfill between the index writes of a full page and
+//!   the read of the token that starts the next page, so a test can delete
+//!   the page's last partition in that gap;
 //! * a pause in the reconciler's scan of abandoned in-catalog creates,
 //!   between the read of a CREATING row and the fence that moves it to
 //!   DELETING, so a test can heartbeat the row in that gap and see the
@@ -143,6 +146,7 @@ mod armed {
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
         pub(super) before_delete_claim: HashMap<String, Arc<Pause>>,
+        pub(super) before_backfill_token: HashMap<String, Arc<Pause>>,
         pub(super) before_abandoned_fence: HashMap<String, Arc<Pause>>,
         pub(super) lose_maintenance_insert_answer: bool,
         pub(super) before_maintenance_takeover: Option<Arc<Pause>>,
@@ -842,6 +846,30 @@ pub(crate) async fn gsi_worker_before_wait(keyspace_prefix: &str, worker_id: u64
         pause.hold().await;
     }
     let _ = (keyspace_prefix, worker_id);
+}
+
+/// Arm a pause in the next GSI backfill of the table `table_id`, after the
+/// index writes of a full page and before the read of the token that starts
+/// the next page. Taken once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_backfill_token(table_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_backfill_token
+            .insert(table_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause before the token read of a GSI
+/// backfill of the table `table_id`.
+pub(crate) async fn before_backfill_token(table_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_backfill_token.remove(table_id)) {
+        pause.hold().await;
+    }
+    let _ = table_id;
 }
 
 /// The period the jobs of `account_id` heartbeat at.

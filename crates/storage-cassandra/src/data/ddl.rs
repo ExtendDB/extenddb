@@ -554,6 +554,7 @@ pub(crate) async fn backfill_gsi(
         // `tombstone_failure_threshold` (issue #1496); `token(?)` reads no row.
         if let Some(last_row) = rows.last() {
             let pk: String = crate::cassandra_util::get_column(last_row, "pk", "backfill_gsi")?;
+            crate::test_hooks::before_backfill_token(table_id).await;
             let tok_rows = crate::cassandra_util::system_read::<StorageError>(
                 session,
                 "SELECT token(?) AS tok FROM system.local",
