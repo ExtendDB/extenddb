@@ -75,6 +75,8 @@ use std::time::Duration;
 
 use extenddb_storage::error::StorageError;
 
+use crate::cassandra_util::Stmt;
+
 /// How a test makes a lightweight transaction (a restore's progress write,
 /// the insert of `insert_backup_row` or the removal of
 /// `forget_available_backup_row`) answer `WriteOutcome::Unknown`:
@@ -167,6 +169,7 @@ mod armed {
         pub(super) convert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) convert_stops: std::collections::HashSet<String>,
         pub(super) rollback_write_failures: std::collections::HashSet<(String, String)>,
+        pub(super) rollback_read_misses: HashMap<(String, String), crate::cassandra_util::Stmt>,
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_restore_copy: HashMap<String, Arc<Pause>>,
@@ -703,6 +706,36 @@ pub(crate) fn rollback_write_failure(account_id: &str, pk: &str) -> Result<(), S
     }
     let _ = (account_id, pk);
     Ok(())
+}
+
+/// Make the next rollback read of the transaction member with partition key
+/// `pk` on a table of `account_id` find no row if it is a read of kind
+/// `read`. With [`Stmt::Read`] the read answers as a replica that missed
+/// PREPARE's write can answer at `LOCAL_QUORUM`. With the kind the rollback
+/// reads at, the rollback writes to a row that changed after its read.
+/// Taken once, by the next rollback read of the member.
+#[cfg(feature = "test-hooks")]
+pub fn miss_rollback_read(account_id: &str, pk: &str, read: Stmt) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .rollback_read_misses
+            .insert((account_id.to_owned(), pk.to_owned()), read);
+    });
+}
+
+/// Whether the rollback read of the member `pk` on a table of `account_id`,
+/// a read of kind `read`, finds no row because a test armed
+/// [`miss_rollback_read`] for it.
+pub(crate) fn rollback_read_missed(account_id: &str, pk: &str, read: Stmt) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        let member = (account_id.to_owned(), pk.to_owned());
+        if armed::with_hooks(|hooks| hooks.rollback_read_misses.remove(&member)) == Some(read) {
+            return true;
+        }
+    }
+    let _ = (account_id, pk, read);
+    false
 }
 
 /// The fault the next rewrite lightweight transaction of `backup_arn` takes,

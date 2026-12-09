@@ -2264,8 +2264,14 @@ impl CassandraEngine {
         // or with the writer's own, and this transaction writes none after
         // PREPARE, so a row that holds another marker has nothing to roll
         // back: the read does not wait on it as PREPARE's read does.
+        //
+        // The read is at `LOCAL_SERIAL`, as COMMIT's read is: whether it finds
+        // an item decides between the DELETE of PREPARE's placeholder and the
+        // release below, so a replica that missed PREPARE's write must not
+        // answer it.
         let (sk, sk_col) = resolve_sk(key_info, key)?;
-        let row = select_by_pk(
+        let read = Stmt::SerialRead;
+        let row = super::select_by_pk_at(
             &self.session,
             &keyspace,
             &ddb_table,
@@ -2273,8 +2279,10 @@ impl CassandraEngine {
             pk_text.as_str(),
             sk.as_ref(),
             sk_col.as_deref(),
+            read,
         )
-        .await?;
+        .await?
+        .filter(|_| !crate::test_hooks::rollback_read_missed(&key_info.account_id, &pk_text, read));
         let marker: Option<Uuid> = row
             .as_ref()
             .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten());
