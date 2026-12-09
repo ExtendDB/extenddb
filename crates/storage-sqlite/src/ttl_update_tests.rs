@@ -138,3 +138,31 @@ async fn a_stale_disable_does_not_turn_off_another_attribute() {
         (TimeToLiveStatus::Enabled, Some("b".to_owned()))
     );
 }
+
+/// A table that is `DELETING` takes an enable, as on main, and a stale disable
+/// on it is refused with `ConditionFailed` like on an `ACTIVE` table, so the
+/// engine answers from the state it reads again, not with `TableNotActive`.
+#[tokio::test]
+async fn a_stale_disable_on_a_deleting_table_is_a_lost_race() {
+    let engine = engine().await;
+    table(&engine).await;
+    engine
+        .update_ttl(ACCOUNT, TABLE, "b", true)
+        .await
+        .expect("enable");
+    sqlx::query("UPDATE tables SET table_status = 'DELETING' WHERE table_name = ?")
+        .bind(TABLE)
+        .execute(&engine.pool)
+        .await
+        .expect("set the status");
+    let stale = engine.update_ttl(ACCOUNT, TABLE, "a", false).await;
+    assert!(
+        matches!(stale, Err(StorageError::ConditionFailed(_))),
+        "{stale:?}"
+    );
+    engine
+        .update_ttl(ACCOUNT, TABLE, "b", false)
+        .await
+        .expect("a disable naming the attribute in force applies");
+    assert_eq!(stored(&engine).await, (TimeToLiveStatus::Disabled, None));
+}
