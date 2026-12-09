@@ -443,8 +443,9 @@ pub async fn query_lwt(
         })
 }
 
-/// The driver's error text for an empty query plan. cdrs-tokio 9.0.2 also
-/// returns it after it retried an Unavailable error past the last node.
+/// The driver's error text for a query plan that runs out with no error
+/// from a node, as an empty plan does. After an Unavailable error from the
+/// last node of a plan, cdrs-tokio 9.1.0 returns that error instead.
 const NO_NODES: &str = "No nodes available in query plan!";
 
 /// Trait for errors that can be constructed from database operation failures.
@@ -1110,8 +1111,9 @@ mod tests {
     }
 
     /// A node that is bootstrapping refuses a read before it contacts a
-    /// replica. A one-node cluster cannot produce that error, and on one node
-    /// cdrs-tokio 9.0.2 turns Unavailable into [`super::NO_NODES`].
+    /// replica. A one-node cluster cannot produce that error. On one node,
+    /// cdrs-tokio 9.1.0 returns the Unavailable error itself, where 9.0.2
+    /// returned [`super::NO_NODES`].
     #[test]
     fn only_a_read_that_no_replica_ran_is_transient() {
         use super::FromDbError as _;
