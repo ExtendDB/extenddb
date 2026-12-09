@@ -135,7 +135,7 @@ async fn transacted_put_with_status(
         return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
         stream: Some(capture(StreamViewType::NewAndOldImages)),
     }];
-    engine.transact_write_items(&ops, None).await
+    engine.transact_write_items(&ops, None).await.map(|_| ())
 }
 
 /// The error text of a failed transaction, which has to come from the batch

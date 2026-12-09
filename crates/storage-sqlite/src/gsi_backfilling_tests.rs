@@ -21,7 +21,6 @@ use serde_json::json;
 use crate::SqliteEngine;
 
 const ACCOUNT: &str = "000000000000";
-const BACKFILLING: &str = "Cannot read from backfilling global secondary index: gidx";
 
 /// What DescribeTable says about `gidx`: its status and its serialised
 /// `Backfilling` member, or `None` before the catalog row is visible.
@@ -145,8 +144,8 @@ async fn a_gsi_added_by_update_table_walks_both_creating_phases() {
             }
             (status, Some(serde_json::Value::Bool(true))) if status == "CREATING" => {
                 assert!(
-                    matches!(read, Err(StorageError::Validation(ref m)) if m == BACKFILLING),
-                    "during the backfill a read gets the backfilling sentence: {read:?}"
+                    matches!(read, Err(StorageError::IndexBackfilling(ref n)) if n == "gidx"),
+                    "during the backfill a read is refused as backfilling: {read:?}"
                 );
                 2
             }

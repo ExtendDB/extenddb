@@ -3,9 +3,10 @@
 //! Storage-level test for creating a global secondary index while concurrent
 //! writers change the base table.
 //!
-//! `UpdateTable` creates the index, seeds it from the base table, and publishes
-//! it. While that runs, four tasks overwrite existing rows (moving the index
-//! key), insert new rows, and delete rows. When the index is `ACTIVE` and the
+//! `UpdateTable` creates the index, and the build task it starts seeds the
+//! index from the base table and publishes it. Until the index is `ACTIVE`,
+//! four tasks overwrite existing rows (moving the index key), insert new rows,
+//! and delete rows. When the index is `ACTIVE` and the
 //! propagation queue has drained, the index table must equal the projection of
 //! the base table, row for row: no row the backfill copied and a writer then
 //! changed may keep its old image, no row a writer moved may leave its old key
@@ -284,7 +285,7 @@ async fn writer(
 ) {
     let maps = ExpressionMaps::default();
     // Wait for the index's catalog row to appear, or for the creation to end.
-    while !stop.load(Ordering::Relaxed) && !gsi_visible(db, tid).await {
+    while !stop.load(Ordering::Relaxed) && gsi_status(db, tid).await.is_none() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let mut i = seed;
@@ -315,16 +316,26 @@ async fn writer(
     }
 }
 
-/// Whether the GSI's catalog row exists yet, whatever its status.
-async fn gsi_visible(db: &PgPool, tid: &str) -> bool {
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM indexes WHERE table_id = $1 AND index_name = 'gsi1'",
+/// The status of the GSI's catalog row, or `None` before the row exists.
+async fn gsi_status(db: &PgPool, tid: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT index_status FROM indexes WHERE table_id = $1 AND index_name = 'gsi1'",
     )
     .bind(tid)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await
-    .unwrap_or(0);
-    n > 0
+    .unwrap_or(None)
+}
+
+/// Wait until the GSI is `ACTIVE`. Returns false on timeout.
+async fn wait_for_active(db: &PgPool, tid: &str) -> bool {
+    for _ in 0..600 {
+        if gsi_status(db, tid).await.as_deref() == Some("ACTIVE") {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
 }
 
 /// Wait until the propagation queue is empty and no hold is held for the table,
@@ -399,8 +410,11 @@ async fn run_once(s: &Scratch, iter: usize) -> Result<(), String> {
 
     let create = async {
         let r = s.engine.update_table(ACCOUNT, create_input).await;
+        // UpdateTable answers with the index CREATING, before its build task
+        // backfills it (#654), so the writers run until the index is ACTIVE.
+        let active = r.is_ok() && wait_for_active(&s.db, &tid).await;
         stop.store(true, Ordering::Relaxed);
-        r
+        r.map(|_| active)
     };
     let writers = async {
         tokio::join!(
@@ -411,7 +425,9 @@ async fn run_once(s: &Scratch, iter: usize) -> Result<(), String> {
         )
     };
     let (create_result, _) = tokio::join!(create, writers);
-    create_result.map_err(|e| format!("UpdateTable creating the GSI failed: {e}"))?;
+    if !create_result.map_err(|e| format!("UpdateTable creating the GSI failed: {e}"))? {
+        return Err("the GSI did not become ACTIVE".to_owned());
+    }
 
     if !wait_for_drain(&s.db, &tid).await {
         return Err(format!(

@@ -29,7 +29,7 @@ use extenddb_storage::error::StorageError;
 use super::SingleRequest;
 use super::authorize::Gate;
 use super::base_join::BaseTableJoin;
-use super::common::{self, bound_value};
+use super::common::{self, StatementIndex, bound_value};
 use super::expr_bridge::ExprBridge;
 use super::index_read;
 use super::next_token::{TOKEN_MISMATCH, decode_next_token, encode_next_token};
@@ -133,18 +133,14 @@ pub(super) async fn run(
                 "Scan operation not supported on this index type".to_owned(),
             ));
         }
-        match ctx
-            .storage
-            .index_info_by_table_id(&key_info.table_id, index_name)
-            .await
-        {
-            Ok(info) => {
+        match common::statement_index(ctx, &key_info.table_id, index_name).await? {
+            StatementIndex::Found(info) => {
                 common::ensure_single_attribute_keys(&info.key_schema)?;
                 (info.key_schema.clone(), Some(info))
             }
             // A projected call (`COUNT(*)`) is refused ahead of the index
             // lookup (measured 2026-11-02, with and without a WHERE).
-            Err(StorageError::IndexNotFound(_)) => {
+            StatementIndex::Missing => {
                 return Err(DynamoDbError::ValidationException(
                     stmt.projection_error.clone().unwrap_or_else(|| {
                         "The table does not have the specified index".to_owned()
@@ -153,14 +149,13 @@ pub(super) async fn run(
             }
             // A GSI whose backfill has started is refused after a projected
             // call and a strong read (measured 2026-12-08).
-            Err(e) if extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) => {
+            StatementIndex::Backfilling(refusal) => {
                 return Err(match &stmt.projection_error {
                     Some(message) => DynamoDbError::ValidationException(message.clone()),
                     None if req.consistent_read => gsi_strong_read_error(),
-                    None => storage_err_to_dynamo(e),
+                    None => refusal,
                 });
             }
-            Err(e) => return Err(storage_err_to_dynamo(e)),
         }
     } else {
         common::ensure_single_attribute_keys(&key_info.key_schema)?;

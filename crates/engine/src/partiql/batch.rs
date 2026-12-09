@@ -37,7 +37,7 @@ use extenddb_core::types::{Item, TableKeyInfo, item_size_bytes};
 use extenddb_storage::error::StorageError;
 
 use super::authorize::{Gate, Surface};
-use super::common::{self, StatementError};
+use super::common::{self, StatementError, StatementIndex};
 use super::{SingleRequest, write};
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
@@ -307,21 +307,11 @@ async fn projected_call_error(
     };
     let schema = match &from.index {
         None => key_info.key_schema,
-        Some(index) => match ctx
-            .storage
-            .index_info_by_table_id(&key_info.table_id, index)
-            .await
-        {
-            Ok(info) => info.key_schema,
+        Some(index) => match common::statement_index(ctx, &key_info.table_id, index).await? {
+            StatementIndex::Found(info) => info.key_schema,
             // A missing index gets the call's refusal, and so does a GSI whose
             // backfill has started (measured 2026-12-08).
-            Err(e)
-                if matches!(e, StorageError::IndexNotFound(_))
-                    || extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) =>
-            {
-                return Ok(message);
-            }
-            Err(e) => return Err(storage_err_to_dynamo(e)),
+            StatementIndex::Missing | StatementIndex::Backfilling(_) => return Ok(message),
         },
     };
     Ok(match common::ensure_single_attribute_keys(&schema) {
@@ -371,17 +361,13 @@ async fn check_read(
             .iter()
             .any(|v| &v.index_name == index_name);
         if !is_vector {
-            match ctx
-                .storage
-                .index_info_by_table_id(&key_info.table_id, index_name)
-                .await
-            {
-                Ok(info) => {
+            match common::statement_index(ctx, &key_info.table_id, index_name).await? {
+                StatementIndex::Found(info) => {
                     if let Err(e) = common::ensure_single_attribute_keys(&info.key_schema) {
                         return untranslated(e);
                     }
                 }
-                Err(StorageError::IndexNotFound(_)) => {
+                StatementIndex::Missing => {
                     return untranslated(DynamoDbError::ValidationException(
                         "The table does not have the specified index".to_owned(),
                     ));
@@ -389,8 +375,7 @@ async fn check_read(
                 // A GSI whose backfill has started gets the key message, as an
                 // ACTIVE index with a one-attribute key does (measured
                 // 2026-12-08).
-                Err(e) if extenddb_storage::gsi_backfill::is_backfilling_refusal(&e) => {}
-                Err(e) => return Err(storage_err_to_dynamo(e)),
+                StatementIndex::Backfilling(_) => {}
             }
         }
         return primary_key_required();

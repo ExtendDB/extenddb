@@ -30,7 +30,6 @@ use sqlx::postgres::PgPoolOptions;
 
 const ACCOUNT: &str = "123456789012";
 const TABLE: &str = "t_gsi_backfilling";
-const BACKFILLING: &str = "Cannot read from backfilling global secondary index: gidx";
 
 /// The server's base URL, or `None` to skip. With `EXTENDDB_TEST_PG_REQUIRED`
 /// set to any value but `0`, a job that must reach a server fails here
@@ -189,8 +188,8 @@ impl Scratch {
     }
 
     /// Start `UpdateTable` adding `gidx` in its own task. It returns once the
-    /// index is ACTIVE on this backend, or once a passing build failure has
-    /// left it to the recovery pass.
+    /// index row is committed, with the index `CREATING`, and a task of its own
+    /// builds the index (#654).
     fn add_gsi(&self) -> tokio::task::JoinHandle<Result<TableDescription, StorageError>> {
         let input: UpdateTableInput = serde_json::from_value(serde_json::json!({
             "TableName": TABLE,
@@ -252,8 +251,8 @@ impl Scratch {
             }
             (status, Some(serde_json::Value::Bool(true))) if status == "CREATING" => {
                 assert!(
-                    matches!(read, Err(StorageError::Validation(ref m)) if m == BACKFILLING),
-                    "during the backfill a read gets the backfilling sentence: {read:?}"
+                    matches!(read, Err(StorageError::IndexBackfilling(ref n)) if n == "gidx"),
+                    "during the backfill a read is refused as backfilling: {read:?}"
                 );
                 2
             }
@@ -389,7 +388,23 @@ async fn a_passing_build_failure_keeps_the_index_backfilling_until_the_retry_pub
         return;
     };
     let s = Scratch::new(&base, 1500).await;
-    let update = s.add_gsi();
+    // UpdateTable answers before the build task starts the backfill.
+    let returned = s
+        .add_gsi()
+        .await
+        .expect("the UpdateTable task")
+        .expect("UpdateTable succeeds");
+    let gsi = returned
+        .global_secondary_indexes
+        .unwrap_or_default()
+        .into_iter()
+        .find(|g| g.index_name == "gidx")
+        .expect("gidx in the UpdateTable response");
+    assert_eq!(
+        (gsi.index_status.as_str(), gsi.backfilling),
+        ("CREATING", Some(false)),
+        "the UpdateTable response"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while s.phase().await != Some(2) {
@@ -427,22 +442,6 @@ async fn a_passing_build_failure_keeps_the_index_backfilling_until_the_retry_pub
     assert!(cancelled, "the flip's backend was signalled");
     lock.rollback().await.expect("release the index row");
 
-    // UpdateTable succeeds and reports the index it leaves to the recovery pass.
-    let returned = update
-        .await
-        .expect("the UpdateTable task")
-        .expect("a passing build failure is not an UpdateTable failure");
-    let gsi = returned
-        .global_secondary_indexes
-        .unwrap_or_default()
-        .into_iter()
-        .find(|g| g.index_name == "gidx")
-        .expect("gidx in the UpdateTable response");
-    assert_eq!(
-        (gsi.index_status.as_str(), gsi.backfilling),
-        ("CREATING", Some(true)),
-        "the UpdateTable response after the failure"
-    );
     for _ in 0..10 {
         assert_eq!(
             s.phase().await,
@@ -452,12 +451,19 @@ async fn a_passing_build_failure_keeps_the_index_backfilling_until_the_retry_pub
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // The pass the server's recovery worker runs every minute.
+    // The pass the server's recovery worker runs every minute. It leaves the
+    // index alone while the build task still holds its ownership lock, so it
+    // runs again until it publishes.
     let engine = s.engine.clone();
-    let retry =
-        tokio::spawn(
-            async move { extenddb_storage_postgres::reconcile_creating_gsis(&engine).await },
-        );
+    let retry = tokio::spawn(async move {
+        loop {
+            let published = extenddb_storage_postgres::reconcile_creating_gsis(&engine).await?;
+            if published > 0 {
+                return Ok::<usize, StorageError>(published);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match s.phase().await {

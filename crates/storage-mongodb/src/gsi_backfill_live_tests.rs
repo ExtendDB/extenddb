@@ -23,7 +23,6 @@ use crate::MongoEngine;
 
 const ACCOUNT: &str = "123456789012";
 const TABLE: &str = "t_gsi_backfilling";
-const BACKFILLING: &str = "Cannot read from backfilling global secondary index: gidx";
 
 async fn engine() -> MongoEngine {
     let uri = std::env::var("EXTENDDB_TEST_MONGODB_URI")
@@ -153,8 +152,8 @@ async fn phase(engine: &MongoEngine, key_info: &TableKeyInfo) -> Option<u8> {
         }
         (status, Some(serde_json::Value::Bool(true))) if status == "CREATING" => {
             assert!(
-                matches!(read, Err(StorageError::Validation(ref m)) if m == BACKFILLING),
-                "during the backfill a read gets the backfilling sentence: {read:?}"
+                matches!(read, Err(StorageError::IndexBackfilling(ref n)) if n == "gidx"),
+                "during the backfill a read is refused as backfilling: {read:?}"
             );
             2
         }

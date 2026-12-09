@@ -593,8 +593,10 @@ impl PostgresEngine {
     ) -> Result<IndexInfo, StorageError> {
         // A GSI still being built is not readable: its table is partial. The
         // service refuses a Query or Scan naming one in two ways, by phase; see
-        // `extenddb_storage::gsi_backfill`. The backfill set is read before the
-        // row; see `GsiBackfills::snapshot`.
+        // `extenddb_storage::gsi_backfill`. Here the first phase runs from the
+        // commit of the index row to the start of its backfill in the build
+        // task, at least `GRACE_PUBLISH` (1 s) later. The backfill set is read
+        // before the row; see `GsiBackfills::snapshot`.
         let started = self.gsi_backfills.snapshot();
         let idx_row: Option<(String, String, serde_json::Value, serde_json::Value, String)> =
             sqlx::query_as(

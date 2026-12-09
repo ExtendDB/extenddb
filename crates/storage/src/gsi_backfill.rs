@@ -23,8 +23,6 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use extenddb_core::types::VECTOR_INDEX_BACKFILLING_SCAN_PREFIX;
-
 use crate::error::StorageError;
 
 /// The `Backfilling` member of a GSI whose status is `index_status`: present
@@ -39,25 +37,15 @@ pub fn backfilling_member(index_status: &str, backfill_started: bool) -> Option<
 ///
 /// Before the backfill starts it is `IndexNotFound`, which the engine reports
 /// as "The table does not have the specified index", the same answer as for a
-/// name that matches no index. After, it is the backfilling sentence, which the
-/// engine passes through verbatim as a `ValidationException`.
+/// name that matches no index. After, it is `IndexBackfilling`, which the
+/// engine reports as the backfilling sentence.
 #[must_use]
 pub fn creating_read_refusal(index_name: &str, backfill_started: bool) -> StorageError {
     if backfill_started {
-        StorageError::Validation(format!(
-            "{VECTOR_INDEX_BACKFILLING_SCAN_PREFIX}{index_name}"
-        ))
+        StorageError::IndexBackfilling(index_name.to_owned())
     } else {
         StorageError::IndexNotFound(index_name.to_owned())
     }
-}
-
-/// Whether `err` is the refusal [`creating_read_refusal`] gives once the
-/// backfill has started.
-#[must_use]
-pub fn is_backfilling_refusal(err: &StorageError) -> bool {
-    matches!(err, StorageError::Validation(message)
-        if message.starts_with(VECTOR_INDEX_BACKFILLING_SCAN_PREFIX))
 }
 
 /// The hold a `gsi_creating_phase_delay_ms:<table>` setting asks for, from its
@@ -167,33 +155,14 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_follows_the_phase_byte_for_byte() {
+    fn the_refusal_follows_the_phase() {
         match creating_read_refusal("gsi_slow", false) {
             StorageError::IndexNotFound(name) => assert_eq!(name, "gsi_slow"),
             other => panic!("first phase: {other:?}"),
         }
         match creating_read_refusal("gsi_slow", true) {
-            StorageError::Validation(msg) => assert_eq!(
-                msg,
-                "Cannot read from backfilling global secondary index: gsi_slow"
-            ),
+            StorageError::IndexBackfilling(name) => assert_eq!(name, "gsi_slow"),
             other => panic!("second phase: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn only_the_second_phase_refusal_is_the_backfilling_refusal() {
-        for (error, backfilling) in [
-            (creating_read_refusal("gsi_slow", true), true),
-            (creating_read_refusal("gsi_slow", false), false),
-            (
-                StorageError::Validation(
-                    "The table does not have the specified index: gsi_slow".to_owned(),
-                ),
-                false,
-            ),
-        ] {
-            assert_eq!(is_backfilling_refusal(&error), backfilling, "{error:?}");
         }
     }
 

@@ -25,8 +25,6 @@ mod tests {
     use extenddb_storage_cassandra::workers::recover_stale_gsi_backfills_of_table;
     use uuid::Uuid;
 
-    const BACKFILLING: &str = "Cannot read from backfilling global secondary index: gidx";
-
     async fn set_row(engine: &CassandraEngine, table_id: &str, assignments: &str) {
         let catalog_ks = engine.catalog_keyspace();
         execute::<StorageError>(
@@ -104,8 +102,8 @@ mod tests {
         );
         let read = engine.index_info_by_table_id(&ki.table_id, "gidx").await;
         assert!(
-            matches!(read, Err(StorageError::Validation(ref m)) if m == BACKFILLING),
-            "during the backfill a read gets the backfilling sentence: {read:?}"
+            matches!(read, Err(StorageError::IndexBackfilling(ref n)) if n == "gidx"),
+            "during the backfill a read is refused as backfilling: {read:?}"
         );
 
         set_row(&engine, &ki.table_id, "index_status = 'ACTIVE'").await;
@@ -233,8 +231,8 @@ mod tests {
         );
         let read = engine.index_info_by_table_id(&ki.table_id, "gidx").await;
         assert!(
-            matches!(read, Err(StorageError::Validation(ref m)) if m == BACKFILLING),
-            "after the claim a read gets the backfilling sentence: {read:?}"
+            matches!(read, Err(StorageError::IndexBackfilling(ref n)) if n == "gidx"),
+            "after the claim a read is refused as backfilling: {read:?}"
         );
         let heartbeat_at = scalar(
             &engine,

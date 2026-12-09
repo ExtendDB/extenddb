@@ -373,23 +373,25 @@ pub async fn wait_for_active(c: &Client, name: &str) {
     panic!("Table {name} did not become ACTIVE within 60s");
 }
 
-/// Poll DescribeTable until the named index reports ACTIVE (up to 60s).
-pub async fn wait_for_index_active(c: &Client, table: &str, index_name: &str) {
-    for _ in 0..60 {
+/// Poll DescribeTable until the table and its GSI `index` are both ACTIVE (up
+/// to 60s). UpdateTable answers while a GSI it adds is still CREATING, and until
+/// the backfill finishes the index refuses reads and the table refuses another
+/// index change.
+pub async fn wait_for_index_active(c: &Client, table: &str, index: &str) {
+    for _ in 0..300 {
         if let Ok(resp) = c.describe_table().table_name(table).send().await {
             if let Some(t) = resp.table() {
-                let active = t.global_secondary_indexes().iter().any(|i| {
-                    i.index_name() == Some(index_name)
-                        && i.index_status() == Some(&IndexStatus::Active)
+                let index_active = t.global_secondary_indexes().iter().any(|g| {
+                    g.index_name() == Some(index) && g.index_status() == Some(&IndexStatus::Active)
                 });
-                if active {
+                if index_active && t.table_status() == Some(&TableStatus::Active) {
                     return;
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    panic!("Index {index_name} on {table} did not become ACTIVE within 60s");
+    panic!("Index {index} on {table} did not become ACTIVE within 60s");
 }
 
 /// Poll DescribeTable until the table no longer exists (up to 60s).
