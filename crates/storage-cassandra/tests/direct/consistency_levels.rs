@@ -801,7 +801,7 @@ mod tests {
             ),
             (
                 "TransactWriteItems",
-                engine.transact_write_items(&put, None).await,
+                engine.transact_write_items(&put, None).await.map(drop),
                 "Internal",
             ),
         ] {
@@ -921,7 +921,7 @@ mod tests {
             ),
             (
                 "TransactWriteItems",
-                engine.transact_write_items(&put, None).await,
+                engine.transact_write_items(&put, None).await.map(drop),
             ),
         ] {
             let error = result.expect_err(operation);
