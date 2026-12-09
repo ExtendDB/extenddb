@@ -4,6 +4,7 @@
 //! TLS to the Cassandra nodes: the rustls client configuration that
 //! `[storage.cassandra.tls]` describes (issue #472).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use extenddb_storage::error::StorageError;
@@ -17,29 +18,25 @@ use crate::config::CassandraTlsConfig;
 const SECTION: &str = "[storage.cassandra.tls]";
 
 impl CassandraTlsConfig {
-    /// The name the node certificates are checked against: `server_name`,
-    /// or the host of the first contact point (`host:port`, `[v6]:port` or a
-    /// bare host).
+    /// The name every node certificate is checked against, when
+    /// `server_name` is set. `None` when it is not: each node's certificate
+    /// is then checked against the address the driver connects to
+    /// ([`node_name`]), the contact points and the nodes it discovers alike.
     ///
     /// # Errors
     ///
     /// The name is neither a DNS name nor an IP address.
-    pub(crate) fn server_name(
-        &self,
-        contact_points: &[String],
-    ) -> Result<ServerName<'static>, StorageError> {
-        let (name, key) = match &self.server_name {
-            Some(name) => (name.as_str(), "server_name"),
-            None => (
-                contact_host(contact_points.first().map_or("", String::as_str)),
-                "the first contact point",
-            ),
-        };
-        ServerName::try_from(name.to_owned()).map_err(|e| {
-            StorageError::Connection(format!(
-                "{SECTION}: {key} {name:?} is not a DNS name or an IP address: {e}"
-            ))
-        })
+    pub(crate) fn server_name(&self) -> Result<Option<ServerName<'static>>, StorageError> {
+        self.server_name
+            .as_ref()
+            .map(|name| {
+                ServerName::try_from(name.clone()).map_err(|e| {
+                    StorageError::Connection(format!(
+                        "{SECTION}: server_name {name:?} is not a DNS name or an IP address: {e}"
+                    ))
+                })
+            })
+            .transpose()
     }
 
     /// The rustls client configuration: the roots of `ca_path`, or the
@@ -160,15 +157,10 @@ fn failed(verb: &str, key: &str, path: &str, error: &dyn std::fmt::Display) -> S
     StorageError::Connection(format!("{SECTION}: cannot {verb} {key} {path:?}: {error}"))
 }
 
-/// The host of a contact point: `host:port`, `[v6]:port` or a bare host.
-fn contact_host(contact_point: &str) -> &str {
-    let point = contact_point.trim();
-    if let Some(rest) = point.strip_prefix('[')
-        && let Some((host, _)) = rest.split_once(']')
-    {
-        return host;
-    }
-    point.rsplit_once(':').map_or(point, |(host, _)| host)
+/// The name a node's certificate is checked against when `server_name` is
+/// not set: the IP address the driver connects to it at.
+pub(crate) fn node_name(address: SocketAddr) -> ServerName<'static> {
+    ServerName::IpAddress(address.ip().into())
 }
 
 #[cfg(test)]

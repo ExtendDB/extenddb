@@ -463,12 +463,12 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
   platform's root certificates, which works when the cluster's CA is installed
   there.
 - `server_name` is the name every node certificate is checked against, a DNS
-  name or an IP address. Without it, the server uses the host of the first
-  contact point. The driver discovers the other nodes from the cluster and
-  connects to them by their addresses, and checks each of their certificates
-  against the same name, so the node certificates need a name they share:
-  issue them with the cluster's name in their Subject Alternative Names, and set
-  `server_name` to it when it is not the first contact point's host.
+  name or an IP address. Without it, each node's certificate is checked against
+  the IP address the server connects to that node at: the addresses of the
+  contact points, and the addresses of the other nodes, which the driver
+  discovers from the cluster. Issue each node a certificate with its IP address
+  in its Subject Alternative Names, or give the certificates a name they share
+  and set `server_name` to it.
 - `client_cert_path` and `client_key_path` are a PEM client certificate and its
   PEM private key (PKCS#8, PKCS#1 or SEC1), for nodes with
   `require_client_auth: true`. Set both or neither. The server applies the

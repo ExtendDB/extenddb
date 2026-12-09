@@ -106,7 +106,7 @@ TLS between the server and the Cassandra nodes. Without this section the server 
 |-----|---------|-------------|
 | `enabled` | `true` | Connect over TLS. false keeps the section and connects in plaintext. |
 | `ca_path` | none | PEM bundle of the certificate authorities that signed the node certificates. Unset: the platform's root certificates. Example: `ca_path = "/etc/extenddb/cassandra-ca.pem"` |
-| `server_name` | none | The name every node certificate is checked against, a DNS name or an IP address. Unset: the host of the first contact point. Example: `server_name = "cassandra.example.internal"` |
+| `server_name` | none | The name every node certificate is checked against, a DNS name or an IP address. Unset: each node's IP address, the address the server connects to it at. Example: `server_name = "cassandra.example.internal"` |
 | `client_cert_path` | none | PEM client certificate for nodes that require one (require_client_auth), set with client_key_path. Example: `client_cert_path = "/etc/extenddb/cassandra-client.pem"` |
 | `client_key_path` | none | PEM private key of client_cert_path. Root or the server's user owns it, and other users have no access. Example: `client_key_path = "/etc/extenddb/cassandra-client-key.pem"` |
 

@@ -216,11 +216,17 @@ impl CassandraEngine {
                     .map(CassandraSession::Tcp)
             }
             Some(tls) => {
-                let mut node_builder = NodeRustlsConfigBuilder::new(
-                    tls.server_name(&config.contact_points)?,
-                    tls.client_config()?,
-                )
-                .with_authenticator_provider(authenticator);
+                let client_config = tls.client_config()?;
+                let fixed = tls.server_name()?;
+                let name_of = move |address: std::net::SocketAddr| {
+                    fixed.clone().unwrap_or_else(|| crate::tls::node_name(address))
+                };
+                // The resolver names every node, so the driver never uses the
+                // name `new` takes.
+                let unused = crate::tls::node_name(([0, 0, 0, 0], 0).into());
+                let mut node_builder = NodeRustlsConfigBuilder::new(unused, client_config)
+                    .with_server_name_resolver(name_of)
+                    .with_authenticator_provider(authenticator);
                 for contact_point in &config.contact_points {
                     node_builder = node_builder.with_contact_point(contact_point.clone().into());
                 }
@@ -473,11 +479,21 @@ where
     // so the hint covers both.
     let tls_hint = match config.tls.as_ref().filter(|tls| tls.enabled) {
         Some(tls) => format!(
-            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that \
-             ca_path signed their certificates, and that the certificates are for {}.",
+            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that {} \
+             signed their certificates, that the certificates are for {}, and {}.",
+            match &tls.ca_path {
+                Some(path) => format!("the CA of ca_path {path:?}"),
+                None => "a CA of the platform's roots (ca_path is not set)".to_owned(),
+            },
             match &tls.server_name {
                 Some(name) => format!("server_name {name:?}"),
-                None => "the host of the first contact point (server_name is not set)".to_owned(),
+                None => "each node's IP address (server_name is not set)".to_owned(),
+            },
+            match &tls.client_cert_path {
+                Some(path) => format!("that the nodes accept the client certificate {path:?}"),
+                None => "whether the nodes require a client certificate \
+                         (client_cert_path is not set)"
+                    .to_owned(),
             }
         ),
         None => String::new(),

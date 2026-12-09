@@ -99,8 +99,8 @@ pub struct CassandraTlsConfig {
     pub ca_path: Option<String>,
 
     /// The name the node certificates are checked against, a DNS name or an
-    /// IP address, for every node of the cluster. Absent: the host of the
-    /// first contact point.
+    /// IP address, for every node of the cluster. Absent: each node's IP
+    /// address, the address the driver connects to it at.
     pub server_name: Option<String>,
 
     /// PEM client certificate for mutual TLS (`require_client_auth` on the
@@ -119,8 +119,7 @@ fn default_tls_enabled() -> bool {
 }
 
 /// A section with every key at its default: TLS on, against the platform's
-/// roots and the host of the first contact point, with no client
-/// certificate.
+/// roots and each node's IP address, with no client certificate.
 impl Default for CassandraTlsConfig {
     fn default() -> Self {
         Self {
