@@ -45,6 +45,18 @@ def body(**changes):
     return {k: v for k, v in base.items() if v is not None}
 
 
+def rcc_first(request: dict) -> dict:
+    """The same body with ReturnConsumedCapacity written first.
+
+    A build with serde_json/preserve_order (the MongoDB crate turns it on)
+    reads members in the order written, and one without it reads them sorted.
+    With this member first both read it before any other member.
+    """
+    first = {"ReturnConsumedCapacity": request["ReturnConsumedCapacity"]}
+    first.update({k: v for k, v in request.items() if k != "ReturnConsumedCapacity"})
+    return first
+
+
 def search(request: dict):
     resp = signed_post("SearchVectors", request)
     if resp.status_code == 400 and message(resp) == SEARCH_NOT_SUPPORTED:
@@ -112,13 +124,17 @@ class TestReturnConsumedCapacity:
 
     def test_control_a_bad_value_with_a_wrong_typed_top_k_is_an_enum_error(self):
         # The enum refusal answers ahead of a wrong-typed member, as before.
-        resp = search(body(TopK="x", ReturnConsumedCapacity="BAD"))
+        # ReturnConsumedCapacity is written first so the answer does not
+        # depend on the key order the build reads.
+        resp = search(rcc_first(body(TopK="x", ReturnConsumedCapacity="BAD")))
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("ValidationException"), resp.text
         assert "Value 'BAD' at 'returnConsumedCapacity'" in message(resp), resp.text
 
     def test_control_a_bad_value_with_a_missing_and_a_wrong_typed_member(self):
-        resp = search(body(TopK=None, TableName=5, ReturnConsumedCapacity="BAD"))
+        resp = search(
+            rcc_first(body(TopK=None, TableName=5, ReturnConsumedCapacity="BAD"))
+        )
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("ValidationException"), resp.text
         assert "Value 'BAD' at 'returnConsumedCapacity'" in message(resp), resp.text

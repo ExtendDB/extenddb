@@ -281,9 +281,15 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     // The enum refusal still answers ahead of another wrong-typed member, as
     // it does on main, whether or not a required member is also missing.
     for (member, wrong) in [("TopK", json!("x")), ("TableName", json!(5))] {
-        let mut typed = request("missing", 4, us(), None);
-        typed["ReturnConsumedCapacity"] = json!("BAD");
-        typed[member] = wrong.clone();
+        // ReturnConsumedCapacity goes first, so the answer holds whether the
+        // build reads members as written (serde_json/preserve_order) or sorted.
+        let mut typed = serde_json::Map::new();
+        typed.insert("ReturnConsumedCapacity".into(), json!("BAD"));
+        for (k, v) in request("missing", 4, us(), None).as_object().unwrap() {
+            typed.insert(k.clone(), v.clone());
+        }
+        typed.insert(member.into(), wrong.clone());
+        let typed = serde_json::Value::Object(typed);
         let mut lacking = typed.clone();
         lacking.as_object_mut().unwrap().remove("IndexName");
         for body in [typed, lacking] {
