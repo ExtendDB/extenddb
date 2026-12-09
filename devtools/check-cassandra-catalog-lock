@@ -44,12 +44,16 @@ with `init` and removes them at the end.
   503 within 40 s of the pause, before its row can expire (45 s after its
   last renewal, which came up to 5 s before the pause), then tries to
   register again for 30 s, stops with exit 1 and removes its PID file;
-- a server started again keeps running across a `docker restart` of the
-  node and across `nodetool disablebinary`, 4 s, `nodetool enablebinary`,
-  and its PutItem and GetItem succeed within 30 s after the node accepts
-  CQL again. With cdrs-tokio 9.0.2 the disablebinary case failed in every
-  run with "No nodes available in query plan!", and in one run the server
-  stopped after the restart (#1151).
+- a server keeps serving across a `docker restart` of the node, and a
+  second server across `nodetool disablebinary`, 4 s, `nodetool
+  enablebinary`, while 8 threads send requests: a PutItem and a GetItem
+  succeed within 30 s after the node accepts CQL again, and again 90 s
+  after it. With cdrs-tokio 9.0.2 both cases failed in each of 6 runs. In
+  the restart case the server stopped 32 to 63 s after the node accepted
+  CQL, when it could not renew its registration. In the disablebinary case
+  the server stopped 51 to 53 s after the node accepted CQL in 5 runs; in
+  the sixth it still ran at 90 s with "No nodes available in query plan!"
+  in its log. With 9.1.0 both cases passed in each of 6 runs (#1151).
 
 init's HOME points into a temporary directory, so its TLS certificate is not
 written to the caller's home. The server binds 127.0.0.1 only.
@@ -492,9 +496,10 @@ def serves_across_node_restarts(
     serve: list[str], env: dict, container: str, port: int, log: str, admin_password: str,
     servers: list,
 ) -> None:
-    """Start a server and check that it keeps running, and that its PutItem
-    and GetItem succeed within 30 s after the node accepts CQL again, across
-    a restart of the node and across 4 s with its native transport off."""
+    """Check that a server keeps serving across a restart of the node and
+    across 4 s with its native transport off, each case on a server started
+    for it: its PutItem and GetItem succeed within 30 s after the node
+    accepts CQL again, and again 90 s after it."""
     server = start(serve, env, log)
     servers.append(server)
     endpoint = f"https://127.0.0.1:{port}"
@@ -537,11 +542,11 @@ def serves_across_node_restarts(
         BillingMode="PAY_PER_REQUEST",
     )
 
-    def put_and_get() -> bool:
+    def put_and_get(key: str = "k") -> bool:
         value = secrets.token_hex(4)
         try:
-            client.put_item(TableName="restarts", Item={"pk": {"S": "k"}, "v": {"S": value}})
-            item = client.get_item(TableName="restarts", Key={"pk": {"S": "k"}}, ConsistentRead=True)
+            client.put_item(TableName="restarts", Item={"pk": {"S": key}, "v": {"S": value}})
+            item = client.get_item(TableName="restarts", Key={"pk": {"S": key}}, ConsistentRead=True)
         except Exception:  # noqa: BLE001 - a refused, failed or timed out request
             return False
         return item.get("Item", {}).get("v") == {"S": value}
@@ -555,9 +560,9 @@ def serves_across_node_restarts(
             time.sleep(0.5)
         return None
 
-    def send_until(done: threading.Event) -> None:
+    def send_until(done: threading.Event, key: str) -> None:
         while not done.is_set():
-            put_and_get()
+            put_and_get(key)
             time.sleep(0.2)
 
     disruptions = {
@@ -568,13 +573,27 @@ def serves_across_node_restarts(
             ["docker", "exec", container, "nodetool", "enablebinary"],
         ],
     }
-    for label, commands in disruptions.items():
+    for i, (label, commands) in enumerate(disruptions.items()):
+        if i:
+            # A server that the first case stopped must not fail the second.
+            stop(server)
+            server = start(serve, env, log)
+            servers.append(server)
+            if not report(healthy(f"{endpoint}/health", server), f"serve before {label}"):
+                return
         report(served_within(60) is not None, f"PutItem and GetItem before {label}")
-        # Requests go on during the disruption, as a client's would: with
-        # cdrs-tokio 9.0.2, the failure needs requests while the node is away.
+        # Requests go on during the disruption and after it, as clients'
+        # would: with cdrs-tokio 9.0.2, the failure needs requests while the
+        # node is away, and with one thread sending them the check passed on
+        # 9.0.2 in some runs.
         done = threading.Event()
-        load = threading.Thread(target=send_until, args=(done,))
-        load.start()
+        load = [
+            threading.Thread(target=send_until, args=(done, f"load-{n}"), daemon=True)
+            for n in range(8)
+        ]
+        for thread in load:
+            thread.start()
+        stopped = None
         try:
             for command in commands:
                 subprocess.run(command, check=True, capture_output=True, timeout=180)
@@ -582,17 +601,27 @@ def serves_across_node_restarts(
                 if cqlsh(container, "SELECT now() FROM system.local;\n")[0] == 0:
                     break
                 time.sleep(1)
+            accepted = time.monotonic()
             served = served_within(30)
+            while server.poll() is None and time.monotonic() - accepted < 90:
+                time.sleep(1)
+            if server.poll() is not None:
+                stopped = time.monotonic() - accepted
+            kept = served_within(10)
         finally:
             done.set()
-            load.join()
+            for thread in load:
+                thread.join()
         with open(log, encoding="utf-8") as f:
             output = f.read()[-3000:]
         report(
-            served is not None and server.poll() is None,
-            f"after {label}, the server runs and its PutItem and GetItem succeed "
+            served is not None and kept is not None,
+            f"after {label}, the server's PutItem and GetItem succeed "
             + ("never" if served is None else f"{served:.1f} s")
-            + " after the node accepts CQL, within 30 s",
+            + " after the node accepts CQL, within 30 s, and "
+            + ("succeed" if kept is not None else "fail")
+            + " 90 s after it"
+            + ("" if stopped is None else f": the server stopped {stopped:.0f} s after the node accepted CQL"),
             output,
         )
 
