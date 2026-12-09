@@ -113,68 +113,62 @@ fn what_redact_hides_whole_sqlx_refuses() {
     }
 }
 
+/// A xorshift generator with a fixed seed, so a failure reproduces.
+fn generator() -> impl FnMut(usize) -> usize {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    move |n| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % n as u64).unwrap()
+    }
+}
+
+/// `pieces` joined, each `M` replaced by a unique marker `Z<n>Q`.
+fn join_marked(pieces: &[&str]) -> String {
+    let mut s = String::new();
+    let mut marker = 0;
+    for &piece in pieces {
+        if piece == "M" {
+            marker += 1;
+            s.push_str(&format!("Z{marker}Q"));
+        } else {
+            s.push_str(piece);
+        }
+    }
+    s
+}
+
+const SCHEMES: [&str; 8] = [
+    "postgresql://",
+    "postgres://",
+    "POSTGRES://",
+    " postgresql://",
+    "post\tgres://",
+    "pg://",
+    "x+y.z://",
+    "http://",
+];
+
 /// Random strings: half free sequences of URL pieces, half URLs with a user
 /// information password and query pairs whose keys may hold a tab, LF or
 /// CR, both with noise pieces inserted. Each value piece is a unique marker.
 /// No marker of the password sqlx reads appears in what [`redact`] shows.
 #[test]
 fn no_random_string_shows_a_password_sqlx_reads() {
-    const PIECES: [&str; 30] = [
-        "u",
-        ":",
-        "@",
-        "/",
-        "?",
-        "&",
-        "=",
-        "#",
-        "%",
-        "%40",
-        "%26",
-        "%3A",
-        "+",
-        "password",
-        "sslpassword",
-        "Password",
-        "pass",
-        "word",
-        "pass%77ord",
-        "\t",
-        "\n",
-        "\r",
-        " ",
-        "h",
-        "h:5432",
-        "d",
-        "host=",
-        "sslmode=require",
-        "user=",
-        "//",
+    #[rustfmt::skip]
+    const PIECES: [&str; 32] = [
+        "u", ":", "@", "/", "?", "&", "=", "#", "%", "%40", "%26", "%3A", "+",
+        "password", "sslpassword", "Password", "pass", "word", "pass%77ord",
+        "\t", "\n", "\r", " ", "\\", "\u{1}", "h", "h:5432", "d", "host=",
+        "sslmode=require", "user=", "//",
     ];
-    const VALUE: [&str; 10] = ["M", "M", "M", "@", ":", "&", "/", "?", "#", "%40"];
+    const VALUE: [&str; 11] = ["M", "M", "M", "@", ":", "&", "/", "?", "#", "%40", "\\"];
+    #[rustfmt::skip]
     const KEYS: [&str; 7] = [
-        "password",
-        "password",
-        "sslpassword",
-        "Password",
-        "pass%77ord",
-        "sslmode",
-        "user",
+        "password", "password", "sslpassword", "Password", "pass%77ord", "sslmode", "user",
     ];
-    const SCHEMES: [&str; 5] = [
-        "postgresql://",
-        "postgres://",
-        "POSTGRES://",
-        " postgresql://",
-        "post\tgres://",
-    ];
-    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut next = |n: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        usize::try_from(state % n as u64).unwrap()
-    };
+    let mut next = generator();
     let (mut read, mut leaks) = (0, Vec::new());
     for _ in 0..200_000 {
         let mut pieces: Vec<&str> = Vec::new();
@@ -212,16 +206,7 @@ fn no_random_string_shows_a_password_sqlx_reads() {
                 pieces.insert(at, PIECES[next(PIECES.len())]);
             }
         }
-        let mut s = String::new();
-        let mut marker = 0;
-        for piece in pieces {
-            if piece == "M" {
-                marker += 1;
-                s.push_str(&format!("Z{marker}Q"));
-            } else {
-                s.push_str(piece);
-            }
-        }
+        let s = join_marked(&pieces);
         let Some(shown) = shown_markers(&s) else {
             continue;
         };
@@ -232,7 +217,7 @@ fn no_random_string_shows_a_password_sqlx_reads() {
             leaks.push(format!("{s:?} -> {:?}", redact(&s)));
         }
     }
-    println!("{read} of 200000 strings gave sqlx a marked password");
+    println!("{read} of 200000 strings gave sqlx a password that holds a marker");
     assert!(
         read > 15_000,
         "only {read} strings gave sqlx a marked password"
@@ -242,5 +227,96 @@ fn no_random_string_shows_a_password_sqlx_reads() {
         "{} leaks:\n{}",
         leaks.len(),
         leaks.join("\n")
+    );
+}
+
+/// What sqlx connects to: host, port, database and user name.
+fn server(options: &PgConnectOptions) -> (String, u16, Option<String>, String) {
+    (
+        options.get_host().to_owned(),
+        options.get_port(),
+        options.get_database().map(str::to_owned),
+        options.get_username().to_owned(),
+    )
+}
+
+/// Random URLs whose only secret is a user information password without raw
+/// `@`, `/`, `?` or `#`, with query values that hold them. sqlx reads the
+/// shown string as the same host, port, database and user name as the
+/// original, and no marker of the password is shown. The one exception is a
+/// URL with no user information whose authority holds a `:` (a port) and
+/// whose query holds an `@`: the `:` may start a password with a raw `/`, so
+/// everything from it to the last `@` is hidden. Those are counted apart.
+#[test]
+fn the_shown_url_names_the_server_sqlx_reads() {
+    const USERS: [&str; 3] = ["u", "edb", "my%40user"];
+    const PASSWORD: [&str; 5] = ["M", "M", "%40", "%3A", "x"];
+    const HOSTS: [&str; 4] = ["h", "127.0.0.1", "[::1]", "db.invalid"];
+    const DATABASES: [&str; 4] = ["", "/d", "/my%40db", "/d.b"];
+    const KEYS: [&str; 4] = ["application_name", "options", "host_label", "sslmode"];
+    const VALUE: [&str; 9] = ["M", "a", "@", ":", "/", "?", "%40", "node1", "+"];
+    let mut next = generator();
+    let (mut compared, mut port_and_at, mut leaks, mut wrong) = (0, 0, Vec::new(), Vec::new());
+    for _ in 0..100_000 {
+        let mut pieces: Vec<&str> = vec![SCHEMES[next(SCHEMES.len())]];
+        let userinfo = next(3) > 0;
+        if userinfo {
+            pieces.push(USERS[next(USERS.len())]);
+            if next(3) > 0 {
+                pieces.push(":");
+                pieces.extend((0..1 + next(3)).map(|_| PASSWORD[next(PASSWORD.len())]));
+            }
+            pieces.push("@");
+        }
+        pieces.push(HOSTS[next(HOSTS.len())]);
+        let port = next(2) == 0;
+        if port {
+            pieces.push(":5432");
+        }
+        pieces.push(DATABASES[next(DATABASES.len())]);
+        for pair in 0..next(4) {
+            pieces.push(if pair == 0 { "?" } else { "&" });
+            let key = KEYS[next(KEYS.len())];
+            pieces.extend([key, "="]);
+            if key == "sslmode" {
+                pieces.push("prefer");
+            } else {
+                pieces.extend((0..1 + next(3)).map(|_| VALUE[next(VALUE.len())]));
+            }
+        }
+        let s = join_marked(&pieces);
+        let Ok(original) = s.parse::<PgConnectOptions>() else {
+            continue;
+        };
+        let shown = redact(&s);
+        if let Some(shown_markers) = shown_markers(&s)
+            && !shown_markers.is_empty()
+        {
+            leaks.push(format!("{s:?} -> {shown:?}"));
+        }
+        let query_at = s.find('?').is_some_and(|q| s[q..].contains('@'));
+        if !userinfo && port && query_at {
+            port_and_at += 1;
+            continue;
+        }
+        compared += 1;
+        let read = shown.parse::<PgConnectOptions>().map(|o| server(&o));
+        if read.as_ref().ok() != Some(&server(&original)) {
+            wrong.push(format!("{s:?} -> {shown:?}: {read:?}"));
+        }
+    }
+    println!("{compared} URLs compared, {port_and_at} with a port and an `@` only in the query");
+    assert!(compared > 50_000, "only {compared} URLs compared");
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} wrong servers:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(20)].join("\n")
     );
 }
