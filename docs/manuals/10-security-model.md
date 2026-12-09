@@ -315,6 +315,21 @@ tag-conditioned Allow never grants these actions, while a negated operator
 match, so a Deny written with one of them always applies to them. Only the
 `dynamodb:BulkPutItems` check on the table ARN evaluates the table's tags.
 
+The checks of a bulk operation carry no `dynamodb:LeadingKeys`,
+`dynamodb:Attributes`, `dynamodb:Select`, `dynamodb:ReturnValues` or
+`dynamodb:ReturnConsumedCapacity` value. A condition on one of these keys
+evaluates as for any absent key. A bulk operation writes the stored item of
+each row whose condition fails to its condition report, as `oldImage`. So
+none of these policies keeps a bulk operation that `dynamodb:BulkPutItems`
+allows from writing stored items to its condition report:
+
+- a `Deny` on `dynamodb:ReturnValues` `ALL_OLD`
+- an `Allow` gated on `StringEqualsIfExists` with `dynamodb:ReturnValues`
+  `NONE`
+- a `Deny` on `dynamodb:Attributes`
+
+These keys were not measured on DynamoDB for the bulk operations.
+
 #### S3 actions of a bulk operation
 
 A bulk operation reads its input and writes its reports through three S3
