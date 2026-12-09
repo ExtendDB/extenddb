@@ -949,7 +949,7 @@ impl MongoEngine {
             let item_count = self
                 .data_db
                 .collection::<Document>(&new_coll_name)
-                .count_documents(doc! {})
+                .estimated_document_count()
                 .await
                 .map_err(internal)?;
 
