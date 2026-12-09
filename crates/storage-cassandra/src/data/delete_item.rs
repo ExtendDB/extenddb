@@ -1484,7 +1484,7 @@ impl CassandraEngine {
             )
             .await
         }
-        .map_err(|error| StorageError::Internal(format!("Release TTL claim: {error}")))?;
+        .map_err(|error| StorageError::Internal(format!("Release the row's marker: {error}")))?;
         Ok(())
     }
 
