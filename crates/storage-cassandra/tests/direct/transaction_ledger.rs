@@ -301,9 +301,9 @@ async fn test_read_nonexistent_ledger_entry() {
 }
 
 /// The first member of a ledger entry in
-/// `test_recovery_tries_every_member_after_one_fails`. When present, it names
-/// a table with no data table, as DeleteTable leaves the ledger entries of a
-/// deleted table.
+/// `test_recovery_tries_every_member_after_one_fails`. `Fails` and
+/// `FailsOnce` name a table with no data table, as DeleteTable leaves the
+/// ledger entries of a deleted table.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FirstMember {
     /// The entry has no first member.
@@ -313,6 +313,10 @@ enum FirstMember {
     /// Its data table is created after pass 1, so it fails at pass 1 only,
     /// and a second pass runs.
     FailsOnce,
+    /// A Put of the key "gone" of the table under test. Its commit applies
+    /// and its sync fails at every pass, because its pre-commit image does
+    /// not parse.
+    SyncFails,
 }
 
 /// Recovery tries every member of a transaction, also after one fails. The
@@ -320,15 +324,16 @@ enum FirstMember {
 /// holds this transaction's marker, or a Delete of a key with no row, as the
 /// live commit leaves it before a crash (#1684). A PREPARING entry leaves the
 /// item `v = "x"` and a COMMITTING entry commits it. Recovery returns the
-/// error of a member that fails and keeps the ledger entry. After the passes,
-/// a committed Delete leaves no row and no index row, and a TransactWriteItems
-/// Put of the key succeeds.
+/// error of a member that fails and keeps the ledger entry. A member whose
+/// sync fails does not stop the syncs of the members after it. After the
+/// passes, a committed Delete leaves no row and no index row, and a
+/// TransactWriteItems Put of the key succeeds.
 #[tokio::test]
 async fn test_recovery_tries_every_member_after_one_fails() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    use FirstMember::{Absent, Fails, FailsOnce};
+    use FirstMember::{Absent, Fails, FailsOnce, SyncFails};
     use TransactionState::{Committing, Preparing};
     let engine = setup_engine().await;
     let maps = ExpressionMaps::default();
@@ -340,6 +345,7 @@ async fn test_recovery_tries_every_member_after_one_fails() {
         (Committing, false, false, Fails, "PUT", true, Some("y")),
         (Committing, true, false, Fails, "PUT", true, Some("y")),
         (Committing, false, true, Fails, "DELETE", true, None),
+        (Committing, false, true, SyncFails, "DELETE", true, None),
         (Committing, false, false, FailsOnce, "DELETE", true, None),
         (Committing, true, false, FailsOnce, "DELETE", true, None),
         (Committing, false, false, Absent, "DELETE", false, None),
@@ -393,7 +399,14 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             "item_data": (op == "PUT").then_some(&committed),
             "pre_commit_item_data": row.then(|| serde_json::to_string(&pre).unwrap()),
         })];
-        if first != Absent {
+        if first == SyncFails {
+            ops.insert(
+                0,
+                serde_json::json!({"op": "PUT", "table_id": table.key_info.table_id,
+                "pk": "gone", "sk_col": has_sort_key.then_some("sk_s"), "sk_val": sk_val,
+                "item_data": committed, "pre_commit_item_data": "{1:2}"}),
+            );
+        } else if first != Absent {
             ops.insert(
                 0,
                 serde_json::json!({"op": "PUT", "table_id": first_table_id,
@@ -427,7 +440,7 @@ async fn test_recovery_tries_every_member_after_one_fails() {
                 .expect("create the data table of the first member");
             passes.push(engine.recover_transaction(&keyspace, txn_id).await);
         }
-        let fails = first == Fails;
+        let fails = matches!(first, Fails | SyncFails);
         let kept = engine
             .read_ledger_entry(&keyspace, txn_id)
             .await

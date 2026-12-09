@@ -2351,8 +2351,9 @@ impl CassandraEngine {
                     }
                 }
                 // Each op that did not fail is synced in this pass, also when
-                // another op failed: a later pass finds the row of a Delete
-                // gone, gets no stamp for it and leaves its index rows.
+                // another op or another op's sync failed: a later pass finds
+                // the row of a Delete gone, gets no stamp for it and leaves its
+                // index rows.
                 for (op, stamp) in committed {
                     // The ledger persists the pre-commit image at PREPARE, so
                     // recovery retires the queue entry the item had before the
@@ -2370,42 +2371,25 @@ impl CassandraEngine {
                     // still holds the ledger's image (`stamp` is its current
                     // version). A row a later writer has rewritten is left to
                     // that writer, whose index batch carries a higher stamp.
-                    match (op.op.as_str(), stamp) {
-                        ("PUT" | "UPDATE", stamp) => {
-                            self.reconcile_ttl_transition_by_table_id(
-                                &op.table_id,
-                                op.pre_commit_item_data.as_deref(),
-                                op.item_data.as_deref(),
-                            )
-                            .await?;
-                            if let Some(stamp) = stamp {
-                                self.recover_index_rows_by_table_id(
-                                    &op.table_id,
-                                    op.pre_commit_item_data.as_deref(),
-                                    op.item_data.as_deref(),
-                                    stamp,
-                                )
-                                .await?;
-                            }
+                    let new = match op.op.as_str() {
+                        "PUT" | "UPDATE" => op.item_data.as_deref(),
+                        "DELETE" => None,
+                        _ => continue,
+                    };
+                    let pre = op.pre_commit_item_data.as_deref();
+                    let ttl = self
+                        .reconcile_ttl_transition_by_table_id(&op.table_id, pre, new)
+                        .await;
+                    let index = match stamp {
+                        Some(stamp) => {
+                            self.recover_index_rows_by_table_id(&op.table_id, pre, new, stamp)
+                                .await
                         }
-                        ("DELETE", stamp) => {
-                            self.reconcile_ttl_transition_by_table_id(
-                                &op.table_id,
-                                op.pre_commit_item_data.as_deref(),
-                                None,
-                            )
-                            .await?;
-                            if let Some(stamp) = stamp {
-                                self.recover_index_rows_by_table_id(
-                                    &op.table_id,
-                                    op.pre_commit_item_data.as_deref(),
-                                    None,
-                                    stamp,
-                                )
-                                .await?;
-                            }
-                        }
-                        _ => {}
+                        None => Ok(()),
+                    };
+                    for e in [ttl, index].into_iter().filter_map(Result::err) {
+                        tracing::error!("recover_transaction sync op {txn_id}: {e}");
+                        first_error.get_or_insert(e);
                     }
                 }
             }
