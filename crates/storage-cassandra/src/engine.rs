@@ -11,11 +11,9 @@ use cdrs_tokio::authenticators::{
     NoneAuthenticatorProvider, SaslAuthenticatorProvider, StaticPasswordAuthenticatorProvider,
 };
 use cdrs_tokio::cluster::ConnectionManager;
+use cdrs_tokio::cluster::NodeTcpConfigBuilder;
 use cdrs_tokio::cluster::connection_pool::ConnectionPoolConfigBuilder;
-use cdrs_tokio::cluster::session::{
-    RustlsSessionBuilder, Session, SessionBuilder, TcpSessionBuilder,
-};
-use cdrs_tokio::cluster::{NodeRustlsConfigBuilder, NodeTcpConfigBuilder};
+use cdrs_tokio::cluster::session::{Session, SessionBuilder, TcpSessionBuilder};
 use cdrs_tokio::load_balancing::{LoadBalancingStrategy, RoundRobinLoadBalancingStrategy};
 use cdrs_tokio::query_values;
 use cdrs_tokio::retry::ExponentialReconnectionPolicy;
@@ -196,8 +194,6 @@ impl CassandraEngine {
             } else {
                 Arc::new(NoneAuthenticatorProvider)
             };
-        let build_failed =
-            |e| StorageError::Connection(format!("Failed to build cluster config: {e}"));
 
         // Round-robin load balancing on both transports; the rest of the
         // session settings are the same too (`build_session`).
@@ -215,42 +211,7 @@ impl CassandraEngine {
                     .await
                     .map(CassandraSession::Tcp)
             }
-            Some(tls) => {
-                let client_config = tls.client_config()?;
-                let fixed = tls.server_name()?;
-                let name_of = move |address: std::net::SocketAddr| {
-                    fixed
-                        .clone()
-                        .unwrap_or_else(|| crate::tls::node_name(address))
-                };
-                // The resolver names every node, so the driver never uses the
-                // name `new` takes.
-                let unused = crate::tls::node_name(([0, 0, 0, 0], 0).into());
-                let mut node_builder = NodeRustlsConfigBuilder::new(unused, client_config.clone())
-                    .with_server_name_resolver(name_of.clone())
-                    .with_authenticator_provider(authenticator);
-                for contact_point in &config.contact_points {
-                    node_builder = node_builder.with_contact_point(contact_point.clone().into());
-                }
-                let cluster_config = node_builder.build().await.map_err(build_failed)?;
-                let builder = RustlsSessionBuilder::new(
-                    RoundRobinLoadBalancingStrategy::new(),
-                    cluster_config,
-                );
-                match build_session(builder, config).await {
-                    Ok(session) => Ok(CassandraSession::Tls(session)),
-                    Err(StorageError::Connection(text)) => Err(StorageError::Connection(
-                        crate::tls::with_handshake_fault(
-                            text,
-                            &config.contact_points,
-                            name_of,
-                            client_config,
-                        )
-                        .await,
-                    )),
-                    Err(e) => Err(e),
-                }
-            }
+            Some(tls) => crate::tls::create_session(config, tls, authenticator).await,
         }
     }
 
@@ -447,9 +408,14 @@ impl CassandraEngine {
     }
 }
 
+/// The error of a node configuration build that failed, on either transport.
+pub(crate) fn build_failed(e: cdrs_tokio::error::Error) -> StorageError {
+    StorageError::Connection(format!("Failed to build cluster config: {e}"))
+}
+
 /// The session `builder` gives with the engine's pool size, reconnection
 /// policy and 10 s connect bound, on either transport.
-async fn build_session<T, CM, LB, B>(
+pub(crate) async fn build_session<T, CM, LB, B>(
     builder: B,
     config: &CassandraStorageConfig,
 ) -> Result<Session<T, CM, LB>, StorageError>
@@ -489,27 +455,7 @@ where
     // The driver's error names neither a refused password nor a failed TLS
     // handshake (a certificate another CA signed, or one for another name),
     // so the hint covers both.
-    let tls_hint = match config.tls.as_ref().filter(|tls| tls.enabled) {
-        Some(tls) => format!(
-            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that {} \
-             signed their certificates, that the certificates are for {}, and {}.",
-            match &tls.ca_path {
-                Some(path) => format!("the CA of ca_path {path:?}"),
-                None => "a CA of the platform's roots (ca_path is not set)".to_owned(),
-            },
-            match &tls.server_name {
-                Some(name) => format!("server_name {name:?}"),
-                None => "each node's IP address (server_name is not set)".to_owned(),
-            },
-            match &tls.client_cert_path {
-                Some(path) => format!("that the nodes accept the client certificate {path:?}"),
-                None => "whether the nodes require a client certificate \
-                         (client_cert_path is not set)"
-                    .to_owned(),
-            }
-        ),
-        None => String::new(),
-    };
+    let tls_hint = crate::tls::hint(config.tls.as_ref().filter(|tls| tls.enabled));
     let check = format!(
         "Check that Cassandra is running and accessible at {:?}. \
          If authentication is enabled, verify username/password are correct.{tls_hint}",
