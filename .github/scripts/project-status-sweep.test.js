@@ -565,7 +565,11 @@ test('an error that is not INTERNAL is retried at the same size, not split', asy
 
 test('a board that fails for every size and cursor fails the run instead of passing silently', async () => {
   const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true);
-  await assert.rejects(run(gh), (err) => err.errors?.[0].type === 'INTERNAL');
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.changes.length, 0);
+  assert.match(core.failed[0], /GitHub returned an error while reading the board \(Error\); nothing was changed/);
+  assert.deepEqual(gh.writes, []);
 });
 
 test('the public log names where GitHub failed, with no card data', async () => {
@@ -607,7 +611,10 @@ test('journey: bad card skipped, then recovers; the board settles', async () => 
 
 test('a persistent 502 fails the run, it is neither split nor read as an empty board', async () => {
   const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true, () => new Error('502 Bad Gateway'));
-  await assert.rejects(run(gh), /502/);
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /returned an error while reading the board/);
+  assert.doesNotMatch(core.failed[0], /502/);
   assert.deepEqual(gh.reads.map((r) => r.size), [50, 50, 50]);
 });
 
@@ -640,7 +647,10 @@ test('a failing cursor-only query is retried before the run gives up', async () 
 test('more than a handful of unreadable cards fails the run instead of skipping the board card by card', async () => {
   const pages = Array.from({ length: 10 }, () => boardPage([], { hasNextPage: true }));
   const gh = withBoardFailures(fakeGithub({ pages }), (size, after, query) => query.includes('nodes {'));
-  await assert.rejects(run(gh), /could not return more than 5/);
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /could not return more than 5/);
+  assert.deepEqual(gh.writes, []);
   assert.equal(gh.reads.filter((r) => r.skip).length, 6);
 });
 
@@ -757,4 +767,163 @@ test('the existing health card is updated when a different card was unreadable',
   const { result } = await run(gh);
   assert.equal(result.cardWritten, true);
   assert.ok(gh.writes.some((w) => w.kind === 'heartbeat-update'));
+});
+
+// ---- A board served by cursor and page size ---------------------------------
+// Unlike fakeGithub, this answers each read from one list of cards, honouring `after` and
+// `first`, and answers the cursor-only query the way GitHub does (pageInfo, no nodes).
+function cursorBoard({ total, bad = [], salvage = false, hbAt = total - 1 }) {
+  const badSet = new Set(bad);
+  const inner = fakeGithub({ pages: [] });
+  const log = { failing: 0, skips: [], starts: [] };
+  const card = (i) => (i === hbAt ? hbItem : item(pr({ number: i + 1 }), 'Todo'));
+  const head = { id: 'PROJ', field: { id: 'F', options: OPTIONS } };
+  const page = (items) => ({ rateLimit: { cost: 9, remaining: 4000 }, organization: { projectV2: { ...head, items } } });
+  const gh = {
+    writes: inner.writes,
+    log,
+    graphql: async (query, vars) => {
+      const size = pageSize(query);
+      if (!size) return inner.graphql(query, vars);
+      const start = vars.after ? Number(vars.after.slice(1)) + 1 : 0;
+      if (!query.includes('nodes {')) {
+        log.skips.push(vars.after);
+        return page({ pageInfo: { hasNextPage: start + 1 < total, endCursor: `c${start}` } });
+      }
+      log.starts.push([start, size]);
+      const end = Math.min(start + size, total);
+      const useData = typeof salvage === 'function' ? salvage(size) : salvage;
+      const badHere = [...badSet].filter((i) => i >= start && i < end);
+      const nodes = Array.from({ length: end - start }, (_, j) => card(start + j));
+      const pageInfo = { hasNextPage: end < total, endCursor: `c${end - 1}` };
+      if (badHere.length) {
+        log.failing += 1;
+        throw Object.assign(new Error('x'), {
+          data: useData ? page({ pageInfo, nodes }) : undefined,
+          errors: badHere.map((i) => ({ type: 'INTERNAL', path: useData ? cardPath(i - start, 'content') : ['organization'] })),
+        });
+      }
+      return page({ pageInfo, nodes });
+    },
+  };
+  return gh;
+}
+const decided = (result) => result.changes.map((c) => Number(c.label.replace('PR #', '')));
+
+test('board by cursor: a bad card on the second page is stepped over once, nothing repeated or missed', async () => {
+  const gh = cursorBoard({ total: 121, bad: [60] });
+  const { result } = await run(gh);
+  const want = Array.from({ length: 120 }, (_, i) => i + 1).filter((n) => n !== 61);
+  assert.deepEqual(decided(result), want);
+  assert.deepEqual(gh.log.skips, ['c59']);
+  assert.equal(result.skipped.unreadable, 1);
+  assert.equal(result.outcome, 'degraded');
+});
+
+test('board by cursor: a bad card late in its page costs a handful of failing reads, not one per good card', async () => {
+  const gh = cursorBoard({ total: 201, bad: [49] });
+  const { result } = await run(gh);
+  assert.equal(decided(result).length, 199);
+  assert.ok(gh.log.failing <= 6, `failing reads: ${gh.log.failing}`);
+});
+
+test('board by cursor: the page is taken from the error and no card is read twice', async () => {
+  const gh = cursorBoard({ total: 121, bad: [60], salvage: true });
+  const { result } = await run(gh);
+  const want = Array.from({ length: 120 }, (_, i) => i + 1).filter((n) => n !== 61);
+  assert.deepEqual(decided(result), want);
+  assert.equal(gh.log.failing, 1);
+  assert.deepEqual(gh.log.skips, []);
+});
+
+test('board by cursor: GitHub failing every large read stops the run before the job timeout', async () => {
+  const gh = cursorBoard({ total: 1500 });
+  const inner = gh.graphql;
+  gh.graphql = async (query, vars) => {
+    if (pageSize(query) > 10 && query.includes('nodes {')) { gh.log.failing += 1; throw internalError(); }
+    return inner(query, vars);
+  };
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /more than 20 board reads/);
+  assert.ok(gh.log.failing <= 21, `failing reads: ${gh.log.failing}`);
+  assert.deepEqual(gh.writes, []);
+});
+
+test('board by cursor: a stop before the health card was seen writes no new card and says why', async () => {
+  const gh = cursorBoard({ total: 120 });
+  const inner = gh.graphql;
+  let n = 0;
+  gh.graphql = async (query, vars) => {
+    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw new Error('boom');
+    return inner(query, vars);
+  };
+  // Cards 0-9 are read, then the second read fails; the health card is card 19, not yet seen.
+  const { result, core } = await run(gh, { });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.cardWritten, false);
+  assert.match(core.failed[0], /was not among the cards read, so it was not written/);
+  assert.equal(gh.writes.length, 0);
+});
+
+test('the read counter counts reads, not only the first', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo')], { hasNextPage: true });
+  const page2 = boardPage([item(pr({ number: 6 }), 'Todo'), hbItem]);
+  const inner = fakeGithub({ pages: [page, page2] });
+  let reads = 0;
+  const gh = {
+    ...inner,
+    graphql: async (query, vars) => {
+      if (pageSize(query) && (reads += 1) === 2) throw Object.assign(new Error('x'), { errors: [{ type: 'INTERNAL', path: ['organization'] }] });
+      return inner.graphql(query, vars);
+    },
+  };
+  const { core } = await run(gh);
+  assert.ok(core.info.some((m) => m.startsWith('Read 2: GitHub internal error')));
+});
+
+test('board by cursor: a stop after the health card was read writes the reason to it', async () => {
+  const gh = cursorBoard({ total: 120, hbAt: 0 });
+  const inner = gh.graphql;
+  let n = 0;
+  gh.graphql = async (query, vars) => {
+    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw new Error('boom');
+    return inner(query, vars);
+  };
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.cardWritten, true);
+  const card = gh.writes.find((w) => w.kind === 'heartbeat-update');
+  assert.match(card.body, /GitHub returned an error while reading the board \(Error\)/);
+  assert.match(core.failed[0], /^GitHub returned an error while reading the board \(Error\); nothing was changed\. See the board's/);
+});
+
+test('board by cursor: the page size sequence after a bad card is 50, 10, 1, then back to 50', async () => {
+  const gh = cursorBoard({ total: 121, bad: [49] });
+  await run(gh);
+  const sizes = gh.log.starts.map(([, size]) => size);
+  // 50 fails; ten-card reads 0-39 pass, 40-49 fails; single reads 40-48 pass, 49 fails and is skipped.
+  assert.deepEqual(sizes, [50, 10, 10, 10, 10, 10, ...Array(12).fill(1), 50, 50]);
+  assert.deepEqual(gh.log.starts.slice(-2), [[50, 50], [100, 50]]);
+});
+
+test('board by cursor: a page taken from the error at the smaller size still counts toward going back to 50', async () => {
+  const gh = cursorBoard({ total: 121, bad: [60], salvage: (size) => size === 10 });
+  const { result } = await run(gh);
+  assert.equal(result.skipped.unreadable, 1);
+  // 50 fails with no data (50-99); ten-card reads cover it, one is answered from its data;
+  // the window is spent at 100, where the read is 50 cards again.
+  assert.deepEqual(gh.log.starts.find(([start]) => start === 100), [100, 50]);
+});
+
+test('board by cursor: the failing-read cap allows 20 and stops at the 21st', async () => {
+  const gh = cursorBoard({ total: 1500 });
+  const inner = gh.graphql;
+  gh.graphql = async (query, vars) => {
+    if (pageSize(query) > 10 && query.includes('nodes {')) { gh.log.failing += 1; throw internalError(); }
+    return inner(query, vars);
+  };
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(gh.log.failing, 21);
 });
