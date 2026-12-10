@@ -307,3 +307,130 @@ fn numbers_are_checked_before_the_operator_checks() {
 
 #[path = "legacy_filter_key_schema_tests.rs"]
 mod key_schema;
+
+const NESTING: &str = "Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit";
+
+fn in_maps(levels: usize, leaf: AttributeValue) -> AttributeValue {
+    (0..levels).fold(leaf, |v, _| {
+        AttributeValue::M(BTreeMap::from([("n".to_owned(), v)]))
+    })
+}
+
+fn in_lists(levels: usize, leaf: AttributeValue) -> AttributeValue {
+    (0..levels).fold(leaf, |v, _| AttributeValue::L(vec![v]))
+}
+
+fn filter_answer(conditions: &[(&str, Condition)]) -> Option<String> {
+    let filter = conditions
+        .iter()
+        .map(|(name, c)| ((*name).to_owned(), c.clone()))
+        .collect();
+    match desugar_filter(&filter, ConditionalOperator::And) {
+        Ok(_) => None,
+        Err(DynamoDbError::ValidationException(m)) => Some(m),
+        Err(other) => panic!("unexpected error {other:?}"),
+    }
+}
+
+/// A filter value nested 32 levels is served and 33 levels are refused, in
+/// maps, lists and both, an empty map or list at the bottom counting as a
+/// level (measured 2026-12-10).
+#[test]
+fn a_filter_value_nested_past_32_levels_is_refused() {
+    let nesting = Some(NESTING.to_owned());
+    let mixed = |levels: usize| {
+        (0..levels).fold(s("leaf"), |v, i| {
+            if i % 2 == 0 {
+                AttributeValue::L(vec![v])
+            } else {
+                AttributeValue::M(BTreeMap::from([("n".to_owned(), v)]))
+            }
+        })
+    };
+    for (value, want) in [
+        (in_maps(31, s("leaf")), None),
+        (in_maps(32, s("leaf")), None),
+        (in_lists(32, n("1")), None),
+        (mixed(32), None),
+        (in_maps(33, s("leaf")), nesting.clone()),
+        (in_lists(33, n("1")), nesting.clone()),
+        (mixed(33), nesting.clone()),
+        (
+            in_maps(32, AttributeValue::M(BTreeMap::new())),
+            nesting.clone(),
+        ),
+        (in_lists(32, AttributeValue::L(Vec::new())), nesting.clone()),
+        (in_maps(63, s("leaf")), nesting.clone()),
+    ] {
+        assert_eq!(
+            filter_answer(&[("a", cond("EQ", vec![value.clone()]))]),
+            want,
+            "{value:?}"
+        );
+    }
+}
+
+/// Each value's depth is checked after its own numbers and ahead of the next
+/// value, the operator, the value count and the value types, and in a
+/// condition after one that passes (measured 2026-12-10).
+#[test]
+fn the_depth_comes_after_the_numbers_and_ahead_of_the_operator() {
+    let nesting = Some(NESTING.to_owned());
+    let deep = || in_maps(33, s("leaf"));
+    for op in [
+        "EQ",
+        "NE",
+        "IN",
+        "CONTAINS",
+        "NOT_CONTAINS",
+        "BEGINS_WITH",
+        "LT",
+        "LE",
+        "GT",
+        "GE",
+        "NULL",
+        "BADOP",
+    ] {
+        assert_eq!(
+            filter_answer(&[("a", cond(op, vec![deep()]))]),
+            nesting,
+            "{op}"
+        );
+    }
+    assert_eq!(
+        filter_answer(&[("a", cond("BETWEEN", vec![deep(), deep()]))]),
+        nesting
+    );
+    assert_eq!(
+        filter_answer(&[("a", cond("EQ", vec![deep(), deep()]))]),
+        nesting
+    );
+    assert_eq!(
+        filter_answer(&[("a", cond("IN", vec![s("x"), deep()]))]),
+        nesting
+    );
+    assert_eq!(
+        filter_answer(&[
+            ("a", cond("EQ", vec![s("x")])),
+            ("z", cond("EQ", vec![deep()]))
+        ]),
+        nesting
+    );
+    let bob = Some("The parameter cannot be converted to a numeric value: bob".to_owned());
+    assert_eq!(
+        filter_answer(&[("a", cond("EQ", vec![in_maps(33, n("bob"))]))]),
+        bob
+    );
+    assert_eq!(
+        filter_answer(&[("a", cond("IN", vec![deep(), n("bob")]))]),
+        nesting
+    );
+    assert_eq!(
+        filter_answer(&[("a", cond("BETWEEN", vec![in_lists(33, n("1")), n("bob")]))]),
+        nesting
+    );
+    assert_eq!(
+        filter_answer(&[("a", cond("IN", vec![n("bob"), deep()]))]),
+        bob
+    );
+}

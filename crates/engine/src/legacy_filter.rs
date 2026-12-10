@@ -556,10 +556,22 @@ pub fn validate_legacy_condition(
     operator: &str,
     values: &[AttributeValue],
 ) -> Result<(), DynamoDbError> {
+    check_condition_numbers(values)?;
+    check_condition_operator(operator, values)
+}
+
+fn check_condition_numbers(values: &[AttributeValue]) -> Result<(), DynamoDbError> {
     extenddb_core::validation::number::operations::condition_values(
         values,
         crate::decimal_digits::fold_decimal_digits,
-    )?;
+    )
+}
+
+/// Steps 2 to 6 of [`validate_legacy_condition`].
+fn check_condition_operator(
+    operator: &str,
+    values: &[AttributeValue],
+) -> Result<(), DynamoDbError> {
     let refuse = |text: String| {
         Err(DynamoDbError::ValidationException(format!(
             "{INVALID_PARAMS}{text}"
@@ -643,7 +655,14 @@ fn desugar_one_filter_condition(
     values: &mut HashMap<String, AttributeValue>,
     counter: &mut u32,
 ) -> Result<Expr, DynamoDbError> {
-    validate_legacy_condition(&cond.comparison_operator, &cond.attribute_value_list)?;
+    // A filter value may nest 32 levels, one more than an item attribute. Each
+    // value in list order gets its number check, then its depth check, ahead
+    // of the next value and of the operator (measured 2026-12-10).
+    cond.attribute_value_list.iter().try_for_each(|value| {
+        check_condition_numbers(std::slice::from_ref(value))?;
+        extenddb_core::validation::validate_expression_value_nesting_depth(value)
+    })?;
+    check_condition_operator(&cond.comparison_operator, &cond.attribute_value_list)?;
     match cond.comparison_operator.as_str() {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {
             let placeholder = format!("_f{counter}");
@@ -728,7 +747,7 @@ fn desugar_one_filter_condition(
                 list: placeholders,
             })
         }
-        // validate_legacy_condition refused every other operator above.
+        // check_condition_operator refused every other operator above.
         _ => Err(DynamoDbError::ValidationException(format!(
             "{INVALID_PARAMS}Invalid comparison operator"
         ))),

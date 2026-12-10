@@ -1,12 +1,12 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The number check of the `QueryFilter` and `KeyConditions` values.
+//! The number and depth checks of the `QueryFilter` and `KeyConditions` values.
 
 use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{Condition, ConditionalOperator};
+use extenddb_core::types::{AttributeValue, Condition, ConditionalOperator};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -20,7 +20,9 @@ use crate::legacy_filter::desugar_filter;
 /// 2026-11-22). The conditions are visited in attribute name order and each
 /// list in the order of its values. With faults in two conditions of one
 /// field, the service does not always name the same one (rows P26 and P27,
-/// each sent four times).
+/// each sent four times). Each `QueryFilter` value is also refused when it is
+/// nested past the depth limit, after its own numbers and ahead of the next
+/// value (see [`refuse_too_deep`]).
 ///
 /// The service makes these checks ahead of the values (rows P1 to P25,
 /// measured 2026-12-03, and P28 to P30, measured 2026-12-07, each request
@@ -49,7 +51,12 @@ pub(super) fn validate_condition_value_numbers(body: &Value) -> Result<(), Dynam
     if fails_check_ahead_of_values(body) {
         return Ok(());
     }
-    refuse_first_fault(values(body, "QueryFilter").take_while(|value| !unreadable(value)))?;
+    values(body, "QueryFilter")
+        .take_while(|value| !unreadable(value))
+        .try_for_each(|value| {
+            refuse_first_fault(std::iter::once(value))?;
+            refuse_too_deep(value)
+        })?;
     if values(body, "QueryFilter").any(unreadable) || refuses_a_filter_condition(body) {
         return Ok(());
     }
@@ -109,8 +116,19 @@ fn refuses_expression_values(values: &Map<String, Value>) -> bool {
         .is_err()
 }
 
+/// Refuse a `QueryFilter` value nested past the depth `desugar_filter`
+/// allows, after the value's own numbers and ahead of the next value. The
+/// service makes this check ahead of the IAM decision (measured 2026-12-10
+/// with a caller no policy allows). A value that does not deserialize is left
+/// to the deserializer.
+fn refuse_too_deep(value: &Value) -> Result<(), DynamoDbError> {
+    AttributeValue::deserialize(value).map_or(Ok(()), |value| {
+        extenddb_core::validation::validate_expression_value_nesting_depth(&value)
+    })
+}
+
 /// Whether `desugar_filter` refuses a `QueryFilter` condition, for its
-/// operator or for its number of values.
+/// operator, its number of values or the depth of a value.
 fn refuses_a_filter_condition(body: &Value) -> bool {
     body.get("QueryFilter")
         .and_then(|filter| HashMap::<String, Condition>::deserialize(filter).ok())
