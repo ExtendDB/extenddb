@@ -26,7 +26,6 @@ pass even with a non-persistent queue (a false positive).
 from __future__ import annotations
 
 import os
-import re
 import signal
 import subprocess
 import time
@@ -41,6 +40,7 @@ from lifecycle_helpers import (
     _init_args,
     _patch_config_port,
     _run_extenddb,
+    _set_run_dir,
     _wait_for_server,
 )
 
@@ -54,23 +54,6 @@ _DEVTOOLS = os.path.join(os.path.dirname(__file__), "..", "devtools")
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def _set_run_dir(config_path, run_dir):
-    """Pin the server's PID-file directory to the test's isolated run_dir."""
-    with open(config_path) as f:
-        content = f.read()
-    if re.search(r"^\s*#?\s*run_dir\s*=", content, re.M):
-        content = re.sub(
-            r"^\s*#?\s*run_dir\s*=.*$", f'run_dir = "{run_dir}"', content, count=1, flags=re.M
-        )
-    else:
-        content = content.replace(
-            'bind_addr = "127.0.0.1"',
-            f'bind_addr = "127.0.0.1"\nrun_dir = "{run_dir}"',
-            1,
-        )
-    with open(config_path, "w") as f:
-        f.write(content)
-
 
 def _set_gsi_delay(config_path, ms):
     """Set the system GSI propagation delay (read by the server at startup).

@@ -63,7 +63,7 @@ use extenddb_storage::util::{SortKeyValue, composite_pk_to_text, parse_sk, sk_co
 
 use super::ddl::{data_table_name, index_table_name};
 use super::index::fetch_index_by_name;
-use super::rows::{RUN_READ_ROWS, read_halving, row_item, row_position, scan_rows};
+use super::rows::{RUN_READ_ROWS, read_halving, row_items, row_position, scan_rows};
 use crate::cassandra_util;
 
 /// Compute the inclusive `[lower, upper]` token bounds for a parallel-scan
@@ -198,11 +198,15 @@ impl crate::CassandraEngine {
         // Rows without item_data are skipped; a full read of nothing but such
         // rows reads on after its last row (see "Rows that hold no item").
         // Every read, the first one included, is read again with half the
-        // rows when Cassandra refuses it with a read failure.
+        // rows when Cassandra refuses it with a read failure or it times out.
+        // After a timeout the call reads on past items too, at the size that
+        // answered, until it has `fetch_limit` items (see `rows`).
         let mut read_limit = fetch_limit;
         let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
+        let mut timeouts = 0;
+        let mut found = Vec::new();
         let (items, full) = loop {
-            let rows = read_halving(&mut read_limit, &mut ceiling, |limit| {
+            let rows = read_halving(&mut read_limit, &mut ceiling, &mut timeouts, |limit| {
                 scan_rows(
                     &session,
                     &select_prefix,
@@ -219,17 +223,20 @@ impl crate::CassandraEngine {
                 }
                 _ => None,
             };
-            let items = rows
-                .iter()
-                .map(|row| row_item(row, "scan"))
-                .filter_map(Result::transpose)
-                .collect::<Result<Vec<_>, _>>()?;
+            let items = row_items(&rows, "scan")?;
             match resume {
-                Some(resume) if items.is_empty() => {
+                Some(resume)
+                    if (items.is_empty() || timeouts > 0)
+                        && found.len() + items.len() < fetch_limit =>
+                {
+                    found.extend(items);
                     position = Some(resume);
                     read_limit = read_limit.saturating_mul(2).min(ceiling);
                 }
-                _ => break (items, full),
+                _ => {
+                    found.extend(items);
+                    break (found, full);
+                }
             }
         };
 

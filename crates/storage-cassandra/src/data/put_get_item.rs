@@ -33,7 +33,7 @@ impl CassandraEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
     ) -> Result<Option<Item>, StorageError> {
-        use super::delete_item::{TTL_CLAIM_MAX_RETRIES, ttl_claim_backoff};
+        use super::delete_item::TTL_CLAIM_MAX_RETRIES;
 
         // The system delay, read at most once for all attempts.
         let sys_delay_read = tokio::sync::OnceCell::new();
@@ -63,7 +63,9 @@ impl CassandraEngine {
                 // surface as TransactionConflict (DynamoDB's behaviour for
                 // persistent write contention). A genuine condition failure is
                 // returned as ConditionFailed *before* the write and is not retried.
-                Err(StorageError::TransactionConflict(_)) => ttl_claim_backoff(attempt).await,
+                Err(StorageError::TransactionConflict(_)) => {
+                    super::update_item::occ_backoff(&key_info.account_id, attempt).await;
+                }
                 other => return other,
             }
         }
@@ -331,8 +333,14 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
+            // Taken before the batches: a request dropped while they run
+            // releases the claim through the guard's detached release.
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let write_result = self
                 .occ_write(
                     &data_keyspace,
@@ -355,12 +363,7 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            held.release().await;
             let applied = write_result?;
 
             if !applied {
@@ -442,8 +445,14 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
+            // Taken before the batches: a request dropped while they run
+            // releases the claim through the guard's detached release.
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let write_result = self
                 .occ_write(
                     &data_keyspace,
@@ -466,12 +475,7 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            held.release().await;
             let applied = write_result?;
 
             if !applied {
@@ -724,15 +728,13 @@ impl CassandraEngine {
             // PK-only table
             let query = format!("SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
 
-            let result = self
-                .session
-                .run(
-                    Stmt::Read,
-                    &query,
-                    cdrs_tokio::query_values!(pk_text.as_ref() as &str),
-                )
-                .await
-                .map_err(|e| StorageError::Internal(format!("Get item: {e}")))?;
+            let result = super::run(
+                &self.session,
+                &query,
+                Stmt::Read,
+                cdrs_tokio::query_values!(pk_text.as_ref() as &str),
+            )
+            .await?;
 
             let body = result
                 .response_body()

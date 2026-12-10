@@ -103,8 +103,7 @@ pub(super) async fn run(
             Err(super::request_checks::EMPTY_BATCH_STATEMENT.to_owned())
         } else {
             parameters.and_then(|()| {
-                parse_for_execute_statement(&req.statement, req.parameters.len())
-                    .map_err(|e| e.message)
+                parse_for_execute_statement(&req.statement, &req.parameters).map_err(|e| e.message)
             })
         };
         let projected_call = match &statement {

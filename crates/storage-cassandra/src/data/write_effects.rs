@@ -59,25 +59,10 @@ impl ClaimedBase<'_> {
         vec![self.item_json.into(), self.version.into()]
     }
 
-    /// The image and version, with the claim cleared.
-    fn write_and_release(&self) -> (String, QueryValues) {
-        self.statement(
-            "item_data = ?, version = ?, prepared_txn_id = null, prepared_txn_timestamp = null",
-            self.image(),
-        )
-    }
-
-    /// The image and version, with the claim left in place.
+    /// The image and version, with the claim left in place for the caller's
+    /// release.
     fn write(&self) -> (String, QueryValues) {
         self.statement("item_data = ?, version = ?", self.image())
-    }
-
-    /// The claim cleared, the image left as it is.
-    fn release(&self) -> (String, QueryValues) {
-        self.statement(
-            "prepared_txn_id = null, prepared_txn_timestamp = null",
-            Vec::new(),
-        )
     }
 }
 
@@ -161,14 +146,17 @@ impl CassandraEngine {
         Ok((units, enqueued))
     }
 
-    /// Run a claimed write: `base` and `effects` at `timestamp`, with the claim
-    /// on the base row released.
+    /// Run a claimed write: `base` and `effects` at `timestamp`. The batches
+    /// leave the claim columns alone, and the caller releases the claim
+    /// through Paxos after the last of them (`HeldTtlClaim`): a null written
+    /// at the microsecond application clock could sit above the next writer's
+    /// claim, which Paxos stamps at millisecond precision, and hide it.
     ///
-    /// Within [`BATCH_BUDGET_BYTES`] this is one batch, the base row and its
-    /// claim release first, so the write applies whole or not at all. Past
-    /// the budget the base row cannot share a batch with any row of another
-    /// partition key, and the write runs in order: the image with the claim
-    /// kept, the effects, then the release. While the claim is held, a second
+    /// Within [`BATCH_BUDGET_BYTES`] this is one batch, the base row first, so
+    /// the write applies whole or not at all. Past the budget the base row
+    /// cannot share a batch with any row of another partition key, and the
+    /// write runs in order: the image, then the effects. While the claim is
+    /// held, a second
     /// writer and the TTL sweeper wait for the key as they do for the one
     /// batch, so no later write's stream record or index row lands before this
     /// write's, and no expiry reads the item halfway. Readers of the base row
@@ -176,8 +164,8 @@ impl CassandraEngine {
     /// between the lightweight transaction and the batch of an unclaimed write.
     ///
     /// A failure after the image has landed leaves the item written with some
-    /// of its effects missing, and the caller releases the claim and answers
-    /// with the error, as for an unclaimed write whose batch fails. The TTL
+    /// of its effects missing, and the caller releases the claim through Paxos
+    /// and answers with the error, as for an unclaimed write whose batch fails. The TTL
     /// queue row is the effect nothing else rebuilds, so when the new image
     /// has an expiry the write first records a repair marker
     /// (`split_write_marker`) at `LOCAL_QUORUM`. The TTL worker reconciles the
@@ -197,7 +185,7 @@ impl CassandraEngine {
         timestamp: i64,
     ) -> Result<(), StorageError> {
         let mut units = Units::default();
-        let (cql, values) = base.write_and_release();
+        let (cql, values) = base.write();
         units.push(cql, values);
         if units.bytes() + effects.bytes() <= BATCH_BUDGET_BYTES {
             units.append(effects);
@@ -227,8 +215,6 @@ impl CassandraEngine {
         let (cql, values) = base.write();
         units.push(cql, values);
         units.append(effects);
-        let (cql, values) = base.release();
-        units.push(cql, values);
         let result = self
             .run_units(base.keyspace, units, Some(timestamp), "occ_write batch")
             .await;

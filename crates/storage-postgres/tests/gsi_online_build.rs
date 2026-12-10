@@ -90,8 +90,12 @@ async fn scratch() -> Scratch {
     .await
     .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
+    // Three connections: a transaction that a test holds open to keep a row
+    // locked, the status read of `wait_named_active` in a build future that a
+    // test stops polling (the future keeps its connection until it is polled
+    // again or dropped), and the test's own reads.
     let db = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(3)
         .connect(&url)
         .await
         .expect("connect to the scratch database");

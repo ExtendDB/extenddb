@@ -68,10 +68,13 @@ The paths that go through the units, and their order past the budget:
 - **PutItem and UpdateItem, claimed** (TTL on). When the new image has an
   expiry, a TTL repair marker (a `ttl_repair_inflight` row, ADR-0010, written
   with a one-hour TTL) at `LOCAL_QUORUM`; the base row with the claim kept; the
-  index rows, queue rows, TTL outbox and queue rows and the stream record; the
-  claim release. The write then hands the marker to the ordinary outbox, whether
-  its batches landed or one failed. Every batch carries the mutation timestamp
-  pinned after the claim.
+  index rows, queue rows, TTL outbox and queue rows and the stream record. The
+  write then hands the marker to the ordinary outbox, whether its batches
+  landed or one failed. Every batch carries the mutation timestamp pinned
+  after the claim, and none of them writes the claim columns: the request
+  releases the claim through Paxos after the last batch, on success and on
+  failure, and a request dropped while its batches run releases it through a
+  detached release. Within the budget the one batch takes the same release.
 - **DeleteItem, unclaimed** (TTL off). A lightweight transaction that holds
   the row: it sets `prepared_txn_id` to the delete's own owner (a version 8
   UUID, which no transaction and no TTL claim uses), with the TTL of a request
@@ -121,7 +124,10 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   it is held, so no later write's stream record or index row lands before this
   write's, and no expiry acts on a half-written item. A second writer waits on
   its retry backoff and answers TransactionConflictException if every attempt
-  meets the claim.
+  meets the claim. The release is a Paxos write after the last batch, not a
+  null in a batch: Cassandra stamps a Paxos write at millisecond precision, so
+  a null a batch wrote at the microsecond application clock could sit above
+  the next writer's claim and hide it, and two writers would then hold the row.
 - A write runs its base row before its effects, so a failure never leaves an
   index row, stream record or queue row for an image that was not stored.
 - A delete writes nothing until it holds the row, and then removes the item's
