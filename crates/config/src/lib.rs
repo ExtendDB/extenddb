@@ -10,10 +10,11 @@
 //! the CLI/app layer can depend on it without pulling in a backend or forming
 //! a dependency cycle.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use extenddb_core::limits::LimitsConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +52,7 @@ pub struct AppConfig {
 }
 
 /// Configuration for import or export allowed paths.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportExportPathConfig {
     /// Allowed directories. All file paths are canonicalized and must resolve
@@ -68,7 +69,7 @@ pub struct ImportExportPathConfig {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     #[serde(default = "default_bind_addr")]
@@ -89,9 +90,22 @@ pub struct ServerConfig {
     /// Seconds a connection may take to deliver its request headers, and
     /// seconds a request body may go without delivering data, before the
     /// server closes the connection. Bounds how long a stalled or malicious
-    /// client can hold a connection open. Default 30.
+    /// client can hold a connection open. The same value bounds how long a
+    /// request waits for one of the server's request slots before it is
+    /// answered `ServiceUnavailable` without running. Default 30.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// What `serve` does with a catalog that is behind this binary: refuse
+    /// it, or apply its pending migrations before it serves. `refuse` by
+    /// default, `apply` in a dev-mode build. `serve --migrate` sets `apply`
+    /// for one run.
+    #[serde(default = "catalog_upgrade::default_catalog_upgrade")]
+    pub catalog_upgrade: CatalogUpgrade,
+    /// Seconds `serve` waits under `catalog_upgrade = "apply"` for the
+    /// migration lock and for running servers before it exits 6 (default
+    /// 60, at most 86400).
+    #[serde(default = "catalog_upgrade::default_catalog_upgrade_lock_timeout")]
+    pub catalog_upgrade_lock_timeout: u64,
 }
 
 fn default_request_timeout_secs() -> u64 {
@@ -108,6 +122,8 @@ impl Default for ServerConfig {
             tls: TlsConfig::default(),
             throttling_enabled: None,
             request_timeout_secs: default_request_timeout_secs(),
+            catalog_upgrade: catalog_upgrade::default_catalog_upgrade(),
+            catalog_upgrade_lock_timeout: catalog_upgrade::default_catalog_upgrade_lock_timeout(),
         }
     }
 }
@@ -131,7 +147,7 @@ impl ServerConfig {
 ///
 /// TLS is always enabled. The `enabled` field is accepted for backward
 /// compatibility but the server refuses to start if set to `false`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// TLS is mandatory. Accepted for backward compatibility; the server
@@ -280,7 +296,7 @@ impl<'de> serde::Deserialize<'de> for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Auth provider: `"builtin"` (`SigV4` + IAM policies). The `"none"` value
@@ -314,7 +330,7 @@ impl Default for AuthConfig {
 /// Each `*_seconds` field has a sensible default; operators only need to
 /// override values when they want to deviate from the docs. The configuration
 /// is static — values are read once at startup.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthCacheConfigToml {
     /// Master switch. When `false`, all caches operate in pass-through mode
@@ -367,7 +383,7 @@ fn default_cache_max_entries() -> u64 {
     10_000
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
@@ -462,24 +478,196 @@ pub fn serves_tls(tls: &TlsConfig) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error if the config file exists but is malformed, or if
-/// environment variable values cannot be deserialized.
+/// Returns an error if the config file exists but is malformed, if the name
+/// or value of an `EXTENDDB__` variable is not UTF-8, or if environment
+/// variable values cannot be deserialized.
 pub fn load(config_path: &str) -> anyhow::Result<AppConfig> {
     let config = config::Config::builder()
         .add_source(config::File::with_name(config_path).required(false))
-        .add_source(environment(None))
-        .build()?;
+        .add_source(ProcessEnvironment)
+        .build()
+        .map_err(file_error)?;
     validated(config.try_deserialize()?)
 }
 
-/// The `EXTENDDB__*` variables as a configuration source, `__` between
-/// section names (`EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` sets
-/// `auth.encryption.key_file`). `vars` replaces the process environment in
-/// tests.
-fn environment(vars: Option<config::Map<String, String>>) -> config::Environment {
-    config::Environment::with_prefix("EXTENDDB")
-        .separator("__")
-        .source(vars)
+/// A config file that does not parse, described without the text of the line:
+/// the `config` crate's message quotes it, and the line may hold a password or
+/// a connection string.
+fn file_error(error: config::ConfigError) -> anyhow::Error {
+    let config::ConfigError::FileParse { uri, cause } = &error else {
+        return error.into();
+    };
+    let content = uri
+        .as_deref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let detail = match cause.downcast_ref::<toml::de::Error>() {
+        Some(toml_error) => extenddb_storage::config::redact::toml_error_text(&content, toml_error),
+        None => uri
+            .as_deref()
+            .and_then(|path| syntax_error_text(path, &cause.to_string()))
+            .unwrap_or_else(|| "the file does not parse (the line is not shown)".to_owned()),
+    };
+    match uri {
+        Some(path) => anyhow::anyhow!("{detail} in {path}"),
+        None => anyhow::anyhow!("{detail}"),
+    }
+}
+
+/// The kind and position of a JSON, YAML or RON syntax error, from the text
+/// the parser's error prints, with nothing the parser took from the file.
+///
+/// The format is the file's extension, the one the `config` crate chose the
+/// parser by. `None` for any other format (JSON5 and INI quote the line) and
+/// for a message that does not have the shape described below, so a caller
+/// falls back to a text that names no position.
+fn syntax_error_text(path: &str, cause: &str) -> Option<String> {
+    let extension = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "json" => json_error_text(cause),
+        "yaml" | "yml" => yaml_error_text(cause),
+        "ron" => ron_error_text(cause),
+        _ => None,
+    }
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `<kind> at line L column C`, which names no text of the file.
+fn json_error_text(cause: &str) -> Option<String> {
+    let (kind, position) = cause.rsplit_once(" at line ")?;
+    let (line, column) = position.split_once(" column ")?;
+    (is_number(line) && is_number(column)).then(|| format!("{kind} at line {line} column {column}"))
+}
+
+/// `<kind> at byte B line L column C`. Two kinds repeat the file: an
+/// unexpected character, and a duplicated key with the key.
+fn yaml_error_text(cause: &str) -> Option<String> {
+    let (kind, position) = cause.rsplit_once(" at byte ")?;
+    let (byte, position) = position.split_once(" line ")?;
+    let (line, column) = position.split_once(" column ")?;
+    if !(is_number(byte) && is_number(line) && is_number(column)) {
+        return None;
+    }
+    let kind = if kind.ends_with(": duplicated key in mapping") {
+        "duplicated key in mapping"
+    } else if kind.starts_with("unexpected character") {
+        "unexpected character"
+    } else {
+        kind
+    };
+    Some(format!("{kind} at byte {byte} line {line} column {column}"))
+}
+
+/// What the RON parser says about a syntax error when the message holds no
+/// text of the file.
+const RON_KINDS: [&str; 22] = [
+    "Unexpected end of RON",
+    "Expected opening `[`",
+    "Expected closing `]`",
+    "Expected boolean",
+    "Expected comma",
+    "Expected char",
+    "Expected float",
+    "Unexpected underscore in float",
+    "Expected integer",
+    "Expected option",
+    "Expected closing `)`",
+    "Expected opening `{`",
+    "Expected colon",
+    "Expected closing `}`",
+    "Expected opening `(`",
+    "Expected unit",
+    "Expected string",
+    "Expected end of string",
+    "Expected identifier",
+    "Unclosed block comment",
+    "Unexpected leading underscore in an integer",
+    "Non-whitespace trailing characters",
+];
+
+/// `L:C: <kind>`. A kind that is not in [`RON_KINDS`] may quote the file (an
+/// unexpected byte, an identifier), so only the position is kept.
+fn ron_error_text(cause: &str) -> Option<String> {
+    let (line, rest) = cause.split_once(':')?;
+    let (column, kind) = rest.split_once(": ")?;
+    if !(is_number(line) && is_number(column)) {
+        return None;
+    }
+    if RON_KINDS.contains(&kind) {
+        Some(format!("{line}:{column}: {kind}"))
+    } else {
+        Some(format!(
+            "{line}:{column}: syntax error (the text is not shown)"
+        ))
+    }
+}
+
+/// The prefix and separator of setting variables: `EXTENDDB__SERVER__PORT` sets `server.port`.
+const ENV_PREFIX: &str = "EXTENDDB";
+const ENV_SEPARATOR: &str = "__";
+
+/// The `EXTENDDB__*` variables of `vars` as a configuration source.
+fn environment(vars: config::Map<String, String>) -> config::Environment {
+    config::Environment::with_prefix(ENV_PREFIX)
+        .separator(ENV_SEPARATOR)
+        .source(Some(vars))
+}
+
+/// The process environment as a configuration source. The config crate's own
+/// read of the environment panics on a name or value that is not UTF-8. This
+/// source reads it with [`collect_vars`] when the config is built, where the
+/// crate reads it, so a malformed config file is reported before a variable.
+#[derive(Debug)]
+struct ProcessEnvironment;
+
+impl config::Source for ProcessEnvironment {
+    fn clone_into_box(&self) -> Box<dyn config::Source + Send + Sync> {
+        Box::new(Self)
+    }
+
+    fn collect(&self) -> Result<config::Map<String, config::Value>, config::ConfigError> {
+        collect_vars(std::env::vars_os())
+    }
+}
+
+/// The configuration values of `vars`, an environment in its order. A
+/// variable whose name does not start with `EXTENDDB__` in any letter case, as
+/// the config crate compares it, is skipped, whatever bytes it holds. An
+/// `EXTENDDB__` variable whose name or value is not UTF-8 is an error that
+/// names it. When two variables set one setting, the later one wins.
+fn collect_vars(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<config::Map<String, config::Value>, config::ConfigError> {
+    let prefix = [ENV_PREFIX, ENV_SEPARATOR].concat();
+    let mut settings = config::Map::new();
+    for (name, value) in vars {
+        if !name
+            .as_encoded_bytes()
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
+            continue;
+        }
+        // The `Debug` form quotes the name and escapes its bytes that are not
+        // UTF-8 and its control characters.
+        #[allow(clippy::unnecessary_debug_formatting)]
+        let (Some(text), Some(value)) = (name.to_str(), value.to_str()) else {
+            return Err(config::ConfigError::Message(format!(
+                "environment variable {name:?} is not valid UTF-8; every {prefix} variable is a \
+                 setting, and a setting must be UTF-8 text. Unset it, or give it a UTF-8 name \
+                 and value."
+            )));
+        };
+        let var = config::Map::from([(text.to_owned(), value.to_owned())]);
+        settings.extend(config::Source::collect(&environment(var))?);
+    }
+    Ok(settings)
 }
 
 /// The cross-field checks a deserialized config still has to pass, and the
@@ -507,8 +695,9 @@ fn validated(mut config: AppConfig) -> anyhow::Result<AppConfig> {
 ///
 /// # Errors
 ///
-/// Returns an error if no backend is installed, or if environment variable
-/// values cannot be deserialized.
+/// Returns an error if no backend is installed, if the name or value of an
+/// `EXTENDDB__` variable is not UTF-8, or if environment variable values
+/// cannot be deserialized.
 pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
     let backend = extenddb_storage::backend_name()
         .ok_or_else(|| anyhow::anyhow!("no storage backend installed"))?;
@@ -518,7 +707,7 @@ pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
             &storage_section,
             config::FileFormat::Toml,
         ))
-        .add_source(environment(None))
+        .add_source(ProcessEnvironment)
         .build()?;
     validated(config.try_deserialize()?)
 }
@@ -526,10 +715,12 @@ pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
 /// Redact password from a connection string for safe logging (REQ-LOG-002).
 ///
 /// Uses the backend-specific operations engine to handle different connection
-/// string formats (`PostgreSQL`).
+/// string formats (`PostgreSQL`). With no engine registered nothing tells
+/// which part is secret, so the string is not shown.
 #[must_use]
 pub fn redact_password(conn: &str) -> String {
-    extenddb_storage::operations::redact_connection_string(conn).unwrap_or_else(|_| conn.to_owned())
+    extenddb_storage::operations::redact_connection_string(conn)
+        .unwrap_or_else(|_| "***".to_owned())
 }
 
 /// Return the current OS username, falling back to given default username: e.g. `"postgres"`.
@@ -568,10 +759,21 @@ pub fn pid_file_path_default(port: u16) -> PathBuf {
 }
 
 pub mod backup;
+mod catalog_upgrade;
+pub use catalog_upgrade::{CatalogUpgrade, MAX_CATALOG_UPGRADE_LOCK_TIMEOUT};
+
 mod display;
 mod encryption;
 pub use display::{MASK, build_config_entries, should_redact};
 pub use encryption::EncryptionConfig;
 
 #[cfg(test)]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "redact_password_tests.rs"]
+mod redact_password_tests;

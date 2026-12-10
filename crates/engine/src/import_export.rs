@@ -72,9 +72,40 @@ pub async fn handle_import_table(
     files::import_table(body, ctx).await
 }
 
+/// Refuse an `ImportTable` whose `TableCreationParameters.TableName` has a
+/// length outside the deployment's bounds, before the request is authorized.
+/// The length counts UTF-16 code units (measured 2026-12-08 with 128 U+1F600).
+/// DynamoDB answers a name of 0, 2 or 256 characters with its length sentence
+/// to a caller with no ImportTable permission too, and an `arn:` name inside
+/// the bounds with the authorization (measured 2026-12-04). A missing or
+/// non-string name is left to the handler.
+///
+/// # Errors
+///
+/// `ValidationException` with the service's text.
+pub fn check_import_table_name(
+    body: &Value,
+    limits: &extenddb_core::limits::LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    match body
+        .get("TableCreationParameters")
+        .and_then(|p| p.get("TableName"))
+        .and_then(Value::as_str)
+    {
+        Some(name) => crate::backup_requests::check_table_name_length(
+            name,
+            (limits.min_table_name_length, limits.max_table_name_length),
+        ),
+        None => Ok(()),
+    }
+}
+
 /// Handle an `ExportTableToPointInTime` request.
 ///
-/// Reads all items from the table and writes them to a local file.
+/// Reads all items from the table and writes them to a local file. It answers
+/// `COMPLETED` once the file is complete and synced to disk, and an export
+/// that fails leaves no file at its `FilePath`, apart from a file the server
+/// could not remove and the other cases the `export_file` module lists.
 ///
 /// # Errors
 ///

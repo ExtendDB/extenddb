@@ -46,11 +46,24 @@ pub struct ServeArgs {
     /// always writes one.
     #[arg(long)]
     write_pid_file: bool,
+
+    /// Apply the catalog's pending migrations before serving, for this run
+    /// only, as `[server] catalog_upgrade = "apply"` does.
+    ///
+    /// The server takes the migration lock, waiting up to
+    /// `catalog_upgrade_lock_timeout` seconds (60 by default) for another
+    /// migration or a running server, and exits 6 if it is not free in time.
+    /// A catalog that needs a person, or that this binary cannot use, is
+    /// refused as without the flag.
+    #[arg(long)]
+    migrate: bool,
 }
 
-/// Bind the listening socket, daemonize, then start the tokio runtime.
-/// Binding before forking ensures port conflicts are reported to stderr
-/// before the parent process exits (D-4).
+/// Check the catalog, bind the listening socket, daemonize, then start the
+/// tokio runtime. The catalog check comes first, so the port accepts no
+/// connection while the catalog migrates; binding before forking ensures
+/// port conflicts are reported to stderr before the parent process exits
+/// (D-4).
 pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // Load config early so bind address is known before fork. A dev-mode
     // build serves with built-in defaults when no config file exists
@@ -102,11 +115,31 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         );
     }
 
+    crate::serve_catalog::lock_timeout(&app_config.server)?;
+    // `serve` checks this too, but after the catalog check, which under
+    // `apply` migrates the catalog. Refused here as well, so a server that
+    // cannot start migrates nothing.
+    extenddb_server::check_request_timeout_secs(app_config.server.request_timeout_secs)
+        .map_err(anyhow::Error::msg)?;
+
     // Fail fast, before binding the port, when no backend is installed.
     let backend = &app_config.storage.backend;
     extenddb_storage::backend_name()
         .ok_or_else(|| anyhow::anyhow!("no storage backend installed"))?;
     let catalog_version = extenddb_storage::migrations::binary_catalog_label();
+
+    // Daemon mode (double fork, PID file, syslog) is POSIX-only. On Windows
+    // the server must be run with `--foreground` under an external
+    // supervisor (a terminal, a service wrapper, or the npm launcher, which
+    // always passes `--foreground`). Refused before the catalog is read, so
+    // a server that cannot start migrates nothing.
+    #[cfg(not(unix))]
+    if !args.foreground {
+        anyhow::bail!(
+            "daemon mode is not supported on this platform; \
+             run `extenddb serve --foreground`"
+        );
+    }
 
     let port = args.port.unwrap_or(app_config.server.port);
 
@@ -141,12 +174,38 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
 
     let bind_addr = format!("{}:{}", app_config.server.bind_addr, port);
 
+    // The catalog's status, and under `apply` its migrations: before the
+    // port is bound, so the port accepts no connection while the catalog
+    // migrates, and before the fork, so that in daemon mode a refusal's exit
+    // code and message reach the invoking shell. The server checks the
+    // catalog again when it registers.
+    //
+    // On PostgreSQL the check opens the data connection string row of a
+    // catalog with a key ring with the KEK, as `migrate` does. The locked key
+    // store is not set up here, because `serve` sets it up after the fork.
+    let key_source = crate::util::status_key_source(&app_config, false)?;
+    let code = crate::serve_catalog::check_catalog(&crate::serve_catalog::ServeStart {
+        server: &app_config.server,
+        location: app_config.storage.connection_config(),
+        migrate: args.migrate,
+        release: build.version,
+        config_file: config_exists.then_some(args.config.as_str()),
+        daemonizes: !args.foreground,
+        key_source,
+    })?;
+    if code != extenddb_storage::migrations::exit::OK {
+        std::process::exit(i32::from(code));
+    }
+
     // Bind in sync context — errors go to stderr before daemonizing.
     let std_listener = TcpListener::bind(&bind_addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind {bind_addr}: {e}"))?;
     std_listener
         .set_nonblocking(true)
         .map_err(|e| anyhow::anyhow!("Failed to set listener non-blocking: {e}"))?;
+    // With port 0 the system picks the port: the banner, the PID file and the
+    // start check name the bound one.
+    let bound = std_listener.local_addr()?;
 
     // D-2: Print startup banner before daemonizing so the user gets
     // confirmation the server is starting. P57 Bug 4 fix: say "starting" not
@@ -167,7 +226,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     let wordmark = render_wordmark(banner_colors_enabled(args.foreground));
     let banner_line1 = format!(
         "extenddb {} (catalog {}) starting on {}",
-        build.version, catalog_version, bind_addr,
+        build.version, catalog_version, bound,
     );
     let banner_line2 = format!(
         "  storage: {} ({})",
@@ -211,7 +270,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     } else {
         std::fs::create_dir_all(&run_dir)
             .map_err(|e| anyhow::anyhow!("Failed to create run directory {run_dir}: {e}"))?;
-        Some(pid_file_path(&run_dir, port))
+        Some(pid_file_path(&run_dir, bound.port()))
     };
 
     // P57 Bug 7 fix: Use execute() instead of start() so the parent can
@@ -222,16 +281,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // can be supervised by Docker, Kubernetes, systemd Type=simple, etc.
     // Graceful shutdown on SIGINT/SIGTERM still works.
     if !args.foreground {
-        // Daemon mode (double fork, PID file, syslog) is POSIX-only. On
-        // Windows the server must be run with `--foreground` under an
-        // external supervisor (a terminal, a service wrapper, or the npm
-        // launcher, which always passes `--foreground`).
-        #[cfg(not(unix))]
-        anyhow::bail!(
-            "daemon mode is not supported on this platform; \
-             run `extenddb serve --foreground`"
-        );
-
+        // Daemon mode is POSIX-only; other platforms were refused above.
         #[cfg(unix)]
         {
             let pid_file = pid_file
@@ -243,14 +293,36 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
             // before daemonizing so startup verification reads the new daemon's
             // PID rather than a dead one from a previous run.
             let _ = std::fs::remove_file(pid_file);
-            let daemon = Daemonize::new().pid_file(pid_file);
+            // daemonize moves the daemon to / unless told otherwise. Keep the
+            // directory `serve` was started in, so relative paths in the
+            // config and in requests resolve as they do with --foreground.
+            // When this process cannot enter that directory, the daemon runs
+            // in / as before, and serve says so.
+            let workdir = match std::env::set_current_dir(".") {
+                Ok(()) => ".",
+                Err(e) => {
+                    eprintln!(
+                        "WARNING: serve cannot enter the directory it was started in ({e}), so \
+                         the daemon runs in / and resolves relative paths against /. Start serve \
+                         from a directory this user can enter, or make the paths absolute."
+                    );
+                    "/"
+                }
+            };
+            let daemon = Daemonize::new()
+                .pid_file(pid_file)
+                .working_directory(workdir);
             match daemon.execute() {
                 daemonize::Outcome::Parent(Ok(_)) => {
                     // Parent process: wait for the PID file to appear (written by
-                    // the grandchild after the double-fork), then verify the daemon
-                    // is still alive. This catches crashes during early startup
-                    // (bad config, missing tables, TLS cert errors).
-                    return verify_daemon_started(pid_file, &bind_addr);
+                    // the grandchild after the double-fork), then for the daemon
+                    // to answer /health. This catches a daemon that exits during
+                    // startup (bad config, missing tables, TLS cert errors). The
+                    // daemon has its own copy of the socket. Without this one, a
+                    // probe after the daemon exits is refused at once and does
+                    // not wait for an answer in the socket's queue.
+                    drop(std_listener);
+                    return verify_daemon_started(pid_file, bound);
                 }
                 daemonize::Outcome::Parent(Err(e)) => {
                     return Err(anyhow::anyhow!("Failed to daemonize: {e}"));
@@ -649,6 +721,16 @@ mod tests {
     #[test]
     fn foreground_flag_is_recognized() {
         let args = parse(&["extenddb-serve", "--foreground"]);
+        assert!(args.foreground);
+    }
+
+    /// `--migrate` applies the catalog's pending migrations for this run;
+    /// without it the server follows `[server] catalog_upgrade`.
+    #[test]
+    fn migrate_flag_is_recognized_and_off_by_default() {
+        assert!(!parse(&["extenddb-serve"]).migrate);
+        let args = parse(&["extenddb-serve", "--migrate", "--foreground"]);
+        assert!(args.migrate);
         assert!(args.foreground);
     }
 

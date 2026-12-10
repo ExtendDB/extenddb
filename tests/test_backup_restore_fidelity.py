@@ -1078,15 +1078,13 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
 ):
     """A client that sends RestoreTableFromBackup and closes its connection
     before any response (read timeout 1 ms, no retries) leaves no half-made
-    state: either the restore runs and the target reaches ACTIVE with every
-    item, or the request was cancelled before it was registered and the name
-    and the backup are free (a new restore into the name is accepted).
+    state: the restore runs to its end, and the target appears within 30 s
+    and reaches ACTIVE with every item (measured on DynamoDB, 2 of 2 runs).
 
-    The server runs the restore in a task of its own once the request is
-    authenticated and authorized; a disconnect before that cancels the
-    request with nothing created. Before the copy was detached, PostgreSQL
-    lost a restore whose client went away mid-copy and SQLite left its
-    target CREATING until restart.
+    The server runs each request to its end on a task of its own, so a
+    disconnect after the request was sent does not cancel it. Before the
+    copy was detached, PostgreSQL lost a restore whose client went away
+    mid-copy and SQLite left its target CREATING until restart.
     """
     gone = _new_client(
         read_timeout=0.001,
@@ -1106,12 +1104,9 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
                 "the response arrived within 1 ms, so the client never disconnected "
                 "and this test checked nothing"
             )
-        registered = _table_appears(dynamodb_client, target, timeout=30)
-        if not registered:
-            resp = dynamodb_client.restore_table_from_backup(
-                TargetTableName=target, BackupArn=large_backup["backup_arn"]
-            )
-            assert resp["TableDescription"]["TableStatus"] == "CREATING"
+        assert _table_appears(dynamodb_client, target, timeout=30), (
+            f"the restore into {target} did not appear within 30 s of the disconnect"
+        )
         _wait_for_restore(
             dynamodb_client,
             target,
@@ -1120,10 +1115,6 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
             large_backup["created_at"],
         )
         assert _count(dynamodb_client, target) == LARGE_ITEMS
-        print(
-            "disconnected restore: "
-            + ("registered and finished" if registered else "cancelled before registration")
-        )
     finally:
         _cleanup(dynamodb_client, None, target)
 
@@ -2147,19 +2138,25 @@ def test_update_table_on_a_restored_table_reports_no_restore_summary(dynamodb_cl
 def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput(
     dynamodb_client,
 ):
-    """ExtendDB's CreateTable accepts a PROVISIONED table whose GSI has no
-    ProvisionedThroughput, and UpdateTable to PROVISIONED leaves an on-demand
-    table's GSI without one. A backup of either restores with no overrides,
-    and the GSI takes the table's throughput.
+    """ExtendDB's UpdateTable to PROVISIONED leaves an on-demand table's GSI
+    without its own throughput: DescribeTable reports 0/0. A backup written
+    to a filesystem store records 0/0; an in-catalog backup records none on
+    SQLite, PostgreSQL and MongoDB and 0/0 on Cassandra. A backup
+    of it restores with no overrides, and the GSI takes the table's
+    throughput.
 
-    ExtendDB only: the service refuses the CreateTable and the UpdateTable,
-    so it cannot produce such a backup. Before, the restore was refused with
-    "ProvisionedThroughput must be specified for index".
+    ExtendDB only: the service refuses the UpdateTable, so it cannot produce
+    such a backup. Before, the restore was refused with "ProvisionedThroughput
+    must be specified for index". CreateTable now refuses a PROVISIONED GSI
+    without throughput, as the service does, so this test makes the table
+    only through the billing switch. A table that 1.1.0's CreateTable made
+    that way records the same GSI throughput as a switched table in each
+    backup format (measured 2026-12-09), so this covers its backups too.
     """
     client = dynamodb_client
     base = f"restore-gsitp-{uuid.uuid4().hex[:10]}"
-    created, switched = f"{base}-c", f"{base}-s"
-    restored = {created: f"{created}-r", switched: f"{switched}-r"}
+    switched = f"{base}-s"
+    restored = {switched: f"{switched}-r"}
     attrs = [
         {"AttributeName": "pk", "AttributeType": "S"},
         {"AttributeName": "gpk", "AttributeType": "S"},
@@ -2168,21 +2165,12 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
     arns: list = []
     try:
         client.create_table(
-            TableName=created,
-            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
-            AttributeDefinitions=attrs,
-            BillingMode="PROVISIONED",
-            ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 6},
-            GlobalSecondaryIndexes=[gsi],
-        )
-        client.create_table(
             TableName=switched,
             KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
             AttributeDefinitions=attrs,
             BillingMode="PAY_PER_REQUEST",
             GlobalSecondaryIndexes=[gsi],
         )
-        wait_for_active(client, created)
         wait_for_active(client, switched)
         client.update_table(
             TableName=switched,
@@ -2190,12 +2178,12 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
             ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 6},
         )
         wait_for_active(client, switched)
-        for name in (created, switched):
+        for name in (switched,):
             client.put_item(TableName=name, Item={"pk": {"S": "a"}, "gpk": {"S": "g"}})
             arn = _create_backup(client, name)
             arns.append(arn)
             client.restore_table_from_backup(TargetTableName=restored[name], BackupArn=arn)
-        for name in (created, switched):
+        for name in (switched,):
             wait_for_active(client, restored[name], timeout=RESTORE_TIMEOUT_S)
             table = client.describe_table(TableName=restored[name])["Table"]
             assert table["ProvisionedThroughput"]["ReadCapacityUnits"] == 5
@@ -2209,7 +2197,7 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
             for arn in arns:
                 _cleanup(client, arn)
         finally:
-            _cleanup(client, None, restored[created], restored[switched], created, switched)
+            _cleanup(client, None, restored[switched], switched)
 
 
 # ---------------------------------------------------------------------------
@@ -2239,7 +2227,9 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
     the order of the two clauses when both fail was not captured, so it is
     asserted exactly on ExtendDB and as membership on the service). The
     restore names a backup that does not exist: the service checks the
-    IndexName before it reads the backup. Sent
+    IndexName before it reads the backup. Its TargetTableName gets the
+    restore's own length text, counted in UTF-16 code units, before the
+    member constraints (measured on 20 Nov 2026). Sent
     signed by hand: botocore refuses a too-short name
     before sending (its validator checks the minimum, not the pattern or
     the maximum). Before the check, a 200 KB name was a 500 on Cassandra and a
@@ -2253,6 +2243,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
     short = "Member must have length greater than or equal to 3"
     long_ = "Member must have length less than or equal to 255"
     pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    length = "TableName must be at least 3 characters long and at most 255 characters long"
     try:
         _simple_source(client, source)
         cases = [
@@ -2314,12 +2305,51 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
                               {"TargetTableName": f"{source}-r", "BackupArn": missing,
                                field: [entry]},
                               expected))
+            # A bad TargetTableName is answered before the override's name.
+            cases.append(("RestoreTableFromBackup",
+                          {"TargetTableName": "ab", "BackupArn": missing,
+                           field: [dict(entry, IndexName="g i")]},
+                          length))
+        e = "\U0001F600"
+        for name, expected in (
+            ("ab", length), ("", length), ("a*", length), ("x" * 256, length),
+            (e, length), ("\u00e9\u00e9", length), (e * 128, length),
+            (emoji, "2 validation errors detected: "
+             + constraint.format(v=emoji, path="targetTableName", c=short) + "; "
+             + constraint.format(v=emoji, path="targetTableName", c=pattern)),
+            ("a b", "1 validation error detected: "
+             + constraint.format(v="a b", path="targetTableName", c=pattern)),
+            (e * 64, "1 validation error detected: "
+             + constraint.format(v=e * 64, path="targetTableName", c=pattern)),
+        ):
+            cases.append(("RestoreTableFromBackup",
+                          {"TargetTableName": name, "BackupArn": missing}, expected))
+        # An absent or null TargetTableName is a missing member. Another JSON type is a
+        # SerializationException (measured 20 Nov 2026), and only its type is checked (#1012).
+        for body in ({"BackupArn": missing}, {"BackupArn": missing, "TargetTableName": None}):
+            cases.append(("RestoreTableFromBackup", body,
+                          "The parameter 'TableName' is required but was not present in the request"))
+        serialization = "SerializationException"
+        foreign = missing.replace(missing.split(":")[4], "111122223333", 1)
+        for target in (5, 5.5, True, False, {}, {"S": "a"}, [], ["a"]):
+            cases.append(("RestoreTableFromBackup",
+                          {"BackupArn": missing, "TargetTableName": target}, serialization))
+        for body in (
+            {"TargetTableName": 5},
+            {"BackupArn": "x", "TargetTableName": 5},
+            {"BackupArn": foreign, "TargetTableName": 5},
+            {"BackupArn": missing, "TargetTableName": 5, "BillingModeOverride": "X"},
+        ):
+            cases.append(("RestoreTableFromBackup", body, serialization))
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
+            if expected == serialization:
+                assert code == serialization, (operation, body, resp.text)
+                continue
             assert code == "ValidationException", (operation, body, resp.text)
-            if _is_real_dynamodb():
+            if _is_real_dynamodb() and " detected: " in expected:
                 # The clauses, their count, and the member path; the order of
                 # the two clauses on the service was not captured.
                 head, _, clauses = expected.partition(": ")
