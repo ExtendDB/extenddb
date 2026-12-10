@@ -517,6 +517,58 @@ mod tests {
         );
     }
 
+    /// A created index whose key attribute is not in AttributeDefinitions is
+    /// refused with the sentence the service picks by the member's shape
+    /// (measured 2026-10-25 and 2026-11-25): absent names the index, fewer
+    /// definitions than the index has keys has its own sentence, and
+    /// otherwise the sentence lists every key of the index and every
+    /// definition.
+    #[test]
+    fn a_created_gsi_on_an_undefined_key_attribute_is_refused_by_member_shape() {
+        const FEWER: &str = "Invalid KeySchema: Some index key attribute have no definition";
+        const LISTED: &str = "One or more parameter values were invalid: Some index key \
+                              attributes are not defined in AttributeDefinitions. Keys: [r, g], \
+                              AttributeDefinitions: [r, pk]";
+        const ABSENT: &str = "One or more parameter values were invalid: AttributeDefinitions \
+                              is not specified for index: gix";
+        let input = |keys: [&str; 2], defs: Option<&str>| -> UpdateTableInput {
+            let mut v = serde_json::json!({
+                "TableName": "t",
+                "GlobalSecondaryIndexUpdates": [{ "Create": {
+                    "IndexName": "gix",
+                    "KeySchema": [
+                        { "AttributeName": keys[0], "KeyType": "HASH" },
+                        { "AttributeName": keys[1], "KeyType": "RANGE" },
+                    ],
+                    "Projection": { "ProjectionType": "ALL" },
+                }}],
+            });
+            if let Some(d) = defs {
+                v["AttributeDefinitions"] = d
+                    .split_whitespace()
+                    .map(|n| serde_json::json!({ "AttributeName": n, "AttributeType": "S" }))
+                    .collect();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        // Definitions as space-separated names; `None` leaves the member out.
+        let cases = [
+            (["g", "r"], None, ABSENT),
+            (["g", "r"], Some(""), FEWER),
+            (["g", "r"], Some("g"), FEWER),
+            (["g", "r"], Some("other"), FEWER),
+            (["r", "g"], Some("r pk"), LISTED),
+        ];
+        for (keys, defs, expected) in cases {
+            assert_eq!(
+                message(validate_gsi_updates(&input(keys, defs))),
+                expected,
+                "keys {keys:?}, definitions {defs:?}"
+            );
+        }
+        validate_gsi_updates(&input(["g", "r"], Some("g r"))).unwrap();
+    }
+
     #[test]
     fn an_index_name_is_refused_at_its_member_path() {
         // One clause per failed constraint, the length first. DynamoDB's

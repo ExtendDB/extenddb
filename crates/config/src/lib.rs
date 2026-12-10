@@ -10,6 +10,7 @@
 //! the CLI/app layer can depend on it without pulling in a backend or forming
 //! a dependency cycle.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use extenddb_core::limits::LimitsConfig;
@@ -89,7 +90,9 @@ pub struct ServerConfig {
     /// Seconds a connection may take to deliver its request headers, and
     /// seconds a request body may go without delivering data, before the
     /// server closes the connection. Bounds how long a stalled or malicious
-    /// client can hold a connection open. Default 30.
+    /// client can hold a connection open. The same value bounds how long a
+    /// request waits for one of the server's request slots before it is
+    /// answered `ServiceUnavailable` without running. Default 30.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
     /// What `serve` does with a catalog that is behind this binary: refuse
@@ -475,12 +478,13 @@ pub fn serves_tls(tls: &TlsConfig) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error if the config file exists but is malformed, or if
-/// environment variable values cannot be deserialized.
+/// Returns an error if the config file exists but is malformed, if the name
+/// or value of an `EXTENDDB__` variable is not UTF-8, or if environment
+/// variable values cannot be deserialized.
 pub fn load(config_path: &str) -> anyhow::Result<AppConfig> {
     let config = config::Config::builder()
         .add_source(config::File::with_name(config_path).required(false))
-        .add_source(environment(None))
+        .add_source(ProcessEnvironment)
         .build()
         .map_err(file_error)?;
     validated(config.try_deserialize()?)
@@ -604,14 +608,66 @@ fn ron_error_text(cause: &str) -> Option<String> {
     }
 }
 
-/// The `EXTENDDB__*` variables as a configuration source, `__` between
-/// section names (`EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` sets
-/// `auth.encryption.key_file`). `vars` replaces the process environment in
-/// tests.
-fn environment(vars: Option<config::Map<String, String>>) -> config::Environment {
-    config::Environment::with_prefix("EXTENDDB")
-        .separator("__")
-        .source(vars)
+/// The prefix and separator of setting variables: `EXTENDDB__SERVER__PORT` sets `server.port`.
+const ENV_PREFIX: &str = "EXTENDDB";
+const ENV_SEPARATOR: &str = "__";
+
+/// The `EXTENDDB__*` variables of `vars` as a configuration source.
+fn environment(vars: config::Map<String, String>) -> config::Environment {
+    config::Environment::with_prefix(ENV_PREFIX)
+        .separator(ENV_SEPARATOR)
+        .source(Some(vars))
+}
+
+/// The process environment as a configuration source. The config crate's own
+/// read of the environment panics on a name or value that is not UTF-8. This
+/// source reads it with [`collect_vars`] when the config is built, where the
+/// crate reads it, so a malformed config file is reported before a variable.
+#[derive(Debug)]
+struct ProcessEnvironment;
+
+impl config::Source for ProcessEnvironment {
+    fn clone_into_box(&self) -> Box<dyn config::Source + Send + Sync> {
+        Box::new(Self)
+    }
+
+    fn collect(&self) -> Result<config::Map<String, config::Value>, config::ConfigError> {
+        collect_vars(std::env::vars_os())
+    }
+}
+
+/// The configuration values of `vars`, an environment in its order. A
+/// variable whose name does not start with `EXTENDDB__` in any letter case, as
+/// the config crate compares it, is skipped, whatever bytes it holds. An
+/// `EXTENDDB__` variable whose name or value is not UTF-8 is an error that
+/// names it. When two variables set one setting, the later one wins.
+fn collect_vars(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<config::Map<String, config::Value>, config::ConfigError> {
+    let prefix = [ENV_PREFIX, ENV_SEPARATOR].concat();
+    let mut settings = config::Map::new();
+    for (name, value) in vars {
+        if !name
+            .as_encoded_bytes()
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
+            continue;
+        }
+        // The `Debug` form quotes the name and escapes its bytes that are not
+        // UTF-8 and its control characters.
+        #[allow(clippy::unnecessary_debug_formatting)]
+        let (Some(text), Some(value)) = (name.to_str(), value.to_str()) else {
+            return Err(config::ConfigError::Message(format!(
+                "environment variable {name:?} is not valid UTF-8; every {prefix} variable is a \
+                 setting, and a setting must be UTF-8 text. Unset it, or give it a UTF-8 name \
+                 and value."
+            )));
+        };
+        let var = config::Map::from([(text.to_owned(), value.to_owned())]);
+        settings.extend(config::Source::collect(&environment(var))?);
+    }
+    Ok(settings)
 }
 
 /// The cross-field checks a deserialized config still has to pass, and the
@@ -639,8 +695,9 @@ fn validated(mut config: AppConfig) -> anyhow::Result<AppConfig> {
 ///
 /// # Errors
 ///
-/// Returns an error if no backend is installed, or if environment variable
-/// values cannot be deserialized.
+/// Returns an error if no backend is installed, if the name or value of an
+/// `EXTENDDB__` variable is not UTF-8, or if environment variable values
+/// cannot be deserialized.
 pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
     let backend = extenddb_storage::backend_name()
         .ok_or_else(|| anyhow::anyhow!("no storage backend installed"))?;
@@ -650,7 +707,7 @@ pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
             &storage_section,
             config::FileFormat::Toml,
         ))
-        .add_source(environment(None))
+        .add_source(ProcessEnvironment)
         .build()?;
     validated(config.try_deserialize()?)
 }
@@ -658,10 +715,12 @@ pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
 /// Redact password from a connection string for safe logging (REQ-LOG-002).
 ///
 /// Uses the backend-specific operations engine to handle different connection
-/// string formats (`PostgreSQL`).
+/// string formats (`PostgreSQL`). With no engine registered nothing tells
+/// which part is secret, so the string is not shown.
 #[must_use]
 pub fn redact_password(conn: &str) -> String {
-    extenddb_storage::operations::redact_connection_string(conn).unwrap_or_else(|_| conn.to_owned())
+    extenddb_storage::operations::redact_connection_string(conn)
+        .unwrap_or_else(|_| "***".to_owned())
 }
 
 /// Return the current OS username, falling back to given default username: e.g. `"postgres"`.
@@ -714,3 +773,7 @@ mod sample_toml_support;
 mod sample_toml_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "redact_password_tests.rs"]
+mod redact_password_tests;

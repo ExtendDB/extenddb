@@ -93,7 +93,11 @@ pub(crate) fn refuse_empty_key_schema(create: &CreateGsiAction) -> Result<(), Dy
 
 /// Refuse a `Create` whose key schema is longer than
 /// [`MAX_INDEX_KEY_SCHEMA_ELEMENTS`] when the request carries definitions, or
-/// keyed on an attribute the request does not define.
+/// keyed on an attribute the request does not define. The undefined key
+/// sentence depends on the shape of `AttributeDefinitions` (measured
+/// 2026-10-25 and 2026-11-25): absent names the index; fewer definitions than
+/// the index has keys has its own sentence; otherwise the sentence lists every
+/// key of the index and every definition.
 ///
 /// # Errors
 ///
@@ -102,7 +106,14 @@ pub(crate) fn validate_create_key_schema(
     create: &CreateGsiAction,
     defined: &mut DefinedNames<'_>,
 ) -> Result<(), DynamoDbError> {
-    if defined.definitions.is_some() && create.key_schema.len() > MAX_INDEX_KEY_SCHEMA_ELEMENTS {
+    let Some(definitions) = defined.definitions else {
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: AttributeDefinitions is not specified \
+             for index: {}",
+            create.index_name
+        )));
+    };
+    if create.key_schema.len() > MAX_INDEX_KEY_SCHEMA_ELEMENTS {
         return Err(DynamoDbError::ValidationException(format!(
             "1 validation error detected: Value '{}' at 'keySchema' failed to satisfy \
              constraint: Member must have length less than or equal to \
@@ -110,21 +121,29 @@ pub(crate) fn validate_create_key_schema(
             extenddb_core::validation::format_key_schema_value(&create.key_schema)
         )));
     }
+    if definitions.len() < create.key_schema.len() {
+        return Err(DynamoDbError::ValidationException(
+            "Invalid KeySchema: Some index key attribute have no definition".to_owned(),
+        ));
+    }
     let names = defined.names();
-    let Some(undefined) = create
+    if create
         .key_schema
         .iter()
-        .find(|ks| !names.contains(ks.attribute_name.as_str()))
-    else {
+        .all(|ks| names.contains(ks.attribute_name.as_str()))
+    {
         return Ok(());
-    };
+    }
     Err(DynamoDbError::ValidationException(format!(
         "One or more parameter values were invalid: Some index key attributes are not \
          defined in AttributeDefinitions. Keys: [{}], AttributeDefinitions: [{}]",
-        undefined.attribute_name,
-        defined
-            .definitions
-            .unwrap_or_default()
+        create
+            .key_schema
+            .iter()
+            .map(|ks| ks.attribute_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        definitions
             .iter()
             .map(|ad| ad.attribute_name.as_str())
             .collect::<Vec<_>>()

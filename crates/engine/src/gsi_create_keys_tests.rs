@@ -91,15 +91,15 @@ fn a_key_schema_over_eight_elements_is_refused_when_definitions_are_present() {
     validate_gsi_updates(&r).expect("8 defined elements pass");
 }
 
-/// Without `AttributeDefinitions` the length is not checked: the answer is the
-/// one this request got before the length rule existed.
+/// Without `AttributeDefinitions` the length is not checked: the answer names
+/// the index whose key attributes have no definitions.
 #[test]
 fn without_definitions_the_length_is_not_checked() {
     let r = request(json!([create("gix", keys(names("a", 0..9)))]), None);
     assert_eq!(
         message(validate_gsi_updates(&r)),
-        "One or more parameter values were invalid: Some index key attributes are not \
-         defined in AttributeDefinitions. Keys: [a0000000], AttributeDefinitions: []"
+        "One or more parameter values were invalid: AttributeDefinitions is not specified \
+         for index: gix"
     );
 }
 
@@ -224,8 +224,8 @@ fn an_empty_key_schema_is_refused() {
     );
 }
 
-/// The sentence names the first undefined key and lists every definition in
-/// request order, comma and space separated.
+/// The sentence lists every key of the index and every definition in request
+/// order, comma and space separated.
 #[test]
 fn an_undefined_key_lists_the_definitions_in_request_order() {
     let r = request(
@@ -242,7 +242,8 @@ fn an_undefined_key_lists_the_definitions_in_request_order() {
     assert_eq!(
         message(validate_gsi_updates(&r)),
         "One or more parameter values were invalid: Some index key attributes are not \
-         defined in AttributeDefinitions. Keys: [zz], AttributeDefinitions: [b, a0000001, c]"
+         defined in AttributeDefinitions. Keys: [a0000001, zz], AttributeDefinitions: [b, \
+         a0000001, c]"
     );
 }
 
