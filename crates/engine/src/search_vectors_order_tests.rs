@@ -359,7 +359,11 @@ async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
                 || m.contains("Value 'total' at 'returnConsumedCapacity'"))
     };
     let rows: Vec<(&str, Value, &str)> = vec![
-        ("TopK 101", json!({"TopK": 101}), "Provided TopK value '101'"),
+        (
+            "TopK 101",
+            json!({"TopK": 101}),
+            "Provided TopK value '101'",
+        ),
         (
             "an N that is not a number",
             json!({"SearchVector": [{"N": "abc"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]}),
@@ -415,7 +419,10 @@ async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
                 members.extend(other_fault.as_object().unwrap().clone());
                 members.insert("ReturnConsumedCapacity".into(), json!(value));
                 let refused = answer(&ctx, Value::Object(members)).await;
-                assert!(enum_error(&refused), "{label} {value} first={first}: {refused:?}");
+                assert!(
+                    enum_error(&refused),
+                    "{label} {value} first={first}: {refused:?}"
+                );
             }
         }
     }

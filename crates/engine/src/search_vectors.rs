@@ -512,7 +512,10 @@ mod tests {
             AttributeValue::N("0.1".to_owned()),
             AttributeValue::N("-2".to_owned()),
         ];
-        assert_eq!(parse_search_vector_elements(&v).unwrap(), vec![0.1f32, -2.0]);
+        assert_eq!(
+            parse_search_vector_elements(&v).unwrap(),
+            vec![0.1f32, -2.0]
+        );
     }
 
     #[test]
