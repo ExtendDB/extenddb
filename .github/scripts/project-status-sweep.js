@@ -68,6 +68,9 @@ const CONFLICTING_WORKFLOWS = [
 const LINKED_LIMIT = 5; // more are fetched one issue at a time
 const MIN_RATE_REMAINING = 500;
 const RETRIES = 2;
+const PAGE_SIZE = 50;
+// Page sizes tried, in order, when GitHub answers a page with an INTERNAL error.
+const PAGE_SIZES = [PAGE_SIZE, 10, 1];
 
 const rank = (status) => MANAGED.indexOf(status);
 const latest = (...times) => times.filter(Boolean).sort().at(-1);
@@ -108,16 +111,20 @@ const LINKED_FIELDS = (limit) => `
     nodes { id }
   }`;
 
-const QUERY = `
-query($org: String!, $num: Int!, $after: String) {
-  rateLimit { cost remaining }
-  organization(login: $org) {
-    projectV2(number: $num) {
+const PROJECT_HEAD = `
       id
       field(name: "${STATUS_FIELD}") {
         ... on ProjectV2SingleSelectField { id options { id name } }
-      }
-      items(first: 50, after: $after) {
+      }`;
+
+// One page of board items. A page GitHub cannot execute is read again in
+// smaller pieces (see readPage), so the size is a parameter.
+const pageQuery = (size) => `
+query($org: String!, $num: Int!, $after: String) {
+  rateLimit { cost remaining }
+  organization(login: $org) {
+    projectV2(number: $num) {${PROJECT_HEAD}
+      items(first: ${size}, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id
@@ -153,6 +160,19 @@ query($org: String!, $num: Int!, $after: String) {
 ${PR_FRAGMENT}
 ${MOVES('pr')}
 ${MOVES('issue')}`;
+const QUERY = pageQuery(PAGE_SIZE);
+
+// Only the cursor of the card after $after: steps over a card whose data
+// GitHub cannot return.
+const SKIP_QUERY = `
+query($org: String!, $num: Int!, $after: String) {
+  rateLimit { cost remaining }
+  organization(login: $org) {
+    projectV2(number: $num) {${PROJECT_HEAD}
+      items(first: 1, after: $after) { pageInfo { hasNextPage endCursor } }
+    }
+  }
+}`;
 
 // Full linked-PR lists for an issue whose first page was truncated.
 const LINKED_QUERY = `
@@ -270,17 +290,50 @@ function decide(item) {
 }
 
 /** Run a GraphQL call, retrying a few times with backoff. */
-async function withRetry(fn, sleep) {
+async function withRetry(fn, sleep, retryable = () => true) {
   let lastErr;
   for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
+      if (!retryable(err)) break;
       if (attempt < RETRIES) await sleep(2000 * 2 ** attempt);
     }
   }
   throw lastErr;
+}
+
+/** GitHub could not execute the query ("Something went wrong ..."). */
+const isInternal = (err) => (err.errors ?? []).some((e) => e.type === 'INTERNAL');
+
+/**
+ * Read one page of board items. An INTERNAL error repeats for the same page,
+ * so it is not retried at the same size: the page is read again from the same
+ * cursor in smaller pieces. A single card that still fails is retried, then
+ * stepped over and counted in `unreadable`, so one bad card cannot stop the
+ * sweep.
+ */
+async function readPage(github, after, sleep) {
+  const vars = { org: ORG, num: PROJECT_NUMBER, after };
+  for (const size of PAGE_SIZES) {
+    const last = size === PAGE_SIZES.at(-1);
+    try {
+      const data = await withRetry(
+        () => github.graphql(size === PAGE_SIZE ? QUERY : pageQuery(size), vars),
+        sleep,
+        (err) => last || !isInternal(err),
+      );
+      return { data, unreadable: 0 };
+    } catch (err) {
+      if (!isInternal(err)) throw err;
+      if (!last) continue;
+      const data = await withRetry(() => github.graphql(SKIP_QUERY, vars), sleep);
+      const p = data.organization.projectV2;
+      return { data: { ...data, organization: { projectV2: { ...p, items: { ...p.items, nodes: [] } } } }, unreadable: 1 };
+    }
+  }
+  throw new Error('unreachable');
 }
 
 /** Fill in linked-PR lists that the paged query cut short. */
@@ -354,12 +407,11 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   let heartbeat = null;
   let after = null;
   let cost = 0;
+  let unreadable = 0;
 
   do {
-    const data = await withRetry(
-      () => github.graphql(QUERY, { org: ORG, num: PROJECT_NUMBER, after }),
-      sleep,
-    );
+    const { data, unreadable: n } = await readPage(github, after, sleep);
+    unreadable += n;
     cost += data.rateLimit?.cost ?? 0;
     const p = data.organization.projectV2;
     project ??= p;
@@ -400,6 +452,10 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
     }
   } while (after);
 
+  if (unreadable) {
+    problems.push(`${unreadable} card(s) could not be read (GitHub returned an internal error); left as is.`);
+    skipped['unreadable'] = unreadable;
+  }
   if (skipped.inaccessible) {
     problems.push(
       `${skipped.inaccessible} card(s) are from repos the sweep's GitHub App cannot read; install the App there.`,

@@ -483,3 +483,84 @@ test('stops reading early when the API rate limit runs low', async () => {
   assert.equal(result.outcome, 'degraded');
   assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
 });
+
+// ---- GitHub cannot execute a board page -------------------------------------
+const internalError = () => Object.assign(new Error('Something went wrong while executing your query'), {
+  errors: [{ type: 'INTERNAL', path: ['organization'] }],
+});
+const pageSize = (query) => Number(/items\(first: (\d+)/.exec(query)?.[1]);
+
+// Wraps the fake so that board reads for which `fails(size, after)` is true throw.
+function withBoardFailures(gh, fails, error = internalError) {
+  const inner = gh.graphql;
+  gh.reads = [];
+  gh.graphql = async (query, vars) => {
+    const size = pageSize(query);
+    if (size) {
+      gh.reads.push({ size, after: vars.after, skip: !query.includes('nodes {') });
+      if (fails(size, vars.after, query)) throw error();
+    }
+    return inner(query, vars);
+  };
+  return gh;
+}
+
+test('a page GitHub cannot execute is read again in smaller pages', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+  );
+  const { result } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 10]);
+  assert.equal(result.outcome, 'ok');
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+});
+
+test('one card GitHub cannot return is stepped over, the rest of the board is swept', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({
+      pages: [
+        boardPage([], { hasNextPage: true }), // answer to the cursor-only query
+        boardPage([item(pr({ number: 6 }), 'Todo')]),
+      ],
+    }),
+    (size, after) => after === null && size > 0 && !gh.reads.at(-1).skip,
+  );
+  const { result, core } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 10, 1, 1, 1, 1, 50]);
+  assert.equal(gh.reads.filter((r) => r.skip).length, 1);
+  assert.equal(gh.reads.at(-1).after, 'next');
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #6']);
+  assert.equal(core.failed.length, 0);
+});
+
+test('a single-card failure that was only transient is not skipped', async () => {
+  let single = 0;
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 1 || (single += 1) === 1,
+  );
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'ok');
+  assert.equal(result.skipped.unreadable, undefined);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+});
+
+test('an error that is not INTERNAL is retried at the same size, not split', async () => {
+  let n = 0;
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    () => (n += 1) === 1,
+    () => new Error('502 Bad Gateway'),
+  );
+  const { result } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 50]);
+  assert.equal(result.outcome, 'ok');
+});
+
+test('a board that fails for every size and cursor fails the run instead of passing silently', async () => {
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true);
+  await assert.rejects(run(gh), (err) => err.errors?.[0].type === 'INTERNAL');
+});
