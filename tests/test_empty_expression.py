@@ -81,6 +81,10 @@ ROWS = [
         "TableName": t, "FilterExpression": "",
         "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "a"}]}}}),
      FILTER),
+    ("query-legacy-key-condition-bad-number", lambda t: ("query", {
+        "TableName": t, "FilterExpression": "",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}}),
+     FILTER),
     ("query-empty-key-condition", lambda t: _query(t, KeyConditionExpression=""), FILTER),
     ("query-unused-value", lambda t: _query(t, ExpressionAttributeValues={**V, ":u": {"S": "u"}}),
      FILTER),
@@ -119,6 +123,8 @@ ROWS = [
      COUNTED + CONDITION),
     ("update-key-attribute", lambda t: _update(t, UpdateExpression="SET pk = :v"),
      COUNTED + CONDITION),
+    ("update-overlapping-paths", lambda t: _update(t, UpdateExpression="SET a = :v, a.b = :v"),
+     COUNTED + CONDITION),
     ("update-bad-number", lambda t: _update(t, ExpressionAttributeValues={":v": {"N": "abc"}}),
      COUNTED + BAD_NUMBER),
     ("delete", lambda t: _delete(t), COUNTED + CONDITION),
@@ -134,6 +140,9 @@ ROWS = [
         "ConditionExpression": ""}}), CONDITION),
     ("transact-update-syntax", lambda t: _transact({"Update": {
         "TableName": t, "Key": KEY, "UpdateExpression": "SET", "ConditionExpression": ""}}), CONDITION),
+    ("transact-update-overlapping-paths", lambda t: _transact({"Update": {
+        "TableName": t, "Key": KEY, "UpdateExpression": "SET a = :v, a.b = :v",
+        "ExpressionAttributeValues": V, "ConditionExpression": ""}}), CONDITION),
     ("transact-delete", lambda t: _transact({"Delete": {"TableName": t, "Key": KEY, "ConditionExpression": ""}}),
      CONDITION),
     ("transact-delete-then-syntax", lambda t: _transact(

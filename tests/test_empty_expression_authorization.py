@@ -100,6 +100,11 @@ def test_an_empty_filter_beside_an_invalid_select_is_refused_before_authorizatio
         "ValidationException", FILTER)
     assert _answer(lambda: denied_client.query(**query, Select="BOGUS")) == (
         "ValidationException", SELECT)
+    # A KeyConditions value number is checked ahead of the IAM decision; the
+    # service reports the empty filter ahead of it (measured 2026-12-10).
+    legacy = {"TableName": name, "FilterExpression": "", "KeyConditions": {
+        "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}}
+    assert _answer(lambda: denied_client.query(**legacy)) == ("ValidationException", FILTER)
 
 
 # A Query the request checks pass: the empty filter is answered after the IAM

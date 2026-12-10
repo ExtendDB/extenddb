@@ -328,7 +328,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values)?;
     }
-    validate_condition_value_numbers(body)
+    crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }
 
 /// The expression and non-expression parameter mix check.

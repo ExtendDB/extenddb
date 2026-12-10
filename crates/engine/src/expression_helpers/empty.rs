@@ -84,6 +84,30 @@ pub fn defer_select_to_empty_filter(body: &mut Value) {
     }
 }
 
+/// `checked`, the `Query` check of the `KeyConditions` and `QueryFilter`
+/// value numbers, with its failure replaced by the empty filter's refusal
+/// when the body's `FilterExpression` is empty: the service reports the
+/// empty filter ahead of those numbers (measured 2026-12-10, a `KeyConditions`
+/// value `{"N": "abc"}` beside an empty filter, on a table that exists and on
+/// one that does not). The check runs ahead of the IAM decision, so the
+/// refusal stays a `ValidationException` there.
+///
+/// # Errors
+///
+/// Returns the check's error, or the empty filter's in its place.
+pub fn filter_ahead_of(
+    body: &Value,
+    checked: Result<(), DynamoDbError>,
+) -> Result<(), DynamoDbError> {
+    if checked.is_err() {
+        refuse_empty_expression(
+            body.get("FilterExpression").and_then(Value::as_str),
+            ExpressionKind::Filter,
+        )?;
+    }
+    checked
+}
+
 fn select_waits_for_empty_filter(body: &Value) -> bool {
     body.get("FilterExpression").and_then(Value::as_str) == Some("")
         && body.get("Select").is_some_and(Value::is_string)
