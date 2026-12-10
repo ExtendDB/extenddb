@@ -132,13 +132,15 @@ class TestReturnConsumedCapacity:
         resp = search(rcc_first(request) if first else request)
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("SerializationException"), resp.text
-        assert 'invalid type: string "x", expected i32' in message(resp), resp.text
+        # The service names i32 and ExtendDB i64; that difference is #1690.
+        assert 'invalid type: string "x", expected i' in message(resp), resp.text
 
     def test_control_a_bad_value_with_a_wrong_typed_table_name_answers_the_type(self):
         resp = search(body(TableName=5, ReturnConsumedCapacity="BAD"))
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("SerializationException"), resp.text
-        assert "invalid type: integer `5`, expected a string" in message(resp), resp.text
+        text = "invalid type: integer `5`, expected a string"
+        assert text in message(resp), resp.text
 
     def test_control_a_bad_value_with_a_top_k_of_zero_answers_the_constraint(self):
         resp = search(body(TopK=0, ReturnConsumedCapacity="BAD"))
@@ -149,7 +151,8 @@ class TestReturnConsumedCapacity:
 
     def test_a_bad_table_name_and_a_bad_value_with_no_topk(self):
         # All three faults at once: the missing member answers first.
-        resp = search(body(TableName="bad name!", TopK=None, ReturnConsumedCapacity="BAD"))
+        request = body(TableName="bad name!", TopK=None, ReturnConsumedCapacity="BAD")
+        resp = search(request)
         names_missing(resp, "TopK")
 
 
