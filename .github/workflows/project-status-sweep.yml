@@ -9,10 +9,14 @@ name: Project status sweep
 # GitHub turns off by default for public repos from 2026-12-02).
 #
 # Privacy: this repo is public, so this workflow's logs are public; the board
-# is not. The log gets one line of totals. Every detail goes to a "Board
-# sweep: ..." draft card on the board, rewritten each run (see the script).
+# is not. The log gets one line of totals, plus one line for each board read
+# GitHub fails (read number, the error's field path, GitHub's request id).
+# Every detail goes to a "Board sweep: ..." draft card on the board, rewritten
+# each run (see the script).
 # A run goes red, and GitHub emails whoever last edited this file's schedule,
-# when card updates fail or that card cannot be written. Anything else that
+# when card updates fail or that card cannot be written, or when GitHub keeps
+# failing the board read (then the card keeps its old text unless it was
+# already read; see the header of the script). Anything else that
 # needs attention shows only in the card's title: NEEDS ATTENTION.
 #
 # Setup (repo admin, once):

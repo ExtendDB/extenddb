@@ -35,16 +35,31 @@
  * A "Closes #N" in an outside PR's body cannot move anyone else's card.
  *
  * Privacy: this runs in a public repo, so its Actions log is public while the
- * board is not. The log gets one line of totals only: no issue or PR numbers,
- * no statuses, no draft counts, no board settings. Every detail (each move,
- * each problem, what was skipped) goes to one board-only draft card titled
- * "Board sweep: ...", which only org members can see.
+ * board is not. The log gets one line of totals, plus one line for each board
+ * read GitHub fails (read number, the error's field path, GitHub's request
+ * id): no issue or PR numbers, no statuses, no draft counts, no board
+ * settings. Every detail (each move, each problem, what was skipped) goes to
+ * one board-only draft card titled "Board sweep: ...", which only org members
+ * can see.
  *
- * Health: that card is rewritten on every run with the outcome and time, so a
- * stopped or failing sweep is visible on the board. Dry runs write only that
- * card. A run fails (red, and GitHub emails the workflow's owner) when card
- * updates fail or the card itself cannot be written; other problems are
- * "degraded": the run stays green and the card title says NEEDS ATTENTION.
+ * Health: that card is rewritten on every run that reaches it with the
+ * outcome and time, so a stopped or failing sweep is visible on the board
+ * (see "GitHub read errors" below for the runs that cannot). Dry runs write
+ * only that card. A run fails (red, and GitHub emails the workflow's owner)
+ * when card updates fail or the card itself cannot be written; other
+ * problems are "degraded": the run stays green and the card title says
+ * NEEDS ATTENTION.
+ *
+ * GitHub read errors: an INTERNAL error that names cards is answered from the
+ * error's own data without those cards. Any other one is read again in
+ * smaller pages, down to one card, which is stepped over if it still fails.
+ * The run stops, red and with nothing changed, when more than MAX_UNREADABLE
+ * cards cannot be read, when reading the board passes READ_DEADLINE_MS, or
+ * when another error stops the read. The health card gets the reason only if it
+ * was already read; otherwise it keeps its old text, because a card GitHub
+ * could not return may be the health card, and writing a new one would
+ * duplicate it. The first run on a board with no health card therefore needs
+ * a clean read.
  */
 
 const ORG = 'ExtendDB';
@@ -68,6 +83,16 @@ const CONFLICTING_WORKFLOWS = [
 const LINKED_LIMIT = 5; // more are fetched one issue at a time
 const MIN_RATE_REMAINING = 500;
 const RETRIES = 2;
+const PAGE_SIZE = 50;
+// More unreadable cards than this means GitHub is broadly failing, not one bad card.
+const MAX_UNREADABLE = 5;
+// Time the board read may take, from the first read. The job has 10 minutes; this
+// leaves room for the token steps, the Status writes and the health card.
+const READ_DEADLINE_MS = 5 * 60 * 1000;
+// A stop the script chose, with wording that is safe for the public log.
+class Stop extends Error {}
+// Page sizes tried, in order, when GitHub answers a page with an INTERNAL error.
+const PAGE_SIZES = [PAGE_SIZE, 10, 1];
 
 const rank = (status) => MANAGED.indexOf(status);
 const latest = (...times) => times.filter(Boolean).sort().at(-1);
@@ -108,16 +133,20 @@ const LINKED_FIELDS = (limit) => `
     nodes { id }
   }`;
 
-const QUERY = `
-query($org: String!, $num: Int!, $after: String) {
-  rateLimit { cost remaining }
-  organization(login: $org) {
-    projectV2(number: $num) {
+const PROJECT_HEAD = `
       id
       field(name: "${STATUS_FIELD}") {
         ... on ProjectV2SingleSelectField { id options { id name } }
-      }
-      items(first: 50, after: $after) {
+      }`;
+
+// One page of board items. A page GitHub cannot execute is read again in
+// smaller pieces (see readPage), so the size is a parameter.
+const pageQuery = (size) => `
+query($org: String!, $num: Int!, $after: String) {
+  rateLimit { cost remaining }
+  organization(login: $org) {
+    projectV2(number: $num) {${PROJECT_HEAD}
+      items(first: ${size}, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id
@@ -153,6 +182,19 @@ query($org: String!, $num: Int!, $after: String) {
 ${PR_FRAGMENT}
 ${MOVES('pr')}
 ${MOVES('issue')}`;
+const QUERY = pageQuery(PAGE_SIZE);
+
+// Only the cursor of the card after $after: steps over a card whose data
+// GitHub cannot return.
+const SKIP_QUERY = `
+query($org: String!, $num: Int!, $after: String) {
+  rateLimit { cost remaining }
+  organization(login: $org) {
+    projectV2(number: $num) {${PROJECT_HEAD}
+      items(first: 1, after: $after) { pageInfo { hasNextPage endCursor } }
+    }
+  }
+}`;
 
 // Full linked-PR lists for an issue whose first page was truncated.
 const LINKED_QUERY = `
@@ -270,24 +312,133 @@ function decide(item) {
 }
 
 /** Run a GraphQL call, retrying a few times with backoff. */
-async function withRetry(fn, sleep) {
+async function withRetry(fn, sleep, retryable = () => true) {
   let lastErr;
   for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
+      if (!retryable(err)) break;
       if (attempt < RETRIES) await sleep(2000 * 2 ** attempt);
     }
   }
   throw lastErr;
 }
 
+/** GitHub could not execute the query ("Something went wrong ..."). */
+const isInternal = (err) => (err.errors ?? []).some(
+  (e) => e.type === 'INTERNAL' || /Something went wrong while executing your query/.test(e.message ?? ''),
+);
+
+const ITEMS_PATH = ['organization', 'projectV2', 'items', 'nodes'];
+
+/**
+ * The error carries the page GitHub could build. When every error sits inside
+ * a card (path organization.projectV2.items.nodes.<i>...), return that page
+ * without those cards and count them. A card the error touched is never kept:
+ * its status or hold value may have been nulled by the error, and decide()
+ * would act on that. Any other error shape returns null.
+ */
+function salvagePage(err) {
+  const paths = (err.errors ?? []).map((e) => e.path);
+  const inCard = (path) => Array.isArray(path)
+    && ITEMS_PATH.every((k, i) => path[i] === k)
+    && Number.isInteger(path[ITEMS_PATH.length]);
+  if (paths.length === 0 || !paths.every(inCard)) return null;
+  const p = err.data?.organization?.projectV2;
+  const items = p?.items;
+  if (!p?.id || !Array.isArray(items?.nodes)) return null;
+  const { hasNextPage, endCursor } = items.pageInfo ?? {};
+  // A page that says more follows must say where, or the rest of the board would be dropped silently.
+  if (typeof hasNextPage !== 'boolean' || (hasNextPage && typeof endCursor !== 'string')) return null;
+  const bad = new Set(paths.map((path) => path[ITEMS_PATH.length]).filter((i) => i >= 0 && i < items.nodes.length));
+  const nodes = items.nodes.filter((node, i) => node && !bad.has(i));
+  return {
+    data: { ...err.data, organization: { projectV2: { ...p, items: { ...items, nodes } } } },
+    unreadable: items.nodes.length - nodes.length,
+  };
+}
+
+/**
+ * Stop once the board read passes its deadline. Checked before each read call,
+ * so a single call that hangs is bounded only by GitHub's own request timeout.
+ */
+function checkDeadline(budget) {
+  if (budget.clock() > budget.deadline) {
+    throw new Stop(`Reading the board took longer than ${READ_DEADLINE_MS / 60000} minutes; stopped before the job timeout, nothing was changed.`);
+  }
+}
+
+/**
+ * Read one page of board items. When GitHub answers with an INTERNAL error
+ * inside some cards, the page is taken from the error without them (see
+ * salvagePage). Any other INTERNAL error repeats for the same page, so it is
+ * not retried at the same size: the page is read again from the same cursor
+ * in smaller pieces. A single card that still fails is retried, then stepped
+ * over and counted in `unreadable`, so one bad card cannot stop the sweep.
+ */
+async function readPage(github, after, sleep, log = () => {}, budget = { level: 0, stickyLeft: 0, deadline: Infinity, clock: Date.now }) {
+  const vars = { org: ORG, num: PROJECT_NUMBER, after };
+  // Checked before every call, retries included, so slow failing calls cannot pass the
+  // job timeout. A Stop is never retried.
+  const call = (query) => {
+    checkDeadline(budget);
+    return github.graphql(query, vars);
+  };
+  const notStop = (err) => !(err instanceof Stop);
+  // After a failure the smaller size is kept for the cards the failed read would have
+  // covered, then the full size is tried again. Without that, every card before the bad
+  // one would cost a failing 50-card read first.
+  const consume = (n) => {
+    if (budget.level === 0) return;
+    budget.stickyLeft -= n;
+    if (budget.stickyLeft <= 0) Object.assign(budget, { level: 0, stickyLeft: 0 });
+  };
+  for (let k = budget.level; k < PAGE_SIZES.length; k += 1) {
+    const size = PAGE_SIZES[k];
+    const last = k === PAGE_SIZES.length - 1;
+    try {
+      const data = await withRetry(
+        () => call(size === PAGE_SIZE ? QUERY : pageQuery(size)),
+        sleep,
+        (err) => notStop(err) && (last || !isInternal(err)),
+      );
+      consume(data.organization.projectV2.items.nodes.length);
+      return { data, unreadable: 0 };
+    } catch (err) {
+      if (!isInternal(err)) throw err;
+      // Public log: field names, list positions and GitHub's request id, never card data.
+      const paths = [...new Set((err.errors ?? []).map((e) => (e.path ?? []).join('.')).filter(Boolean))];
+      const requestId = /Please include `([^`]+)`/.exec(err.errors?.[0]?.message ?? '')?.[1];
+      log(`GitHub internal error reading ${size} card(s) at path ${paths.join(' | ') || '(none given)'}${requestId ? `, request id ${requestId}` : ''}`);
+      const salvaged = salvagePage(err);
+      if (salvaged) {
+        consume(salvaged.data.organization.projectV2.items.nodes.length + salvaged.unreadable);
+        return salvaged;
+      }
+      if (!last) {
+        Object.assign(budget, { level: k + 1, stickyLeft: size });
+        continue;
+      }
+      const data = await withRetry(() => call(SKIP_QUERY), sleep, notStop);
+      const p = data.organization.projectV2;
+      Object.assign(budget, { level: 0, stickyLeft: 0 });
+      return { data: { ...data, organization: { projectV2: { ...p, items: { ...p.items, nodes: [] } } } }, unreadable: 1 };
+    }
+  }
+  throw new Error('unreachable');
+}
+
 /** Fill in linked-PR lists that the paged query cut short. */
-async function completeLinked(github, issue, sleep) {
+async function completeLinked(github, issue, sleep, budget = { clock: Date.now, deadline: Infinity }) {
   const truncated = ['linked', 'manual'].some((k) => issue[k] && issue[k].totalCount > issue[k].nodes.length);
   if (!truncated) return;
-  const { node } = await withRetry(() => github.graphql(LINKED_QUERY, { id: issue.id }), sleep);
+  const { node } = await withRetry(
+    () => { checkDeadline(budget); return github.graphql(LINKED_QUERY, { id: issue.id }); },
+    sleep,
+    (err) => !(err instanceof Stop),
+  );
   issue.linked = node.linked;
   issue.manual = node.manual;
   for (const k of ['linked', 'manual']) {
@@ -346,7 +497,7 @@ function cardBody({ outcome, dryRun, moves, problems, skipped, cost, runUrl }) {
  * With dryRun, log the changes without making them.
  * Returns { outcome: 'ok' | 'degraded' | 'failed', problems, changes, skipped, failed }.
  */
-async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date(), sleep = defaultSleep }) {
+async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date(), sleep = defaultSleep, clock = Date.now }) {
   const problems = [];
   const skipped = {};
   const changes = [];
@@ -354,52 +505,80 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   let heartbeat = null;
   let after = null;
   let cost = 0;
+  let unreadable = 0;
+  let reads = 0;
 
-  do {
-    const data = await withRetry(
-      () => github.graphql(QUERY, { org: ORG, num: PROJECT_NUMBER, after }),
-      sleep,
-    );
-    cost += data.rateLimit?.cost ?? 0;
-    const p = data.organization.projectV2;
-    project ??= p;
-
-    for (const item of p.items.nodes) {
-      const c = item.content;
-      if (c?.__typename === 'DraftIssue' && c.title?.startsWith(HEARTBEAT_PREFIX)) {
-        heartbeat ??= c;
-        continue;
+  const budget = { level: 0, stickyLeft: 0, deadline: clock() + READ_DEADLINE_MS, clock };
+  let stopReason = null;
+  try {
+    do {
+      reads += 1;
+      const { data, unreadable: n } = await readPage(github, after, sleep, (m) => core.info(`Read ${reads}: ${m}`), budget);
+      unreadable += n;
+      if (unreadable > MAX_UNREADABLE) {
+        throw new Stop(`GitHub could not return more than ${MAX_UNREADABLE} board cards; stopped instead of skipping them one by one, nothing was changed.`);
       }
-      if (c?.__typename === 'Issue') {
-        try {
-          await completeLinked(github, c, sleep);
-        } catch (err) {
-          problems.push(`issue #${c.number}: could not read all linked PRs (${err.message}); left as is.`);
-          skipped['incomplete data'] = (skipped['incomplete data'] ?? 0) + 1;
+      cost += data.rateLimit?.cost ?? 0;
+      const p = data.organization.projectV2;
+      project ??= p;
+
+      for (const item of p.items.nodes) {
+        const c = item.content;
+        if (c?.__typename === 'DraftIssue' && c.title?.startsWith(HEARTBEAT_PREFIX)) {
+          heartbeat ??= c;
           continue;
         }
+        if (c?.__typename === 'Issue') {
+          try {
+            await completeLinked(github, c, sleep, budget);
+          } catch (err) {
+            if (err instanceof Stop) throw err;
+            problems.push(`issue #${c.number}: could not read all linked PRs (${err.message}); left as is.`);
+            skipped['incomplete data'] = (skipped['incomplete data'] ?? 0) + 1;
+            continue;
+          }
+        }
+        const d = decide(item);
+        if (d.skip) {
+          skipped[d.skip] = (skipped[d.skip] ?? 0) + 1;
+        } else {
+          changes.push({
+            itemId: item.id,
+            label: `${c.__typename === 'PullRequest' ? 'PR' : 'issue'} #${c.number}`,
+            from: item.status?.name ?? '(none)',
+            to: d.target,
+          });
+        }
       }
-      const d = decide(item);
-      if (d.skip) {
-        skipped[d.skip] = (skipped[d.skip] ?? 0) + 1;
-      } else {
-        changes.push({
-          itemId: item.id,
-          label: `${c.__typename === 'PullRequest' ? 'PR' : 'issue'} #${c.number}`,
-          from: item.status?.name ?? '(none)',
-          to: d.target,
-        });
+
+      after = p.items.pageInfo.hasNextPage ? p.items.pageInfo.endCursor : null;
+      const remaining = data.rateLimit?.remaining;
+      if (after && remaining !== undefined && remaining < MIN_RATE_REMAINING) {
+        problems.push(`API rate limit low (${remaining} left); stopped reading the board early.`);
+        after = null;
       }
+    } while (after);
+  } catch (err) {
+    // Fixed wording only: a GitHub error object can carry board positions. An error
+    // with neither `errors` nor `status` is a fault in this script, not GitHub's; its
+    // stack (file names and line numbers) goes to the log to point at it.
+    const fromGitHub = Array.isArray(err?.errors) || Number.isInteger(err?.status);
+    if (err instanceof Stop) {
+      stopReason = err.message;
+    } else if (fromGitHub) {
+      stopReason = `GitHub returned an error while reading the board (${err.name ?? 'Error'}${Number.isInteger(err.status) ? ` ${err.status}` : ''}); nothing was changed.`;
+    } else {
+      stopReason = `The sweep script failed (${err?.name ?? 'Error'}); nothing was changed. The stack is in the run log.`;
+      core.error([err?.name ?? 'Error', ...String(err?.stack ?? '').split('\n').filter((l) => /^\s+at /.test(l))].join('\n'));
     }
+    problems.push(stopReason, 'The read stopped early, so the counts on this card cover only the cards read.');
+    changes.length = 0;
+  }
 
-    after = p.items.pageInfo.hasNextPage ? p.items.pageInfo.endCursor : null;
-    const remaining = data.rateLimit?.remaining;
-    if (after && remaining !== undefined && remaining < MIN_RATE_REMAINING) {
-      problems.push(`API rate limit low (${remaining} left); stopped reading the board early.`);
-      after = null;
-    }
-  } while (after);
-
+  if (unreadable) {
+    problems.push(`${unreadable} card(s) could not be read (GitHub returned an internal error); left as is.`);
+    skipped['unreadable'] = unreadable;
+  }
   if (skipped.inaccessible) {
     problems.push(
       `${skipped.inaccessible} card(s) are from repos the sweep's GitHub App cannot read; install the App there.`,
@@ -417,7 +596,7 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
 
   let failed = 0;
   const moves = [];
-  if (!project.field) {
+  if (project && !project.field) {
     problems.push(`No "${STATUS_FIELD}" single-select field on the board; nothing changed.`);
     changes.length = 0;
   }
@@ -445,10 +624,13 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   }
 
   // The health card is the only alert channel, so failing to write it fails the run.
-  let outcome = failed ? 'failed' : problems.length ? 'degraded' : 'ok';
+  let outcome = failed || stopReason ? 'failed' : problems.length ? 'degraded' : 'ok';
   const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
   const label = dryRun ? 'DRY RUN' : outcome === 'ok' ? 'OK' : 'NEEDS ATTENTION';
-  const cardWritten = project
+  // A card GitHub could not return, or a read that stopped early, may hide the health card;
+  // adding a new one would leave a duplicate, so without one in hand the run fails and says why.
+  const cardUnsafe = (unreadable || stopReason) && !heartbeat;
+  const cardWritten = project && !cardUnsafe
     ? await writeHeartbeat({
       github,
       project,
@@ -464,13 +646,28 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   const issues = problems.length + (cardWritten ? 0 : 1);
   core.info(
     `Sweep ${outcome}${dryRun ? ' (dry run)' : ''}: ${moves.length} card(s) ${dryRun ? 'would move' : 'moved'}, `
-    + `${issues} problem(s), query cost ${cost}. Details are on the board's "${HEARTBEAT_PREFIX}" card.`,
+    + `${issues} problem(s), query cost ${cost}. `
+    + (cardWritten ? `Details are on the board's "${HEARTBEAT_PREFIX}" card.` : `No "${HEARTBEAT_PREFIX}" card was written this run.`),
   );
   if (outcome === 'degraded') core.warning(`${problems.length} problem(s); see the board's "${HEARTBEAT_PREFIX}" card.`);
   if (outcome === 'failed') {
-    core.setFailed(cardWritten
-      ? `${failed} card update(s) failed; see the board's "${HEARTBEAT_PREFIX}" card.`
-      : `Could not write the board's "${HEARTBEAT_PREFIX}" card; check the GitHub App's install and permissions.`);
+    const notSeen = `The board's "${HEARTBEAT_PREFIX}" card was not among the cards read, so it was not written`;
+    let why;
+    if (cardWritten) {
+      why = stopReason
+        ? `${stopReason} See the board's "${HEARTBEAT_PREFIX}" card.`
+        : `${failed} card update(s) failed; see the board's "${HEARTBEAT_PREFIX}" card.`;
+    } else if (cardUnsafe && stopReason && unreadable) {
+      why = `${stopReason} ${notSeen} (it may be one of the ${unreadable} unreadable card(s)).`;
+    } else if (cardUnsafe && stopReason) {
+      why = `${stopReason} ${notSeen}.`;
+    } else if (cardUnsafe) {
+      why = `${unreadable} card(s) could not be read. ${notSeen} (it may be one of them). `
+        + `${moves.length} card(s) ${dryRun ? 'would move' : 'moved'}.`;
+    } else {
+      why = `Could not write the board's "${HEARTBEAT_PREFIX}" card; check the GitHub App's install and permissions.`;
+    }
+    core.setFailed(why);
   }
   return { outcome, problems, changes, moves, skipped, failed, cardWritten };
 }
@@ -481,6 +678,7 @@ Object.assign(module.exports, {
   issueStatus,
   decide,
   QUERY,
+  SKIP_QUERY,
   LINKED_QUERY,
   WORKFLOWS_QUERY,
   HEARTBEAT_PREFIX,
