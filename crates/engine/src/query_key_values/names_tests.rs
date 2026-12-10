@@ -229,14 +229,14 @@ fn a_null_name_beside_an_unreadable_value_answers_the_empty_name() {
 }
 
 /// An `ExclusiveStartKey` with an empty AttributeValue beside a null name
-/// answers that value's text, as `main` does and as the service does (the
-/// reviewers of #1617, 2026-12-08), in either member order; the check of a
+/// answers the starting key text, as `main` does since #1444 and as the
+/// service does (the reviewers of #1617, 2026-12-08), in either member order; the check of a
 /// body without a null name is unchanged. A null name and a number fault in
 /// the values answer the number, which comes first.
 #[test]
 fn a_null_name_beside_an_invalid_start_key_answers_the_start_key() {
-    let empty = "Supplied AttributeValue is empty, must contain exactly one of the supported \
-                 datatypes";
+    let empty = "The provided starting key is invalid: Supplied AttributeValue is empty, must \
+                 contain exactly one of the supported datatypes";
     let empty_name =
         "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a";
     let wrapped = format!("{INVALID_VALUE}{NUMERIC_BOB} for key :n");
@@ -474,19 +474,24 @@ fn a_null_name_visits_the_readable_values_in_the_order_of_the_service_map() {
     }));
 }
 
-/// A start key with an unknown type descriptor beside a null name is left to
-/// the handler's deserializer, as on `main`, which answers its
-/// `SerializationException`. The check passes it; with an empty string as the
-/// name, the empty name answers.
+/// A start key with an unknown type descriptor beside a null name answers the
+/// starting key text, as `main` does since #1444 and as the service does
+/// (LeeroyHannigan, 2026-12-09, 4 of 4 in both member orders). With an empty
+/// string as the name, the empty name answers.
 #[test]
-fn a_null_name_beside_an_unknown_start_key_descriptor_is_left_to_the_deserializer() {
+fn a_null_name_beside_an_unknown_start_key_descriptor_answers_the_start_key() {
     let start = json!({"ExclusiveStartKey": {"pk": {"X": "1"}}});
     let null = with_names(
         body_with(json!({":p": {"S": "x"}}), json!({})),
         r##"{"#a": null}"##,
         &start,
     );
-    assert!(validate_query_request_body(&null).is_ok());
+    assert_answers([(
+        null,
+        "The provided starting key is invalid: Supplied AttributeValue is empty, must contain \
+         exactly one of the supported datatypes"
+            .to_owned(),
+    )]);
     let empty = with_names(
         body_with(json!({":p": {"S": "x"}}), json!({})),
         r##"{"#a": ""}"##,
