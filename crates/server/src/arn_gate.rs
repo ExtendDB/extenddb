@@ -593,9 +593,13 @@ mod tests {
             );
         }
         assert_eq!(
-            message(check_transact_member_arn(&arn, "transactItems.1.member.get.tableName"))
-                .unwrap(),
-            at_table_name(&arn, FRAME).replace("'tableName'", "'transactItems.1.member.get.tableName'")
+            message(check_transact_member_arn(
+                &arn,
+                "transactItems.1.member.get.tableName"
+            ))
+            .unwrap(),
+            at_table_name(&arn, FRAME)
+                .replace("'tableName'", "'transactItems.1.member.get.tableName'")
         );
     }
 
