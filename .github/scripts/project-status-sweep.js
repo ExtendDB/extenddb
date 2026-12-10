@@ -311,12 +311,42 @@ const isInternal = (err) => (err.errors ?? []).some(
   (e) => e.type === 'INTERNAL' || /Something went wrong while executing your query/.test(e.message ?? ''),
 );
 
+const ITEMS_PATH = ['organization', 'projectV2', 'items', 'nodes'];
+
 /**
- * Read one page of board items. An INTERNAL error repeats for the same page,
- * so it is not retried at the same size: the page is read again from the same
- * cursor in smaller pieces. A single card that still fails is retried, then
- * stepped over and counted in `unreadable`, so one bad card cannot stop the
- * sweep.
+ * The error carries the page GitHub could build. When every error sits inside
+ * a card (path organization.projectV2.items.nodes.<i>...), return that page
+ * without those cards and count them. A card the error touched is never kept:
+ * its status or hold value may have been nulled by the error, and decide()
+ * would act on that. Any other error shape returns null.
+ */
+function salvagePage(err) {
+  const paths = (err.errors ?? []).map((e) => e.path);
+  const inCard = (path) => Array.isArray(path)
+    && ITEMS_PATH.every((k, i) => path[i] === k)
+    && Number.isInteger(path[ITEMS_PATH.length]);
+  if (paths.length === 0 || !paths.every(inCard)) return null;
+  const p = err.data?.organization?.projectV2;
+  const items = p?.items;
+  if (!p?.id || !Array.isArray(items?.nodes)) return null;
+  const { hasNextPage, endCursor } = items.pageInfo ?? {};
+  // A page that says more follows must say where, or the rest of the board would be dropped silently.
+  if (typeof hasNextPage !== 'boolean' || (hasNextPage && typeof endCursor !== 'string')) return null;
+  const bad = new Set(paths.map((path) => path[ITEMS_PATH.length]).filter((i) => i >= 0 && i < items.nodes.length));
+  const nodes = items.nodes.filter((node, i) => node && !bad.has(i));
+  return {
+    data: { ...err.data, organization: { projectV2: { ...p, items: { ...items, nodes } } } },
+    unreadable: items.nodes.length - nodes.length,
+  };
+}
+
+/**
+ * Read one page of board items. When GitHub answers with an INTERNAL error
+ * inside some cards, the page is taken from the error without them (see
+ * salvagePage). Any other INTERNAL error repeats for the same page, so it is
+ * not retried at the same size: the page is read again from the same cursor
+ * in smaller pieces. A single card that still fails is retried, then stepped
+ * over and counted in `unreadable`, so one bad card cannot stop the sweep.
  */
 async function readPage(github, after, sleep, log = () => {}) {
   const vars = { org: ORG, num: PROJECT_NUMBER, after };
@@ -331,8 +361,12 @@ async function readPage(github, after, sleep, log = () => {}) {
       return { data, unreadable: 0 };
     } catch (err) {
       if (!isInternal(err)) throw err;
-      // Public log: field names and list positions only, never card data.
-      log(`GitHub internal error reading ${size} card(s) at path ${(err.errors ?? []).map((e) => (e.path ?? []).join('.')).join(' | ')}`);
+      // Public log: field names, list positions and GitHub's request id, never card data.
+      const paths = [...new Set((err.errors ?? []).map((e) => (e.path ?? []).join('.')).filter(Boolean))];
+      const requestId = /Please include `([^`]+)`/.exec(err.errors?.[0]?.message ?? '')?.[1];
+      log(`GitHub internal error reading ${size} card(s) at path ${paths.join(' | ') || '(none given)'}${requestId ? `, request id ${requestId}` : ''}`);
+      const salvaged = salvagePage(err);
+      if (salvaged) return salvaged;
       if (!last) continue;
       const data = await withRetry(() => github.graphql(SKIP_QUERY, vars), sleep);
       const p = data.organization.projectV2;
@@ -414,15 +448,15 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   let after = null;
   let cost = 0;
   let unreadable = 0;
-  let pageNo = 0;
+  let reads = 0;
 
   do {
-    const { data, unreadable: n } = await readPage(github, after, sleep, (m) => core.info(`Page ${pageNo}: ${m}`));
+    reads += 1;
+    const { data, unreadable: n } = await readPage(github, after, sleep, (m) => core.info(`Read ${reads}: ${m}`));
     unreadable += n;
     if (unreadable > MAX_UNREADABLE) {
       throw new Error(`GitHub could not return more than ${MAX_UNREADABLE} board cards; stopped instead of skipping them one by one.`);
     }
-    pageNo += 1;
     cost += data.rateLimit?.cost ?? 0;
     const p = data.organization.projectV2;
     project ??= p;
@@ -515,7 +549,9 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   let outcome = failed ? 'failed' : problems.length ? 'degraded' : 'ok';
   const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
   const label = dryRun ? 'DRY RUN' : outcome === 'ok' ? 'OK' : 'NEEDS ATTENTION';
-  const cardWritten = project
+  // A card GitHub could not return may be the health card itself; adding a new one would
+  // leave a duplicate on every run, so without a health card in hand the run fails instead.
+  const cardWritten = project && !(unreadable && !heartbeat)
     ? await writeHeartbeat({
       github,
       project,
