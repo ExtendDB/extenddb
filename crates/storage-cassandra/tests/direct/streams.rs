@@ -799,7 +799,8 @@ async fn test_stream_record_created_at_matches_the_record_and_sequence() {
 /// The writes that take a stream record's sequence number before the batch
 /// that stores the record, and hold the number until that batch returns.
 /// `TtlRetry` is a TTL sweep whose first attempt stopped after the queue row
-/// saved the number.
+/// saved the number. `TtlClaim` is a TTL sweep that holds before its claim
+/// LWT instead of before its batch.
 #[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy)]
 enum HeldWrite {
@@ -811,6 +812,7 @@ enum HeldWrite {
     TransactDelete,
     TtlSweep,
     TtlRetry,
+    TtlClaim,
 }
 
 /// Set the transaction that holds the row of `pk` from `from` to `to`, as a
@@ -880,6 +882,7 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
         ("transaction Delete", TransactDelete, false, false, true),
         ("process_ttl_work_row", TtlSweep, false, true, false),
         ("process_ttl_work_row, retry", TtlRetry, false, true, false),
+        ("claim_ttl_work", TtlClaim, false, true, false),
     ];
     let engine = setup_engine().await;
     let account_id = crate::helpers::unique_test_account();
@@ -948,7 +951,7 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
         // sweep deletes an item that expired 10 seconds ago.
         if !matches!(write, Put | PutIfNotExists | TransactPut) {
             let mut existing = held.clone();
-            if matches!(write, TtlSweep | TtlRetry) {
+            if matches!(write, TtlSweep | TtlRetry | TtlClaim) {
                 let expired = chrono::Utc::now().timestamp() - 10;
                 existing.insert(
                     "expires_at".to_string(),
@@ -985,8 +988,11 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
             None
         };
 
-        let pause =
-            extenddb_storage_cassandra::test_hooks::pause_before_stream_record_batch(&account_id);
+        let pause = if matches!(write, TtlClaim) {
+            extenddb_storage_cassandra::test_hooks::pause_before_ttl_claim(&account_id)
+        } else {
+            extenddb_storage_cassandra::test_hooks::pause_before_stream_record_batch(&account_id)
+        };
         let (drop_write, write_dropped) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
         let held_write = async {
             let op = match write {
@@ -1012,7 +1018,7 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
                         .unwrap();
                     return;
                 }
-                TtlSweep | TtlRetry => {
+                TtlSweep | TtlRetry | TtlClaim => {
                     extenddb_storage_cassandra::ttl_worker::sweep_once(&engine, &metrics).await;
                     return;
                 }

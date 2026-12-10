@@ -950,6 +950,7 @@ async fn process_ttl_work_row(
             delete_timestamp_ms: chrono::Utc::now().timestamp_millis(),
             stream,
         };
+        crate::test_hooks::before_ttl_claim(&key_info.account_id).await;
         if !crate::data::ttl::claim_ttl_work(
             storage,
             &account_keyspace,
