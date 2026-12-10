@@ -4,9 +4,10 @@
 """TransactWriteItems and ExecuteTransaction sent concurrently with one
 ClientRequestToken.
 
-Measured against Amazon DynamoDB in us-east-1 on 2026-12-08 and 2026-12-09,
-client retries off, the sends released at one barrier, each shape at least
-three rounds:
+Measured against Amazon DynamoDB in us-east-1 on 2026-12-08, 2026-12-09
+and 2026-12-10, client retries off, the sends released at one barrier, each
+shape at least three rounds; each clause below gives its own date where it
+comes from one of them:
 
 - Eight sends of a transaction that commits (Puts or INSERTs and an `ADD c
   :one` or `SET c = c + 1` on a counter): one send answers 200 with
@@ -26,7 +27,7 @@ three rounds:
   InternalServerError among the 8 answers.
 - Eight sends of a committed token at once, 0.2 s and 1 s after the
   commit: 160 of 160 replayed (2026-12-10).
-- A send of 98 Puts and `ADD c :one` in flight, and 7 sends of the same
+- A send of 99 Puts and `ADD c :one` in flight, and 7 sends of the same
   token with another ReturnConsumedCapacity 5 ms later: 133 of 140 answered
   IdempotentParameterMismatchException. In the one round where one of the
   7 won the token, the first send answered the mismatch and the other 6
@@ -389,7 +390,7 @@ def test_sends_with_other_parameters_during_a_send_answer_mismatch(
     counter = f"{prefix}-counter"
     items = [
         {"Put": {"TableName": table, "Item": {"pk": {"S": f"{prefix}-{i:02d}"}}}}
-        for i in range(98)
+        for i in range(99)
     ] + [_counter_update(table, counter)]
     token = f"tok-{uuid.uuid4().hex}"
 
