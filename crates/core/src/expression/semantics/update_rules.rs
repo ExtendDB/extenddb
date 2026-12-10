@@ -4,13 +4,13 @@
 //! The update-expression rules of the semantic pass. See the module
 //! documentation in the parent module for the order the service checks them in.
 
-use super::super::ast::{ArithOp, Expr, UpdateAction};
+use super::super::ast::{ArithOp, Expr, PathElement, UpdateAction};
 use super::super::kind::ExpressionKind;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
 use super::errors::{operand_count_err, operand_type_err, requires_document_path, validation};
-use super::refs::{check_path_refs, check_value_defined};
+use super::refs::{check_levels_first, check_path_refs, check_value_defined, collect_paths};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -28,6 +28,11 @@ pub fn validate_update_semantics(
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
+    let mut paths = Vec::new();
+    for action in &parsed.actions {
+        collect_action_paths(action, &mut paths);
+    }
+    check_levels_first(&paths, maps, kind)?;
     let mut seen: Vec<&'static str> = Vec::new();
     for section in &parsed.sections {
         for action in &parsed.actions[section.actions.clone()] {
@@ -53,6 +58,20 @@ pub fn validate_update_semantics(
         seen.push(section.keyword);
     }
     super::super::resolver::validate_update_paths_disjoint(&parsed.actions, maps)
+}
+
+/// Append the paths of an action in written order: its target, then the
+/// paths in its value.
+fn collect_action_paths<'a>(action: &'a UpdateAction, out: &mut Vec<&'a [PathElement]>) {
+    match action {
+        UpdateAction::Set { path, value }
+        | UpdateAction::Add { path, value }
+        | UpdateAction::Delete { path, value } => {
+            out.push(path);
+            collect_paths(value, out);
+        }
+        UpdateAction::Remove { path } => out.push(path),
+    }
 }
 
 /// Walk a SET value. `nested` is true inside a function's operands or an

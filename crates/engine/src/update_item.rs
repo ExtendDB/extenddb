@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction, is_path_levels_error};
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
     item_size_bytes,
@@ -172,6 +172,18 @@ pub(crate) async fn handle_update_item_with(
         input.expected.as_ref().map_or(0, HashMap::len),
     )?;
 
+    // The service reads the numbers of the values ahead of the nesting of a
+    // path; the other checks of the numbers follow the table lookup here.
+    let numbers_first = |err: DynamoDbError| {
+        if is_path_levels_error(err.message()) {
+            extenddb_core::validation::number::operations::update_item_values(&input)
+                .err()
+                .unwrap_or(err)
+        } else {
+            err
+        }
+    };
+
     // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
     // references, functions, and operand types) before it looks at the
     // UpdateExpression: a request with a defect in each reports the
@@ -184,6 +196,7 @@ pub(crate) async fn handle_update_item_with(
         input.conditional_operator,
         &ctx.limits,
     )
+    .map_err(numbers_first)
     .map_err(single_item_write_prefix)?;
     // The storage layer sizes a desugared legacy update against the item limit
     // the way the service sizes `AttributeUpdates`, not an expression.
@@ -198,6 +211,7 @@ pub(crate) async fn handle_update_item_with(
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
         crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
+            .map_err(numbers_first)
             .map_err(single_item_write_prefix)?
     } else {
         Vec::new()

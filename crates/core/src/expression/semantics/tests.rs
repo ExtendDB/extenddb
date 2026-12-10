@@ -438,3 +438,127 @@ fn key_condition_function_names() {
     }
     assert_eq!(key_condition_err("pk = :p AND begins_with(sk, :v)"), "OK");
 }
+
+fn path(levels: usize) -> String {
+    (1..levels).fold("a".to_owned(), |p, i| format!("{p}.b{i}"))
+}
+
+fn too_deep(prefix: &str, levels: usize) -> String {
+    format!("{prefix}The document path has too many nesting levels; nesting levels: {levels}")
+}
+
+// A document path of more than 32 levels is refused first, once its names
+// resolve and in written order, ahead of the value, function, operand, section
+// and overlap checks; the syntax and an undefined name in the path or in a path
+// written before it come first. The 32-level limit and the clause forms were
+// measured on the service on 2026-12-07 and the order on 2026-12-08.
+#[test]
+fn update_path_levels_come_first_in_written_order() {
+    let v = maps(&[], &[(":v", s())]);
+    let deep = path(33);
+    for clause in [
+        format!("SET {deep} = :v"),
+        format!("SET a = {deep}"),
+        format!("REMOVE {deep}"),
+        format!("ADD {deep} :v"),
+        format!("DELETE {deep} :v"),
+    ] {
+        let v = maps(&[], &[(":v", AttributeValue::SS(["x".to_owned()].into()))]);
+        assert_eq!(update_err(&clause, &v), too_deep(U, 33), "{clause}");
+    }
+    assert_eq!(update_err(&format!("SET {} = :v", path(32)), &v), "OK");
+    // An index step is a level.
+    assert_eq!(
+        update_err(&format!("REMOVE {}[0][1]", path(31)), &v),
+        too_deep(U, 33)
+    );
+    // The undefined name in the path, or in a path ahead of it, comes first.
+    assert!(update_err(&format!("SET #zz.{deep} = :v"), &v).contains("attribute name: #zz"));
+    assert!(update_err(&format!("SET #zz = :v, {deep} = :v"), &v).contains("attribute name: #zz"));
+    // Nothing else is read before the count: a later name, an undefined value,
+    // a repeated section, a function, an operand type and an overlap.
+    for expr in [
+        format!("SET {deep} = :zz"),
+        format!("SET {deep} = :v, #zz = :v"),
+        format!("SET {deep} = :v SET b = :v"),
+        format!("SET {deep} = nosuchfn(:v)"),
+        format!("SET {deep} = if_not_exists(list_append(:v, :v), :v)"),
+        format!("SET {deep} = list_append(list_append(:v, :v), :v)"),
+        format!("SET {deep} = :v + :v"),
+        format!("SET {deep} = :v, #n = :v"),
+        format!("SET q = :v, q = :v, {deep} = :v"),
+        format!("SET q = :v, q.r = :v, {deep} = :v"),
+        format!("REMOVE q, q, {deep}"),
+        format!("REMOVE {deep} SET q = :v, q = :v"),
+        format!("SET q = :v REMOVE q SET {deep} = :v"),
+    ] {
+        assert_eq!(update_err(&expr, &v), too_deep(U, 33), "{expr}");
+    }
+    // `#name` steps and a quoted `#name` count as levels too.
+    let names = maps(&[("#n", "n")], &[(":v", s())]);
+    let by_name = (1..33).fold("#n".to_owned(), |p, _| format!("{p}.#n"));
+    assert_eq!(
+        update_err(&format!("SET {by_name} = :zz"), &names),
+        too_deep(U, 33)
+    );
+    assert_eq!(
+        update_err(&format!("SET {by_name}.#n = :v"), &names),
+        too_deep(U, 34)
+    );
+    let by_name_32 = (1..32).fold("#n".to_owned(), |p, _| format!("{p}.#n"));
+    assert_eq!(update_err(&format!("SET {by_name_32} = :v"), &names), "OK");
+    assert_eq!(
+        update_err(&format!("SET {} = :v, z = :v", path(34)), &v),
+        too_deep(U, 34)
+    );
+    // The first deep path in written order names its levels.
+    assert_eq!(
+        update_err(&format!("SET {} = :v, {deep} = :v", path(34)), &v),
+        too_deep(U, 34)
+    );
+}
+
+#[test]
+fn condition_path_levels_come_first() {
+    let v = maps(&[], &[(":v", s())]);
+    let deep = path(33);
+    assert_eq!(condition_err(&format!("{deep} = :v"), &v), too_deep(C, 33));
+    assert_eq!(
+        condition_err(&format!("attribute_exists({deep})"), &v),
+        too_deep(C, 33)
+    );
+    assert_eq!(condition_err(&format!("{} = :v", path(32)), &v), "OK");
+    assert!(condition_err(&format!("#zz.{deep} = :v"), &v).contains("attribute name: #zz"));
+    assert!(
+        condition_err(&format!("#zz = :v AND {deep} = :v"), &v).contains("attribute name: #zz")
+    );
+    // A later name or value, a function name, an operand count and a type are not read first.
+    for expr in [
+        format!("{deep} = :zz"),
+        format!("{deep} = :v AND #zz = :v"),
+        format!("{deep} = :v AND a = :zz"),
+        format!("nosuch({deep})"),
+        format!("attribute_exists({deep}, :v)"),
+        format!("begins_with({deep}, :v, :v)"),
+        format!("begins_with({deep}, a)"),
+        format!("attribute_exists(a) = :v AND {deep} = :v"),
+        format!("{deep} BETWEEN :v AND :zz"),
+        format!("{deep} IN (:v, :zz)"),
+    ] {
+        assert_eq!(condition_err(&expr, &v), too_deep(C, 33), "{expr}");
+    }
+    let n = maps(&[], &[(":n", n())]);
+    assert_eq!(
+        condition_err(&format!("begins_with({deep}, :n)"), &n),
+        too_deep(C, 33)
+    );
+    // A filter reads its names the same way.
+    let tokens = tokenize(&format!("{deep} = :v AND #zz = :zz")).unwrap();
+    let parsed = parse_condition(&tokens).unwrap();
+    assert_eq!(
+        validate_condition_semantics(&parsed, &v, ExpressionKind::Filter)
+            .unwrap_err()
+            .message(),
+        too_deep("Invalid FilterExpression: ", 33)
+    );
+}

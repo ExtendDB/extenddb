@@ -21,7 +21,9 @@ use crate::transact_write_helpers::{
 };
 use crate::{DispatchMetrics, DispatchResult};
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::expression::{
+    Expr, ExpressionMaps, PathElement, UpdateAction, is_path_levels_error,
+};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     CancellationReason, Item, TransactWriteItem, TransactWriteItemsInput, TransactWriteItemsOutput,
@@ -555,28 +557,47 @@ fn parse_write_expressions(
     // item's defects, and one item with a long attribute name, an oversize
     // item and a deep item reports the name first and the nesting last).
     let maps = build_expression_maps(names, values);
-    let actions = match update_expression {
-        Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
-            expr, &maps, limits,
-        )?),
-        None => None,
-    };
-    let condition = match condition_expression {
+    let parse_condition = || match condition_expression {
         // A ConditionCheck's expression is required, so an empty string is
         // parsed and refused as empty (measured 2026-10-27: `Invalid
         // ConditionExpression: The expression can not be empty;`). Put,
         // Delete and Update treat an empty string as no condition.
         Some(expr) if twi.condition_check.is_some() || !expr.is_empty() => {
-            Some(crate::expression_helpers::parse_condition_checked(
+            crate::expression_helpers::parse_condition_checked(
                 expr,
                 &maps,
                 limits,
                 true,
                 ExpressionKind::Condition,
-            )?)
+            )
+            .map(Some)
         }
-        _ => None,
+        _ => Ok(None),
     };
+    let actions = match update_expression {
+        Some(expr) => Some(
+            crate::expression_helpers::parse_update_expr_checked(expr, &maps, limits).map_err(
+                |err| {
+                    // An Update path of too many levels is the one update
+                    // fault that yields to a condition fault here (#597
+                    // measured the condition first, 2026-11-12). #597 also
+                    // measured more update faults that the service answers
+                    // after an undefined name in the condition: a syntax
+                    // error, an undefined name or value, overlapping paths,
+                    // a reserved word and an ADD operand of the wrong type.
+                    // Main checks those first and this change keeps main's
+                    // order for them.
+                    if is_path_levels_error(err.message()) {
+                        parse_condition().err().unwrap_or(err)
+                    } else {
+                        err
+                    }
+                },
+            )?,
+        ),
+        None => None,
+    };
+    let condition = parse_condition()?;
     // Transactions accept names/values with no expression (unlike single-item
     // APIs); only check for unused refs when some expression is present.
     if condition.is_some() || actions.is_some() {
@@ -705,4 +726,70 @@ async fn prepare_write_op(
     Err(DynamoDbError::ValidationException(
         "TransactWriteItem must contain exactly one operation".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update_item(update: &str, condition: &str) -> TransactWriteItem {
+        serde_json::from_value(serde_json::json!({"Update": {
+            "TableName": "t",
+            "Key": {"pk": {"S": "k"}},
+            "UpdateExpression": update,
+            "ConditionExpression": condition,
+            "ExpressionAttributeValues": {":v": {"S": "x"}},
+        }}))
+        .unwrap()
+    }
+
+    fn deep(levels: usize) -> String {
+        (1..levels).fold("a".to_owned(), |p, i| format!("{p}.b{i}"))
+    }
+
+    /// The service answers a fault in an Update's condition ahead of an
+    /// update path of too many levels (#597, measured 2026-11-12). #597 also
+    /// measured more update faults that the service answers after an
+    /// undefined name in the condition (a syntax error, an undefined name or
+    /// value, overlapping paths, a reserved word, an `ADD` operand of the
+    /// wrong type). Main checks those first, and this change keeps main's
+    /// order for them: only the depth refusal yields to a condition fault.
+    #[test]
+    fn an_update_path_of_too_many_levels_yields_to_a_condition_fault() {
+        let limits = LimitsConfig::default();
+        let message = |update: &str, condition: &str| {
+            parse_write_expressions(&update_item(update, condition), &limits)
+                .err()
+                .map(|e| e.message().to_owned())
+        };
+        let too_deep = format!("SET {} = :v", deep(33));
+        assert!(message(&too_deep, "#zz = :v").is_some_and(|m| m.contains("#zz")));
+        assert!(message(&too_deep, "a = :v").is_some_and(|m| m.contains("nesting levels")));
+        assert!(
+            message("SET q = :v junk", "#zz = :v").is_some_and(|m| !m.contains("#zz")),
+            "an update syntax error still comes first"
+        );
+    }
+
+    /// An update fault whose text quotes a resolved name that holds the depth
+    /// sentence is not the depth refusal, so the condition does not replace it.
+    #[test]
+    fn a_name_quoting_the_depth_sentence_does_not_yield_to_the_condition() {
+        let item: TransactWriteItem = serde_json::from_value(serde_json::json!({"Update": {
+            "TableName": "t",
+            "Key": {"pk": {"S": "k"}},
+            "UpdateExpression": "SET #n = :v, #n = :v",
+            "ConditionExpression": "#zz = :v",
+            "ExpressionAttributeNames": {"#n": "too many nesting levels"},
+            "ExpressionAttributeValues": {":v": {"S": "x"}},
+        }}))
+        .unwrap();
+        let message = parse_write_expressions(&item, &LimitsConfig::default())
+            .err()
+            .map(|e| e.message().to_owned());
+        assert!(
+            message.is_some_and(|m| m.contains("overlap") && !m.contains("#zz")),
+            "the overlap is answered, not the condition"
+        );
+    }
 }

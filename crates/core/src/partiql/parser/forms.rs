@@ -12,7 +12,7 @@
 use super::{PResult, ParseError, Parser};
 use crate::partiql::ast::{
     BooleanComparison, Operand, Path, SelectStatement, SetAction, SetMembersAction, SetMembersOp,
-    UpdateStatement, WhereExpr,
+    UpdateStatement, UpdateTarget, WhereExpr,
 };
 use crate::partiql::lexer::TokenKind;
 use crate::types::AttributeValue;
@@ -33,6 +33,7 @@ pub(super) struct DmlClauses {
     pub sets: Vec<SetAction>,
     pub removes: Vec<Path>,
     pub set_members: Vec<SetMembersAction>,
+    pub order: Vec<UpdateTarget>,
 }
 
 impl Parser {
@@ -63,6 +64,7 @@ impl Parser {
             sets: clauses.sets,
             removes: clauses.removes,
             set_members: clauses.set_members,
+            target_order: clauses.order,
             where_clause,
             returning,
         })
@@ -89,6 +91,7 @@ impl Parser {
                 }
             } else if self.eat_keyword("REMOVE") {
                 clauses.removes.push(self.simple_path()?);
+                clauses.order.push(UpdateTarget::Remove);
             } else {
                 break;
             }
@@ -110,6 +113,7 @@ impl Parser {
         if let Some(op) = self.set_function_ahead() {
             let action = self.set_members_call(path, op)?;
             clauses.set_members.push(action);
+            clauses.order.push(UpdateTarget::SetMembers);
         } else {
             let value = self.operand()?;
             self.note_set_number(&value);
@@ -121,6 +125,7 @@ impl Parser {
                 self.defer("IS operator is not supported in update expressions");
             }
             clauses.sets.push(SetAction { path, value });
+            clauses.order.push(UpdateTarget::Set);
         }
         Ok(())
     }

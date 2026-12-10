@@ -7,10 +7,47 @@ use super::ast::PathElement;
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
+/// The most levels a document path may have: its first attribute and each
+/// attribute or index step after it. The service refuses a path with 33
+/// levels and accepts one with 32 (measured 2026-12-07 on a `SET` and a
+/// `REMOVE` path in `UpdateItem` and PartiQL `UPDATE`, and on a condition, a
+/// filter, a key condition and a projection).
+pub const MAX_PATH_LEVELS: usize = 32;
+
+/// Refuse a document path of more than [`MAX_PATH_LEVELS`] levels, naming its
+/// level count.
+///
+/// # Errors
+///
+/// Returns the service's message, without an expression prefix.
+pub fn check_path_levels(levels: usize) -> Result<(), String> {
+    if levels > MAX_PATH_LEVELS {
+        return Err(format!(
+            "The document path has too many nesting levels; nesting levels: {levels}"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `message` is the refusal [`check_path_levels`] builds, behind its
+/// `Invalid <Kind>: ` prefix. Only the sentence right after the prefix counts:
+/// a later error can quote a resolved attribute name that holds the same words.
+#[must_use]
+pub fn is_path_levels_error(message: &str) -> bool {
+    message.strip_prefix("Invalid ").is_some_and(|rest| {
+        rest.split_once(": ").is_some_and(|(_, body)| {
+            body.starts_with("The document path has too many nesting levels;")
+        })
+    })
+}
+
 /// Parse a document path from a token stream.
 ///
-/// Handles `ident`, `#name`, `.attr`, and `[index]` syntax.
-/// Used by both the condition expression parser and the update expression parser.
+/// Handles `ident`, `#name`, `.attr`, and `[index]` syntax. It does not count
+/// levels: the service counts each path once its `#name` elements resolve, in
+/// written order, ahead of every other check but the syntax, so the semantic
+/// passes and `Projection::compile` check the count first.
+/// Used by the condition, update and projection expression parsers.
 pub fn parse_path(tokens: &[Token], pos: &mut usize) -> Result<Vec<PathElement>, DynamoDbError> {
     let mut elements = Vec::new();
 
@@ -110,4 +147,27 @@ pub fn check_redundant_parens(tokens: &[Token]) -> Result<(), String> {
 
 fn validation_err(msg: &str) -> DynamoDbError {
     DynamoDbError::ValidationException(format!("Invalid expression: {msg}"))
+}
+
+#[cfg(test)]
+mod path_levels_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_sentence_after_the_prefix_is_the_levels_refusal() {
+        let own = format!(
+            "Invalid UpdateExpression: {}",
+            check_path_levels(33).unwrap_err()
+        );
+        assert!(is_path_levels_error(&own));
+        for other in [
+            "Invalid UpdateExpression: Two document paths overlap with each other; must remove \
+             or rewrite one of these paths; path one: [too many nesting levels]",
+            "Invalid UpdateExpression: Syntax error; token: \": The document path has too many \
+             nesting levels;\"",
+            "The document path has too many nesting levels; nesting levels: 33",
+        ] {
+            assert!(!is_path_levels_error(other), "{other}");
+        }
+    }
 }

@@ -38,6 +38,7 @@ pub use key_condition::{
 };
 pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
 pub use parser::{parse_condition, parse_condition_with_depth_limit};
+pub use parser_common::{MAX_PATH_LEVELS, check_path_levels, is_path_levels_error};
 pub use projection::{Projection, parse_projection};
 pub use reserved_words::validate_no_reserved_words;
 pub use resolver::{

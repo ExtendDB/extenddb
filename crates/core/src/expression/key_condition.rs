@@ -14,7 +14,7 @@
 //! - No OR, NOT, nested conditions, or other functions
 
 use super::ast::{CompareOp, Expr, PathElement};
-use super::parser_common;
+use super::parser_common::{self, MAX_PATH_LEVELS, check_path_levels};
 use super::resolver::{ExpressionMaps, check_begins_with_operand};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
@@ -478,17 +478,35 @@ fn undefined_name_err(reference: &str) -> DynamoDbError {
 /// first undefined reference in text order (`pk = :q AND #u = :c` with no
 /// maps answers `:q`; `#u = :a AND #u = :b` answers `#u`), with or without a
 /// second condition on one key attribute, and ahead of an unused name or
-/// value.
+/// value. A path's levels are counted right after its names, so a path of
+/// more than 32 levels is refused ahead of any later name or value.
 fn check_references(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), DynamoDbError> {
-    for token in tokens {
-        match token {
-            Token::NameRef(name) if !maps.names.contains_key(name) => {
-                return Err(undefined_name_err(name));
-            }
+    let mut pos = 0;
+    while pos < tokens.len() {
+        match &tokens[pos] {
             Token::Placeholder(placeholder) => {
                 maps.resolve_value_for(placeholder, "KeyConditionExpression")?;
+                pos += 1;
             }
-            _ => {}
+            // A function name such as `begins_with` is not a path.
+            Token::Ident(_) if tokens.get(pos + 1) == Some(&Token::LParen) => pos += 1,
+            Token::Ident(_) | Token::NameRef(_) => {
+                let path = parser_common::parse_path(tokens, &mut pos)?;
+                for element in &path {
+                    if let PathElement::Attribute(name) = element
+                        && let Some(reference) = name.strip_prefix('#')
+                        && !maps.names.contains_key(reference)
+                    {
+                        return Err(undefined_name_err(reference));
+                    }
+                }
+                // The service counts a path's levels right after its names,
+                // before the next value or path (measured 2026-11-12, #597).
+                check_path_levels(path.len()).map_err(|body| {
+                    validation_err(&format!("Invalid KeyConditionExpression: {body}"))
+                })?;
+            }
+            _ => pos += 1,
         }
     }
     Ok(())
@@ -648,7 +666,13 @@ pub fn parse_key_condition_with_maps(
     tokens: &[Token],
     maps: &ExpressionMaps,
 ) -> Result<Result<KeyCondition, DynamoDbError>, DynamoDbError> {
-    let clauses = parse_clauses(tokens)?;
+    let clauses = parse_clauses_unchecked(tokens)?;
+    // A path of too many levels is counted in `check_references`, in text
+    // order with the names and values; any other nested path is refused first.
+    let deep = first_deep_clause(&clauses).is_some();
+    if !deep {
+        reject_nested_clause_paths(&clauses)?;
+    }
     check_references(tokens, maps)?;
     check_begins_with_operands(&clauses, maps)?;
     reject_duplicate_key_attrs(&clauses, &maps.names)?;
@@ -731,6 +755,14 @@ pub struct KeyClauseOperand {
 /// Parse a `KeyConditionExpression` token stream into its AND-ed clauses,
 /// before any of them is read as the partition or the sort key condition.
 fn parse_clauses(tokens: &[Token]) -> Result<Vec<Clause>, DynamoDbError> {
+    let clauses = parse_clauses_unchecked(tokens)?;
+    reject_deep_clause_path(&clauses)?;
+    reject_nested_clause_paths(&clauses)?;
+    Ok(clauses)
+}
+
+/// [`parse_clauses`] without the refusal of a nested or too deep clause path.
+fn parse_clauses_unchecked(tokens: &[Token]) -> Result<Vec<Clause>, DynamoDbError> {
     parser_common::check_redundant_parens(tokens)
         .map_err(|body| validation_err(&format!("Invalid KeyConditionExpression: {body}")))?;
 
@@ -766,14 +798,33 @@ fn parse_clauses(tokens: &[Token]) -> Result<Vec<Clause>, DynamoDbError> {
         ));
     }
 
-    // A key condition may only reference a top-level key attribute. Any document
-    // path (`attr.sub` or `attr[i]`) on a key is rejected, matching Amazon
-    // DynamoDB. Runs after the reserved-word check and before key-schema checks.
-    for clause in &clauses {
-        reject_nested_key_path(raw_clause_path(clause))?;
-    }
-
     Ok(clauses)
+}
+
+/// The levels of the first clause path of more than [`MAX_PATH_LEVELS`] levels.
+fn first_deep_clause(clauses: &[Clause]) -> Option<usize> {
+    clauses
+        .iter()
+        .map(|clause| raw_clause_path(clause).len())
+        .find(|&levels| levels > MAX_PATH_LEVELS)
+}
+
+/// Refuse a clause path of more than [`MAX_PATH_LEVELS`] levels with the
+/// service's nesting text, which replaces the nested-attribute refusal.
+fn reject_deep_clause_path(clauses: &[Clause]) -> Result<(), DynamoDbError> {
+    first_deep_clause(clauses).map_or(Ok(()), |levels| {
+        check_path_levels(levels)
+            .map_err(|body| validation_err(&format!("Invalid KeyConditionExpression: {body}")))
+    })
+}
+
+/// A key condition may only reference a top-level key attribute. Any document
+/// path (`attr.sub` or `attr[i]`) on a key is rejected, matching Amazon
+/// DynamoDB. Runs after the reserved-word check and before key-schema checks.
+fn reject_nested_clause_paths(clauses: &[Clause]) -> Result<(), DynamoDbError> {
+    clauses
+        .iter()
+        .try_for_each(|clause| reject_nested_key_path(raw_clause_path(clause)))
 }
 
 /// The attribute-side path of a raw clause.

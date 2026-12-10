@@ -558,6 +558,104 @@ mod tests {
         );
     }
 
+    fn too_deep(kind: &str, levels: usize) -> String {
+        format!(
+            "Invalid {kind}: The document path has too many nesting levels; \
+             nesting levels: {levels}"
+        )
+    }
+
+    fn deep_path(levels: usize) -> String {
+        (1..levels).fold("a".to_owned(), |p, i| format!("{p}.b{i}"))
+    }
+
+    #[test]
+    fn a_projection_path_of_more_than_32_levels_is_refused_after_the_overlap() {
+        let limits = LimitsConfig::default();
+        let maps = build_expression_maps(None, None);
+        let compile = |expr: &str| {
+            let paths = parse_projection_expr(expr, &limits).unwrap();
+            extenddb_core::expression::Projection::compile(&paths, &maps, true)
+                .err()
+                .map(|e| e.message().to_owned())
+        };
+        assert_eq!(compile(&deep_path(32)), None);
+        assert_eq!(
+            compile(&deep_path(33)),
+            Some(too_deep("ProjectionExpression", 33))
+        );
+        assert!(
+            compile(&format!("q, q, {}", deep_path(33)))
+                .is_some_and(|m| m.contains("Two document paths overlap"))
+        );
+        // The path is counted once its names resolve, ahead of a later name.
+        assert_eq!(
+            compile(&format!("{}, #zz", deep_path(33))),
+            Some(too_deep("ProjectionExpression", 33))
+        );
+        assert!(
+            compile(&format!("#zz.{}", deep_path(33)))
+                .is_some_and(|m| m.contains("attribute name") && m.contains("#zz"))
+        );
+    }
+
+    #[test]
+    fn a_key_condition_path_of_more_than_32_levels_is_refused_with_its_levels() {
+        let limits = LimitsConfig::default();
+        let values = HashMap::from([(":k".to_owned(), AttributeValue::S("x".to_owned()))]);
+        let maps = build_expression_maps(None, Some(&values));
+        let parse = |expr: &str| {
+            parse_key_condition_expr(expr, &maps, &limits)
+                .err()
+                .map(|e| e.message().to_owned())
+        };
+        assert_eq!(
+            parse(&format!("{} = :k", deep_path(32))),
+            Some(
+                "Invalid KeyConditionExpression: KeyConditionExpressions cannot have conditions on nested attributes"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            parse(&format!("{} = :k", deep_path(33))),
+            Some(too_deep("KeyConditionExpression", 33))
+        );
+        assert!(
+            parse(&format!("pk = :k AND {} junk", deep_path(33)))
+                .is_some_and(|m| !m.contains("nesting levels"))
+        );
+        // Index steps count: a and 32 steps are 33 levels.
+        let indexed = |steps: usize| (1..=steps).fold("a".to_owned(), |p, i| format!("{p}[{i}]"));
+        assert_eq!(
+            parse(&format!("pk = :k AND {} = :k", indexed(32))),
+            Some(too_deep("KeyConditionExpression", 33))
+        );
+        // One pass in text order (#597, measured 2026-11-12): a path's names,
+        // then its levels, then the next value or path.
+        for expr in [
+            format!("{} = :k AND pk = :nope", deep_path(33)),
+            format!("{} = :k AND #zz = :k", deep_path(33)),
+            format!("pk = :k AND {} = :nope", deep_path(33)),
+            format!("pk = :k AND begins_with({}, :nope)", deep_path(33)),
+        ] {
+            assert_eq!(
+                parse(&expr),
+                Some(too_deep("KeyConditionExpression", 33)),
+                "{expr}"
+            );
+        }
+        // The names are read before the levels are counted.
+        for expr in [
+            format!("pk = :k AND #zz.{} = :k", deep_path(33)),
+            format!("#zz = :k AND {} = :k", deep_path(33)),
+        ] {
+            assert!(
+                parse(&expr).is_some_and(|m| m.contains("not defined") && m.contains("#zz")),
+                "{expr}"
+            );
+        }
+    }
+
     /// `parse_key_condition_expr` reads the request's `ExpressionAttributeNames`
     /// and `ExpressionAttributeValues`, keyed with `#` and `:` as a request
     /// carries them: a duplicate written through `#p` and an undefined `#u`

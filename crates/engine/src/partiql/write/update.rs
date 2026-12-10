@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionMaps, UpdateAction};
+use extenddb_core::expression::{ExpressionMaps, MAX_PATH_LEVELS, UpdateAction, check_path_levels};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{
-    Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
+    Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement, UpdateTarget,
 };
 use extenddb_core::types::{AttributeValue, TableKeyInfo};
 use extenddb_core::validation::validate_index_key_literal_operands;
@@ -243,14 +243,24 @@ pub(crate) async fn build_update_parts(
     })
 }
 
-/// Refuse an `UPDATE` whose targets name one document path twice, a path and
-/// a path inside it, or one element both as a map member and as a list
-/// element. The targets are taken in this order: the `SET` targets, the
-/// attributes `set_add` and `set_delete` assign, then the `REMOVE` paths, and
-/// each is compared with the ones before it. Nothing is read or written
-/// (measured 2026-11-02: `SET q = 1, q = 2`, `SET q = 1 REMOVE q`, `set_add`
-/// twice on one set, a `SET` beside a `set_add` of the same attribute, and
-/// `SET m = {...}, m.a = 2`, with and without `RETURNING`; measured
+/// Refuse an `UPDATE` whose statement names a document path of more than 32
+/// levels, or whose targets name one document path twice, a path and a path
+/// inside it, or one element both as a map member and as a list element. The
+/// service refuses the nesting before it reads the table, taking the targets
+/// and the paths in their values in the order the statement writes them, so
+/// a path with too many levels ahead of an overlap gets the nesting text and
+/// one after it gets the overlap text; a path in the `WHERE` comes after the
+/// targets (measured 2026-12-07). A path both too deep and overlapping gets
+/// the nesting text, written first or last (measured 2026-12-08:
+/// `SET <33> = 1, a = 2` and `SET a = 2, <33> = 1`). A statement with fewer
+/// parameters than `?` gets the parameter count refusal first, so `bound` is
+/// false then and no nesting is checked. The overlap is looked for in this
+/// order: the `SET` targets, the attributes `set_add` and `set_delete`
+/// assign, then the `REMOVE` paths, and each is compared with the ones before
+/// it. Nothing is read or written (measured 2026-11-02: `SET q = 1, q = 2`,
+/// `SET q = 1 REMOVE q`, `set_add` twice on one set, a `SET` beside a
+/// `set_add` of the same attribute, and `SET m = {...}, m.a = 2`, with and
+/// without `RETURNING`; measured
 /// 2026-11-03: `SET a.b = 1, a[0] = 2` on an item where a is a map, a list or
 /// absent, and on a missing item).
 ///
@@ -261,8 +271,8 @@ pub(crate) async fn build_update_parts(
 ///
 /// # Errors
 ///
-/// Returns the service's message for the first such pair.
-pub(crate) fn check_overlapping_paths(update: &UpdateStatement) -> Result<(), String> {
+/// Returns the service's message for the first such path or pair.
+pub(crate) fn check_overlapping_paths(update: &UpdateStatement, bound: bool) -> Result<(), String> {
     let paths: Vec<&Path> = update
         .sets
         .iter()
@@ -270,7 +280,63 @@ pub(crate) fn check_overlapping_paths(update: &UpdateStatement) -> Result<(), St
         .chain(update.set_members.iter().map(|action| &action.path))
         .chain(&update.removes)
         .collect();
-    first_overlap(&paths)
+    if bound {
+        check_levels_in_order(update, &paths)?;
+    }
+    first_overlap(&paths)?;
+    if bound && let Some(where_clause) = &update.where_clause {
+        let mut read = Vec::new();
+        where_clause.collect_paths(&mut read);
+        too_deep(read)?;
+    }
+    Ok(())
+}
+
+/// Refuse the first target, or path in a value, with too many levels, in
+/// written order, after the overlaps among the targets written ahead of it.
+fn check_levels_in_order(update: &UpdateStatement, paths: &[&Path]) -> Result<(), String> {
+    let (mut sets, mut members, mut removes) = (
+        update.sets.iter(),
+        update.set_members.iter(),
+        update.removes.iter(),
+    );
+    let mut ahead: Vec<&Path> = Vec::new();
+    for kind in &update.target_order {
+        let (target, value) = match kind {
+            UpdateTarget::Set => sets.next().map(|a| (&a.path, Some(&a.value))),
+            UpdateTarget::SetMembers => members.next().map(|a| (&a.path, Some(&a.members))),
+            UpdateTarget::Remove => removes.next().map(|path| (path, None)),
+        }
+        .ok_or("an update target is missing")?;
+        let mut read = vec![target];
+        if let Some(value) = value {
+            value.collect_paths(&mut read);
+        }
+        if read
+            .iter()
+            .any(|path| 1 + path.steps.len() > MAX_PATH_LEVELS)
+        {
+            // The targets written ahead are compared among themselves in the
+            // order below, not in the order written.
+            let before: Vec<&Path> = paths
+                .iter()
+                .copied()
+                .filter(|path| ahead.iter().any(|a| std::ptr::eq(*a, *path)))
+                .collect();
+            first_overlap(&before)?;
+            return too_deep(read);
+        }
+        ahead.push(target);
+    }
+    Ok(())
+}
+
+/// Refuse the first of `paths` with more than 32 levels.
+fn too_deep(paths: Vec<&Path>) -> Result<(), String> {
+    paths
+        .iter()
+        .find(|path| 1 + path.steps.len() > MAX_PATH_LEVELS)
+        .map_or(Ok(()), |path| check_path_levels(1 + path.steps.len()))
 }
 
 /// Refuse the first of `paths` that names one document path with a path

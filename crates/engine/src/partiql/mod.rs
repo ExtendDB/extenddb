@@ -353,7 +353,9 @@ pub(crate) fn check_parameters(parameters: Option<&Value>) -> Result<(), String>
 /// that `ExecuteStatement` reports a projected call once the target is
 /// resolved; the condition's literals come ahead of the operand types and
 /// the written values after them, and the written values ahead of
-/// overlapping paths (measured 2026-11-06, see `values`).
+/// overlapping paths (measured 2026-11-06, see `values`). The update's paths
+/// are taken in order, each refused for more than 32 levels before it is
+/// compared with the paths ahead of it (measured 2026-12-07).
 ///
 /// # Errors
 ///
@@ -373,7 +375,9 @@ pub(crate) fn check_statement(
     check_ordering_operands(stmt, params)?;
     check_written_values(stmt, source)?;
     match stmt {
-        Statement::Update(update) => write::check_overlapping_paths(update),
+        Statement::Update(update) => {
+            write::check_overlapping_paths(update, params.len() >= stmt.parameter_count())
+        }
         _ => Ok(()),
     }
 }

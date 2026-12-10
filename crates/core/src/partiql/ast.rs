@@ -67,6 +67,55 @@ impl Statement {
     }
 }
 
+impl Operand {
+    /// Append the paths the operand reads, in written order.
+    pub fn collect_paths<'a>(&'a self, out: &mut Vec<&'a Path>) {
+        match self {
+            Operand::Path(path) => out.push(path),
+            Operand::Arith(left, _, right) => {
+                left.collect_paths(out);
+                right.collect_paths(out);
+            }
+            Operand::Function(_, args) => args.iter().for_each(|arg| arg.collect_paths(out)),
+            Operand::Literal(_) | Operand::Parameter(_) => {}
+        }
+    }
+}
+
+impl WhereExpr {
+    /// Append the paths the condition reads, in written order.
+    pub fn collect_paths<'a>(&'a self, out: &mut Vec<&'a Path>) {
+        match self {
+            WhereExpr::Compare(left, _, right)
+            | WhereExpr::BeginsWith(left, right)
+            | WhereExpr::Contains(left, right)
+            | WhereExpr::AttributeType(left, right) => {
+                left.collect_paths(out);
+                right.collect_paths(out);
+            }
+            WhereExpr::Between(value, low, high) => {
+                for operand in [value, low, high] {
+                    operand.collect_paths(out);
+                }
+            }
+            WhereExpr::In(value, items) => {
+                value.collect_paths(out);
+                items.iter().for_each(|item| item.collect_paths(out));
+            }
+            WhereExpr::Function(_, args) => args.iter().for_each(|arg| arg.collect_paths(out)),
+            WhereExpr::IsType(operand, ..) => operand.collect_paths(out),
+            WhereExpr::IsMissing(path, _) => out.push(path),
+            WhereExpr::And(left, right) | WhereExpr::Or(left, right) => {
+                left.collect_paths(out);
+                right.collect_paths(out);
+            }
+            WhereExpr::Not(inner) | WhereExpr::ComparedWithBoolean(inner, _) => {
+                inner.collect_paths(out);
+            }
+        }
+    }
+}
+
 fn where_parameters(expr: &WhereExpr, count: &mut usize) {
     match expr {
         WhereExpr::Compare(left, _, right)
@@ -150,10 +199,21 @@ pub struct UpdateStatement {
     pub removes: Vec<Path>,
     /// `SET a = set_add(a, ...)` and `SET a = set_delete(a, ...)` assignments.
     pub set_members: Vec<SetMembersAction>,
+    /// Which of the three lists each target came from, in the order the
+    /// statement writes them.
+    pub target_order: Vec<UpdateTarget>,
     /// `None` only in the FROM-first form, whose grammar makes WHERE optional;
     /// execution refuses it with the full-key message.
     pub where_clause: Option<WhereExpr>,
     pub returning: Option<Returning>,
+}
+
+/// The list of an [`UpdateStatement`] that holds one target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTarget {
+    Set,
+    SetMembers,
+    Remove,
 }
 
 /// `DELETE FROM <table> WHERE <full key> [AND <condition>] [RETURNING ALL OLD *]`.
