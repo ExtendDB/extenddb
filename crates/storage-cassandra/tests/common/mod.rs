@@ -17,6 +17,76 @@ use std::sync::Arc;
 /// Keyspaces queued for async drop between tests.
 static PENDING_DROPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// `migrate_catalog_keyspace` of `<prefix>_catalog` for a test's setup, run
+/// again while it stops on a request that got no answer within its bound,
+/// up to three runs (#1600). A schema statement waits
+/// behind every other schema change on its node. With the tests of a binary
+/// running at once, one can take longer than the bound, and the runner then
+/// stops on it, as `LOCKED_DDL_TIMEOUT` describes; a deployment runs it
+/// again. The runner applies only what an earlier run did not commit.
+pub async fn migrate_catalog(
+    session: Arc<CassandraSession>,
+    prefix: &str,
+    timeout: std::time::Duration,
+) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
+    use extenddb_storage::migrations::MigrationError;
+    fn no_answer(error: &MigrationError) -> bool {
+        match error {
+            MigrationError::Stopped { error, .. } => no_answer(error),
+            MigrationError::Store(text) => text.contains("no answer within"),
+            _ => false,
+        }
+    }
+    let mut run = 1;
+    loop {
+        match extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+            session.clone(),
+            prefix,
+            "test",
+            timeout,
+        )
+        .await
+        {
+            Err(error) if run < 3 && no_answer(&error) => {
+                eprintln!(
+                    "{prefix}: catalog migration run {run} stopped ({error}); running it again"
+                );
+                run += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The answer to `statement`, sent again while Cassandra answers it with a
+/// read or a write timeout, up to five sends. For a setup statement on a
+/// loaded node. Only for statements that give the same result when they
+/// run twice.
+pub async fn retry_timeouts<T, F, Fut>(mut statement: F) -> Result<T, cdrs_tokio::error::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, cdrs_tokio::error::Error>>,
+{
+    use cdrs_tokio::frame::message_error::ErrorType;
+    let mut send = 1;
+    loop {
+        match statement().await {
+            Err(cdrs_tokio::error::Error::Server { body, .. })
+                if send < 5
+                    && matches!(
+                        body.ty,
+                        ErrorType::ReadTimeout(_) | ErrorType::WriteTimeout(_)
+                    ) =>
+            {
+                eprintln!("send {send} timed out ({}); sending it again", body.message);
+                tokio::time::sleep(std::time::Duration::from_millis(200 * send)).await;
+                send += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 pub fn queue_keyspace_drop(keyspace: String) {
     if let Ok(mut q) = PENDING_DROPS.lock() {
         q.push(keyspace);
@@ -94,10 +164,9 @@ pub async fn ensure_test_account(
     }
     ensure_keyspace_rf(engine, catalog_keyspace).await?;
     // Always run the migrations: the runner applies only what is missing.
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+    migrate_catalog(
         engine.session_arc(),
         "extenddb_ttl_test",
-        "test",
         std::time::Duration::from_secs(120),
     )
     .await
@@ -634,10 +703,9 @@ pub async fn setup_engine() -> CassandraEngine {
         .await
         .unwrap();
     // Always run the migrations: the runner applies only what is missing.
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+    migrate_catalog(
         engine.session_arc(),
         &config.keyspace_prefix,
-        "test",
         std::time::Duration::from_secs(120),
     )
     .await
@@ -688,10 +756,9 @@ pub async fn isolated_engine(tag: &str) -> IsolatedEngine {
     let catalog_ks = engine.catalog_keyspace();
     engine.create_keyspace(&catalog_ks).await.unwrap();
     ensure_keyspace_rf(&engine, &catalog_ks).await.unwrap();
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+    migrate_catalog(
         engine.session_arc(),
         &config.keyspace_prefix,
-        "test",
         std::time::Duration::from_secs(120),
     )
     .await
@@ -1154,11 +1221,15 @@ pub async fn emptied_partition(
         values.extend([Value::from(pk), sk.clone()]);
     }
     cql.push_str("APPLY BATCH");
-    engine
-        .session_arc()
-        .query_with_values(cql, cdrs_tokio::query::QueryValues::SimpleValues(values))
-        .await
-        .expect("emptied partition");
+    let session = engine.session_arc();
+    retry_timeouts(|| {
+        session.query_with_values(
+            cql.clone(),
+            cdrs_tokio::query::QueryValues::SimpleValues(values.clone()),
+        )
+    })
+    .await
+    .expect("emptied partition");
 }
 
 /// `column` of `system_views.<view>` for `table`'s data table: one of
