@@ -196,7 +196,10 @@ rows in one batch (issue #1765).
 - A delete on a table without TTL past the budget takes the hold where the one
   batch took the fence, then runs two batches (one without a stream) and the
   row's lightweight transaction where the one batch ran one batch
-  (LATENCY2_PLACEHOLDER). On a table with TTL it runs two batches (one without
+  (on one Cassandra 4.1 node, 50 deletes of a 100,000-byte item with a GSI, an
+  LSI and a stream took a median of 9.78 ms and 9.39 ms in two runs, against
+  9.53 ms and 9.17 ms with the row deleted at the host clock and 8.56 ms and
+  8.43 ms with the tombstones run before the fence). On a table with TTL it runs two batches (one without
   a stream) and the row's lightweight transaction where the one batch ran one
   batch.
 - A marker is handed over once the write's batches have run. A process that
