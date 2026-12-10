@@ -3,7 +3,7 @@
 
 //! Concurrent token checks of a TransactWriteItems (#1718). Each round
 //! starts its sends at one barrier, and each send keeps its transaction
-//! open 20 ms after its check, as a send does while it writes. The answers
+//! open 100 ms after its check, as a send does while it writes. The answers
 //! are the service's (measured in us-east-1 on 2026-12-10, 8 sends released
 //! together, client retries off): sends of a committed token replay, or
 //! answer a mismatch for other parameters; while a send runs, a send of the
@@ -18,7 +18,7 @@ use extenddb_storage::error::StorageError;
 use super::tx_helpers_token_tests::{ACCOUNT, FP_A, FP_B, drop_schema, scratch};
 use super::tx_token::check_idempotency_token_in_tx;
 
-const HOLD: Duration = Duration::from_millis(20);
+const HOLD: Duration = Duration::from_millis(100);
 
 /// The answers of sends of `fingerprints` with `token`, started together.
 async fn burst(
