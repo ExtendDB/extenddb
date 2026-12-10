@@ -12,7 +12,7 @@ use extenddb_core::types::{Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::{DataEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::{
-    pause_split_write_before, set_hold_seconds, set_host_clock_behind,
+    pause_split_write_before, set_hold_seconds, with_host_clock_behind,
 };
 
 use crate::helpers::setup_engine;
@@ -285,21 +285,18 @@ async fn test_a_put_after_a_hold_expired_at_the_row_delete_is_kept() {
     .await;
 }
 
-/// A PutItem sent right after a large delete is stored with both index rows.
-/// On a TTL table the host clock runs 50 ms ahead of the nodes'. A delete
-/// whose batches were stamped with a clock ahead of the put's ballot (that
-/// host clock, or a coordinator's) would hide the put's item.
+/// A PutItem sent right after a large delete, run with the host clock 50 ms
+/// ahead, is stored with both index rows. A delete whose batches were stamped
+/// with a clock ahead of the put's ballot (that host clock, or a
+/// coordinator's) would hide the put's item.
 async fn a_put_right_after_a_delete_stamped_ahead(name: &str, ttl: bool) {
     let shape = indexed(ttl);
     let engine = setup_engine().await;
     let (key_info, _guard) = create(&engine, name, shape).await;
-    if ttl {
-        set_host_clock_behind(&keyspace(&key_info), -50_000);
-    }
     let first = item(ttl, "1");
     let second = item(ttl, "2");
     put(&engine, &key_info, shape, &first).await;
-    delete(&engine, &key_info, shape, &first).await;
+    with_host_clock_behind(-50_000, delete(&engine, &key_info, shape, &first)).await;
     put(&engine, &key_info, shape, &second).await;
     assert_eq!(
         state(&engine, &key_info).await,

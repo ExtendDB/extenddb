@@ -81,35 +81,33 @@ pub fn pause_delete_before_fence(keyspace: &str) -> Arc<SplitPause> {
 }
 
 #[cfg(feature = "test-hooks")]
-static CLOCK_BEHIND: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// Make every claimed delete in `keyspace` pin its mutation timestamp
-/// `micros` behind the host clock, as on a host whose clock trails the
-/// Cassandra nodes' (ahead when `micros` is negative). Stays set until set
-/// to 0.
-#[cfg(feature = "test-hooks")]
-pub fn set_host_clock_behind(keyspace: &str, micros: i64) {
-    CLOCK_BEHIND
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(keyspace.to_owned(), micros);
+tokio::task_local! {
+    static CLOCK_BEHIND: i64;
 }
 
-/// How far behind a test set the host clock for `keyspace`, 0 without the
+/// Run `operation` with every host clock read on its task (`version::now_micros`)
+/// `micros` behind, or ahead when `micros` is negative, as on a host whose
+/// clock trails or leads the Cassandra nodes'. A delete reads that clock for
+/// its index tombstones' stamp on a null or counter version and for a claimed
+/// delete's mutation timestamp; any other clock read put on the delete path
+/// goes through the same function.
+#[cfg(feature = "test-hooks")]
+pub async fn with_host_clock_behind<F: std::future::Future>(
+    micros: i64,
+    operation: F,
+) -> F::Output {
+    CLOCK_BEHIND.scope(micros, operation).await
+}
+
+/// How far behind a test runs the host clock on this task, 0 without the
 /// `test-hooks` feature.
-pub(crate) fn host_clock_behind(keyspace: &str) -> i64 {
+pub(crate) fn host_clock_offset() -> i64 {
     #[cfg(feature = "test-hooks")]
     {
-        if let Some(micros) = CLOCK_BEHIND
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(keyspace)
-        {
-            return *micros;
+        if let Ok(micros) = CLOCK_BEHIND.try_with(|micros| *micros) {
+            return micros;
         }
     }
-    let _ = keyspace;
     0
 }
 

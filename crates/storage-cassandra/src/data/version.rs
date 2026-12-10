@@ -51,7 +51,7 @@ pub const AHEAD_WARNING_MICROS: i64 = 1_000_000;
 
 /// Microseconds since the Unix epoch, the domain of Cassandra write timestamps.
 pub fn now_micros() -> i64 {
-    chrono::Utc::now().timestamp_micros()
+    chrono::Utc::now().timestamp_micros() - super::write_batches::fault::host_clock_offset()
 }
 
 /// The version a write stores for a row whose current version is `previous`

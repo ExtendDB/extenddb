@@ -363,7 +363,7 @@ impl CassandraEngine {
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
-                    chrono::Utc::now().timestamp_millis(),
+                    super::version::now_micros() / 1_000,
                 )
                 .await?;
                 let fence_cql = format!(
@@ -400,8 +400,7 @@ impl CassandraEngine {
                 }
                 return Ok(if return_old { Some(old_item) } else { None });
             };
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros()
-                - super::write_batches::fault::host_clock_behind(&data_keyspace);
+            let mutation_timestamp = super::version::now_micros();
 
             // Delete the item (with index updates if needed).
             let delete_cql =
@@ -600,7 +599,7 @@ impl CassandraEngine {
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
-                    chrono::Utc::now().timestamp_millis(),
+                    super::version::now_micros() / 1_000,
                 )
                 .await?;
                 let fence_cql = format!(
@@ -639,8 +638,7 @@ impl CassandraEngine {
             // yet strictly older than anything a later owner commits. A request
             // suspended past its claim lifetime therefore loses to that later
             // owner instead of overwriting it.
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros()
-                - super::write_batches::fault::host_clock_behind(&data_keyspace);
+            let mutation_timestamp = super::version::now_micros();
 
             // Delete the item (with index updates if needed).
             let delete_cql = format!("DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
