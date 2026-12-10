@@ -200,9 +200,11 @@ fn every_batch_carries_the_levels_and_the_timestamp() {
     let batches = units.into_batches(Some(1_700_000_000_000_000)).unwrap();
     assert_eq!(batches.len(), 3);
     for batch in &batches {
+        // consistency-policy-ok: asserts the level the policy set.
         assert_eq!(batch.request.consistency, Consistency::LocalQuorum);
         assert_eq!(
             batch.request.serial_consistency,
+            // consistency-policy-ok: asserts the level the policy set.
             Some(Consistency::LocalSerial)
         );
         assert_eq!(batch.request.timestamp, Some(1_700_000_000_000_000));
