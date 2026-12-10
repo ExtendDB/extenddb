@@ -18,7 +18,7 @@ use rustls::{ClientConfig, RootCertStore};
 
 use crate::cassandra_util::CassandraSession;
 use crate::config::{CassandraStorageConfig, CassandraTlsConfig};
-use crate::engine::{build_failed, build_session};
+use crate::session::{build_failed, build_session};
 
 /// The section the messages name a key by.
 const SECTION: &str = "[storage.cassandra.tls]";
