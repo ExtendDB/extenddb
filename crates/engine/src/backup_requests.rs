@@ -362,7 +362,10 @@ impl ListBackupsCursor {
 }
 
 /// `BackupTypeFilter` members (`ListBackupsInput.BackupType`).
-const BACKUP_TYPE_FILTERS: [&str; 4] = ["USER", "SYSTEM", "AWS_BACKUP", "ALL"];
+///
+/// The order is the one DynamoDB lists in the `backupType` refusal text; the
+/// refusal joins the values in this order.
+const BACKUP_TYPE_FILTERS: [&str; 4] = ["ALL", "AWS_BACKUP", "USER", "SYSTEM"];
 
 /// The `ListBackups` members that narrow the listing, applied before paging
 /// so the cursor and `Limit` count only backups that pass.

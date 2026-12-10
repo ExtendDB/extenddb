@@ -94,7 +94,7 @@ impl PartiqlExecutor for OperationContext {
         // The parse refuses an EXISTS statement (see
         // `parse_for_execute_statement`), after a parameter refused for its
         // content (measured 2026-11-18).
-        let statement = parse_for_execute_statement(&req.statement, req.parameters.len())
+        let statement = parse_for_execute_statement(&req.statement, &req.parameters)
             .map_err(|e| DynamoDbError::ValidationException(e.message))?;
         match &statement {
             // A projected call (`COUNT(*)`) is reported once the target is

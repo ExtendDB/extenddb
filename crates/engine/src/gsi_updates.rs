@@ -32,8 +32,11 @@
 //!   index update of a switch to PROVISIONED) is refused as not yet
 //!   supported, as before this rule existed.
 //!
-//! A `Create` has a valid name, a key schema of defined attributes, and (when
-//! given) a throughput of at least 1 unit each; a `Delete` has a valid name.
+//! A `Create` has a valid name, (when given) a throughput of at least 1 unit
+//! each, and the key schema [`crate::gsi_create_keys`] checks; a `Delete` has
+//! a valid name.
+
+use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{BillingMode, BillingModeSummary, UpdateTableInput};
@@ -166,12 +169,34 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
     let Some(updates) = &input.global_secondary_index_updates else {
         return Ok(());
     };
+    // The member rules of every element come first, before any other rule of
+    // any element (measured 2026-12-09): an index name, a Create's throughput
+    // minimum and an empty Create key schema in a later element answer before
+    // an earlier element's two actions, undefined key or key schema length,
+    // and before the per-index rule.
+    for (position, update) in updates.iter().enumerate() {
+        if let Some(create) = &update.create {
+            validate_update_index_name(&create.index_name, position, "create")?;
+            extenddb_core::validation::validate_index_throughput_minimum(
+                &create.index_name,
+                create.provisioned_throughput.as_ref(),
+            )?;
+            crate::gsi_create_keys::refuse_empty_key_schema(create)?;
+        }
+        if let Some(upd) = &update.update {
+            validate_update_index_name(&upd.index_name, position, "update")?;
+        }
+        if let Some(delete) = &update.delete {
+            validate_update_index_name(&delete.index_name, position, "delete")?;
+        }
+    }
     // Rows T3b and V3c: the per-index rule is applied to every name in every
     // element before any element is looked at on its own, so an element that
     // names one index twice (an Update and a Delete of `gsi`, row T3b) answers
     // it rather than the one-action rule; two actions on different indexes
-    // (rows V1a, V1b) pass this and reach the one-action rule below.
-    let mut seen: Vec<&str> = Vec::new();
+    // (rows V1a, V1b) pass this and reach the one-action rule below. The names
+    // are kept in a set, so the rule costs one probe per name.
+    let mut seen: HashSet<&str> = HashSet::new();
     for update in updates {
         for name in [
             update.create.as_ref().map(|c| c.index_name.as_str()),
@@ -181,15 +206,16 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
         .into_iter()
         .flatten()
         {
-            if seen.contains(&name) {
+            if !seen.insert(name) {
                 return Err(DynamoDbError::ValidationException(one_update_per_index(
                     name,
                 )));
             }
-            seen.push(name);
         }
     }
-    for (position, update) in updates.iter().enumerate() {
+    let mut defined =
+        crate::gsi_create_keys::DefinedNames::new(input.attribute_definitions.as_deref());
+    for update in updates {
         let actions = usize::from(update.create.is_some())
             + usize::from(update.update.is_some())
             + usize::from(update.delete.is_some());
@@ -211,7 +237,6 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
             // a throughput beside it is refused here, in every billing mode;
             // one without it is refused by [`refuse_bare_updates`] once the
             // table's billing mode is known.
-            validate_update_index_name(&upd.index_name, position, "update")?;
             if upd.warm_throughput.is_some() && upd.carries_throughput() {
                 return Err(DynamoDbError::ValidationException(
                     index_warm_throughput_only_operation(&upd.index_name),
@@ -219,61 +244,7 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
             }
         }
         if let Some(create) = &update.create {
-            validate_update_index_name(&create.index_name, position, "create")?;
-            extenddb_core::validation::validate_index_throughput_minimum(
-                &create.index_name,
-                create.provisioned_throughput.as_ref(),
-            )?;
-            if create.key_schema.is_empty() {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: KeySchema must not be empty for \
-                     GSI creation"
-                        .to_owned(),
-                ));
-            }
-            // Every key attribute must be in AttributeDefinitions. The
-            // service's sentence depends on the member's shape (measured
-            // 2026-10-25 and 2026-11-25): absent names the index; fewer
-            // definitions than the index has keys has its own sentence;
-            // otherwise the sentence lists every key of the index and every
-            // definition (the CreateTable sentence, whose CreateTable copy
-            // lives in core's validation and is not shared with this path).
-            let defs = match &input.attribute_definitions {
-                None => {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "One or more parameter values were invalid: AttributeDefinitions is not specified for index: {}",
-                        create.index_name
-                    )));
-                }
-                Some(defs) if defs.len() < create.key_schema.len() => {
-                    return Err(DynamoDbError::ValidationException(
-                        "Invalid KeySchema: Some index key attribute have no definition".to_owned(),
-                    ));
-                }
-                Some(defs) => defs,
-            };
-            if !create
-                .key_schema
-                .iter()
-                .all(|ks| defs.iter().any(|ad| ad.attribute_name == ks.attribute_name))
-            {
-                let keys: Vec<&str> = create
-                    .key_schema
-                    .iter()
-                    .map(|ks| ks.attribute_name.as_str())
-                    .collect();
-                let defined: Vec<&str> = defs.iter().map(|ad| ad.attribute_name.as_str()).collect();
-                return Err(DynamoDbError::ValidationException(format!(
-                    "One or more parameter values were invalid: Some index key attributes \
-                     are not defined in AttributeDefinitions. Keys: [{}], \
-                     AttributeDefinitions: [{}]",
-                    keys.join(", "),
-                    defined.join(", ")
-                )));
-            }
-        }
-        if let Some(delete) = &update.delete {
-            validate_update_index_name(&delete.index_name, position, "delete")?;
+            crate::gsi_create_keys::validate_create_key_schema(create, &mut defined)?;
         }
     }
     Ok(())

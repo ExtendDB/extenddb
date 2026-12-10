@@ -27,6 +27,8 @@ ExtendDB always runs as a daemon. On startup it:
 7. Starts the HTTP server
 8. Spawns background tasks (log level polling, stream cleanup, TTL expiry)
 
+The `extenddb serve` that started the daemon returns once the daemon answers `GET /health`, and exits 1 when the daemon exits first. Before it answers, the daemon connects to its storage backend and runs its startup recovery, such as an index rebuild after a crash. A daemon that has not answered within 60 seconds is reported started with a warning, and it goes on starting. `extenddb healthcheck` reports when it answers. `serve --foreground` runs the server itself and does not wait.
+
 ### Checking Status
 
 ```bash
@@ -846,7 +848,7 @@ DynamoDB. The `Resource` element of a policy is matched field by field, and a
 | GetRecords | the stream the shard iterator reads |
 | ListStreams | `table/<name>/stream/*` when a table is named, else `table/*/stream/*` |
 | DescribeBackup, DeleteBackup | the `BackupArn` |
-| CreateBackup, DescribeContinuousBackups, UpdateContinuousBackups | `table/<name>` (an `UpdateContinuousBackups` that enables point-in-time recovery is refused before authorization) |
+| CreateBackup, DescribeContinuousBackups, UpdateContinuousBackups | `table/<name>` |
 | ExportTableToPointInTime | the source `table/<name>` |
 | ImportTable | the new `table/<name>` |
 | RestoreTableFromBackup | the backup ARN, plus Scan, Query, GetItem, PutItem, UpdateItem, DeleteItem and BatchWriteItem on the target `table/<name>` |

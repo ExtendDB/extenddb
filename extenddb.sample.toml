@@ -143,6 +143,26 @@
 # most 86400.
 # catalog_upgrade_lock_timeout = 60
 
+# Developer-mode builds only. A single string of comma-separated bare host
+# names (no port, scheme or wildcard) a browser request may use, beyond an IP
+# address, `localhost` and any `.localhost` name. A dev-mode server refuses a
+# browser request (one carrying an `Origin` or `Sec-Fetch-Site` header) whose
+# host is none of these, and checks every request to `/management` and
+# `/metrics` the same way whether or not it carries either header. This keeps
+# a page whose name resolves to the loopback address from driving the local
+# server. A listed name is trusted for browser requests as `localhost` is.
+# List a name that resolves to the loopback address only when you control
+# that resolution where the browser runs, such as a hosts-file entry, and do
+# not list a single-label Compose service name for a browser on the host. A
+# client in another container needs no listed name for the management routes
+# or `/metrics` if it uses an IP address, such as the dev container's
+# address, or runs `extenddb manage --endpoint http://127.0.0.1:18080` in the
+# dev container with `docker exec`. Entries that are not bare host names are
+# dropped with a startup warning. A production build does not use the value,
+# but an array or a table still stops it at startup. Environment override:
+# `EXTENDDB__SERVER__DEV_ALLOWED_HOSTS`. No default.
+# dev_allowed_hosts = "app.test,api.test"
+
 [server.tls]
 # Transport Layer Security (TLS) is mandatory. `extenddb init` generates a
 # self-signed certificate; replace it with one signed by a certificate
