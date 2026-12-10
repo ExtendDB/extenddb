@@ -16,9 +16,9 @@
 //!
 //! A write lists its statements as [`Units`], in the order they run. A unit is
 //! one or more statements on a single partition key, which must commit
-//! together. [`Units::into_batches`] keeps every unit in one batch while they
-//! total at most [`BATCH_BUDGET_BYTES`], which is the batch the write sent
-//! before this module existed. Past the budget it packs the units, in order,
+//! together. [`Units::into_record_batches`] keeps every unit in one batch
+//! while they total at most [`BATCH_BUDGET_BYTES`], which is the batch the
+//! write sent before this module existed. Past the budget it packs the units, in order,
 //! into batches of at most the budget, and a unit larger than the budget runs
 //! as a batch of its own, which Cassandra accepts because it writes one
 //! partition key. The batches then run one after another, so a failure between
@@ -35,6 +35,7 @@ use super::index::{IndexMeta, item_has_index_keys, sync_indexes_at};
 use super::transact_stream::{SHARED_BATCH_BUDGET_BYTES, statement_bytes};
 use crate::CassandraEngine;
 use crate::cassandra_util::PolicySession as _;
+use crate::stream_util::UnstoredSequence;
 
 /// The most bytes, counting statement text and bound values, that one batch of
 /// a write may hold when it writes more than one partition key. The same
@@ -46,6 +47,25 @@ pub(super) const BATCH_BUDGET_BYTES: usize = SHARED_BATCH_BUDGET_BYTES;
 #[derive(Default)]
 pub(super) struct Units {
     units: Vec<Vec<BatchQuery>>,
+    record: Option<Record>,
+}
+
+/// The stream record among a write's units: the unit that stores it, the
+/// sequence number it holds until the batch that stores it returns
+/// (`stream_util::read_limit`), and the account whose test hook pauses before
+/// that batch.
+struct Record {
+    unit: usize,
+    unstored: Option<UnstoredSequence>,
+    account_id: String,
+}
+
+/// The stream record of a write's batches: the batch that stores it, and what
+/// [`Record`] holds.
+struct RecordBatch {
+    batch: usize,
+    unstored: Option<UnstoredSequence>,
+    account_id: String,
 }
 
 impl Units {
@@ -55,6 +75,23 @@ impl Units {
             BatchQuerySubj::QueryString(cql),
             values,
         )]);
+    }
+
+    /// The stream record of the write, `cql`, as a unit of its own. `unstored`
+    /// holds its sequence number until the batch that stores it returns.
+    pub(super) fn push_record(
+        &mut self,
+        cql: String,
+        unstored: Option<UnstoredSequence>,
+        account_id: &str,
+    ) {
+        debug_assert!(self.record.is_none(), "one stream record per write");
+        self.record = Some(Record {
+            unit: self.units.len(),
+            unstored,
+            account_id: account_id.to_owned(),
+        });
+        self.push(cql, QueryValues::SimpleValues(vec![]));
     }
 
     /// Each statement `builder` holds as a unit of its own.
@@ -111,6 +148,11 @@ impl Units {
 
     /// Append `other`'s units after these.
     pub(super) fn append(&mut self, other: Units) {
+        if let Some(mut record) = other.record {
+            debug_assert!(self.record.is_none(), "one stream record per write");
+            record.unit += self.units.len();
+            self.record = Some(record);
+        }
         self.units.extend(other.units);
     }
 
@@ -123,47 +165,48 @@ impl Units {
         self.units.iter().flatten().map(statement_bytes).sum()
     }
 
+    /// The batches of [`Self::into_record_batches`].
+    #[cfg(test)]
+    fn into_batches(self, timestamp: Option<i64>) -> Result<Vec<QueryBatch>, StorageError> {
+        Ok(self.into_record_batches(timestamp)?.0)
+    }
+
     /// The batches to run, in order, each at `LOCAL_QUORUM` with `timestamp`
-    /// as its write timestamp when one is given.
+    /// as its write timestamp when one is given, and the batch that stores
+    /// the stream record.
     ///
     /// Within [`BATCH_BUDGET_BYTES`] this is one batch of every statement.
     /// Past it, consecutive units share a batch while their total stays within
     /// the budget, and a unit over the budget runs alone.
-    pub(super) fn into_batches(
+    fn into_record_batches(
         self,
         timestamp: Option<i64>,
-    ) -> Result<Vec<QueryBatch>, StorageError> {
-        let groups = pack(self.units, BATCH_BUDGET_BYTES);
-        groups
+    ) -> Result<(Vec<QueryBatch>, Option<RecordBatch>), StorageError> {
+        let (groups, group_of) = pack_indexed(self.units, BATCH_BUDGET_BYTES);
+        let record = self.record.map(|record| RecordBatch {
+            batch: group_of[record.unit],
+            unstored: record.unstored,
+            account_id: record.account_id,
+        });
+        let batches = groups
             .into_iter()
-            .map(|queries| {
-                let mut builder = crate::cassandra_util::batch();
-                if let Some(timestamp) = timestamp {
-                    builder = builder.with_timestamp(timestamp);
-                }
-                let mut batch = builder
-                    .build()
-                    .map_err(|error| StorageError::Internal(error.to_string()))?;
-                batch.request.queries = queries;
-                Ok(batch)
-            })
-            .collect()
+            .map(|queries| batch_of(queries, timestamp))
+            .collect::<Result<_, _>>()?;
+        Ok((batches, record))
     }
 }
 
-impl Units {
-    /// Every statement as one batch, at `timestamp` when set.
-    fn into_one_batch(self, timestamp: Option<i64>) -> Result<QueryBatch, StorageError> {
-        let mut builder = crate::cassandra_util::batch();
-        if let Some(timestamp) = timestamp {
-            builder = builder.with_timestamp(timestamp);
-        }
-        let mut batch = builder
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        batch.request.queries = self.units.into_iter().flatten().collect();
-        Ok(batch)
+/// One logged batch of `queries`, at `timestamp` when set.
+fn batch_of(queries: Vec<BatchQuery>, timestamp: Option<i64>) -> Result<QueryBatch, StorageError> {
+    let mut builder = crate::cassandra_util::batch();
+    if let Some(timestamp) = timestamp {
+        builder = builder.with_timestamp(timestamp);
     }
+    let mut batch = builder
+        .build()
+        .map_err(|error| StorageError::Internal(error.to_string()))?;
+    batch.request.queries = queries;
+    Ok(batch)
 }
 
 /// The statements a builder holds, in order.
@@ -193,12 +236,20 @@ fn one_index_partition(
 
 /// Group `units` into batches of at most `budget` bytes, in order. Every unit
 /// lands in exactly one batch, and a unit over the budget is a batch alone.
+#[cfg(test)]
 fn pack(units: Vec<Vec<BatchQuery>>, budget: usize) -> Vec<Vec<BatchQuery>> {
+    pack_indexed(units, budget).0
+}
+
+/// The batches of [`pack`], and the batch each unit lands in.
+fn pack_indexed(units: Vec<Vec<BatchQuery>>, budget: usize) -> (Vec<Vec<BatchQuery>>, Vec<usize>) {
     let total: usize = units.iter().flatten().map(statement_bytes).sum();
     if total <= budget {
-        return vec![units.into_iter().flatten().collect()];
+        let group_of = vec![0; units.len()];
+        return (vec![units.into_iter().flatten().collect()], group_of);
     }
     let mut groups: Vec<Vec<BatchQuery>> = Vec::new();
+    let mut group_of = Vec::with_capacity(units.len());
     let mut current: Vec<BatchQuery> = Vec::new();
     let mut current_bytes = 0usize;
     for unit in units {
@@ -209,11 +260,12 @@ fn pack(units: Vec<Vec<BatchQuery>>, budget: usize) -> Vec<Vec<BatchQuery>> {
         }
         current_bytes += unit_bytes;
         current.extend(unit);
+        group_of.push(groups.len());
     }
     if !current.is_empty() {
         groups.push(current);
     }
-    groups
+    (groups, group_of)
 }
 
 impl CassandraEngine {
@@ -232,9 +284,10 @@ impl CassandraEngine {
         self.run_units(keyspace, units, timestamp, context).await
     }
 
-    /// Run `units` as [`Units::into_batches`] groups them, one batch after
+    /// Run `units` as [`Units::into_record_batches`] groups them, one batch after
     /// another, stopping at the first that fails. `context` names the write in
-    /// the error.
+    /// the error. A stream record's number stays held until the batch that
+    /// stores the record returns ([`run_batches`]).
     pub(super) async fn run_units(
         &self,
         keyspace: &str,
@@ -245,34 +298,13 @@ impl CassandraEngine {
         if units.is_empty() {
             return Ok(());
         }
-        let batches = units.into_batches(timestamp)?;
-        let split = batches.len() > 1;
-        for (index, batch) in batches.into_iter().enumerate() {
-            if split && fault::stops_at(keyspace, index).await {
-                return Err(StorageError::Internal(format!(
-                    "{context}: batch {index} stopped by a test hook"
-                )));
-            }
-            if let Some(delay) = fault::in_flight(keyspace) {
-                // A test models a batch in flight whose request is dropped:
-                // the batch lands `delay` later on a task of its own.
-                let session = self.session_arc();
-                let landed = tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    session.run_batch(batch).await.map(drop)
-                });
-                landed
-                    .await
-                    .map_err(|error| StorageError::Internal(error.to_string()))?
-                    .map_err(|error| StorageError::Internal(format!("{context}: {error}")))?;
-                continue;
-            }
-            self.session
-                .run_batch(batch)
-                .await
-                .map_err(|error| StorageError::Internal(format!("{context}: {error}")))?;
-        }
-        Ok(())
+        let (batches, record) = units.into_record_batches(timestamp)?;
+        let hooks = Hooks {
+            stops: batches.len() > 1,
+            in_flight: true,
+        };
+        self.run_batches(keyspace, batches, record, hooks, context)
+            .await
     }
 }
 
@@ -280,27 +312,128 @@ impl CassandraEngine {
     /// Run each of `steps` that holds a statement as one logged batch at its
     /// timestamp, whatever its size, in order, stopping at the first that
     /// fails. A test hook can stop or pause the run before any of them
-    /// (numbered from 0).
+    /// (numbered from 0). A stream record's number stays held until the batch
+    /// that stores the record returns ([`run_batches`]).
     pub(super) async fn run_sequence(
         &self,
         keyspace: &str,
         steps: Vec<(Units, Option<i64>)>,
         context: &str,
     ) -> Result<(), StorageError> {
-        let steps = steps.into_iter().filter(|(units, _)| !units.is_empty());
-        for (index, (units, timestamp)) in steps.enumerate() {
-            if fault::stops_at(keyspace, index).await {
-                return Err(StorageError::Internal(format!(
-                    "{context}: batch {index} stopped by a test hook"
-                )));
+        let mut batches = Vec::new();
+        let mut record = None;
+        for (units, timestamp) in steps.into_iter().filter(|(units, _)| !units.is_empty()) {
+            if let Some(held) = units.record {
+                record = Some(RecordBatch {
+                    batch: batches.len(),
+                    unstored: held.unstored,
+                    account_id: held.account_id,
+                });
             }
-            self.session
-                .run_batch(units.into_one_batch(timestamp)?)
-                .await
-                .map_err(|error| StorageError::Internal(format!("{context}: {error}")))?;
+            batches.push(batch_of(
+                units.units.into_iter().flatten().collect(),
+                timestamp,
+            )?);
         }
-        Ok(())
+        let hooks = Hooks {
+            stops: true,
+            in_flight: false,
+        };
+        self.run_batches(keyspace, batches, record, hooks, context)
+            .await
     }
+
+    /// Run `batches` in order, stopping at the first that fails.
+    ///
+    /// Before the batch that stores the stream record a test can pause the
+    /// write (`test_hooks::before_stream_record_batch`). The record's number
+    /// stays held until that batch returns, whether it stored the record or
+    /// failed, so a reader never moves past a number whose record can still
+    /// be stored. When the number is held, the batches run in a task that
+    /// owns it: a caller dropped while they run (a client that disconnects)
+    /// does not release the number, and the batches still run.
+    async fn run_batches(
+        &self,
+        keyspace: &str,
+        batches: Vec<QueryBatch>,
+        record: Option<RecordBatch>,
+        hooks: Hooks,
+        context: &str,
+    ) -> Result<(), StorageError> {
+        let held = record
+            .as_ref()
+            .is_some_and(|record| record.unstored.is_some());
+        let run = run_batches(
+            self.session_arc(),
+            keyspace.to_owned(),
+            batches,
+            record,
+            hooks,
+            context.to_owned(),
+        );
+        if !held {
+            return run.await;
+        }
+        tokio::spawn(run)
+            .await
+            .map_err(|error| StorageError::Internal(format!("{context}: {error}")))?
+    }
+}
+
+/// The test hooks a run of batches consults: a stop or pause before each
+/// batch, and a batch that lands late as one in flight.
+#[derive(Clone, Copy)]
+struct Hooks {
+    stops: bool,
+    in_flight: bool,
+}
+
+/// The batches of [`CassandraEngine::run_batches`], on a task of their own when
+/// they hold a stream record's number.
+async fn run_batches(
+    session: std::sync::Arc<crate::cassandra_util::CassandraSession>,
+    keyspace: String,
+    batches: Vec<QueryBatch>,
+    mut record: Option<RecordBatch>,
+    hooks: Hooks,
+    context: String,
+) -> Result<(), StorageError> {
+    for (index, batch) in batches.into_iter().enumerate() {
+        if hooks.stops && fault::stops_at(&keyspace, index).await {
+            return Err(StorageError::Internal(format!(
+                "{context}: batch {index} stopped by a test hook"
+            )));
+        }
+        let stores_record = record.as_ref().is_some_and(|record| record.batch == index);
+        if let Some(record) = record.as_ref().filter(|_| stores_record) {
+            crate::test_hooks::before_stream_record_batch(&record.account_id).await;
+        }
+        let late = if hooks.in_flight {
+            fault::in_flight(&keyspace)
+        } else {
+            None
+        };
+        let result = match late {
+            // A test models a batch in flight whose request is dropped: the
+            // batch lands `delay` later on a task of its own.
+            Some(delay) => {
+                let session = std::sync::Arc::clone(&session);
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    session.run_batch(batch).await.map(drop)
+                })
+                .await
+                .map_err(|error| StorageError::Internal(error.to_string()))?
+            }
+            None => session.run_batch(batch).await.map(drop),
+        };
+        if stores_record {
+            // The batch that stores the record has returned.
+            drop(record.take());
+        }
+        result.map_err(|error| StorageError::Internal(format!("{context}: {error}")))?;
+    }
+    Ok(())
 }
 
 /// Stops and pauses a test arms in a split write (`test-hooks` only).
@@ -308,211 +441,5 @@ impl CassandraEngine {
 pub mod fault;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cdrs_tokio::consistency::Consistency;
-    use cdrs_tokio::types::value::Value;
-
-    fn statement(name: &str, len: usize) -> BatchQuery {
-        let head = format!("INSERT INTO ks.{name} (v) VALUES ('");
-        let tail = "')";
-        let fill = len - head.len() - tail.len();
-        BatchQuery::new(
-            BatchQuerySubj::QueryString(format!("{head}{}{tail}", "x".repeat(fill))),
-            QueryValues::SimpleValues(vec![]),
-        )
-    }
-
-    fn names(groups: &[Vec<BatchQuery>]) -> Vec<Vec<String>> {
-        groups
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|query| match &query.subject {
-                        BatchQuerySubj::QueryString(cql) => cql
-                            .trim_start_matches("INSERT INTO ks.")
-                            .split(' ')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
-                        BatchQuerySubj::PreparedId(_) => panic!("built as CQL strings"),
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// Statements within the budget are the one batch the write always sent.
-    #[test]
-    fn units_within_the_budget_are_one_batch() {
-        let units = vec![
-            vec![statement("a", 100)],
-            vec![statement("b", 200), statement("c", 300)],
-        ];
-        assert_eq!(names(&pack(units, 600)), vec![vec!["a", "b", "c"]]);
-    }
-
-    /// At the budget the statements still share a batch; one byte over, the
-    /// last unit moves to a batch of its own.
-    #[test]
-    fn the_budget_is_inclusive() {
-        let at = vec![vec![statement("a", 300)], vec![statement("b", 300)]];
-        assert_eq!(pack(at, 600).len(), 1);
-        let over = vec![vec![statement("a", 300)], vec![statement("b", 301)]];
-        assert_eq!(names(&pack(over, 600)), vec![vec!["a"], vec!["b"]]);
-    }
-
-    /// A unit over the budget runs alone, and the small units on either side
-    /// of it keep their order and share batches where they fit.
-    #[test]
-    fn a_large_unit_runs_alone_between_the_small_ones() {
-        let units = vec![
-            vec![statement("a", 100)],
-            vec![statement("b", 100)],
-            vec![statement("big", 5_000)],
-            vec![statement("c", 100)],
-            vec![statement("d", 100)],
-        ];
-        assert_eq!(
-            names(&pack(units, 1_000)),
-            vec![vec!["a", "b"], vec!["big"], vec!["c", "d"]]
-        );
-    }
-
-    /// The statements of one unit stay together even past the budget: they
-    /// write one partition key, which Cassandra does not check for size.
-    #[test]
-    fn a_unit_is_never_split() {
-        let units = vec![
-            vec![statement("a", 100)],
-            vec![statement("old", 800), statement("new", 800)],
-        ];
-        assert_eq!(
-            names(&pack(units, 1_000)),
-            vec![vec!["a"], vec!["old", "new"]]
-        );
-    }
-
-    fn index(kind: &str, key: &str) -> IndexMeta {
-        use extenddb_core::types::{KeyType, Projection, ProjectionType};
-        let element = |name: &str, key_type| KeySchemaElement {
-            attribute_name: name.to_owned(),
-            key_type,
-        };
-        IndexMeta {
-            index_name: format!("{kind}-{key}"),
-            index_id: format!("{kind}_{key}"),
-            index_type: kind.to_owned(),
-            key_schema: if kind == "LSI" {
-                vec![element("pk", KeyType::Hash), element(key, KeyType::Range)]
-            } else {
-                vec![element(key, KeyType::Hash)]
-            },
-            projection: Projection {
-                projection_type: ProjectionType::All,
-                non_key_attributes: None,
-            },
-            propagation_delay_ms: Some(0),
-        }
-    }
-
-    fn image(key: &str, value: &str) -> Item {
-        use extenddb_core::types::AttributeValue;
-        let mut item = Item::new();
-        item.insert("pk".to_owned(), AttributeValue::S("p".to_owned()));
-        item.insert(key.to_owned(), AttributeValue::S(value.to_owned()));
-        item.insert("data".to_owned(), AttributeValue::S("x".repeat(30_000)));
-        item
-    }
-
-    fn index_batches(index: &IndexMeta, old: &Item, new: &Item) -> Vec<QueryBatch> {
-        use extenddb_core::types::ScalarAttributeType;
-        let definitions: Vec<AttributeDefinition> = ["pk", "k"]
-            .iter()
-            .map(|name| AttributeDefinition {
-                attribute_name: (*name).to_owned(),
-                attribute_type: ScalarAttributeType::S,
-            })
-            .collect();
-        let base = vec![KeySchemaElement {
-            attribute_name: "pk".to_owned(),
-            key_type: extenddb_core::types::KeyType::Hash,
-        }];
-        let mut units = Units::default();
-        units
-            .push_index_rows(
-                "ks",
-                &base,
-                &definitions,
-                std::slice::from_ref(index),
-                Some(old),
-                Some(new),
-                0,
-                Some(1),
-            )
-            .unwrap();
-        units.into_batches(None).unwrap()
-    }
-
-    /// An LSI row that moves within its partition is deleted and written in one
-    /// batch, past the budget, so a strongly consistent read of the partition
-    /// sees the item in the old row or the new one.
-    #[test]
-    fn an_lsi_move_is_one_batch() {
-        let batches = index_batches(&index("LSI", "k"), &image("k", "a"), &image("k", "b"));
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].request.queries.len(), 2);
-    }
-
-    /// A GSI row that moves to another partition key is two statements on two
-    /// partitions, which may not share a batch past the budget.
-    #[test]
-    fn a_gsi_move_to_another_partition_is_two_batches() {
-        let batches = index_batches(&index("GSI", "k"), &image("k", "a"), &image("k", "b"));
-        assert_eq!(batches.len(), 2);
-    }
-
-    /// Bound values count toward the budget, as the text does.
-    #[test]
-    fn bound_values_count() {
-        let mut units = Units::default();
-        units.push(
-            "INSERT INTO ks.q (v) VALUES (?)".to_owned(),
-            QueryValues::SimpleValues(vec![Value::from("y".repeat(BATCH_BUDGET_BYTES))]),
-        );
-        units.push(
-            "INSERT INTO ks.r (v) VALUES (1)".to_owned(),
-            QueryValues::SimpleValues(vec![]),
-        );
-        assert!(units.bytes() > BATCH_BUDGET_BYTES);
-        assert_eq!(units.into_batches(None).unwrap().len(), 2);
-    }
-
-    /// Every batch is at `LOCAL_QUORUM` and `LOCAL_SERIAL` and carries the
-    /// write timestamp it was given.
-    #[test]
-    fn every_batch_carries_the_levels_and_the_timestamp() {
-        let mut units = Units::default();
-        for name in ["a", "b", "c"] {
-            units.push(
-                format!(
-                    "INSERT INTO ks.{name} (v) VALUES ('{}')",
-                    "x".repeat(15_000)
-                ),
-                QueryValues::SimpleValues(vec![]),
-            );
-        }
-        let batches = units.into_batches(Some(1_700_000_000_000_000)).unwrap();
-        assert_eq!(batches.len(), 3);
-        for batch in &batches {
-            assert_eq!(batch.request.consistency, Consistency::LocalQuorum);
-            assert_eq!(
-                batch.request.serial_consistency,
-                Some(Consistency::LocalSerial)
-            );
-            assert_eq!(batch.request.timestamp, Some(1_700_000_000_000_000));
-            assert!(crate::cassandra_util::batch_level_error(batch).is_none());
-        }
-    }
-}
+#[path = "write_batches_tests.rs"]
+mod tests;

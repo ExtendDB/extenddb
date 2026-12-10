@@ -86,7 +86,7 @@ impl CassandraEngine {
         index_stamp: Option<i64>,
         queue_stamp: i64,
         ttl: Option<TtlWrite<'_>>,
-        stream_stmt: Option<String>,
+        record: Option<(String, crate::stream_util::UnstoredSequence)>,
     ) -> Result<(Units, usize), StorageError> {
         let mut units = Units::default();
         let mut enqueued = 0;
@@ -140,8 +140,8 @@ impl CassandraEngine {
             }
             units.push_each(rows)?;
         }
-        if let Some(stmt) = stream_stmt {
-            units.push(stmt, QueryValues::SimpleValues(vec![]));
+        if let Some((cql, unstored)) = record {
+            units.push_record(cql, Some(unstored), &key_info.account_id);
         }
         Ok((units, enqueued))
     }

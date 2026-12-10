@@ -123,7 +123,7 @@ impl CassandraEngine {
         key_info: &TableKeyInfo,
         old_item: &Item,
         stream: Option<&extenddb_storage::StreamCapture>,
-    ) -> Option<String> {
+    ) -> Option<(String, crate::stream_util::UnstoredSequence)> {
         stream.and_then(|capture| {
             crate::stream_util::stream_record_statement(
                 keyspace,
@@ -170,10 +170,10 @@ impl CassandraEngine {
             _ => super::version::delete_stamp(delete.version)?,
         };
         let mut record = Units::default();
-        if let Some(cql) =
+        if let Some((cql, unstored)) =
             self.delete_record(keyspace, delete.key_info, delete.old_item, delete.stream)
         {
-            record.push(cql, QueryValues::SimpleValues(vec![]));
+            record.push_record(cql, Some(unstored), &delete.key_info.account_id);
         }
         let effects = DeleteEffects {
             keyspace,
@@ -277,7 +277,7 @@ impl CassandraEngine {
         &self,
         row: &ClaimedRow<'_>,
         effects: &DeleteEffects<'_>,
-        record: Option<String>,
+        record: Option<(String, crate::stream_util::UnstoredSequence)>,
         timestamp: i64,
         claim: Option<uuid::Uuid>,
     ) -> Result<usize, StorageError> {
@@ -285,8 +285,8 @@ impl CassandraEngine {
         let (cql, values) = row.delete_row();
         base.push(cql, values);
         let mut after = Units::default();
-        if let Some(record) = record {
-            after.push(record, QueryValues::SimpleValues(vec![]));
+        if let Some((cql, unstored)) = record {
+            after.push_record(cql, Some(unstored), &effects.key_info.account_id);
         }
         let (sized, _) = self.effects_of(effects, false, QueueRead::Size).await?;
         if base.bytes() + sized.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {

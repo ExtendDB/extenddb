@@ -483,20 +483,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -547,7 +550,13 @@ impl CassandraEngine {
                     ttl,
                 };
                 let result = self
-                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp, ttl_claim)
+                    .run_claimed_delete(
+                        &row,
+                        &effects,
+                        stream_stmt.zip(stream_unstored),
+                        mutation_timestamp,
+                        ttl_claim,
+                    )
                     .await;
                 let async_enqueued = match result {
                     Ok(enqueued) => enqueued,
@@ -722,20 +731,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -786,7 +798,13 @@ impl CassandraEngine {
                     ttl,
                 };
                 let result = self
-                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp, ttl_claim)
+                    .run_claimed_delete(
+                        &row,
+                        &effects,
+                        stream_stmt.zip(stream_unstored),
+                        mutation_timestamp,
+                        ttl_claim,
+                    )
                     .await;
                 let async_enqueued = match result {
                     Ok(enqueued) => enqueued,
@@ -1136,10 +1154,9 @@ impl CassandraEngine {
                 &identity,
                 self.stream_retention_seconds,
             ) {
-                units.push(
-                    statement,
-                    cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
-                );
+                // The sweep keeps the record's number (`keep_sequence`), so
+                // the record holds no number of its own here.
+                units.push_record(statement, None, &key_info.account_id);
             }
         }
 
