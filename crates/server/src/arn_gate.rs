@@ -104,6 +104,13 @@ pub(crate) enum ArnFault {
     /// `table/<name>`, an index, stream or backup suffix, or a shape
     /// `arn::parse` rejects.
     NotPlainTable,
+    /// A `dynamodb` ARN with a region whose resource type, the part of the
+    /// resource before its first `/`, is not `table` (`backup`, `import`,
+    /// `stream`, `Table`). The service names the type.
+    ResourceType,
+    /// The same with an empty region (a `global-table/` ARN). The control-plane
+    /// operations name the region; the item operations keep the frame.
+    RegionMissing,
     /// A plain table ARN of another service.
     Vendor,
     /// A region segment that carries a character outside `[a-z0-9-]`.
@@ -120,7 +127,7 @@ pub(crate) enum ArnFault {
 pub(crate) fn table_arn_fault(arn: &str) -> Option<ArnFault> {
     let res = match parse(arn) {
         Some(res) if res.sub.is_none() => res,
-        _ => return Some(ArnFault::NotPlainTable),
+        _ => return Some(foreign_type_fault(arn).unwrap_or(ArnFault::NotPlainTable)),
     };
     if res.service != "dynamodb" {
         return Some(ArnFault::Vendor);
@@ -139,9 +146,27 @@ pub(crate) fn table_arn_fault(arn: &str) -> Option<ArnFault> {
     (!extenddb_core::arn::is_account_id(&res.account)).then_some(ArnFault::Account)
 }
 
+/// A `dynamodb` ARN whose resource type is not `table`. Only a resource with a
+/// `/` has a type (measured with `backup/`, `import/`, `stream/`, `Table/` in
+/// the caller's account and `global-table/` with an empty region); a resource
+/// without one keeps the frame.
+fn foreign_type_fault(arn: &str) -> Option<ArnFault> {
+    let f = fields(arn)?;
+    let (kind, _) = f.resource.split_once('/')?;
+    if f.service != "dynamodb" || kind == "table" {
+        return None;
+    }
+    Some(if f.region.is_empty() {
+        ArnFault::RegionMissing
+    } else {
+        ArnFault::ResourceType
+    })
+}
+
 fn arn_constraint(fault: ArnFault) -> &'static str {
     match fault {
-        ArnFault::NotPlainTable => FRAME,
+        ArnFault::NotPlainTable | ArnFault::RegionMissing => FRAME,
+        ArnFault::ResourceType => "Invalid resource type",
         ArnFault::Vendor => "Invalid vendor code",
         ArnFault::Region => "Invalid AWS region",
         ArnFault::TableSegment => {
@@ -177,7 +202,8 @@ pub(crate) fn check_table_name_arn(
     if control_plane {
         let segment = match fault {
             ArnFault::Vendor => Some("vendor code"),
-            ArnFault::Region => Some("AWS region"),
+            ArnFault::Region | ArnFault::RegionMissing => Some("AWS region"),
+            ArnFault::ResourceType => Some("resource type"),
             _ => None,
         };
         if let Some(segment) = segment {
@@ -485,6 +511,121 @@ mod tests {
                     .unwrap()
                     .contains("Table name of ARN must satisfy"),
                 "{op}"
+            );
+        }
+    }
+
+    /// The resource types the issue measured, in the caller's account.
+    fn foreign_type_arns() -> Vec<String> {
+        [
+            "backup/t367name",
+            "import/01700000000000-abcdef12",
+            "Table/t367name",
+            "stream/t367name",
+        ]
+        .iter()
+        .map(|r| format!("arn:aws:dynamodb:us-east-1:{ACCT}:{r}"))
+        .collect()
+    }
+
+    const ITEM_OPERATIONS: &[&str] = &[
+        "GetItem",
+        "PutItem",
+        "UpdateItem",
+        "DeleteItem",
+        "Query",
+        "Scan",
+    ];
+
+    #[test]
+    fn control_plane_operations_name_a_resource_type_that_is_not_table() {
+        for op in CONTROL_PLANE {
+            for arn in foreign_type_arns() {
+                assert_eq!(
+                    message(arn_check(op, &arn)).unwrap(),
+                    format!("1 validation error detected: Invalid resource type in '{arn}'"),
+                    "{op} {arn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn item_operations_and_transaction_members_name_a_resource_type_in_the_frame() {
+        for arn in foreign_type_arns() {
+            for op in ITEM_OPERATIONS {
+                assert_eq!(
+                    message(arn_check(op, &arn)).unwrap(),
+                    at_table_name(&arn, "Invalid resource type"),
+                    "{op} {arn}"
+                );
+            }
+            let location = "transactItems.1.member.get.tableName";
+            assert_eq!(
+                message(check_transact_member_arn(&arn, location)).unwrap(),
+                format!(
+                    "1 validation error detected: Value '{arn}' at '{location}' failed to \
+                     satisfy constraint: Invalid resource type"
+                ),
+                "{arn}"
+            );
+        }
+    }
+
+    /// A `global-table/` ARN has no region: the control-plane operations name
+    /// the region, the item operations keep the frame (the issue measured
+    /// DescribeTable and GetItem).
+    #[test]
+    fn an_empty_region_names_the_region_on_control_plane_operations_only() {
+        let arn = format!("arn:aws:dynamodb::{ACCT}:global-table/t367name");
+        for op in CONTROL_PLANE {
+            assert_eq!(
+                message(arn_check(op, &arn)).unwrap(),
+                format!("1 validation error detected: Invalid AWS region in '{arn}'"),
+                "{op}"
+            );
+        }
+        for op in ITEM_OPERATIONS {
+            assert_eq!(
+                message(arn_check(op, &arn)).unwrap(),
+                at_table_name(&arn, FRAME),
+                "{op}"
+            );
+        }
+        assert_eq!(
+            message(check_transact_member_arn(&arn, "transactItems.1.member.get.tableName"))
+                .unwrap(),
+            at_table_name(&arn, FRAME).replace("'tableName'", "'transactItems.1.member.get.tableName'")
+        );
+    }
+
+    /// The account check comes first on the control-plane operations: an ARN of
+    /// another account keeps the cross-account answer whatever its type.
+    #[test]
+    fn a_foreign_type_in_another_account_keeps_the_cross_account_answer() {
+        for op in CONTROL_PLANE {
+            for resource in ["backup/t367name", "Table/t367name", "global-table/t367name"] {
+                for region in ["us-east-1", ""] {
+                    let arn = format!("arn:aws:dynamodb:{region}:999999999999:{resource}");
+                    assert!(access_denied(arn_check(op, &arn)), "{op} {arn}");
+                }
+            }
+        }
+    }
+
+    /// Shapes the issue did not measure keep the frame.
+    #[test]
+    fn other_resources_without_a_foreign_type_keep_the_frame() {
+        for arn in [
+            format!("arn:aws:dynamodb:us-east-1:{ACCT}:tbl"),
+            format!("arn:aws:dynamodb:us-east-1:{ACCT}:table/t367name/index/gsi1"),
+            format!("arn:aws:dynamodb:us-east-1:{ACCT}:table/t367name/"),
+            format!("arn:aws:s3:us-east-1:{ACCT}:backup/t367name"),
+        ] {
+            assert_eq!(
+                message(arn_check("GetItem", &arn)).unwrap(),
+                at_table_name(&arn, FRAME),
+                "{arn}"
             );
         }
     }
