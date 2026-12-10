@@ -150,14 +150,16 @@ The `init` command above writes `extenddb.toml` with no TLS section, so it
 connects in plaintext and a node that requires TLS refuses it. To connect over
 TLS, write the file into the volume first, with the keys the setup guide lists
 in [Writing the file for init](../docs/cassandra-setup.md#writing-the-file-for-init),
-then run `init` with `--overwrite`. `init` connects with the file's section and
+then run `init` with `--overwrite`. The first command mounts the volume at
+`/var/lib/extenddb`, as `init` does, so that Docker creates a new volume owned
+by UID 10001. `init` connects with the file's section and
 writes the section into the file it generates. The application role's password
 is the file's `password`: leave `EXTENDDB_APP_PASSWORD` unset, or give it the
 same value. Mount the CA bundle into both containers:
 
 ```bash
-docker run --rm -i -v extenddb-state:/v --entrypoint sh \
-  extenddb/extenddb-cassandra:X.Y.Z -c 'umask 077 && cat > /v/extenddb.toml' <<'EOF'
+docker run --rm -i -v extenddb-state:/var/lib/extenddb --entrypoint sh \
+  extenddb/extenddb-cassandra:X.Y.Z -c 'umask 077 && cat > /var/lib/extenddb/extenddb.toml' <<'EOF'
 [storage.cassandra]
 contact_points = ["cassandra.example.internal:9042"]
 username = "extenddb"
