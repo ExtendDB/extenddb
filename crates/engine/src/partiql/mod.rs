@@ -579,7 +579,9 @@ mod tests {
 
     /// The statement checks of `sql` with the parameters `params`.
     fn checked(sql: &str, params: &[AttributeValue]) -> Result<(), String> {
-        check_statement(&parse(sql).unwrap(), params, sql)
+        // The parser's walk refuses an empty bag in the condition itself.
+        let stmt = parse(sql).map_err(|e| e.message)?;
+        check_statement(&stmt, params, sql)
     }
 
     const OPERAND_TYPE: &str = "Incorrect operand type for operator or function; operator or function: <, operand type: \

@@ -380,7 +380,7 @@ fn assignments<'a>(update: &'a UpdateStatement, members: &[bool]) -> Vec<Assignm
 /// What the tokens of an UPDATE's SET clauses say about its assignments and
 /// calls.
 #[derive(Debug, Default, PartialEq)]
-struct SetTokens {
+pub(crate) struct SetTokens {
     /// For each assignment in the order written, whether its value is a
     /// `set_add` or `set_delete` call.
     members: Vec<bool>,
@@ -406,9 +406,11 @@ impl SetTokens {
     /// RETURNING keyword outside brackets; an assignment's value starts after
     /// its `=` and ends at the next comma outside brackets.
     fn read(source: &str) -> Self {
-        let Ok(tokens) = lex(source) else {
-            return Self::default();
-        };
+        lex(source).map_or_else(|_| Self::default(), |tokens| Self::from_tokens(&tokens))
+    }
+
+    /// [`SetTokens::read`] for a statement already lexed.
+    pub(crate) fn from_tokens(tokens: &[Token]) -> Self {
         let mut read = Self::default();
         let mut depth = 0usize;
         let mut in_set = false;
@@ -428,7 +430,7 @@ impl SetTokens {
                     in_set = word.eq_ignore_ascii_case("set");
                 }
                 TokenKind::Eq if depth == 0 && in_set => {
-                    let members = is_set_members_call(&tokens, i + 1);
+                    let members = is_set_members_call(tokens, i + 1);
                     read.members.push(members);
                     whole_value_call = members.then_some(i + 1);
                 }
@@ -476,6 +478,29 @@ fn is_clause_keyword(word: &str) -> bool {
 
 fn span(token: &Token) -> String {
     format!("{}:{}:{}", token.line, token.column, token.length)
+}
+
+/// The first refusal in written order among the empty bags and the calls of
+/// one SET value, once the parser has read it (see `Parser::note_first_value`).
+/// `seen` counts the calls of each name entered in the values read before.
+pub(crate) fn set_value_refusal(
+    tokens: &SetTokens,
+    seen: &mut HashMap<String, usize>,
+    value: &Operand,
+) -> Option<String> {
+    // The parser refuses a number set with a member twice, so no set read
+    // here needs the statement's text.
+    let mut walk = SetWalk {
+        tokens,
+        sets: Written {
+            source: "",
+            in_where: false,
+        },
+        seen: std::mem::take(seen),
+    };
+    let refusal = walk.operand(value).err();
+    *seen = walk.seen;
+    refusal
 }
 
 /// The walk of an UPDATE's SET values.

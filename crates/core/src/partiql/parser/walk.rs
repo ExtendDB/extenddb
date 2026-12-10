@@ -91,6 +91,7 @@ use super::{
 };
 use crate::partiql::ast::Operand;
 use crate::partiql::from_path;
+use crate::partiql::values::{EMPTY_BAG, SetTokens, set_value_refusal};
 
 /// The refusals found while a statement is read, by the part of the
 /// statement they were found in.
@@ -114,6 +115,12 @@ pub(super) struct Findings {
     /// The first refusal in an UPDATE's SET and REMOVE clauses or an INSERT's
     /// value.
     values: Option<String>,
+    /// The first empty bag or call of a SET value, or the first empty bag of
+    /// an INSERT value, that the parser met in the written values ahead of
+    /// every number rule and of every refusal but a sign. It comes ahead of
+    /// the other refusals found in those values, hard or deferred, that the
+    /// parser meets after it (see [`Parser::note_first_value`]).
+    value_first: Option<String>,
     /// Whether [`Findings::values`] is the refusal of a sign before a SET
     /// value.
     values_is_sign: bool,
@@ -206,6 +213,35 @@ impl Parser {
         }
     }
 
+    /// Note the refusal of an empty bag or of a call in a SET value, met in
+    /// the written values. The service reports it ahead of a sign in any
+    /// order (measured 2026-11-06), and ahead of the refusals the parser
+    /// keeps until the statement ends that are written after it. A number
+    /// rule or another such refusal written before it keeps its place.
+    pub(super) fn note_first_value(&mut self, refusal: String) {
+        let found = &mut self.found;
+        if found.value_first.is_none()
+            && !found.value_rule_number
+            && found.set_number.is_none()
+            && (found.values.is_none() || found.values_is_sign)
+        {
+            found.value_first = Some(refusal);
+            // A number rule written after it is no longer first.
+            found.value_rule_number = true;
+        }
+    }
+
+    /// The first call or empty bag in the SET value just read, for
+    /// [`Parser::note_first_value`].
+    pub(super) fn note_set_value_call(&mut self, value: &Operand) {
+        let tokens = self
+            .set_tokens
+            .get_or_insert_with(|| SetTokens::from_tokens(&self.tokens));
+        if let Some(refusal) = set_value_refusal(tokens, &mut self.set_calls_seen, value) {
+            self.note_first_value(refusal);
+        }
+    }
+
     /// Keep the refusal of a clause the statement ends with.
     pub(super) fn refuse_clause(&mut self, message: String) {
         if self.found.clause.is_none() {
@@ -282,6 +318,11 @@ impl Parser {
             },
             _ => {}
         }
+    }
+
+    /// Note an empty bag read in the WHERE condition, for the walk.
+    pub(super) fn walk_empty_bag(&mut self) {
+        keep_first(&mut self.found.walk, EMPTY_BAG);
     }
 
     /// Note a number literal read in the WHERE condition at `path` inside its
@@ -361,9 +402,12 @@ impl Parser {
                 .or_else(|| (!self.within_operator_limit()).then(too_many_operators));
         }
         if reached >= Part::Values {
-            let values = match found.values {
-                Some(sign) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
-                values => values,
+            // A refusal the parse stops at, or one the parser keeps, is
+            // reported after the first empty bag or call written ahead of it.
+            let values = match (found.value_first, found.values) {
+                (Some(first), values) if values.is_some() || result.is_err() => Some(first),
+                (_, Some(sign)) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
+                (_, values) => values,
             };
             refusal = refusal.or(values);
         }
