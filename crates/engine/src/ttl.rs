@@ -105,10 +105,10 @@ fn check_ttl_transition(
 
 /// Refuse a disable that names another attribute than the one TTL is on.
 ///
-/// The storage write on a disable applies only while TTL is on for the
-/// attribute the engine read, so a disable naming a different attribute could
-/// never match. Answering it here gives the client the answer a request
-/// naming another attribute gets, not a retry hint.
+/// The storage write on a disable is keyed on the attribute the engine read,
+/// not the one requested, so it would match a disable naming another
+/// attribute. This check is what refuses such a disable (main's #609), with
+/// the answer a request naming another attribute gets, not a retry hint.
 fn check_disable_attribute(
     current: &TimeToLiveDescription,
     requested_enabled: bool,
@@ -174,8 +174,9 @@ fn conflict_answer(
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` if the attribute name is empty, or if TTL
-/// is already in the requested state (idempotency check).
+/// Returns `ValidationException` if the attribute name is empty, if TTL
+/// is already in the requested state (idempotency check), or if the request
+/// names another attribute than the one TTL is on.
 /// Returns `ResourceNotFoundException` if the table does not exist.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_time_to_live(
