@@ -40,7 +40,7 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active
+from conftest import refused_create
 
 SENTENCE = "The KeySchema contains multiple key attributes with the same name"
 COUNT = "Invalid KeySchema: Some index key attribute have no definition"
@@ -72,21 +72,6 @@ def refused(call):
     err = ei.value.response["Error"]
     assert err["Code"] == "ValidationException"
     return err["Message"]
-
-
-def refused_create(client, table_name, **kwargs):
-    """CreateTable that must be refused; a regression that creates the table
-    must not leave it behind (the test then fails on the missing error)."""
-    try:
-        return refused(lambda: client.create_table(TableName=table_name, **kwargs))
-    finally:
-        try:
-            # A table is CREATING right after CreateTable, and DeleteTable
-            # refuses a CREATING table.
-            wait_for_active(client, table_name)
-            client.delete_table(TableName=table_name)
-        except ClientError:
-            pass
 
 
 CREATE_TABLE = [

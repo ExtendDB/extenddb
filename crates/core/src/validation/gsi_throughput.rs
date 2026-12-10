@@ -128,7 +128,7 @@ mod tests {
 
     use crate::error::DynamoDbError;
     use crate::limits::LimitsConfig;
-    use crate::validation::validate_create_table;
+    use crate::validation::{DUPLICATE_KEY_ATTRIBUTE, validate_create_table};
 
     const MISSING: &str = "One or more parameter values were invalid: ProvisionedThroughput is not specified for index: ";
 
@@ -232,6 +232,57 @@ mod tests {
             ]));
             assert_eq!(message(body), format!("{MISSING}gsi1"), "{what}");
         }
+    }
+
+    fn repeated(name: &str) -> Value {
+        json!([
+            { "AttributeName": name, "KeyType": "HASH" },
+            { "AttributeName": name, "KeyType": "HASH" },
+        ])
+    }
+
+    // Measured in us-east-1 on 2026-12-10, twice each, by a reviewer on
+    // PR #1576. The index that names an attribute twice answers its own
+    // sentence when it comes before the GSI without throughput. When the
+    // GSI without throughput comes first and the repeat is in `gsi2`, the
+    // throughput sentence answers (`the_index_s_own_faults_come_after`
+    // covers the repeat in the GSI without throughput itself).
+    #[test]
+    fn a_repeat_in_an_earlier_gsi_is_answered_before_a_missing_throughput() {
+        let body = table(json!([
+            gsi("gsi1", repeated("g"), true),
+            gsi("gsi2", hash("h"), false)
+        ]));
+        assert_eq!(message(body), DUPLICATE_KEY_ATTRIBUTE);
+        let later = table(json!([
+            gsi("gsi1", hash("g"), false),
+            gsi("gsi2", repeated("h"), true)
+        ]));
+        assert_eq!(message(later), format!("{MISSING}gsi1"));
+    }
+
+    // Measured in us-east-1 on 2026-12-10, twice, by the same reviewer: an
+    // LSI `[pk HASH, pk HASH]` beside a GSI without throughput gets the
+    // repeated-name sentence.
+    #[test]
+    fn a_repeat_in_an_lsi_is_answered_before_a_missing_gsi_throughput() {
+        let mut body = table(json!([gsi("gsi1", hash("g"), false)]));
+        body["KeySchema"] = json!([
+            { "AttributeName": "pk", "KeyType": "HASH" },
+            { "AttributeName": "h", "KeyType": "RANGE" },
+        ]);
+        body["LocalSecondaryIndexes"] = json!([{
+            "IndexName": "lsi1",
+            "KeySchema": repeated("pk"),
+            "Projection": { "ProjectionType": "KEYS_ONLY" },
+        }]);
+        assert_eq!(message(body), DUPLICATE_KEY_ATTRIBUTE);
+    }
+
+    #[test]
+    fn a_repeated_name_with_throughput_on_a_provisioned_table_is_refused() {
+        let body = table(json!([gsi("gsi1", repeated("g"), true)]));
+        assert_eq!(message(body), DUPLICATE_KEY_ATTRIBUTE);
     }
 
     #[test]

@@ -121,22 +121,21 @@ pub(crate) fn validate_create_key_schema(
             extenddb_core::validation::format_key_schema_value(&create.key_schema)
         )));
     }
-    // A repeated name answers before the definitions are read. An absent
-    // member answers first (measured by a reviewer on 2026-12-08). A key schema
-    // over the length limit (above) also answers first; #1801 measured that
-    // limit with distinct names only, so its order against a repeat is not
-    // measured. The core function picks between the count sentence and the
-    // repeated-name one.
-    if extenddb_core::validation::repeats_a_key_attribute(&create.key_schema) {
-        extenddb_core::validation::validate_distinct_key_attributes_defined(
-            &create.key_schema,
-            definitions.len(),
-        )?;
-    } else if definitions.len() < create.key_schema.len() {
+    if definitions.len() < create.key_schema.len() {
         return Err(DynamoDbError::ValidationException(
             "Invalid KeySchema: Some index key attribute have no definition".to_owned(),
         ));
     }
+    // A repeated name answers after the count check above, so a repeat with
+    // too few definitions gets the count sentence, and before the definitions
+    // are read. An absent member and a key schema over the length limit answer
+    // first. Measured in us-east-1 on 2026-12-10, twice each, on a table name
+    // that does not exist, by a reviewer on PR #1576: a `Create` of
+    // `[g HASH, g HASH]` before a 9-element `Create` answers the repeated-name
+    // sentence. With the 9-element `Create` first, and with one 9-element
+    // `Create` that names `a0000000` twice, the service answers the length
+    // sentence, as this function does.
+    extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
     let names = defined.names();
     if create
         .key_schema

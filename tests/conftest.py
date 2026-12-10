@@ -25,7 +25,7 @@ import boto3
 import pytest
 import urllib3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, SSLError
+from botocore.exceptions import BotoCoreError, ClientError, SSLError
 
 # D4: Suppress InsecureRequestWarning for self-signed TLS certs from ``extenddb init``.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -132,6 +132,29 @@ def wait_for_active(client, table_name: str, timeout: float = 120.0) -> None:
             return
         time.sleep(interval)
     raise TimeoutError(f"Table {table_name} did not become ACTIVE within {timeout}s")
+
+
+def refused_create(client, table_name: str, **kwargs) -> str:
+    """CreateTable that must be refused with a ValidationException; returns
+    the message.
+
+    A table created by mistake is deleted afterwards, so a regression does not
+    leave it behind (the test then fails on the missing error). A table is
+    CREATING right after CreateTable and DeleteTable refuses a CREATING table,
+    so this waits for ACTIVE first.
+    """
+    try:
+        with pytest.raises(ClientError) as ei:
+            client.create_table(TableName=table_name, **kwargs)
+        err = ei.value.response["Error"]
+        assert err["Code"] == "ValidationException", err
+        return err["Message"]
+    finally:
+        try:
+            wait_for_active(client, table_name)
+            client.delete_table(TableName=table_name)
+        except ClientError:
+            pass
 
 
 def wait_for_gsi_items(paginate, expected: int, timeout: float = 15.0):

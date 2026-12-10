@@ -25,6 +25,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 import raw_signed_request
+from conftest import refused_create
 
 PT = {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
 INVALID = "One or more parameter values were invalid: "
@@ -88,22 +89,6 @@ def with_range(**over):
     """``table`` keyed on ``pk`` and ``sk``, for the LSI rows."""
     over.setdefault("AttributeDefinitions", defs("pk", "sk", "g", "l"))
     return table(KeySchema=[hash_("pk"), range_("sk")], **over)
-
-
-def refused_create(client, name, body):
-    """CreateTable that must be refused; a table created by mistake is
-    deleted (the test then fails on the missing error)."""
-    try:
-        with pytest.raises(ClientError) as ei:
-            client.create_table(TableName=name, **body)
-        err = ei.value.response["Error"]
-        assert err["Code"] == "ValidationException", err
-        return err["Message"]
-    finally:
-        try:
-            client.delete_table(TableName=name)
-        except ClientError:
-            pass
 
 
 FIRST = [
@@ -197,7 +182,7 @@ FIRST = [
 def test_a_provisioned_gsi_without_throughput_is_refused(
     dynamodb_client_no_validation, unique_table_name, label, body, index
 ):
-    assert refused_create(dynamodb_client_no_validation, unique_table_name, body) == missing(index)
+    assert refused_create(dynamodb_client_no_validation, unique_table_name, **body) == missing(index)
 
 
 INCLUDE = {"ProjectionType": "INCLUDE"}
@@ -420,7 +405,7 @@ BEFORE = [
 def test_checks_the_service_makes_before_the_gsi_throughput(
     dynamodb_client_no_validation, unique_table_name, label, body, expected
 ):
-    message = refused_create(dynamodb_client_no_validation, unique_table_name, body)
+    message = refused_create(dynamodb_client_no_validation, unique_table_name, **body)
     assert "ProvisionedThroughput is not specified" not in message
     if isinstance(expected, tuple):
         folded = message.lower().replace(" ", "")
@@ -437,7 +422,7 @@ def test_checks_the_service_makes_before_the_gsi_throughput(
 def test_the_table_throughput_is_checked_first(dynamodb_client, unique_table_name):
     """The table's own missing throughput answers first. Its sentence is
     not asserted here: ExtendDB words it its own way."""
-    message = refused_create(dynamodb_client, unique_table_name, table(ProvisionedThroughput=None))
+    message = refused_create(dynamodb_client, unique_table_name, **table(ProvisionedThroughput=None))
     assert "ProvisionedThroughput is not specified for index" not in message
 
 
