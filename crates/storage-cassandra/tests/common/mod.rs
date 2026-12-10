@@ -63,6 +63,7 @@ pub fn test_config() -> CassandraStorageConfig {
         datacenter: "datacenter1".to_string(),
         replication_factor: 1,
         max_connections: 5,
+        tls: None,
         cached_connection_string: None,
         instance_id: None,
     };

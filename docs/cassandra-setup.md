@@ -198,6 +198,11 @@ keyspace_prefix = "extenddb"
 replication_factor = 1           # From --replication-factor (default 1)
 datacenter = "datacenter1"       # From --datacenter (default datacenter1)
 max_connections = 10
+
+# Optional. Without this section the server connects in plaintext. init
+# writes it when the file that --config <file> --overwrite names has it.
+[storage.cassandra.tls]
+ca_path = "/etc/extenddb/cassandra-ca.pem"
 ```
 
 Fields:
@@ -226,16 +231,19 @@ Fields:
   with `Unrecognized strategy option {datacenter1} ... for keyspace
   extenddb_catalog` until you pass `--datacenter dc1`.
 - `max_connections`: maximum connections per host.
+- `[storage.cassandra.tls]`: TLS to the nodes; see
+  [Connection encryption](#connection-encryption). Without the section the
+  server connects in plaintext.
 
 Edit these values in `extenddb.toml` after `init`. Unlike the PostgreSQL and
 MongoDB backends, the Cassandra backend has no single connection-string field;
 set `contact_points` and the other fields directly in the config section above.
 
-> **Connections are not encrypted.** The Cassandra backend connects over plain
-> TCP (the driver is built without TLS), so credentials and item data cross the
-> network in clear text. Run ExtendDB and Cassandra on a trusted network (for
-> example a private subnet or an encrypted overlay); do not send Cassandra
-> traffic across an untrusted network.
+> **Connections are plaintext unless `[storage.cassandra.tls]` is set.** Without
+> the section, the role's password and item data cross the network in clear
+> text. On any network that is not private to ExtendDB and Cassandra, configure
+> the nodes for TLS and set the section as
+> [Connection encryption](#connection-encryption) describes.
 
 ## Starting the Server
 
@@ -436,11 +444,97 @@ nothing, since that authorizer grants everything.
 
 ### Connection encryption
 
-The Cassandra backend connects over plain TCP; the driver is compiled without
-TLS, so credentials and item data travel in clear text. There is no config
-option to enable encryption today. Deploy ExtendDB and the Cassandra cluster on
-a trusted, isolated network, and do not route Cassandra traffic over an
-untrusted network.
+Without `[storage.cassandra.tls]` the server connects over plain TCP, and the
+role's password and item data travel in clear text. With the section, `serve`,
+`init` and the other commands that connect to the nodes (`migrate`,
+`settings`, `verify`, `encryption-key`) connect over TLS. `init` takes the
+section from the file that `--config <file> --overwrite` names, and writes it
+back into the file it generates:
+
+```toml
+[storage.cassandra.tls]
+# enabled = true                 # false keeps the section and connects in plaintext
+ca_path = "/etc/extenddb/cassandra-ca.pem"
+# server_name = "cassandra.example.internal"
+# client_cert_path = "/etc/extenddb/cassandra-client.pem"
+# client_key_path = "/etc/extenddb/cassandra-client-key.pem"
+```
+
+- `enabled` is `true` when the section is present. `enabled = false` keeps the
+  section in the file and connects in plaintext.
+- `ca_path` is a PEM bundle of the certificate authorities that signed the node
+  certificates. Without it, the server checks the node certificates against the
+  platform's root certificates, which works when the cluster's CA is installed
+  there. A relative `ca_path`, `client_cert_path` or `client_key_path` is made
+  absolute against the working directory when the config is read, after a
+  leading `~` expands. Every command then reads the same file, whatever its
+  working directory is later, and `init` writes the absolute path.
+- `server_name` is the name every node certificate is checked against, a DNS
+  name or an IP address. Without it, a node that the server reaches through a
+  contact point given as a host name is checked against that name. Every other
+  node is checked against the IP address the server connects to it at: a
+  contact point given as an IP address, and the other nodes, which the driver
+  discovers from the cluster. Issue each node a certificate with its IP address
+  in its Subject Alternative Names, and the host name of its contact point if
+  it has one, or give the certificates a name they share and set `server_name`
+  to it.
+- `client_cert_path` and `client_key_path` are a PEM client certificate and its
+  PEM private key (PKCS#8, PKCS#1 or SEC1), for nodes with
+  `require_client_auth: true`. Set both or neither. The server applies the
+  owner, mode and ACL checks of the KEK file's rule to the key file, not its
+  check of the parent directories. Root or the server's user owns the file, and
+  other users have no access. Its group has access only when root
+  owns the file and the group is the server's effective group: a Kubernetes
+  Secret volume with `fsGroup` gives the file that owner and group, as the
+  deployment guide's [Containerized](manuals/11-deployment-guide.md#containerized)
+  section describes for the KEK file. The server refuses to start with any
+  other key file, and the message names the fix.
+
+The server always checks the node certificate and the server name, and
+negotiates TLS 1.2 or 1.3. No setting turns a check off. Each key has an
+environment form, `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`
+([extenddb.toml: Static Configuration](manuals/05-admin-guide.md#extenddbtoml-static-configuration)
+in the admin guide). `init` and `destroy` read the section from the config file
+only, and refuse to start while one of these variables is set.
+
+#### Writing the file for init
+
+Without a config file, `init` connects with no TLS section, so a node that
+requires TLS refuses it. Write the file by hand and run
+`init --config <file> --overwrite`. `init` reads these keys from the file and
+refuses a flag that gives another value:
+
+- `contact_points`: required.
+- `username` and `password`: the application role that `init` creates, or
+  uses when it exists. Without them, `init` uses `extenddb` and
+  `extenddb-local-dev`.
+- `replication_factor`: without it, `init` uses 3. On a cluster with fewer
+  than three nodes, `init` then fails with `Cannot achieve consistency level
+  QUORUM` after it creates the role and the catalog keyspace, and it refuses
+  `--replication-factor 1` because the value conflicts with the file.
+- `datacenter`, when the nodes' datacenter is not `datacenter1`, and
+  `keyspace_prefix`, when it is not `extenddb`.
+- `[storage.cassandra.tls]`, with the keys above.
+
+`init` writes the other sections of the file itself.
+
+On the nodes, `client_encryption_options` in `cassandra.yaml` turns TLS on. With
+`optional: true` a node accepts both TLS and plaintext connections on its native
+transport port, which is how to move a running deployment: enable TLS on the
+nodes with `optional: true`, set the section on every server, restart them, then
+set `optional: false` on the nodes. Cassandra 4.1 reads PEM key material
+through `org.apache.cassandra.security.PEMBasedSslContextFactory`:
+
+```yaml
+client_encryption_options:
+  enabled: true
+  optional: false
+  keystore: /etc/cassandra/certs/node.pem        # PKCS#8 key, then the certificate chain
+  truststore: /etc/cassandra/certs/ca.pem        # required with require_client_auth
+  require_client_auth: false
+  ssl_context_factory:
+    class_name: org.apache.cassandra.security.PEMBasedSslContextFactory
+```
 
 ### Known Limitations
 

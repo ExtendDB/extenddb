@@ -530,6 +530,35 @@ jobs:
           docker rm -f -v cassandra-1 cassandra-2 || true
           docker network rm cassandra-two-nodes || true
 
+  # [storage.cassandra.tls] against a node that requires TLS, one that also
+  # requires a client certificate, and one whose certificate is for localhost
+  # only (tests/tls.rs), with the client_encryption_options of
+  # docs/cassandra-setup.md.
+  cassandra-tls:
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # Only pushes to main save, so other runs restore main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Start the TLS nodes
+        run: devtools/start-cassandra-tls-nodes "$RUNNER_TEMP/cassandra-tls" cassandra-tls 9142 >> "$GITHUB_ENV"
+      - name: TLS integration tests
+        run: cargo test -p extenddb-storage-cassandra --test tls
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
+      # The containers carry fixed names and publish 9142 to 9144, so a
+      # runner that is not ephemeral needs them gone before its next run.
+      - name: Remove the TLS nodes
+        if: always()
+        run: docker rm -f -v cassandra-tls-tls cassandra-tls-mtls cassandra-tls-dns || true
+
   # init, migrate, serve and CreateAccount with the application role init
   # creates, on a node that enforces permissions.
   cassandra-authorizer:
@@ -598,6 +627,7 @@ jobs:
       - cassandra-production-build
       - cassandra-catalog-checks
       - cassandra-two-nodes
+      - cassandra-tls
       - cassandra-authorizer
     # Every job must be in `needs`: merge-group-fail-fast.yml cancels on any failure.
     if: always() && (github.event_name != 'push' || github.triggering_actor != 'github-merge-queue[bot]')
@@ -609,6 +639,7 @@ jobs:
              [ "${{ needs.cassandra-production-build.result }}" != "success" ] || \
              [ "${{ needs.cassandra-catalog-checks.result }}" != "success" ] || \
              [ "${{ needs.cassandra-two-nodes.result }}" != "success" ] || \
+             [ "${{ needs.cassandra-tls.result }}" != "success" ] || \
              [ "${{ needs.cassandra-authorizer.result }}" != "success" ]; then
             exit 1
           fi

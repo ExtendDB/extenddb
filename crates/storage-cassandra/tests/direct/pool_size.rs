@@ -17,7 +17,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use extenddb_storage_cassandra::CassandraEngine;
+    use extenddb_storage_cassandra::{CassandraEngine, CassandraSession};
 
     #[tokio::test]
     async fn max_connections_reaches_the_driver_pool() {
@@ -39,7 +39,12 @@ mod tests {
             .await
             .unwrap();
 
-        let nodes = engine.session().cluster_metadata().unignored_nodes();
+        // The test node is plaintext; the pool is the driver's on either
+        // transport.
+        let CassandraSession::Tcp(session) = engine.session() else {
+            panic!("the test config has no TLS section");
+        };
+        let nodes = session.cluster_metadata().unignored_nodes();
         assert!(!nodes.is_empty(), "driver reports no nodes");
 
         let mut seen = HashSet::new();

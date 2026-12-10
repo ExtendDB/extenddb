@@ -194,11 +194,9 @@ pool_size = 20
 Use `sslmode=require` (or `verify-full` with a CA certificate) for encrypted
 database connections.
 
-The Cassandra backend cannot encrypt its connection today: the driver is
-compiled without TLS, so credentials and item data cross the network in clear
-text and there is no config option to turn encryption on. Run ExtendDB and the
-Cassandra cluster on a trusted, isolated network; do not route Cassandra traffic
-over an untrusted network.
+The Cassandra backend connects in plaintext unless `[storage.cassandra.tls]`
+is set; see [Cassandra Connection Encryption](#cassandra-connection-encryption)
+below.
 
 ### Managed PostgreSQL services
 
@@ -237,7 +235,7 @@ Behind a connection pooler in transaction mode (PgBouncer with `pool_mode = tran
 
 - [ ] TLS is always on; the server refuses to start with `tls.enabled = false`. Confirm the certificate and key paths in `extenddb.toml`
 - [ ] Replace the self-signed certificate with a CA-signed certificate
-- [ ] Encrypt the connection to the storage backend. For PostgreSQL, use `sslmode=require` or `sslmode=verify-full` in the connection string. The Cassandra backend cannot encrypt its connection; place ExtendDB and the Cassandra cluster on a trusted, isolated network instead
+- [ ] Encrypt the connection to the storage backend. For PostgreSQL, use `sslmode=require` or `sslmode=verify-full` in the connection string. For Cassandra, set `[storage.cassandra.tls]` ([Cassandra Connection Encryption](#cassandra-connection-encryption))
 
 ### Network
 
@@ -393,6 +391,24 @@ stream id onto one socket and leaves no headroom if that socket drops. Spreading
 requests over several connections also divides the stream-id space, which eases a
 driver-level stream-id reuse hazard seen under sustained load with a slow
 statement in flight.
+
+### Cassandra Connection Encryption
+
+Without `[storage.cassandra.tls]` the server connects to the nodes over plain
+TCP. On a network that is not private to the servers and the cluster, turn on
+`client_encryption_options` on the nodes and set the section:
+
+```toml
+[storage.cassandra.tls]
+ca_path = "/etc/extenddb/cassandra-ca.pem"   # the CA that signed the node certificates
+# server_name = "cassandra.example.internal"  # default: a contact point's host name, else each node's IP address
+# client_cert_path = "/etc/extenddb/cassandra-client.pem"       # for require_client_auth
+# client_key_path = "/etc/extenddb/cassandra-client-key.pem"    # the KEK file's owner, mode and ACL checks
+```
+
+The node certificate and the server name are always checked, and TLS 1.2 is
+the lowest version. [Connection encryption](../cassandra-setup.md#connection-encryption)
+in the Cassandra setup guide has each key and the node side.
 
 ### PostgreSQL Tuning
 

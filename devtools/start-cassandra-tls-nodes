@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Start the three cassandra:4.1 nodes that crates/storage-cassandra/tests/tls.rs
+runs against, with the client_encryption_options of the setup guide
+(docs/cassandra-setup.md, Connection encryption):
+
+    devtools/start-cassandra-tls-nodes <directory> <name prefix> <port>
+
+- <prefix>-tls on 127.0.0.1:<port> requires TLS;
+- <prefix>-mtls on 127.0.0.1:<port + 1> requires TLS and a client
+  certificate (require_client_auth: true);
+- <prefix>-dns on 127.0.0.1:<port + 2> requires TLS, with a certificate for
+  localhost only.
+
+All three run PasswordAuthenticator with cassandra/cassandra. The script makes
+the certificates with openssl in <directory>: ca.pem (the CA that signed
+the node and client certificates), other-ca.pem (a CA that signed none of
+them), client.pem and client-key.pem (mode 0600), and the node bundles. The
+node certificate of <prefix>-tls and <prefix>-mtls is for localhost and
+127.0.0.1. It then prints the variables tests/tls.rs reads, one NAME=value
+per line, for $GITHUB_ENV. Remove the nodes with
+docker rm -f -v <prefix>-tls <prefix>-mtls <prefix>-dns.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+IMAGE = "cassandra:4.1"
+READY = "Starting listening for CQL clients"
+
+# The guide's block, with require_client_auth set per node.
+ENCRYPTION = """client_encryption_options:
+  enabled: true
+  optional: false
+  keystore: /etc/cassandra/certs/node.pem
+  truststore: /etc/cassandra/certs/ca.pem
+  require_client_auth: {require}
+  ssl_context_factory:
+    class_name: org.apache.cassandra.security.PEMBasedSslContextFactory
+"""
+
+
+def run(*args, **kwargs):
+    try:
+        return subprocess.run(args, check=True, capture_output=True, text=True, **kwargs).stdout
+    except subprocess.CalledProcessError as e:
+        # Standard output is the job's $GITHUB_ENV, so the error goes to stderr.
+        sys.stderr.write(e.stderr or "")
+        raise
+
+
+def make_certificates(directory):
+    os.makedirs(directory, exist_ok=True)
+    os.chdir(directory)
+    with open("node.ext", "w") as f:
+        f.write(
+            "basicConstraints = CA:FALSE\n"
+            "keyUsage = digitalSignature, keyEncipherment\n"
+            "extendedKeyUsage = serverAuth\n"
+            "subjectAltName = DNS:localhost, IP:127.0.0.1\n"
+        )
+    with open("dns.ext", "w") as f:
+        f.write(open("node.ext").read().replace(", IP:127.0.0.1", ""))
+    with open("client.ext", "w") as f:
+        f.write(
+            "basicConstraints = CA:FALSE\n"
+            "keyUsage = digitalSignature, keyEncipherment\n"
+            "extendedKeyUsage = clientAuth\n"
+        )
+    for name, subject in (("ca", "extenddb test CA"), ("other-ca", "extenddb other CA")):
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "2",
+            "-subj", f"/CN={subject}", "-keyout", f"{name}-key.pem", "-out", f"{name}.pem")
+    for name, subject in (("node", "localhost"), ("client", "extenddb-client"),
+                          ("dns", "localhost")):
+        run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-sha256", "-subj",
+            f"/CN={subject}", "-keyout", f"{name}-key-rsa.pem", "-out", f"{name}.csr")
+        run("openssl", "x509", "-req", "-sha256", "-days", "2", "-in", f"{name}.csr",
+            "-CA", "ca.pem", "-CAkey", "ca-key.pem", "-CAcreateserial", "-extfile",
+            f"{name}.ext", "-out", "client.pem" if name == "client" else f"{name}-cert.pem")
+        # Cassandra's PEM factory reads a PKCS#8 key, then the chain.
+        run("openssl", "pkcs8", "-topk8", "-nocrypt", "-in", f"{name}-key-rsa.pem",
+            "-out", "client-key.pem" if name == "client" else f"{name}-key.pem")
+    for name in ("node", "dns"):
+        with open(f"{name}.pem", "w") as f:
+            f.write(open(f"{name}-key.pem").read() + open(f"{name}-cert.pem").read())
+    for key in ("ca-key.pem", "other-ca-key.pem", "node-key-rsa.pem", "node-key.pem",
+                "client-key-rsa.pem", "client-key.pem", "node.pem", "dns-key-rsa.pem",
+                "dns-key.pem", "dns.pem"):
+        os.chmod(key, 0o600)
+
+
+def wait_ready(name, since):
+    for _ in range(150):
+        logs = subprocess.run(["docker", "logs", "--since", since, name],
+                              capture_output=True, text=True)
+        if READY in logs.stdout + logs.stderr:
+            return
+        time.sleep(2)
+    # Standard output is the job's $GITHUB_ENV, so the logs go to stderr.
+    subprocess.run(["docker", "logs", "--tail", "60", name], stdout=sys.stderr, stderr=sys.stderr)
+    sys.exit(f"{name} did not start listening for CQL clients")
+
+
+def configure(name, directory, require, bundle):
+    yaml = os.path.join(directory, f"{name}.yaml")
+    run("docker", "cp", f"{name}:/etc/cassandra/cassandra.yaml", yaml)
+    text = open(yaml).read()
+    text = re.sub(r"(?m)^authenticator: .*$", "authenticator: PasswordAuthenticator", text)
+    text, count = re.subn(r"(?m)^client_encryption_options:\n(?:(?:  .*|#.*|)\n)*",
+                          ENCRYPTION.format(require=require), text, count=1)
+    if count != 1:
+        sys.exit(f"{name}: no client_encryption_options block in cassandra.yaml")
+    open(yaml, "w").write(text)
+    # The node runs as the cassandra user, and the file holds no key.
+    os.chmod(yaml, 0o644)
+    run("docker", "cp", yaml, f"{name}:/etc/cassandra/cassandra.yaml")
+    run("docker", "exec", name, "mkdir", "-p", "/etc/cassandra/certs")
+    for file, target in ((bundle, "node.pem"), ("ca.pem", "ca.pem")):
+        run("docker", "cp", os.path.join(directory, file), f"{name}:/etc/cassandra/certs/{target}")
+    run("docker", "exec", name, "chown", "-R", "cassandra:cassandra", "/etc/cassandra/certs")
+
+
+def main():
+    # The keys are owner-only from the moment openssl writes them.
+    os.umask(0o077)
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    directory, prefix, port = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+    make_certificates(directory)
+    nodes = [(f"{prefix}-tls", port, "false", "node.pem"),
+             (f"{prefix}-mtls", port + 1, "true", "node.pem"),
+             (f"{prefix}-dns", port + 2, "false", "dns.pem")]
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for name, node_port, _, _ in nodes:
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
+        run("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{node_port}:9042",
+            "-e", "CASSANDRA_CLUSTER_NAME=extenddb-ci", "-e", "MAX_HEAP_SIZE=1G",
+            "-e", "HEAP_NEWSIZE=200M", IMAGE)
+    for name, _, _, _ in nodes:
+        wait_ready(name, started)
+    for name, _, require, bundle in nodes:
+        configure(name, directory, require, bundle)
+    restarted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for name, _, _, _ in nodes:
+        run("docker", "restart", name)
+    for name, _, _, _ in nodes:
+        wait_ready(name, restarted)
+    print(f"EXTENDDB_TEST_CASSANDRA_TLS_DIR={directory}")
+    print(f"EXTENDDB_TEST_CASSANDRA_TLS_CONTACT_POINT=127.0.0.1:{port}")
+    print(f"EXTENDDB_TEST_CASSANDRA_MTLS_CONTACT_POINT=localhost:{port + 1}")
+    print(f"EXTENDDB_TEST_CASSANDRA_TLS_DNS_CONTACT_POINT=localhost:{port + 2}")
+
+
+if __name__ == "__main__":
+    main()

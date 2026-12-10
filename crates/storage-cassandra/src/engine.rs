@@ -7,24 +7,19 @@ use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use std::sync::Arc;
 
-use cdrs_tokio::authenticators::{NoneAuthenticatorProvider, StaticPasswordAuthenticatorProvider};
-use cdrs_tokio::cluster::connection_pool::ConnectionPoolConfigBuilder;
-use cdrs_tokio::cluster::session::{Session, SessionBuilder, TcpSessionBuilder};
-use cdrs_tokio::cluster::{NodeTcpConfigBuilder, TcpConnectionManager};
+use cdrs_tokio::authenticators::{
+    NoneAuthenticatorProvider, SaslAuthenticatorProvider, StaticPasswordAuthenticatorProvider,
+};
+use cdrs_tokio::cluster::NodeTcpConfigBuilder;
+use cdrs_tokio::cluster::session::TcpSessionBuilder;
 use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use cdrs_tokio::query_values;
-use cdrs_tokio::retry::ExponentialReconnectionPolicy;
-use cdrs_tokio::transport::TransportTcp;
 
 use extenddb_storage::error::StorageError;
 
+pub use crate::cassandra_util::CassandraSession;
 use crate::config::CassandraStorageConfig;
-
-pub type CassandraSession = Session<
-    TransportTcp,
-    TcpConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
->;
+use crate::session::{build_failed, build_session};
 
 /// Cassandra storage engine.
 ///
@@ -114,22 +109,6 @@ pub struct CassandraEngine {
 /// Cap on concurrently in-flight detached TTL claim releases.
 const TTL_RELEASE_MAX_IN_FLIGHT: usize = 1_024;
 
-// Reconnection backoff bounds for the driver (issue #403).
-//
-// cdrs-tokio's default policy doubles a 1s base up to 60s, and each outage
-// starts a new schedule, so it reaches 60s after about a minute of failed
-// attempts. We cap it at 5s: the waits are about 2s, about 4s, then 4.25 to
-// 5s for each later attempt, with no retry limit (cdrs-tokio 9.1.0 jitters
-// the capped delay too). The pool and the control connection both use this
-// policy. Declared as constants so they are easy to surface as config later
-// if needed.
-const RECONNECT_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
-/// Attempts after which the exponential delay has saturated at
-/// `RECONNECT_MAX_DELAY`. With a 1s base and 5s cap, the backoff delay will hit
-/// the cap by the third attempt.
-const RECONNECT_MAX_ATTEMPTS: usize = 3;
-
 /// `(account_id, table_name)` → `(fetched_at, config)`; see the field docs.
 pub(crate) type TtlConfigCache = Arc<
     std::sync::Mutex<
@@ -177,7 +156,9 @@ impl CassandraEngine {
         })
     }
 
-    /// Create a Cassandra session with connection pool.
+    /// Create a Cassandra session with connection pool, over TLS when
+    /// `[storage.cassandra.tls]` is set and enabled, and over plain TCP
+    /// otherwise.
     pub async fn create_session(
         config: &CassandraStorageConfig,
     ) -> Result<CassandraSession, StorageError> {
@@ -187,72 +168,32 @@ impl CassandraEngine {
             ));
         }
 
-        // Build node config with contact points
-        let mut node_builder = NodeTcpConfigBuilder::new();
-        for contact_point in &config.contact_points {
-            node_builder = node_builder.with_contact_point(contact_point.clone().into());
-        }
-
         // Add authentication if configured
-        let node_builder =
+        let authenticator: Arc<dyn SaslAuthenticatorProvider + Send + Sync> =
             if let (Some(username), Some(password)) = (&config.username, &config.password) {
-                let auth_provider =
-                    Arc::new(StaticPasswordAuthenticatorProvider::new(username, password));
-                node_builder.with_authenticator_provider(auth_provider)
+                Arc::new(StaticPasswordAuthenticatorProvider::new(username, password))
             } else {
-                node_builder.with_authenticator_provider(Arc::new(NoneAuthenticatorProvider))
+                Arc::new(NoneAuthenticatorProvider)
             };
 
-        // Build cluster config
-        let cluster_config = node_builder.build().await.map_err(|e| {
-            StorageError::Connection(format!("Failed to build cluster config: {e}"))
-        })?;
-
-        // Create session with round-robin load balancing.
-        //
-        // Pool size: cdrs-tokio defaults to ONE connection per node
-        // (ConnectionPoolConfig::default is local_size=1, remote_size=1). One
-        // connection serializes the whole CQL stream-id space onto a single
-        // socket and gives no headroom if that socket drops, so we size the pool
-        // from `max_connections` (default 10) and scatter requests across it.
-        // This also eases the cdrs-tokio stream-id reuse hazard (issue #403):
-        // more connections divide the id space. A single-node
-        // deployment is "local", so local_size is the one that matters; we set
-        // remote_size the same for multi-node clusters.
-        let pool_size = pool_size_for(config.max_connections);
-        let pool_config = ConnectionPoolConfigBuilder::new()
-            .with_local_size(pool_size)
-            .with_remote_size(pool_size)
-            .build();
-        // Wrap in timeout to prevent indefinite hangs on connection/auth failures
-        const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-        let lb = RoundRobinLoadBalancingStrategy::new();
-        let session_future = TcpSessionBuilder::new(lb, cluster_config)
-            .with_connection_pool_config(pool_config)
-            // Cap the reconnection delay at 5s instead of the driver's default
-            // 60s (issue #403). See the RECONNECT_* constants.
-            .with_reconnection_policy(std::sync::Arc::new(ExponentialReconnectionPolicy::new(
-                RECONNECT_BASE_DELAY,
-                RECONNECT_MAX_DELAY,
-                RECONNECT_MAX_ATTEMPTS,
-            )))
-            .build();
-
-        let check = format!(
-            "Check that Cassandra is running and accessible at {:?}. \
-             If authentication is enabled, verify username/password are correct.",
-            config.contact_points
-        );
-        let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));
-        let session = tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
-            .await
-            .map_err(|_| fail(format!("Connection timeout after {CONNECTION_TIMEOUT:?}")))?
-            // The driver fails the build at once when no contact point
-            // accepts a connection, a refused password included, and its
-            // error names neither cause.
-            .map_err(|e| fail(format!("Failed to build session: {e}")))?;
-
-        Ok(session)
+        // Round-robin load balancing on both transports; the rest of the
+        // session settings are the same too (`build_session`).
+        match config.tls.as_ref().filter(|tls| tls.enabled) {
+            None => {
+                let mut node_builder =
+                    NodeTcpConfigBuilder::new().with_authenticator_provider(authenticator);
+                for contact_point in &config.contact_points {
+                    node_builder = node_builder.with_contact_point(contact_point.clone().into());
+                }
+                let cluster_config = node_builder.build().await.map_err(build_failed)?;
+                let builder =
+                    TcpSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster_config);
+                build_session(builder, config)
+                    .await
+                    .map(CassandraSession::Tcp)
+            }
+            Some(tls) => crate::tls::create_session(config, tls, authenticator).await,
+        }
     }
 
     /// Get a reference to the Cassandra session.
@@ -448,19 +389,6 @@ impl CassandraEngine {
     }
 }
 
-/// Map the configured `max_connections` to the per-node pool size we request
-/// from cdrs-tokio.
-///
-/// cdrs-tokio defaults to a single connection per node; we instead size the
-/// pool from `max_connections`. The driver takes a `usize`, and a pool of zero
-/// connections is unusable, so clamp to at least 1. This is the only decision
-/// ExtendDB owns here — the driver then opens and manages that many connections.
-/// It is a free function so it can be unit-tested without a session, a driver,
-/// or a node.
-fn pool_size_for(max_connections: u32) -> usize {
-    (max_connections.max(1)) as usize
-}
-
 /// The propagation delay a catalog's settings give, matching SQLite and
 /// PostgreSQL: the canonical `index_propagation_delay_ms` wins when its row
 /// exists, else the pre-rename `gsi_propagation_delay_ms`; a missing or
@@ -548,26 +476,6 @@ mod propagation_delay_tests {
 // - CatalogStore (composite trait)
 
 #[cfg(test)]
-mod pool_size_tests {
-    use super::pool_size_for;
-
-    #[test]
-    fn maps_max_connections_to_pool_size() {
-        // The configured value passes through unchanged for any usable size.
-        assert_eq!(pool_size_for(1), 1);
-        assert_eq!(pool_size_for(2), 2);
-        assert_eq!(pool_size_for(8), 8);
-        assert_eq!(pool_size_for(10), 10);
-    }
-
-    #[test]
-    fn clamps_zero_to_one() {
-        // A zero-size pool is unusable; we request at least one connection.
-        assert_eq!(pool_size_for(0), 1);
-    }
-}
-
-#[cfg(test)]
 mod session_tests {
     use super::{CassandraEngine, CassandraStorageConfig, StorageError};
 
@@ -583,9 +491,9 @@ mod session_tests {
         let config: CassandraStorageConfig =
             toml::from_str(&format!("contact_points = [\"127.0.0.1:{port}\"]")).expect("config");
         let started = std::time::Instant::now();
-        let error = CassandraEngine::create_session(&config)
-            .await
-            .expect_err("nothing listens");
+        let Err(error) = CassandraEngine::create_session(&config).await else {
+            panic!("nothing listens, yet a session was built");
+        };
         let elapsed = started.elapsed();
         let StorageError::Connection(text) = error else {
             panic!("{error:?}");

@@ -236,22 +236,12 @@ impl BackupConfig {
             && !fs.path.is_absolute()
             && !fs.path.as_os_str().is_empty()
         {
-            let expanded = PathBuf::from(crate::expand_tilde(&fs.path.to_string_lossy()));
-            fs.path = if expanded.is_absolute() {
-                expanded
-            } else {
-                cwd.join(expanded)
-            };
+            fs.path = crate::absolute_path(&fs.path.to_string_lossy(), cwd);
         }
         if let Some(spool) = self.spool_path.as_mut() {
-            let expanded = PathBuf::from(crate::expand_tilde(spool));
-            *spool = if expanded.is_absolute() {
-                expanded
-            } else {
-                cwd.join(expanded)
-            }
-            .to_string_lossy()
-            .into_owned();
+            *spool = crate::absolute_path(spool, cwd)
+                .to_string_lossy()
+                .into_owned();
         }
     }
 

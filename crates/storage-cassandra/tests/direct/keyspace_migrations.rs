@@ -134,7 +134,7 @@ async fn pooled_session() -> Arc<CassandraSession> {
         .build()
         .await
         .expect("pooled session");
-    Arc::new(session)
+    Arc::new(CassandraSession::Tcp(session))
 }
 
 async fn create_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String]) {
