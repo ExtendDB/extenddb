@@ -7311,11 +7311,7 @@ async fn list_backups_filters_on_backup_type() {
 
     // A value in the wrong case is refused too, and the message echoes it.
     for bad in ["BAD", "user"] {
-        let msg = validation_message(
-            list(&fake, json!({ "BackupType": bad }))
-                .await
-                .unwrap_err(),
-        );
+        let msg = validation_message(list(&fake, json!({ "BackupType": bad })).await.unwrap_err());
         assert_eq!(
             msg,
             format!(
