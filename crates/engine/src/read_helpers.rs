@@ -21,6 +21,28 @@ use extenddb_storage::{BoxedFuture, QueryResult};
 use crate::create_table::storage_err_to_dynamo;
 use crate::index_helpers::apply_index_projection;
 
+/// Refuse an `AttributesToGet` list that names an attribute twice.
+///
+/// `GetItem`, `BatchGetItem`, `Query` and `Scan` answer a repeated name with
+/// `ValidationException` and this text (measured 2026-11-13, 14 and 20 and
+/// 2026-12-10, issue #1852). The name in the text is the name whose second
+/// copy comes first in the list. Names are compared as exact strings.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` naming the repeated attribute.
+pub(crate) fn refuse_repeated_attribute_name<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), DynamoDbError> {
+    let mut seen = HashSet::new();
+    match names.into_iter().find(|name| !seen.insert(*name)) {
+        Some(name) => Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: Duplicate value in attribute name: {name}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Reject `ExpressionAttributeNames` entries the projection never references.
 ///
 /// Mirrors the unused-attribute check Query and Scan run via
@@ -28,9 +50,8 @@ use crate::index_helpers::apply_index_projection;
 /// projection (`GetItem`, `BatchGetItem`). `names` is the raw request map with
 /// keys still carrying their `#` prefix. The caller passes this only for a
 /// user-supplied `ProjectionExpression`. Desugared `AttributesToGet` uses
-/// synthetic placeholders, so it is not checked here. `GetItem` refuses
-/// duplicate `AttributesToGet` entries itself; `BatchGetItem`, `Query` and
-/// `Scan` still accept them.
+/// synthetic placeholders, so it is not checked here. A repeated
+/// `AttributesToGet` name is refused by [`refuse_repeated_attribute_name`].
 ///
 /// # Errors
 ///
@@ -319,6 +340,42 @@ mod tests {
 
     use super::*;
     use crate::expression_helpers::parse_optional_filter;
+
+    fn repeat_answer(names: &[&str]) -> Option<String> {
+        match refuse_repeated_attribute_name(names.iter().copied()) {
+            Ok(()) => None,
+            Err(DynamoDbError::ValidationException(msg)) => Some(msg),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeated_attribute_name_is_refused_with_the_name() {
+        assert_eq!(
+            repeat_answer(&["a", "a"]).as_deref(),
+            Some("One or more parameter values were invalid: Duplicate value in attribute name: a")
+        );
+    }
+
+    #[test]
+    fn repeated_attribute_name_reports_the_name_whose_second_copy_comes_first() {
+        let name = |names: &[&str]| {
+            repeat_answer(names)
+                .and_then(|m| m.rsplit(": ").next().map(str::to_owned))
+                .unwrap()
+        };
+        assert_eq!(name(&["a", "b", "b", "a"]), "b");
+        assert_eq!(name(&["b", "b", "a", "a"]), "b");
+        assert_eq!(name(&["a", "a", "b", "b"]), "a");
+        assert_eq!(name(&["a", "b", "a", "b"]), "a");
+    }
+
+    #[test]
+    fn distinct_attribute_names_are_accepted() {
+        assert_eq!(repeat_answer(&[]), None);
+        assert_eq!(repeat_answer(&["a"]), None);
+        assert_eq!(repeat_answer(&["a", "b", "A", "a "]), None);
+    }
 
     fn block_on<F: std::future::Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()

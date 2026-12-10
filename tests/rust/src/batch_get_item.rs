@@ -254,3 +254,58 @@ async fn batch_get_expression_attribute_names() {
     assert!(items[0].contains_key("count"));
     assert!(!items[0].contains_key("str"));
 }
+
+// ========== ATTRIBUTESTOGET NAMES AN ATTRIBUTE TWICE (issue #1852) ==========
+
+const DUPLICATE_ATTRIBUTE_TEXT: &str =
+    "One or more parameter values were invalid: Duplicate value in attribute name: a";
+
+#[tokio::test]
+async fn batch_get_attributes_to_get_repeated_name_rejected() {
+    let c = client();
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let item = create_item(table);
+    let err = c
+        .batch_get_item()
+        .request_items(
+            table,
+            KeysAndAttributes::builder()
+                .keys(get_key(table, &item))
+                .attributes_to_get("a")
+                .attributes_to_get("a")
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .expect_err("a repeated AttributesToGet name must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
+}
+
+#[tokio::test]
+async fn batch_get_attributes_to_get_distinct_names_accepted() {
+    let c = client();
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let item = create_item(table);
+    c.batch_get_item()
+        .request_items(
+            table,
+            KeysAndAttributes::builder()
+                .keys(get_key(table, &item))
+                .attributes_to_get("a")
+                .attributes_to_get("b")
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .expect("distinct AttributesToGet names are served");
+}

@@ -320,6 +320,12 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         }],
     )?;
 
+    // A repeated AttributesToGet name is reported ahead of the parameter mix
+    // (measured 2026-11-20, issue #1852: a KeyConditionExpression Query with
+    // AttributesToGet ["a", "a"] answers the duplicate text, not the mix).
+    // Its order against the Limit and ReturnConsumedCapacity checks above is
+    // not measured.
+    validate_attributes_to_get_repeat(body)?;
     validate_no_parameter_mix(body)?;
     validate_names(body)?;
 
@@ -327,6 +333,15 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         validate_expression_attribute_value_numbers(values)?;
     }
     validate_condition_value_numbers(body)
+}
+
+/// The repeated `AttributesToGet` name check, on the raw body. An element
+/// that is not a string is left to the deserializer.
+fn validate_attributes_to_get_repeat(body: &Value) -> Result<(), DynamoDbError> {
+    let Some(Value::Array(names)) = body.get("AttributesToGet") else {
+        return Ok(());
+    };
+    crate::read_helpers::refuse_repeated_attribute_name(names.iter().filter_map(Value::as_str))
 }
 
 /// The expression and non-expression parameter mix check.

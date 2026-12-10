@@ -74,15 +74,10 @@ pub async fn handle_get_item(
 
     // A name that AttributesToGet lists twice is refused ahead of the table
     // lookup (measured 2026-12-10, issue #1852). The name in the text is the
-    // first one found repeated, reading the list from the front; which name
-    // DynamoDB reports when several repeat is not measured.
+    // one whose second copy comes first. The order of this check against the
+    // key checks and the table name checks is not measured.
     if let Some(attrs) = &input.attributes_to_get {
-        let mut seen = std::collections::HashSet::new();
-        if let Some(name) = attrs.iter().find(|name| !seen.insert(name.as_str())) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: Duplicate value in attribute name: {name}"
-            )));
-        }
+        crate::read_helpers::refuse_repeated_attribute_name(attrs.iter().map(String::as_str))?;
     }
 
     // M2: Use name placeholders to avoid reserved-word collisions when

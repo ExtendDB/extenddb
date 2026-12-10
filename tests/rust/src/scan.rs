@@ -419,3 +419,43 @@ async fn parallel_scan_rejects_cross_segment_exclusive_start_key() {
         "expected cross-segment ExclusiveStartKey rejection, got: {msg}"
     );
 }
+
+// ========== ATTRIBUTESTOGET NAMES AN ATTRIBUTE TWICE (issue #1852) ==========
+
+#[tokio::test]
+async fn scan_attributes_to_get_repeated_name_rejected() {
+    let c = client();
+    let t = tables().await;
+    let err = c
+        .scan()
+        .table_name(&t.simple_key_string)
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .send()
+        .await
+        .expect_err("a repeated AttributesToGet name must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    assert_eq!(
+        err_msg(&err),
+        "One or more parameter values were invalid: Duplicate value in attribute name: a"
+    );
+}
+
+#[tokio::test]
+async fn scan_attributes_to_get_distinct_names_accepted() {
+    let c = client();
+    let t = tables().await;
+    c.scan()
+        .table_name(&t.simple_key_string)
+        .attributes_to_get("a")
+        .attributes_to_get("b")
+        .limit(1)
+        .send()
+        .await
+        .expect("distinct AttributesToGet names are served");
+}

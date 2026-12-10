@@ -505,3 +505,43 @@ fn legacy_condition_values_get_the_number_check() {
         assert_eq!(message(got).as_deref(), row[2].as_str(), "{}", row[0]);
     }
 }
+
+#[test]
+fn repeated_attributes_to_get_name_is_reported_ahead_of_the_parameter_mix() {
+    // Measured 2026-11-20 (issue #1852): a Query with a KeyConditionExpression
+    // and AttributesToGet ["a", "a"] answers the duplicate text, not the mix.
+    let duplicate =
+        "One or more parameter values were invalid: Duplicate value in attribute name: a";
+    let kce = json!({
+        "TableName": "t",
+        "KeyConditionExpression": "pk = :k",
+        "ExpressionAttributeValues": {":k": {"S": "x"}},
+    });
+    let with = |names: Value| {
+        let mut body = kce.clone();
+        body["AttributesToGet"] = names;
+        body
+    };
+    assert_eq!(
+        message(validate_query_request_body(&with(json!(["a", "a"])))).as_deref(),
+        Some(duplicate)
+    );
+    // Distinct names still meet the mix check.
+    assert_eq!(
+        message(validate_query_request_body(&with(json!(["a", "b"])))).as_deref(),
+        Some(
+            "Can not use both expression and non-expression parameters in the same request: \
+             Non-expression parameters: {AttributesToGet} Expression parameters: {KeyConditionExpression}"
+        )
+    );
+    // Legacy KeyConditions with the repeat, no mix: the duplicate text.
+    let legacy = json!({
+        "TableName": "t",
+        "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}},
+        "AttributesToGet": ["a", "a"],
+    });
+    assert_eq!(
+        message(validate_query_request_body(&legacy)).as_deref(),
+        Some(duplicate)
+    );
+}

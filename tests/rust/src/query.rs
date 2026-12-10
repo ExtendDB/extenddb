@@ -317,3 +317,82 @@ async fn query_begins_with() {
 
     assert_eq!(resp.count(), 2);
 }
+
+// ========== ATTRIBUTESTOGET NAMES AN ATTRIBUTE TWICE (issue #1852) ==========
+
+const DUPLICATE_ATTRIBUTE_TEXT: &str =
+    "One or more parameter values were invalid: Duplicate value in attribute name: a";
+
+#[tokio::test]
+async fn query_key_condition_expression_attributes_to_get_repeated_name_rejected() {
+    let c = client();
+    let t = tables().await;
+    let err = c
+        .query()
+        .table_name(&t.simple_key_string)
+        .key_condition_expression("#h = :hv")
+        .expression_attribute_names("#h", HASH_KEY_S)
+        .expression_attribute_values(":hv", s("x"))
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .send()
+        .await
+        .expect_err("a repeated AttributesToGet name must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
+}
+
+#[tokio::test]
+async fn query_key_conditions_attributes_to_get_repeated_name_rejected() {
+    use aws_sdk_dynamodb::types::{AttributeValue, ComparisonOperator, Condition};
+    let c = client();
+    let t = tables().await;
+    let cond = Condition::builder()
+        .comparison_operator(ComparisonOperator::Eq)
+        .attribute_value_list(AttributeValue::S("x".to_owned()))
+        .build()
+        .unwrap();
+    let err = c
+        .query()
+        .table_name(&t.simple_key_string)
+        .key_conditions(HASH_KEY_S, cond)
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .send()
+        .await
+        .expect_err("a repeated AttributesToGet name must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
+}
+
+#[tokio::test]
+async fn query_key_condition_expression_attributes_to_get_distinct_names_still_mixed() {
+    let c = client();
+    let t = tables().await;
+    let err = c
+        .query()
+        .table_name(&t.simple_key_string)
+        .key_condition_expression("#h = :hv")
+        .expression_attribute_names("#h", HASH_KEY_S)
+        .expression_attribute_values(":hv", s("x"))
+        .attributes_to_get("a")
+        .attributes_to_get("b")
+        .send()
+        .await
+        .expect_err("AttributesToGet with a KeyConditionExpression is refused");
+    assert!(
+        err_msg(&err).starts_with("Can not use both expression and non-expression parameters"),
+        "{}",
+        err_msg(&err)
+    );
+}
