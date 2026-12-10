@@ -56,14 +56,17 @@ pub fn now_micros() -> i64 {
 
 /// The version a write stores for a row whose current version is `previous`
 /// (`None` when the row is absent or has never been versioned), and the
-/// write timestamp of the index rows that write produces.
+/// write timestamp of the index rows that write produces. The clock reading
+/// is the one [`next_unique_row_version`] takes, so two writes of this
+/// process read different microseconds unless the clock stepped back by more
+/// than a second.
 ///
 /// # Errors
 /// [`StorageError::Internal`] when `previous` is the largest `bigint`: the
 /// next version would equal it, and the fence could not tell the two writes
 /// apart.
 pub fn next_row_version(previous: Option<i64>) -> Result<i64, StorageError> {
-    next_row_version_at(previous, now_micros())
+    next_unique_row_version(previous).map(|(version, _)| version)
 }
 
 /// [`next_row_version`] with the clock reading supplied, for tests and for
@@ -86,27 +89,39 @@ fn version_exhausted() -> StorageError {
     StorageError::Internal("the item's version has reached the largest bigint".to_owned())
 }
 
-/// [`next_row_version`] read from a clock that never gives this process the
-/// same reading twice, and whether that reading alone decided the version.
-/// When it did, no other `occ_write` of this process stores the same
+/// [`next_row_version`] read from a clock that gives this process a new
+/// reading each time, and whether that reading alone decided the version.
+/// When it did, no other clock reading of this process gives the same
 /// version, so the version a lost-answer check finds tells this write from
-/// theirs. When `previous + 1` decided it, another writer can store the same
-/// value. A write on another path, or in another process, can also read the
-/// same microsecond.
+/// the other writes of this process that read the clock. When `previous + 1`
+/// decided it, another writer can store the same value. After the clock
+/// steps back by more than a second, the reading does not decide the
+/// version. These writes can still store the same version: a write in
+/// another process that reads the same microsecond, a write that builds on
+/// the version just below this one when its own clock reading is not
+/// higher, a write of this process after the clock steps back by more than a
+/// second, and a write on the claimed path, which pins its own timestamp.
 ///
 /// # Errors
 /// As [`next_row_version`].
 pub fn next_unique_row_version(previous: Option<i64>) -> Result<(i64, bool), StorageError> {
     static LAST_TICK: AtomicI64 = AtomicI64::new(i64::MIN);
-    let now = now_micros();
-    let mut last = LAST_TICK.load(Ordering::Relaxed);
+    next_unique_row_version_at(previous, now_micros(), &LAST_TICK)
+}
+
+fn next_unique_row_version_at(
+    previous: Option<i64>,
+    now: i64,
+    last_tick: &AtomicI64,
+) -> Result<(i64, bool), StorageError> {
+    let mut last = last_tick.load(Ordering::Relaxed);
     let tick = loop {
         let tick = now.max(last.saturating_add(1));
         // After the clock steps back, do not run ahead of it.
         if tick > now.saturating_add(AHEAD_WARNING_MICROS) {
             break None;
         }
-        match LAST_TICK.compare_exchange_weak(last, tick, Ordering::Relaxed, Ordering::Relaxed) {
+        match last_tick.compare_exchange_weak(last, tick, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => break Some(tick),
             Err(seen) => last = seen,
         }
@@ -212,19 +227,36 @@ mod tests {
 
     #[test]
     fn two_writers_of_one_row_in_one_process_get_different_versions() {
-        for previous in [None, Some(now_micros() - 1_000)] {
-            let (first, first_decided) = next_unique_row_version(previous).unwrap();
-            let (second, second_decided) = next_unique_row_version(previous).unwrap();
+        let now = 5_000_000;
+        for previous in [None, Some(now - 1_000)] {
+            let last_tick = AtomicI64::new(i64::MIN);
+            let (first, first_decided) =
+                next_unique_row_version_at(previous, now, &last_tick).unwrap();
+            let (second, second_decided) =
+                next_unique_row_version_at(previous, now, &last_tick).unwrap();
             assert!(first_decided && second_decided, "previous {previous:?}");
             assert_ne!(first, second, "previous {previous:?}");
         }
     }
 
     #[test]
-    fn a_version_ahead_of_the_clock_does_not_decide_as_unique() {
-        let previous = now_micros() + 2_000_000;
-        let (version, decided) = next_unique_row_version(Some(previous)).unwrap();
-        assert_eq!(version, previous + 1);
+    fn a_version_that_previous_plus_one_can_reach_does_not_decide_as_unique() {
+        let now = 5_000_000;
+        for previous in [now - 1, now + 2_000_000] {
+            let last_tick = AtomicI64::new(i64::MIN);
+            let (version, decided) =
+                next_unique_row_version_at(Some(previous), now, &last_tick).unwrap();
+            assert_eq!(version, previous + 1);
+            assert!(!decided, "previous {previous}");
+        }
+    }
+
+    #[test]
+    fn a_clock_that_stepped_back_does_not_decide_as_unique() {
+        let now = 5_000_000;
+        let last_tick = AtomicI64::new(now + 2_000_000);
+        let (version, decided) = next_unique_row_version_at(None, now, &last_tick).unwrap();
+        assert_eq!(version, now);
         assert!(!decided);
     }
 

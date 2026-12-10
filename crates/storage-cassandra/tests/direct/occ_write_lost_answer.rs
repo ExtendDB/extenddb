@@ -7,10 +7,13 @@
 //! from that answer, and from the row when the resend is refused. A create
 //! decides from the row alone. A write that committed answers success and
 //! is stored once, and so does an update that never ran or whose statement
-//! reaches the node after the resend. A write that cannot be settled fails
+//! reaches the node after the resend. A resend that a held row refused is
+//! sent again once the row is free. A write that cannot be settled fails
 //! and is not run again: a create that never ran, a create whose statement
 //! is late, a write whose item another writer changed in the gap (also to
-//! the same image), and a write whose check read fails.
+//! the same image), a write whose check read fails, and a committed write
+//! whose version is not unique because the stored version is ahead of the
+//! clock.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -266,7 +269,7 @@ async fn a_lost_answer_is_settled_or_fails_and_is_never_stored_twice() {
 }
 
 /// A committed write whose check read fails answers an internal error, not
-/// a transient one that a client or BatchWriteItem would send again.
+/// a transient one that BatchWriteItem would send again.
 #[tokio::test]
 async fn a_failed_check_read_is_not_transient() {
     if crate::helpers::skip_without_cassandra() {
@@ -342,4 +345,98 @@ async fn a_row_changed_after_a_lost_answer_fails_the_write_without_running_it_ag
             "{case}"
         );
     }
+}
+
+/// Set `assignments` on the item's row through Paxos.
+async fn set_on_row(
+    isolated: &IsolatedEngine,
+    account: &IsolatedAccount,
+    assignments: &str,
+    mut values: Vec<cdrs_tokio::types::value::Value>,
+) {
+    let cql = format!(
+        "UPDATE {}.items_{} SET {assignments} WHERE pk = ? IF EXISTS",
+        isolated
+            .engine
+            .account_keyspace(&account.key_info.account_id),
+        account.key_info.table_id.replace('-', "_")
+    );
+    values.push("hot".into());
+    let result = isolated
+        .engine
+        .session_arc()
+        .query_with_values(&cql, cdrs_tokio::query::QueryValues::SimpleValues(values))
+        .await
+        .expect("write the row");
+    assert!(
+        extenddb_storage_cassandra::cassandra_util::lwt_applied(&result).unwrap(),
+        "{cql}"
+    );
+}
+
+/// A transaction holds the row when the write sends its statement again.
+/// The refused resend finds the fenced version still stored, so the write
+/// sends the statement again once the row is free, and stores it once.
+#[tokio::test]
+async fn a_resend_that_a_held_row_refused_is_sent_again() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (isolated, account) = fixture("olh", true).await;
+    let account_id = account.key_info.account_id.clone();
+    test_hooks::fail_occ_writes(&account_id, &[ProgressWriteFault::Lost]);
+    let lost = test_hooks::pause_after_occ_write_lost_answer(&account_id);
+
+    let (result, ()) = tokio::join!(write(&isolated, &account, Write::Update), async {
+        tokio::time::timeout(Duration::from_secs(60), lost.reached())
+            .await
+            .expect("the write did not lose an answer");
+        let txn_id = cdrs_tokio::types::value::Bytes::new(uuid::Uuid::new_v4().as_bytes().to_vec());
+        set_on_row(
+            &isolated,
+            &account,
+            "prepared_txn_id = ?",
+            vec![txn_id.into()],
+        )
+        .await;
+        let refused = test_hooks::pause_after_occ_write_lost_answer(&account_id);
+        lost.release();
+        tokio::time::timeout(Duration::from_secs(60), refused.reached())
+            .await
+            .expect("the held row did not refuse the resend");
+        set_on_row(&isolated, &account, "prepared_txn_id = null", vec![]).await;
+        refused.release();
+    });
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        stored(&isolated, &account).await,
+        Some(("1".to_string(), 1))
+    );
+}
+
+/// A stored version ahead of the clock makes the next version
+/// `previous + 1`, which another writer of the same base also stores. A
+/// committed write whose answer was lost then cannot tell its commit from
+/// theirs, so it fails and is not run again.
+#[tokio::test]
+async fn a_version_ahead_of_the_clock_does_not_settle_a_lost_answer() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (isolated, account) = fixture("olv", true).await;
+    let ahead = chrono::Utc::now().timestamp_micros() + 3_600_000_000;
+    set_on_row(&isolated, &account, "version = ?", vec![ahead.into()]).await;
+    test_hooks::fail_occ_writes(&account.key_info.account_id, &[ProgressWriteFault::Landed]);
+
+    let result = write(&isolated, &account, Write::Update).await;
+
+    assert!(
+        matches!(result, Err(StorageError::Internal(_))),
+        "got {result:?}"
+    );
+    assert_eq!(
+        stored(&isolated, &account).await,
+        Some(("1".to_string(), 1))
+    );
 }

@@ -26,7 +26,8 @@ const OCC_MAX_RETRIES: u32 = 40;
 /// The probe budget of a lost-answer check after the first send: at most 5
 /// resends of the statement, and serial reads of the row on the same budget.
 /// The sleeps between probes add up to at most 1.55 s, so a dropped
-/// connection can reconnect.
+/// connection can reconnect. Each send and read can also wait for the
+/// node's own timeout.
 const COMMIT_CHECK_PROBES: u32 = 6;
 
 /// Sleep before probe `probe` (from 1) of a lost-answer check.
@@ -369,19 +370,26 @@ impl CassandraEngine {
     /// applies is this write's only commit. A refused resend is this write's
     /// commit when a serial read finds this write's version, if that version
     /// is unique to it (`next_unique_row_version`), and its image. When the
-    /// row still holds the fenced version, only a transaction's prepare
-    /// refused the resend, so it is sent again on the same budget.
+    /// row still holds the fenced version, a transaction or a TTL claim
+    /// holds the row and refused the resend, so it is sent again on the same
+    /// budget.
     ///
     /// A create, or a row with no version, is not sent again: a delete would
     /// match its fence again, and the resend would create the item a second
     /// time. Only the serial read decides it.
     ///
     /// Any other outcome fails the call, and the update does not run again.
-    /// The first statement can still commit after that answer: when it is
-    /// late and a transaction that held the row rolls back, or for a create.
-    /// Another write in the same microsecond, in another process or on
-    /// another path of this one, can store the same version and image from
-    /// the same read, and then this write answers as committed.
+    /// The write can still be stored after that answer, and a client that
+    /// sends the call again then applies it twice. This happens when the
+    /// first statement committed, or a statement whose answer was lost
+    /// commits later, and the check could not tell: another write changed
+    /// the row before the read, the read failed, every resend lost its
+    /// answer, the write was a create or the row had no version, a
+    /// transaction or a TTL claim held the row until the budget was spent,
+    /// or the version is not unique.
+    ///
+    /// Another write with the same version and image makes this write answer
+    /// as committed when it did not run (see `next_unique_row_version`).
     #[allow(clippy::too_many_arguments)]
     async fn run_occ_lwt(
         &self,
@@ -457,7 +465,8 @@ impl CassandraEngine {
 
             // The same fault (a dropped connection) can break the read too, so
             // it retries on the same budget to let the pool reconnect. The
-            // write may have committed, so a failed read is not transient.
+            // write may have committed, so a failed read answers an internal
+            // error and not a transient one that BatchWriteItem sends again.
             let row = loop {
                 let read = match crate::test_hooks::read_after_write_error(data_keyspace) {
                     Some(error) => Err(error),
@@ -507,6 +516,7 @@ impl CassandraEngine {
             {
                 return Err(unknown());
             }
+            crate::test_hooks::after_occ_write_lost_answer(account_id).await;
         }
     }
 

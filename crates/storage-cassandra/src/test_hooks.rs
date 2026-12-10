@@ -111,9 +111,9 @@
 //!   ahead of the Cassandra coordinator's, so a test can see what that batch
 //!   hides;
 //! * a fault on the base-row lightweight transaction of `occ_write`, and a
-//!   pause after a lost answer and before the same statement is sent again,
-//!   so a test can see a lost answer settled and another write land in the
-//!   gap.
+//!   pause after a lost answer, or after a resend that a held row refused,
+//!   and before the same statement is sent again, so a test can see a lost
+//!   answer settled and another write land in the gap.
 
 use std::time::Duration;
 
@@ -1605,8 +1605,9 @@ pub(crate) fn occ_write_fault(account_id: &str) -> Option<ProgressWriteFault> {
 }
 
 /// Arm a pause in the next `occ_write` on `account_id` that loses an answer,
-/// after the lost answer and before the statement is sent again. Taken once,
-/// then disarmed.
+/// after the lost answer, or after a resend that a held row refused, and
+/// before the statement is sent again. Taken once, at the first of these,
+/// then disarmed; arm it again for the second.
 #[cfg(feature = "test-hooks")]
 pub fn pause_after_occ_write_lost_answer(account_id: &str) -> std::sync::Arc<Pause> {
     let pause = std::sync::Arc::new(Pause::new());

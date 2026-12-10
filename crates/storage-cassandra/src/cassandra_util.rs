@@ -562,8 +562,8 @@ pub fn is_fk_violation(_err: &cdrs_tokio::error::Error) -> bool {
 /// failure on a lightweight transaction is the Paxos round not completing
 /// within the coordinator's view; the proposal may still commit. `occ_write`
 /// settles it by sending the statement again or reading the row at
-/// `Stmt::SerialRead`. The backup catalog reports `WriteOutcome::Unknown`
-/// and does not read.
+/// `Stmt::SerialRead`. The backup catalog's `conditional_write` reports
+/// `WriteOutcome::Unknown` and does not read; its callers settle it.
 #[must_use]
 pub(crate) fn lwt_outcome_unknown(error: &cdrs_tokio::error::Error) -> bool {
     use cdrs_tokio::frame::message_error::ErrorType;
