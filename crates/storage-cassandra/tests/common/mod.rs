@@ -17,45 +17,84 @@ use std::sync::Arc;
 /// Keyspaces queued for async drop between tests.
 static PENDING_DROPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// `migrate_catalog_keyspace` of `<prefix>_catalog` for a test's setup, run
-/// again while it stops on a request that got no answer within its bound,
-/// up to three runs (#1600). A schema statement waits
-/// behind every other schema change on its node. With the tests of a binary
-/// running at once, one can take longer than the bound, and the runner then
-/// stops on it, as `LOCKED_DDL_TIMEOUT` describes; a deployment runs it
-/// again. The runner applies only what an earlier run did not commit.
+/// The result of the migration run `run` for a test's setup, run again
+/// while it stops on a request that got no answer within its bound, up to
+/// three runs (#1600). The runner bounds each request it sends: a schema
+/// statement, which waits behind every other schema change on its node
+/// (`LOCKED_DDL_TIMEOUT`), a code body's store call, and the wait for
+/// schema agreement after a schema statement. With the tests of a binary
+/// running at once, one can take longer than its bound, and the runner then
+/// stops on it; a deployment runs it again. A run applies only what an
+/// earlier run did not commit.
+pub async fn rerun_migration<F, Fut>(
+    what: &str,
+    mut run: F,
+) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                extenddb_storage::migrations::RunReport,
+                extenddb_storage::migrations::MigrationError,
+            >,
+        >,
+{
+    use extenddb_storage::migrations::MigrationError;
+    fn no_answer(error: &MigrationError) -> bool {
+        match error {
+            MigrationError::Stopped { error, .. } => no_answer(error),
+            MigrationError::Store(text) => {
+                text.contains("no answer within") || text.contains("did not answer within")
+            }
+            _ => false,
+        }
+    }
+    let mut attempt = 1;
+    loop {
+        match run().await {
+            Err(error) if attempt < 3 && no_answer(&error) => {
+                eprintln!("{what}: migration run {attempt} stopped ({error}); running it again");
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// `migrate_catalog_keyspace` of `<prefix>_catalog` for a test's setup,
+/// through [`rerun_migration`].
 pub async fn migrate_catalog(
     session: Arc<CassandraSession>,
     prefix: &str,
     timeout: std::time::Duration,
 ) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
-    use extenddb_storage::migrations::MigrationError;
-    fn no_answer(error: &MigrationError) -> bool {
-        match error {
-            MigrationError::Stopped { error, .. } => no_answer(error),
-            MigrationError::Store(text) => text.contains("no answer within"),
-            _ => false,
-        }
-    }
-    let mut run = 1;
-    loop {
-        match extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+    rerun_migration(prefix, || {
+        extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
             session.clone(),
             prefix,
             "test",
             timeout,
         )
-        .await
-        {
-            Err(error) if run < 3 && no_answer(&error) => {
-                eprintln!(
-                    "{prefix}: catalog migration run {run} stopped ({error}); running it again"
-                );
-                run += 1;
-            }
-            other => return other,
-        }
-    }
+    })
+    .await
+}
+
+/// `migrate_account` of the account keyspace `keyspace` for a test's setup,
+/// through [`rerun_migration`].
+pub async fn migrate_account(
+    session: Arc<CassandraSession>,
+    prefix: &str,
+    keyspace: &str,
+) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
+    rerun_migration(keyspace, || {
+        extenddb_storage_cassandra::migrations::migrate_account(
+            session.clone(),
+            prefix,
+            keyspace,
+            "test",
+        )
+    })
+    .await
 }
 
 /// The answer to `statement`, sent again while Cassandra answers it with a
@@ -179,14 +218,9 @@ pub async fn ensure_test_account(
         ensure_keyspace_rf(engine, &account_keyspace).await?;
     }
     // Always run the migrations: the runner applies only what is missing.
-    extenddb_storage_cassandra::migrations::migrate_account(
-        engine.session_arc(),
-        "extenddb_ttl_test",
-        &account_keyspace,
-        "test",
-    )
-    .await
-    .map_err(|e| format!("Failed to run migrations: {e}"))?;
+    migrate_account(engine.session_arc(), "extenddb_ttl_test", &account_keyspace)
+        .await
+        .map_err(|e| format!("Failed to run migrations: {e}"))?;
 
     let query = format!(
         "INSERT INTO {}.accounts (account_id, account_name, created_at) VALUES (?, ?, toTimestamp(now())) IF NOT EXISTS",
@@ -878,11 +912,10 @@ pub async fn isolated_account(
     isolated.keyspaces.lock().unwrap().push(keyspace.clone());
     engine.create_keyspace(&keyspace).await.unwrap();
     ensure_keyspace_rf(engine, &keyspace).await.unwrap();
-    extenddb_storage_cassandra::migrations::migrate_account(
+    migrate_account(
         engine.session_arc(),
         &isolated.config.keyspace_prefix,
         &keyspace,
-        "test",
     )
     .await
     .unwrap();

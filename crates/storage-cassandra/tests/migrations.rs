@@ -33,8 +33,8 @@ use extenddb_storage::migrations::{
 use extenddb_storage_cassandra::CassandraCatalogStore;
 use extenddb_storage_cassandra::cassandra_util::CassandraSession;
 use extenddb_storage_cassandra::migrations::{
-    CassandraCatalogMigrations, catalog_status, foreign_contents, migrate_account,
-    migrate_catalog_keyspace, postcheck, run_baseline_unrecorded,
+    CassandraCatalogMigrations, catalog_status, foreign_contents, migrate_catalog_keyspace,
+    postcheck, run_baseline_unrecorded,
 };
 use migrations_support::{TIMEOUT, cql, keyspace, new_prefix, pinned_session, session};
 
@@ -64,7 +64,7 @@ async fn deployment(session: &Arc<CassandraSession>, prefix: &str) -> String {
     )
     .await;
     let runs = ACCOUNT_RUNS.read().await;
-    migrate_account(session.clone(), prefix, &account, "test")
+    helpers::migrate_account(session.clone(), prefix, &account)
         .await
         .expect("migrate the account");
     drop(runs);
