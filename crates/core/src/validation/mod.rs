@@ -115,7 +115,7 @@ pub fn validate_name_member(
 /// list got the 3 and the first 7, and nine names that fail one constraint
 /// before a name that fails both got 11, in one list and across the two
 /// lists. The engine's PartiQL request checks list at most 10 clauses,
-/// `MAX_PARTS` in `crates/engine/src/partiql/request_checks.rs`.
+/// `MAX_PARTS` in `crates/engine/src/request_limits.rs`.
 const CLAUSE_LIMIT: usize = 10;
 
 /// [`validate_name_member`] on several `(value, path)` members, answered in
@@ -337,7 +337,7 @@ fn below_minimum_error(faults: &[(String, String)]) -> Option<DynamoDbError> {
     }
     let clauses: Vec<(&str, &str, &str)> = faults
         .iter()
-        .take(10)
+        .take(CLAUSE_LIMIT)
         .map(|(value, path)| (value.as_str(), path.as_str(), AT_LEAST_ONE))
         .collect();
     Some(DynamoDbError::ValidationException(
