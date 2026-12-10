@@ -101,11 +101,12 @@ const boardPage = (nodes, { hasNextPage = false, remaining = 4000, field = { id:
 });
 
 function fakeCore() {
-  const out = { info: [], warning: [], failed: [], outputs: {} };
+  const out = { info: [], warning: [], error: [], failed: [], outputs: {} };
   return {
     out,
     info: (m) => out.info.push(m),
     warning: (m) => out.warning.push(m),
+    error: (m) => out.error.push(m),
     setFailed: (m) => out.failed.push(m),
     setOutput: (k, v) => { out.outputs[k] = v; },
   };
@@ -556,7 +557,7 @@ test('an error that is not INTERNAL is retried at the same size, not split', asy
   const gh = withBoardFailures(
     fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
     () => (n += 1) === 1,
-    () => new Error('502 Bad Gateway'),
+    () => Object.assign(new Error('502 Bad Gateway'), { status: 502 }),
   );
   const { result } = await run(gh);
   assert.deepEqual(gh.reads.map((r) => r.size), [50, 50]);
@@ -610,11 +611,11 @@ test('journey: bad card skipped, then recovers; the board settles', async () => 
 });
 
 test('a persistent 502 fails the run, it is neither split nor read as an empty board', async () => {
-  const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true, () => new Error('502 Bad Gateway'));
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true, () => Object.assign(new Error('502 Bad Gateway'), { status: 502 }));
   const { result, core } = await run(gh);
   assert.equal(result.outcome, 'failed');
-  assert.match(core.failed[0], /returned an error while reading the board/);
-  assert.doesNotMatch(core.failed[0], /502/);
+  assert.match(core.failed[0], /^GitHub returned an error while reading the board \(Error 502\); nothing was changed/);
+  assert.doesNotMatch(core.failed[0], /Bad Gateway/);
   assert.deepEqual(gh.reads.map((r) => r.size), [50, 50, 50]);
 });
 
@@ -836,18 +837,56 @@ test('board by cursor: the page is taken from the error and no card is read twic
   assert.deepEqual(gh.log.skips, []);
 });
 
-test('board by cursor: GitHub failing every large read stops the run before the job timeout', async () => {
-  const gh = cursorBoard({ total: 1500 });
+// A clock that moves on by `ms` at every board call, failing or not.
+function slowCalls(gh, ms) {
+  let time = 0;
   const inner = gh.graphql;
   gh.graphql = async (query, vars) => {
-    if (pageSize(query) > 10 && query.includes('nodes {')) { gh.log.failing += 1; throw internalError(); }
+    if (pageSize(query)) time += ms;
     return inner(query, vars);
   };
-  const { result, core } = await run(gh);
+  return () => time;
+}
+
+test('board by cursor: six bad cards late in their pages stop at the read deadline and still write the card', async () => {
+  const gh = cursorBoard({ total: 400, bad: [49, 99, 149, 199, 249, 299], hbAt: 0 });
+  const clock = slowCalls(gh, 15000);
+  const { result, core } = await run(gh, { clock });
   assert.equal(result.outcome, 'failed');
-  assert.match(core.failed[0], /more than 20 board reads/);
-  assert.ok(gh.log.failing <= 21, `failing reads: ${gh.log.failing}`);
-  assert.deepEqual(gh.writes, []);
+  assert.ok(clock() <= 5 * 60 * 1000 + 15000, `read time ${clock()} ms`);
+  assert.equal(result.cardWritten, true);
+  assert.equal(gh.writes.filter((w) => w.kind === 'status').length, 0);
+  assert.match(core.failed[0], /^(Reading the board took longer than 5 minutes|GitHub could not return more than 5 board cards)/);
+});
+
+test('board by cursor: single-card reads that fail twice then pass are bounded by the deadline, not a read count', async () => {
+  const gh = cursorBoard({ total: 1500, hbAt: 0 });
+  const inner = gh.graphql;
+  const tries = new Map();
+  gh.graphql = async (query, vars) => {
+    const size = pageSize(query);
+    if (size > 1 && query.includes('nodes {') && vars.after) throw internalError();
+    if (size === 1 && query.includes('nodes {')) {
+      const n = (tries.get(vars.after) ?? 0) + 1;
+      tries.set(vars.after, n);
+      if (n <= 2) throw internalError();
+    }
+    return inner(query, vars);
+  };
+  const clock = slowCalls(gh, 10000);
+  const { result, core } = await run(gh, { clock });
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /^Reading the board took longer than 5 minutes; stopped before the job timeout, nothing was changed\. See the board's/);
+  assert.ok(clock() <= 5 * 60 * 1000 + 10000, `read time ${clock()} ms`);
+  assert.equal(result.cardWritten, true);
+});
+
+test('board by cursor: a slow board that finishes inside the deadline is swept normally', async () => {
+  const gh = cursorBoard({ total: 400 });
+  const clock = slowCalls(gh, 30000);
+  const { result } = await run(gh, { clock });
+  assert.equal(result.outcome, 'ok');
+  assert.equal(decided(result).length, 399);
 });
 
 test('board by cursor: a stop before the health card was seen writes no new card and says why', async () => {
@@ -855,7 +894,7 @@ test('board by cursor: a stop before the health card was seen writes no new card
   const inner = gh.graphql;
   let n = 0;
   gh.graphql = async (query, vars) => {
-    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw new Error('boom');
+    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw Object.assign(new Error('boom'), { status: 500 });
     return inner(query, vars);
   };
   // Cards 0-9 are read, then the second read fails; the health card is card 19, not yet seen.
@@ -887,15 +926,15 @@ test('board by cursor: a stop after the health card was read writes the reason t
   const inner = gh.graphql;
   let n = 0;
   gh.graphql = async (query, vars) => {
-    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw new Error('boom');
+    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw Object.assign(new Error('boom'), { status: 500 });
     return inner(query, vars);
   };
   const { result, core } = await run(gh);
   assert.equal(result.outcome, 'failed');
   assert.equal(result.cardWritten, true);
   const card = gh.writes.find((w) => w.kind === 'heartbeat-update');
-  assert.match(card.body, /GitHub returned an error while reading the board \(Error\)/);
-  assert.match(core.failed[0], /^GitHub returned an error while reading the board \(Error\); nothing was changed\. See the board's/);
+  assert.match(card.body, /GitHub returned an error while reading the board \(Error 500\)/);
+  assert.match(core.failed[0], /^GitHub returned an error while reading the board \(Error 500\); nothing was changed\. See the board's/);
 });
 
 test('board by cursor: the page size sequence after a bad card is 50, 10, 1, then back to 50', async () => {
@@ -916,14 +955,80 @@ test('board by cursor: a page taken from the error at the smaller size still cou
   assert.deepEqual(gh.log.starts.find(([start]) => start === 100), [100, 50]);
 });
 
-test('board by cursor: the failing-read cap allows 20 and stops at the 21st', async () => {
-  const gh = cursorBoard({ total: 1500 });
-  const inner = gh.graphql;
-  gh.graphql = async (query, vars) => {
-    if (pageSize(query) > 10 && query.includes('nodes {')) { gh.log.failing += 1; throw internalError(); }
-    return inner(query, vars);
-  };
-  const { result } = await run(gh);
+test('a fault in the script is reported as such, with its stack in the log and no card data', async () => {
+  const bad = item(pr({ number: 5 }), 'Todo');
+  Object.defineProperty(bad, 'isArchived', { get() { throw new TypeError("Cannot read properties of undefined (reading 'x')"); } });
+  const gh = fakeGithub({ pages: [boardPage([hbItem, bad])] });
+  const { result, core } = await run(gh);
   assert.equal(result.outcome, 'failed');
-  assert.equal(gh.log.failing, 21);
+  assert.match(core.failed[0], /^The sweep script failed \(TypeError\); nothing was changed\. The stack is in the run log\. See the board's/);
+  assert.match(core.error[0], /^TypeError\n\s+at /);
+  assert.doesNotMatch(core.error.join('\n'), /#5|ITEM_5/);
+});
+
+test('each red case without a health card has its own failure text', async () => {
+  // Unreadable card, read not stopped: moves happen, and the text says so.
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), item(pr({ number: 6 }), 'Todo')]);
+  let gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(0)]));
+  let { core } = await run(gh);
+  assert.equal(core.failed[0], `1 card(s) could not be read. The board's "Board sweep:" card was not among the cards read, so it was not written (it may be one of them). 1 card(s) moved.`);
+  assert.match(core.info.at(-1), /No "Board sweep:" card was written this run\.$/);
+  // A stop with no unreadable card: no "may be an unreadable card".
+  gh = withBoardFailures(fakeGithub({ pages: [] }), () => true, () => Object.assign(new Error('x'), { status: 502 }));
+  ({ core } = await run(gh));
+  assert.equal(core.failed[0], `GitHub returned an error while reading the board (Error 502); nothing was changed. The board's "Board sweep:" card was not among the cards read, so it was not written.`);
+  // A stop after unreadable cards.
+  const pages = Array.from({ length: 10 }, () => boardPage([], { hasNextPage: true }));
+  gh = withBoardFailures(fakeGithub({ pages }), (size, after, query) => query.includes('nodes {'));
+  ({ core } = await run(gh));
+  assert.match(core.failed[0], /^GitHub could not return more than 5 board cards; .*nothing was changed\. The board's "Board sweep:" card was not among the cards read, so it was not written \(it may be one of the 6 unreadable card\(s\)\)\.$/);
+});
+
+test('board by cursor: the deadline also covers the cursor-only query, and a stop is not retried', async () => {
+  const gh = cursorBoard({ total: 60, bad: [0] });
+  // Calls: 50, 10, then three 1-card tries; the sixth call (the cursor-only query) starts past 5 minutes.
+  const clock = slowCalls(gh, 61000);
+  const sleeps = [];
+  const { result, core } = await run(gh, { clock, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(result.outcome, 'failed');
+  assert.deepEqual(gh.log.skips, []);
+  assert.deepEqual(sleeps, [2000, 4000]);
+  assert.match(core.failed[0], /^Reading the board took longer than 5 minutes/);
+});
+
+test('board by cursor: a page read past the deadline stops at once, with no retry', async () => {
+  const gh = cursorBoard({ total: 400, hbAt: 0 });
+  const clock = slowCalls(gh, 61000);
+  const sleeps = [];
+  const { result } = await run(gh, { clock, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(gh.log.starts.length, 5);
+  assert.deepEqual(sleeps, []);
+});
+
+test('the read deadline also covers the full linked-PR reads', async () => {
+  const issues = Array.from({ length: 30 }, (_, i) => item(issue({ number: i + 1, linked: { totalCount: 9, nodes: [pr()] } }), 'Todo'));
+  const inner = fakeGithub({ pages: [boardPage([hbItem, ...issues])] });
+  let time = 0;
+  let linkedCalls = 0;
+  const gh = {
+    ...inner,
+    graphql: async (query, vars) => {
+      if (query.includes('node(id:')) { linkedCalls += 1; time += 20000; return { node: { linked: linked(pr()), manual: linked() } }; }
+      return inner.graphql(query, vars);
+    },
+  };
+  const { result, core } = await run(gh, { clock: () => time });
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /^Reading the board took longer than 5 minutes/);
+  assert.ok(linkedCalls <= 16, `linked reads: ${linkedCalls}`);
+  assert.equal(gh.writes.filter((w) => w.kind === 'status').length, 0);
+});
+
+test('a script fault logs its name and stack frames, never its message', async () => {
+  const bad = item(pr({ number: 5 }), 'Todo');
+  Object.defineProperty(bad, 'isArchived', { get() { throw new SyntaxError('Unexpected token in secret-board-text'); } });
+  const { core } = await run(fakeGithub({ pages: [boardPage([hbItem, bad])] }));
+  assert.match(core.error[0], /^SyntaxError\n\s+at /);
+  assert.doesNotMatch(core.error.join('\n'), /secret-board-text/);
 });
