@@ -54,8 +54,9 @@ fn update<'a>(
 }
 
 /// A transaction writes the stored `e`, the new `n` and the stored `m`, and
-/// is held after `e` committed. Every read of `n` and `m` answers the
-/// transaction's image, as `e` does.
+/// deletes the stored `x`, and is held after `e` committed. Every read of `n`
+/// and `m` answers the transaction's image, as `e` does, and `x` reads as no
+/// item.
 #[tokio::test]
 async fn test_reads_after_the_first_member_committed_answer_every_member() {
     if crate::helpers::skip_without_cassandra() {
@@ -64,7 +65,7 @@ async fn test_reads_after_the_first_member_committed_answer_every_member() {
     let engine = setup_engine().await;
     let (table, _drop) = indexed_table(&engine, "TxnCommitWindow").await;
     let none = ExpressionMaps::default();
-    for sort in ["e", "m"] {
+    for sort in ["e", "m", "x"] {
         engine
             .put_item(
                 &table,
@@ -78,12 +79,20 @@ async fn test_reads_after_the_first_member_committed_answer_every_member() {
             .unwrap();
     }
     let (actions, maps) = set_val("new");
-    let (e, m) = (key("p", "e"), key("p", "m"));
+    let (e, m, x) = (key("p", "e"), key("p", "m"), key("p", "x"));
     let n = item("p", "n", "new");
     let ops = vec![
         update(&table, &e, &actions, &maps),
         put(&table, &n, &none),
         update(&table, &m, &actions, &maps),
+        TransactWriteOp::Delete {
+            key_info: &table,
+            key: &x,
+            condition: None,
+            maps: &none,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        },
     ];
     let pause = pause_after_first_commit(&table.account_id);
     let transaction = engine.transact_write_items(&ops, None);
@@ -92,6 +101,7 @@ async fn test_reads_after_the_first_member_committed_answer_every_member() {
         for sort in ["e", "n", "m"] {
             assert_reads(&engine, &table, "p", sort, Some("new"), "after e committed").await;
         }
+        assert_reads(&engine, &table, "p", "x", None, "after e committed").await;
         pause.release();
     };
     let (result, ()) = tokio::join!(transaction, held);
@@ -99,6 +109,7 @@ async fn test_reads_after_the_first_member_committed_answer_every_member() {
     for sort in ["e", "n", "m"] {
         assert_reads(&engine, &table, "p", sort, Some("new"), "committed").await;
     }
+    assert_reads(&engine, &table, "p", "x", None, "committed").await;
 }
 
 /// The commit of the second member of [Put new `a`, Put new `b`, Update
@@ -283,8 +294,9 @@ async fn test_reads_of_held_keys_on_a_hash_only_table_answer_the_committed_image
 }
 
 /// A PutItem with `attribute_not_exists(id)` on a key a held PREPARE planted,
-/// and on a key a stopped rollback left planted, answers TransactionConflict,
-/// as the unconditional PutItem does, and never the planted item as the
+/// and on a key a stopped rollback left planted, answers TransactionConflict
+/// "Transaction is ongoing for the item", as the service answers a PutItem on
+/// a key a transaction holds, and never the planted item as the
 /// ConditionalCheckFailed image. After a cancelled transaction whose rollback
 /// finished, it succeeds.
 #[tokio::test]
@@ -307,11 +319,8 @@ async fn test_a_conditional_put_of_a_held_key_answers_a_conflict() {
         )
     };
     let conflict = |result: Result<Option<Item>, StorageError>, when: &str| match result {
-        Err(StorageError::TransactionCanceled(reasons)) => {
-            assert_eq!(
-                reasons[0].code, "TransactionConflict",
-                "{when}: {reasons:?}"
-            );
+        Err(StorageError::TransactionConflict(message)) => {
+            assert_eq!(message, "Transaction is ongoing for the item", "{when}");
         }
         other => panic!("{when}: the conditional PutItem answered {other:?}"),
     };

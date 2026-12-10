@@ -76,9 +76,11 @@ impl<'a> MarkedRows<'a> {
             Step::NoEntry { item } => {
                 // Read the row again: a transaction that finished after the
                 // first read left it without a marker, or removed it.
+                // A row that is gone was deleted by that transaction: it
+                // holds no item, and its key still ends the read.
                 let again = self.reread(key_info, &item).await?;
                 match again {
-                    None => Ok(RowRead::Empty),
+                    None => Ok(RowRead::Held(extract_key(&item, &key_info.key_schema))),
                     Some(row) => match self.read_once(key_info, &row).await? {
                         Step::Done(read) => Ok(read),
                         Step::NoEntry { item } => Ok(committed_image(&row, item, key_info)?),

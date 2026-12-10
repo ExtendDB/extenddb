@@ -186,14 +186,11 @@ async fn far_end_page(
 }
 
 /// The keys c01 to c04 of partition `p` are held (rows a stopped rollback
-/// left planted). A Query of `sort BETWEEN c01 AND c04` whose Limit is
-/// reached at c04, the far end of the condition, answers no LastEvaluatedKey,
-/// and the held keys it read are not in ScannedCount, as the service answers
-/// such a page (measured 2026-12-09: Limit 2 after c02 answered Count 0 and
-/// ScannedCount 0 with no key). A page that ends before the far end counts
-/// them, with its key.
+/// left planted). A Query of `sort BETWEEN c01 AND c04` with a Limit passes
+/// over them: no item, nothing in ScannedCount, no LastEvaluatedKey, whether
+/// its Limit is reached at the far end of the condition or before it.
 #[tokio::test]
-async fn test_a_query_whose_limit_ends_at_the_far_end_counts_no_held_key() {
+async fn test_a_query_over_held_keys_counts_none() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
@@ -241,7 +238,118 @@ async fn test_a_query_whose_limit_ends_at_the_far_end_counts_no_held_key() {
     );
     assert_eq!(
         far_end_page(&ctx, name, 2, true, None, false).await,
-        (0, 2, Some("c02".to_owned())),
-        "Limit 2 from the start ends before the far end"
+        none,
+        "Limit 2 from the start"
     );
+}
+
+/// Partition `p` holds the items `a`, `d` and `z`. A transaction deletes `d`
+/// and puts a key of another partition, and is held after PREPARE. A Query of
+/// `p` with Limit 1 after `a` reads `d` under the marker and is held before
+/// its ledger read; the transaction then commits, which removes `d` and its
+/// ledger entry. The read goes on, finds no entry and no row, and answers
+/// `d` as a held key with its LastEvaluatedKey, so the next page reads `z`.
+#[tokio::test]
+async fn test_a_read_whose_row_a_finished_transaction_removed_keeps_its_key() {
+    use extenddb_core::types::ReturnValuesOnConditionCheckFailure;
+    use extenddb_storage::{ReadRow, TransactWriteOp};
+    use extenddb_storage_cassandra::test_hooks::transact_prepared::pause_after_prepare;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let (table, _drop) = indexed_table(&engine, "TxnRereadGone").await;
+    let none = ExpressionMaps::default();
+    for sort in ["a", "d", "z"] {
+        engine
+            .put_item(
+                &table,
+                item("p", sort, "committed"),
+                false,
+                None,
+                &none,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let d = key("p", "d");
+    let other = item("q", "x", "new");
+    let ops = vec![
+        TransactWriteOp::Delete {
+            key_info: &table,
+            key: &d,
+            condition: None,
+            maps: &none,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        },
+        put(&table, &other, &none),
+    ];
+    let condition = extenddb_core::expression::KeyCondition {
+        pk_path: vec![extenddb_core::expression::PathElement::Attribute(
+            "id".to_owned(),
+        )],
+        pk_value: extenddb_core::expression::Expr::Placeholder(":pk".to_owned()),
+        sk_condition: None,
+        extra_pk_conditions: vec![],
+        extra_sk_conditions: vec![],
+    };
+    let maps = ExpressionMaps::new(
+        std::collections::HashMap::new(),
+        std::collections::HashMap::from([(
+            ":pk".to_owned(),
+            extenddb_core::types::AttributeValue::S("p".to_owned()),
+        )]),
+    );
+    let after_a = key("p", "a");
+    let prepared = pause_after_prepare(&table.account_id);
+    let transaction = engine.transact_write_items(&ops, None);
+    let probe = async {
+        prepared.reached().await;
+        let ledger = pause_before_ledger_read(&table.account_id);
+        let read = engine.query_rows(
+            &table,
+            &condition,
+            &maps,
+            true,
+            Some(1),
+            Some(&after_a),
+            None,
+        );
+        let driver = async {
+            ledger.reached().await;
+            prepared.release();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while !ledger_is_empty(&engine, &table).await {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the ledger entry is still there after 30 s"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            ledger.release();
+        };
+        let (page, ()) = tokio::join!(
+            async { tokio::time::timeout(Duration::from_secs(60), read).await },
+            driver
+        );
+        page.expect("a read within 60 s").unwrap()
+    };
+    let (result, (rows, last)) = tokio::join!(transaction, probe);
+    result.expect("the transaction commits");
+    let sort = |i: &extenddb_core::types::Item| i.get("sort").cloned();
+    assert_eq!(
+        rows,
+        vec![ReadRow::Held(key("p", "d"))],
+        "the read of d answered {rows:?}"
+    );
+    let last = last.expect("the page ends with a LastEvaluatedKey");
+    assert_eq!(sort(&last), sort(&key("p", "d")));
+    let (next, _) = engine
+        .query_rows(&table, &condition, &maps, true, Some(1), Some(&last), None)
+        .await
+        .unwrap();
+    assert_eq!(next, vec![ReadRow::Item(item("p", "z", "committed"))]);
 }

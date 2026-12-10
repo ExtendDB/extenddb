@@ -570,16 +570,19 @@ impl CassandraEngine {
 
         if !applied {
             // The LWT response includes the existing row's item_data and
-            // prepared_txn_id. A row under a transaction's marker answers as
-            // the read-then-write path does: the key is held, and its item is
-            // not this request's old image.
+            // prepared_txn_id. A row under a transaction's marker is a key a
+            // transaction holds, and its item is not this request's old image.
+            // The service answers TransactionConflictException "Transaction is
+            // ongoing for the item" there (measured 2026-12-10).
             let held = row.as_ref().is_some_and(|r| {
                 use cdrs_tokio::types::IntoRustByName as _;
                 let marker: Option<uuid::Uuid> = r.get_by_name("prepared_txn_id").ok().flatten();
                 marker.is_some()
             });
             if held {
-                return Err(super::delete_item::concurrent_owner_error(false));
+                return Err(StorageError::TransactionConflict(
+                    "Transaction is ongoing for the item".to_owned(),
+                ));
             }
             let existing = row
                 .as_ref()
