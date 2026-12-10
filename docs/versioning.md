@@ -51,14 +51,9 @@ A backup in a backup store carries a format version. A release reads each format
 
 ## Support
 
-Fixes ship in patch releases. A fix for an earlier minor release gets a patch release of its own, and the `latest` image tag stays on the newest release.
+Bug fixes and security fixes ship in the next release. ExtendDB does not release fixes for earlier releases. To get a fix, upgrade to the newest release. The `latest` image tag stays on the newest release.
 
-- The newest minor release gets bug fixes and security fixes.
-- The minor release before it gets security fixes for 3 months after the newest one ships.
-- After 2.0 ships, the last 1.x minor release gets security fixes for 12 months.
-- The 0.1.x releases get no more fixes; the 3-month rule above starts with the 1.x releases.
-
-Support covers the stable and beta backends. An experimental backend gets fixes in the newest minor release only. To report a security issue, follow [SECURITY.md](https://github.com/ExtendDB/extenddb/blob/main/SECURITY.md).
+This applies to the stable, beta and experimental backends. To report a security issue, follow [SECURITY.md](https://github.com/ExtendDB/extenddb/blob/main/SECURITY.md).
 
 ## Deprecation
 

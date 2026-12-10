@@ -90,7 +90,9 @@ pub struct ServerConfig {
     /// Seconds a connection may take to deliver its request headers, and
     /// seconds a request body may go without delivering data, before the
     /// server closes the connection. Bounds how long a stalled or malicious
-    /// client can hold a connection open. Default 30.
+    /// client can hold a connection open. The same value bounds how long a
+    /// request waits for one of the server's request slots before it is
+    /// answered `ServiceUnavailable` without running. Default 30.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
     /// What `serve` does with a catalog that is behind this binary: refuse
@@ -104,6 +106,14 @@ pub struct ServerConfig {
     /// 60, at most 86400).
     #[serde(default = "catalog_upgrade::default_catalog_upgrade_lock_timeout")]
     pub catalog_upgrade_lock_timeout: u64,
+    /// Developer mode only: a single comma-separated string of bare host names
+    /// (no port, scheme or wildcard). The dev-mode host guard serves a browser
+    /// request, and any request to `/management` or `/metrics`, only under an
+    /// IP address, `localhost`, a `.localhost` name or one of these names.
+    /// `extenddb.sample.toml` describes the setting. A production build does
+    /// not use the value, but an array or a table still stops it at startup.
+    #[serde(default)]
+    pub dev_allowed_hosts: Option<String>,
 }
 
 fn default_request_timeout_secs() -> u64 {
@@ -122,6 +132,7 @@ impl Default for ServerConfig {
             request_timeout_secs: default_request_timeout_secs(),
             catalog_upgrade: catalog_upgrade::default_catalog_upgrade(),
             catalog_upgrade_lock_timeout: catalog_upgrade::default_catalog_upgrade_lock_timeout(),
+            dev_allowed_hosts: None,
         }
     }
 }
@@ -713,10 +724,12 @@ pub fn load_builtin_defaults() -> anyhow::Result<AppConfig> {
 /// Redact password from a connection string for safe logging (REQ-LOG-002).
 ///
 /// Uses the backend-specific operations engine to handle different connection
-/// string formats (`PostgreSQL`).
+/// string formats (`PostgreSQL`). With no engine registered nothing tells
+/// which part is secret, so the string is not shown.
 #[must_use]
 pub fn redact_password(conn: &str) -> String {
-    extenddb_storage::operations::redact_connection_string(conn).unwrap_or_else(|_| conn.to_owned())
+    extenddb_storage::operations::redact_connection_string(conn)
+        .unwrap_or_else(|_| "***".to_owned())
 }
 
 /// Return the current OS username, falling back to given default username: e.g. `"postgres"`.
@@ -769,3 +782,7 @@ mod sample_toml_support;
 mod sample_toml_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "redact_password_tests.rs"]
+mod redact_password_tests;
