@@ -249,9 +249,10 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     );
     assert!(!crate::search_vectors_lacks_required_member(&complete));
 
-    // Another fault in the body answers ahead of the enum refusal, as the
-    // service does (measured in the review of #1842): a wrong-typed member,
-    // written before or after `ReturnConsumedCapacity`, and a `TopK` of 0.
+    // A wrong-typed member (written before or after `ReturnConsumedCapacity`)
+    // and a `TopK` of 0 answer ahead of the enum refusal, as the service does
+    // (measured in the review of #1842). The other faults in the body follow
+    // the same order here; they were not measured on the service.
     // The service names `i32` where `TopK` is read as `i64` here, and adds a
     // position; both are #1690, so the check stops before the type name.
     for (member, wrong, text) in [
@@ -299,4 +300,41 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
         "{refused:?}"
     );
     assert!(crate::search_vectors_lacks_required_member(&wrong_type));
+
+    // `null` is refused when the body is read, as a value that is not a
+    // string is, alone and beside a missing member or another fault.
+    for missing in [None, Some("TopK"), Some("TableName")] {
+        let mut null = request("missing", 4, us(), None);
+        if let Some(member) = missing {
+            null.as_object_mut().unwrap().remove(member);
+        }
+        null["ReturnConsumedCapacity"] = Value::Null;
+        let refused = answer(&ctx, null.clone()).await;
+        assert!(
+            matches!(&refused, DynamoDbError::SerializationException(m)
+                if m.contains("invalid type: null, expected a string")),
+            "{missing:?}: {refused:?}"
+        );
+        assert_eq!(
+            crate::search_vectors_lacks_required_member(&null),
+            missing.is_some()
+        );
+    }
+    let mut null_with_zero = request("missing", 4, us(), None);
+    null_with_zero["TopK"] = json!(0);
+    null_with_zero["ReturnConsumedCapacity"] = Value::Null;
+    let refused = answer(&ctx, null_with_zero).await;
+    assert!(
+        matches!(refused, DynamoDbError::SerializationException(_)),
+        "{refused:?}"
+    );
+
+    // Control: leaving the member out is not a fault.
+    let absent = request("missing", 4, us(), None);
+    assert!(absent.get("ReturnConsumedCapacity").is_none());
+    let answered = answer(&ctx, absent).await;
+    assert!(
+        !matches!(answered, DynamoDbError::SerializationException(_)),
+        "{answered:?}"
+    );
 }

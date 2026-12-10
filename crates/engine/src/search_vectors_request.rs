@@ -46,15 +46,31 @@ pub(super) struct SearchVectorsInput {
     pub(super) expression_attribute_names: Option<HashMap<String, String>>,
     #[serde(rename = "ExpressionAttributeValues")]
     pub(super) expression_attribute_values: Option<HashMap<String, AttributeValue>>,
-    #[serde(rename = "ReturnConsumedCapacity")]
+    #[serde(
+        rename = "ReturnConsumedCapacity",
+        default,
+        deserialize_with = "text_not_null"
+    )]
     pub(super) return_consumed_capacity: Option<String>,
 }
 
+/// Read a member that may be left out but not set to `null`: a present value
+/// must be a string. Without this, serde reads `null` as an absent member.
+fn text_not_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
 /// Read the body. serde reads the members in key order (as written with
-/// `serde_json/preserve_order`), so the first wrong-typed or missing member
-/// answers. `ReturnConsumedCapacity` is read as text and checked last, in
-/// [`check`], so every other fault in the body answers ahead of a value
-/// outside its set, as the service answers (measured in the review of #1842).
+/// `serde_json/preserve_order`), so the first wrong-typed member answers, or
+/// else the first missing member in declaration order. A missing member
+/// answers only after every member was read without a type error.
+/// `ReturnConsumedCapacity` is read as text (`null` is refused) and checked
+/// last, in [`check`], so a value outside its set answers after the other
+/// members. The review of #1842 measured the service answering a wrong-typed
+/// member and a `TopK` of 0 ahead of that enum error. The other faults in the
+/// body (index name length, search vector length, `TopK` above 100, the
+/// expressions and their maps) are checked in the same place and were not
+/// measured.
 fn read(body: &Value) -> Result<SearchVectorsInput, serde_json::Error> {
     SearchVectorsInput::deserialize(body)
 }

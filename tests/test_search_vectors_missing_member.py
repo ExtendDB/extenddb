@@ -124,6 +124,31 @@ class TestReturnConsumedCapacity:
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("SerializationException"), resp.text
 
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {},
+            {"TopK": None},
+            {"TableName": "bad name!", "TopK": None},
+            {"TopK": 0},
+        ],
+        ids=["alone", "no_topk", "bad_table_no_topk", "top_k_of_zero"],
+    )
+    def test_a_null_value_fails_the_read(self, changes):
+        # Refused at read time, as a value that is not a string is: it is
+        # not read as a left-out member.
+        request = body(**changes)
+        request["ReturnConsumedCapacity"] = None
+        resp = search(request)
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("SerializationException"), resp.text
+        assert "invalid type: null, expected a string" in message(resp), resp.text
+
+    def test_control_a_left_out_value_is_not_a_fault(self):
+        resp = search(body())
+        assert "SerializationException" not in resp.text, resp.text
+        assert "invalid type" not in resp.text, resp.text
+
     @pytest.mark.parametrize("first", [True, False])
     def test_control_a_bad_value_with_a_wrong_typed_top_k_answers_the_type(self, first):
         # The service answers the wrong-typed member, written first or last
