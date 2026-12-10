@@ -111,14 +111,13 @@ pub(crate) fn validate_request_tags(operation: &str, input: &Value) -> Result<()
 /// checks it makes for a table ARN whose table segment fails the pattern.
 ///
 /// A stream ARN passes the second step when the engine is to answer it after
-/// the cross-account refusal and the IAM decision: on `TagResource` and
-/// `UntagResource`, a stream ARN in `account_id` (the caller's account) or
-/// one whose length bounds fail, and on `ListTagsOfResource` a stream ARN
-/// over its length bound. The service gives a principal denied `TagResource`
-/// or `UntagResource` the IAM `AccessDeniedException` for a stream ARN in the
-/// caller's account with a table segment outside the pattern or U+0000 in
+/// the cross-account refusal and the IAM decision: a stream ARN in
+/// `account_id` (the caller's account), or one whose length bounds fail. The
+/// service gives a principal denied `TagResource`, `UntagResource` or
+/// `ListTagsOfResource` the IAM `AccessDeniedException` for a stream ARN in
+/// the caller's account with a table segment outside the pattern or U+0000 in
 /// its label, and an allowed one `Invalid StreamArn` (measured 2026-12-10,
-/// 8 requests each). The engine makes that check and the bounds check.
+/// twice per shape). The engine makes that check and the bounds check.
 ///
 /// # Errors
 ///
@@ -173,7 +172,7 @@ fn answered_after_the_iam_decision(
                         keys.is_ok_and(|k| check_stream_tag_key_lengths(arn, &k).is_err())
                     })
         }
-        "ListTagsOfResource" => check_stream_arn_length(arn).is_err(),
+        "ListTagsOfResource" => in_account || check_stream_arn_length(arn).is_err(),
         _ => false,
     }
 }
@@ -509,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_stream_arn_in_the_callers_account_is_left_to_the_engine_on_tag_and_untag() {
+    fn a_bad_stream_arn_in_the_callers_account_is_left_to_the_engine() {
         let own = "arn:aws:dynamodb:us-east-1:123456789012:table/t/stream/2026-12-10T00:00:00.000";
         let invalid = Some("Invalid StreamArn".to_owned());
         for arn in [
@@ -533,7 +532,7 @@ mod tests {
             let long = "k".repeat(129);
             assert_eq!(tag(&arn, "k"), None, "{arn:?}");
             assert_eq!(untag(&arn, "k"), None, "{arn:?}");
-            assert_eq!(list(&arn), invalid, "{arn:?}");
+            assert_eq!(list(&arn), None, "{arn:?}");
             assert_eq!(tag(&other, "k"), invalid, "{other:?}");
             assert_eq!(untag(&other, "k"), invalid, "{other:?}");
             assert_eq!(list(&other), invalid, "{other:?}");
@@ -545,14 +544,12 @@ mod tests {
 
     #[test]
     fn list_tags_of_resource_leaves_a_stream_arn_over_its_bound_to_the_engine() {
-        let base = "arn:aws:dynamodb:us-east-1:123456789012:table/bad!x/stream/";
+        let base = "arn:aws:dynamodb:us-east-1:111122223333:table/bad!x/stream/";
         let fits = format!("{base}{}", "x".repeat(1283 - base.len()));
         let over = format!("{fits}x");
         let list = |arn: &str| gate("ListTagsOfResource", &json!({"ResourceArn": arn}));
         assert_eq!(list(&fits).as_deref(), Some("Invalid StreamArn"));
         assert_eq!(list(&over), None);
-        let other = over.replace(":123456789012:", ":111122223333:");
-        assert_eq!(list(&other), None);
         let huge = format!("{base}{}", "x".repeat(1600));
         assert!(list(&huge).is_some_and(|m| m.contains("ARNs must be at most 1600")));
     }

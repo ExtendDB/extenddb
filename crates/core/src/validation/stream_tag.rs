@@ -31,9 +31,9 @@
 //! U+0000 in the label. Another account's ARN answers `Access is denied`
 //! first. The IAM decision runs before these bounds and before
 //! `Invalid StreamArn`: for an empty region the administrator got an IAM
-//! denial first, and a principal denied `TagResource` and `UntagResource` got
-//! the IAM denial for a table segment outside the pattern and for U+0000 in
-//! the label, where an allowed one got `Invalid StreamArn`.
+//! denial first, and a principal denied any of the three operations got the
+//! IAM denial for a table segment outside the pattern and for U+0000 in the
+//! label, where an allowed one got `Invalid StreamArn`.
 //!
 //! The service also lists a missing (`null`) member, a tag without `Key` or
 //! `Value` or a request without `Tags` or `TagKeys`, in the same refusal.

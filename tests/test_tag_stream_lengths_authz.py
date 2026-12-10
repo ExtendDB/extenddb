@@ -1,7 +1,7 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""The IAM decision before the stream checks of TagResource and UntagResource.
+"""The IAM decision before the stream checks of the tag operations.
 
 On a stream ARN with an empty region field, DynamoDB answered an administrator
 with the IAM denial for both a valid tag and an over-long key (us-east-1,
@@ -10,8 +10,9 @@ with the IAM denial for both a valid tag and an over-long key (us-east-1,
 UntagResource gets the IAM AccessDeniedException for over-long members, and,
 with the members in bounds, for a stream ARN whose table segment is outside
 the pattern and for one with U+0000 in its label, where a principal allowed
-the action gets ``Invalid StreamArn`` (us-east-1, 2026-12-10, a principal
-with no Allow on the table, both operations, twice each).
+the action gets ``Invalid StreamArn``. ListTagsOfResource answers those two
+shapes the same way (us-east-1, 2026-12-10, a principal with no Allow on the
+table, all three operations, twice each).
 
 Prerequisites: extenddb with ``auth.provider = "builtin"`` on
 EXTENDDB_TEST_ENDPOINT, admin credentials in EXTENDDB_ADMIN_USER and
@@ -45,7 +46,7 @@ DENY_TAGGING = {
         {"Effect": "Allow", "Action": "dynamodb:*", "Resource": "*"},
         {
             "Effect": "Deny",
-            "Action": ["dynamodb:TagResource", "dynamodb:UntagResource"],
+            "Action": ["dynamodb:TagResource", "dynamodb:UntagResource", "dynamodb:ListTagsOfResource"],
             "Resource": "*",
         },
     ],
@@ -163,6 +164,7 @@ def test_a_bad_stream_arn_with_valid_tags_gets_the_iam_denial_first(principals):
             for op, call in (
                 ("TagResource", lambda: client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k", "Value": "v"}])),
                 ("UntagResource", lambda: client.untag_resource(ResourceArn=arn, TagKeys=["k"])),
+                ("ListTagsOfResource", lambda: client.list_tags_of_resource(ResourceArn=arn)),
             ):
                 code, message = _code(call)
                 if who == "denied":

@@ -322,10 +322,9 @@ fn check_body_arn_size(body: &Value) -> Result<(), DynamoDbError> {
 /// in the caller's account the `lengths` bounds, then that the stream ARN's
 /// table segment and label can name a stream
 /// ([`extenddb_core::validation::check_stream_arn`]). The server leaves that
-/// last check to this one for `TagResource` and `UntagResource`, which the
-/// service answers after the IAM decision, and makes it before the engine
-/// runs for `ListTagsOfResource` when the bound passes; the check here keeps
-/// such an ARN from reaching storage on every path.
+/// last check to this one, which the service answers after the IAM decision;
+/// the check here also keeps such an ARN from reaching storage on every
+/// path.
 fn check_tag_request_arn(
     arn: &str,
     account_id: &str,

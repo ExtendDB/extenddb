@@ -703,17 +703,15 @@ mod tests {
             );
         }
         // A stream ARN in the caller's account with a bad table segment is
-        // answered after the IAM decision on TagResource and UntagResource,
-        // and here on ListTagsOfResource and in another account.
+        // answered after the IAM decision, and here in another account.
         let other = stream.replace(":123456789012:", ":111122223333:");
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
             assert_eq!(
                 message(op, json!({ "ResourceArn": ARN })).unwrap(),
                 format!("Invalid TableArn: Invalid ResourceArn provided as input {ARN}")
             );
-            assert_eq!(
-                message(op, json!({ "ResourceArn": stream })).as_deref(),
-                (op == "ListTagsOfResource").then_some("Invalid StreamArn"),
+            assert!(
+                message(op, json!({ "ResourceArn": stream })).is_none(),
                 "{op}"
             );
             assert_eq!(
