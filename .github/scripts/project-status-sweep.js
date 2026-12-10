@@ -314,7 +314,7 @@ const isInternal = (err) => (err.errors ?? []).some((e) => e.type === 'INTERNAL'
  * stepped over and counted in `unreadable`, so one bad card cannot stop the
  * sweep.
  */
-async function readPage(github, after, sleep) {
+async function readPage(github, after, sleep, log = () => {}) {
   const vars = { org: ORG, num: PROJECT_NUMBER, after };
   for (const size of PAGE_SIZES) {
     const last = size === PAGE_SIZES.at(-1);
@@ -327,6 +327,8 @@ async function readPage(github, after, sleep) {
       return { data, unreadable: 0 };
     } catch (err) {
       if (!isInternal(err)) throw err;
+      // Public log: field names and list positions only, never card data.
+      log(`GitHub internal error reading ${size} card(s) at path ${(err.errors ?? []).map((e) => (e.path ?? []).join('.')).join(' | ')}`);
       if (!last) continue;
       const data = await withRetry(() => github.graphql(SKIP_QUERY, vars), sleep);
       const p = data.organization.projectV2;
@@ -408,10 +410,12 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   let after = null;
   let cost = 0;
   let unreadable = 0;
+  let pageNo = 0;
 
   do {
-    const { data, unreadable: n } = await readPage(github, after, sleep);
+    const { data, unreadable: n } = await readPage(github, after, sleep, (m) => core.info(`Page ${pageNo}: ${m}`));
     unreadable += n;
+    pageNo += 1;
     cost += data.rateLimit?.cost ?? 0;
     const p = data.organization.projectV2;
     project ??= p;

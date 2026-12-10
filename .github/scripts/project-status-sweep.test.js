@@ -564,3 +564,40 @@ test('a board that fails for every size and cursor fails the run instead of pass
   const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true);
   await assert.rejects(run(gh), (err) => err.errors?.[0].type === 'INTERNAL');
 });
+
+test('the public log names where GitHub failed, with no card data', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+  );
+  const { core } = await run(gh);
+  const line = core.info.find((m) => m.includes('internal error'));
+  assert.match(line, /^Page 0: GitHub internal error reading 50 card\(s\) at path organization$/);
+  assert.doesNotMatch(core.info.join('\n'), /#5|PR/);
+});
+
+// ---- Journey: three scheduled runs while GitHub cannot return one card --------
+test('journey: bad card skipped, then recovers; the board settles', async () => {
+  const status = { 5: 'Todo', 6: 'Todo' }; // card 5 sits where GitHub fails
+  let badCard = true;
+  const runOnce = async () => {
+    const mk = (n) => item(pr({ number: n }), status[n]);
+    const gh = withBoardFailures(
+      fakeGithub({ pages: badCard ? [boardPage([], { hasNextPage: true }), boardPage([mk(6)])] : [boardPage([mk(5), mk(6)])] }),
+      (size, after) => badCard && after === null && !gh.reads.at(-1).skip,
+    );
+    const { result } = await run(gh);
+    for (const w of gh.writes.filter((x) => x.kind === 'status')) status[Number(w.item.replace('ITEM_', ''))] = 'Needs review';
+    return result;
+  };
+  const first = await runOnce();
+  assert.equal(first.outcome, 'degraded');
+  assert.deepEqual(status, { 5: 'Todo', 6: 'Needs review' });
+  badCard = false;
+  const second = await runOnce();
+  assert.equal(second.outcome, 'ok');
+  assert.deepEqual(status, { 5: 'Needs review', 6: 'Needs review' });
+  const third = await runOnce();
+  assert.equal(third.outcome, 'ok');
+  assert.equal(third.changes.length, 0);
+});
