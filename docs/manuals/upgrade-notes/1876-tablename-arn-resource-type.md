@@ -1,0 +1,5 @@
+### a TableName ARN whose resource type is not table answers Invalid resource type
+
+**What changed** (#1876). A `TableName` that is a `dynamodb` ARN with a region and a resource such as `backup/<name>`, `import/<id>`, `Table/<name>` or `stream/<name>` gets `ValidationException` with `Invalid resource type`, as DynamoDB answers it (measured 13, 14, 20 and 21 November 2026 and 10 December 2026). CreateTable, DescribeTable, UpdateTable, DeleteTable, DescribeTimeToLive, UpdateTimeToLive, DescribeContinuousBackups, UpdateContinuousBackups, CreateBackup and ListBackups write `1 validation error detected: Invalid resource type in '<arn>'`. The item operations and transaction members write `Invalid resource type` in the `at 'tableName'` frame. A `global-table/` ARN, which has no region, gets `Invalid AWS region in '<arn>'` on the control-plane operations. Earlier versions answered the `Valid ARN format is ...` text for all of these. An ARN of another account is refused as before.
+
+**Who is affected.** A client that matches the old text. No catalog migration or configuration change is required.
