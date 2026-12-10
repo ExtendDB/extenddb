@@ -416,10 +416,7 @@ impl SqliteEngine {
             for (item_json,) in rows {
                 let item: extenddb_core::types::Item = serde_json::from_str(&item_json)
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
-                if !index_key_schema
-                    .iter()
-                    .all(|ks| item.contains_key(&ks.attribute_name))
-                {
+                if !data::item_fits_index(&item, index_key_schema, attr_defs) {
                     continue;
                 }
                 let projected = data::project_item_for_index(

@@ -87,7 +87,7 @@ use crate::backup_catalog::{JobSlots, SqliteJobClaim, generation_column, legacy_
 use crate::create_table::RestoreRegistration;
 use crate::data::{
     BoundValue, all_sort_key_info, data_table_name, index_table_name, insert_index_row_multi,
-    item_has_index_keys, project_item_for_index, sk_bound,
+    item_fits_index, project_item_for_index, sk_bound,
 };
 use crate::sqlite_util::{format_epoch_seconds, timestamp_epoch_seconds as ts_to_epoch};
 use crate::store::SqliteEngine;
@@ -492,7 +492,7 @@ impl SqliteEngine {
                 q.execute(&mut *tx).await.map_err(db_err)?;
 
                 for idx in &indexes {
-                    if !item_has_index_keys(&item, &idx.key_schema) {
+                    if !item_fits_index(&item, &idx.key_schema, &desc.attribute_definitions) {
                         continue;
                     }
                     let idx_sks = all_sort_key_info(&idx.key_schema, &desc.attribute_definitions);
