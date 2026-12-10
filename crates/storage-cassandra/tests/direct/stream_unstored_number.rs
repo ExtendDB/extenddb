@@ -12,7 +12,7 @@ use extenddb_storage_cassandra::CassandraEngine;
 
 use crate::helpers::setup_engine;
 use crate::streams::{
-    capture, fetch_stream_records, setup_stream_table_in, shard_for, stream_shard_for,
+    capture, fetch_stream_records, setup_stream_table_with, shard_for, stream_shard_for,
 };
 
 /// The writes that take a stream record's sequence number before the batch
@@ -87,21 +87,134 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
     use extenddb_storage::{MetadataEngine, StreamEngine, TransactWriteOp};
 
     // Where the number is held, the write that holds it, whether the table
-    // has a sort key and TTL, and whether the request is dropped at the pause,
-    // as when its client disconnects. A DeleteItem on a TTL table takes the
-    // claimed path.
+    // has a sort key, TTL and a GSI, whether the held item is large, and
+    // whether the request is dropped at the pause, as when its client
+    // disconnects. A DeleteItem on a TTL table takes the claimed path. A
+    // large item's write runs past the batch budget, in several batches, and
+    // holds before the batch that stores its record.
     let rows = [
-        ("occ_write", Put, false, false, true),
-        ("put_item_if_not_exists", PutIfNotExists, false, false, true),
-        ("delete_item_secondary_effects", Delete, false, false, true),
-        ("claimed delete, sort key", Delete, true, true, true),
-        ("claimed delete, hash key", Delete, false, true, true),
-        ("transaction Put", TransactPut, false, false, true),
-        ("transaction Update", TransactUpdate, false, false, true),
-        ("transaction Delete", TransactDelete, false, false, true),
-        ("process_ttl_work_row", TtlSweep, false, true, false),
-        ("process_ttl_work_row, retry", TtlRetry, false, true, false),
-        ("claim_ttl_work", TtlClaim, false, true, false),
+        ("occ_write", Put, false, false, false, false, true),
+        (
+            "put_item_if_not_exists",
+            PutIfNotExists,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "delete_item_secondary_effects",
+            Delete,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "claimed delete, sort key",
+            Delete,
+            true,
+            true,
+            false,
+            false,
+            true,
+        ),
+        (
+            "claimed delete, hash key",
+            Delete,
+            false,
+            true,
+            false,
+            false,
+            true,
+        ),
+        (
+            "transaction Put",
+            TransactPut,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "transaction Update",
+            TransactUpdate,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "transaction Delete",
+            TransactDelete,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "process_ttl_work_row",
+            TtlSweep,
+            false,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "process_ttl_work_row, retry",
+            TtlRetry,
+            false,
+            true,
+            false,
+            false,
+            false,
+        ),
+        ("claim_ttl_work", TtlClaim, false, true, false, false, false),
+        ("split occ_write", Put, false, false, true, true, true),
+        ("split claimed write", Put, false, true, false, true, true),
+        (
+            "split put_item_if_not_exists",
+            PutIfNotExists,
+            false,
+            false,
+            true,
+            true,
+            true,
+        ),
+        ("held delete", Delete, false, false, false, true, true),
+        (
+            "held delete, sort key",
+            Delete,
+            true,
+            false,
+            false,
+            true,
+            true,
+        ),
+        (
+            "held claimed delete",
+            Delete,
+            false,
+            true,
+            false,
+            true,
+            true,
+        ),
+        (
+            "split process_ttl_work_row",
+            TtlSweep,
+            false,
+            true,
+            false,
+            true,
+            false,
+        ),
     ];
     let engine = setup_engine().await;
     let account_id = crate::helpers::unique_test_account();
@@ -123,10 +236,10 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
     };
 
     let mut failures = Vec::new();
-    for (index, (hold, write, sort_key, ttl, dropped)) in rows.into_iter().enumerate() {
+    for (index, (hold, write, sort_key, ttl, gsi, large, dropped)) in rows.into_iter().enumerate() {
         let table_name = format!("StreamUnstoredNumber{index}");
         let (key_info, stream_label) =
-            setup_stream_table_in(&engine, &account_id, &table_name, sort_key).await;
+            setup_stream_table_with(&engine, &account_id, &table_name, sort_key, gsi).await;
         if ttl {
             // UpdateTimeToLive refuses a table that is not ACTIVE.
             crate::stream_disable::activate(&engine).await;
@@ -163,7 +276,13 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
             }
             item
         };
-        let held = item(&held_pk);
+        let mut held = item(&held_pk);
+        if large {
+            held.insert("data".to_string(), AttributeValue::S("x".repeat(30_000)));
+            if gsi {
+                held.insert("g".to_string(), AttributeValue::S("a".to_string()));
+            }
+        }
 
         // A write that changes an item acts on one stored without a record, so
         // the shard holds only the held write's record and the other one. The

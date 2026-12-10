@@ -43,9 +43,21 @@ pub(crate) async fn setup_stream_table_in(
     table_name: &str,
     sort_key: bool,
 ) -> (extenddb_core::types::TableKeyInfo, String) {
+    setup_stream_table_with(engine, account_id, table_name, sort_key, false).await
+}
+
+/// [`setup_stream_table_in`], with a GSI `gsi` keyed on the string `g` that
+/// projects every attribute when `gsi` is set.
+pub(crate) async fn setup_stream_table_with(
+    engine: &CassandraEngine,
+    account_id: &str,
+    table_name: &str,
+    sort_key: bool,
+    gsi: bool,
+) -> (extenddb_core::types::TableKeyInfo, String) {
     use extenddb_core::types::{
-        AttributeDefinition, CreateTableInput, KeySchemaElement, KeyType, ScalarAttributeType,
-        StreamSpecification, TableKeyInfo,
+        AttributeDefinition, CreateTableInput, GsiInput, KeySchemaElement, KeyType, Projection,
+        ProjectionType, ScalarAttributeType, StreamSpecification, TableKeyInfo,
     };
     use extenddb_storage::TableEngine;
 
@@ -59,13 +71,32 @@ pub(crate) async fn setup_stream_table_in(
             key_type: KeyType::Range,
         });
     }
-    let attribute_definitions: Vec<AttributeDefinition> = key_schema
+    let mut attribute_definitions: Vec<AttributeDefinition> = key_schema
         .iter()
         .map(|key| AttributeDefinition {
             attribute_name: key.attribute_name.clone(),
             attribute_type: ScalarAttributeType::S,
         })
         .collect();
+    let global_secondary_indexes = gsi.then(|| {
+        attribute_definitions.push(AttributeDefinition {
+            attribute_name: "g".to_string(),
+            attribute_type: ScalarAttributeType::S,
+        });
+        vec![GsiInput {
+            index_name: "gsi".to_string(),
+            key_schema: vec![KeySchemaElement {
+                attribute_name: "g".to_string(),
+                key_type: KeyType::Hash,
+            }],
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+            provisioned_throughput: None,
+            warm_throughput: None,
+        }]
+    });
 
     let input = CreateTableInput {
         vector_indexes: None,
@@ -78,7 +109,7 @@ pub(crate) async fn setup_stream_table_in(
             stream_view_type: Some(StreamViewType::NewAndOldImages),
         }),
         local_secondary_indexes: None,
-        global_secondary_indexes: None,
+        global_secondary_indexes,
         billing_mode: None,
         provisioned_throughput: None,
         on_demand_throughput: None,
