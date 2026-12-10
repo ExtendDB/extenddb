@@ -749,12 +749,14 @@ mod tests {
         assert!(message("RestoreTableFromBackup", null).is_none());
     }
 
-    /// Measured on DynamoDB on 20, 21 and 25 Nov 2026: with a target name the
-    /// gate refuses, an override member of another JSON kind is answered first,
-    /// and a `BackupArn` of another account is passed on to the cross-account
-    /// refusal. Any other override fault keeps the name's answer. Each body has
-    /// the caller's `BackupArn` unless the row gives one. Only the type of a
-    /// `SerializationException` is checked (#1012).
+    /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and for
+    /// `VectorIndexOverride` as reported in a review of #1284 on 10 Dec 2026:
+    /// with a target name the gate refuses, an override member of another JSON
+    /// kind is answered first, and a `BackupArn` of another account is passed
+    /// on to the cross-account refusal. Any other override fault keeps the
+    /// name's answer. Each body has the caller's `BackupArn` unless the row
+    /// gives one. Only the type of a `SerializationException` is checked
+    /// (#1012).
     #[test]
     fn a_refused_restore_target_name_is_answered_after_the_types_and_the_account() {
         let own =
@@ -764,6 +766,7 @@ mod tests {
         let pt = "ProvisionedThroughputOverride";
         let sse = "SSESpecificationOverride";
         let bm = "BillingModeOverride";
+        let vector = "VectorIndexOverride";
         let ser = "SerializationException";
         let len = "TableName must be at least 3 characters long and at most 255 characters long";
         let rows = [
@@ -772,12 +775,16 @@ mod tests {
             (json!({ "BackupArn": other }), "t\u{0}x", "passed"),
             (json!({ "BackupArn": other, gsi: [{}] }), "a*", "passed"),
             (json!({ "BackupArn": other, gsi: {} }), "a*", ser),
+            (json!({ "BackupArn": other, vector: 5 }), "a*", ser),
+            (json!({ "BackupArn": other, vector: {} }), "a*", ser),
             (json!({ gsi: {} }), "a*", ser),
             (json!({ gsi: {} }), "a b", ser),
             (json!({ "LocalSecondaryIndexOverride": {} }), "a*", ser),
             (json!({ sse: 5 }), "a*", ser),
             (json!({ pt: "x" }), "a*", ser),
             (json!({ "OnDemandThroughputOverride": 5 }), "a*", ser),
+            (json!({ vector: 5 }), "a*", ser),
+            (json!({ vector: {} }), "a*", ser),
             (json!({ bm: 5 }), "a*", ser),
             (json!({ bm: "PAY", sse: 5 }), "a*", ser),
             (json!({ bm: "PAY" }), "a*", len),
@@ -803,7 +810,7 @@ mod tests {
             (json!({}), "a*", len),
             (
                 json!({ bm: null, gsi: null, "LocalSecondaryIndexOverride": null, pt: null,
-                    "OnDemandThroughputOverride": null, sse: null }),
+                    "OnDemandThroughputOverride": null, sse: null, vector: null }),
                 "a*",
                 len,
             ),

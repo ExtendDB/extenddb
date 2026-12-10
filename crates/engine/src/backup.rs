@@ -1115,8 +1115,9 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
 /// The `SerializationException` the overrides' parse gives a top-level override
 /// member whose JSON kind is not the model's. The parse reads a
 /// `ProvisionedThroughputOverride` list of two integers and a
-/// `BillingModeOverride` object of one key with no error (#1106). Reads no
-/// storage.
+/// `BillingModeOverride` object of one key with no error (#1106). The parse
+/// refuses every `VectorIndexOverride`, so one that is not a list gets the
+/// text of the index overrides here. Reads no storage.
 pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
     let wrong_kinds: serde_json::Map<String, Value> = body
         .as_object()
@@ -1124,7 +1125,9 @@ pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
         .flatten()
         .filter(|(member, value)| match member.as_str() {
             "BillingModeOverride" => !value.is_string(),
-            "GlobalSecondaryIndexOverride" | "LocalSecondaryIndexOverride" => !value.is_array(),
+            "GlobalSecondaryIndexOverride"
+            | "LocalSecondaryIndexOverride"
+            | "VectorIndexOverride" => !value.is_array(),
             "ProvisionedThroughputOverride"
             | "OnDemandThroughputOverride"
             | "SSESpecificationOverride" => !value.is_object(),
@@ -1133,6 +1136,7 @@ pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
         .map(|(member, value)| (member.clone(), value.clone()))
         .collect();
     let wrong_kinds = Value::Object(wrong_kinds);
+    overrides::list(&wrong_kinds, "VectorIndexOverride")?;
     parse_restore_table_overrides(&wrong_kinds)?;
     overrides::IndexOverrides::parse(&wrong_kinds).map(drop)
 }

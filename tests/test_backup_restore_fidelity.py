@@ -2355,14 +2355,19 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             cases.append(("RestoreTableFromBackup", body, serialization))
         # With a TargetTableName outside the pattern, an override member of another JSON
         # kind and a BackupArn of another account are answered first, and any other
-        # override fault after the name (measured 20 Nov 2026, and on 25 Nov 2026 for
-        # OnDemandThroughputOverride). The SerializationException texts differ (#1012).
+        # override fault after the name (measured 20 Nov 2026, on 25 Nov 2026 for
+        # OnDemandThroughputOverride, and for VectorIndexOverride as reported in a review
+        # of #1284 on 10 Dec 2026). The SerializationException texts differ (#1012).
         denied = "Access is denied"
         for members, name, expected in (
             ({"BackupArn": foreign}, "a*", denied),
             ({"BackupArn": foreign}, "a b", denied),
             ({"BackupArn": foreign}, "t\x00x", denied),
             ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [{}]}, "a*", denied),
+            ({"BackupArn": foreign, "VectorIndexOverride": 5}, "a*", serialization),
+            ({"BackupArn": foreign, "VectorIndexOverride": {}}, "a*", serialization),
+            ({"VectorIndexOverride": 5}, "a*", serialization),
+            ({"VectorIndexOverride": {}}, "a*", serialization),
             ({"GlobalSecondaryIndexOverride": {}}, "a*", serialization),
             ({"GlobalSecondaryIndexOverride": {}}, "a b", serialization),
             ({"LocalSecondaryIndexOverride": {}}, "a*", serialization),
