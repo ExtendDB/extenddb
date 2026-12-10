@@ -39,9 +39,10 @@ use crate::{DispatchMetrics, DispatchResult};
 /// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
 #[allow(clippy::cast_possible_wrap)] // item counts won't exceed i64::MAX
 pub async fn handle_scan(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
     // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
     // enums with Select's clause ahead of ReturnConsumedCapacity's, the
     // opposite of Query on both counts (Query stops at the first, RCC-first).
@@ -133,6 +134,11 @@ pub async fn handle_scan(
             ("FilterExpression", has_fe),
         ],
     )?;
+    // An empty FilterExpression comes next (see `expression_helpers::empty`).
+    crate::expression_helpers::empty::refuse_empty_expression(
+        input.filter_expression.as_deref(),
+        ExpressionKind::Filter,
+    )?;
 
     let maps = build_expression_maps(
         input.expression_attribute_names.as_ref(),
@@ -177,7 +183,7 @@ pub async fn handle_scan(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) if !expr.is_empty() => (
+                Some(expr) => (
                     Some(crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
@@ -187,7 +193,7 @@ pub async fn handle_scan(
                     )?),
                     None,
                 ),
-                _ => (None, None),
+                None => (None, None),
             }
         };
 
