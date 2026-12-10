@@ -26,6 +26,16 @@ async fn burst(
     token: &str,
     fingerprints: &[&'static str],
 ) -> Vec<Result<(), StorageError>> {
+    burst_holding(pool, token, fingerprints, HOLD).await
+}
+
+/// [`burst`] with each send open `hold` after its check.
+async fn burst_holding(
+    pool: &sqlx::PgPool,
+    token: &str,
+    fingerprints: &[&'static str],
+    hold: Duration,
+) -> Vec<Result<(), StorageError>> {
     let start = Arc::new(tokio::sync::Barrier::new(fingerprints.len()));
     let sends: Vec<_> = fingerprints
         .iter()
@@ -44,7 +54,7 @@ async fn burst(
                 )
                 .await
                 .expect("the check waited on another send");
-                tokio::time::sleep(HOLD).await;
+                tokio::time::sleep(hold).await;
                 tx.rollback().await.expect("rollback");
                 answer
             })
@@ -183,6 +193,28 @@ async fn a_race_of_two_requests_answers_by_the_winner() {
                 "round {round}, send {i}, winner {winner}: {answers:?}"
             );
         }
+    }
+    drop_schema(pool, &schema).await;
+}
+
+/// Eight sends of one request at once whose transactions end as soon as
+/// their check answers, as a cancelled send's does, 400 times. Senders that
+/// lose the token read `pg_locks` while holders end around them; none
+/// answers a mismatch, which only another request earns.
+#[tokio::test]
+async fn sends_of_one_request_never_answer_mismatch_while_holders_end() {
+    let Some((pool, schema)) = scratch("ending").await else {
+        return;
+    };
+    for round in 0..400 {
+        let token = format!("tok-{schema}-{round}");
+        let answers = burst_holding(&pool, &token, &[FP_A; 8], Duration::ZERO).await;
+        assert!(
+            !answers
+                .iter()
+                .any(|a| matches!(a, Err(StorageError::IdempotentMismatch))),
+            "round {round}: {answers:?}"
+        );
     }
     drop_schema(pool, &schema).await;
 }

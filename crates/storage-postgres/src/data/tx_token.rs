@@ -28,8 +28,11 @@ use super::index::db_error;
 /// send masks another. A send that cannot take the token lock reads
 /// `pg_locks` for the backend that holds it: when that backend also holds
 /// this send's request lock, the request in flight is this one
-/// (`TransactionInProgress`); otherwise it is another
-/// (`IdempotentMismatch`). The holder takes its request lock before the
+/// (`TransactionInProgress`); when a second read, [`HOLDER_RECHECK`]
+/// later, still finds the same backend without it, it is another
+/// (`IdempotentMismatch`). A backend whose transaction ends releases its
+/// locks one at a time, so one read alone can catch the holder of this
+/// request between the two releases. The holder takes its request lock before the
 /// token lock, so a backend seen holding the token lock already holds its
 /// request lock. When no backend holds the token lock any more (its
 /// transaction ended between the two reads), the send starts again; after
@@ -69,9 +72,20 @@ pub(super) async fn check_idempotency_token_in_tx(
         if taken {
             return check_idempotency_token_passes(tx, account_id, token, fingerprint, 3).await;
         }
-        match holder_holds_request(tx, &token_key, &request_key).await? {
-            Some(true) => return Err(StorageError::TransactionInProgress),
-            Some(false) => return Err(StorageError::IdempotentMismatch),
+        match token_holder(tx, &token_key, &request_key).await? {
+            Some((_, true)) => return Err(StorageError::TransactionInProgress),
+            Some((holder, false)) => {
+                // A holder that is ending releases its locks one at a time,
+                // so a read can find it holding the token lock after it let
+                // go of its request lock. Only a holder still seen without
+                // the request lock on a later read carries another request.
+                tokio::time::sleep(HOLDER_RECHECK).await;
+                if let Some((again, false)) = token_holder(tx, &token_key, &request_key).await?
+                    && again == holder
+                {
+                    return Err(StorageError::IdempotentMismatch);
+                }
+            }
             None => {}
         }
     }
@@ -81,6 +95,10 @@ pub(super) async fn check_idempotency_token_in_tx(
 /// How many times a send that lost the token lock looks again when the
 /// holder it lost to has ended before `pg_locks` was read.
 const HOLDER_PASSES: usize = 4;
+
+/// The pause before a send reads `pg_locks` again to confirm that the
+/// holder carries another request.
+const HOLDER_RECHECK: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// The fingerprint of the committed row of the token, if one is in the
 /// idempotency window.
@@ -100,43 +118,44 @@ async fn committed_fingerprint(
     .map_err(db_error)
 }
 
-/// Whether the backend that holds the exclusive lock on `token_key` also
-/// holds the lock on `request_key`; `None` when no backend holds the token
-/// lock. `pg_locks` shows a bigint advisory key with its high half in
-/// `classid`, its low half in `objid` and `objsubid` 1.
-async fn holder_holds_request(
+/// The backend that holds the exclusive lock on `token_key`, and whether it
+/// also holds the lock on `request_key`; `None` when no backend holds the
+/// token lock. One read of `pg_locks` gives both. `pg_locks` shows a bigint
+/// advisory key with its high half in `classid`, its low half in `objid`
+/// and `objsubid` 1.
+async fn token_holder(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     token_key: &str,
     request_key: &str,
-) -> Result<Option<bool>, StorageError> {
-    let (holders, same): (i64, bool) = sqlx::query_as(
+) -> Result<Option<(i32, bool)>, StorageError> {
+    sqlx::query_as(
         r"WITH k AS (
             SELECT hashtextextended($1, $3) AS t, hashtextextended($2, $3) AS r,
                    (SELECT oid FROM pg_database WHERE datname = current_database()) AS db
           ),
-          holder AS (
-            SELECT l.pid FROM pg_locks l, k
+          locks AS MATERIALIZED (
+            SELECT l.pid, l.mode, l.classid, l.objid FROM pg_locks l, k
             WHERE l.locktype = 'advisory' AND l.database = k.db AND l.objsubid = 1
-              AND l.granted AND l.mode = 'ExclusiveLock'
-              AND l.classid = ((k.t >> 32) & 4294967295)::oid
-              AND l.objid = (k.t & 4294967295)::oid
+              AND l.granted
           )
-          SELECT (SELECT count(*) FROM holder),
-                 EXISTS (
-                   SELECT 1 FROM pg_locks l, k, holder h
-                   WHERE l.pid = h.pid AND l.locktype = 'advisory' AND l.database = k.db
-                     AND l.objsubid = 1 AND l.granted
+          SELECT h.pid, EXISTS (
+                   SELECT 1 FROM locks l, k
+                   WHERE l.pid = h.pid
                      AND l.classid = ((k.r >> 32) & 4294967295)::oid
                      AND l.objid = (k.r & 4294967295)::oid
-                 )",
+                 )
+          FROM locks h, k
+          WHERE h.mode = 'ExclusiveLock'
+            AND h.classid = ((k.t >> 32) & 4294967295)::oid
+            AND h.objid = (k.t & 4294967295)::oid
+          LIMIT 1",
     )
     .bind(token_key)
     .bind(request_key)
     .bind(TOKEN_LOCK_SEED)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
-    .map_err(db_error)?;
-    Ok((holders > 0).then_some(same))
+    .map_err(db_error)
 }
 
 /// The seed of the advisory-lock keys of `ClientRequestToken`s in the data
