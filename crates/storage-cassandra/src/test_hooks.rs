@@ -84,7 +84,11 @@
 //!   serial re-read after it;
 //! * a pause in `set_backup_deleted` between its read of the row and its
 //!   lightweight transaction, so a test can move the row in that gap and see
-//!   the transaction's store condition send it under the root it names.
+//!   the transaction's store condition send it under the root it names;
+//! * a pause in the PREPARE of a transaction on tables of one account,
+//!   between its read of the item and the marker it plants, so a test can
+//!   land a single-item write in that gap and see the marker's own
+//!   `version = ?` condition refuse the stale marker;
 //! * a lost version check on the write of `update_item_impl`, a lost TTL claim
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
@@ -161,6 +165,7 @@ mod armed {
     pub(super) struct Hooks {
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
+        pub(super) before_prepare_marker: HashMap<String, Arc<Pause>>,
         pub(super) before_delete_claim: HashMap<String, Arc<Pause>>,
         pub(super) before_backfill_token: HashMap<String, Arc<Pause>>,
         pub(super) before_abandoned_fence: HashMap<String, Arc<Pause>>,
@@ -248,6 +253,20 @@ pub fn fail_heartbeats(account_id: &str, count: usize) {
 #[cfg(feature = "test-hooks")]
 pub fn pending_heartbeat_errors(account_id: &str) -> usize {
     armed::with_hooks(|hooks| hooks.heartbeat_errors.get(account_id).copied().unwrap_or(0))
+}
+
+/// Arm a pause in the next PREPARE marker of a transaction on tables of
+/// `account_id`, between the read of the item and the marker's lightweight
+/// transaction. The pause is taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_prepare_marker(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_prepare_marker
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
 }
 
 /// Arm a pause in the next delete of `backup_arn`, between its in-use read
@@ -1064,6 +1083,15 @@ pub(crate) fn heartbeat_error(account_id: &str) -> Option<StorageError> {
     }
     let _ = account_id;
     None
+}
+
+/// Hold here if a test armed a pause for the PREPARE markers of `account_id`.
+pub(crate) async fn before_prepare_marker(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_prepare_marker.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
 }
 
 /// Hold here if a test armed a pause for the delete of `backup_arn`.
