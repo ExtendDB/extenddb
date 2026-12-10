@@ -398,8 +398,9 @@ jobs:
       # Artifacts do not keep file modes.
       - run: chmod +x target/release/extenddb
 
-      # The migration lock between serve and migrate, on a catalog of its own
-      # (port 18450), before the suite's server starts.
+      # The migration lock between serve and migrate, on a catalog of its own,
+      # before the suite's server starts. The script serves on ports 18450 and
+      # 18451; the next step uses 18451 after this one has ended.
       - name: Check serve and migrate on one catalog
         run: devtools/check-sqlite-catalog-lock ./target/release/extenddb 18450
 
@@ -856,8 +857,10 @@ jobs:
       # `extenddb catalog-check` run as the binary on the deployment the
       # catalog_check tests above build: the lines it prints, its exit code,
       # and its refusal of a catalog without the data database setting.
-      - name: Run the catalog-check command test
-        run: cargo test --release -p extenddb --test catalog_check
+      # serve_banner_redaction: the lines `serve` prints only once the catalog
+      # check passes, on a deployment it builds with `extenddb init`.
+      - name: Run the catalog-check and connection string command tests
+        run: cargo test --release -p extenddb --test catalog_check --test serve_banner_redaction
 
   # The runtime-detection proof: the same binary, against a PostgreSQL with no
   # pgvector, must refuse vector indexes over the wire. Today the job above runs
@@ -955,6 +958,7 @@ jobs:
           --test migrations_fresh --test migrations_released --test migrations_crash
           --test migrations_golden --test migrations_guards --test migrations_runs
           --test migrations_name_escape
+          --test migrations_startup
 
       # The daemonized server logs to syslog; dump it so server-side failures
       # are diagnosable from the job log.
@@ -1039,6 +1043,15 @@ jobs:
           # (the round trip).
           EXTENDDB_TEST_BACKUP_STORE: filesystem
         run: devtools/run-tests --extenddb --rust-integration --release
+
+      - name: catalog-check command test (SQLite backend)
+        # `extenddb catalog-check` run as the SQLite binary: it refuses a
+        # catalog that no `init` created, and creates no database file.
+        # After `init` it writes nothing to the catalog file, in journal
+        # mode WAL or DELETE and with a read-only file
+        # (crates/bin/tests/catalog_check.rs).
+        if: ${{ !cancelled() }}
+        run: cargo test --release -p extenddb --no-default-features --features sqlite --test catalog_check
 
       # The daemonized server logs to syslog; dump it so server-side failures
       # are diagnosable from the job log.

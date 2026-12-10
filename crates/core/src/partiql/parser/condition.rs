@@ -174,11 +174,13 @@ impl Parser {
                 let mut it = args.into_iter();
                 let a = it.next().unwrap();
                 let b = it.next().unwrap();
-                return self.after_predicate(match lname.as_str() {
+                let call = match lname.as_str() {
                     "begins_with" => WhereExpr::BeginsWith(a, b),
                     "contains" => WhereExpr::Contains(a, b),
                     _ => WhereExpr::AttributeType(a, b),
-                });
+                };
+                self.refuse_repeated_first_operand(&call);
+                return self.after_predicate(call);
             }
             // In brackets a size call may stand alone as a value, so it is
             // read as an operand (measured 2026-11-06: `m[k[size(x)]]` is
@@ -201,6 +203,7 @@ impl Parser {
                 // a bare boolean function (attribute_exists / attribute_not_exists).
                 if lname == "size" {
                     let comparison = self.finish_comparison(Operand::Function(lname, args))?;
+                    self.refuse_repeated_first_operand(&comparison);
                     return self.after_predicate(comparison);
                 }
                 if let Err(refusal) = forms::check_presence_operands(&lname, &args) {
@@ -255,6 +258,7 @@ impl Parser {
         }
         if self.eat_keyword("BETWEEN") {
             let between = self.between(left)?;
+            self.refuse_repeated_first_operand(&between);
             return self.after_predicate(between);
         }
         if self.eat_keyword("LIKE") {
@@ -263,6 +267,7 @@ impl Parser {
         }
         if self.eat_keyword("IN") {
             let in_list = self.in_list(left)?;
+            self.refuse_repeated_first_operand(&in_list);
             return self.after_predicate(in_list);
         }
         if !self.at_comparison() {
@@ -314,6 +319,7 @@ impl Parser {
             return Ok(WhereExpr::Function(BARE_OPERAND.to_owned(), vec![left]));
         }
         let comparison = self.finish_comparison(left)?;
+        self.refuse_repeated_first_operand(&comparison);
         self.after_predicate(comparison)
     }
 

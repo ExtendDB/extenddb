@@ -77,7 +77,11 @@ tokio = { workspace = true, features = ["test-util"] }
 extenddb-storage-sqlite = { path = "../storage-sqlite" }
 # Scratch directories that are removed when a test panics.
 tempfile = "3"
+# Captures the import and export access log in the tests of its escapes.
+tracing-subscriber = { workspace = true }
 
+# The export file's directory sync reads the error number of a failure, and
+# its tests lower the file size limit and check the effective uid.
 # `tests/private_modes.rs` sets umask 0.
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

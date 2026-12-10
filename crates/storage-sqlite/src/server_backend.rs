@@ -48,14 +48,20 @@ use extenddb_storage::settings_store::SettingsStoreError;
 use crate::sqlite_util::sqlite_url;
 
 /// Open a small catalog-only pool for the settings/diagnostics factories,
-/// with the pragmas of every SQLite pool.
-pub(crate) async fn catalog_pool(connection_string: &str) -> Result<sqlx::SqlitePool, sqlx::Error> {
+/// with the pragmas of every SQLite pool. With `write` false the pool opens
+/// the file read-only, as a status read does: nothing in the file changes
+/// (no journal mode switch) and a missing file is not created.
+pub(crate) async fn catalog_pool(
+    connection_string: &str,
+    write: bool,
+) -> Result<sqlx::SqlitePool, sqlx::Error> {
+    let options: sqlx::sqlite::SqliteConnectOptions = sqlite_url(connection_string).parse()?;
     sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(4)
-        .after_connect(|conn, _| {
-            Box::pin(async move { crate::sqlite_util::set_connection_pragmas(conn, true).await })
+        .after_connect(move |conn, _| {
+            Box::pin(async move { crate::sqlite_util::set_connection_pragmas(conn, write).await })
         })
-        .connect(&sqlite_url(connection_string))
+        .connect_with(options.read_only(!write))
         .await
 }
 
@@ -88,7 +94,7 @@ fn sqlite_settings_store_factory(
 ) -> futures::future::BoxFuture<'static, Result<Box<dyn SettingsStore>, SettingsStoreError>> {
     let connection_string = connection_string.to_owned();
     Box::pin(async move {
-        let pool = catalog_pool(&connection_string)
+        let pool = catalog_pool(&connection_string, true)
             .await
             .map_err(|e| SettingsStoreError::ConnectionFailed(e.to_string()))?;
         Ok(Box::new(SqliteCatalogStore::new(pool)) as Box<dyn SettingsStore>)
@@ -102,7 +108,7 @@ fn sqlite_management_store_factory(
 ) -> futures::future::BoxFuture<'static, Result<Box<dyn ManagementStore>, ManagementStoreError>> {
     let connection_string = connection_string.to_owned();
     Box::pin(async move {
-        let pool = catalog_pool(&connection_string)
+        let pool = catalog_pool(&connection_string, true)
             .await
             .map_err(|e| ManagementStoreError::ConnectionFailed(e.to_string()))?;
         Ok(Box::new(SqliteCatalogStore::new(pool)) as Box<dyn ManagementStore>)
@@ -116,7 +122,8 @@ fn sqlite_diagnostics_store_factory(
 ) -> futures::future::BoxFuture<'static, Result<Box<dyn DiagnosticsStore>, DiagnosticsStoreError>> {
     let connection_string = connection_string.to_owned();
     Box::pin(async move {
-        let pool = catalog_pool(&connection_string)
+        // Read-only: the diagnostics read the catalog and write nothing.
+        let pool = catalog_pool(&connection_string, false)
             .await
             .map_err(|e| DiagnosticsStoreError::ConnectionFailed(e.to_string()))?;
         Ok(Box::new(SqliteCatalogStore::new(pool)) as Box<dyn DiagnosticsStore>)
@@ -194,8 +201,9 @@ pub(crate) fn sqlite_server_components_factory(
                 })
         };
         // The catalog's status is read before the engine opens the file, so
-        // a server that refuses has written nothing. A dev build migrates
-        // instead, as `migrate --yes` would, copy included.
+        // a server that refuses has written nothing. `serve` has applied a
+        // catalog behind this binary already when its startup policy says
+        // to; a dev build creates a catalog in a missing or empty file.
         let dev = options.bootstrap_if_uninitialized;
         if let Some(lock) = &serve_lock {
             migrations::prepare_for_serve(&db_path, options.release, lock, dev)
@@ -357,7 +365,7 @@ async fn components_of(
     let catalog_pool = if in_memory {
         engine.pool.clone()
     } else {
-        catalog_pool(db_path)
+        catalog_pool(db_path, true)
             .await
             .map_err(|e| BackendError::ConnectionFailed {
                 backend: "sqlite".to_owned(),

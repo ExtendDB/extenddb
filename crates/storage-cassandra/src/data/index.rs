@@ -422,7 +422,12 @@ pub(crate) async fn enqueue_async_indexes(
                 query_values!(worker_partition),
                 "enqueue_async_indexes",
             )
-            .await?;
+            .await
+            .and_then(|rows| {
+                crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(rows), Err)
+            })
+            // An unclaimed write commits its base row before this read.
+            .map_err(crate::cassandra_util::written)?;
             rows.into_iter()
                 .next()
                 .and_then(|row| row.get_by_name("last_ready_at").ok().flatten())
