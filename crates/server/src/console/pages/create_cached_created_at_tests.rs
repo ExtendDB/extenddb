@@ -12,9 +12,9 @@ use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::header::{COOKIE, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use extenddb_auth::policy::principal_id::user_unique_id;
 use extenddb_core::metrics::MetricsCollector;
 use extenddb_storage::CatalogStore;
-use extenddb_auth::policy::principal_id::user_unique_id;
 use serde_json::json;
 
 use super::{create_role, create_user};
@@ -237,10 +237,8 @@ async fn console_create_user_drops_the_cached_time_after_the_store_call() {
 #[tokio::test]
 async fn console_create_role_drops_the_cached_time_after_the_store_call() {
     let f = Fixture::new().await;
-    let hooked = HookedCatalog::with_hook_before_create(
-        f.catalog.clone(),
-        f.read_role_during_create("app"),
-    );
+    let hooked =
+        HookedCatalog::with_hook_before_create(f.catalog.clone(), f.read_role_during_create("app"));
     let (state, headers, csrf) = console_over(&f, hooked).await;
 
     let response = create_role(

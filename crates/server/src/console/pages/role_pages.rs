@@ -178,13 +178,11 @@ pub async fn create_role(
         .invalidate_role_created_at(&account_id, &form.role_name)
         .await;
     match result {
-        Ok(()) => {
-            Redirect::to(&format!(
-                "/console/accounts/{}/roles/{}",
-                account_id, form.role_name
-            ))
-            .into_response()
-        }
+        Ok(()) => Redirect::to(&format!(
+            "/console/accounts/{}/roles/{}",
+            account_id, form.role_name
+        ))
+        .into_response(),
         Err(e) => {
             let nav = html::nav_bar(&identity_label(&session.identity));
             let content = format!(

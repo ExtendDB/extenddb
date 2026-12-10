@@ -96,9 +96,7 @@ pub async fn create_role(
         .invalidate_role_created_at(&account_id, &body.role_name)
         .await;
     match result {
-        Ok(()) => {
-            (StatusCode::CREATED, "IAM role created").into_response()
-        }
+        Ok(()) => (StatusCode::CREATED, "IAM role created").into_response(),
         Err(e) => op_err_to_response(OpError::from_storage(e)),
     }
 }

@@ -107,9 +107,7 @@ pub async fn create_user(
         .invalidate_user_created_at(&account_id, &body.user_name)
         .await;
     match result {
-        Ok(()) => {
-            (StatusCode::CREATED, "IAM user created").into_response()
-        }
+        Ok(()) => (StatusCode::CREATED, "IAM user created").into_response(),
         Err(e) => op_err_to_response(OpError::from_storage(e)),
     }
 }

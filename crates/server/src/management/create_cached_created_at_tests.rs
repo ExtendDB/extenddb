@@ -23,19 +23,19 @@ use extenddb_auth::policy::principal_id::{role_session_userid, user_unique_id};
 use extenddb_auth::{AuthCacheRegistry, AuthIdentity, AuthzCacheInvalidator};
 use extenddb_cache::SwrCacheConfig;
 use extenddb_core::error::DynamoDbError;
-use extenddb_storage::{CatalogStore, StorageEngine};
 use extenddb_storage::authorization_store::AuthorizationStore;
 use extenddb_storage::management_store::{AdminStore, ManagementStore};
+use extenddb_storage::{CatalogStore, StorageEngine};
 use extenddb_storage_sqlite::{SqliteCatalogStore, SqliteEngine};
 use serde_json::{Value, json};
 
 use super::ManagementState;
+use super::hooked_catalog_tests::{BeforeCreate, HookedCatalog};
 use super::{iam_role, iam_user};
 use crate::authorization::check_authorization;
 use crate::authz_cache::CachedAuthzStore;
 use crate::authz_cache::tests::fast_authz_cfg;
 use crate::authz_resource::AuthzTarget;
-use super::hooked_catalog_tests::{BeforeCreate, HookedCatalog};
 use crate::rate_limit::tests::peer;
 
 pub(crate) const ACCOUNT: &str = "123456789012";
@@ -107,7 +107,10 @@ impl Fixture {
 
     /// A management state whose handlers call `catalog`, which must forward
     /// to this fixture's catalog.
-    pub(crate) async fn management_state_over(&self, catalog: Arc<dyn CatalogStore>) -> Arc<ManagementState> {
+    pub(crate) async fn management_state_over(
+        &self,
+        catalog: Arc<dyn CatalogStore>,
+    ) -> Arc<ManagementState> {
         let storage: Arc<dyn StorageEngine> = Arc::new(
             SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
                 .await
@@ -474,10 +477,8 @@ async fn management_create_user_drops_the_cached_time_after_the_store_call() {
 #[tokio::test]
 async fn management_create_role_drops_the_cached_time_after_the_store_call() {
     let f = Fixture::new().await;
-    let hooked = HookedCatalog::with_hook_before_create(
-        f.catalog.clone(),
-        f.read_role_during_create("app"),
-    );
+    let hooked =
+        HookedCatalog::with_hook_before_create(f.catalog.clone(), f.read_role_during_create("app"));
     let state = f.management_state_over(hooked).await;
 
     let response = iam_role::create_role(
