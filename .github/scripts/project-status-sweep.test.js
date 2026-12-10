@@ -601,3 +601,57 @@ test('journey: bad card skipped, then recovers; the board settles', async () => 
   assert.equal(third.outcome, 'ok');
   assert.equal(third.changes.length, 0);
 });
+
+test('a persistent 502 fails the run, it is neither split nor read as an empty board', async () => {
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true, () => new Error('502 Bad Gateway'));
+  await assert.rejects(run(gh), /502/);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 50, 50]);
+});
+
+test('an INTERNAL error is recognised by its message when the type is missing', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+    () => Object.assign(new Error('x'), { errors: [{ message: 'Something went wrong while executing your query on 2026-12-10T09:42:01Z.' }] }),
+  );
+  const { result } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 10]);
+  assert.equal(result.outcome, 'ok');
+});
+
+test('a failing cursor-only query is retried before the run gives up', async () => {
+  let skipFailures = 1;
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([], { hasNextPage: true }), boardPage([item(pr({ number: 6 }), 'Todo')])] }),
+    (size, after) => {
+      if (after !== null) return false;
+      if (gh.reads.at(-1).skip) return skipFailures-- > 0;
+      return true;
+    },
+  );
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+});
+
+test('more than a handful of unreadable cards fails the run instead of skipping the board card by card', async () => {
+  const pages = Array.from({ length: 10 }, () => boardPage([], { hasNextPage: true }));
+  const gh = withBoardFailures(fakeGithub({ pages }), (size, after, query) => query.includes('nodes {'));
+  await assert.rejects(run(gh), /could not return more than 5/);
+  assert.equal(gh.reads.filter((r) => r.skip).length, 6);
+});
+
+test('the cursor-only query also reads the project id and Status field', () => {
+  assert.match(sweep.SKIP_QUERY, /field\(name: "Status"\)/);
+  assert.match(sweep.SKIP_QUERY, /\bid\b/);
+});
+
+test('the public log keeps list positions in the failing path', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+    () => Object.assign(new Error('x'), { errors: [{ type: 'INTERNAL', path: ['organization', 'projectV2', 'items', 'nodes', 3, 'content'] }] }),
+  );
+  const { core } = await run(gh);
+  assert.ok(core.info.some((m) => m.endsWith('at path organization.projectV2.items.nodes.3.content')));
+});

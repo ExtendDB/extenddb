@@ -69,6 +69,8 @@ const LINKED_LIMIT = 5; // more are fetched one issue at a time
 const MIN_RATE_REMAINING = 500;
 const RETRIES = 2;
 const PAGE_SIZE = 50;
+// More unreadable cards than this means GitHub is broadly failing, not one bad card.
+const MAX_UNREADABLE = 5;
 // Page sizes tried, in order, when GitHub answers a page with an INTERNAL error.
 const PAGE_SIZES = [PAGE_SIZE, 10, 1];
 
@@ -305,7 +307,9 @@ async function withRetry(fn, sleep, retryable = () => true) {
 }
 
 /** GitHub could not execute the query ("Something went wrong ..."). */
-const isInternal = (err) => (err.errors ?? []).some((e) => e.type === 'INTERNAL');
+const isInternal = (err) => (err.errors ?? []).some(
+  (e) => e.type === 'INTERNAL' || /Something went wrong while executing your query/.test(e.message ?? ''),
+);
 
 /**
  * Read one page of board items. An INTERNAL error repeats for the same page,
@@ -415,6 +419,9 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   do {
     const { data, unreadable: n } = await readPage(github, after, sleep, (m) => core.info(`Page ${pageNo}: ${m}`));
     unreadable += n;
+    if (unreadable > MAX_UNREADABLE) {
+      throw new Error(`GitHub could not return more than ${MAX_UNREADABLE} board cards; stopped instead of skipping them one by one.`);
+    }
     pageNo += 1;
     cost += data.rateLimit?.cost ?? 0;
     const p = data.organization.projectV2;
@@ -541,6 +548,7 @@ Object.assign(module.exports, {
   issueStatus,
   decide,
   QUERY,
+  SKIP_QUERY,
   LINKED_QUERY,
   WORKFLOWS_QUERY,
   HEARTBEAT_PREFIX,
