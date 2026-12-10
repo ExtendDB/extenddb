@@ -16,8 +16,6 @@ use extenddb_storage::StorageEngine;
 
 use super::condition;
 
-/// Minimum length of a vector index name.
-pub(super) const MIN_INDEX_NAME_LENGTH: usize = 3;
 /// Maximum number of nearest neighbors a single search may request.
 pub(super) const MAX_TOP_K: i64 = 100;
 /// Maximum number of elements in a search vector.
@@ -76,13 +74,7 @@ pub(super) async fn check(
     // request against a missing table reports the validation error rather than
     // ResourceNotFound.
 
-    // IndexName length.
-    if input.index_name.len() < MIN_INDEX_NAME_LENGTH {
-        return Err(DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value at 'IndexName' failed to satisfy constraint: \
-             Member must have length greater than or equal to {MIN_INDEX_NAME_LENGTH}"
-        )));
-    }
+    crate::check_index_name_length(&input.index_name)?;
 
     // SearchVector length and element types.
     let query_vector = parse_search_vector(&input.search_vector)?;

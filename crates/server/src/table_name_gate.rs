@@ -32,7 +32,13 @@
 //!   `transactItems.<n>.member.<op>.tableName` (1-based, `put`, `get`,
 //!   `delete`, `update`, `conditionCheck`). A name inside the pattern but of a
 //!   bad length is left to the engine handlers, whose answer the service's
-//!   matches already.
+//!   matches already. An `IndexName` of a bad length is refused first, with
+//!   the text of `extenddb_engine::check_index_name_length` and no pattern
+//!   clause, ahead of the `TableName` pattern and ARN checks and after a
+//!   member of the wrong JSON type (measured 2026-12-10). A
+//!   `SearchVectors` request leaves it to the request checks the handler
+//!   runs next, which answer a missing member ahead of it, as the service
+//!   does.
 //! - `ListStreams` has its own validator: `TableName must be at least 3
 //!   characters long and at most 255 characters long`, measured for a U+0000
 //!   name, and on 2026-11-04 for a table ARN and for `abc:def`; applied to
@@ -182,9 +188,18 @@ pub(crate) fn check_table_name_chars(
         }
         _ if has_no_table_member(operation) => Ok(()),
         "Query" | "Scan" | "SearchVectors" => {
+            let index = input.get("IndexName").and_then(Value::as_str);
+            if index.is_some_and(|i| extenddb_engine::check_index_name_length(i).is_err()) {
+                // SearchVectors leaves a bad length to its request checks,
+                // which answer a missing or wrong-typed member first, as the
+                // service does, and then this length.
+                if operation == "SearchVectors" {
+                    return Ok(());
+                }
+                return extenddb_engine::check_read_index_name(input, operation == "Scan");
+            }
             check_name(input.get("TableName"), "tableName", operation, account_id)?;
-            match input.get("IndexName").and_then(Value::as_str) {
-                // Pattern only: the length clauses for an index name are unmeasured.
+            match index {
                 Some(index) if !index.is_empty() && !in_pattern(index) => {
                     Err(one_error(index, "indexName", &pattern_clause()))
                 }
@@ -511,6 +526,35 @@ mod tests {
     }
 
     #[test]
+    fn an_index_name_of_a_bad_length_is_refused_ahead_of_the_table_name() {
+        let short = "1 validation error detected: Value at 'IndexName' failed to satisfy \
+                     constraint: Member must have length greater than or equal to 3";
+        let long = "1 validation error detected: Value at 'IndexName' failed to satisfy \
+                    constraint: Member must have length less than or equal to 255";
+        let over = "*".repeat(256);
+        for (index, expected) in [("", short), ("a*", short), (over.as_str(), long)] {
+            for table in ["ok", NUL, "t*", ARN] {
+                let input = json!({ "TableName": table, "IndexName": index });
+                for op in ["Query", "Scan"] {
+                    assert_eq!(
+                        message(op, input.clone()).as_deref(),
+                        Some(expected),
+                        "{op}"
+                    );
+                }
+                assert!(message("SearchVectors", input).is_none(), "{table}");
+            }
+        }
+        let shape = json!({ "TableName": "t*", "IndexName": "gg", "Limit": "x" });
+        for op in ["Query", "Scan"] {
+            assert!(matches!(
+                check_table_name_chars(op, &shape, "123456789012"),
+                Err(DynamoDbError::SerializationException(_))
+            ));
+        }
+    }
+
+    #[test]
     fn search_vectors_index_name_outside_the_pattern_is_refused_as_query_is() {
         for bad in ["vidx/extra", "g\u{0}2", "a b", "v%2fx"] {
             let input = json!({ "TableName": "ok", "IndexName": bad });
@@ -520,7 +564,6 @@ mod tests {
         }
         for input in [
             json!({ "TableName": "ok", "IndexName": "vidx" }),
-            json!({ "TableName": "ok", "IndexName": "" }),
             json!({ "TableName": "ok" }),
         ] {
             assert!(message("SearchVectors", input.clone()).is_none(), "{input}");
