@@ -11,7 +11,9 @@
 //!
 //! | `TableName` | sentence at `'tableName'` |
 //! |---|---|
-//! | not a plain table ARN (too few fields, a resource that is not `table/<name>`, an index, stream or backup suffix) | the `Valid ARN format is ...` frame |
+//! | not a plain table ARN (too few fields, a resource without a `/`, an index, stream or backup suffix) | the `Valid ARN format is ...` frame |
+//! | a `dynamodb` ARN whose resource type is not `table` (`backup/`, `import/`, `stream/`, `Table/`) | `Invalid resource type` (measured 2026-12-10 in the caller's account) |
+//! | the same with an empty region (`global-table/`) | control plane: `Invalid AWS region in '<arn>'`; item operations: the frame (measured) |
 //! | a plain table ARN of another service | `Invalid vendor code` (measured 2026-11-07) |
 //! | a bad region segment | `Invalid AWS region` |
 //! | a table segment that fails the pattern | `Table name of ARN must satisfy regular expression pattern: ...` |
@@ -100,9 +102,10 @@ fn one_error(value: &str, location: &str, constraint: &str) -> DynamoDbError {
 /// service checks it on the item operations.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ArnFault {
-    /// Not a plain table ARN: too few fields, a resource that is not
-    /// `table/<name>`, an index, stream or backup suffix, or a shape
-    /// `arn::parse` rejects.
+    /// Not a plain table ARN and not a `dynamodb` ARN with a foreign resource
+    /// type: too few fields, a resource without a `/`, a `table/<name>`
+    /// with an index, stream or backup suffix, an ARN of another service whose
+    /// resource is not `table/<name>`, or a shape `arn::parse` rejects.
     NotPlainTable,
     /// A `dynamodb` ARN with a region whose resource type, the part of the
     /// resource before its first `/`, is not `table` (`backup`, `import`,
@@ -149,7 +152,9 @@ pub(crate) fn table_arn_fault(arn: &str) -> Option<ArnFault> {
 /// A `dynamodb` ARN whose resource type is not `table`. Only a resource with a
 /// `/` has a type (measured with `backup/`, `import/`, `stream/`, `Table/` in
 /// the caller's account and `global-table/` with an empty region); a resource
-/// without one keeps the frame.
+/// without one keeps the frame. It does not look at the partition, the region
+/// characters, the account or text after the resource, so those shapes get
+/// `Invalid resource type` too; all are still refused.
 fn foreign_type_fault(arn: &str) -> Option<ArnFault> {
     let f = fields(arn)?;
     let (kind, _) = f.resource.split_once('/')?;
