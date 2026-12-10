@@ -10,6 +10,10 @@
 //!
 //! The hooks:
 //!
+//! * a failed schema agreement wait in one GSI backfill recovery pass of an
+//!   engine, as when the live nodes disagree, which a single node never
+//!   does, so a test can see that pass leave a CREATING index and its table
+//!   as they are;
 //! * the heartbeat period of the jobs of one account, in place of
 //!   [`extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL`], so a test
 //!   can watch a short create or restore beat;
@@ -170,6 +174,7 @@ mod armed {
 
     #[derive(Default)]
     pub(super) struct Hooks {
+        pub(super) failed_control_plane_agreements: std::collections::HashSet<String>,
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
         pub(super) before_prepare_marker: HashMap<String, Arc<Pause>>,
@@ -226,6 +231,39 @@ mod armed {
 
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
+
+/// Make the next schema agreement wait of a GSI backfill recovery pass of
+/// the engine on `keyspace_prefix` fail, as it fails while the live nodes
+/// disagree. Taken once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .insert(keyspace_prefix.to_owned());
+    });
+}
+
+/// `wait`, the schema agreement wait of a GSI backfill recovery pass of the
+/// engine on `keyspace_prefix`, or a failure without running it if a test
+/// armed [`fail_control_plane_agreement`].
+pub(crate) async fn control_plane_agreement(
+    keyspace_prefix: &str,
+    wait: impl std::future::Future<Output = Result<(), extenddb_storage::migrations::MigrationError>>,
+) -> Result<(), extenddb_storage::migrations::MigrationError> {
+    #[cfg(feature = "test-hooks")]
+    if armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .remove(keyspace_prefix)
+    }) {
+        return Err(extenddb_storage::migrations::MigrationError::Store(
+            "test hook: the live Cassandra nodes did not agree on the schema".to_owned(),
+        ));
+    }
+    let _ = keyspace_prefix;
+    wait.await
+}
 
 /// Make the jobs of `account_id` heartbeat every `interval` instead of
 /// `JOB_HEARTBEAT_INTERVAL`.
