@@ -89,7 +89,9 @@ the ledger's image.
 - With timestamps that increase with the version, a later version's index
   mutation beats an earlier version's whatever order the batches arrive in, and
   a tie between a tombstone and a cell can only occur within one batch, which
-  the same-row rule removes.
+  the same-row rule removes. ADR-0033 amends this for a DeleteItem: its
+  tombstones carry the version read, and a tombstone and a cell can tie
+  across batches only for a create stamped exactly at that version.
 - `max(previous + 1, now)` keeps the value strictly increasing across the row's
   history by construction and keeps it in the domain of the timestamps Cassandra
   assigns to writes that carry none (TTL expiration, rows written before this

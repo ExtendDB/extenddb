@@ -72,26 +72,33 @@ The paths that go through the units, and their order past the budget:
   write then hands the marker to the ordinary outbox, whether its batches
   landed or one failed. Every batch carries the mutation timestamp pinned
   after the claim, and none of them writes the claim columns: the request
-  releases the claim through Paxos after the last batch, on success and on
-  failure, and a request dropped while its batches run releases it through a
-  detached release. Within the budget the one batch takes the same release.
+  releases the claim through Paxos once its last batch answered, on success
+  and on failure. A request dropped between that answer and the release
+  releases it through a detached release; one dropped with a batch in flight
+  keeps the claim until it expires (120 seconds), because a release that
+  reached Cassandra before that batch would let the next writer start from
+  the image the batch replaces. Within the budget the one batch takes the
+  same release.
 - **DeleteItem, unclaimed** (TTL off). A lightweight transaction that holds
   the row: it sets `prepared_txn_id` to the delete's own owner (a version 8
   UUID, which no transaction and no TTL claim uses), with the TTL of a request
   claim, if the row is still at the version read and has no owner. Then one
-  logged batch with the index tombstones, stamped one above the version read
-  as in the one batch (`version::delete_stamp`), the GSI queue rows applied at
-  that stamp, and the delete of the item's image and version; the stream
-  record; the row's delete, which ends the hold. A row whose version is null
-  or a counter takes the same order, with the clock as its tombstones' stamp.
+  logged batch with the index tombstones, stamped with the version read, the
+  GSI queue rows applied at that stamp, and the delete of the item's image and
+  version; the stream record; the row's delete, which ends the hold. A row
+  whose version is null or a counter takes the same order, with the clock as
+  its tombstones' stamp (`version::delete_stamp`). Within the budget the one
+  batch after the fence carries the same stamps.
 - **DeleteItem, claimed** (TTL on). The TTL claim is the hold. One logged batch
   with the index tombstones, the GSI queue rows, the TTL queue delete and the
   delete of the item's image and version; the stream record; the row's delete,
   which deletes the claim.
-- In both delete orders the delete reads the write time of its hold at
-  `SERIAL` right after taking it (the timestamp of the lightweight
-  transaction that set `prepared_txn_id`) and stamps all three steps with it;
-  only the index tombstones of a delete without TTL keep their own stamp.
+- In both delete orders the delete reads, at `SERIAL` right after taking its
+  hold, the hold's write time (the timestamp of the lightweight transaction
+  that set `prepared_txn_id`) and the write times of the item's image and
+  version. The first batch and the record carry the latest of the three; the
+  row's delete carries the hold's write time. Only the index tombstones of a
+  delete without TTL keep their own stamp.
 - In both delete orders the first batch is built from the item's keys alone
   (the table's key, each index's key and the TTL attribute): a tombstone and a
   TTL queue delete need nothing else, and a GSI queue row of a delete carries
@@ -144,21 +151,24 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   enabled in the window so the update stamps its clock), each left a
   100,000-byte item with no GSI and no LSI row. With the hold, the delete
   that loses the row has written nothing and the item keeps both rows. The
-  delete's tombstones keep the one batch's stamp, one above the version read:
-  no other write lands between the hold and the delete, so any stamp at or
-  above the version read removes the image's rows, and the one above keeps
-  the one batch's argument for a create that follows the delete (ADR-0027).
-  The one batch within the budget is unchanged; whether it stamps the version
-  read or one above makes no difference there, because its fence has already
-  applied when it runs.
-- The held delete stamps its steps with the write time of its hold. On a table
+  delete's tombstones carry the version read: every index row of that image
+  carries at most that version and a tombstone wins a tie, so they remove
+  the image's rows; a writer that takes the row in the meantime stores a
+  later version, so its rows do not tie with them. One above the version read
+  tied with such a writer when the hold expired during a stall before the
+  first batch: with the stored version an hour ahead of the clock, an
+  UpdateItem in the stall stores the version read plus one, and the delete
+  then left the updated item without its LSI row. For a create that follows
+  the delete the version read is as good as one above (ADR-0027): a create
+  stamped above the version read keeps its rows either way.
+- The held delete stamps its steps from the write time of its hold. On a table
   without TTL every earlier write of the row went through Paxos, so that
   timestamp is above the item's cells, and every later write takes a ballot
   above it, so on such a table the delete's steps never shadow a later
-  write's item. The index tombstones keep the version read plus one, as
-  within the budget, so a later write from a host whose clock trails the
-  nodes' can lose its index rows to them. Each clock tried before failed one
-  way or the other:
+  write's item. The index tombstones carry the version read, so a later
+  write from a host whose clock trails the nodes' and stamps at or below it
+  can lose its index rows to them. Each clock tried before failed one way or
+  the other:
   - A timestamp read from the ExtendDB host's clock after the hold can sit
     below the item's cells. Measured with a test hook that reads the host
     clock 50 ms behind, for a delete sent right after the item's write:
@@ -177,6 +187,18 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   With the hold's write time, the three cases keep the later write's item, and
   the row's delete at that time removes the row marker whether or not the hold
   still stands, without shadowing a later write.
+- On a table with TTL the hold's write time alone was not enough. A claimed
+  write stores the item's cells at the mutation timestamp it pins from its
+  host clock, and that can be later than the claim's ballot. With the put's
+  host 50 ms or 5 s ahead of the nodes', a DeleteItem of the 100,000-byte item
+  sent right after answered 200 and returned the item, and GetItem then
+  returned it with both index rows, whether the delete ran on that host or on
+  one that agrees with the nodes. The first batch and the record therefore
+  carry the latest of the hold's write time and the write times of the
+  item's image and version, which deletes the image and the index rows that
+  claimed write stored. The row's delete keeps the hold's write time: a
+  tombstone above it could hide the next writer's claim, whose ballot comes
+  from the nodes' clock, and the first batch has already deleted the image.
 - On a table without TTL, when the hold expires during a stall of more than
   120 seconds before a step, a later writer takes the row through Paxos with
   a ballot later than the hold's write time. Before the first batch it finds
@@ -196,10 +218,10 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   cells that the delete's steps shadow: with that host 50 ms behind, a
   PutItem after the delete answered 200 and left no item, past the budget and
   within it. A claimed write that came before the delete, from a host whose
-  clock ran ahead, is removed by a large delete, whose steps carry the
-  claim's later write time, and left by a delete within the budget from a
-  host whose clock agrees with the nodes', whose one batch carries that
-  host's pinned clock.
+  clock ran ahead, is removed by a large delete, whose first batch carries
+  the write time of that write's cells, and left by a delete within the
+  budget from a host whose clock agrees with the nodes', whose one batch
+  carries that host's pinned clock.
 - A delete's hold is a request claim in all but its owner's UUID version. A
   writer or another delete that meets it retries as it does on a TTL table and
   answers TransactionConflictException if every attempt meets it; a
