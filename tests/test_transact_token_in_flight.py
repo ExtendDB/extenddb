@@ -58,7 +58,7 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from conftest import HandshakeRetryClient, scoped_table
+from conftest import HandshakeRetryClient, _is_real_dynamodb, configured_backend, scoped_table
 
 SENDS = 8
 PUTS = 20
@@ -66,6 +66,16 @@ IN_PROGRESS_MESSAGE = "Transaction from previous request is still in progress"
 # The most InternalServerError answers the service gave to 8 sends of a
 # cancelling transaction in one round.
 MAX_SERVICE_ERRORS = 2
+# Rounds of each concurrent shape. The service answered
+# TransactionInProgressException to 413 of 448 losers of a committing
+# transaction and 111 of 128 sends of a cancelling one (2026-12-10), so
+# three rounds give it at least once.
+ROUNDS = 3
+# Backends whose second send waits for the first and never answers
+# TransactionInProgressException (#1767): measured on 2026-12-10, 8 sends
+# per round, 0 of 168 losers of committing transactions and 0 of 64 sends
+# of a cancelling one on each.
+WAITING_BACKENDS = {"sqlite", "mongodb"}
 
 
 @pytest.fixture(scope="module")
@@ -165,7 +175,7 @@ def _written(dynamodb_client, table: str, prefix: str) -> int:
     return len(resp["Responses"].get(table, []))
 
 
-def test_concurrent_sends_of_a_committing_transaction_apply_it_once(
+def _concurrent_sends_of_a_committing_transaction_apply_it_once_round(
     client, dynamodb_client, table
 ):
     prefix = uuid.uuid4().hex[:12]
@@ -188,9 +198,10 @@ def test_concurrent_sends_of_a_committing_transaction_apply_it_once(
     )
     assert got["Item"]["c"] == {"N": "1"}
     assert _written(dynamodb_client, table, prefix) == PUTS
+    return answers
 
 
-def test_concurrent_sends_of_a_cancelling_transaction_write_nothing(
+def _concurrent_sends_of_a_cancelling_transaction_write_nothing_round(
     client, dynamodb_client, table
 ):
     prefix = uuid.uuid4().hex[:12]
@@ -199,6 +210,7 @@ def test_concurrent_sends_of_a_cancelling_transaction_write_nothing(
 
     _assert_cancelled(answers)
     assert _written(dynamodb_client, table, prefix) == 0
+    return answers
 
 
 def _assert_committed_once(answers: list[dict]) -> None:
@@ -252,7 +264,7 @@ def _written_ten(dynamodb_client, table: str, prefix: str) -> int:
     return len(resp["Responses"].get(table, []))
 
 
-def test_concurrent_execute_transactions_that_commit_apply_once(client, dynamodb_client, table):
+def _concurrent_execute_transactions_that_commit_apply_once_round(client, dynamodb_client, table):
     prefix = uuid.uuid4().hex[:12]
     counter = f"{prefix}-counter"
     dynamodb_client.put_item(TableName=table, Item={"pk": {"S": counter}, "c": {"N": "0"}})
@@ -272,9 +284,10 @@ def test_concurrent_execute_transactions_that_commit_apply_once(client, dynamodb
     )
     assert got["Item"]["c"] == {"N": "1"}
     assert _written_ten(dynamodb_client, table, prefix) == 10
+    return answers
 
 
-def test_concurrent_execute_transactions_that_cancel_write_nothing(
+def _concurrent_execute_transactions_that_cancel_write_nothing_round(
     client, dynamodb_client, table
 ):
     prefix = uuid.uuid4().hex[:12]
@@ -292,6 +305,7 @@ def test_concurrent_execute_transactions_that_cancel_write_nothing(
 
     _assert_cancelled(answers)
     assert _written_ten(dynamodb_client, table, prefix) == 0
+    return answers
 
 
 def test_a_send_after_a_cancel_runs_as_a_new_request(client, dynamodb_client, table):
@@ -407,3 +421,45 @@ def test_sends_with_other_parameters_during_a_send_answer_mismatch(
         TableName=table, Key={"pk": {"S": counter}}, ConsistentRead=True
     )
     assert got["Item"]["c"] == {"N": "1"}
+
+
+def test_concurrent_sends_of_a_committing_transaction_apply_it_once(client, dynamodb_client, table):
+    answers = []
+    for _ in range(ROUNDS):
+        answers += _concurrent_sends_of_a_committing_transaction_apply_it_once_round(client, dynamodb_client, table)
+    _assert_in_progress_seen(answers)
+
+
+def test_concurrent_sends_of_a_cancelling_transaction_write_nothing(client, dynamodb_client, table):
+    answers = []
+    for _ in range(ROUNDS):
+        answers += _concurrent_sends_of_a_cancelling_transaction_write_nothing_round(client, dynamodb_client, table)
+    _assert_in_progress_seen(answers)
+
+
+def test_concurrent_execute_transactions_that_commit_apply_once(client, dynamodb_client, table):
+    answers = []
+    for _ in range(ROUNDS):
+        answers += _concurrent_execute_transactions_that_commit_apply_once_round(client, dynamodb_client, table)
+    _assert_in_progress_seen(answers)
+
+
+def test_concurrent_execute_transactions_that_cancel_write_nothing(client, dynamodb_client, table):
+    answers = []
+    for _ in range(ROUNDS):
+        answers += _concurrent_execute_transactions_that_cancel_write_nothing_round(client, dynamodb_client, table)
+    _assert_in_progress_seen(answers)
+
+
+def _assert_in_progress_seen(answers: list[dict]) -> None:
+    """At least one send across the rounds answered
+    TransactionInProgressException, except on a backend that waits
+    (#1767)."""
+    if not _is_real_dynamodb() and configured_backend() in WAITING_BACKENDS:
+        return
+    in_progress = [
+        a
+        for a in answers
+        if a.get("error") == ("TransactionInProgressException", IN_PROGRESS_MESSAGE)
+    ]
+    assert in_progress, answers
