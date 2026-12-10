@@ -362,7 +362,10 @@ impl ListBackupsCursor {
 }
 
 /// `BackupTypeFilter` members (`ListBackupsInput.BackupType`).
-const BACKUP_TYPE_FILTERS: [&str; 4] = ["USER", "SYSTEM", "AWS_BACKUP", "ALL"];
+///
+/// The order is the one DynamoDB lists in the `backupType` refusal text; the
+/// refusal joins the values in this order.
+const BACKUP_TYPE_FILTERS: [&str; 4] = ["ALL", "AWS_BACKUP", "USER", "SYSTEM"];
 
 /// The `ListBackups` members that narrow the listing, applied before paging
 /// so the cursor and `Limit` count only backups that pass.
@@ -543,6 +546,6 @@ pub(crate) mod pitr;
 pub use pitr::check_restore_table_name;
 pub use pitr::refuse_before_authorization as refuse_point_in_time_recovery;
 pub(crate) use pitr::{
-    handle_describe_continuous_backups, handle_restore_table_to_point_in_time,
-    handle_update_continuous_backups,
+    check_table_name_length, handle_describe_continuous_backups,
+    handle_restore_table_to_point_in_time, handle_update_continuous_backups,
 };

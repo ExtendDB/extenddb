@@ -152,7 +152,7 @@ impl DataEngine for Scripted {
         &self,
         _ops: &[TransactWriteOp<'_>],
         _idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 

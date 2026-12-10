@@ -29,9 +29,9 @@ from botocore.exceptions import BotoCoreError, SSLError
 
 # D4: Suppress InsecureRequestWarning for self-signed TLS certs from ``extenddb init``.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-# The message of every refused point-in-time recovery request: a restore and
-# an enable are refused before authorization, because point-in-time recovery
-# is not in this release.
+# The message of every refused point-in-time recovery request, because
+# point-in-time recovery is not in this release: a restore is refused before
+# authorization, and an enable once its table is found.
 PITR_REFUSAL = "Point-in-time recovery is not supported by this storage backend"
 RESTORE_REFUSED = ("PointInTimeRecoveryUnavailableException", PITR_REFUSAL)
 ENABLE_REFUSED = ("ContinuousBackupsUnavailableException", PITR_REFUSAL)

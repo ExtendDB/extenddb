@@ -9,6 +9,7 @@ use super::limits::{MAX_LITERAL_NESTING, Nest, literal_nesting_refusal};
 use super::{BAG_MEMBER_TYPES, LITERAL_ROOT, PResult, ParseError, Parser};
 use crate::partiql::ast::Operand;
 use crate::partiql::lexer::{TokenKind, WordClass, word_class};
+use crate::partiql::values::decimal_text;
 use crate::types::AttributeValue;
 
 impl Parser {
@@ -245,9 +246,14 @@ impl Parser {
             strings.len()
         };
         if distinct != members.len() {
-            return Err(ParseError::new(duplicate_bag_message(&members)));
+            return Err(ParseError::new(if saw_number {
+                number_set_duplicates(&members, path)
+            } else {
+                duplicate_bag_message(&members)
+            }));
         }
         if saw_number {
+            self.number_sets.push((self.in_where, members));
             Ok(AttributeValue::NS(numbers))
         } else {
             Ok(AttributeValue::SS(strings))
@@ -377,5 +383,19 @@ fn duplicate_bag_message(members: &[String]) -> String {
     format!(
         "One or more parameter values were invalid: Input collection [{}] contains duplicates.",
         members.join(", ")
+    )
+}
+
+/// The refusal of a number set with a member written twice, which lists the
+/// members as decimals in the order written and names the set's path
+/// (measured 2026-12-07: `<<1, 1>>` and `<<+1, 1>>` in a SET value and in an
+/// INSERT value are "... Input collection [1, 1] contains duplicates! under
+/// root").
+fn number_set_duplicates(members: &[String], path: &str) -> String {
+    let listed: Vec<String> = members.iter().map(|text| decimal_text(text)).collect();
+    format!(
+        "One or more parameter values were invalid: Input collection [{}] contains duplicates! \
+         under {path}",
+        listed.join(", ")
     )
 }
