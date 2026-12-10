@@ -149,7 +149,10 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   without TTL every earlier write of the row went through Paxos, so that
   timestamp is above the item's cells, and every later write takes a ballot
   above it, so on such a table the delete's steps never shadow a later
-  write. Each clock tried before failed one way or the other:
+  write's item. The index tombstones keep the version read plus one, as
+  within the budget, so a later write from a host whose clock trails the
+  nodes' can lose its index rows to them. Each clock tried before failed one
+  way or the other:
   - A timestamp read from the ExtendDB host's clock after the hold can sit
     below the item's cells. Measured with a test hook that reads the host
     clock 50 ms behind, for a delete sent right after the item's write:
