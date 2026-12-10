@@ -436,11 +436,6 @@ pub(crate) async fn backfill_gsi(
 
     const PAGE_SIZE: i64 = 500;
 
-    let heartbeat_cql = format!(
-        "UPDATE {catalog_keyspace}.indexes SET backfill_heartbeat = toTimestamp(now()) \
-             WHERE table_id = ? AND index_name = ?"
-    );
-
     let base_table = data_table_name(table_id);
     let idx_table = index_table_name(index_id);
     let idx_sks = all_sort_key_info(index_key_schema, attr_defs);
@@ -534,16 +529,7 @@ pub(crate) async fn backfill_gsi(
 
         // Update heartbeat after each page so a recovery worker can
         // distinguish a live (slow) backfill from a crashed one.
-        if let Err(e) = crate::cassandra_util::execute::<StorageError>(
-            session,
-            &heartbeat_cql,
-            cdrs_tokio::query_values!(table_id, index_name),
-            "backfill_gsi_heartbeat",
-        )
-        .await
-        {
-            tracing::warn!("backfill_gsi: failed to update heartbeat for {index_name}: {e}");
-        }
+        write_backfill_heartbeat(session, catalog_keyspace, table_id, index_name).await;
 
         // Advance the token cursor using the last pk in this page.
         // If we got fewer rows than PAGE_SIZE we've reached the end.
@@ -587,6 +573,30 @@ pub(crate) async fn backfill_gsi(
     }
 
     Ok(())
+}
+
+/// Write the backfill heartbeat of the index `index_name` of `table_id`. A
+/// recovery scan skips a CREATING index whose heartbeat is younger than its
+/// stale threshold. A failure is logged.
+pub(crate) async fn write_backfill_heartbeat(
+    session: &std::sync::Arc<crate::engine::CassandraSession>,
+    catalog_keyspace: &str,
+    table_id: &str,
+    index_name: &str,
+) {
+    if let Err(e) = crate::cassandra_util::execute::<StorageError>(
+        session,
+        &format!(
+            "UPDATE {catalog_keyspace}.indexes SET backfill_heartbeat = toTimestamp(now()) \
+             WHERE table_id = ? AND index_name = ?"
+        ),
+        cdrs_tokio::query_values!(table_id, index_name),
+        "backfill_gsi_heartbeat",
+    )
+    .await
+    {
+        tracing::warn!("backfill_gsi: failed to update heartbeat for {index_name}: {e}");
+    }
 }
 
 #[cfg(test)]

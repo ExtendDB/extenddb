@@ -7,7 +7,7 @@ ExpressionAttributeValues value the service cannot read as one type, and an
 ExpressionAttributeNames map the service refuses, in both member orders. boto3
 refuses or reshapes these bodies, so they go out as written. Every expected
 answer below was measured against the service on 2026-10-25 (11:31 UTC),
-2026-11-11, 2026-11-19, 2026-11-23 and 2026-11-24.
+2026-11-11, 2026-11-19, 2026-11-23, 2026-11-24, 2026-12-07, 2026-12-08 and 2026-12-09.
 
 Dual-target: runs against the service and against extenddb with the same
 assertions.
@@ -315,6 +315,7 @@ class TestMembersTheServiceReadsAreNotShapeFaults:
 
 INVALID_KEY = 'ExpressionAttributeNames contains invalid key: Syntax error; key: "a"'
 BAD_NAMES = {"a": "b"}
+INVALID_KEY_B = 'ExpressionAttributeNames contains invalid key: Syntax error; key: "b"'
 
 # (row, ExpressionAttributeNames, values beside :p, other members, the
 # service's message).
@@ -323,6 +324,65 @@ NAMES = [
     ("empty map beside N bob", {}, {":n": NB}, {}, "ExpressionAttributeNames must not be empty"),
     ("empty name beside N bob", {"#a": ""}, {":n": NB}, {},
      "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a"),
+    ("null name beside N bob", {"#a": None}, {":n": NB}, {},
+     INVALID_VALUE + NUMERIC + "bob for key :n"),
+    ("null name alone", {"#a": None}, {}, {},
+     "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a"),
+    ("null name ahead of an invalid key", {"#a": None, "b": "x"}, {}, {}, INVALID_KEY_B),
+    ("null name and a value ahead of an invalid key", {"#a": None, "#b": "x", "c": "y"}, {}, {},
+     'ExpressionAttributeNames contains invalid key: Syntax error; key: "c"'),
+    ("null name ahead of a key over 255 bytes", {"#a": None, "#" + "k" * 300: "x"}, {}, {},
+     "ExpressionAttributeNames contains invalid key: The expression attribute map contains a "
+     "key that is too long; size of key: 301"),
+    ("null name beside a duplicate NS", {"#a": None}, {":d": {"NS": ["1", "1"]}}, {},
+     INVALID_VALUE + "Input collection contains duplicates for key :d"),
+    ("null name beside a duplicate SS", {"#a": None}, {":d": {"SS": ["a", "a"]}}, {},
+     INVALID_VALUE + "One or more parameter values were invalid: Input collection [a, a] "
+     "contains duplicates. for key :d"),
+    ("null name beside an empty SS", {"#a": None}, {":d": {"SS": []}}, {},
+     INVALID_VALUE + "One or more parameter values were invalid: An string set  may not be "
+     "empty for key :d"),
+    ("null name beside a duplicate BS", {"#a": None}, {":d": {"BS": ["YQ==", "YQ=="]}}, {},
+     INVALID_VALUE + "One or more parameter values were invalid: Input collection "
+     "[YQ==, YQ==]of type BS contains duplicates. for key :d"),
+    ("null name beside an invalid Select", {"#a": None}, {}, {"Select": "bad"}, SELECT_MSG),
+    ("null name beside an invalid ReturnConsumedCapacity", {"#a": None}, {},
+     {"ReturnConsumedCapacity": "bad"}, RCC_MSG),
+    ("null name beside Select and ReturnConsumedCapacity", {"#a": None}, {},
+     {"Select": "bad", "ReturnConsumedCapacity": "bad"},
+     "2 validation errors detected: " + SELECT_MSG.removeprefix("1 validation error detected: ")
+     + "; " + RCC_MSG.removeprefix("1 validation error detected: ")),
+    ("null name beside Limit 0", {"#a": None}, {}, {"Limit": 0},
+     "1 validation error detected: " + LIMIT_0_AT),
+    ("null name beside Select and Limit 0", {"#a": None}, {}, {"Select": "bad", "Limit": 0},
+     "2 validation errors detected: " + SELECT_MSG.removeprefix("1 validation error detected: ")
+     + "; " + LIMIT_0_AT),
+    ("null name and N bob beside an invalid Select", {"#a": None}, {":n": NB}, {"Select": "bad"},
+     SELECT_MSG),
+    ("null name and a key b beside an invalid Select", {"#a": None, "b": "x"}, {},
+     {"Select": "bad"}, SELECT_MSG),
+    ("null name and a duplicate SS beside an invalid Select", {"#a": None},
+     {":d": {"SS": ["a", "a"]}}, {"Select": "bad"}, SELECT_MSG),
+    ("null name and an empty SS beside an invalid Select", {"#a": None}, {":d": {"SS": []}},
+     {"Select": "bad"}, SELECT_MSG),
+    ("null name beside AttributesToGet and an invalid Select", {"#a": None}, {},
+     {"AttributesToGet": ["a"], "Select": "bad"}, SELECT_MSG),
+    ("null name beside S plus X", {"#a": None}, {":z": S_PLUS_X}, {},
+     "ExpressionAttributeNames contains invalid value: Empty attribute name for key #a"),
+    # Beside a null name, the values the service can read are visited in the
+    # order of a Java HashMap of the values, here `:b` ahead of `:a` (reviewer
+    # measurements on #1617, 2026-12-08 and 2026-12-09).
+    ("null name, bob beside a duplicate NS", {"#a": None},
+     {":a": NB, ":b": {"NS": ["1", "1"]}}, {}, INVALID_VALUE + NS_DUP + " for key :b"),
+    ("null name, a duplicate NS beside N bob", {"#a": None},
+     {":a": {"NS": ["1", "1"]}, ":b": NB}, {}, INVALID_VALUE + NUMERIC + "bob for key :b"),
+    ("null name, an empty SS beside N bob", {"#a": None}, {":a": {"SS": []}, ":b": NB}, {},
+     INVALID_VALUE + NUMERIC + "bob for key :b"),
+    ("null name, a duplicate BS beside N bob", {"#a": None},
+     {":a": {"BS": ["YQ==", "YQ=="]}, ":b": NB}, {}, INVALID_VALUE + NUMERIC + "bob for key :b"),
+    ("null name, a duplicate NS beside a list with N bob", {"#a": None},
+     {":a": {"NS": ["1", "1"]}, ":b": {"L": [NB]}}, {},
+     INVALID_VALUE + NUMERIC + "bob for key :b"),
     ("invalid key beside a duplicate NS", BAD_NAMES, {":d": {"NS": ["1", "1"]}}, {}, INVALID_KEY),
     ("invalid key beside an invalid Select", BAD_NAMES, {}, {"Select": "bad"}, INVALID_KEY),
     ("Limit 0 beside an invalid key", BAD_NAMES, {}, {"Limit": 0}, LIMIT_MSG),
@@ -354,6 +414,20 @@ NAMES_WITHOUT_AN_EXPRESSION = [
     ("invalid key beside S x", BAD_NAMES, {":v": SX}, INVALID_KEY),
     ("invalid key beside N bob", BAD_NAMES, {":v": NB}, INVALID_KEY),
     ("valid key beside N bob", {"#a": "a"}, {":v": NB}, NUMERIC + "bob"),
+]
+
+
+EMPTY_NAME = "ExpressionAttributeNames contains invalid value: Empty attribute name for key "
+
+# (first member, second member, the placeholder the service names), each pair
+# sent in both member orders. The answer does not depend on the order, and
+# neither sorted order nor the first or last of them fits every pair.
+EMPTY_NAME_PAIRS = [
+    (("#a", None), ("#b", None), "#a"),
+    (("#a", None), ("#b", ""), "#a"),
+    (("#a", ""), ("#b", None), "#a"),
+    (("#z", None), ("#a", None), "#a"),
+    (("#c", None), ("#b", ""), "#c"),
 ]
 
 
@@ -397,3 +471,39 @@ class TestExpressionAttributeNamesOrder:
         body = {"TableName": ss_table,
                 **(names_member | rest if names_first else rest | names_member)}
         _assert_validation(*client_post(dynamodb_client, "Query", body), expected)
+
+
+class TestWhichEmptyNameIsNamed:
+    """Several empty or null names answer one placeholder, in either member
+    order (measured by the reviewers of #1617 on 2026-12-07 and 2026-12-08)."""
+
+    @pytest.mark.parametrize("swap", [False, True], ids=["as listed", "swapped"])
+    @pytest.mark.parametrize("first,second,named", EMPTY_NAME_PAIRS,
+                             ids=[f"{a[0]} {a[1]!r} {b[0]} {b[1]!r}" for a, b, _ in EMPTY_NAME_PAIRS])
+    def test_pairs(self, dynamodb_client, ss_table, first, second, named, swap):
+        pair = [second, first] if swap else [first, second]
+        body = {"TableName": ss_table, "KeyConditionExpression": "pk = :p",
+                "ExpressionAttributeValues": {":p": SX}, "ExpressionAttributeNames": dict(pair)}
+        _assert_validation(*client_post(dynamodb_client, "Query", body), EMPTY_NAME + named)
+
+
+class TestNullNameBesideAnInvalidStartKey:
+    """An ExclusiveStartKey with an empty AttributeValue answers its own text
+    beside a null name, not the empty name (measured by the reviewers of #1617
+    on 2026-12-08). The service words it "The provided starting key is
+    invalid: Supplied AttributeValue is empty, ...", as extenddb does since
+    #1444; the row checks the part after the prefix."""
+
+    @pytest.mark.parametrize("names_first", [True, False], ids=["names first", "names last"])
+    def test_start_key(self, dynamodb_client, ss_table, names_first):
+        rest = {"KeyConditionExpression": "pk = :p", "ExpressionAttributeValues": {":p": SX},
+                "ExclusiveStartKey": {"pk": {}}}
+        names_member = {"ExpressionAttributeNames": {"#a": None}}
+        body = {"TableName": ss_table,
+                **(names_member | rest if names_first else rest | names_member)}
+        status, payload = client_post(dynamodb_client, "Query", body)
+        assert status == 400, payload
+        assert payload.get("__type", "").endswith("ValidationException"), payload
+        message = payload.get("message", payload.get("Message"))
+        assert EMPTY_AV in message, payload
+        assert "Empty attribute name" not in message, payload

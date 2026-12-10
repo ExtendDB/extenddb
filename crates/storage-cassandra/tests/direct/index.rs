@@ -1554,6 +1554,17 @@ async fn index_state(
 
 /// The rows of an index's data table.
 async fn index_rows(engine: &CassandraEngine, account_keyspace: &str, index_id: &str) -> i64 {
+    try_index_rows(engine, account_keyspace, index_id)
+        .await
+        .expect("count the index rows")
+}
+
+/// [`index_rows`], or the error of the count, as while the table is dropped.
+async fn try_index_rows(
+    engine: &CassandraEngine,
+    account_keyspace: &str,
+    index_id: &str,
+) -> Result<i64, extenddb_storage::error::StorageError> {
     use cdrs_tokio::types::IntoRustByName as _;
 
     let rows = extenddb_storage_cassandra::cassandra_util::query_rows::<
@@ -1567,12 +1578,11 @@ async fn index_rows(engine: &CassandraEngine, account_keyspace: &str, index_id: 
         cdrs_tokio::query_values!(),
         "index_rows",
     )
-    .await
-    .expect("count the index rows");
+    .await?;
     let count: Option<i64> = rows
         .first()
         .and_then(|row| row.get_by_name("count").ok().flatten());
-    count.expect("a count")
+    Ok(count.expect("a count"))
 }
 
 /// The `UpdateTable` input that creates the GSI `StatusIndex`, keyed on
@@ -1700,21 +1710,28 @@ async fn a_backfill_the_recovery_worker_started_ends_before_the_worker_returns()
         .await
         .expect("add the index");
 
-    // The backfill writes its heartbeat after its first page.
+    // The recovery writes heartbeats before the backfill starts, and the
+    // backfill writes index rows from its first page on. The count fails
+    // while the recovery has dropped the table and not created it again.
     let table_id = table.key_info.table_id.clone();
+    let account_keyspace = engine.account_keyspace(&table.key_info.account_id);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     let index_id = loop {
-        let (status, heartbeat, index_id) = index_state(&engine, &table_id, "StatusIndex").await;
-        if heartbeat.is_some() {
+        let (status, _, index_id) = index_state(&engine, &table_id, "StatusIndex").await;
+        if try_index_rows(&engine, &account_keyspace, &index_id)
+            .await
+            .unwrap_or(0)
+            > 0
+        {
             assert_eq!(
                 status, "CREATING",
-                "the backfill of {ITEMS} items ended before its first heartbeat was read"
+                "the backfill of {ITEMS} items ended before its first rows were read"
             );
             break index_id;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the backfill wrote no heartbeat within 120 s"
+            "the backfill wrote no index row within 120 s"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
@@ -1726,7 +1743,6 @@ async fn a_backfill_the_recovery_worker_started_ends_before_the_worker_returns()
 
     // A batch sent before the token fired can land after the task ended;
     // give it time before the first count.
-    let account_keyspace = engine.account_keyspace(&table.key_info.account_id);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (status, _, _) = index_state(&engine, &table_id, "StatusIndex").await;
     let written = index_rows(&engine, &account_keyspace, &index_id).await;
@@ -2129,6 +2145,76 @@ async fn recovery_for_one_account_leaves_the_indexes_of_other_accounts_alone() {
     let (status, _, _) = index_state(&engine, &table_id, "StatusIndex").await;
     assert_eq!(status, "ACTIVE", "the pass over the owner's keyspace");
     assert_eq!(index_rows(&engine, &owner_keyspace, &index_id).await, 1);
+}
+
+/// A recovery pass that finds the live nodes disagreeing on the schema
+/// leaves a CREATING index as it is: the table UpdateTable created stays,
+/// and the index row keeps its null heartbeat, so the next pass takes the
+/// index at once (#1610). A single node always agrees, so the hook fails
+/// the pass's first agreement wait; the engine has a keyspace prefix of its
+/// own, so no other test's pass takes the hook.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_recovery_pass_leaves_an_index_and_its_table_while_the_nodes_disagree() {
+    use extenddb_storage::TableEngine as _;
+    use std::time::Duration;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let isolated = crate::helpers::isolated_engine("gsi_disagree").await;
+    let engine = &isolated.engine;
+    let account =
+        crate::helpers::isolated_account(&isolated, crate::update_item_retry::table_input("t"))
+            .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    engine
+        .process_control_plane_transitions()
+        .await
+        .expect("activate the table");
+    let mut item = Item::new();
+    item.insert("id".to_owned(), AttributeValue::S("x".to_owned()));
+    item.insert("status".to_owned(), AttributeValue::S("s".to_owned()));
+    let maps = ExpressionMaps::default();
+    engine
+        .put_item(&account.key_info, item, false, None, &maps, None)
+        .await
+        .expect("put_item");
+    engine
+        .update_table(&account.key_info.account_id, status_index_creation("t"))
+        .await
+        .expect("add the index");
+    let table_id = account.key_info.table_id.clone();
+    let (_, _, index_id) = index_state(engine, &table_id, "StatusIndex").await;
+    let index_table = extenddb_storage_cassandra::data::ddl::index_table_name(&index_id);
+    let created = schema_table_id(engine, &account.keyspace, &index_table).await;
+    assert!(created.is_some(), "UpdateTable created {index_table}");
+    let pass = || {
+        extenddb_storage_cassandra::workers::recover_stale_gsi_backfills_for_tests(
+            engine,
+            &account.key_info.account_id,
+            Duration::from_secs(120),
+        )
+    };
+
+    extenddb_storage_cassandra::test_hooks::fail_control_plane_agreement(
+        &isolated.config.keyspace_prefix,
+    );
+    pass().await.expect("the pass whose agreement wait fails");
+    let (status, heartbeat, _) = index_state(engine, &table_id, "StatusIndex").await;
+    assert_eq!(
+        (
+            (status.as_str(), heartbeat),
+            schema_table_id(engine, &account.keyspace, &index_table).await
+        ),
+        (("CREATING", None), created),
+        "the pass took the index or dropped its table while the nodes disagreed"
+    );
+
+    pass().await.expect("the next pass");
+    let (status, _, _) = index_state(engine, &table_id, "StatusIndex").await;
+    assert_eq!(status, "ACTIVE", "the next pass");
+    assert_eq!(index_rows(engine, &account.keyspace, &index_id).await, 1);
 }
 
 #[tokio::test]
