@@ -667,11 +667,13 @@ mod a_delete_on_a_ttl_table_hides_no_later_claim_or_transaction {
 /// the delete claimed, so the delete's tombstones must cover it. A delete
 /// that resumes after a put finds its claim gone and starts over from a
 /// fresh read, so it answers the put's item. The key holds no item after
-/// both.
+/// both. Two cases run with the host's clock 50 ms behind the coordinator's,
+/// where the delete's pinned time can fall below the stalled put's batch.
 async fn a_write_that_stalls_past_its_claim_meets_a_delete(
     tag: &str,
     sort_key: bool,
     delete_stalls: bool,
+    lead_micros: i64,
 ) {
     if crate::helpers::skip_without_cassandra() {
         return;
@@ -681,7 +683,9 @@ async fn a_write_that_stalls_past_its_claim_meets_a_delete(
     let engine = &isolated.engine;
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
-    let label = format!("sort key {sort_key}, the delete stalls {delete_stalls}");
+    let label =
+        format!("sort key {sort_key}, the delete stalls {delete_stalls}, lead {lead_micros}");
+    test_hooks::lead_update_item_timestamps(&key_info.account_id, lead_micros);
     let version = |v: &str| {
         let mut item = key.clone();
         item.insert("v".to_string(), AttributeValue::S(v.to_string()));
@@ -738,25 +742,30 @@ async fn a_write_that_stalls_past_its_claim_meets_a_delete(
         .get_item(key_info, &key)
         .await
         .unwrap_or_else(|e| panic!("{label}: GetItem: {e:?}"));
+    test_hooks::clear_update_item_losses(&key_info.account_id);
     assert_eq!(stored, None, "{label}: the item after both requests");
 }
 
 mod a_write_that_stalls_past_its_claim_meets_a_delete {
-    // (tag, the table has a sort key, the delete stalls instead of the put)
+    // (tag, the table has a sort key, the delete stalls instead of the put,
+    // the hook's lead in microseconds)
     cases!(super::a_write_that_stalls_past_its_claim_meets_a_delete {
-        no_sort_key_put_stalls("uir60", false, false);
-        sort_key_put_stalls("uir61", true, false);
-        no_sort_key_delete_stalls("uir62", false, true);
-        sort_key_delete_stalls("uir63", true, true);
+        no_sort_key_put_stalls("uir60", false, false, 0);
+        sort_key_put_stalls("uir61", true, false, 0);
+        no_sort_key_delete_stalls("uir62", false, true, 0);
+        sort_key_delete_stalls("uir63", true, true, 0);
+        no_sort_key_clock_behind_put_stalls("uir64", false, false, -50_000);
+        sort_key_clock_behind_put_stalls("uir65", true, false, -50_000);
     });
 }
 
 /// A DeleteItem on a TTL table whose caller gives up still releases its
 /// claim (#1632). The caller gives up while the delete waits out its
 /// tombstones, or at the pause right after the delete's claim, before its
-/// batch. The hook leads the UpdateItem that writes the item and the delete
-/// 200 ms, so the delete waits about 200 ms after its batch, and the caller
-/// in the wait gives up after 100 ms. The key must then accept a claim
+/// batch. The test rewrites the item's `item_data` cell 200 ms ahead of the
+/// clock, as an earlier version of ExtendDB on a host whose clock led wrote
+/// it, so the delete waits about 200 ms after its batch, and the caller in
+/// the wait gives up after 100 ms. The key must then accept a claim
 /// within 300 ms, and hold the item only when the caller gave up before the
 /// batch.
 async fn a_delete_whose_caller_gives_up_releases_its_claim(
@@ -772,13 +781,25 @@ async fn a_delete_whose_caller_gives_up_releases_its_claim(
     let engine = &isolated.engine;
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
-    test_hooks::lead_update_item_timestamps(&key_info.account_id, 200_000);
+    let restamp = format!(
+        "UPDATE {}.items_{} USING TIMESTAMP ? SET item_data = ? WHERE pk = 'hot'{}",
+        account.keyspace,
+        key_info.table_id.replace('-', "_"),
+        if sort_key { " AND sk_s = 's'" } else { "" }
+    );
 
     for round in 0..5 {
         let label = format!("sort key {sort_key}, after the claim {after_claim}, round {round}");
-        update_hot(&isolated, &account, &key)
+        let (_, written) = update_hot(&isolated, &account, &key)
             .await
             .unwrap_or_else(|e| panic!("{label}: UpdateItem: {e:?}"));
+        let item_data = serde_json::to_string(&written.expect("the written item")).unwrap();
+        let ahead = chrono::Utc::now().timestamp_micros() + 200_000;
+        engine
+            .session()
+            .query_with_values(&restamp, cdrs_tokio::query_values!(ahead, item_data))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: rewrite the item ahead: {e:?}"));
         let delete = engine.delete_item(key_info, &key, false, None, &maps, None);
         let gave_up = if after_claim {
             let pause = test_hooks::pause_after_ttl_claim(&key_info.account_id);

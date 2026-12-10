@@ -332,10 +332,7 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| {
-                chrono::Utc::now().timestamp_micros()
-                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
-            });
+            let claimed = self.claimed_times(key_info, &item, ttl_claim).await?;
 
             let write_result = self
                 .occ_write(
@@ -356,7 +353,7 @@ impl CassandraEngine {
                     ttl_config.as_ref().map(|c| c.attribute.as_str()),
                     ttl_config.as_ref().map(|c| c.generation),
                     ttl_claim,
-                    mutation_timestamp,
+                    claimed,
                 )
                 .await;
             self.release_taken_ttl_claim(key_info, &item, ttl_claim)
@@ -441,10 +438,7 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| {
-                chrono::Utc::now().timestamp_micros()
-                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
-            });
+            let claimed = self.claimed_times(key_info, &item, ttl_claim).await?;
 
             let write_result = self
                 .occ_write(
@@ -465,7 +459,7 @@ impl CassandraEngine {
                     ttl_config.as_ref().map(|c| c.attribute.as_str()),
                     ttl_config.as_ref().map(|c| c.generation),
                     ttl_claim,
-                    mutation_timestamp,
+                    claimed,
                 )
                 .await;
             self.release_taken_ttl_claim(key_info, &item, ttl_claim)

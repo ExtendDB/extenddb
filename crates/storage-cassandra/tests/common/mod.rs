@@ -664,6 +664,24 @@ impl IsolatedEngine {
     pub fn settings(&self) -> CassandraCatalogStore {
         create_catalog_store(&self.engine, &self.config)
     }
+
+    /// Drop this engine's keyspaces now, at the end of a test, instead of
+    /// queuing them for the next engine this process starts, so a test that
+    /// runs last leaves no tables on the node.
+    pub async fn drop_keyspaces_now(&self) {
+        let keyspaces: Vec<String> = self
+            .keyspaces
+            .lock()
+            .map(|mut queued| queued.drain(..).collect())
+            .unwrap_or_default();
+        for keyspace in keyspaces {
+            let _ = self
+                .engine
+                .session()
+                .query(format!("DROP KEYSPACE IF EXISTS {keyspace}"))
+                .await;
+        }
+    }
 }
 
 impl Drop for IsolatedEngine {

@@ -440,7 +440,7 @@ impl CassandraEngine {
         // Generate unique transaction ID
         let txn_id = Uuid::new_v4();
         let started_at = crate::cassandra_util::now_millis()
-            + crate::test_hooks::update_item_timestamp_lead_micros(first_account) / 1_000;
+            + crate::test_hooks::claim_clock::transaction_lead_micros(first_account) / 1_000;
 
         // Build initial ledger ops (pk/sk known; item_data for UPDATE filled in after PREPARE)
         let mut ledger_ops = Self::initial_ledger_ops(ops)?;
@@ -1861,7 +1861,13 @@ impl CassandraEngine {
                     )
                     .await?;
                 let old_image = commit_old_image(row.item, row.created_to_prepare);
-                let next_version = super::version::next_row_version(row.version)?;
+                let next_version = super::version::next_row_version_at(
+                    row.version,
+                    super::version::now_micros()
+                        + crate::test_hooks::claim_clock::transaction_lead_micros(
+                            &key_info.account_id,
+                        ),
+                )?;
                 let indexes = self.indexes_for_commit(key_info).await?;
                 self.commit_put_or_update(
                     key_info,
@@ -1925,7 +1931,13 @@ impl CassandraEngine {
                 // The row was read before the base write, so it is still the
                 // old image.
                 let old_image = commit_old_image(row.item, row.created_to_prepare);
-                let next_version = super::version::next_row_version(row.version)?;
+                let next_version = super::version::next_row_version_at(
+                    row.version,
+                    super::version::now_micros()
+                        + crate::test_hooks::claim_clock::transaction_lead_micros(
+                            &key_info.account_id,
+                        ),
+                )?;
                 let indexes = self.indexes_for_commit(key_info).await?;
                 self.commit_put_or_update(
                     key_info,

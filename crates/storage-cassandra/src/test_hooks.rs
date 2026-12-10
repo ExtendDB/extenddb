@@ -106,10 +106,10 @@
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
 //!   attempt waits in, and how many;
-//! * a lead on the timestamp `update_item_impl`, `put_item_impl` and
-//!   `delete_item_impl` pin for their claimed batch, the shape of an
-//!   application host whose clock runs ahead of the Cassandra coordinator's,
-//!   so a test can see what that batch hides.
+//! * a lead or a lag on the host clock readings of `update_item_impl`,
+//!   `put_item_impl`, `delete_item_impl` and a transaction's start, the shape
+//!   of an application host whose clock runs ahead of or behind the Cassandra
+//!   coordinator's, so a test can see which writes that hides.
 
 use std::time::Duration;
 
@@ -240,6 +240,8 @@ mod armed {
 
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
+
+pub mod claim_clock;
 
 /// Make the next schema agreement wait of a GSI backfill recovery pass of
 /// the engine on `keyspace_prefix` fail, as it fails while the live nodes
@@ -1470,10 +1472,10 @@ pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
     })
 }
 
-/// Stamp the claimed batch of every `update_item_impl`, `put_item_impl` and
-/// `delete_item_impl` call on tables of `account_id`, and the start time of
-/// every `transact_write_items_impl` call in the account, `lead_micros` ahead
-/// of the clock reading it pins (behind it when negative), until
+/// Shift the host clock readings of every `update_item_impl`,
+/// `put_item_impl` and `delete_item_impl` call on tables of `account_id`, and
+/// the start time of every `transact_write_items_impl` call in the account,
+/// `lead_micros` ahead (behind when negative), until
 /// [`clear_update_item_losses`].
 #[cfg(feature = "test-hooks")]
 pub fn lead_update_item_timestamps(account_id: &str, lead_micros: i64) {
@@ -1519,6 +1521,7 @@ pub fn clear_update_item_losses(account_id: &str) {
         hooks.update_item_lost_claims.remove(account_id);
         hooks.update_item_timestamp_lead.remove(account_id);
     });
+    claim_clock::clear(account_id);
 }
 
 /// Whether a test asked for the next write of `update_item_impl` on
@@ -1560,10 +1563,9 @@ fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: 
     }
 }
 
-/// The microseconds a test asked `update_item_impl`, `put_item_impl` and
-/// `delete_item_impl` on `account_id` to add to the timestamp they pin for
-/// their claimed batch, and `transact_write_items_impl` to its start time; 0
-/// when none is armed.
+/// The microseconds a test asked the writes on `account_id` to add to their
+/// host clock readings ([`lead_update_item_timestamps`]); 0 when none is
+/// armed.
 pub(crate) fn update_item_timestamp_lead_micros(account_id: &str) -> i64 {
     #[cfg(feature = "test-hooks")]
     {

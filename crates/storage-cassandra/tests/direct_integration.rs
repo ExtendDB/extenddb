@@ -120,6 +120,18 @@ mod transact_write_stream_tables;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
 #[cfg(feature = "test-hooks")]
+#[path = "direct/ttl_claim_read.rs"]
+mod ttl_claim_read;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/ttl_delete_queue.rs"]
+mod ttl_delete_queue;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/ttl_write_order.rs"]
+mod ttl_write_order;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/ttl_write_order_gsi.rs"]
+mod ttl_write_order_gsi;
+#[cfg(feature = "test-hooks")]
 #[path = "direct/update_item_retry.rs"]
 mod update_item_retry;
 #[path = "direct/users.rs"]
