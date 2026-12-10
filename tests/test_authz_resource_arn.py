@@ -640,16 +640,16 @@ class TestExplicitDenyOnResourceArn:
                 err = exc.value.response["Error"]
                 assert (err["Code"], err["Message"]) == RESTORE_REFUSED, (policy, source, err)
 
-    def test_an_enable_is_refused_before_authorization(self, table):
-        # An UpdateContinuousBackups that enables point-in-time recovery gets
-        # the same refusal from every caller: no policy, dynamodb:*, and an
-        # explicit Deny on the action for the table.
-        policies = [
+    def test_an_enable_is_authorized_before_it_is_refused(self, table):
+        # An UpdateContinuousBackups that enables point-in-time recovery is
+        # authorized as a disable is: a caller with no policy and a caller
+        # with an explicit Deny on the action for the table are denied, and a
+        # caller allowed dynamodb:* gets the refusal.
+        denied = [
             {"Version": "2012-10-17", "Statement": []},
-            ALLOW_ALL,
             _allow_all_deny("UpdateContinuousBackups", table["table_arn"]),
         ]
-        for policy in policies:
+        for policy in denied + [ALLOW_ALL]:
             ak, sk = _user_with_policy(self.mgmt, self.account_id, policy)
             d = _client(self.endpoint, ak, sk, self.region, validate=False)
             for flag in (True, "true"):
@@ -658,7 +658,10 @@ class TestExplicitDenyOnResourceArn:
                         TableName=table["name"],
                         PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": flag})
                 err = exc.value.response["Error"]
-                assert (err["Code"], err["Message"]) == ENABLE_REFUSED, (policy, flag, err)
+                if policy is ALLOW_ALL:
+                    assert (err["Code"], err["Message"]) == ENABLE_REFUSED, (policy, flag, err)
+                else:
+                    assert err["Code"] == "AccessDeniedException", (policy, flag, err)
 
     def test_the_refusal_comes_after_authentication(self, table):
         # A request that does not authenticate gets the authentication error,

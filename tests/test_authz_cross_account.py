@@ -43,7 +43,7 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import ENABLE_REFUSED, RESTORE_REFUSED, wait_for_active
+from conftest import RESTORE_REFUSED, wait_for_active
 from management_helpers import ManagementClient
 
 ALLOW_ALL = {
@@ -177,9 +177,9 @@ def _requests(t: str, table: dict) -> list[tuple[str, str, str, str, Any]]:
     the same denial and "The caller is not authorized ..."; "owner" answers
     the owner-only ValidationException and "Access is denied"; "pitr" answers
     the point-in-time recovery refusal for both, which ExtendDB gives before
-    authorization (the service answers the owner-only ValidationException);
-    "enable" is an UpdateContinuousBackups enable, which ExtendDB refuses the
-    same way.
+    authorization (the service answers the owner-only ValidationException).
+    An UpdateContinuousBackups enable is "owner", as a disable is: ExtendDB
+    refuses an enable only once its table is found.
     """
     stream = f"{t}/stream/{table['stream_label']}"
     backup = f"{t}/backup/{table['backup_id']}"
@@ -257,7 +257,7 @@ def _requests(t: str, table: dict) -> list[tuple[str, str, str, str, Any]]:
          lambda c: c["dynamodb"].update_continuous_backups(
              TableName=t,
              PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": False})),
-        ("UpdateContinuousBackups enable", "enable", "", "",
+        ("UpdateContinuousBackups enable", "owner", "", "",
          lambda c: c["dynamodb"].update_continuous_backups(
              TableName=t,
              PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": True})),
@@ -275,8 +275,6 @@ def test_other_account_answer_depends_on_operation_and_account(env, table, polic
             where = (label, "known" if known else "unknown", code, msg)
             if family == "pitr":
                 assert (code, msg) == RESTORE_REFUSED, where
-            elif family == "enable":
-                assert (code, msg) == ENABLE_REFUSED, where
             elif family == "owner" and known:
                 assert (code, msg) == OWNER_ONLY, where
             elif known:

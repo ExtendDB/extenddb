@@ -32,18 +32,18 @@ Version-based OCC via LWT (option 1).
 
 `update_item_impl` has its own loop:
 
-- **Max retries:** 20, so 21 attempts
+- **Max retries:** 40, so 41 attempts (20 until #1541, which holds a TTL table's claim through its Paxos release and needed the larger budget to keep the conflict rate of a hot item where it was)
 - **Base delay:** 4 ms
-- **Backoff:** full jitter, `sleep = random(0, window)` with the window of `ttl_claim_window_ms` (`delete_item.rs`): 4 ms doubling to 256 ms. The 20 sleeps add up to at most 3,836 ms. UpdateItem sleeps through `ttl_claim_backoff`, the function PutItem and DeleteItem use, at all three retry sites of the loop (`occ_backoff`), so the windows cannot drift apart.
+- **Backoff:** full jitter, `sleep = random(0, window)` with the window of `ttl_claim_window_ms` (`delete_item.rs`): 4 ms doubling to 256 ms. The 40 sleeps add up to at most 8,956 ms. UpdateItem sleeps through `ttl_claim_backoff`, the function PutItem and DeleteItem use, at all three retry sites of the loop (`occ_backoff`), so the windows cannot drift apart.
 - **Retry on:** `[applied] = false` (clean lost race) only
 - **Lost answer:** when the answer of the version check is lost (an I/O error, a driver timeout, or a write timeout or write failure), an update of a row with a stored version sends the same statement again, up to 5 times, with at most 1.55 s of sleep in all. A resend that applies is the write's commit. A refused resend is the write's commit when a serial read finds the version and image the write stored, and the write's clock reading, unique within the process, alone decided that version. A refused resend that finds the fenced version still stored met a transaction's prepare and is sent again. A create, or a row with no version, is not sent again, because a delete makes its fence match again; the serial read alone decides it. Any other outcome answers an internal error, and the loop does not run the update again.
 - **Do not retry on:** other Cassandra errors (unavailable, invalid), which propagate immediately. A failed serial read after a lost answer is retried on the same budget and then answers an internal error, since the write may have committed.
 
 `put_item` and `delete_item` share the loop in `delete_item.rs` (`TTL_CLAIM_MAX_RETRIES`, `ttl_claim_backoff`), which also covers a lost TTL claim:
 
-- **Max retries:** 8, so 9 attempts
+- **Max retries:** 20, so 21 attempts (8 until #1541, for the reason UpdateItem's ceiling rose: a put on a TTL table holds its claim through its Paxos release. The upgrade note of #878 and #1541 in the [upgrade manual](../manuals/07-upgrade-manual.md) gives the conflict rates measured with 9 and 21 attempts and describes those runs)
 - **Base delay:** 4 ms
-- **Backoff:** full jitter, `sleep = random(0, base * 2^min(attempt, 6))`, so the window grows to 256 ms
+- **Backoff:** full jitter, `sleep = random(0, base * 2^min(attempt, 6))`, so the window grows to 256 ms. The 20 sleeps add up to at most 3,836 ms.
 - **Retry on:** a lost OCC race or claim, reported as `TransactionConflict`; after the last attempt the conflict is returned as `TransactionConflictException`
 
 ## Consequences
@@ -51,7 +51,7 @@ Version-based OCC via LWT (option 1).
 - A `version bigint` column is added to all data tables via migration.
 - `update_item_impl` and the conditional `put_item_impl` path use an OCC retry loop.
 - `commit_put_or_update` in the transaction system sets `version` in the COMMIT UPDATE (to the value ADR-0027 defines).
-- Under high contention (many concurrent writers to the same item), tail latency increases due to retries. The retry ceilings (20 for `UpdateItem`, 8 for `PutItem` and `DeleteItem`) and the bounded backoff window (256 ms for both loops) prevent unbounded latency growth.
+- Under high contention (many concurrent writers to the same item), tail latency increases due to retries. The retry ceilings (40 for `UpdateItem`, 20 for `PutItem` and `DeleteItem`) and the bounded backoff window (256 ms for both loops) prevent unbounded latency growth.
 
 ---
 

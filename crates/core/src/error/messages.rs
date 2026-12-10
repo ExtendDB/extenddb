@@ -43,6 +43,10 @@ pub fn validation_errors_detected(clauses: &[String]) -> String {
 /// authorization; the `GetShardIterator` handler checks the presence.
 pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
 
+/// The sentence that starts, or is, the service's refusal of a Query or Scan
+/// `ExclusiveStartKey`.
+pub const INVALID_START_KEY: &str = "The provided starting key is invalid";
+
 /// The service's answer to a `Query` key condition it cannot serve, such as
 /// `pk > :x` on a key schema whose only HASH attribute is `pk`.
 pub const QUERY_KEY_CONDITION_NOT_SUPPORTED: &str = "Query key condition not supported";
