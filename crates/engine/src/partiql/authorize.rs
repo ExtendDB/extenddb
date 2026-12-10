@@ -28,7 +28,7 @@ use extenddb_core::types::{
 };
 
 use super::SingleRequest;
-use super::common::{self, bound_value};
+use super::common::{self, StatementIndex, bound_value};
 use super::select::MAX_DECOMPOSED_READS;
 use crate::{ItemAccess, ItemAuthorizer, OperationContext};
 
@@ -270,9 +270,12 @@ async fn target_schema(
     {
         return Ok(None);
     }
-    Ok(common::statement_index(ctx, &key_info.table_id, index)
-        .await?
-        .map(|info| info.key_schema))
+    Ok(
+        match common::statement_index(ctx, &key_info.table_id, index).await? {
+            StatementIndex::Found(info) => Some(info.key_schema),
+            StatementIndex::Missing | StatementIndex::Backfilling(_) => None,
+        },
+    )
 }
 
 /// The key names of a key schema with one partition key and at most one sort

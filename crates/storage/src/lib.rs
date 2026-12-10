@@ -19,6 +19,7 @@ pub mod config_secret_support;
 pub mod diagnostics;
 pub mod diagnostics_store;
 pub mod error;
+pub mod gsi_backfill;
 pub mod hooks;
 #[doc(hidden)]
 #[cfg(feature = "test-util")]
@@ -286,7 +287,9 @@ pub trait TableEngine: Send + Sync {
     /// Returns [`StorageError::IndexNotFound`] if the index does not exist.
     /// Returns [`StorageError::TableNotFound`] if the table does not exist.
     /// Returns [`StorageError::IndexBackfilling`] if the index is a GSI that
-    /// `UpdateTable` added and is still building (PostgreSQL).
+    /// `UpdateTable` added and is still building, once its backfill has
+    /// started, and [`StorageError::IndexNotFound`] before that (see
+    /// [`gsi_backfill`]).
     fn index_info(
         &self,
         account_id: &str,

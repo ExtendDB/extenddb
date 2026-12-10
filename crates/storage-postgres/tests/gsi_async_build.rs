@@ -422,9 +422,10 @@ async fn write_during_build(s: &Scratch, key_info: &TableKeyInfo) {
 }
 
 /// `UpdateTable` returns with the index `CREATING` while the backfill has not
-/// started; a read of the index, and a DeleteTable, are refused as the service
-/// refuses them; writes made during the build end up indexed once; and the index
-/// reaches `ACTIVE` when the build finishes.
+/// started; a DeleteTable, and a read of the index once its backfill has
+/// started, are refused as the service refuses them; writes made during the
+/// build end up indexed once; and the index reaches `ACTIVE` when the build
+/// finishes.
 ///
 /// With the build awaited inside `UpdateTable` again, the first assertion
 /// fails: the request waits out the hold.
@@ -456,18 +457,6 @@ async fn update_table_returns_while_the_backfill_runs() {
     assert_eq!(status, "CREATING");
     assert_eq!(index_row_count(&s.db, &index_id).await, 0);
 
-    // A read of the index while it backfills is refused as backfilling, which
-    // the engine answers with the measured text (see
-    // `reads_of_a_creating_index_through_the_engine`).
-    let read = s.engine.index_info_by_table_id(&table_id, "gidx").await;
-    assert!(
-        matches!(
-            &read,
-            Err(StorageError::IndexBackfilling(name)) if name == "gidx"
-        ),
-        "a read of the CREATING index answered {read:?}"
-    );
-
     // Measured 2026-10-30: DeleteTable while the index is CREATING is a
     // ResourceInUseException with this text, and the table stays.
     let refused = s
@@ -498,6 +487,18 @@ async fn update_table_returns_while_the_backfill_runs() {
         "the first backfill page did not land: {rows} rows"
     );
     assert_eq!(ids(&s.db).await.2, "CREATING");
+
+    // A read of the index while it backfills is refused as backfilling, which
+    // the engine answers with the measured text (see
+    // `reads_of_a_creating_index_through_the_engine`).
+    let read = s.engine.index_info_by_table_id(&table_id, "gidx").await;
+    assert!(
+        matches!(
+            &read,
+            Err(StorageError::IndexBackfilling(name)) if name == "gidx"
+        ),
+        "a read of the CREATING index answered {read:?}"
+    );
     write_during_build(&s, &key_info).await;
 
     hold_gsi_backfill_for_tests(&table_id, None);
@@ -656,10 +657,12 @@ fn partiql_reads(index: &str) -> [(&'static str, Value); 3] {
     ]
 }
 
-/// While the index is `CREATING`, each PartiQL read of it answers what the
-/// same read of an index the table does not have answers, for a caller who
-/// may read the table and for one who may not, and a Query or Scan of it is
-/// refused with the backfilling text (measured 2026-10-30).
+/// While the index is `CREATING` and its backfill has not started, each
+/// PartiQL read of it answers what the same read of an index the table does
+/// not have answers, for a caller who may read the table and for one who may
+/// not. Once the backfill has started, a Query or Scan of it is refused with
+/// the backfilling text (measured 2026-10-30), and an `ExecuteStatement` of a
+/// caller who may not read the table is refused as unauthorized.
 #[tokio::test]
 async fn reads_of_a_creating_index_through_the_engine() {
     let test = "reads_of_a_creating_index_through_the_engine";
@@ -737,9 +740,20 @@ async fn reads_of_a_creating_index_through_the_engine() {
         }
     }
 
+    // Let the build write its one page and stop it there, in the backfill.
+    hold_gsi_backfill_for_tests(&table_id, Some(1));
+    let index_id = ids(&s.db).await.1;
+    let rows = wait_index_rows_at_least(&s.db, &index_id, 1).await;
+    assert_eq!(rows, 1, "the backfill page did not land");
     let backfilling = Err(
         "ValidationException(\"Cannot read from backfilling global secondary index: gidx\")"
             .to_owned(),
+    );
+    let [_, _, (operation, statement)] = partiql_reads("gidx");
+    assert_eq!(
+        call(&refused, operation, statement).await,
+        Err("AccessDeniedException(\"Not authorized to perform this action\")".to_owned()),
+        "refused {operation} of the backfilling index"
     );
     let query = json!({
         "TableName": TABLE,

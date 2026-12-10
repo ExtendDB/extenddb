@@ -765,12 +765,14 @@ now wait for each other where before they did not meet.
 `UpdateTable` returns once step 1 has committed, with the index `CREATING`; steps 2 to 4 run in a task of their
 own. The task first takes one of the server process's GSI build slots (`GSI_BUILD_SLOTS`, four, shared with the
 background worker), waiting for one with no database connection open when all are taken, so a client that adds
-indexes to many tables in a row does not start every build at once. While a GSI is `CREATING`, a Query or Scan
-naming it is refused with ValidationException "Cannot read from backfilling global secondary index: <name>", the
-service's answer in its backfilling phase; DeleteTable is refused with ResourceInUseException; and a GSI Create,
-or a Delete of another GSI, on the table is refused with LimitExceededException. A Delete of the building GSI is not
-refused. A PartiQL statement that reads the building GSI gets the answers for an index the table does not have. A
-reviewer measured other answers on the service on 2026-11-27. The project has not reproduced them (see
+indexes to many tables in a row does not start every build at once. While a GSI is `CREATING`, it is in the
+service's first phase until the task starts step 3 and in its second phase after: DescribeTable reports `Backfilling`
+false and then true, and a Query or Scan naming the index is told the table has no such index and then refused with
+ValidationException "Cannot read from backfilling global secondary index: <name>" (see
+`extenddb_storage::gsi_backfill`). DeleteTable is refused with ResourceInUseException, and a GSI Create, or a Delete
+of another GSI, on the table is refused with LimitExceededException. A Delete of the building GSI is not refused. A
+PartiQL statement that reads the building GSI gets the answers for an index the table does not have in the first
+phase, and in the second the answers a reviewer measured on the service in its backfilling phase (see
 `docs/differences-from-dynamodb.md`). A DeleteTable that goes ahead stops the propagation queue for the table (a
 `vector_index_holds` row, which the claim query honours) and deletes its pending rows before it drops any data table,
 so a worker holding a claimed row and waiting on the base table cannot deadlock with the drop.

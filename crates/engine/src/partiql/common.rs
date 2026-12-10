@@ -58,11 +58,20 @@ pub(super) fn ensure_single_attribute_keys(
     Ok(())
 }
 
-/// The index `index` of the table `table_id`, or `None` when the table has no
-/// index of that name or the index is a GSI still backfilling. A statement
-/// that names a backfilling index gets the answers for a missing index. A
-/// reviewer measured other answers on the service on 2026-11-27. The project
-/// has not reproduced them (see `docs/differences-from-dynamodb.md`).
+/// What a statement finds under the name of an index of its table.
+pub(super) enum StatementIndex {
+    Found(IndexInfo),
+    /// No index of that name, or a GSI whose backfill has not started (see
+    /// `extenddb_storage::gsi_backfill`).
+    Missing,
+    /// A GSI whose backfill has started, with the refusal a Query or Scan of
+    /// it gets.
+    Backfilling(DynamoDbError),
+}
+
+/// The index `index` of the table `table_id`. Each caller answers a
+/// statement that names a GSI whose backfill has started in its own way; see
+/// the comment at each call.
 ///
 /// # Errors
 ///
@@ -71,10 +80,13 @@ pub(super) async fn statement_index(
     ctx: &OperationContext,
     table_id: &str,
     index: &str,
-) -> Result<Option<IndexInfo>, DynamoDbError> {
+) -> Result<StatementIndex, DynamoDbError> {
     match ctx.storage.index_info_by_table_id(table_id, index).await {
-        Ok(info) => Ok(Some(info)),
-        Err(StorageError::IndexNotFound(_) | StorageError::IndexBackfilling(_)) => Ok(None),
+        Ok(info) => Ok(StatementIndex::Found(info)),
+        Err(StorageError::IndexNotFound(_)) => Ok(StatementIndex::Missing),
+        Err(e @ StorageError::IndexBackfilling(_)) => {
+            Ok(StatementIndex::Backfilling(storage_err_to_dynamo(e)))
+        }
         Err(e) => Err(storage_err_to_dynamo(e)),
     }
 }
