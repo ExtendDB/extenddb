@@ -106,6 +106,14 @@ pub struct ServerConfig {
     /// 60, at most 86400).
     #[serde(default = "catalog_upgrade::default_catalog_upgrade_lock_timeout")]
     pub catalog_upgrade_lock_timeout: u64,
+    /// Developer mode only: a single comma-separated string of bare host names
+    /// (no port, scheme or wildcard). The dev-mode host guard serves a browser
+    /// request, and any request to `/management` or `/metrics`, only under an
+    /// IP address, `localhost`, a `.localhost` name or one of these names.
+    /// `extenddb.sample.toml` describes the setting. A production build does
+    /// not use the value, but an array or a table still stops it at startup.
+    #[serde(default)]
+    pub dev_allowed_hosts: Option<String>,
 }
 
 fn default_request_timeout_secs() -> u64 {
@@ -124,6 +132,7 @@ impl Default for ServerConfig {
             request_timeout_secs: default_request_timeout_secs(),
             catalog_upgrade: catalog_upgrade::default_catalog_upgrade(),
             catalog_upgrade_lock_timeout: catalog_upgrade::default_catalog_upgrade_lock_timeout(),
+            dev_allowed_hosts: None,
         }
     }
 }
