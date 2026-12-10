@@ -259,6 +259,45 @@ async fn the_retention_sweep_removes_a_deleted_tables_stream_only() {
     engine.pool.close().await;
 }
 
+/// A shard with no table row and no kept stream goes only once its records
+/// have expired, so the sweep never cascades unexpired records.
+#[tokio::test]
+async fn the_retention_sweep_keeps_an_orphan_shard_until_its_records_expire() {
+    let engine = engine().await;
+    let now = time::OffsetDateTime::now_utc();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO stream_shards (shard_id, table_id, starting_sequence_number) \
+         VALUES ('orphan-0', 'no-table', '1'); \
+         INSERT INTO stream_records (shard_id, sequence_number, table_id, event_name, \
+         record_data, created_at) VALUES ('orphan-0', '2', 'no-table', 'INSERT', '{{}}', '{}')",
+        crate::sqlite_util::format_epoch_millis(now.unix_timestamp() * 1000)
+    )))
+    .execute(&engine.pool)
+    .await
+    .unwrap();
+    engine
+        .cleanup_expired_stream_records_at(now, 24)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&engine, "SELECT COUNT(*) FROM stream_records").await,
+        1
+    );
+    assert_eq!(
+        count(&engine, "SELECT COUNT(*) FROM stream_shards").await,
+        1
+    );
+    engine
+        .cleanup_expired_stream_records_at(now + time::Duration::hours(25), 24)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&engine, "SELECT COUNT(*) FROM stream_shards").await,
+        0
+    );
+    engine.pool.close().await;
+}
+
 async fn describe_err(engine: &SqliteEngine, arn: &str) -> bool {
     engine
         .describe_stream(

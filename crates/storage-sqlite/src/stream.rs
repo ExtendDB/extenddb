@@ -67,10 +67,11 @@ pub(crate) const DELETE_EXPIRED_STREAM_RECORDS_BATCH: &str = "DELETE FROM stream
      ORDER BY created_at LIMIT ?2)";
 
 /// Remove the streams of tables deleted before `cutoff`, then every shard
-/// whose table is neither live nor a deleted table that kept its stream
-/// (its records go with it through `stream_records`' key). A table's shards
-/// are inserted in the transaction that writes its row, so a shard with
-/// neither row has no table to come back to.
+/// whose table is neither live nor a deleted table that kept its stream and
+/// that has no record left. A table's shards are inserted in the transaction
+/// that writes its row, so a shard with neither row has no table to come
+/// back to. Its records expire through the batched sweep first, so deleting
+/// the shard cascades none.
 async fn delete_deleted_table_streams_before(
     pool: &sqlx::SqlitePool,
     cutoff: &str,
@@ -84,7 +85,8 @@ async fn delete_deleted_table_streams_before(
     sqlx::query(
         "DELETE FROM stream_shards \
          WHERE table_id NOT IN (SELECT table_id FROM tables) \
-           AND table_id NOT IN (SELECT table_id FROM deleted_table_streams)",
+           AND table_id NOT IN (SELECT table_id FROM deleted_table_streams) \
+           AND NOT EXISTS (SELECT 1 FROM stream_records r WHERE r.shard_id = stream_shards.shard_id)",
     )
     .execute(pool)
     .await
