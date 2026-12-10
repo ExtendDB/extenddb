@@ -105,10 +105,6 @@ pub struct PostRead<'a> {
 pub struct PageReadResult {
     pub post: PostReadResult,
     pub evaluated_bytes: usize,
-    /// The keys a transaction holds that `post.scanned_count` counts. A caller
-    /// that drops the `LastEvaluatedKey` takes them out again, as the page
-    /// then ends without a key (see `PostReadAccumulator::finish`).
-    pub held_keys: i64,
 }
 
 /// Outcome of offering one item to the accumulator.
@@ -125,8 +121,6 @@ struct PostReadAccumulator<'a> {
     post: &'a PostRead<'a>,
     is_count: bool,
     scanned_count: i64,
-    /// The held keys counted in `scanned_count` (see [`Self::push_held`]).
-    held_count: i64,
     filtered_count: i64,
     evaluated_bytes: usize,
     result_items: Vec<Item>,
@@ -139,7 +133,6 @@ impl<'a> PostReadAccumulator<'a> {
             post,
             is_count: matches!(post.select, Some(Select::Count)),
             scanned_count: 0,
-            held_count: 0,
             filtered_count: 0,
             evaluated_bytes: 0,
             result_items: Vec::new(),
@@ -192,17 +185,6 @@ impl<'a> PostReadAccumulator<'a> {
         Ok(Pushed::Evaluated)
     }
 
-    /// Count `key`, a key a transaction holds that storage read past, as
-    /// evaluated: it takes a unit of `ScannedCount` and of the `Limit`, can be
-    /// the `LastEvaluatedKey`, and adds no bytes and no item. A page that
-    /// ends without a `LastEvaluatedKey` does not count it (see
-    /// [`Self::finish`]).
-    fn push_held(&mut self, key: &Item) {
-        self.scanned_count += 1;
-        self.held_count += 1;
-        self.last_processed_key = Some(extract_key(key, self.post.lek_key_schema));
-    }
-
     /// Items to request next so the remaining budget fills in one round trip,
     /// estimated from the average size of the items evaluated so far.
     fn next_chunk(&self) -> i64 {
@@ -221,18 +203,7 @@ impl<'a> PostReadAccumulator<'a> {
 
     /// Close the page. `more` says whether data may remain after the last
     /// evaluated item; when it does, that item's key is the `LastEvaluatedKey`.
-    ///
-    /// The held keys count in `ScannedCount` only on a page that ends with a
-    /// `LastEvaluatedKey`: the service counted a key an in-flight transaction
-    /// holds on a page that ended at its `Limit`, and never on one that ended
-    /// at the end of the partition (measured 2026-12-09: Query `Limit` 3 of a
-    /// partition holding only in-flight keys answered `ScannedCount` 0 or
-    /// equal to `Count` on 412 pages).
-    fn finish(mut self, more: bool) -> PageReadResult {
-        if !more {
-            self.scanned_count -= self.held_count;
-            self.held_count = 0;
-        }
+    fn finish(self, more: bool) -> PageReadResult {
         let count = if self.is_count {
             self.filtered_count
         } else {
@@ -250,7 +221,6 @@ impl<'a> PostReadAccumulator<'a> {
                 last_evaluated_key: if more { self.last_processed_key } else { None },
             },
             evaluated_bytes: self.evaluated_bytes,
-            held_keys: self.held_count,
         }
     }
 }
@@ -261,9 +231,9 @@ impl<'a> PostReadAccumulator<'a> {
 /// after `cursor` (a full `LastEvaluatedKey`-shaped key, or `None` for the
 /// start) and returns the rows with the storage layer's own
 /// `LastEvaluatedKey`, which is `Some` when more rows exist past the chunk.
-/// A [`ReadRow::Held`] key counts as evaluated when the read has a `Limit`
-/// (see [`extenddb_storage::read_rows`]), and is passed over without one, as
-/// the service answers: without a `Limit` it counted no such key.
+/// A [`ReadRow::Held`] key holds no committed item: the page passes over it,
+/// counts it in neither `Count` nor `ScannedCount` nor the `Limit`, and goes
+/// on from it (see [`extenddb_storage::read_rows`]).
 ///
 /// The page ends when the next item would exceed [`PAGE_BYTE_BUDGET`], when
 /// `limit` items have been evaluated (always with a `LastEvaluatedKey`, as the
@@ -310,7 +280,6 @@ where
                     Pushed::Evaluated => {}
                     Pushed::PageFull => return Ok(acc.finish(true)),
                 },
-                ReadRow::Held(key) if limit.is_some() => acc.push_held(key),
                 ReadRow::Held(_) => {}
             }
         }

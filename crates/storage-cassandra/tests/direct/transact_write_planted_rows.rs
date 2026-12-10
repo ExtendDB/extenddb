@@ -3,8 +3,9 @@
 
 //! Direct integration tests for the reads that page over, or index, rows a
 //! transaction's PREPARE planted and a stopped rollback left in place
-//! (`transact_write_uncommitted_reads::plant_rows`): a Query or Scan with a
-//! Limit counts them as held keys, and a GSI backfill does not index them. A
+//! (`transact_write_uncommitted_reads::plant_rows`): a storage Query or Scan
+//! with a Limit reports them as held keys, and a GSI backfill does not index
+//! them. A
 //! committed row that kept `created_to_prepare` is read as the item it holds.
 
 use std::collections::HashMap;
@@ -77,13 +78,12 @@ fn page_shapes(spec: &[(&[&str], Option<&str>)]) -> Vec<(Vec<String>, Option<Str
 
 /// Partition `p` holds the items `a` and `d`, the rows PREPARE planted for
 /// `b` and `c`, and the item `z` of the transaction that held its key. A
-/// Query and a Scan with a Limit read `b` and `c` as held keys, each one a
-/// unit of the Limit, and a page can end at one with its key as the
-/// LastEvaluatedKey, as the service answers a key an in-flight transaction
-/// holds. The items alone (`DataEngine::query`) leave such a page empty with
-/// the key.
+/// Query and a Scan of storage with a Limit read `b` and `c` as held keys,
+/// each one row of the Limit, and a read can end at one with its key as the
+/// LastEvaluatedKey, so the engine reads on after it. The items alone
+/// (`DataEngine::query`) leave such a read empty with the key.
 #[tokio::test]
-async fn test_a_read_with_a_limit_counts_held_keys() {
+async fn test_a_storage_read_with_a_limit_reports_held_keys() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }

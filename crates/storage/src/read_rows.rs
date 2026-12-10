@@ -1,15 +1,10 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The rows a Query or Scan read evaluated, for the read paths that count
-//! them: an item, or the key of a row that holds no committed item because a
-//! transaction holds the key.
-//!
-//! With a `Limit`, the service counts a key an in-flight TransactWriteItems
-//! holds in `ScannedCount` and against the `Limit` without returning it, and
-//! can end a page with that key as the `LastEvaluatedKey` (measured
-//! 2026-12-09: Query `Limit` 3 answered `Count` 0, `ScannedCount` 3 and the
-//! key of an in-flight Put). Without a `Limit` it counted none of them.
+//! The rows a Query or Scan read: an item, or the key of a row that holds no
+//! committed item because a transaction holds the key. The engine returns
+//! and counts the items only, and goes on reading after the last row, so a
+//! read whose rows a transaction holds still moves the page forward.
 
 use extenddb_core::types::Item;
 

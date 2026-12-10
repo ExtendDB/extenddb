@@ -1,14 +1,10 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! How a page counts the keys a transaction holds that storage read past
-//! ([`ReadRow::Held`]). With a `Limit` the service counted such a key in
-//! `ScannedCount` and against the `Limit`, without returning it and without
-//! charging for it, and ended a page at it (measured 2026-12-09: Query
-//! `Limit` 3 answered `Count` 0, `ScannedCount` 3 and the key of an in-flight
-//! Put; Select COUNT `Limit` 7 answered `Count` 3, `ScannedCount` 7). Without a
-//! `Limit` it counted none (`Count` = `ScannedCount` on every page), and a
-//! page that ended at the end of the partition counted none either.
+//! A page passes over the keys a transaction holds that storage read past
+//! ([`ReadRow::Held`]): they take no unit of `Count`, `ScannedCount` or the
+//! `Limit`, carry no bytes, and do not end a page, with a `Limit` or
+//! without one. The page reads on after them.
 
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, Item, KeySchemaElement, KeyType, Select};
@@ -98,47 +94,44 @@ fn rows() -> Vec<ReadRow> {
         ReadRow::Item(item("d")),
         ReadRow::Held(key("e")),
         ReadRow::Item(item("f")),
+        ReadRow::Item(item("g")),
     ]
 }
 
 #[test]
-fn with_a_limit_a_held_key_counts_and_can_end_the_page() {
-    let page = run(&rows(), Some(3), None);
-    assert_eq!(page.post.count, 0);
-    assert_eq!(page.post.scanned_count, 3);
-    assert_eq!(pk_of(page.post.last_evaluated_key.as_ref()), Some("c"));
-    assert_eq!(page.evaluated_bytes, 0, "a held key is not charged");
-
-    let page = run(&rows(), Some(5), None);
-    assert_eq!(page.post.count, 1);
-    assert_eq!(page.post.scanned_count, 5);
-    assert_eq!(pk_of(page.post.last_evaluated_key.as_ref()), Some("e"));
-}
-
-#[test]
-fn select_count_with_a_limit_counts_held_keys_in_scanned_count() {
-    let page = run(&rows(), Some(5), Some(&Select::Count));
-    assert_eq!(page.post.count, 1);
-    assert_eq!(page.post.scanned_count, 5);
-}
-
-#[test]
-fn without_a_limit_held_keys_are_not_counted() {
-    let page = run(&rows(), None, None);
+fn with_a_limit_held_keys_are_passed_over() {
+    let page = run(&rows(), Some(2), None);
     assert_eq!(page.post.count, 2);
     assert_eq!(page.post.scanned_count, 2);
+    assert_eq!(pk_of(page.post.last_evaluated_key.as_ref()), Some("f"));
+
+    let page = run(&rows(), Some(1), None);
+    assert_eq!(page.post.count, 1);
+    assert_eq!(page.post.scanned_count, 1);
+    assert_eq!(pk_of(page.post.last_evaluated_key.as_ref()), Some("d"));
+}
+
+#[test]
+fn select_count_with_a_limit_passes_over_held_keys() {
+    let page = run(&rows(), Some(5), Some(&Select::Count));
+    assert_eq!(page.post.count, 3);
+    assert_eq!(page.post.scanned_count, 3);
     assert_eq!(page.post.last_evaluated_key, None);
 }
 
 #[test]
-fn a_page_that_ends_without_a_key_does_not_count_held_keys() {
-    let rows = vec![
-        ReadRow::Item(item("a")),
-        ReadRow::Held(key("b")),
-        ReadRow::Held(key("c")),
-    ];
-    let page = run(&rows, Some(5), None);
-    assert_eq!(page.post.count, 1);
-    assert_eq!(page.post.scanned_count, 1);
+fn without_a_limit_held_keys_are_passed_over() {
+    let page = run(&rows(), None, None);
+    assert_eq!(page.post.count, 3);
+    assert_eq!(page.post.scanned_count, 3);
+    assert_eq!(page.post.last_evaluated_key, None);
+}
+
+#[test]
+fn a_read_of_only_held_keys_ends_without_a_key() {
+    let held = vec![ReadRow::Held(key("a")), ReadRow::Held(key("b"))];
+    let page = run(&held, Some(1), None);
+    assert_eq!(page.post.count, 0);
+    assert_eq!(page.post.scanned_count, 0);
     assert_eq!(page.post.last_evaluated_key, None);
 }

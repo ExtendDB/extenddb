@@ -439,9 +439,9 @@ pub trait DataEngine: Send + Sync {
     ) -> BoxFuture<'_, QueryResult>;
 
     /// [`query`](Self::query), with the keys a transaction holds that it read
-    /// past as [`ReadRow::Held`], each counted against `limit`, for the engine
-    /// to count as the service does (see [`read_rows`]). A backend whose
-    /// reads never meet such a key keeps this default.
+    /// past as [`ReadRow::Held`], each a row of the `limit`, so the engine can
+    /// read on after them (see [`read_rows`]). A backend whose reads never
+    /// meet such a key keeps this default.
     #[allow(clippy::too_many_arguments)]
     fn query_rows(
         &self,
