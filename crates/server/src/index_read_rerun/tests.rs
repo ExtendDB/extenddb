@@ -65,6 +65,7 @@ fn server(
         tls_enabled: false,
         request_timeout: Duration::from_secs(30),
         dev_mode,
+        dev_allowed_hosts: Arc::from(Vec::new()),
         import_paths: Arc::from(Vec::new()),
         export_paths: Arc::from(Vec::new()),
         throttle: Arc::default(),
@@ -308,5 +309,81 @@ async fn an_index_read_with_cached_key_info_of_a_replaced_table_is_authorized_fo
         create(&b, true).await;
         let (status, answer) = call(&a, operation, &body).await;
         assert_eq!(status, StatusCode::OK, "{operation}: {answer}");
+    }
+}
+
+async fn create_with_gsi_keys(state: &Arc<AppState>, hash: &str, range: &str) {
+    let body = json!({
+        "TableName": TABLE,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "g", "AttributeType": "S"},
+            {"AttributeName": "h", "AttributeType": "S"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "gsi1",
+            "KeySchema": [
+                {"AttributeName": hash, "KeyType": "HASH"},
+                {"AttributeName": range, "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }]
+    });
+    let (status, answer) = call(state, "CreateTable", &body).await;
+    assert_eq!(status, StatusCode::OK, "CreateTable: {answer}");
+}
+
+/// The second run is refused when the new table's key schema makes a
+/// `dynamodb:LeadingKeys` policy deny the read that the old key info allowed.
+#[tokio::test]
+async fn a_replaced_table_whose_leading_key_denies_the_read_refuses_the_second_run() {
+    let policy = json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["dynamodb:Query", "dynamodb:PartiQLSelect"],
+            "Resource": "*",
+            "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["x"]}}
+        }]
+    });
+    let reads = [
+        (
+            "Query",
+            json!({
+                "TableName": TABLE,
+                "IndexName": "gsi1",
+                "KeyConditionExpression": "g = :g AND h = :h",
+                "ExpressionAttributeValues": {":g": {"S": "x"}, ":h": {"S": "y"}}
+            }),
+        ),
+        (
+            "ExecuteStatement",
+            json!({"Statement": "SELECT * FROM \"tbl\".\"gsi1\" WHERE g = 'x' AND h = 'y'"}),
+        ),
+    ];
+    for (operation, body) in reads {
+        let (a, b, catalog, account_id) = servers(false).await;
+        catalog
+            .create_user(&account_id, "dev", None)
+            .await
+            .expect("the user is created");
+        catalog
+            .put_policy(&account_id, "user", "dev", "reads", &policy)
+            .await
+            .expect("the policy is put");
+        create_with_gsi_keys(&b, "g", "h").await;
+        let (status, answer) = call(&a, operation, &body).await;
+        assert_eq!(status, StatusCode::OK, "{operation} before: {answer}");
+        delete(&b).await;
+        create_with_gsi_keys(&b, "h", "g").await;
+        let (status, answer) = call(&a, operation, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{operation}: {answer}");
+        assert_eq!(
+            error_type(&answer),
+            "AccessDeniedException",
+            "{operation}: {answer}"
+        );
     }
 }
