@@ -533,9 +533,9 @@ impl PostgresEngine {
 
         // Initialize stream shards and label if streams are enabled on this
         // table. The shards exist no later than the label is visible: on a
-        // shared database they go in this transaction, as `stream_shards` has
-        // a foreign key to `tables` there; on a separate data database they
-        // commit there before this transaction does.
+        // shared database they go in this transaction, on its connection; on
+        // a separate data database they commit there before this transaction
+        // does.
         let stream_label = match input
             .stream_specification
             .as_ref()
@@ -636,8 +636,7 @@ impl PostgresEngine {
                 .bind(&input.table_name)
                 .execute(&self.pool)
                 .await;
-            // On a shared database the foreign key's cascade removes the shards.
-            if stream_label.is_some() && !self.shared_data_pool {
+            if stream_label.is_some() {
                 let _ = sqlx::query("DELETE FROM stream_shards WHERE table_id = $1")
                     .bind(&table_id)
                     .execute(&self.data_pool)
