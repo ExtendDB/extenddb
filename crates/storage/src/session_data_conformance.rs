@@ -31,7 +31,9 @@
 //! again. A store that deletes expired sessions in the background
 //! ([`Expectations::deletes_expired_sessions`]) may read `None` for it
 //! instead, so on such a store the check does not show that an expired
-//! session's data is read.
+//! session's data is read. Last, the check deletes the role and creates it
+//! again under its name, and checks that every session's key reads `None`
+//! after each step.
 //!
 //! The PostgreSQL and Cassandra stores take the issue time from the
 //! database's clock; the margin lets that clock run up to `CLOCK_MARGIN`
@@ -154,7 +156,8 @@ fn sessions(account_id: &str, now: OffsetDateTime) -> [Session; 4] {
 /// When a store call fails, when a read does not return the session's own
 /// policy and tags with an issue time inside the window of its store call
 /// (on a store that deletes expired sessions, the expired session may read
-/// `None`), or when a key no session holds reads data. Before any read, also
+/// `None`), when a key no session holds reads data, or when a session's key
+/// reads data after its role was deleted or created again. Before any read, also
 /// when the check's own sessions are not the two pairs of the module doc
 /// (`check_shape`), when two of them share a session policy or session tags
 /// (`check_distinct`), or when two of one name were stored less than
@@ -186,6 +189,8 @@ pub async fn run(store: &dyn CatalogStore, account_id: &str, expect: Expectation
             .is_none(),
         "a key no session holds reads session data"
     );
+
+    check_role_deleted(store, account_id, &sessions).await;
 
     store
         .delete_account(account_id)
@@ -229,6 +234,36 @@ fn check_shape(sessions: &[Session], now: OffsetDateTime) {
         [vec!["expired", "live"], vec!["live", "live"]],
         "each session name's sessions, in the order they are stored, expired or live at {now}"
     );
+}
+
+/// Delete the role, then create it again under its name, and check that the
+/// key of each of its sessions reads `None` after each step. Authorization
+/// refuses a request whose session reads `None`, so a store that kept a
+/// deleted role's session data, or gave it to the new role, would let that
+/// session's key be judged with data that is not stored for the role.
+async fn check_role_deleted(store: &dyn CatalogStore, account_id: &str, sessions: &[Session]) {
+    store
+        .delete_role(account_id, ROLE)
+        .await
+        .unwrap_or_else(|e| panic!("delete the role: {e:?}"));
+    check_none(store, sessions, "after the role was deleted").await;
+    store
+        .create_role(account_id, ROLE, &trust(account_id))
+        .await
+        .unwrap_or_else(|e| panic!("create the role again: {e:?}"));
+    check_none(store, sessions, "after the role was created again").await;
+}
+
+/// Check that the key of each of `sessions` reads `None`.
+async fn check_none(store: &dyn CatalogStore, sessions: &[Session], when: &str) {
+    for session in sessions {
+        let label = &session.access_key_id;
+        let read = store
+            .fetch_session_data(label)
+            .await
+            .unwrap_or_else(|e| panic!("fetch the data of session {label} {when}: {e:?}"));
+        assert!(read.is_none(), "session {label} reads data {when}");
+    }
 }
 
 /// Check that no two sessions share a session policy or session tags, so that

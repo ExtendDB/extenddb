@@ -1016,7 +1016,7 @@ pub(crate) mod tests {
         role_boundary: Mutex<HashMap<PrincipalKey, Option<String>>>,
         role_tags: Mutex<HashMap<PrincipalKey, TagPairs>>,
         /// Session data by access key ID.
-        session_data: Mutex<HashMap<String, Option<SessionData>>>,
+        pub(crate) session_data: Mutex<HashMap<String, Option<SessionData>>>,
         pub(crate) resource_tags: Mutex<HashMap<String, TagPairs>>,
     }
 
