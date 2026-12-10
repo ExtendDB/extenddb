@@ -6,6 +6,5 @@ These bodies get the same answer from ExtendDB, where DynamoDB answers them in a
 
 - bytes other than white space after a complete JSON value, which DynamoDB reads (#1008)
 - a string with a byte that is not UTF-8, which DynamoDB answers with the message `malformed input around byte` and the byte offset when the request is signed (#1196)
-- an unsigned empty body, which DynamoDB answers with `MissingAuthenticationTokenException` (#1259)
 
 **Who is affected.** A client that reads the message of this `SerializationException` finds none. No catalog migration or configuration change is required.

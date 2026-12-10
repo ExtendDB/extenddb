@@ -14,8 +14,11 @@
 //! LIMIT, if larger). Cassandra counts a tombstone for each deleted row in
 //! the partitions a read passes, so every read of a call, the first one
 //! included, that Cassandra refuses with a read failure (for example
-//! `READ_TOO_MANY_TOMBSTONES`) is tried again with half as many rows, down to
-//! one, and the later reads in the same call stay at that size.
+//! `READ_TOO_MANY_TOMBSTONES`) or that times out is tried again with half as
+//! many rows, down to one, and the later reads in the same call stay at that
+//! size. After a read of the call timed out, the scan also reads on past
+//! rows that hold items, until it has its LIMIT and one more item or a read
+//! is short.
 //!
 //! A transaction's PREPARE plants a row for each key it writes that holds no
 //! item: the Put's item, or the bare key for an Update, a Delete and a
@@ -41,7 +44,7 @@ use std::sync::Arc;
 
 use super::json_to_item;
 use super::marked_rows::{MarkedRows, RowRead};
-use crate::cassandra_util::{CassandraSession, PolicySession, Stmt};
+use crate::cassandra_util::{CassandraSession, FromDbError as _, PolicySession, Stmt};
 
 /// The most rows one read takes while a read goes on through rows that hold
 /// no item, unless the read's own LIMIT is larger.
@@ -180,6 +183,9 @@ async fn rows_of(
     values: Vec<Value>,
     context: &'static str,
 ) -> Result<Vec<Row>, (&'static str, CdrsError)> {
+    if let Some(error) = crate::test_hooks::read_timeout(query) {
+        return Err((context, error));
+    }
     let result = session
         .run(Stmt::Read, query, QueryValues::SimpleValues(values))
         .await
@@ -242,12 +248,15 @@ pub(super) async fn scan_rows(
 }
 
 /// Runs `read` with `*limit` rows. A read Cassandra refuses with a read
-/// failure runs again with half the rows, down to one; `*limit` ends as the
-/// size that was read and `*ceiling` is lowered to it, so the reads after it
-/// do not grow back past it.
+/// failure, or that times out (`ReadTimeout`), runs again with half the
+/// rows, down to one; `*limit` ends as the size that was read and `*ceiling`
+/// is lowered to it, so the reads after it do not grow back past it.
+/// `*timeouts` counts the reads of the call that timed out; only the first
+/// of them logs a warning, because a call can time out once at each size.
 pub(super) async fn read_halving<F, Fut>(
     limit: &mut usize,
     ceiling: &mut usize,
+    timeouts: &mut usize,
     mut read: F,
 ) -> Result<Vec<Row>, StorageError>
 where
@@ -258,20 +267,80 @@ where
         match read(*limit).await {
             Ok(rows) => return Ok(rows),
             Err((context, CdrsError::Server { body, .. }))
-                if *limit > 1 && matches!(body.ty, ErrorType::ReadFailure(_)) =>
+                if *limit > 1
+                    && matches!(
+                        body.ty,
+                        ErrorType::ReadFailure(_) | ErrorType::ReadTimeout(_)
+                    ) =>
             {
-                tracing::warn!(
-                    rows = *limit,
-                    "{context}: read failure ({}), reading again with half the rows",
+                let timeout = matches!(body.ty, ErrorType::ReadTimeout(_));
+                let kind = if timeout {
+                    "read timeout"
+                } else {
+                    "read failure"
+                };
+                let line = format!(
+                    "{context}: {kind} ({}), reading again with half the rows",
                     body.message
                 );
+                if timeout && *timeouts > 0 {
+                    tracing::debug!(rows = *limit, "{line}");
+                } else {
+                    tracing::warn!(rows = *limit, "{line}");
+                }
+                *timeouts += usize::from(timeout);
                 *limit /= 2;
                 *ceiling = *limit;
             }
             Err((context, error)) => {
                 tracing::error!("{context} query failed: {error}");
-                return Err(StorageError::Internal(format!("{context}: {error}")));
+                return Err(StorageError::from_driver(
+                    format!("{context}: {error}"),
+                    Stmt::Read,
+                    &error,
+                ));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_hooks::read_error;
+
+    /// `read_halving` from 1,025 rows, over a read that answers the error
+    /// `code` when it asks for more than `answers` rows: the sizes it asks
+    /// for, the size and the ceiling it leaves, the timeouts it counts, and
+    /// whether it answers rows. A read that times out at every size answers
+    /// the error at one row.
+    #[tokio::test]
+    async fn a_read_that_fails_or_times_out_runs_again_with_half_the_rows() {
+        let halving: &[usize] = &[1025, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1];
+        // (error code, most rows that answer, sizes asked, timeouts, rows)
+        let cases: [(i32, usize, &[usize], usize, bool); 3] = [
+            (0x1200, 64, &halving[..5], 4, true),
+            (0x1300, 512, &halving[..2], 0, true),
+            (0x1200, 0, halving, 10, false),
+        ];
+        for (code, answers, sizes, want_timeouts, rows) in cases {
+            let (mut limit, mut ceiling, mut timeouts, mut asked) = (1025, 1025, 0, Vec::new());
+            let result = read_halving(&mut limit, &mut ceiling, &mut timeouts, |size| {
+                asked.push(size);
+                let answer = if size <= answers {
+                    Ok(Vec::new())
+                } else {
+                    Err(("read", read_error(code)))
+                };
+                async move { answer }
+            })
+            .await;
+            let last = *sizes.last().expect("a size");
+            assert_eq!(
+                (asked.as_slice(), limit, ceiling, timeouts, result.is_ok()),
+                (sizes, last, last, want_timeouts, rows),
+                "{code:#x}"
+            );
         }
     }
 }

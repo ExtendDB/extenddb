@@ -99,10 +99,12 @@ async fn run(
     kind: Stmt,
     values: cdrs_tokio::query::QueryValues,
 ) -> Result<cdrs_tokio::frame::Envelope, StorageError> {
+    use crate::cassandra_util::FromDbError as _;
+
     session
         .run(kind, query, values)
         .await
-        .map_err(|e| StorageError::Internal(format!("Query failed: {e}")))
+        .map_err(|e| StorageError::from_driver(format!("Query failed: {e}"), kind, &e))
 }
 
 /// Execute a statement of `kind` with `(pk, sk)` bound parameters.
@@ -137,26 +139,6 @@ pub(crate) async fn query_with_pk_sk_txnid(
         query,
         Stmt::Lwt,
         cdrs_tokio::query_values!(pk, sk_to_value(sk), txn_id),
-    )
-    .await
-}
-
-/// Execute an LWT with `(txn_id_bytes, txn_timestamp, pk, sk)` bound parameters.
-///
-/// Used for: prepare UPDATE existing item.
-pub(crate) async fn query_with_txnid_ts_pk_sk(
-    session: &CassandraSession,
-    query: &str,
-    txn_id: cdrs_tokio::types::value::Bytes,
-    txn_timestamp: i64,
-    pk: &str,
-    sk: &SortKeyValue,
-) -> Result<cdrs_tokio::frame::Envelope, StorageError> {
-    run(
-        session,
-        query,
-        Stmt::Lwt,
-        cdrs_tokio::query_values!(txn_id, txn_timestamp, pk, sk_to_value(sk)),
     )
     .await
 }

@@ -16,39 +16,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_storage::server_components::ServerComponentsOptions;
-use extenddb_storage_sqlite::SqliteConfig;
 use tempfile::TempDir;
 
 use crate::OperationContext;
-
-/// A context on a bootstrapped SQLite catalog in `dir`, where a table is
-/// created ACTIVE.
-async fn context(dir: &TempDir) -> OperationContext {
-    let config = SqliteConfig {
-        path: dir.path().join("catalog.sqlite").display().to_string(),
-        pool_size: 2,
-    };
-    let mut options = ServerComponentsOptions::default();
-    options.bootstrap_if_uninitialized = true;
-    options.release = "test";
-    let components =
-        (extenddb_storage_sqlite::backend().server_components)(&config, "us-east-1", options)
-            .await
-            .unwrap_or_else(|e| panic!("server components: {e:?}"));
-    let account_id = components
-        .catalog_store
-        .default_account_id()
-        .await
-        .unwrap()
-        .expect("the bootstrapped account");
-    components
-        .catalog_store
-        .set_setting("control_plane_delay_seconds", "0")
-        .await
-        .unwrap();
-    crate::test_context::context_on(components.engine, &account_id)
-}
+use crate::test_context::catalog_context;
 
 /// A table "tbl" with a four-dimension vector index "vix" whose HASH element
 /// is `Country`, once the index serves searches.
@@ -122,7 +93,7 @@ fn us() -> Option<Value> {
 #[tokio::test]
 async fn an_empty_map_answers_before_a_missing_table() {
     let dir = TempDir::new().unwrap();
-    let ctx = context(&dir).await;
+    let ctx = catalog_context(&dir).await;
     let values_empty = answer(&ctx, request("missing", 4, Some(json!({})), None)).await;
     assert!(
         validation("ExpressionAttributeValues must not be empty")(&values_empty),
@@ -143,7 +114,7 @@ async fn an_empty_map_answers_before_a_missing_table() {
 #[tokio::test]
 async fn an_empty_map_answers_before_a_dimension_mismatch() {
     let dir = TempDir::new().unwrap();
-    let ctx = context(&dir).await;
+    let ctx = catalog_context(&dir).await;
     table(&ctx).await;
     let values_empty = answer(&ctx, request("tbl", 2, Some(json!({})), None)).await;
     assert!(
@@ -176,7 +147,7 @@ async fn an_empty_map_answers_before_a_dimension_mismatch() {
 #[tokio::test]
 async fn the_size_counts_a_name_at_each_use_before_a_missing_table() {
     let dir = TempDir::new().unwrap();
-    let ctx = context(&dir).await;
+    let ctx = catalog_context(&dir).await;
     let body = |conditions: usize| {
         let mut body = request("missing", 4, us(), Some(json!({"#x0": "x".repeat(65_533)})));
         body["ExpressionAttributeValues"] = json!({":s": {"S": "US"}});
@@ -207,7 +178,7 @@ async fn the_size_counts_a_name_at_each_use_before_a_missing_table() {
 #[tokio::test]
 async fn a_body_without_a_required_member_answers_validation_before_a_missing_table() {
     let dir = TempDir::new().unwrap();
-    let ctx = context(&dir).await;
+    let ctx = catalog_context(&dir).await;
     let rows: [(&[&str], &str); 15] = [
         (&["TopK"], "TopK"),
         (&["TableName"], "TableName"),

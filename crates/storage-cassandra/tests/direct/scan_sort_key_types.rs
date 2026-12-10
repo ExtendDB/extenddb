@@ -178,6 +178,25 @@ async fn token_of(engine: &CassandraEngine, pk: &str) -> i64 {
         .expect("not null")
 }
 
+/// The node's range read timeout in milliseconds, which `nodetool
+/// settimeout range` sets.
+async fn range_request_timeout_ms(engine: &CassandraEngine) -> u64 {
+    let rows = engine
+        .session_arc()
+        .query("SELECT value FROM system_views.settings WHERE name = 'range_request_timeout_in_ms'")
+        .await
+        .expect("settings")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .expect("rows");
+    IntoRustByName::<String>::get_by_name(&rows[0], "value")
+        .expect("decode")
+        .expect("not null")
+        .parse()
+        .expect("milliseconds")
+}
+
 /// `n` partition keys `<prefix><i>`, in token order.
 async fn keys_in_token_order(engine: &CassandraEngine, prefix: &str, n: usize) -> Vec<String> {
     let mut tokens = Vec::with_capacity(n);
@@ -228,6 +247,20 @@ async fn test_scan_past_emptied_partitions_with_many_deleted_rows() {
 /// answers no item and no key in 6 range reads: the 3 refused ones, then 128,
 /// 128 and 44 rows. Later reads that grew back to 256 rows would take the
 /// last 172 partitions in one read, for 5 range reads.
+///
+/// A call in which a read timed out reads on past the items at the size
+/// that answered, until it has its Limit and one more item or a read is
+/// short. With the first read timed out by a test hook, a call with Limit
+/// 128 reads to the end at 64 rows a read, in 5 range reads, and answers
+/// the 5 items with no key. A call with Limit 3 reads 2 rows at a time,
+/// stops at its fourth item after 2 range reads, and answers 3 items and
+/// the third one's key.
+///
+/// CI runs the test again on a node that times a range read out after 20 ms
+/// (`nodetool settimeout range 20`). There any read of a call can time out,
+/// so the range reads of each call, and the answers of the calls without the
+/// hook, depend on the node's speed; the test checks the answers of the hook
+/// cases, not their range reads, and that a paged Scan answers each item once.
 #[tokio::test]
 async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     if crate::helpers::skip_without_cassandra() {
@@ -245,6 +278,37 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     futures::stream::iter(&gone)
         .for_each_concurrent(8, |pk| emptied_partition(&engine, &table, pk, &deleted))
         .await;
+
+    let short_timeout = range_request_timeout_ms(&engine).await < 1_000;
+    #[cfg(feature = "test-hooks")]
+    for (limit, n, key_of, want_reads) in [(128, 5, None, 5), (3, 3, Some(2), 2)] {
+        extenddb_storage_cassandra::test_hooks::time_out_reads(
+            &crate::helpers::data_table(&engine, &table),
+            1,
+        );
+        let before = range_reads(&engine, &table).await;
+        let (items, last_key) = engine
+            .scan(&table.key_info, Some(limit), None, None, None, None)
+            .await
+            .expect("scan after a read timed out");
+        let reads = range_reads(&engine, &table).await - before;
+        let want_key = key_of.map(|i: usize| key(&live[i], sort()));
+        assert_eq!(
+            (ids(&items), last_key),
+            (live[..n].to_vec(), want_key),
+            "limit {limit}"
+        );
+        if !short_timeout {
+            assert_eq!(reads, want_reads, "range reads of the call, limit {limit}");
+        }
+    }
+    if short_timeout {
+        for limit in [Some(128), Some(1000)] {
+            let items = scan_all(&engine, &table, limit, None).await;
+            assert_eq!(ids(&items), live, "limit {limit:?}");
+        }
+        return;
+    }
 
     let (items, last_key) = engine
         .scan(&table.key_info, Some(128), None, None, None, None)

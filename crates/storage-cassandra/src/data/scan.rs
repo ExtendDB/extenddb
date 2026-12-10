@@ -230,12 +230,16 @@ impl crate::CassandraEngine {
         // rows reads on after its last row (see "Rows that hold no item"). A
         // key a transaction holds is a held row, which counts.
         // Every read, the first one included, is read again with half the
-        // rows when Cassandra refuses it with a read failure.
+        // rows when Cassandra refuses it with a read failure or it times out.
+        // After a timeout the call reads on past items too, at the size that
+        // answered, until it has `fetch_limit` items (see `rows`).
         let mut marked = super::marked_rows::MarkedRows::new(self);
         let mut read_limit = fetch_limit;
         let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
+        let mut timeouts = 0;
+        let mut found = Vec::new();
         let (items, full) = loop {
-            let rows = read_halving(&mut read_limit, &mut ceiling, |limit| {
+            let rows = read_halving(&mut read_limit, &mut ceiling, &mut timeouts, |limit| {
                 scan_rows(
                     &session,
                     &select_prefix,
@@ -267,11 +271,18 @@ impl crate::CassandraEngine {
                 items.extend(read);
             }
             match resume {
-                Some(resume) if items.is_empty() => {
+                Some(resume)
+                    if (items.is_empty() || timeouts > 0)
+                        && found.len() + items.len() < fetch_limit =>
+                {
+                    found.extend(items);
                     position = Some(resume);
                     read_limit = read_limit.saturating_mul(2).min(ceiling);
                 }
-                _ => break (items, full),
+                _ => {
+                    found.extend(items);
+                    break (found, full);
+                }
             }
         };
 

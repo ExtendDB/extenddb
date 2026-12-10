@@ -10,15 +10,13 @@
 //! commit point has passed: the members commit one at a time, so a member's
 //! row may still carry the marker after another member reads as committed. A
 //! read of such a row answers the image the ledger records for the member,
-//! which is what the commit, or recovery, writes. For an Update the two can
-//! differ while a single-item write that lands between PREPARE's read and
-//! its marker is accepted (#578): the ledger holds the image PREPARE
-//! computed, and the commit applies the actions to the row it reads. Under
-//! `PREPARING` or `CANCELLING`, and with no entry, it answers the committed
-//! image: no item for a row PREPARE planted
-//! ([`super::rows::planted_by_prepare`]), the stored item otherwise. A marker with no entry is a TTL claim, or a transaction
-//! that finished after the row was read; the row is read once more to tell
-//! the two apart.
+//! which is what the commit, or recovery, writes: PREPARE fences its marker
+//! on the version its read saw, so the image it computed is the one the
+//! commit applies. Under `PREPARING` or `CANCELLING`, and with no entry, it
+//! answers the committed image: no item for a row PREPARE planted
+//! ([`super::rows::planted_by_prepare`]), the stored item otherwise. A marker
+//! with no entry is a TTL claim, or a transaction that finished after the
+//! row was read; the row is read once more to tell the two apart.
 //!
 //! Only rows with a marker pay the ledger read, once per transaction in a
 //! read.
