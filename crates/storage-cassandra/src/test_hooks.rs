@@ -1175,6 +1175,20 @@ pub(crate) async fn before_ttl_release(account_id: &str) {
     let _ = account_id;
 }
 
+/// Take every free permit of the releases that `engine` runs for dropped
+/// requests (`HeldClaim` in `data/delete_item.rs`), as when that many are in
+/// flight. The permits return when the guard drops.
+#[cfg(feature = "test-hooks")]
+pub fn take_ttl_release_permits(
+    engine: &crate::engine::CassandraEngine,
+) -> tokio::sync::OwnedSemaphorePermit {
+    let permits = std::sync::Arc::clone(&engine.ttl_release_permits);
+    let free = u32::try_from(permits.available_permits()).expect("the permits fit in u32");
+    permits
+        .try_acquire_many_owned(free)
+        .expect("the permits are free")
+}
+
 /// Hold here if a test armed a pause for the tombstone removal of
 /// `backup_arn`.
 pub(crate) async fn before_tombstone_removal(backup_arn: &str) {

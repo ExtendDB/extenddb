@@ -305,11 +305,14 @@ macro_rules! cases {
 /// A put or update on a TTL table whose caller gives up between its batch and
 /// its release, as a client that closes the connection does, leaves the key
 /// writable: the dropped request releases its claim in a task of its own
-/// instead of holding the key until the claim expires.
+/// instead of holding the key until the claim expires. With every permit of
+/// those tasks taken, as when 1,024 are in flight, the request starts no
+/// task, and the key is still held 300 ms later.
 async fn a_write_dropped_before_its_release_leaves_the_key_writable(
     tag: &str,
     sort_key: bool,
     update: bool,
+    permits_taken: bool,
 ) {
     if crate::helpers::skip_without_cassandra() {
         return;
@@ -319,8 +322,9 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable(
     let engine = &isolated.engine;
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
-    let label = format!("sort key {sort_key}, update {update}");
+    let label = format!("sort key {sort_key}, update {update}, permits taken {permits_taken}");
     let item = item_at(&key, 0);
+    let permits = permits_taken.then(|| test_hooks::take_ttl_release_permits(engine));
     if update {
         // The update changes a stored item.
         engine
@@ -350,17 +354,30 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable(
         dropped,
         "{label}: the write answered before its caller gave up"
     );
-    claim_within(&isolated, &account, &key, 2_000, &label).await;
+    if permits.is_none() {
+        claim_within(&isolated, &account, &key, 2_000, &label).await;
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let stored = engine.get_item(key_info, &key).await.expect("get_item");
+    let claim = engine
+        .acquire_ttl_mutation_claim(key_info, &key, stored.as_ref())
+        .await;
+    assert!(
+        matches!(claim, Err(StorageError::TransactionConflict(_))),
+        "{label}: the key took a claim, so the dropped write released its claim without a permit"
+    );
 }
 
 mod a_write_dropped_before_its_release_leaves_the_key_writable {
     // (tag, the table has a sort key, an UpdateItem writes the item instead
-    // of a PutItem)
+    // of a PutItem, every release permit of the engine is taken)
     cases!(super::a_write_dropped_before_its_release_leaves_the_key_writable {
-        no_sort_key_put("uir7", false, false);
-        no_sort_key_update("uir9", false, true);
-        sort_key_put("uir8", true, false);
-        sort_key_update("uir10", true, true);
+        no_sort_key_put("uir7", false, false, false);
+        no_sort_key_update("uir9", false, true, false);
+        sort_key_put("uir8", true, false, false);
+        sort_key_update("uir10", true, true, false);
+        no_sort_key_put_every_permit_taken("uir12", false, false, true);
     });
 }
 

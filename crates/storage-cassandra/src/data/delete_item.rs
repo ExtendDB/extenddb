@@ -172,8 +172,9 @@ impl ClaimedRowTimes {
 /// The base-row claim of a claimed write, until the write releases it. A
 /// request that is dropped while the guard holds the claim, as when its
 /// client gives up, releases a claim it took itself in a task of its own, so
-/// the claim does not hold the key until it expires (#1632). A drop leaves a
-/// claim that the caller passed in to the caller.
+/// the claim does not hold the key until it expires (#1632). The task holds
+/// one of the engine's `ttl_release_permits` and waits at most 10 s for the
+/// release. A drop leaves a claim that the caller passed in to the caller.
 ///
 /// A delete makes the guard when its claim answers, and runs its batch in the
 /// task of [`Self::commit`]. A put or update runs its batch on the request, so
@@ -228,8 +229,8 @@ impl HeldClaim {
 
 impl Drop for HeldClaim {
     fn drop(&mut self) {
-        // Drop cannot await. With no runtime to run the release on, the claim
-        // expires.
+        // Drop cannot await. With no runtime to run the release on, or no
+        // free permit in `ttl_release_permits`, the claim expires.
         let (true, Some(claim), Ok(runtime)) = (
             self.taken_here,
             self.claim.take(),
@@ -237,12 +238,20 @@ impl Drop for HeldClaim {
         ) else {
             return;
         };
+        let Ok(permit) = self.engine.ttl_release_permits.clone().try_acquire_owned() else {
+            return;
+        };
         let (engine, key_info, key) =
             (self.engine.clone(), self.key_info.clone(), self.key.clone());
         runtime.spawn(async move {
-            engine
-                .release_ttl_mutation_claim(&key_info, &key, Some(claim))
-                .await;
+            // After 10 s the task stops waiting for the release and returns
+            // its permit.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                engine.release_ttl_mutation_claim(&key_info, &key, Some(claim)),
+            )
+            .await;
+            drop(permit);
         });
     }
 }
