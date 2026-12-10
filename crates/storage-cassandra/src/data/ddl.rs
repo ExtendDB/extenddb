@@ -432,37 +432,71 @@ pub(crate) async fn backfill_gsi(
     projection: &extenddb_core::types::Projection,
 ) -> Result<(), StorageError> {
     use crate::data::index::{insert_index_row_multi, item_has_index_keys, project_item_for_index};
+    use cdrs_tokio::error::Error as CdrsError;
+    use cdrs_tokio::frame::message_error::ErrorType;
     use cdrs_tokio::types::IntoRustByName as _;
 
     const PAGE_SIZE: i64 = 500;
-
-    let heartbeat_cql = format!(
-        "UPDATE {catalog_keyspace}.indexes SET backfill_heartbeat = toTimestamp(now()) \
-             WHERE table_id = ? AND index_name = ?"
-    );
 
     let base_table = data_table_name(table_id);
     let idx_table = index_table_name(index_id);
     let idx_sks = all_sort_key_info(index_key_schema, attr_defs);
     let base_sks = all_sort_key_info(base_key_schema, base_attr_defs);
+    let base_sk_type = base_sks.first().map(|(_, sk_type)| *sk_type);
 
     // Token-based full-table scan matching the pattern used by scan_impl.
     // First page: no lower bound. Subsequent pages: token(pk) > last_token.
-    // A row PREPARE planted is not indexed; its commit writes the index rows.
-    let planted = super::rows::PLANTED_COLUMNS;
-    let first_page_query = format!(
-        "SELECT pk, item_data, version, {planted} FROM {account_keyspace}.{base_table} \
-             LIMIT {PAGE_SIZE} ALLOW FILTERING"
+    // A page that ends inside a partition is followed by the rest of that
+    // partition, after the last row's sort key, before the cursor moves on:
+    // rows that hold no item count toward the page, and a partition can
+    // hold more rows than a page. A row PREPARE planted is not indexed; its
+    // commit writes the index rows.
+    let select = format!(
+        "SELECT pk, item_data, version, {}{} FROM {account_keyspace}.{base_table}",
+        super::rows::PLANTED_COLUMNS,
+        base_sk_type
+            .map(|sk_type| format!(", {}", sk_column(sk_type)))
+            .unwrap_or_default()
     );
-    let next_page_query = format!(
-        "SELECT pk, item_data, version, {planted} FROM {account_keyspace}.{base_table} \
-             WHERE token(pk) > ? LIMIT {PAGE_SIZE} ALLOW FILTERING"
-    );
+    let first_page_query = format!("{select} LIMIT {PAGE_SIZE} ALLOW FILTERING");
+    let next_page_query = format!("{select} WHERE token(pk) > ? LIMIT {PAGE_SIZE} ALLOW FILTERING");
+    let partition_page_query = base_sk_type.map(|sk_type| {
+        let col = sk_column(sk_type);
+        format!("{select} WHERE pk = ? AND {col} > ? LIMIT {PAGE_SIZE}")
+    });
 
     let mut last_token: Option<i64> = None;
+    // The partition key and the sort key to read on after, inside a partition.
+    let mut in_partition: Option<(String, cdrs_tokio::types::value::Value)> = None;
 
     loop {
-        let rows = if let Some(tok) = last_token {
+        let rows = if let (Some((pk, after)), Some(query)) = (&in_partition, &partition_page_query)
+        {
+            let values = vec![pk.as_str().into(), after.clone()];
+            match super::rows::rows_of(session, query, values, "backfill_gsi").await {
+                Ok(rows) => rows,
+                // Cassandra refuses a read that passes more deleted rows than
+                // its `tombstone_failure_threshold` (#1642). The backfill then
+                // takes the read as the end of the partition, and the items
+                // in the rest of it are not indexed. Under protocol V4 the
+                // error carries no reason code. Cassandra 4.1 names each
+                // replica's reason in the message
+                // (`READ_TOO_MANY_TOMBSTONES from <replica>`).
+                Err((context, CdrsError::Server { body, .. }))
+                    if matches!(body.ty, ErrorType::ReadFailure(_))
+                        && body.message.contains("READ_TOO_MANY_TOMBSTONES") =>
+                {
+                    tracing::warn!(
+                        "{context}: index {index_name} of table {account_keyspace}.{base_table}: \
+                         Cassandra refused the read of the rest of a partition ({}); the items \
+                         in the rest of it are not indexed",
+                        body.message
+                    );
+                    Vec::new()
+                }
+                Err((context, error)) => return Err(super::rows::read_failed(context, &error)),
+            }
+        } else if let Some(tok) = last_token {
             crate::cassandra_util::query_rows::<StorageError>(
                 session,
                 &next_page_query,
@@ -480,7 +514,7 @@ pub(crate) async fn backfill_gsi(
             .await?
         };
 
-        if rows.is_empty() {
+        if rows.is_empty() && in_partition.is_none() {
             break;
         }
 
@@ -491,9 +525,13 @@ pub(crate) async fn backfill_gsi(
             if super::rows::planted_by_prepare(row)? {
                 continue;
             }
-            let item_json: String =
-                crate::cassandra_util::get_column(row, "item_data", "backfill_gsi")?;
-            let item = super::json_to_item(item_json)?;
+            // A row without `item_data` holds no item: the static-only row of
+            // an emptied partition, the row a TTL claim on an absent key
+            // writes, or the row a prepare leaves on an item deleted after
+            // its transaction read it.
+            let Some(item) = super::rows::row_item(row, "backfill_gsi")? else {
+                continue;
+            };
 
             if !item_has_index_keys(&item, index_key_schema) {
                 continue;
@@ -539,59 +577,85 @@ pub(crate) async fn backfill_gsi(
 
         // Update heartbeat after each page so a recovery worker can
         // distinguish a live (slow) backfill from a crashed one.
-        if let Err(e) = crate::cassandra_util::execute::<StorageError>(
-            session,
-            &heartbeat_cql,
-            cdrs_tokio::query_values!(table_id, index_name),
-            "backfill_gsi_heartbeat",
-        )
-        .await
-        {
-            tracing::warn!("backfill_gsi: failed to update heartbeat for {index_name}: {e}");
-        }
+        write_backfill_heartbeat(session, catalog_keyspace, table_id, index_name).await;
 
-        // Advance the token cursor using the last pk in this page.
-        // If we got fewer rows than PAGE_SIZE we've reached the end.
+        // Advance the cursor. A full page whose last row has a sort key goes
+        // on inside that row's partition. Otherwise the token cursor moves
+        // past the last row's partition, or the scan ends after a short page.
         #[allow(clippy::cast_possible_truncation)]
-        if (rows.len() as i64) < PAGE_SIZE {
-            break;
+        let full = rows.len() as i64 >= PAGE_SIZE;
+        if full
+            && let (Some(sk_type), Some(last_row)) = (base_sk_type, rows.last())
+            && let Some(after) = super::rows::row_sort_key(last_row, sk_type)?
+        {
+            let pk: String = crate::cassandra_util::get_column(last_row, "pk", "backfill_gsi")?;
+            in_partition = Some((pk, after));
+            continue;
         }
+        let pk = match in_partition.take() {
+            Some((pk, _)) => pk,
+            None if !full => break,
+            None => match rows.last() {
+                Some(last_row) => {
+                    crate::cassandra_util::get_column(last_row, "pk", "backfill_gsi")?
+                }
+                None => break,
+            },
+        };
 
-        // Get the token of the last pk to use as the next page cursor. The
+        // Get the token of the partition to use as the next page cursor. The
         // partitioner is evaluated on the key text, as `scan_key_in_segment_impl`
         // does: a read of the partition (`SELECT token(pk) ... WHERE pk = ?`)
         // scans every row of it, deleted rows included, and fails past
         // `tombstone_failure_threshold` (issue #1496). `token(?)` reads the one
         // row of `system.local` and no row of the data table, so it also gives
         // the token of a partition deleted after the backfill read the page.
-        if let Some(last_row) = rows.last() {
-            let pk: String = crate::cassandra_util::get_column(last_row, "pk", "backfill_gsi")?;
-            crate::test_hooks::before_backfill_token(table_id).await;
-            let tok_rows = crate::cassandra_util::system_read::<StorageError>(
-                session,
-                "SELECT token(?) AS tok FROM system.local",
-                cdrs_tokio::query_values!(pk.as_str()),
-                "backfill_gsi_token",
-            )
-            .await?;
-            if let Some(tok_row) = tok_rows.first() {
-                let tok: i64 =
-                    crate::cassandra_util::get_column(tok_row, "tok", "backfill_gsi_token")?;
-                // Guard against token collisions: if the token hasn't
-                // advanced, there are no more distinct partitions to scan.
-                if Some(tok) == last_token {
-                    break;
-                }
-                last_token = Some(tok);
-            } else {
+        crate::test_hooks::before_backfill_token(table_id).await;
+        let tok_rows = crate::cassandra_util::system_read::<StorageError>(
+            session,
+            "SELECT token(?) AS tok FROM system.local",
+            cdrs_tokio::query_values!(pk.as_str()),
+            "backfill_gsi_token",
+        )
+        .await?;
+        if let Some(tok_row) = tok_rows.first() {
+            let tok: i64 = crate::cassandra_util::get_column(tok_row, "tok", "backfill_gsi_token")?;
+            // Guard against token collisions: if the token hasn't
+            // advanced, there are no more distinct partitions to scan.
+            if Some(tok) == last_token {
                 break;
             }
+            last_token = Some(tok);
         } else {
             break;
         }
     }
 
     Ok(())
+}
+
+/// Write the backfill heartbeat of the index `index_name` of `table_id`. A
+/// recovery scan skips a CREATING index whose heartbeat is younger than its
+/// stale threshold. A failure is logged.
+pub(crate) async fn write_backfill_heartbeat(
+    session: &std::sync::Arc<crate::engine::CassandraSession>,
+    catalog_keyspace: &str,
+    table_id: &str,
+    index_name: &str,
+) {
+    if let Err(e) = crate::cassandra_util::execute::<StorageError>(
+        session,
+        &format!(
+            "UPDATE {catalog_keyspace}.indexes SET backfill_heartbeat = toTimestamp(now()) \
+             WHERE table_id = ? AND index_name = ?"
+        ),
+        cdrs_tokio::query_values!(table_id, index_name),
+        "backfill_gsi_heartbeat",
+    )
+    .await
+    {
+        tracing::warn!("backfill_gsi: failed to update heartbeat for {index_name}: {e}");
+    }
 }
 
 #[cfg(test)]

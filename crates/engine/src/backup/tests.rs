@@ -7309,16 +7309,17 @@ async fn list_backups_filters_on_backup_type() {
     let page = list(&fake, json!({})).await.unwrap();
     assert_eq!(arns(&page), vec![user.backup_arn.clone()]);
 
-    let msg = validation_message(
-        list(&fake, json!({ "BackupType": "user" }))
-            .await
-            .unwrap_err(),
-    );
-    assert_eq!(
-        msg,
-        "1 validation error detected: Value 'user' at 'backupType' failed to satisfy \
-         constraint: Member must satisfy enum value set: [USER, SYSTEM, AWS_BACKUP, ALL]"
-    );
+    // A value in the wrong case is refused too, and the message echoes it.
+    for bad in ["BAD", "user"] {
+        let msg = validation_message(list(&fake, json!({ "BackupType": bad })).await.unwrap_err());
+        assert_eq!(
+            msg,
+            format!(
+                "1 validation error detected: Value '{bad}' at 'backupType' failed to satisfy \
+                 constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
+        );
+    }
     assert!(matches!(
         list(&fake, json!({ "BackupType": 1 })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)

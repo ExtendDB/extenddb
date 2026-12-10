@@ -1879,18 +1879,21 @@ impl CassandraEngine {
                     next_version,
                 )
                 .await?;
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    Some(item),
-                );
+                let (stream_stmt, stream_unstored) = self
+                    .transact_stream_statement(
+                        key_info,
+                        stream.as_ref(),
+                        old_image.as_ref(),
+                        Some(item),
+                    )
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
                     Some(item),
                     &indexes,
                     stream_stmt,
+                    stream_unstored,
                     next_version,
                     sys_delay,
                 )
@@ -1940,18 +1943,21 @@ impl CassandraEngine {
                     next_version,
                 )
                 .await?;
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    Some(&final_item),
-                );
+                let (stream_stmt, stream_unstored) = self
+                    .transact_stream_statement(
+                        key_info,
+                        stream.as_ref(),
+                        old_image.as_ref(),
+                        Some(&final_item),
+                    )
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
                     Some(&final_item),
                     &indexes,
                     stream_stmt,
+                    stream_unstored,
                     next_version,
                     sys_delay,
                 )
@@ -2079,18 +2085,16 @@ impl CassandraEngine {
                 // builder then returns no statement and there are no index rows
                 // to remove, so a transacted delete of a missing item writes
                 // nothing more, as the single-item delete does.
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    None,
-                );
+                let (stream_stmt, stream_unstored) = self
+                    .transact_stream_statement(key_info, stream.as_ref(), old_image.as_ref(), None)
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
                     None,
                     &indexes,
                     stream_stmt,
+                    stream_unstored,
                     delete_stamp,
                     sys_delay,
                 )
@@ -2260,7 +2264,7 @@ impl CassandraEngine {
         stream: Option<&StreamCapture>,
         old_item: Option<&Item>,
         new_item: Option<&Item>,
-    ) -> Option<String> {
+    ) -> Option<(String, crate::stream_util::UnstoredSequence)> {
         let capture = stream?;
         crate::stream_util::stream_record_statement(
             &self.account_keyspace(&key_info.account_id),
@@ -2307,7 +2311,8 @@ impl CassandraEngine {
     /// `index_old_item` is the image the index sync removes rows for and
     /// `new_item` the image it writes rows for; a delete passes `None` as
     /// `new_item`, so the batch removes the old image's rows. The stream
-    /// record's own images are already baked into `stream_stmt`.
+    /// record's own images are already baked into `stream_stmt`, and
+    /// `stream_unstored` holds its number until the batches return.
     ///
     /// The index statements carry `stamp`, the version the commit stored (for
     /// a delete, the stamp above the deleted row's version), so its rows
@@ -2328,6 +2333,7 @@ impl CassandraEngine {
         new_item: Option<&Item>,
         indexes: &[super::index::IndexMeta],
         stream_stmt: Option<String>,
+        stream_unstored: Option<crate::stream_util::UnstoredSequence>,
         stamp: i64,
         sys_delay: &tokio::sync::OnceCell<u64>,
     ) -> Result<(), StorageError> {
@@ -2374,11 +2380,14 @@ impl CassandraEngine {
         let index_batch = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        for batch in secondary_effect_batches(index_batch, stream_stmt) {
-            self.session.run_batch(batch).await.map_err(|e| {
-                StorageError::Internal(format!("commit_secondary_effects batch: {e}"))
-            })?;
-        }
+        crate::stream_util::run_record_batches(
+            &self.session,
+            secondary_effect_batches(index_batch, stream_stmt),
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|e| StorageError::Internal(format!("commit_secondary_effects batch: {e}")))?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();
@@ -2729,6 +2738,7 @@ impl CassandraEngine {
             old.as_ref(),
             new.as_ref(),
             &indexes,
+            None,
             None,
             stamp,
             &sys_delay,

@@ -42,7 +42,7 @@ mod condition_values;
 mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
-use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+use unreadable::{has_null_name, readable_for_shape_check, unreadable, unreadable_value_checks};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -93,8 +93,8 @@ const SELECT: &[&str] = &[
 /// is not a number, a set with a duplicate member and an invalid `Select`).
 ///
 /// A request whose `ExpressionAttributeValues` holds a value the service
-/// cannot read as one type takes another order; see
-/// `unreadable_value_checks`.
+/// cannot read as one type, or whose `ExpressionAttributeNames` holds a null
+/// name, takes another order; see `unreadable_value_checks`.
 ///
 /// The checks read the raw body, so a field that does not deserialize (an
 /// invalid `Select`, for one) does not stop the ones before it. When a check
@@ -296,10 +296,8 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values);
+    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        return unreadable_value_checks(body, values.unwrap_or(&Map::new()));
     }
 
     if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
