@@ -144,8 +144,31 @@ impl AuthProvider for BuiltinAuthProvider {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(DynamoDbError::missing_authentication_token)?;
 
-        // Parse Authorization header
-        let parsed = sigv4::parse::parse_authorization(auth_header)?;
+        // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
+        // DynamoDB reads the parts by position on these operations when the
+        // body is a valid request for the operation, and by key otherwise and
+        // on the other operations. The body is not checked here, so these
+        // operations read the parts by position whatever the body holds (see
+        // docs/differences-from-dynamodb.md).
+        let by_position = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+            .is_some_and(|operation| {
+                matches!(
+                    operation,
+                    "PutItem"
+                        | "GetItem"
+                        | "DeleteItem"
+                        | "UpdateItem"
+                        | "Query"
+                        | "Scan"
+                        | "BatchGetItem"
+                        | "TransactGetItems"
+                        | "TransactWriteItems"
+                )
+            });
+        let parsed = sigv4::parse::parse_authorization(auth_header, by_position)?;
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key

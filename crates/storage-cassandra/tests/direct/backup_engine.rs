@@ -10401,19 +10401,6 @@ async fn base_rows(engine: &CassandraEngine, account_id: &str, table_id: &str) -
         .expect("c")
 }
 
-/// Microseconds since the epoch on this host's clock, the domain of the
-/// restore's write timestamps.
-#[cfg(feature = "test-hooks")]
-fn micros_now() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_micros(),
-    )
-    .expect("fits")
-}
-
 /// The batch fence (the module doc of `restore_engine`): a writer paused
 /// between a batch's claim check and the batch's writes, taken over, whose
 /// successor re-applies the batch, flips the target ACTIVE and deletes two
@@ -10485,7 +10472,6 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     // timestamps, finishes, and two items are deleted through the ACTIVE
     // table.
     tokio::time::sleep(Duration::from_millis(1_300)).await;
-    let successor_from = micros_now();
     let successor = engine
         .claim_restore_dead(&key, Duration::from_secs(1), Some("successor:/s"))
         .await
@@ -10542,6 +10528,7 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     // The stalled writer lands its batch now. Its progress write then finds
     // the record no longer its own (the lost claim); its writes carry the
     // timestamp read before its check, so they change nothing.
+    let successor_versions = live_versions_by_sk(&engine, &account_id, &key.table_id).await;
     pause.release();
     let out = stalled.await.expect("the owner's task");
     assert!(
@@ -10574,13 +10561,10 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     }
     let versions = live_versions_by_sk(&engine, &account_id, &key.table_id).await;
     assert_eq!(versions.keys().collect::<Vec<_>>(), ["1", "3"]);
-    for (sk, version) in &versions {
-        assert!(
-            *version >= successor_from,
-            "item {sk} carries the successor's version ({version}), not the stalled writer's \
-             (before {successor_from})"
-        );
-    }
+    assert_eq!(
+        versions, successor_versions,
+        "items 1 and 3 carry the successor's versions, not the stalled writer's"
+    );
     // The surviving LSI row (item 3's) carries its base row's version.
     assert_eq!(
         stamps_by_attr(&engine, &account_id, &key.table_id, "sk", Some("lix")).await,
@@ -10621,6 +10605,190 @@ async fn live_versions_by_sk(
             Some((sk.clone(), version))
         })
         .collect()
+}
+
+/// #1529: a restore loses none of the writes made through the ACTIVE target
+/// afterwards, whichever of this host's clock and the coordinator's leads.
+/// Each row is the target, this host's clock lead over the node's that the
+/// test hook sets (a trail when negative), and whether TTL is on for the
+/// writes. With TTL off the UpdateItem and DeleteItem calls are lightweight
+/// transactions, which the coordinator stamps from its own clock; with TTL
+/// on they are TTL-claimed writes, which write the base row at a reading of
+/// this host's clock (`update_item`, `delete_item`). A stamp of this host's
+/// reading alone fails the first row, and a stamp of the coordinator's
+/// reading alone fails the second.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_writes_after_a_restore_are_kept_whichever_clock_leads() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
+    for (target, lead_seconds, ttl) in [("Ahead", 60, false), ("Behind", -60, true)] {
+        restore_then_write(&engine, &account.account_id, target, lead_seconds, ttl).await;
+    }
+}
+
+/// One row of the test above: restores 12 composite items into `target`
+/// with the clock lead set, turns TTL on when `ttl` is set, then makes two
+/// UpdateItem and two DeleteItem calls through the ACTIVE target and checks
+/// each item, the GSI Query for the new key and the row counts of the base
+/// table and both indexes.
+#[cfg(feature = "test-hooks")]
+async fn restore_then_write(
+    engine: &CassandraEngine,
+    account_id: &str,
+    target: &str,
+    lead_seconds: i64,
+    ttl: bool,
+) {
+    use extenddb_core::expression::UpdateAction;
+    use extenddb_storage::MetadataEngine as _;
+    extenddb_storage_cassandra::test_hooks::set_restore_clock_lead(
+        account_id,
+        chrono::Duration::seconds(lead_seconds),
+    );
+    let store = unique_store();
+    let row = available_index_backup(engine, account_id, "Music", target, &store).await;
+    let (desc, claim) = engine
+        .claim_restore(
+            account_id,
+            composite_target_input(target),
+            &manifest_registration(&row, Some("owner:/s")),
+        )
+        .await
+        .expect("register");
+    let key = RestoreTargetKey {
+        account_id: account_id.to_owned(),
+        table_name: desc.table_name.clone(),
+        table_id: desc.table_id.clone(),
+    };
+    let file = BulkLoadFile {
+        file_index: 0,
+        start_at: 0,
+        reapplying: false,
+    };
+    let items = futures::stream::iter((0..12).map(composite_item).map(Ok)).boxed();
+    assert_eq!(
+        engine
+            .bulk_load(&key, &*claim, file, items)
+            .await
+            .expect("load"),
+        12
+    );
+    assert_eq!(
+        engine
+            .finish_restore(&key, &*claim, 12, 1_024)
+            .await
+            .expect("finish"),
+        Finished::Active
+    );
+    let key_info = engine
+        .table_key_info(account_id, target)
+        .await
+        .expect("the ACTIVE target's key info");
+    make_gsis_synchronous(engine, &key.table_id, &["gix"]).await;
+    if ttl {
+        // TTL needs every GSI synchronous (above).
+        engine
+            .update_ttl(account_id, target, "expires_at", true)
+            .await
+            .expect("turn TTL on");
+    }
+
+    // Every item written carries the LSI's key `l`. `Some(g)` is an
+    // UpdateItem that sets the GSI's key (item 0 moves its GSI row, item 3
+    // gains one), `None` a DeleteItem (item 6 has a GSI and an LSI row, item 9
+    // an LSI row).
+    let writes = [(0, Some("gNEW")), (3, Some("gNEW")), (6, None), (9, None)];
+    let key_of = |i: usize| -> Item {
+        composite_item(i)
+            .into_iter()
+            .filter(|(k, _)| k == "id" || k == "sk")
+            .collect()
+    };
+    let set_g = [UpdateAction::Set {
+        path: vec![PathElement::Attribute("g".to_owned())],
+        value: Expr::Placeholder(":g".to_owned()),
+    }];
+    let mut maps = ExpressionMaps::default();
+    maps.values
+        .insert(":g".to_owned(), AttributeValue::S("gNEW".to_owned()));
+    for (i, g) in writes {
+        if g.is_some() {
+            engine
+                .update_item(
+                    &key_info,
+                    &key_of(i),
+                    &set_g,
+                    false,
+                    false,
+                    None,
+                    &maps,
+                    None,
+                )
+                .await
+                .expect("update through the ACTIVE table");
+        } else {
+            engine
+                .delete_item(
+                    &key_info,
+                    &key_of(i),
+                    false,
+                    None,
+                    &ExpressionMaps::default(),
+                    None,
+                )
+                .await
+                .expect("delete through the ACTIVE table");
+        }
+    }
+
+    for (i, g) in writes {
+        let expected = g.map(|g| {
+            let mut image = composite_item(i);
+            image.insert("g".to_owned(), AttributeValue::S(g.to_owned()));
+            image
+        });
+        assert_eq!(
+            engine.get_item(&key_info, &key_of(i)).await.expect("get"),
+            expected,
+            "{target}: item {i} carries the write made after the restore"
+        );
+    }
+    let mut under_new_key: Vec<String> = query_index(
+        engine,
+        &key_info,
+        "gix",
+        "g",
+        AttributeValue::S("gNEW".to_owned()),
+    )
+    .await
+    .iter()
+    .map(|image| match image.get("sk") {
+        Some(AttributeValue::N(sk)) => sk.clone(),
+        other => panic!("a gix row without its sk: {other:?}"),
+    })
+    .collect();
+    under_new_key.sort();
+    assert_eq!(under_new_key, ["0", "3"], "{target}");
+    assert_eq!(
+        base_rows(engine, account_id, &key.table_id).await,
+        10,
+        "{target}"
+    );
+    // Items 0, 2, 3, 4, 8 and 10 carry `g`; items 0 and 3 carry `l`.
+    assert_eq!(
+        index_rows(engine, account_id, &key.table_id, "gix").await,
+        6,
+        "{target}"
+    );
+    assert_eq!(
+        index_rows(engine, account_id, &key.table_id, "lix").await,
+        2,
+        "{target}"
+    );
 }
 
 /// A first batch whose writes landed and whose progress was never recorded

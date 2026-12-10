@@ -16,6 +16,8 @@
 
 #[path = "common/mod.rs"]
 mod helpers;
+#[path = "migrations/index_table.rs"]
+mod index_table;
 #[path = "migrations/lock.rs"]
 mod lock;
 mod migrations_support;
