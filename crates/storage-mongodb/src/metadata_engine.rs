@@ -565,10 +565,11 @@ impl MetadataEngine for MongoEngine {
             let coll_name = data_collection_name(table_id);
             let data_coll = self.data_db.collection::<Document>(&coll_name);
 
+            // The driver error's kind, without the raw server reply.
             let item_count = data_coll
                 .count_documents(doc! {})
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .map_err(|e| StorageError::Internal(e.kind.to_string()))?
                 as i64;
 
             // Approximate size via collStats
@@ -578,17 +579,17 @@ impl MetadataEngine for MongoEngine {
                 .await;
 
             let table_size = match stats_result {
-                Ok(stats) => stats.get_i64("size").unwrap_or(0),
+                Ok(stats) => crate::size_worker::collstats_size(&stats),
                 Err(_) => 0,
             };
 
             tables_coll
                 .update_one(
-                    doc! { "_id": { "account_id": &account_id, "table_name": &table_name }, "table_status": "ACTIVE" },
+                    doc! { "_id": { "account_id": &account_id, "table_name": &table_name }, "table_id": table_id, "table_status": "ACTIVE" },
                     doc! { "$set": { "item_count": item_count, "table_size_bytes": table_size } },
                 )
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+                .map_err(|e| StorageError::Internal(e.kind.to_string()))?;
 
             Ok(())
         })
