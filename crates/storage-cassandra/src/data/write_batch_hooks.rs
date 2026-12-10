@@ -168,6 +168,36 @@ pub fn pause_delete_after_hold(keyspace: &str) -> Arc<SplitPause> {
     pause
 }
 
+/// Make the next batch of a write in `keyspace` that runs through
+/// `run_units` land `milliseconds` later on a task of its own, as a batch
+/// still in flight when its request is dropped. Fires once.
+#[cfg(feature = "test-hooks")]
+pub fn land_next_batch_after(keyspace: &str, milliseconds: u64) {
+    set(
+        keyspace,
+        "in_flight_ms",
+        i64::try_from(milliseconds).unwrap_or(i64::MAX),
+    );
+}
+
+/// The delay a test armed for the next batch in `keyspace`, disarming it.
+pub(crate) fn in_flight(keyspace: &str) -> Option<std::time::Duration> {
+    #[cfg(feature = "test-hooks")]
+    {
+        let taken = SETTINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(keyspace.to_owned(), "in_flight_ms"));
+        if let Some(milliseconds) = taken {
+            return Some(std::time::Duration::from_millis(
+                u64::try_from(milliseconds).unwrap_or(0),
+            ));
+        }
+    }
+    let _ = keyspace;
+    None
+}
+
 /// Remove whatever is armed for `keyspace`, for a test whose write did not
 /// reach the batch it armed.
 #[cfg(feature = "test-hooks")]

@@ -1799,16 +1799,18 @@ async fn lsi_index_table(
 }
 
 #[tokio::test]
-async fn test_a_delete_stamps_its_tombstones_one_above_the_deleted_version() {
+async fn test_a_delete_stamps_its_tombstones_at_the_deleted_version_and_a_transaction_one_above() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     // A create of the same key that commits after a delete stamps its index
     // rows with a clock reading taken before its own LWT, and that reading can
-    // precede the delete's. The delete's tombstones therefore carry the
-    // deleted row's version + 1 rather than the clock, so an index row
-    // written at version + 2 after the delete survives it. A tombstone taken
-    // from the clock after the fence shadows that row.
+    // precede the delete's. The tombstones therefore carry the deleted row's
+    // version, not the clock: a DeleteItem stamps them at the version read,
+    // and a transactional Delete one above it. A row stamped at a tombstone's
+    // stamp is shadowed (a tombstone wins a tie) and one stamped above it
+    // survives, so the two index rows written below pin each stamp. A
+    // tombstone taken from the clock after the fence shadows both.
     use extenddb_core::types::ReturnValuesOnConditionCheckFailure;
     use extenddb_storage::TransactWriteOp;
 
@@ -1863,26 +1865,31 @@ async fn test_a_delete_stamps_its_tombstones_one_above_the_deleted_version() {
             "{id}: the delete left the index row"
         );
 
-        // The index row a create stamped just above the deleted version writes.
+        // Index rows a create writes at the tombstones' stamp, then just above.
+        let tombstone = if transactional { version + 1 } else { version };
         let cql = format!(
             "INSERT INTO {keyspace}.{idx_table} (pk, sk_n, base_pk, base_sk_n, item_data) \
              VALUES (?, ?, ?, ?, ?) USING TIMESTAMP ?"
         );
-        extenddb_storage_cassandra::cassandra_util::execute::<
-            extenddb_storage::error::StorageError,
-        >(
-            &engine.session_arc(),
-            &cql,
-            cdrs_tokio::query_values!(id, 10_i64, id, 1_i64, "{}", version + 2),
-            "insert stamped index row",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            stamps(&engine, &table, "LsiPriority", id, 1, 10).await.1,
-            Some(version + 2),
-            "{id}: the delete's tombstone shadows an index row stamped version + 2"
-        );
+        for (stamp, kept) in [(tombstone, None), (tombstone + 1, Some(tombstone + 1))] {
+            extenddb_storage_cassandra::cassandra_util::execute::<
+                extenddb_storage::error::StorageError,
+            >(
+                &engine.session_arc(),
+                &cql,
+                cdrs_tokio::query_values!(id, 10_i64, id, 1_i64, "{}", stamp),
+                "insert stamped index row",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                stamps(&engine, &table, "LsiPriority", id, 1, 10).await.1,
+                kept,
+                "{id}: an index row stamped {} against tombstones at the version {}",
+                stamp - version,
+                tombstone - version
+            );
+        }
     }
 }
 

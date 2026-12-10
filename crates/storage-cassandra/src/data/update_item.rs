@@ -235,7 +235,6 @@ impl CassandraEngine {
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
             });
 
-            let held = self.hold_ttl_claim(key_info, key, ttl_claim);
             // --- WRITE (with OCC or TTL-claim guard) ---
             let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
                 Ok(false)
@@ -264,8 +263,12 @@ impl CassandraEngine {
             };
             // The batches leave the claim in place (`occ_write`), so the
             // request releases it through Paxos before it answers, whether the
-            // write landed or not; the guard, taken before the batches, also
-            // releases it when the request is dropped while they run.
+            // write landed or not. The guard is taken only once the batches
+            // answered: a request dropped with a batch in flight keeps its
+            // claim until it expires, since a release that reached Cassandra
+            // before that batch would let the next writer start from the
+            // image the batch replaces.
+            let held = self.hold_ttl_claim(key_info, key, ttl_claim);
             held.release().await;
             let applied = write_result?;
 

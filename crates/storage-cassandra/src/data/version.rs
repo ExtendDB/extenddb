@@ -114,6 +114,13 @@ pub const CLOCK_VERSION_FLOOR: i64 = 1_000_000_000_000_000;
 /// The write timestamp of the index tombstones that a delete of a row whose
 /// version was read as `previous` writes. The delete takes it before its fence.
 ///
+/// A DeleteItem of a row this scheme wrote stamps its tombstones at `previous`
+/// itself (`delete_effects::run_unclaimed_delete`), which removes the same
+/// rows, since a tombstone wins a tie, and stays below a writer that took the
+/// row after a hold expired and stored `previous + 1`. The transactional
+/// Delete and its recovery, and every delete of a row with a null or counter
+/// version, take this stamp.
+///
 /// Every index row of a row this scheme wrote carries a stamp no greater than
 /// `previous`, so `previous + 1` removes all of them whenever the delete runs.
 /// A create of the same key that commits after the delete stamps its index

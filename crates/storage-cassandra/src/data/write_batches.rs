@@ -253,6 +253,20 @@ impl CassandraEngine {
                     "{context}: batch {index} stopped by a test hook"
                 )));
             }
+            if let Some(delay) = fault::in_flight(keyspace) {
+                // A test models a batch in flight whose request is dropped:
+                // the batch lands `delay` later on a task of its own.
+                let session = self.session_arc();
+                let landed = tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    session.run_batch(batch).await.map(drop)
+                });
+                landed
+                    .await
+                    .map_err(|error| StorageError::Internal(error.to_string()))?
+                    .map_err(|error| StorageError::Internal(format!("{context}: {error}")))?;
+                continue;
+            }
             self.session
                 .run_batch(batch)
                 .await
@@ -263,18 +277,18 @@ impl CassandraEngine {
 }
 
 impl CassandraEngine {
-    /// Run each of `steps` that holds a statement as one logged batch,
-    /// whatever its size, in order, stopping at the first that fails. A test
-    /// hook can stop or pause the run before any of them (numbered from 0).
+    /// Run each of `steps` that holds a statement as one logged batch at its
+    /// timestamp, whatever its size, in order, stopping at the first that
+    /// fails. A test hook can stop or pause the run before any of them
+    /// (numbered from 0).
     pub(super) async fn run_sequence(
         &self,
         keyspace: &str,
-        steps: Vec<Units>,
-        timestamp: Option<i64>,
+        steps: Vec<(Units, Option<i64>)>,
         context: &str,
     ) -> Result<(), StorageError> {
-        let steps = steps.into_iter().filter(|units| !units.is_empty());
-        for (index, units) in steps.enumerate() {
+        let steps = steps.into_iter().filter(|(units, _)| !units.is_empty());
+        for (index, (units, timestamp)) in steps.enumerate() {
             if fault::stops_at(keyspace, index).await {
                 return Err(StorageError::Internal(format!(
                     "{context}: batch {index} stopped by a test hook"

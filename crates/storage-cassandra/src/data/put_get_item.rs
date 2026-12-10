@@ -338,9 +338,6 @@ impl CassandraEngine {
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
             });
 
-            // Taken before the batches: a request dropped while they run
-            // releases the claim through the guard's detached release.
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let write_result = self
                 .occ_write(
                     &data_keyspace,
@@ -363,6 +360,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
+            // Taken once the batches answered, as in `update_item_impl`.
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             held.release().await;
             let applied = write_result?;
 
@@ -450,9 +449,6 @@ impl CassandraEngine {
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
             });
 
-            // Taken before the batches: a request dropped while they run
-            // releases the claim through the guard's detached release.
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             let write_result = self
                 .occ_write(
                     &data_keyspace,
@@ -475,6 +471,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
+            // Taken once the batches answered, as in `update_item_impl`.
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
             held.release().await;
             let applied = write_result?;
 

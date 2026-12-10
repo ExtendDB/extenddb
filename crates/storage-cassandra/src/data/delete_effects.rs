@@ -44,7 +44,7 @@ impl CassandraEngine {
         index_stamp: Option<i64>,
         queue_stamp: i64,
         ttl: Option<(&str, uuid::Uuid)>,
-        size_only: bool,
+        read: QueueRead,
     ) -> Result<(Units, usize), StorageError> {
         let mut units = Units::default();
         let mut enqueued = 0;
@@ -60,31 +60,48 @@ impl CassandraEngine {
                 index_stamp,
             )?;
             let mut queue = crate::cassandra_util::batch();
-            enqueued = if size_only {
-                super::index::size_async_indexes(
-                    &mut queue,
-                    keyspace,
-                    key_info,
-                    indexes,
-                    old_item,
-                    None,
-                    sys_delay,
-                    queue_stamp,
-                )
-                .await?
-            } else {
-                super::index::enqueue_async_indexes(
-                    &self.session,
-                    &mut queue,
-                    keyspace,
-                    key_info,
-                    indexes,
-                    old_item,
-                    None,
-                    sys_delay,
-                    queue_stamp,
-                )
-                .await?
+            enqueued = match read {
+                QueueRead::Size => {
+                    super::index::size_async_indexes(
+                        &mut queue,
+                        keyspace,
+                        key_info,
+                        indexes,
+                        old_item,
+                        None,
+                        sys_delay,
+                        queue_stamp,
+                    )
+                    .await?
+                }
+                QueueRead::AfterItemWrite => {
+                    super::index::enqueue_async_indexes(
+                        &self.session,
+                        &mut queue,
+                        keyspace,
+                        key_info,
+                        indexes,
+                        old_item,
+                        None,
+                        sys_delay,
+                        queue_stamp,
+                    )
+                    .await?
+                }
+                QueueRead::AfterHold => {
+                    super::index::enqueue_async_indexes_held(
+                        &self.session,
+                        &mut queue,
+                        keyspace,
+                        key_info,
+                        indexes,
+                        old_item,
+                        None,
+                        sys_delay,
+                        queue_stamp,
+                    )
+                    .await?
+                }
             };
             units.push_each(queue)?;
         }
@@ -144,7 +161,15 @@ impl CassandraEngine {
         F: std::future::Future<Output = Result<bool, StorageError>>,
     {
         let keyspace = delete.keyspace;
-        let stamp = super::version::delete_stamp(delete.version)?;
+        // The tombstones and queue rows carry the version read on a row this
+        // scheme wrote: every index row of that image carries at most that
+        // version and a tombstone wins a tie, and a writer that took the row
+        // in the meantime stores a later version, so it never ties with them
+        // (`version::delete_stamp` for a null or counter version).
+        let stamp = match delete.version {
+            Some(read) if read >= super::version::CLOCK_VERSION_FLOOR => read,
+            _ => super::version::delete_stamp(delete.version)?,
+        };
         let mut record = Units::default();
         if let Some(cql) =
             self.delete_record(keyspace, delete.key_info, delete.old_item, delete.stream)
@@ -163,12 +188,14 @@ impl CassandraEngine {
         };
         // Sized without the GSI queue's read, which comes after the delete's
         // first write on either path (`index::enqueue_async_indexes`).
-        let (sized, _) = self.effects_of(&effects, false, true).await?;
+        let (sized, _) = self.effects_of(&effects, false, QueueRead::Size).await?;
         if sized.bytes() + record.bytes() <= BATCH_BUDGET_BYTES {
             if !fence.await? {
                 return Ok(None);
             }
-            let (mut units, enqueued) = self.effects_of(&effects, false, false).await?;
+            let (mut units, enqueued) = self
+                .effects_of(&effects, false, QueueRead::AfterItemWrite)
+                .await?;
             units.append(record);
             self.run_units(keyspace, units, None, "delete secondary effects")
                 .await?;
@@ -181,9 +208,11 @@ impl CassandraEngine {
         }
         let held = async {
             super::write_batches::fault::after_hold(keyspace).await;
-            let stamp = self.held_at(row, hold).await?;
-            let (units, enqueued) = self.effects_of(&effects, true, false).await?;
-            self.run_held_delete(row, units, record, stamp).await?;
+            let stamps = self.held_at(row, hold).await?;
+            let (units, enqueued) = self
+                .effects_of(&effects, true, QueueRead::AfterHold)
+                .await?;
+            self.run_held_delete(row, units, record, stamps).await?;
             Ok::<_, StorageError>(enqueued)
         }
         .await;
@@ -198,14 +227,12 @@ impl CassandraEngine {
     }
 
     /// The effects `effects` describes, from the old item's keys alone when
-    /// `keys_only` ([`keys_of`]), and without the GSI queue's read when
-    /// `size_only` (rows of the same size, to size the batches before any
-    /// write).
+    /// `keys_only` ([`keys_of`]), with the GSI queue read as `read` says.
     async fn effects_of(
         &self,
         effects: &DeleteEffects<'_>,
         keys_only: bool,
-        size_only: bool,
+        read: QueueRead,
     ) -> Result<(Units, usize), StorageError> {
         let keys = match effects.old_item {
             Some(item) if keys_only => Some(keys_of(item, effects)),
@@ -220,7 +247,7 @@ impl CassandraEngine {
             effects.index_stamp,
             effects.queue_stamp,
             effects.ttl,
-            size_only,
+            read,
         )
         .await
     }
@@ -262,33 +289,45 @@ impl CassandraEngine {
         if let Some(record) = record {
             after.push(record, QueryValues::SimpleValues(vec![]));
         }
-        let (units, enqueued) = self.effects_of(effects, false, false).await?;
-        if base.bytes() + units.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
+        let (sized, _) = self.effects_of(effects, false, QueueRead::Size).await?;
+        if base.bytes() + sized.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
+            let (units, enqueued) = self
+                .effects_of(effects, false, QueueRead::AfterHold)
+                .await?;
             base.append(units);
             base.append(after);
             self.run_units(row.keyspace, base, Some(timestamp), "Batch execution")
                 .await?;
             return Ok(enqueued);
         }
-        let stamp = match claim {
+        let stamps = match claim {
             Some(claim) => self.held_at(row, claim).await?,
-            None => timestamp,
+            None => HeldStamps {
+                image: timestamp,
+                row: timestamp,
+            },
         };
-        let (units, enqueued) = self.effects_of(effects, true, false).await?;
-        self.run_held_delete(row, units, after, stamp).await?;
+        let (units, enqueued) = self.effects_of(effects, true, QueueRead::AfterHold).await?;
+        self.run_held_delete(row, units, after, stamps).await?;
         Ok(enqueued)
     }
 
-    /// The write time of `owner`'s hold on `row`, read at `SERIAL`: the
-    /// timestamp of the lightweight transaction that took it. Answers
-    /// TransactionConflict when another owner holds the row.
-    async fn held_at(&self, row: &ClaimedRow<'_>, owner: uuid::Uuid) -> Result<i64, StorageError> {
+    /// The stamps of a delete that holds `row` for `owner`, read at `SERIAL`
+    /// with the hold: the hold's write time (the timestamp of the lightweight
+    /// transaction that took it) and the write times of the item's image and
+    /// version. Answers TransactionConflict when another owner holds the row.
+    async fn held_at(
+        &self,
+        row: &ClaimedRow<'_>,
+        owner: uuid::Uuid,
+    ) -> Result<HeldStamps, StorageError> {
         use cdrs_tokio::types::IntoRustByName as _;
         let found = super::select_by_pk_at(
             &self.session,
             row.keyspace,
             row.table,
-            "prepared_txn_id, WRITETIME(prepared_txn_id) AS held_at",
+            "prepared_txn_id, WRITETIME(prepared_txn_id) AS held_at, \
+             WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at",
             row.pk_text,
             row.sk.map(|(sk, _)| sk),
             row.sk.map(|(_, sk_col)| sk_col),
@@ -298,7 +337,12 @@ impl CassandraEngine {
         let held = found.and_then(|found| {
             let current: Option<uuid::Uuid> = found.get_by_name("prepared_txn_id").ok().flatten();
             let at: Option<i64> = found.get_by_name("held_at").ok().flatten();
-            at.filter(|_| current == Some(owner))
+            let item_at: Option<i64> = found.get_by_name("item_at").ok().flatten();
+            let version_at: Option<i64> = found.get_by_name("version_at").ok().flatten();
+            at.filter(|_| current == Some(owner)).map(|at| HeldStamps {
+                image: at.max(item_at.unwrap_or(at)).max(version_at.unwrap_or(at)),
+                row: at,
+            })
         });
         held.ok_or_else(|| {
             StorageError::TransactionConflict(
@@ -307,33 +351,32 @@ impl CassandraEngine {
         })
     }
 
-    /// The writes of a delete that holds `row`, in order, each at `stamp`,
-    /// the write time of the hold: one batch with `effects` and the delete of
-    /// the item's image and version (the row then holds no item, which every
-    /// read answers as absent, and keeps its owner); `record`; and the row's
-    /// delete, which also deletes the owner. Statements that carry their own
-    /// timestamp (the index tombstones of a delete without TTL) keep it.
+    /// The writes of a delete that holds `row`, in order: one batch with
+    /// `effects` and the delete of the item's image and version (the row then
+    /// holds no item, which every read answers as absent, and keeps its
+    /// owner), and the `record`, both at `stamps.image`; then the row's delete
+    /// at `stamps.row`, which also deletes the owner. Statements that carry
+    /// their own timestamp (the index tombstones of a delete without TTL) keep
+    /// it.
     ///
     /// The first batch is one logged batch whatever its size, so the item and
     /// its index rows go together. Its statements carry keys only, and
     /// Cassandra refuses it only when those keys pass its threshold, which
     /// leaves the item as it was.
     ///
-    /// `stamp` comes from the lightweight transaction that took the hold, so
-    /// it is above the cells of every earlier Paxos write of the row and below
-    /// the ballot of every later one. A batch stamped with a clock read
-    /// elsewhere could sit below the item's cells (a host clock behind the
-    /// nodes'), leaving the item stored, or above a later write's cells (a
-    /// coordinator clock ahead, or a hold that expired during a stall),
-    /// deleting that write. The row's delete at `stamp` also removes the
-    /// row marker that a transaction's insert leaves, whether or not the hold
-    /// still stands.
+    /// `stamps.row` is the hold's write time, a Paxos ballot above every
+    /// earlier Paxos write of the row and below every later one, so the row's
+    /// delete removes a transaction's row marker and the claim and never hides
+    /// a later claim. `stamps.image` is that time or the write time of the
+    /// item's cells when later: a claimed write stores its cells at its host's
+    /// pinned clock, which can run ahead of the nodes', and a delete stamped
+    /// below them would answer 200 and leave the item.
     async fn run_held_delete(
         &self,
         row: &ClaimedRow<'_>,
         mut effects: Units,
         record: Units,
-        stamp: i64,
+        stamps: HeldStamps,
     ) -> Result<(), StorageError> {
         let (cql, values) = row.delete_image();
         effects.push(cql, values);
@@ -342,13 +385,28 @@ impl CassandraEngine {
         last.push(cql, values);
         self.run_sequence(
             row.keyspace,
-            vec![effects, record, last],
-            Some(stamp),
+            vec![
+                (effects, Some(stamps.image)),
+                (record, Some(stamps.image)),
+                (last, Some(stamps.row)),
+            ],
             "delete",
         )
         .await
     }
 }
+
+/// The write timestamps of a held delete's steps ([`CassandraEngine::held_at`]).
+#[derive(Clone, Copy)]
+pub(super) struct HeldStamps {
+    /// The first batch's and the record's: the later of the hold's write time
+    /// and the item's cells'.
+    pub(super) image: i64,
+    /// The row's delete: the hold's write time.
+    pub(super) row: i64,
+}
+
+pub(super) use super::index::QueueRead;
 
 /// The inputs of a delete's index tombstones, GSI queue rows and TTL queue
 /// delete ([`CassandraEngine::delete_effect_units`]).

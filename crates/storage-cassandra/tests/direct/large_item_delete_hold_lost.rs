@@ -124,13 +124,20 @@ where
 /// The hold expires before the delete's first batch, and an UpdateItem lands
 /// in the meantime. The resumed delete leaves the updated item stored with
 /// both index rows.
-async fn an_update_after_the_hold_expired_before_the_first_batch(name: &str, ttl: bool) {
+async fn an_update_after_the_hold_expired_before_the_first_batch(
+    name: &str,
+    ttl: bool,
+    version_ahead: bool,
+) {
     let shape = indexed(ttl);
     let engine = setup_engine().await;
     let (key_info, _guard) = create(&engine, name, shape).await;
     set_hold_seconds(&keyspace(&key_info), 2);
     let item = item(ttl, "1");
     put(&engine, &key_info, shape, &item).await;
+    if version_ahead {
+        crate::large_item_fence_race::set_version_ahead(&engine, &key_info).await;
+    }
     let (actions, maps) = set_n_two();
     let updated = expire_before(&engine, &key_info, shape, &item, 0, async {
         engine
@@ -164,7 +171,22 @@ async fn test_an_update_after_a_hold_expired_before_the_first_batch_is_kept() {
     }
     within_deadline(
         "test_an_update_after_a_hold_expired_before_the_first_batch_is_kept",
-        an_update_after_the_hold_expired_before_the_first_batch("LargeExpireFirst", false),
+        an_update_after_the_hold_expired_before_the_first_batch("LargeExpireFirst", false, false),
+    )
+    .await;
+}
+
+/// The same with the stored version an hour ahead of the clock, so the update
+/// stores the version read plus one. The delete's tombstones, at the version
+/// read, sit below the update's index rows, which stay.
+#[tokio::test]
+async fn test_an_update_after_a_hold_expired_with_the_version_ahead_keeps_its_index_rows() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_an_update_after_a_hold_expired_with_the_version_ahead_keeps_its_index_rows",
+        an_update_after_the_hold_expired_before_the_first_batch("LargeExpireAhead", false, true),
     )
     .await;
 }
@@ -401,64 +423,73 @@ async fn test_a_delete_whose_hold_passed_to_another_owner_writes_nothing() {
     .await;
 }
 
-/// A delete past the budget whose GSI queue read fails after it took its hold
-/// answers Internal, the class of an error after a write, and leaves the item
-/// stored with its LSI row: the hold is its first write, the read comes after
-/// it, and the delete releases the hold, so a later write of the key lands.
+/// A delete past the budget whose GSI queue read fails after its first write,
+/// its hold (or, with TTL, its claim). The delete reaches the read only after
+/// the hold, which a pause there shows, and answers with the read's own
+/// retryable class, since the item has not changed: it is still stored with
+/// its LSI row, the delete released the hold, and a later write lands.
+async fn a_queue_read_that_fails_after_the_hold(name: &str, ttl: bool) {
+    let shape = Shape {
+        gsi_queued: true,
+        ..indexed(ttl)
+    };
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, name, shape).await;
+    let item = item(ttl, "1");
+    put(&engine, &key_info, shape, &item).await;
+    let keyspace = engine.account_keyspace(&key_info.account_id);
+    extenddb_storage_cassandra::test_hooks::fail_reads_after_write(&keyspace, 1);
+    let pause = (!ttl).then(|| pause_delete_after_hold(&keyspace));
+    let deleted = engine.delete_item(
+        &key_info,
+        &key_of(&item),
+        false,
+        None,
+        &ExpressionMaps::default(),
+        stream_capture(shape).as_ref(),
+    );
+    let released = async {
+        if let Some(pause) = &pause {
+            reached(pause).await;
+            pause.release();
+        }
+    };
+    let (deleted, ()) = tokio::join!(deleted, released);
+    extenddb_storage_cassandra::test_hooks::fail_reads_after_write(&keyspace, 0);
+    assert!(
+        matches!(
+            deleted,
+            Err(extenddb_storage::error::StorageError::Transient(_))
+        ),
+        "the delete answers the read's retryable class: {deleted:?}"
+    );
+    assert!(
+        engine
+            .get_item(&key_info, &key_of(&item))
+            .await
+            .unwrap()
+            .as_ref()
+            == Some(&item),
+        "the item is still stored"
+    );
+    assert_eq!(
+        query_index(&engine, &key_info, "lsi1", "pk", "p1")
+            .await
+            .len(),
+        1,
+        "its lsi1 row"
+    );
+    put(&engine, &key_info, shape, &item).await;
+}
+
 #[tokio::test]
-async fn test_a_large_delete_whose_queue_read_fails_after_its_hold_answers_internal() {
+async fn test_a_large_delete_whose_queue_read_fails_after_its_hold_can_be_retried() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     within_deadline(
-        "test_a_large_delete_whose_queue_read_fails_after_its_hold_answers_internal",
-        async {
-            let shape = Shape {
-                gsi_queued: true,
-                ..indexed(false)
-            };
-            let engine = setup_engine().await;
-            let (key_info, _guard) = create(&engine, "LargeQueueReadFails", shape).await;
-            let item = item(false, "1");
-            put(&engine, &key_info, shape, &item).await;
-            let keyspace = engine.account_keyspace(&key_info.account_id);
-            extenddb_storage_cassandra::test_hooks::fail_reads_after_write(&keyspace, 1);
-            let deleted = engine
-                .delete_item(
-                    &key_info,
-                    &key_of(&item),
-                    false,
-                    None,
-                    &ExpressionMaps::default(),
-                    stream_capture(shape).as_ref(),
-                )
-                .await;
-            extenddb_storage_cassandra::test_hooks::fail_reads_after_write(&keyspace, 0);
-            assert!(
-                matches!(
-                    deleted,
-                    Err(extenddb_storage::error::StorageError::Internal(_))
-                ),
-                "the delete answers Internal: {deleted:?}"
-            );
-            assert!(
-                engine
-                    .get_item(&key_info, &key_of(&item))
-                    .await
-                    .unwrap()
-                    .as_ref()
-                    == Some(&item),
-                "the item is still stored"
-            );
-            assert_eq!(
-                query_index(&engine, &key_info, "lsi1", "pk", "p1")
-                    .await
-                    .len(),
-                1,
-                "its lsi1 row"
-            );
-            put(&engine, &key_info, shape, &item).await;
-        },
+        "test_a_large_delete_whose_queue_read_fails_after_its_hold_can_be_retried",
+        a_queue_read_that_fails_after_the_hold("LargeQueueReadFails", false),
     )
     .await;
 }

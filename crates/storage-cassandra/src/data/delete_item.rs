@@ -62,7 +62,7 @@ pub(crate) async fn ttl_claim_backoff(attempt: u32) {
     sleep_below(ttl_claim_window_ms(attempt)).await;
 }
 
-/// The claim of a put or update, from before its batches run until its
+/// The claim of a put or update, from the moment its batches answer until its
 /// release answers ([`CassandraEngine::hold_ttl_claim`]).
 pub(crate) struct HeldTtlClaim<'a> {
     engine: &'a CassandraEngine,
@@ -1108,7 +1108,7 @@ impl CassandraEngine {
                 None,
                 delete_timestamp_ms * 1_000,
                 None,
-                false,
+                super::index::QueueRead::AfterItemWrite,
             )
             .await?;
 
