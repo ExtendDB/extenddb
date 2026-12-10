@@ -220,7 +220,7 @@ async fn a_body_without_a_required_member_answers_validation_before_a_missing_ta
 #[tokio::test]
 async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     let dir = TempDir::new().unwrap();
-    let ctx = context(&dir).await;
+    let ctx = catalog_context(&dir).await;
     for (member, value) in [
         ("TopK", "BAD"),
         ("TopK", "total"),
@@ -249,30 +249,40 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     );
     assert!(!crate::search_vectors_lacks_required_member(&complete));
 
-    // The enum refusal still answers ahead of another wrong-typed member, as
-    // it does on main, whether or not a required member is also missing.
-    for (member, wrong) in [("TopK", json!("x")), ("TableName", json!(5))] {
-        // ReturnConsumedCapacity goes first, so the answer holds whether the
-        // build reads members as written (serde_json/preserve_order) or sorted.
-        let mut typed = serde_json::Map::new();
-        typed.insert("ReturnConsumedCapacity".into(), json!("BAD"));
-        for (k, v) in request("missing", 4, us(), None).as_object().unwrap() {
-            typed.insert(k.clone(), v.clone());
-        }
-        typed.insert(member.into(), wrong.clone());
-        let typed = serde_json::Value::Object(typed);
-        let mut lacking = typed.clone();
-        lacking.as_object_mut().unwrap().remove("IndexName");
-        for body in [typed, lacking] {
+    // Another fault in the body answers ahead of the enum refusal, as the
+    // service does (measured in the review of #1842): a wrong-typed member,
+    // written before or after `ReturnConsumedCapacity`, and a `TopK` of 0.
+    for (member, wrong, text) in [
+        ("TopK", json!("x"), "invalid type: string \"x\", expected i32"),
+        ("TableName", json!(5), "invalid type: integer `5`, expected a string"),
+    ] {
+        for first in [true, false] {
+            let mut typed = request("missing", 4, us(), None);
+            typed[member] = wrong.clone();
+            let mut members = serde_json::Map::new();
+            if first {
+                members.insert("ReturnConsumedCapacity".into(), json!("BAD"));
+            }
+            members.extend(typed.as_object().unwrap().clone());
+            members.insert("ReturnConsumedCapacity".into(), json!("BAD"));
+            let body = Value::Object(members);
             let refused = answer(&ctx, body.clone()).await;
             assert!(
-                matches!(&refused, DynamoDbError::ValidationException(m)
-                    if m.starts_with("1 validation error detected: Value 'BAD' at 'returnConsumedCapacity'")),
-                "{member} {wrong}: {refused:?}"
+                matches!(&refused, DynamoDbError::SerializationException(m) if m.contains(text)),
+                "{member} {wrong} first={first}: {refused:?}"
             );
             assert!(!crate::search_vectors_lacks_required_member(&body));
         }
     }
+    let mut zero = request("missing", 4, us(), None);
+    zero["TopK"] = json!(0);
+    zero["ReturnConsumedCapacity"] = json!("BAD");
+    let refused = answer(&ctx, zero).await;
+    assert!(
+        matches!(&refused, DynamoDbError::ValidationException(m)
+            if m.contains("Value at 'TopK'") && !m.contains("returnConsumedCapacity")),
+        "{refused:?}"
+    );
 
     let mut wrong_type = request("missing", 4, us(), None);
     wrong_type.as_object_mut().unwrap().remove("TopK");
@@ -282,5 +292,5 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
         matches!(refused, DynamoDbError::SerializationException(_)),
         "{refused:?}"
     );
-    assert!(!crate::search_vectors_lacks_required_member(&wrong_type));
+    assert!(crate::search_vectors_lacks_required_member(&wrong_type));
 }

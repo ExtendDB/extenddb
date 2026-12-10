@@ -10,7 +10,9 @@ ExtendDB/extenddb#1568, issue #1461). The service ends the message with
 up to that suffix. The requests name a table that does not exist, so no table
 is needed.
 
-The module skips when the target backend does not support SearchVectors.
+A row skips when the target backend answers that it does not support
+SearchVectors. The missing member answers before that check, so every row
+that expects a missing member runs on every backend.
 """
 
 from __future__ import annotations
@@ -82,10 +84,10 @@ class TestTableAndIndexNameGate:
         names_missing(resp, "IndexName")
 
     def test_a_bad_index_name_with_no_table_name(self):
-        names_missing(search(body(IndexName="x", TableName=None)), "TableName")
+        names_missing(search(body(IndexName="bad index!", TableName=None)), "TableName")
 
     def test_a_bad_index_name_with_no_topk(self):
-        names_missing(search(body(IndexName="x", TopK=None)), "TopK")
+        names_missing(search(body(IndexName="bad index!", TopK=None)), "TopK")
 
     def test_a_malformed_table_arn_with_no_topk(self):
         arn = "arn:aws:dynamodb:us-east-1:123456789012:table"
@@ -122,22 +124,33 @@ class TestReturnConsumedCapacity:
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("SerializationException"), resp.text
 
-    def test_control_a_bad_value_with_a_wrong_typed_top_k_is_an_enum_error(self):
-        # The enum refusal answers ahead of a wrong-typed member, as before.
-        # ReturnConsumedCapacity is written first so the answer does not
-        # depend on the key order the build reads.
-        resp = search(rcc_first(body(TopK="x", ReturnConsumedCapacity="BAD")))
+    @pytest.mark.parametrize("first", [True, False])
+    def test_control_a_bad_value_with_a_wrong_typed_top_k_answers_the_type(self, first):
+        # The service answers the wrong-typed member, written first or last
+        # (measured in the review of #1842).
+        request = body(TopK="x", ReturnConsumedCapacity="BAD")
+        resp = search(rcc_first(request) if first else request)
         assert resp.status_code == 400, resp.text
-        assert resp.json()["__type"].endswith("ValidationException"), resp.text
-        assert "Value 'BAD' at 'returnConsumedCapacity'" in message(resp), resp.text
+        assert resp.json()["__type"].endswith("SerializationException"), resp.text
+        assert 'invalid type: string "x", expected i32' in message(resp), resp.text
 
-    def test_control_a_bad_value_with_a_missing_and_a_wrong_typed_member(self):
-        resp = search(
-            rcc_first(body(TopK=None, TableName=5, ReturnConsumedCapacity="BAD"))
-        )
+    def test_control_a_bad_value_with_a_wrong_typed_table_name_answers_the_type(self):
+        resp = search(body(TableName=5, ReturnConsumedCapacity="BAD"))
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("SerializationException"), resp.text
+        assert "invalid type: integer `5`, expected a string" in message(resp), resp.text
+
+    def test_control_a_bad_value_with_a_top_k_of_zero_answers_the_constraint(self):
+        resp = search(body(TopK=0, ReturnConsumedCapacity="BAD"))
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("ValidationException"), resp.text
-        assert "Value 'BAD' at 'returnConsumedCapacity'" in message(resp), resp.text
+        assert "Value at 'TopK'" in message(resp), resp.text
+        assert "returnConsumedCapacity" not in message(resp), resp.text
+
+    def test_a_bad_table_name_and_a_bad_value_with_no_topk(self):
+        # All three faults at once: the missing member answers first.
+        resp = search(body(TableName="bad name!", TopK=None, ReturnConsumedCapacity="BAD"))
+        names_missing(resp, "TopK")
 
 
 class TestPrincipalWithNoPolicy:

@@ -46,33 +46,17 @@ pub(super) struct SearchVectorsInput {
     pub(super) expression_attribute_names: Option<HashMap<String, String>>,
     #[serde(rename = "ExpressionAttributeValues")]
     pub(super) expression_attribute_values: Option<HashMap<String, AttributeValue>>,
-    #[serde(rename = "ReturnConsumedCapacity", default)]
-    pub(super) return_consumed_capacity: ReturnConsumedCapacity,
+    #[serde(rename = "ReturnConsumedCapacity")]
+    pub(super) return_consumed_capacity: Option<String>,
 }
 
-/// Read the body. A `ReturnConsumedCapacity` outside its set fails the read
-/// first, because serde reads that member before the four required ones, so
-/// the answer stays as it was for a body that has every member. The service
-/// names a missing member ahead of that refusal (measured on 2026-12-08 by
-/// the review of #1568). So when the enum refusal fails the read, the body is
-/// read again without the member, and a missing member found there is the
-/// answer. A body that fails in another way there keeps the enum refusal.
+/// Read the body. serde reads the members in key order (as written with
+/// `serde_json/preserve_order`), so the first wrong-typed or missing member
+/// answers. `ReturnConsumedCapacity` is read as text and checked last, in
+/// [`check`], so every other fault in the body answers ahead of a value
+/// outside its set, as the service answers (measured in the review of #1842).
 fn read(body: &Value) -> Result<SearchVectorsInput, serde_json::Error> {
-    let error = match SearchVectorsInput::deserialize(body) {
-        Ok(input) => return Ok(input),
-        Err(error) => error,
-    };
-    if !error.to_string().contains("at 'returnConsumedCapacity'") {
-        return Err(error);
-    }
-    let mut rest = body.clone();
-    if let Some(members) = rest.as_object_mut() {
-        members.remove("ReturnConsumedCapacity");
-    }
-    match SearchVectorsInput::deserialize(&rest) {
-        Err(missing) if is_missing_member(&missing.to_string()) => Err(missing),
-        _ => Err(error),
-    }
+    SearchVectorsInput::deserialize(body)
 }
 
 /// A `SearchVectors` request whose checks that need no table passed.
@@ -80,6 +64,7 @@ pub(super) struct Checked {
     pub(super) input: SearchVectorsInput,
     pub(super) query_vector: Vec<f32>,
     pub(super) parsed: condition::Parsed,
+    pub(super) return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 /// Check a `SearchVectors` request as far as the checks need no table.
@@ -148,19 +133,30 @@ pub(super) async fn check(
     )
     .await?;
 
+    // Last, so that any other fault in the body answers first.
+    let return_consumed_capacity = match input.return_consumed_capacity.as_deref() {
+        None => ReturnConsumedCapacity::default(),
+        Some(value) => {
+            ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
+                .map_err(read_error)?
+        }
+    };
+
     Ok(Checked {
         input,
         query_vector,
         parsed,
+        return_consumed_capacity,
     })
 }
 
-/// Whether the body lacks a required member and fails the read for no other
-/// reason that comes first. The server calls this ahead of the table name
-/// gate, because the service names the missing member before it refuses the
-/// table or index name.
+/// Whether the body lacks a required member. The server calls this ahead of
+/// the table name gate, because the service names the missing member before
+/// it refuses the table or index name. It looks at the keys only, so it does
+/// not read the body.
 pub(super) fn lacks_required_member(body: &Value) -> bool {
-    read(body).is_err_and(|e| is_missing_member(&e.to_string()))
+    body.as_object()
+        .is_some_and(|members| REQUIRED.iter().any(|member| !members.contains_key(*member)))
 }
 
 fn is_missing_member(msg: &str) -> bool {
