@@ -19,12 +19,16 @@ use extenddb_core::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, DescribeTableInput, Item,
     KeySchemaElement, KeyType, ScalarAttributeType, TableDescription, TableStatus,
 };
+use extenddb_storage::error::StorageError;
 use extenddb_storage::hooks::{ServerRuntimeHooks, ServingRegistrar};
 use extenddb_storage::migrations::MigrationId;
-use extenddb_storage::{CancellationToken, TableEngine, WorkerContext};
+use extenddb_storage::{CancellationToken, MetadataEngine, TableEngine, WorkerContext};
 use futures::FutureExt;
 
-use super::{SIZE_REFRESH_INTERVAL, TEST_INTERVAL_MS, collstats_size, refresh_table_sizes_every};
+use super::{
+    FAIL_COLLSTATS, SIZE_REFRESH_INTERVAL, TEST_INTERVAL_MS, collstats_size,
+    refresh_table_sizes_every,
+};
 use crate::backup_engine::BackupLiveness;
 use crate::data::{data_collection_name, item_to_document};
 use crate::migrations::{MongoTarget, Timing, migrate_through_for_tests, register_and_check};
@@ -257,6 +261,78 @@ async fn live_spawn_workers_starts_the_size_worker() {
         }
         ServingRegistrar::release(&*registration).await;
         assert_refreshed(&described);
+    })
+    .catch_unwind()
+    .await;
+    drop_after(&engine, outcome).await;
+}
+
+async fn describe(engine: &MongoEngine) -> TableDescription {
+    engine
+        .describe_table(
+            ACCOUNT,
+            DescribeTableInput {
+                table_name: TABLE.to_owned(),
+            },
+        )
+        .await
+        .expect("describe")
+}
+
+/// A refresh whose `collStats` call fails returns the error and writes
+/// nothing, so the table keeps the figures of its last refresh until the next
+/// one succeeds. It used to write `TableSizeBytes` 0 and return Ok.
+#[tokio::test]
+async fn live_failed_collstats_keeps_the_stored_figures() {
+    let Some(uri) = uri() else { return };
+    let engine = Arc::new(scratch_engine(&uri).await);
+    let outcome = AssertUnwindSafe(async {
+        seed(&engine).await;
+        MetadataEngine::refresh_table_size(&*engine, ACCOUNT, TABLE)
+            .await
+            .expect("first refresh");
+        let before = describe(&engine).await;
+        assert_refreshed(&before);
+
+        let data = engine
+            .data_db
+            .collection::<Document>(&data_collection_name(&before.table_id));
+        for _ in 0..10 {
+            data.delete_one(doc! {}).await.expect("delete an item");
+        }
+        FAIL_COLLSTATS
+            .lock()
+            .expect("FAIL_COLLSTATS")
+            .push(data_collection_name(&before.table_id));
+        let failed = MetadataEngine::refresh_table_size(&*engine, ACCOUNT, TABLE).await;
+        let after = describe(&engine).await;
+        assert_eq!(
+            after.item_count, ITEMS as i64,
+            "ItemCount after the failed refresh"
+        );
+        assert_eq!(
+            after.table_size_bytes, before.table_size_bytes,
+            "TableSizeBytes after the failed refresh"
+        );
+        match failed {
+            Err(StorageError::Internal(message)) => assert!(
+                message.contains("Error code 50 (MaxTimeMSExpired)"),
+                "{message}"
+            ),
+            other => panic!("the failed refresh returned {other:?}"),
+        }
+
+        MetadataEngine::refresh_table_size(&*engine, ACCOUNT, TABLE)
+            .await
+            .expect("refresh after the failure");
+        let recovered = describe(&engine).await;
+        assert_eq!(recovered.item_count, ITEMS as i64 - 10);
+        assert!(
+            recovered.table_size_bytes > 0 && recovered.table_size_bytes < before.table_size_bytes,
+            "TableSizeBytes {} after 10 deletes, {} before",
+            recovered.table_size_bytes,
+            before.table_size_bytes
+        );
     })
     .catch_unwind()
     .await;

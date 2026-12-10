@@ -72,6 +72,31 @@ pub(crate) fn collstats_size(stats: &Document) -> i64 {
     }
 }
 
+/// Data collections whose next `collStats` call the crate's tests fail.
+#[cfg(test)]
+static FAIL_COLLSTATS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The `collStats` result the refresh reads: a command error in place of the
+/// server's reply when a test listed the collection in [`FAIL_COLLSTATS`].
+#[cfg(test)]
+pub(crate) fn collstats_result_for_tests(
+    coll_name: &str,
+    result: mongodb::error::Result<Document>,
+) -> mongodb::error::Result<Document> {
+    let mut failing = FAIL_COLLSTATS.lock().expect("FAIL_COLLSTATS");
+    let Some(at) = failing.iter().position(|c| c == coll_name) else {
+        return result;
+    };
+    failing.remove(at);
+    let error: mongodb::error::CommandError = bson::from_document(bson::doc! {
+        "code": 50,
+        "codeName": "MaxTimeMSExpired",
+        "errmsg": "operation exceeded time limit",
+    })
+    .expect("a CommandError document");
+    Err(mongodb::error::ErrorKind::Command(error).into())
+}
+
 #[cfg(test)]
 #[path = "size_worker_tests.rs"]
 mod tests;
