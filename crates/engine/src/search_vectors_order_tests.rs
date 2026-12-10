@@ -400,6 +400,9 @@ async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
             "Invalid ProjectionExpression",
         ),
     ];
+    // Every row is checked before the test fails, so a change that moves
+    // one check lists each body it moves.
+    let mut wrong = Vec::new();
     for (label, changes, other) in rows {
         for value in ["BAD", "total"] {
             for first in [true, false] {
@@ -419,13 +422,13 @@ async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
                 members.extend(other_fault.as_object().unwrap().clone());
                 members.insert("ReturnConsumedCapacity".into(), json!(value));
                 let refused = answer(&ctx, Value::Object(members)).await;
-                assert!(
-                    enum_error(&refused),
-                    "{label} {value} first={first}: {refused:?}"
-                );
+                if !enum_error(&refused) {
+                    wrong.push(format!("{label} {value} first={first}: {refused:?}"));
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
     // Faults that answer before the enum error: the index name length, a
     // search vector of `[]` and a `TopK` of -1.
