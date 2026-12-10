@@ -226,3 +226,61 @@ async fn a_send_after_the_holder_rolled_back_runs() {
     assert!(after.is_ok(), "after the rollback: {after:?}");
     drop_schema(pool, &schema).await;
 }
+
+/// Eight sends of one request at once, 100 times: in each round one send
+/// takes the token and the others answer TransactionInProgress. None
+/// answers IdempotentMismatch, which a send reads only from a holder with
+/// another fingerprint.
+#[tokio::test]
+async fn concurrent_sends_of_one_request_never_answer_mismatch() {
+    let Some((pool, schema)) = scratch("eight").await else {
+        return;
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(9)
+        .after_connect({
+            let set_path = format!("SET search_path TO {schema}");
+            move |conn, _| {
+                let set_path = set_path.clone();
+                Box::pin(async move {
+                    sqlx::query(sqlx::AssertSqlSafe(set_path))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            }
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .expect("connect");
+    for round in 0..100 {
+        let token = format!("tok-{schema}-{round}");
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let sends: Vec<_> = (0..8)
+            .map(|_| {
+                let (pool, token, start) = (pool.clone(), token.clone(), start.clone());
+                tokio::spawn(async move {
+                    let mut tx = pool.begin().await.expect("begin");
+                    start.wait().await;
+                    let answer =
+                        check_idempotency_token_in_tx(&mut tx, "111111111111", &token, "fp").await;
+                    // Hold the token a moment, as a send does while it writes.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tx.rollback().await.expect("rollback");
+                    answer
+                })
+            })
+            .collect();
+        let mut taken = 0;
+        for send in sends {
+            match send.await.expect("join") {
+                Ok(()) => taken += 1,
+                Err(StorageError::TransactionInProgress) => {}
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
+        assert!(taken >= 1, "round {round}: no send took the token");
+    }
+    let base = pool;
+    drop_schema(base, &schema).await;
+}
