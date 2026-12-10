@@ -546,6 +546,6 @@ pub(crate) mod pitr;
 pub use pitr::check_restore_table_name;
 pub use pitr::refuse_before_authorization as refuse_point_in_time_recovery;
 pub(crate) use pitr::{
-    handle_describe_continuous_backups, handle_restore_table_to_point_in_time,
-    handle_update_continuous_backups,
+    check_table_name_length, handle_describe_continuous_backups,
+    handle_restore_table_to_point_in_time, handle_update_continuous_backups,
 };

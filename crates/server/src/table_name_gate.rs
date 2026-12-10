@@ -22,7 +22,9 @@
 //!   pattern: ...`. When the name is also shorter than 3 or longer than 255
 //!   characters the message lists both clauses, the length first, joined by
 //!   `; ` under `2 validation errors detected:` (measured at `tableName`;
-//!   derived for the other locations). Locations: `tableName` for `TableName`,
+//!   at `tableCreationParameters.tableName` the service gave the two clauses
+//!   in either order, measured 2026-12-08; derived for the other locations).
+//!   Locations: `tableName` for `TableName`,
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
 //!   `tableCreationParameters.tableName`, `exclusiveStartTableName`,

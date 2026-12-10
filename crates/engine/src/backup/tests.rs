@@ -6000,20 +6000,22 @@ async fn one_hundred_projected_attributes_are_accepted() {
     assert_eq!(fake.restores().len(), 1);
 }
 
-/// A PROVISIONED table whose GSI has no throughput (CreateTable accepts one)
-/// or 0/0 (what UpdateTable to PROVISIONED leaves on an on-demand table's
-/// GSIs) restores with no override, the GSI taking the target table's
+/// A PROVISIONED table whose GSI has no throughput (one created before
+/// CreateTable refused that shape) or 0/0 (what UpdateTable to PROVISIONED
+/// leaves on an on-demand table's GSIs) restores with no override, the GSI
+/// taking the target table's
 /// throughput. With `BillingModeOverride` `PROVISIONED` and no GSI list it is
 /// refused like any backup with a GSI (the override, not the recorded
 /// throughput, decides); the list route restores it.
 #[tokio::test]
 async fn a_table_create_table_accepted_restores() {
-    // The CreateTable half: the shape is accepted there.
+    // CreateTable now refuses the shape, as the service does; a catalog
+    // can still hold such a table from an earlier release.
     let mut created = source(Some(definition("PROVISIONED")))
         .restore_input("Music", &RestoreTableOverrides::default());
     created.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput = None;
     extenddb_core::validation::validate_create_table(&created, &LimitsConfig::default())
-        .expect("CreateTable accepts a PROVISIONED GSI without throughput");
+        .expect_err("CreateTable refuses a PROVISIONED GSI without throughput");
 
     let provisioned = json!({
         "BillingModeOverride": "PROVISIONED",

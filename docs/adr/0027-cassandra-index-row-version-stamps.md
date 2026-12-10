@@ -152,7 +152,7 @@ the ledger's image.
   before. On one Cassandra 4.1 node that added 10 to 20 percent at the median,
   put the 99th percentile under 16 concurrent writers at about 1.5 to 2 times
   the plain DELETE's, and a delete on a hot key can now answer
-  `TransactionConflictException` after its nine attempts, where the plain DELETE
+  `TransactionConflictException` after its 21 attempts, where the plain DELETE
   never failed. Each Paxos round makes four round trips from the coordinator to
   a quorum, so on a multi-node cluster the cost grows with the distance between
   replicas. A delete of an absent item writes nothing and reads once more at
