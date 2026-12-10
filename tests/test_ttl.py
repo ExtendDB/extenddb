@@ -355,7 +355,7 @@ class TestTtlExpiry:
         if configured_backend() == "postgres":
             pytest.skip(
                 "PostgreSQL answers InternalServerError to a PutItem of a TTL "
-                "value with a fraction once the TTL index exists (#PG_TTL_ISSUE)"
+                "value with a fraction once the TTL index exists (#1948)"
             )
         dynamodb_client.update_time_to_live(
             TableName=ttl_table,
