@@ -1873,6 +1873,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "web-time",
 ]
@@ -1993,6 +1994,7 @@ dependencies = [
  "dashmap",
  "extenddb-auth",
  "extenddb-core",
+ "extenddb-engine",
  "extenddb-storage",
  "extenddb-storage-mongodb",
  "futures",

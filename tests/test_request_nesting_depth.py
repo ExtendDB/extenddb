@@ -156,7 +156,7 @@ def _is_nesting_validation_error(err: dict) -> bool:
 
 
 def _is_messageless_serialization_error(err: dict) -> bool:
-    return err["__type"] == SERIALIZATION_TYPE and "message" not in err
+    return err == {"__type": SERIALIZATION_TYPE}
 
 
 def test_an_attribute_within_the_limit_is_stored(dynamodb_client, table):
@@ -230,22 +230,36 @@ def test_a_body_far_past_the_ceiling_is_a_messageless_serialization_error(
     assert _is_messageless_serialization_error(resp.json()), resp.text
 
 
-def _unauthenticated_put(dynamodb_client, endpoint_url, body: bytes, signing: str):
-    """POST a raw PutItem body with no Authorization header ("unsigned"), or
+def _unauthenticated_post(
+    dynamodb_client, endpoint_url, body: bytes, signing: str, operation="PutItem"
+):
+    """POST a raw `operation` body with no Authorization header ("unsigned"),
     signed with the caller's access key and a wrong secret key
-    ("bad-signature")."""
+    ("bad-signature"), or signed for an access key that does not exist
+    ("unknown-key")."""
     endpoint = dynamodb_client.meta.endpoint_url
     if signing == "unsigned":
         return requests.post(
             endpoint,
             data=body,
             headers={
-                "X-Amz-Target": "DynamoDB_20120810.PutItem",
+                "X-Amz-Target": f"DynamoDB_20120810.{operation}",
                 "Content-Type": "application/x-amz-json-1.0",
             },
             # ExtendDB serves a self-signed certificate; the service does not.
             verify=endpoint_url is None,
             timeout=30,
+        )
+    if signing == "unknown-key":
+        # Not the documented example key: dev mode seeds that pair as a
+        # working credential.
+        return signed_post(
+            endpoint,
+            "AKIAEXAMPLEEXAMPLE01",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            dynamodb_client.meta.region_name,
+            operation,
+            body,
         )
     frozen = boto3.Session().get_credentials().get_frozen_credentials()
     secret = frozen.secret_key
@@ -255,7 +269,7 @@ def _unauthenticated_put(dynamodb_client, endpoint_url, body: bytes, signing: st
         frozen.access_key,
         wrong_secret,
         dynamodb_client.meta.region_name,
-        "PutItem",
+        operation,
         body,
         session_token=frozen.token,
     )
@@ -293,28 +307,21 @@ def test_a_malformed_deep_body_is_refused_before_authentication(
     # Each body nests past the 127 levels ExtendDB parses before
     # authentication and has a syntax fault: `x` before the openers, the body
     # without its last byte, or the fault in the leaf. The service answers
-    # each with a 400 SerializationException, unsigned and badly signed (2 of 2
-    # sends per body and signing, us-east-1: the first five rows 2026-11-19,
-    # the control byte and the unknown escape 2026-11-20, the other five at 200
-    # wrappers 2026-11-24, and the last eight 2026-11-25: a number that starts
-    # with `+` or `.`, and `/` and `h`, the bytes on either side of the range
-    # the service takes after `\u`).
+    # each with a 400 SerializationException and no message field, unsigned
+    # and badly signed (2 of 2 sends per body and signing, us-east-1: the
+    # first five rows 2026-11-19, the control byte and the unknown escape
+    # 2026-11-20, the other five at 200 wrappers 2026-11-24, and the last
+    # eight 2026-11-25: a number that starts with `+` or `.`, and `/` and `h`,
+    # the bytes on either side of the range the service takes after `\u`).
     if wrappers is None:
         body = b"x" + b"[" * 6000
     elif leaf is None:
         body = _raw_put_body(table, "malformed", wrappers)[:-1]
     else:
         body = _raw_put_body(table, "malformed", wrappers, leaf)
-    resp = _unauthenticated_put(dynamodb_client, endpoint_url, body, signing)
+    resp = _unauthenticated_post(dynamodb_client, endpoint_url, body, signing)
     assert resp.status_code == 400, resp.text
-    err = resp.json()
-    assert err["__type"] == SERIALIZATION_TYPE, resp.text
-    if wrappers in (None, 20000):
-        # Nested past ExtendDB's 5200 level ceiling, both answers have no
-        # message field. Within the ceiling ExtendDB's refusal carries its usual
-        # wording, as for a shallow malformed body, where the service's has no
-        # message field.
-        assert "message" not in err, resp.text
+    assert _is_messageless_serialization_error(resp.json()), resp.text
 
 
 @pytest.mark.parametrize("signing", ["unsigned", "bad-signature"])
@@ -342,7 +349,7 @@ def test_a_complete_deep_body_reaches_authentication(
     # InvalidSignatureException (2 of 2 sends each, us-east-1, 2026-11-19 for
     # the first four rows, and for the rest the dates LOOSE_LEAVES gives).
     body = _raw_put_body(table, "unauthenticated", wrappers, leaf) + tail
-    resp = _unauthenticated_put(dynamodb_client, endpoint_url, body, signing)
+    resp = _unauthenticated_post(dynamodb_client, endpoint_url, body, signing)
     assert resp.status_code == 400, resp.text
     expected = (
         "MissingAuthenticationToken"

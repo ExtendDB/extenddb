@@ -24,7 +24,7 @@ pub use backup::{
     read_identity_bounded, reconciler, store_identity, store_maintenance, sync,
 };
 mod backup_requests;
-pub use backup_requests::refuse_point_in_time_recovery;
+pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
@@ -36,6 +36,10 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+// The export file writer of `import_export`'s file I/O, which the WebAssembly
+// build does not compile.
+#[cfg(not(target_arch = "wasm32"))]
+mod export_file;
 mod expression_helpers;
 mod get_item;
 mod gsi_updates;
@@ -76,6 +80,7 @@ mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod table_lifecycle;
 mod tagging;
 mod transact_get_items;
 mod transact_write_helpers;
@@ -98,11 +103,11 @@ pub use describe_endpoints::handle_describe_endpoints;
 pub use describe_limits::handle_describe_limits;
 pub use describe_table::handle_describe_table;
 pub use get_item::handle_get_item;
-pub use import_export::{handle_export_table, handle_import_table};
+pub use import_export::{check_import_table_name, handle_export_table, handle_import_table};
 pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
-pub use query::handle_query;
+pub use query::{handle_query, refuse_duplicate_key_condition};
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
