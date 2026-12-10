@@ -1112,14 +1112,15 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
     })
 }
 
-/// The `SerializationException` the overrides' parse gives a top-level override
-/// member whose JSON kind is not the model's. An index override's kind is a
-/// list whose entries are objects; a null entry is left to the later checks.
-/// The parse reads a `ProvisionedThroughputOverride` list of two integers, a
-/// `BillingModeOverride` object of one key and an index entry written as the
-/// list of its members with no error (#1106). The parse refuses every
-/// `VectorIndexOverride`, so one of another kind gets the text of the index
-/// overrides here. Reads no storage.
+/// The `SerializationException` for a top-level override member whose JSON
+/// kind is not the model's. An index override's kind is a list whose entries
+/// are objects; a null entry is left to the later checks. An index override
+/// of another kind gets the text that names it, whatever its entries hold,
+/// and another member gets the text of the overrides' parse. The parse reads
+/// two members of another kind with no error (#1106): a
+/// `ProvisionedThroughputOverride` list of two integers, and a
+/// `BillingModeOverride` object whose one key is `PROVISIONED` or
+/// `PAY_PER_REQUEST` and whose value is null. Reads no storage.
 pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
     let wrong_kinds: serde_json::Map<String, Value> = body
         .as_object()
@@ -1140,13 +1141,14 @@ pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
         .map(|(member, value)| (member.clone(), value.clone()))
         .collect();
     let wrong_kinds = Value::Object(wrong_kinds);
-    if wrong_kinds
-        .get("VectorIndexOverride")
-        .is_some_and(|v| !v.is_null())
-    {
-        return Err(crate::serialization_exception(
-            "VectorIndexOverride".to_owned(),
-        ));
+    for member in [
+        "GlobalSecondaryIndexOverride",
+        "LocalSecondaryIndexOverride",
+        "VectorIndexOverride",
+    ] {
+        if wrong_kinds.get(member).is_some_and(|v| !v.is_null()) {
+            return Err(crate::serialization_exception(member.to_owned()));
+        }
     }
     parse_restore_table_overrides(&wrong_kinds)?;
     overrides::IndexOverrides::parse(&wrong_kinds).map(drop)

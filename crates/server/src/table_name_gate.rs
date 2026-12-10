@@ -55,13 +55,15 @@
 //!   answer of `extenddb_engine::check_restore_table_name`: `TableName must
 //!   be at least 3 characters long and at most 255 characters long` when its
 //!   length in UTF-16 code units is outside 3 to 255, and the clauses at
-//!   `targetTableName` otherwise. An override member of another JSON kind
-//!   that the overrides' parse refuses
-//!   (`extenddb_engine::check_restore_override_kinds`) and a `BackupArn` of
-//!   another account (the cross-account refusal) are answered before it
-//!   (measured 2026-11-20). The parse accepts a
-//!   `ProvisionedThroughputOverride` list of two integers and a
-//!   `BillingModeOverride` object of one key, which the service refuses
+//!   `targetTableName` otherwise. A top-level override member of another
+//!   JSON kind (`extenddb_engine::check_restore_override_kinds`) and a
+//!   `BackupArn` of another account (the cross-account refusal) are answered
+//!   before it (measured on 2026-11-20, 2026-11-21 and 2026-11-25, on
+//!   2026-12-03 for an account that exists, and on 2026-12-10 for
+//!   `VectorIndexOverride` and the entries of the index lists). The kind
+//!   check accepts a `ProvisionedThroughputOverride` list of two integers
+//!   and a `BillingModeOverride` object whose one key is `PROVISIONED` or
+//!   `PAY_PER_REQUEST` and whose value is null, which the service refuses
 //!   before the name (#1106).
 //! - A RestoreTableFromBackup `TargetTableName` that is neither a string nor
 //!   null: `SerializationException`, before the checks of the value of
@@ -749,9 +751,8 @@ mod tests {
         assert!(message("RestoreTableFromBackup", null).is_none());
     }
 
-    /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and for
-    /// `VectorIndexOverride` and the entries of the index lists as reported in
-    /// reviews of #1284 on 10 Dec 2026:
+    /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and on 10 Dec 2026 for
+    /// `VectorIndexOverride` and the entries of the index lists:
     /// with a target name the gate refuses, an override member of another JSON
     /// kind is answered first, and a `BackupArn` of another account is passed
     /// on to the cross-account refusal. Any other override fault keeps the
@@ -785,6 +786,21 @@ mod tests {
                 ser,
             ),
             (json!({ "BackupArn": other, vector: [5] }), "a*", ser),
+            (json!({ "BackupArn": other, gsi: [null] }), "a*", "passed"),
+            (
+                json!({ "BackupArn": other, "LocalSecondaryIndexOverride": [["li",
+                    [{ "AttributeName": "pk", "KeyType": "HASH" }],
+                    { "ProjectionType": "ALL" }]] }),
+                "a*",
+                ser,
+            ),
+            (
+                json!({ "BackupArn": other, gsi: [{ "IndexName": "gi",
+                    "KeySchema": [{ "AttributeName": "k", "KeyType": "FOO" }],
+                    "Projection": { "ProjectionType": "ALL" } }, 5] }),
+                "a*",
+                ser,
+            ),
             (json!({ gsi: {} }), "a*", ser),
             (json!({ gsi: {} }), "a b", ser),
             (json!({ "LocalSecondaryIndexOverride": {} }), "a*", ser),

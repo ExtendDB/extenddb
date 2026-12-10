@@ -2356,9 +2356,8 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         # With a TargetTableName outside the pattern, an override member of another JSON
         # kind and a BackupArn of another account are answered first, and any other
         # override fault after the name (measured 20 Nov 2026, on 25 Nov 2026 for
-        # OnDemandThroughputOverride, and for VectorIndexOverride and the entries of the
-        # index lists as reported in reviews of #1284 on 10 Dec 2026). The
-        # SerializationException texts differ (#1012).
+        # OnDemandThroughputOverride, and on 10 Dec 2026 for VectorIndexOverride and the
+        # entries of the index lists). The SerializationException texts differ (#1012).
         denied = "Access is denied"
         for members, name, expected in (
             ({"BackupArn": foreign}, "a*", denied),
@@ -2372,6 +2371,13 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [5]}, "a*", serialization),
             ({"BackupArn": foreign, "LocalSecondaryIndexOverride": [5]}, "a*", serialization),
             ({"BackupArn": foreign, "VectorIndexOverride": [5]}, "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [None]}, "a*", denied),
+            ({"BackupArn": foreign, "LocalSecondaryIndexOverride": [[
+                "li", [{"AttributeName": "pk", "KeyType": "HASH"}], {"ProjectionType": "ALL"}]]},
+             "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [{
+                "IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "FOO"}],
+                "Projection": {"ProjectionType": "ALL"}}, 5]}, "a*", serialization),
             ({"GlobalSecondaryIndexOverride": [5]}, "a*", serialization),
             ({"LocalSecondaryIndexOverride": [5]}, "a*", serialization),
             ({"VectorIndexOverride": [5]}, "a*", serialization),
