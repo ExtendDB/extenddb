@@ -7039,7 +7039,10 @@ async fn list_backups_limit_is_bounded() {
                 .await
                 .unwrap_err(),
         );
-        assert_eq!(msg, format!("2 validation errors detected: {clause}; {enum_clause}"));
+        assert_eq!(
+            msg,
+            format!("2 validation errors detected: {clause}; {enum_clause}")
+        );
     }
     // A valid BackupType adds no clause.
     let msg = validation_message(
