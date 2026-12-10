@@ -499,7 +499,7 @@ pub(crate) async fn rows_at<E: FromDbError>(
 ) -> Result<Vec<Row>, E> {
     let result = session.run(kind, query, values).await.map_err(|e| {
         tracing::error!("{context} query failed: {e}");
-        E::db_error(format!("{context}: {e}"))
+        E::from_driver(format!("{context}: {e}"), kind, &e)
     })?;
 
     let body = result.response_body().map_err(|e| {
@@ -526,12 +526,61 @@ pub async fn query_lwt(
         })
 }
 
+/// The driver's error text for a query plan that runs out with no error
+/// from a node, as an empty plan does. After an Unavailable error from the
+/// last node of a plan, cdrs-tokio 9.1.0 returns that error instead.
+const NO_NODES: &str = "No nodes available in query plan!";
+
 /// Trait for errors that can be constructed from database operation failures.
 /// Implemented by [`extenddb_storage::management_store::OpError`],
 /// [`extenddb_storage::error::StorageError`], and
 /// [`extenddb_core::error::DynamoDbError`].
 pub trait FromDbError: Sized {
     fn db_error(msg: String) -> Self;
+
+    /// The error for a failure that a retry is expected to clear.
+    fn unavailable(msg: String) -> Self {
+        Self::db_error(msg)
+    }
+
+    /// The error, with the text `msg`, of a statement of `kind` that failed
+    /// with `error`: [`FromDbError::unavailable`] for a read that the
+    /// coordinator refused (Unavailable, or IsBootstrapping) or that no node
+    /// took ([`NO_NODES`]), [`FromDbError::db_error`] otherwise. ExtendDB
+    /// marks no statement idempotent, so the driver's default retry policy
+    /// sends a statement to the next node only after these two refusals. It
+    /// resends a read that timed out to the same node once, when enough
+    /// replicas answered. A timeout does not prove that no replica ran the
+    /// statement.
+    ///
+    /// Writes keep [`FromDbError::db_error`]: Cassandra 4.1 checks the live
+    /// replicas again for the commit of a lightweight transaction, after a
+    /// quorum accepted the proposal, and the next Paxos round on the
+    /// partition then commits that proposal. A read at `LOCAL_SERIAL` can
+    /// commit another client's proposal that way and then fail with
+    /// Unavailable, but the request that sent the read has written nothing.
+    /// A caller that has already written in the same request maps the error
+    /// with `written`.
+    fn from_driver(msg: String, kind: Stmt, error: &cdrs_tokio::error::Error) -> Self {
+        use cdrs_tokio::error::Error;
+        use cdrs_tokio::frame::message_error::ErrorType;
+
+        let not_run = match error {
+            Error::Server { body, .. } => {
+                matches!(
+                    body.ty,
+                    ErrorType::Unavailable(_) | ErrorType::IsBootstrapping
+                )
+            }
+            Error::General(text) => text == NO_NODES,
+            _ => false,
+        };
+        if kind.is_read() && not_run {
+            Self::unavailable(msg)
+        } else {
+            Self::db_error(msg)
+        }
+    }
 }
 
 impl FromDbError for extenddb_storage::management_store::OpError {
@@ -544,11 +593,37 @@ impl FromDbError for extenddb_storage::error::StorageError {
     fn db_error(msg: String) -> Self {
         extenddb_storage::error::StorageError::Internal(msg)
     }
+
+    fn unavailable(msg: String) -> Self {
+        extenddb_storage::error::StorageError::Transient(msg)
+    }
+}
+
+/// The error of a request that has already written: `Transient` becomes
+/// `Internal`, because the request can have applied. BatchWriteItem reports a
+/// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
+/// and the engine answers 503.
+pub(crate) fn written(
+    error: extenddb_storage::error::StorageError,
+) -> extenddb_storage::error::StorageError {
+    use extenddb_storage::error::StorageError;
+    match error {
+        StorageError::Transient(text) => StorageError::Internal(text),
+        other => other,
+    }
 }
 
 impl FromDbError for extenddb_core::error::DynamoDbError {
     fn db_error(msg: String) -> Self {
         extenddb_core::error::DynamoDbError::InternalServerError(msg)
+    }
+
+    /// The answer the engine gives a `StorageError::Transient`. The text the
+    /// client receives does not carry `msg`: callers log the driver's error.
+    fn unavailable(_msg: String) -> Self {
+        extenddb_core::error::DynamoDbError::ServiceUnavailable(
+            "Service is temporarily unavailable".to_owned(),
+        )
     }
 }
 
@@ -1116,6 +1191,52 @@ mod tests {
         let values = QueryValues::SimpleValues(vec![1_i32.into()]);
         let built = params(Stmt::Write, values.clone());
         assert_eq!(built.query_params.values, Some(values));
+    }
+
+    /// A node that is bootstrapping refuses a read before it contacts a
+    /// replica. A one-node cluster cannot produce that error. On one node,
+    /// cdrs-tokio 9.1.0 returns the Unavailable error itself, where 9.0.2
+    /// returned [`super::NO_NODES`].
+    #[test]
+    fn only_a_read_that_no_replica_ran_is_transient() {
+        use super::FromDbError as _;
+        use cdrs_tokio::consistency::Consistency;
+        use cdrs_tokio::error::Error;
+        use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType, UnavailableError};
+        use extenddb_storage::error::StorageError;
+
+        let refused = |ty| Error::Server {
+            body: ErrorBody {
+                message: String::new(),
+                ty,
+            },
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9042)),
+        };
+        let unavailable = || {
+            refused(ErrorType::Unavailable(UnavailableError {
+                cl: Consistency::LocalQuorum,
+                required: 3,
+                alive: 2,
+            }))
+        };
+        let no_nodes = || Error::General(super::NO_NODES.to_owned());
+        for (kind, error, transient) in [
+            (Stmt::Read, unavailable(), true),
+            (Stmt::Write, unavailable(), false),
+            (Stmt::Read, refused(ErrorType::IsBootstrapping), true),
+            (Stmt::Write, refused(ErrorType::IsBootstrapping), false),
+            (Stmt::Read, no_nodes(), true),
+            (Stmt::Write, no_nodes(), false),
+            (
+                Stmt::Read,
+                Error::General("No active connections".to_owned()),
+                false,
+            ),
+        ] {
+            let mapped = StorageError::from_driver(String::new(), kind, &error);
+            let found = matches!(mapped, StorageError::Transient(_));
+            assert_eq!(found, transient, "{kind:?}: {error}");
+        }
     }
 
     #[test]
