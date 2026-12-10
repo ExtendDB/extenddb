@@ -148,8 +148,8 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
 - The held delete stamps its steps with the write time of its hold. On a table
   without TTL every earlier write of the row went through Paxos, so that
   timestamp is above the item's cells, and every later write takes a ballot
-  above it, so the delete's steps never shadow a later write. Each clock
-  tried before failed one way or the other:
+  above it, so on such a table the delete's steps never shadow a later
+  write. Each clock tried before failed one way or the other:
   - A timestamp read from the ExtendDB host's clock after the hold can sit
     below the item's cells. Measured with a test hook that reads the host
     clock 50 ms behind, for a delete sent right after the item's write:
@@ -168,22 +168,29 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   With the hold's write time, the three cases keep the later write's item, and
   the row's delete at that time removes the row marker whether or not the hold
   still stands, without shadowing a later write.
-- When the hold is lost at a step (a stall over 120 seconds, a hold whose
-  answer was lost, or a released hold), what a later writer finds is the
-  same with and without TTL. Before the first batch it finds the item and
-  writes over it, and the delete's batches, stamped at the hold's time, leave
-  that write's cells; the stream then has the delete's REMOVE record as well
-  as the writer's record. Before the record or the row's delete it finds no
-  item and writes a new one, which the remaining steps leave. Without a later
-  writer the row's delete removes what the first batch left, the claim and a
-  transaction's row marker included.
+- On a table without TTL, when the hold expires during a stall of more than
+  120 seconds before a step, a later writer takes the row through Paxos with
+  a ballot later than the hold's write time. Before the first batch it finds
+  the item and writes over it, and the delete's batches, stamped at the
+  hold's time, leave that write's cells; the stream then has the delete's
+  REMOVE record as well as the writer's record. Before the record or the
+  row's delete it finds no item and writes a new one, which the remaining
+  steps leave. Without a later writer the row's delete removes what the
+  first batch left, a transaction's row marker included. If another owner
+  took the row before the delete read its hold's write time, the read finds
+  that owner and the delete writes nothing.
 - On a table with TTL a claimed write stores the item and its index rows at
-  the mutation timestamp it pins from its host clock, not through Paxos. The
-  hold's write time is above those cells only while that host's clock is not
-  ahead of the nodes'. A claimed write from a host whose clock runs ahead
-  leaves cells that the delete, large or within the budget, does not remove;
-  the same holds for the index tombstones of a claimed delete within the
-  budget, which carry the pinned clock.
+  the mutation timestamp it pins from its host clock, not through Paxos, so
+  the claim's write time orders the delete against other writes only as far
+  as the hosts' clocks agree with the nodes'. A claimed write that follows
+  the delete, from a host whose clock trails the claim's write time, stores
+  cells that the delete's steps shadow: with that host 50 ms behind, a
+  PutItem after the delete answered 200 and left no item, past the budget and
+  within it. A claimed write that came before the delete, from a host whose
+  clock ran ahead, is removed by a large delete, whose steps carry the
+  claim's later write time, and left by a delete within the budget from a
+  host whose clock agrees with the nodes', whose one batch carries that
+  host's pinned clock.
 - A delete's hold is a request claim in all but its owner's UUID version. A
   writer or another delete that meets it retries as it does on a TTL table and
   answers TransactionConflictException if every attempt meets it; a
@@ -216,12 +223,12 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   whose answer was lost, a release that fails twice, or a process that stops
   while holding the row leaves the hold until its TTL (120 seconds), and until
   then a write to the key answers TransactionConflictException after its
-  retries.
+  retries; the delete runs no further step in those cases.
 - A first batch that timed out can land after the delete released its hold.
   It then deletes the image and index rows of the item it read, and a write
-  that landed on the key in between keeps its image cells (its ballot is
-  later than the hold's) but can lose index rows that tie with the
-  tombstones.
+  that landed on the key in between keeps its image cells (on a table without
+  TTL its ballot is later than the hold's) but can lose index rows that tie
+  with the tombstones.
 - Cassandra refuses the first batch, which leaves the item as it was and
   answers 500, only when the keys of the item's indexes and the GSI queue
   rows' index definitions pass `batch_size_fail_threshold` (many indexes with
@@ -233,10 +240,12 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   LSI and a stream took a median of 9.68 ms and 9.49 ms in two runs, against
   9.87 ms and 9.52 ms with the batches at the coordinator's clock and the
   row's delete conditioned on the hold, and 8.84 ms and 8.28 ms with the
-  tombstones run before the fence; with TTL, 13.17 ms and 12.72 ms against
-  12.88 ms and 12.35 ms, and 11.91 ms and 11.75 ms). On a table with TTL it reads the claim's write time at
-  `SERIAL` and runs three batches (two without a stream) where the one batch
-  ran one.
+  tombstones run before the fence). On a table with TTL it reads the claim's
+  write time at `SERIAL` and runs three batches (two without a stream) where
+  the one batch ran one (13.17 ms and 12.72 ms, against 12.88 ms and 12.35 ms
+  with the batches at the pinned host clock and the row's delete conditioned
+  on the claim, and 11.91 ms and 11.75 ms with the claimed delete's earlier
+  order: tombstones, image delete, record, row delete, at the pinned clock).
 - A marker is handed over once the write's batches have run. A process that
   stops in the middle leaves it for an hour, during which the worker reconciles
   the key on every pass. A batch that timed out and lands after the hand-over's
