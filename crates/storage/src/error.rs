@@ -59,9 +59,10 @@ pub enum StorageError {
     /// A `TransactWriteItems` found its `ClientRequestToken` held by an
     /// earlier send of the same request that had neither committed nor
     /// cancelled. Maps to `DynamoDbError::TransactionInProgressException` at
-    /// the engine boundary. Only the Cassandra backend returns it; the other
-    /// backends hold the token row inside the database transaction that
-    /// writes the items, so a second send waits for that transaction to end.
+    /// the engine boundary. The Cassandra and PostgreSQL backends return it;
+    /// SQLite and MongoDB hold the token row inside the database transaction
+    /// that writes the items, so a second send waits for that transaction to
+    /// end.
     #[error("Transaction in progress")]
     TransactionInProgress,
     /// A single-item write met a concurrent writer that the backend could not

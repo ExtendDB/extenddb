@@ -28,6 +28,13 @@ three rounds:
   with other parameters answers IdempotentParameterMismatchException, so both
   sends here carry the same ReturnConsumedCapacity.)
 
+Measured again on 2026-12-10, with retries off and 8 sends per round:
+413 of 448 losers of a committing transaction and 111 of 128 sends of a
+cancelling one answered TransactionInProgressException, at or before the
+winner's answer. A client with `max_attempts: 1` retries
+TransactionInProgressException once, and each loser then replays, so the
+client here sets `total_max_attempts`.
+
 The tests run against both Amazon DynamoDB and ExtendDB.
 """
 

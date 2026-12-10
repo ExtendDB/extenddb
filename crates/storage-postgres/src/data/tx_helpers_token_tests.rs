@@ -1,18 +1,21 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The token statement of a TransactWriteItems that waits on a concurrent
-//! send of the same token (#1718). The concurrent send holds its token row
-//! in an open transaction; the tested send's statement waits on the row's
-//! lock, the concurrent send commits, and the tested send must answer as a
-//! replay, not insert the token and apply the transaction again.
+//! The token check of a TransactWriteItems while a concurrent send of the
+//! same token is open (#1718). The check answers TransactionInProgress, or
+//! IdempotentMismatch for another fingerprint, without waiting for the
+//! concurrent send; once that send commits a send replays, and once it
+//! rolls back a send runs. The token statement alone, which the check runs
+//! only when no open send holds the token, waits on the row's lock, and a
+//! send whose statement waited on a commit must answer as a replay, not
+//! insert the token and apply the transaction again.
 
 use std::time::Duration;
 
 use extenddb_storage::error::StorageError;
 use sqlx::postgres::PgPoolOptions;
 
-use super::tx_helpers::check_idempotency_token_passes;
+use super::tx_helpers::{check_idempotency_token_in_tx, check_idempotency_token_passes};
 
 /// A pool on the server's maintenance database whose sessions use the
 /// schema `schema`, or `None` to skip. With `EXTENDDB_TEST_PG_REQUIRED` set
@@ -155,5 +158,71 @@ async fn a_send_whose_passes_end_without_a_row_answers_transient() {
         matches!(answer, Err(StorageError::Transient(_))),
         "{answer:?}"
     );
+    drop_schema(pool, &schema).await;
+}
+
+/// The answer of the token check of a send of `token` and `fingerprint`
+/// in a transaction of its own, rolled back after the check. Fails the test when
+/// the check waits longer than 10 s, as it waits on an open holder without
+/// the advisory locks.
+async fn check(pool: &sqlx::PgPool, token: &str, fingerprint: &str) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await.expect("begin");
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        check_idempotency_token_in_tx(&mut tx, "111111111111", token, fingerprint),
+    )
+    .await
+    .expect("the check waited on the open send");
+    tx.rollback().await.expect("rollback");
+    answer
+}
+
+/// A send while another holds the token answers TransactionInProgress at
+/// once, a send with another fingerprint IdempotentMismatch; after the
+/// holder commits, the same request replays.
+#[tokio::test]
+async fn a_send_while_the_token_is_held_answers_in_progress() {
+    let Some((pool, schema)) = scratch("held").await else {
+        return;
+    };
+    // Advisory locks span the database, so each test has a token of its own.
+    let token = format!("tok-{schema}");
+    let mut holder = pool.begin().await.expect("begin the holder");
+    check_idempotency_token_in_tx(&mut holder, "111111111111", &token, "fp")
+        .await
+        .expect("the holder inserts the token");
+    let same = check(&pool, &token, "fp").await;
+    assert!(
+        matches!(same, Err(StorageError::TransactionInProgress)),
+        "same request: {same:?}"
+    );
+    let other = check(&pool, &token, "fp2").await;
+    assert!(
+        matches!(other, Err(StorageError::IdempotentMismatch)),
+        "other request: {other:?}"
+    );
+    holder.commit().await.expect("commit the holder");
+    let replay = check(&pool, &token, "fp").await;
+    assert!(
+        matches!(replay, Err(StorageError::IdempotentReplay)),
+        "after the commit: {replay:?}"
+    );
+    drop_schema(pool, &schema).await;
+}
+
+/// After the holder rolls back, the token is free: a send inserts it.
+#[tokio::test]
+async fn a_send_after_the_holder_rolled_back_runs() {
+    let Some((pool, schema)) = scratch("rolled").await else {
+        return;
+    };
+    let token = format!("tok-{schema}");
+    let mut holder = pool.begin().await.expect("begin the holder");
+    check_idempotency_token_in_tx(&mut holder, "111111111111", &token, "fp")
+        .await
+        .expect("the holder inserts the token");
+    holder.rollback().await.expect("roll the holder back");
+    let after = check(&pool, &token, "fp").await;
+    assert!(after.is_ok(), "after the rollback: {after:?}");
     drop_schema(pool, &schema).await;
 }

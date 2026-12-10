@@ -493,21 +493,70 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
 /// tokens (inserted), `Err(IdempotentReplay)` for matching replays,
 /// `Err(IdempotentMismatch)` for fingerprint conflicts.
 ///
-/// A concurrent send of the same token holds the row's lock until its
-/// transaction ends, and the insert waits for it. When that send committed,
-/// the insert's conflict arm updates nothing, and the `SELECT` arm, which
-/// reads the snapshot the statement took before the wait, does not see the
-/// row either. The statement then runs again: at READ COMMITTED a new
-/// statement takes a new snapshot and reads the committed row, so the send
-/// answers as a replay instead of applying the transaction a second time.
+/// A send that finds the token held by a concurrent send, one whose
+/// transaction has not ended, answers `TransactionInProgress` at once, as
+/// the service does, or `IdempotentMismatch` when its fingerprint differs.
+/// The holder takes two transaction-scoped advisory locks before its
+/// insert: an exclusive lock on the account and token, and an exclusive
+/// lock on the account, token and fingerprint. A later send that cannot
+/// take the first lock tries a shared lock on its own fingerprint's key:
+/// it fails only when the holder's fingerprint is the same. Both locks end
+/// with the holder's transaction, so a send after a commit reads the
+/// committed row and replays, and a send after a rollback inserts the
+/// token and runs.
 pub(super) async fn check_idempotency_token_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: &str,
     token: &str,
     fingerprint: &str,
 ) -> Result<(), StorageError> {
-    // The second run sees the committed row; the third is a margin.
+    // PostgreSQL text holds no U+0000, so the keys carry the lengths of
+    // their fields instead of a separator.
+    let token_key = format!("token:{}:{account_id}:{token}", account_id.len());
+    let request_key = format!(
+        "request:{}:{account_id}:{}:{fingerprint}:{token}",
+        account_id.len(),
+        fingerprint.len()
+    );
+    if !try_token_lock(tx, &token_key, false).await? {
+        return Err(if try_token_lock(tx, &request_key, true).await? {
+            StorageError::IdempotentMismatch
+        } else {
+            StorageError::TransactionInProgress
+        });
+    }
+    if !try_token_lock(tx, &request_key, false).await? {
+        // Only a send that found the token held, and is about to roll back,
+        // holds this key without the token key.
+        return Err(StorageError::TransactionInProgress);
+    }
+    // With the token key's lock held, no other open transaction holds the
+    // row, so the statement does not wait; the extra passes are a margin.
     check_idempotency_token_passes(tx, account_id, token, fingerprint, 3).await
+}
+
+/// The seed of the advisory-lock keys of `ClientRequestToken`s in the data
+/// database.
+const TOKEN_LOCK_SEED: i64 = 0x0045_4454; // 'E', 'D', 'T'
+
+/// Try the transaction-scoped advisory lock on `key`, shared or exclusive,
+/// without waiting.
+async fn try_token_lock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    key: &str,
+    shared: bool,
+) -> Result<bool, StorageError> {
+    let query = if shared {
+        "SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, $2))"
+    } else {
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))"
+    };
+    sqlx::query_scalar(query)
+        .bind(key)
+        .bind(TOKEN_LOCK_SEED)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)
 }
 
 /// [`check_idempotency_token_in_tx`] with at most `passes` runs of the
