@@ -71,6 +71,8 @@ fn app(trace: Arc<Trace>, requests: Requests, layered: bool) -> Router {
             requests,
             Duration::from_secs(30),
             false,
+            false,
+            Vec::new().into(),
         )
     } else {
         router
@@ -254,6 +256,8 @@ async fn a_panic_closes_the_connection_and_the_server_goes_on() {
         requests.clone(),
         Duration::from_secs(30),
         false,
+        false,
+        Vec::new().into(),
     );
     let (addr, server) = serve(app).await;
     for _ in 0..2 {
@@ -310,6 +314,8 @@ async fn health_answers_while_every_slot_is_held() {
         requests.clone(),
         Duration::from_secs(30),
         false,
+        false,
+        Vec::new().into(),
     );
     let (addr, server) = serve(app).await;
     let _first = send(addr).await;
