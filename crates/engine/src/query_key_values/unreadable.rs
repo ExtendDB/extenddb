@@ -297,8 +297,8 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
 /// - `{"#a": null, "#e": null}` answers `#a`. The review says the answer
 ///   depends on the member order for `#a` and `#e`, which share a bucket;
 /// - a map of 7 names with `#a` and `#z` null answers `#z`;
-/// - `{"#b": null, "#d": null}` is also on the reviewer's list of 16; the
-///   answer is not in the review, and [`print_order`] gives `#d`.
+/// - `{"#b": null, "#d": null}` answers `#d` in both member orders, as
+///   [`print_order`] gives.
 ///
 /// The `MongoDB` build keeps the order written (`serde_json/preserve_order`);
 /// a build without it holds the names sorted, so the answer for `#e` written

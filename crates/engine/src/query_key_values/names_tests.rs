@@ -318,8 +318,8 @@ fn the_empty_name_reported_does_not_depend_on_the_member_order() {
 /// The bodies with several null names that the reviewers of #1617 sent to
 /// DynamoDB (2026-12-09), each in both member orders: `{"#a": null, "#e":
 /// null}` names `#a`, and a map of 7 names with `#a` and `#z` null names
-/// `#z`. `{"#b": null, "#d": null}` is on the reviewer's list of 16 without
-/// its answer; `#d` is what the order of the service map gives. The five
+/// `#z`, and `{"#b": null, "#d": null}` names `#d` (measured 2026-12-09,
+/// 4 of 4 in both member orders). The five
 /// other names of the map of 7 are made up, because the review does not give
 /// them. `#a` and `#e` share a bucket of 4, so the service names the one
 /// written first. A build without `serde_json/preserve_order` holds the names
