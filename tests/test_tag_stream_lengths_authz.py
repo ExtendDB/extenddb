@@ -1,19 +1,17 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""The IAM decision before the length bounds of tag members on a stream ARN.
+"""The IAM decision before the stream checks of TagResource and UntagResource.
 
 On a stream ARN with an empty region field, DynamoDB answered an administrator
 with the IAM denial for both a valid tag and an over-long key (us-east-1,
 2026-12-09), so the IAM decision runs before the length bounds that
-``test_tag_stream_lengths.py`` pins. ExtendDB therefore reports the bounds only
-to a principal allowed the action: a principal denied TagResource and
-UntagResource gets the IAM AccessDeniedException for over-long members, on the
-table's stream, on a stream ARN whose table segment is outside the pattern and
-on one with U+0000 in its label. With the members in bounds, those two shapes
-get ``Invalid StreamArn`` before the IAM decision. The service's answer to
-such a principal was not measured (no restricted principal was used), so this
-file asserts ExtendDB's order.
+``test_tag_stream_lengths.py`` pins. A principal denied TagResource and
+UntagResource gets the IAM AccessDeniedException for over-long members, and,
+with the members in bounds, for a stream ARN whose table segment is outside
+the pattern and for one with U+0000 in its label, where a principal allowed
+the action gets ``Invalid StreamArn`` (us-east-1, 2026-12-10, a principal
+with no Allow on the table, both operations, twice each).
 
 Prerequisites: extenddb with ``auth.provider = "builtin"`` on
 EXTENDDB_TEST_ENDPOINT, admin credentials in EXTENDDB_ADMIN_USER and
@@ -153,17 +151,22 @@ def test_an_allowed_principal_gets_the_length_bounds(principals, shape):
     assert message.startswith("1 validation error detected: Value 'k"), message
 
 
-def test_a_bad_stream_arn_with_valid_tags_is_refused_before_the_iam_decision(principals):
+def test_a_bad_stream_arn_with_valid_tags_gets_the_iam_denial_first(principals):
     """With the members in bounds, a stream ARN whose table segment is outside
-    the pattern or whose label carries U+0000 gets `Invalid StreamArn` before
-    the IAM decision, as before this change (ExtendDB's order; the service's
-    answer to a denied principal was not measured)."""
-    client = principals["clients"]["denied"]
+    the pattern or whose label carries U+0000 gets the IAM denial for a
+    principal denied the action, and `Invalid StreamArn` for one allowed it."""
     shapes = _shapes(principals)
-    for shape in ("bad-table-segment", "nul-in-label"):
-        arn = shapes[shape]
-        for call in (
-            lambda: client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k", "Value": "v"}]),
-            lambda: client.untag_resource(ResourceArn=arn, TagKeys=["k"]),
-        ):
-            assert _code(call) == ("ValidationException", "Invalid StreamArn"), shape
+    for who in ("denied", "allowed"):
+        client = principals["clients"][who]
+        for shape in ("bad-table-segment", "nul-in-label"):
+            arn = shapes[shape]
+            for op, call in (
+                ("TagResource", lambda: client.tag_resource(ResourceArn=arn, Tags=[{"Key": "k", "Value": "v"}])),
+                ("UntagResource", lambda: client.untag_resource(ResourceArn=arn, TagKeys=["k"])),
+            ):
+                code, message = _code(call)
+                if who == "denied":
+                    assert code == "AccessDeniedException", (op, shape, message)
+                    assert f"is not authorized to perform: dynamodb:{op}" in message, message
+                else:
+                    assert (code, message) == ("ValidationException", "Invalid StreamArn"), (op, shape)

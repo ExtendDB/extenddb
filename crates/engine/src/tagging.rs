@@ -320,10 +320,12 @@ fn check_body_arn_size(body: &Value) -> Result<(), DynamoDbError> {
 /// The request checks a tag operation makes before any other check of its
 /// `ResourceArn`, after the size ([`check_body_arn_size`]): on a stream ARN
 /// in the caller's account the `lengths` bounds, then that the stream ARN's
-/// table segment and
-/// label can name a stream. The server answers that last case with `Invalid
-/// StreamArn` before the engine runs whenever the bounds pass; the check here
-/// keeps such an ARN from reaching storage on every path.
+/// table segment and label can name a stream
+/// ([`extenddb_core::validation::check_stream_arn`]). The server leaves that
+/// last check to this one for `TagResource` and `UntagResource`, which the
+/// service answers after the IAM decision, and makes it before the engine
+/// runs for `ListTagsOfResource` when the bound passes; the check here keeps
+/// such an ARN from reaching storage on every path.
 fn check_tag_request_arn(
     arn: &str,
     account_id: &str,
@@ -331,11 +333,7 @@ fn check_tag_request_arn(
 ) -> Result<(), DynamoDbError> {
     if stream_in_account(arn, account_id) {
         lengths()?;
-        if !extenddb_core::validation::stream_arn_segments_valid(arn) {
-            return Err(DynamoDbError::ValidationException(
-                "Invalid StreamArn".to_owned(),
-            ));
-        }
+        extenddb_core::validation::check_stream_arn(arn)?;
     }
     Ok(())
 }
@@ -469,7 +467,9 @@ pub async fn handle_list_tags_of_resource(
         ));
     }
 
-    check_tag_request_arn(&input.resource_arn, &ctx.account_id, || Ok(()))?;
+    check_tag_request_arn(&input.resource_arn, &ctx.account_id, || {
+        extenddb_core::validation::check_stream_arn_length(&input.resource_arn)
+    })?;
 
     // Served while the table is DELETING, with the tags, as the service serves
     // it in the first seconds of the window (measured 2026-10-25; the later

@@ -1,19 +1,20 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Length bounds of TagResource and UntagResource members on a stream ARN.
+"""Length bounds of tag operation members on a stream ARN.
 
 Every tag operation first refuses a ResourceArn over 1600 UTF-8 bytes, on any
 resource kind and account. On a stream ARN the service then checks the request
 against the model's length bounds (an ARN of at most 1283 code points, a key of
-1 to 128, a value of 0 to 256) and reports every failed bound in the ``N
-validation errors detected`` form, up to ten. It does so after the account
+1 to 128, a value of 0 to 256; ListTagsOfResource checks the ARN) and reports
+every failed bound in the ``N validation errors detected`` form, up to ten. It
+does so after the account
 check and before the stream checks (``Invalid StreamArn``, the region, the
 table and the label), the tag grammar, the ``aws:`` prefix, a repeated key and
 the tag count. On a table ARN it applies no such check, and an over-long key
 or value gets the grammar's sentence. Every expected response in this file was
-measured against DynamoDB in us-east-1 on 2026-12-09, twice, as an
-administrator; ``test_tag_stream_lengths_authz.py`` holds the order against
+measured against DynamoDB in us-east-1 on 2026-12-09 or 2026-12-10, twice,
+as an administrator; ``test_tag_stream_lengths_authz.py`` holds the order against
 the IAM decision. ``test_a_nul_label_never_reaches_storage`` pins only the
 error class, which is the service's: its message depends on which ExtendDB
 check refuses the request first.
@@ -255,6 +256,36 @@ def test_an_over_long_stream_arn_is_listed(dynamodb_client_no_validation, stream
     )
 
 
+def test_list_tags_of_resource_refuses_a_stream_arn_over_1283_code_points(
+    dynamodb_client_no_validation, streams
+):
+    """1284 code points are refused, with 100 of them ``é`` too, before
+    ``Invalid StreamArn``, the region, a bad table segment and U+0000 in the
+    label; 1283 pass the bound and get ``Invalid StreamArn``."""
+    client = dynamodb_client_no_validation
+    stream = streams["stream"]
+
+    def to_chars(base: str, n: int, multi: int = 0) -> str:
+        return base + "\u00e9" * multi + "x" * (n - len(base) - multi)
+
+    def listed(arn: str) -> tuple[str, str]:
+        return error_of(lambda: client.list_tags_of_resource(ResourceArn=arn))
+
+    v = "ValidationException"
+    region = stream.split(":")[3]
+    for base in (
+        stream,
+        stream.replace(f"table/{streams['name']}/", "table/bad!x/"),
+        stream + "\u0000",
+        with_field(stream, 3, "eu-west-1" if region != "eu-west-1" else "us-west-2"),
+    ):
+        for multi in (0, 100):
+            over = to_chars(base, 1284, multi)
+            assert listed(over) == (v, refusal(arn_part(over))), repr(base)
+    for multi in (0, 100):
+        assert listed(to_chars(stream, 1283, multi)) == (v, "Invalid StreamArn")
+
+
 def test_the_account_and_non_stream_shapes_answer_first(dynamodb_client_no_validation, streams):
     client = dynamodb_client_no_validation
     stream = streams["stream"]
@@ -267,6 +298,11 @@ def test_the_account_and_non_stream_shapes_answer_first(dynamodb_client_no_valid
             "Access is denied",
         )
         assert error_of(lambda: client.untag_resource(ResourceArn=arn, TagKeys=[K129])) == (
+            "AccessDeniedException",
+            "Access is denied",
+        )
+        over = arn + "x" * 1300
+        assert error_of(lambda: client.list_tags_of_resource(ResourceArn=over)) == (
             "AccessDeniedException",
             "Access is denied",
         )

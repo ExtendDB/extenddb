@@ -18,19 +18,22 @@
 //!
 //! On a stream ARN in the caller's account, `TagResource` and `UntagResource`
 //! then check the members against the model's length bounds: an ARN of at
-//! most 1283 code points, a key of 1 to 128 and a value of 0 to 256. Every
-//! failed bound is listed in the `N validation errors detected` form, ahead of
-//! `Invalid StreamArn`, the region, the table and label lookups, the tag
-//! grammar, the `aws:` prefix, a repeated key and the tag count. On a table
-//! ARN the service applies no such check, and an over-long key or value gets
-//! the tag grammar's sentence. All measured in us-east-1 on 2026-12-09 for an
-//! administrator: on the stream of a live table, of a deleted table, of a
-//! table that never existed, with a label the table never had, in another
-//! region or partition, of another service, with a table segment outside the
-//! pattern and with U+0000 in the label. Another account's ARN answers
-//! `Access is denied` first. For an empty region the administrator got an IAM
-//! denial first, so the IAM decision runs before these bounds; the answer of a
-//! principal denied the action on an ARN with valid segments was not measured.
+//! most 1283 code points, a key of 1 to 128 and a value of 0 to 256, and
+//! `ListTagsOfResource` checks the ARN bound. Every failed bound is listed in
+//! the `N validation errors detected` form, ahead of `Invalid StreamArn`, the
+//! region, the table and label lookups, the tag grammar, the `aws:` prefix, a
+//! repeated key and the tag count. On a table ARN the service applies no such
+//! check, and an over-long key or value gets the tag grammar's sentence. All
+//! measured in us-east-1 on 2026-12-09 and 2026-12-10 for an administrator:
+//! on the stream of a live table, of a deleted table, of a table that never
+//! existed, with a label the table never had, in another region or partition,
+//! of another service, with a table segment outside the pattern and with
+//! U+0000 in the label. Another account's ARN answers `Access is denied`
+//! first. The IAM decision runs before these bounds and before
+//! `Invalid StreamArn`: for an empty region the administrator got an IAM
+//! denial first, and a principal denied `TagResource` and `UntagResource` got
+//! the IAM denial for a table segment outside the pattern and for U+0000 in
+//! the label, where an allowed one got `Invalid StreamArn`.
 //!
 //! The service also lists a missing (`null`) member, a tag without `Key` or
 //! `Value` or a request without `Tags` or `TagKeys`, in the same refusal.
@@ -38,7 +41,7 @@
 //! `SerializationException`.
 
 use crate::arn::{SubResource, TableResource, fields, parse};
-use crate::error::DynamoDbError;
+use crate::error::{DynamoDbError, INVALID_STREAM_ARN, validation_errors_detected};
 use crate::types::Tag;
 
 /// Longest tag key, in code points: 129 `é` and 129 U+20000 are refused here,
@@ -101,42 +104,31 @@ pub fn is_stream_tag_arn(arn: &str) -> bool {
     )
 }
 
-/// Whether a stream ARN's table segment is in the table name pattern and its
-/// label carries no U+0000. The server answers `Invalid StreamArn` for any
-/// other stream ARN before it reads the catalog; the engine checks again so
-/// such an ARN never reaches storage.
-#[must_use]
-pub fn stream_arn_segments_valid(arn: &str) -> bool {
+/// Refuse a stream ARN whose table segment is outside the table name pattern
+/// or whose label carries U+0000 with `Invalid StreamArn` (measured for
+/// `DescribeStream`, `GetShardIterator`, the `ListStreams`
+/// `ExclusiveStartStreamArn` and the tag operations). Any other ARN passes.
+/// The server makes this check before it reads the catalog, and the tag
+/// handlers make it again, so such an ARN never reaches storage.
+///
+/// # Errors
+///
+/// `ValidationException` `Invalid StreamArn`.
+pub fn check_stream_arn(arn: &str) -> Result<(), DynamoDbError> {
     match parse(arn) {
         Some(TableResource {
             table,
             sub: Some(SubResource::Stream(label)),
             ..
-        }) => {
-            table
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-                && !label.contains('\u{0}')
-        }
-        _ => true,
+        }) if super::validate_table_name_chars(&table).is_err() || label.contains('\u{0}') => Err(
+            DynamoDbError::ValidationException(INVALID_STREAM_ARN.to_owned()),
+        ),
+        _ => Ok(()),
     }
 }
 
 fn part(value: &str, location: &str, constraint: &str) -> String {
     format!("Value '{value}' at '{location}' failed to satisfy constraint: {constraint}")
-}
-
-fn refusal(parts: Vec<String>) -> Result<(), DynamoDbError> {
-    let message = match parts.as_slice() {
-        [] => return Ok(()),
-        [one] => format!("1 validation error detected: {one}"),
-        many => format!(
-            "{} validation errors detected: {}",
-            many.len(),
-            many.join("; ")
-        ),
-    };
-    Err(DynamoDbError::ValidationException(message))
 }
 
 fn arn_over(arn: &str) -> bool {
@@ -154,23 +146,6 @@ fn key_fault(key: &str) -> Option<&'static str> {
         n if n > MAX_KEY_CHARS => Some(AT_MOST_128),
         _ => None,
     }
-}
-
-/// Whether [`check_stream_tag_lengths`] refuses the request, without building
-/// the message.
-#[must_use]
-pub fn stream_tag_lengths_fail(arn: &str, tags: &[Tag]) -> bool {
-    arn_over(arn)
-        || tags
-            .iter()
-            .any(|t| value_over(&t.value) || key_fault(&t.key).is_some())
-}
-
-/// Whether [`check_stream_tag_key_lengths`] refuses the request, without
-/// building the message.
-#[must_use]
-pub fn stream_tag_key_lengths_fail(arn: &str, keys: &[String]) -> bool {
-    arn_over(arn) || keys.iter().any(|k| key_fault(k).is_some())
 }
 
 /// Check the `ResourceArn` and `Tags` of a `TagResource` on the stream ARN
@@ -203,7 +178,12 @@ pub fn check_stream_tag_lengths(arn: &str, tags: &[Tag]) -> Result<(), DynamoDbE
         }
     }
     parts.truncate(MAX_PARTS);
-    refusal(parts)
+    if parts.is_empty() {
+        return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        validation_errors_detected(&parts),
+    ))
 }
 
 /// Check the `TagKeys` and `ResourceArn` of an `UntagResource` on the stream
@@ -226,7 +206,29 @@ pub fn check_stream_tag_key_lengths(arn: &str, keys: &[String]) -> Result<(), Dy
     if arn_over(arn) {
         parts.push(part(arn, "resourceArn", AT_MOST_1283));
     }
-    refusal(parts)
+    if parts.is_empty() {
+        return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        validation_errors_detected(&parts),
+    ))
+}
+
+/// Check the `ResourceArn` of a `ListTagsOfResource` on the stream ARN `arn`
+/// against its length bound (measured: 1284 code points are refused, with or
+/// without 100 `é`, ahead of `Invalid StreamArn` and the region check; 1283
+/// pass).
+///
+/// # Errors
+///
+/// `ValidationException` naming the `resourceArn` member.
+pub fn check_stream_arn_length(arn: &str) -> Result<(), DynamoDbError> {
+    if arn_over(arn) {
+        return Err(DynamoDbError::ValidationException(
+            validation_errors_detected(&[part(arn, "resourceArn", AT_MOST_1283)]),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -424,10 +426,19 @@ mod tests {
         ] {
             assert!(arn.len() > MAX_ARN_CHARS && arn.len() <= MAX_ARN_BYTES);
             assert_eq!(message(check_stream_tag_lengths(&arn, &k)), key_only);
-            assert!(!stream_tag_lengths_fail(&arn, &[tag("k", "v")]));
+            assert!(check_stream_tag_lengths(&arn, &[tag("k", "v")]).is_ok());
+            assert!(check_stream_arn_length(&arn).is_ok());
         }
         let over = mixed(base, 1284, 100, 'é');
         assert!(message(check_stream_tag_lengths(&over, &k)).starts_with("2 validation errors"));
+        assert_eq!(
+            message(check_stream_arn_length(&over)),
+            format!(
+                "1 validation error detected: {}",
+                part(&over, "resourceArn", AT_MOST_1283)
+            )
+        );
+        assert!(check_stream_arn_length(&mixed(base, 1283, 100, 'é')).is_ok());
     }
 
     #[test]
@@ -470,38 +481,21 @@ mod tests {
     }
 
     #[test]
-    fn the_predicates_agree_with_the_checks() {
-        let long_arn = format!("{STREAM}{}", "x".repeat(1300));
-        let cases: Vec<(&str, Vec<Tag>)> = vec![
-            (STREAM, vec![tag("k", "v")]),
-            (STREAM, vec![tag("", "v")]),
-            (STREAM, vec![tag("k", &"v".repeat(257))]),
-            (STREAM, vec![tag(&"k".repeat(128), &"v".repeat(256))]),
-            (&long_arn, vec![tag("k", "v")]),
-        ];
-        for (arn, tags) in &cases {
+    fn segments_outside_the_pattern_or_a_nul_label_are_invalid() {
+        assert!(check_stream_arn(STREAM).is_ok());
+        for arn in [
+            STREAM.replace("table/t/", "table/bad!name/"),
+            STREAM.replace("table/t/", "table/t\u{0}/"),
+            format!("{STREAM}\u{0}"),
+        ] {
             assert_eq!(
-                stream_tag_lengths_fail(arn, tags),
-                check_stream_tag_lengths(arn, tags).is_err()
-            );
-            let keys: Vec<String> = tags.iter().map(|t| t.key.clone()).collect();
-            assert_eq!(
-                stream_tag_key_lengths_fail(arn, &keys),
-                check_stream_tag_key_lengths(arn, &keys).is_err()
+                message(check_stream_arn(&arn)),
+                "Invalid StreamArn",
+                "{arn:?}"
             );
         }
-    }
-
-    #[test]
-    fn segments_outside_the_pattern_or_a_nul_label_are_invalid() {
-        assert!(stream_arn_segments_valid(STREAM));
-        assert!(!stream_arn_segments_valid(
-            &STREAM.replace("table/t/", "table/bad!name/")
-        ));
-        assert!(!stream_arn_segments_valid(&format!("{STREAM}\u{0}")));
-        assert!(stream_arn_segments_valid(
-            "arn:aws:dynamodb:us-east-1:1:table/bad!name"
-        ));
+        assert!(check_stream_arn("arn:aws:dynamodb:us-east-1:1:table/bad!name").is_ok());
+        assert!(check_stream_arn("not-an-arn").is_ok());
     }
 
     #[test]
