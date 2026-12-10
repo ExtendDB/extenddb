@@ -19,11 +19,11 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use base64::Engine as _;
 use extenddb_auth::policy::context::RequestParams;
-use extenddb_auth::policy::principal_id::user_unique_id;
+use extenddb_auth::policy::principal_id::{role_session_userid, user_unique_id};
 use extenddb_auth::{AuthCacheRegistry, AuthIdentity, AuthzCacheInvalidator};
 use extenddb_cache::SwrCacheConfig;
 use extenddb_core::error::DynamoDbError;
-use extenddb_storage::StorageEngine;
+use extenddb_storage::{CatalogStore, StorageEngine};
 use extenddb_storage::authorization_store::AuthorizationStore;
 use extenddb_storage::management_store::{AdminStore, ManagementStore};
 use extenddb_storage_sqlite::{SqliteCatalogStore, SqliteEngine};
@@ -35,6 +35,7 @@ use crate::authorization::check_authorization;
 use crate::authz_cache::CachedAuthzStore;
 use crate::authz_cache::tests::fast_authz_cfg;
 use crate::authz_resource::AuthzTarget;
+use super::hooked_catalog_tests::{BeforeCreate, HookedCatalog};
 use crate::rate_limit::tests::peer;
 
 pub(crate) const ACCOUNT: &str = "123456789012";
@@ -101,6 +102,12 @@ impl Fixture {
     }
 
     async fn management_state(&self) -> Arc<ManagementState> {
+        self.management_state_over(self.catalog.clone()).await
+    }
+
+    /// A management state whose handlers call `catalog`, which must forward
+    /// to this fixture's catalog.
+    pub(crate) async fn management_state_over(&self, catalog: Arc<dyn CatalogStore>) -> Arc<ManagementState> {
         let storage: Arc<dyn StorageEngine> = Arc::new(
             SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
                 .await
@@ -111,7 +118,7 @@ impl Fixture {
             ..SwrCacheConfig::default()
         };
         Arc::new(ManagementState {
-            catalog_store: self.catalog.clone(),
+            catalog_store: catalog,
             auth_cache: self.auth_cache.clone(),
             authz_cache: self.authz.clone(),
             table_key_info_cache: Arc::new(crate::CachedTableKeyInfoStore::new(
@@ -123,7 +130,7 @@ impl Fixture {
         })
     }
 
-    fn admin_headers() -> HeaderMap {
+    pub(crate) fn admin_headers() -> HeaderMap {
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(format!("{ADMIN}:{PASSWORD}"));
         let mut headers = HeaderMap::new();
@@ -173,7 +180,7 @@ impl Fixture {
 
     /// Give the user a policy that allows `GetItem` only to the caller whose
     /// `aws:userid` is `userid`.
-    async fn allow_get_item_for_userid(&self, user: &str, userid: &str) {
+    pub(crate) async fn allow_get_item_for_userid(&self, user: &str, userid: &str) {
         let doc = json!({
             "Version": "2012-10-17",
             "Statement": [{
@@ -189,8 +196,80 @@ impl Fixture {
             .expect("attach the policy");
     }
 
+    /// A hook for [`HookedCatalog::with_hook_before_create`] that reads the
+    /// creation time of `name` while the create is in flight, so the cache
+    /// takes a "no such user" from the catalog.
+    pub(crate) fn read_user_during_create(&self, name: &'static str) -> BeforeCreate {
+        let authz = self.authz.clone();
+        Arc::new(move || {
+            let authz = authz.clone();
+            Box::pin(async move {
+                let seen = authz
+                    .fetch_user_created_at(ACCOUNT, name)
+                    .await
+                    .expect("read the creation time");
+                assert!(seen.is_none(), "{name} must not be committed yet");
+            })
+        })
+    }
+
+    /// The same for a role.
+    pub(crate) fn read_role_during_create(&self, name: &'static str) -> BeforeCreate {
+        let authz = self.authz.clone();
+        Arc::new(move || {
+            let authz = authz.clone();
+            Box::pin(async move {
+                let seen = authz
+                    .fetch_role_created_at(ACCOUNT, name)
+                    .await
+                    .expect("read the creation time");
+                assert!(seen.is_none(), "{name} must not be committed yet");
+            })
+        })
+    }
+
+    /// Give the role a policy that allows `GetItem` only to the session whose
+    /// `aws:userid` is built from the role's stored creation time, and check
+    /// whether a session of the role named `session` is allowed.
+    pub(crate) async fn role_session_may_get_item(&self, role: &str, session: &str) -> bool {
+        let created_at = self.stored_role_created_at(role).await;
+        let userid = role_session_userid(ACCOUNT, role, session, &created_at);
+        let doc = json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": "dynamodb:GetItem",
+                "Resource": "*",
+                "Condition": {"StringEquals": {"aws:userid": userid}},
+            }],
+        });
+        self.catalog
+            .put_policy(ACCOUNT, "role", role, "by-userid", &doc)
+            .await
+            .expect("attach the policy");
+        let identity = AuthIdentity::RoleSession {
+            account_id: ACCOUNT.to_owned(),
+            role_name: role.to_owned(),
+            session_name: session.to_owned(),
+            access_key_id: "ASIATESTSESSION".to_owned(),
+        };
+        match check_authorization(
+            &self.authz,
+            &identity,
+            &AuthzTarget::new("GetItem", TABLE.to_owned()),
+            false,
+            RequestParams::default(),
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(DynamoDbError::AccessDeniedException(_)) => false,
+            Err(e) => panic!("GetItem by a session of {role}: {e:?}"),
+        }
+    }
+
     /// Whether `GetItem` by the user is allowed.
-    async fn user_may_get_item(&self, user: &str) -> bool {
+    pub(crate) async fn user_may_get_item(&self, user: &str) -> bool {
         let identity = AuthIdentity::User {
             account_id: ACCOUNT.to_owned(),
             user_name: user.to_owned(),
@@ -283,53 +362,136 @@ async fn management_create_role_gives_the_role_its_own_creation_time() {
         Some(created_at.as_str()),
         "the cache serves a creation time that is not the new role's own"
     );
+    assert!(
+        f.role_session_may_get_item("app", "s1").await,
+        "the first request of a session of the new role was judged by an aws:userid that is not its own"
+    );
 }
 
-/// A create that fails leaves the cached creation time alone.
+/// The request body of a `create_user` call for `name`.
+fn user_body(name: &str) -> axum::Json<iam_user::CreateUserRequest> {
+    axum::Json(serde_json::from_value(json!({"user_name": name})).expect("request"))
+}
+
+/// The request body of a `create_role` call for `name`.
+fn role_body(name: &str) -> axum::Json<iam_role::CreateRoleRequest> {
+    axum::Json(
+        serde_json::from_value(json!({"role_name": name, "trust_policy": trust_policy()}))
+            .expect("request"),
+    )
+}
+
+/// A create that fails after the store committed the row still drops the
+/// cached "no such user", so the next request reads the creation time of the
+/// user the failed create left behind.
 ///
-/// The user exists and the cache holds its creation time. A second create of
-/// the same name fails. The user is then removed from the catalog behind the
-/// cache's back, so the cache is the only place that still has the time. It
-/// must still serve it. If the failed create had dropped the entry, the cache
-/// would read the catalog and find nothing.
+/// On MongoDB and Cassandra the store can answer an error after the user row
+/// is committed (#1841). The store here does the same.
 #[tokio::test]
-async fn management_failed_create_user_leaves_the_cache_alone() {
+async fn management_create_user_that_failed_after_commit_gives_the_next_request_its_own_userid() {
     let f = Fixture::new().await;
-    let state = f.management_state().await;
-    let create = || {
-        iam_user::create_user(
-            State(state.clone()),
-            Fixture::admin_headers(),
-            ConnectInfo(peer("127.0.0.1")),
-            Path(ACCOUNT.to_owned()),
-            axum::Json(serde_json::from_value(json!({"user_name": "frank"})).expect("request")),
-        )
-    };
-    assert_eq!(create().await.status(), StatusCode::CREATED);
-    let cached = f
-        .authz
-        .fetch_user_created_at(ACCOUNT, "frank")
-        .await
-        .expect("read the creation time")
-        .expect("the cache holds the new user");
+    f.seed_missing_user("frank").await;
+    let state = f
+        .management_state_over(HookedCatalog::failing_after_commit(f.catalog.clone()))
+        .await;
 
-    assert_ne!(
-        create().await.status(),
-        StatusCode::CREATED,
-        "the name is taken, so the second create must fail"
+    let response = iam_user::create_user(
+        State(state),
+        Fixture::admin_headers(),
+        ConnectInfo(peer("127.0.0.1")),
+        Path(ACCOUNT.to_owned()),
+        user_body("frank"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let created_at = f.stored_user_created_at("frank").await;
+    f.allow_get_item_for_userid("frank", &user_unique_id(ACCOUNT, "frank", &created_at))
+        .await;
+    assert!(
+        f.user_may_get_item("frank").await,
+        "the request after a failed create was judged by an aws:userid that is not the user's own"
     );
-    ManagementStore::delete_user(&*f.catalog, ACCOUNT, "frank")
-        .await
-        .expect("remove the user behind the cache");
+}
 
-    let served = f
-        .authz
-        .fetch_user_created_at(ACCOUNT, "frank")
-        .await
-        .expect("read the creation time");
-    assert_eq!(
-        served.as_deref().map(String::as_str),
-        Some(cached.as_str()),
-        "a failed create dropped the cached creation time"
+/// The same for a role.
+#[tokio::test]
+async fn management_create_role_that_failed_after_commit_gives_the_next_session_its_own_userid() {
+    let f = Fixture::new().await;
+    f.seed_missing_role("app").await;
+    let state = f
+        .management_state_over(HookedCatalog::failing_after_commit(f.catalog.clone()))
+        .await;
+
+    let response = iam_role::create_role(
+        State(state),
+        Fixture::admin_headers(),
+        ConnectInfo(peer("127.0.0.1")),
+        Path(ACCOUNT.to_owned()),
+        role_body("app"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    assert!(
+        f.role_session_may_get_item("app", "s1").await,
+        "the session after a failed create was judged by an aws:userid that is not the role's own"
+    );
+}
+
+/// The drop runs after the store call returns. A request that reads the
+/// catalog while the create is in flight caches a "no such user"; a drop made
+/// before the create would leave that entry in place.
+#[tokio::test]
+async fn management_create_user_drops_the_cached_time_after_the_store_call() {
+    let f = Fixture::new().await;
+    let hooked = HookedCatalog::with_hook_before_create(
+        f.catalog.clone(),
+        f.read_user_during_create("gina"),
+    );
+    let state = f.management_state_over(hooked).await;
+
+    let response = iam_user::create_user(
+        State(state),
+        Fixture::admin_headers(),
+        ConnectInfo(peer("127.0.0.1")),
+        Path(ACCOUNT.to_owned()),
+        user_body("gina"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let created_at = f.stored_user_created_at("gina").await;
+    f.allow_get_item_for_userid("gina", &user_unique_id(ACCOUNT, "gina", &created_at))
+        .await;
+    assert!(
+        f.user_may_get_item("gina").await,
+        "a read made while the create was in flight left a cached missing creation time"
+    );
+}
+
+/// The same for a role.
+#[tokio::test]
+async fn management_create_role_drops_the_cached_time_after_the_store_call() {
+    let f = Fixture::new().await;
+    let hooked = HookedCatalog::with_hook_before_create(
+        f.catalog.clone(),
+        f.read_role_during_create("app"),
+    );
+    let state = f.management_state_over(hooked).await;
+
+    let response = iam_role::create_role(
+        State(state),
+        Fixture::admin_headers(),
+        ConnectInfo(peer("127.0.0.1")),
+        Path(ACCOUNT.to_owned()),
+        role_body("app"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    assert!(
+        f.role_session_may_get_item("app", "s1").await,
+        "a read made while the create was in flight left a cached missing creation time"
     );
 }

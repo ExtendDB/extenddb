@@ -154,18 +154,23 @@ pub async fn create_user(
         None => None,
     };
 
-    match state
+    let result = state
         .catalog_store
         .create_user(&account_id, &form.user_name, password_hash.as_deref())
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such user" left by a request signed before a
+    // delete would otherwise hide the new user's creation time in
+    // `aws:userid`. On MongoDB and Cassandra the store can answer an error
+    // after the row is committed (#1841), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_user_created_at(&account_id, &form.user_name)
+        .await;
+    match result {
         Ok(()) => {
-            // Drop a cached "no such user" for this name, so the new user's
-            // first request reads its own creation time into `aws:userid`.
-            state
-                .auth_cache
-                .invalidate_user_created_at(&account_id, &form.user_name)
-                .await;
             Redirect::to(&format!(
                 "/console/accounts/{}/users/{}",
                 account_id, form.user_name
