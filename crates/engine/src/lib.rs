@@ -30,6 +30,8 @@ mod batch_write_item;
 pub mod capacity_helpers;
 mod create_table;
 mod decimal_digits;
+#[cfg(test)]
+mod deep_condition_tests;
 mod delete_item;
 mod delete_table;
 mod describe_endpoints;

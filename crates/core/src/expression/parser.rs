@@ -70,13 +70,14 @@ fn parse_or(
     depth: &mut usize,
     max_depth: usize,
 ) -> Result<Expr, DynamoDbError> {
-    let mut left = parse_and(tokens, pos, depth, max_depth)?;
+    // A balanced tree, not a chain nested once per term: see
+    // `Expr::join_balanced`.
+    let mut terms = vec![parse_and(tokens, pos, depth, max_depth)?];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        let right = parse_and(tokens, pos, depth, max_depth)?;
-        left = Expr::Or(Box::new(left), Box::new(right));
+        terms.push(parse_and(tokens, pos, depth, max_depth)?);
     }
-    Ok(left)
+    Ok(Expr::join_balanced(terms, Expr::Or).expect("one term or more"))
 }
 
 fn parse_and(
@@ -85,13 +86,14 @@ fn parse_and(
     depth: &mut usize,
     max_depth: usize,
 ) -> Result<Expr, DynamoDbError> {
-    let mut left = parse_not(tokens, pos, depth, max_depth)?;
+    // A balanced tree, not a chain nested once per term: see
+    // `Expr::join_balanced`.
+    let mut terms = vec![parse_not(tokens, pos, depth, max_depth)?];
     while *pos < tokens.len() && tokens[*pos] == Token::And {
         *pos += 1;
-        let right = parse_not(tokens, pos, depth, max_depth)?;
-        left = Expr::And(Box::new(left), Box::new(right));
+        terms.push(parse_not(tokens, pos, depth, max_depth)?);
     }
-    Ok(left)
+    Ok(Expr::join_balanced(terms, Expr::And).expect("one term or more"))
 }
 
 fn parse_not(

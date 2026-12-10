@@ -259,16 +259,12 @@ fn desugar_one(
 }
 
 /// Combine multiple conditions with AND or OR.
-fn combine_conditions(mut conditions: Vec<Expr>, op: ConditionalOperator) -> Expr {
-    debug_assert!(!conditions.is_empty());
-    let mut result = conditions.remove(0);
-    for cond in conditions {
-        result = match op {
-            ConditionalOperator::And => Expr::And(Box::new(result), Box::new(cond)),
-            ConditionalOperator::Or => Expr::Or(Box::new(result), Box::new(cond)),
-        };
-    }
-    result
+fn combine_conditions(conditions: Vec<Expr>, op: ConditionalOperator) -> Expr {
+    let join = match op {
+        ConditionalOperator::And => Expr::And,
+        ConditionalOperator::Or => Expr::Or,
+    };
+    Expr::join_balanced(conditions, join).expect("an empty Expected is refused before this")
 }
 
 /// Generate a unique placeholder name for desugared values.
