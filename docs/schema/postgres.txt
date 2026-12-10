@@ -343,7 +343,6 @@ constraint settings.settings_pkey: PRIMARY KEY (key)
 constraint stream_records.stream_records_pkey: PRIMARY KEY (shard_id, sequence_number)
 constraint stream_records.stream_records_shard_id_fkey: FOREIGN KEY (shard_id) REFERENCES stream_shards(shard_id) ON DELETE CASCADE
 constraint stream_shards.stream_shards_pkey: PRIMARY KEY (shard_id)
-constraint stream_shards.stream_shards_table_id_fkey: FOREIGN KEY (table_id) REFERENCES tables(table_id) ON DELETE CASCADE
 constraint table_restores.table_restores_pkey: PRIMARY KEY (table_id)
 constraint table_restores.table_restores_table_id_fkey: FOREIGN KEY (table_id) REFERENCES tables(table_id) ON DELETE CASCADE
 constraint tables.tables_account_id_fkey: FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
