@@ -15,7 +15,9 @@ use std::time::Duration;
 use extenddb_storage::error::StorageError;
 use sqlx::postgres::PgPoolOptions;
 
-use super::tx_token::{check_idempotency_token_in_tx, check_idempotency_token_passes};
+use super::tx_token::{
+    TOKEN_LOCK_SEED, check_idempotency_token_in_tx, check_idempotency_token_passes, token_lock_keys,
+};
 
 /// A pool on the server's maintenance database whose sessions use the
 /// schema `schema`, or `None` to skip. With `EXTENDDB_TEST_PG_REQUIRED` set
@@ -261,5 +263,37 @@ async fn a_token_held_in_another_account_does_not_hold_this_one() {
     let other = send(&pool, "222222222222", &token, FP_A, Duration::ZERO).await;
     assert!(other.is_ok(), "the other account: {other:?}");
     holder.rollback().await.expect("roll the holder back");
+    drop_schema(pool, &schema).await;
+}
+
+/// A backend whose transaction is ending can show the token lock after it
+/// released its request lock. Here a backend holds the token lock and no
+/// request lock. A send of any fingerprint then answers
+/// TransactionInProgress, never IdempotentMismatch: a holder without a
+/// request lock carries no request to compare.
+#[tokio::test]
+async fn a_holder_seen_without_a_request_lock_answers_in_progress() {
+    let Some((pool, schema)) = scratch("ending").await else {
+        return;
+    };
+    let token = format!("tok-{schema}");
+    let (_, token_key) = token_lock_keys(ACCOUNT, &token, FP_A);
+    let mut ending = pool.begin().await.expect("begin the ending holder");
+    let taken: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))")
+            .bind(&token_key)
+            .bind(TOKEN_LOCK_SEED)
+            .fetch_one(&mut *ending)
+            .await
+            .expect("take the token lock");
+    assert!(taken);
+    for fingerprint in [FP_A, FP_B] {
+        let answer = check(&pool, &token, fingerprint).await;
+        assert!(
+            matches!(answer, Err(StorageError::TransactionInProgress)),
+            "{fingerprint}: {answer:?}"
+        );
+    }
+    ending.rollback().await.expect("roll the holder back");
     drop_schema(pool, &schema).await;
 }

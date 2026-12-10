@@ -175,12 +175,16 @@ async fn token_holder(
 
 /// The seed of the advisory-lock keys of `ClientRequestToken`s in the data
 /// database.
-const TOKEN_LOCK_SEED: i64 = 0x0045_4454; // 'E', 'D', 'T'
+pub(super) const TOKEN_LOCK_SEED: i64 = 0x0045_4454; // 'E', 'D', 'T'
 
 /// The advisory-lock keys of a send: on the account, token and fingerprint,
 /// and on the account and token. PostgreSQL text holds no U+0000, so the
 /// keys carry the lengths of their fields instead of a separator.
-fn token_lock_keys(account_id: &str, token: &str, fingerprint: &str) -> (String, String) {
+pub(super) fn token_lock_keys(
+    account_id: &str,
+    token: &str,
+    fingerprint: &str,
+) -> (String, String) {
     (
         format!(
             "request:{}:{account_id}:{}:{fingerprint}:{token}",
