@@ -40,7 +40,7 @@ Version-based OCC via LWT (option 1).
 
 `put_item` and `delete_item` share the loop in `delete_item.rs` (`TTL_CLAIM_MAX_RETRIES`, `ttl_claim_backoff`), which also covers a lost TTL claim:
 
-- **Max retries:** 20, so 21 attempts (8 until #1541, for the reason UpdateItem's ceiling rose: a put on a TTL table holds its claim through its Paxos release. With 50 writers putting one item of a TTL table on one node, 9 attempts answered `TransactionConflictException` to 247 to 408 of 1,000 calls, against 28 to 77 before #1541, and 21 attempts to 17 to 61)
+- **Max retries:** 20, so 21 attempts (8 until #1541, for the reason UpdateItem's ceiling rose: a put on a TTL table holds its claim through its Paxos release. The upgrade note of #878 and #1541 in the [upgrade manual](../manuals/07-upgrade-manual.md) gives the conflict rates measured with 9 and 21 attempts and describes those runs)
 - **Base delay:** 4 ms
 - **Backoff:** full jitter, `sleep = random(0, base * 2^min(attempt, 6))`, so the window grows to 256 ms. The 20 sleeps add up to at most 3,836 ms.
 - **Retry on:** a lost OCC race or claim, reported as `TransactionConflict`; after the last attempt the conflict is returned as `TransactionConflictException`
