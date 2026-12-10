@@ -400,3 +400,65 @@ async fn test_a_delete_whose_hold_passed_to_another_owner_writes_nothing() {
     )
     .await;
 }
+
+/// A delete past the budget whose GSI queue read fails after it took its hold
+/// answers Internal, the class of an error after a write, and leaves the item
+/// stored with its LSI row: the hold is its first write, the read comes after
+/// it, and the delete releases the hold, so a later write of the key lands.
+#[tokio::test]
+async fn test_a_large_delete_whose_queue_read_fails_after_its_hold_answers_internal() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_a_large_delete_whose_queue_read_fails_after_its_hold_answers_internal",
+        async {
+            let shape = Shape {
+                gsi_queued: true,
+                ..indexed(false)
+            };
+            let engine = setup_engine().await;
+            let (key_info, _guard) = create(&engine, "LargeQueueReadFails", shape).await;
+            let item = item(false, "1");
+            put(&engine, &key_info, shape, &item).await;
+            let keyspace = engine.account_keyspace(&key_info.account_id);
+            extenddb_storage_cassandra::test_hooks::fail_reads_after_write(&keyspace, 1);
+            let deleted = engine
+                .delete_item(
+                    &key_info,
+                    &key_of(&item),
+                    false,
+                    None,
+                    &ExpressionMaps::default(),
+                    stream_capture(shape).as_ref(),
+                )
+                .await;
+            extenddb_storage_cassandra::test_hooks::fail_reads_after_write(&keyspace, 0);
+            assert!(
+                matches!(
+                    deleted,
+                    Err(extenddb_storage::error::StorageError::Internal(_))
+                ),
+                "the delete answers Internal: {deleted:?}"
+            );
+            assert!(
+                engine
+                    .get_item(&key_info, &key_of(&item))
+                    .await
+                    .unwrap()
+                    .as_ref()
+                    == Some(&item),
+                "the item is still stored"
+            );
+            assert_eq!(
+                query_index(&engine, &key_info, "lsi1", "pk", "p1")
+                    .await
+                    .len(),
+                1,
+                "its lsi1 row"
+            );
+            put(&engine, &key_info, shape, &item).await;
+        },
+    )
+    .await;
+}

@@ -1108,6 +1108,7 @@ impl CassandraEngine {
                 None,
                 delete_timestamp_ms * 1_000,
                 None,
+                false,
             )
             .await?;
 

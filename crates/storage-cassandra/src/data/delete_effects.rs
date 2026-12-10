@@ -44,6 +44,7 @@ impl CassandraEngine {
         index_stamp: Option<i64>,
         queue_stamp: i64,
         ttl: Option<(&str, uuid::Uuid)>,
+        size_only: bool,
     ) -> Result<(Units, usize), StorageError> {
         let mut units = Units::default();
         let mut enqueued = 0;
@@ -59,18 +60,32 @@ impl CassandraEngine {
                 index_stamp,
             )?;
             let mut queue = crate::cassandra_util::batch();
-            enqueued = super::index::enqueue_async_indexes(
-                &self.session,
-                &mut queue,
-                keyspace,
-                key_info,
-                indexes,
-                old_item,
-                None,
-                sys_delay,
-                queue_stamp,
-            )
-            .await?;
+            enqueued = if size_only {
+                super::index::size_async_indexes(
+                    &mut queue,
+                    keyspace,
+                    key_info,
+                    indexes,
+                    old_item,
+                    None,
+                    sys_delay,
+                    queue_stamp,
+                )
+                .await?
+            } else {
+                super::index::enqueue_async_indexes(
+                    &self.session,
+                    &mut queue,
+                    keyspace,
+                    key_info,
+                    indexes,
+                    old_item,
+                    None,
+                    sys_delay,
+                    queue_stamp,
+                )
+                .await?
+            };
             units.push_each(queue)?;
         }
         if let Some((attribute, generation)) = ttl {
@@ -146,11 +161,14 @@ impl CassandraEngine {
             queue_stamp: stamp,
             ttl: None,
         };
-        let (mut units, enqueued) = self.effects_of(&effects, false).await?;
-        if units.bytes() + record.bytes() <= BATCH_BUDGET_BYTES {
+        // Sized without the GSI queue's read, which comes after the delete's
+        // first write on either path (`index::enqueue_async_indexes`).
+        let (sized, _) = self.effects_of(&effects, false, true).await?;
+        if sized.bytes() + record.bytes() <= BATCH_BUDGET_BYTES {
             if !fence.await? {
                 return Ok(None);
             }
+            let (mut units, enqueued) = self.effects_of(&effects, false, false).await?;
             units.append(record);
             self.run_units(keyspace, units, None, "delete secondary effects")
                 .await?;
@@ -164,7 +182,7 @@ impl CassandraEngine {
         let held = async {
             super::write_batches::fault::after_hold(keyspace).await;
             let stamp = self.held_at(row, hold).await?;
-            let (units, enqueued) = self.effects_of(&effects, true).await?;
+            let (units, enqueued) = self.effects_of(&effects, true, false).await?;
             self.run_held_delete(row, units, record, stamp).await?;
             Ok::<_, StorageError>(enqueued)
         }
@@ -180,11 +198,14 @@ impl CassandraEngine {
     }
 
     /// The effects `effects` describes, from the old item's keys alone when
-    /// `keys_only` ([`keys_of`]).
+    /// `keys_only` ([`keys_of`]), and without the GSI queue's read when
+    /// `size_only` (rows of the same size, to size the batches before any
+    /// write).
     async fn effects_of(
         &self,
         effects: &DeleteEffects<'_>,
         keys_only: bool,
+        size_only: bool,
     ) -> Result<(Units, usize), StorageError> {
         let keys = match effects.old_item {
             Some(item) if keys_only => Some(keys_of(item, effects)),
@@ -199,6 +220,7 @@ impl CassandraEngine {
             effects.index_stamp,
             effects.queue_stamp,
             effects.ttl,
+            size_only,
         )
         .await
     }
@@ -240,7 +262,7 @@ impl CassandraEngine {
         if let Some(record) = record {
             after.push(record, QueryValues::SimpleValues(vec![]));
         }
-        let (units, enqueued) = self.effects_of(effects, false).await?;
+        let (units, enqueued) = self.effects_of(effects, false, false).await?;
         if base.bytes() + units.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
             base.append(units);
             base.append(after);
@@ -252,7 +274,7 @@ impl CassandraEngine {
             Some(claim) => self.held_at(row, claim).await?,
             None => timestamp,
         };
-        let (units, enqueued) = self.effects_of(effects, true).await?;
+        let (units, enqueued) = self.effects_of(effects, true, false).await?;
         self.run_held_delete(row, units, after, stamp).await?;
         Ok(enqueued)
     }

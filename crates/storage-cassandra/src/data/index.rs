@@ -366,6 +366,62 @@ pub(crate) async fn enqueue_async_indexes(
     system_default_delay: u64,
     index_stamp: i64,
 ) -> Result<usize, StorageError> {
+    queue_async_indexes(
+        Some(session),
+        batch,
+        account_keyspace,
+        key_info,
+        indexes,
+        old_item,
+        new_item,
+        system_default_delay,
+        index_stamp,
+    )
+    .await
+}
+
+/// [`enqueue_async_indexes`] without its read of `last_ready_at`, which it
+/// takes as 0: rows of the same size, for a caller that sizes its batches
+/// before it writes and builds the rows it runs after its write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn size_async_indexes(
+    batch: &mut BatchQueryBuilder,
+    account_keyspace: &str,
+    key_info: &extenddb_core::types::TableKeyInfo,
+    indexes: &[IndexMeta],
+    old_item: Option<&extenddb_core::types::Item>,
+    new_item: Option<&extenddb_core::types::Item>,
+    system_default_delay: u64,
+    index_stamp: i64,
+) -> Result<usize, StorageError> {
+    queue_async_indexes(
+        None,
+        batch,
+        account_keyspace,
+        key_info,
+        indexes,
+        old_item,
+        new_item,
+        system_default_delay,
+        index_stamp,
+    )
+    .await
+}
+
+/// The queue rows of [`enqueue_async_indexes`], reading `last_ready_at`
+/// through `session` when given.
+#[allow(clippy::too_many_arguments)]
+async fn queue_async_indexes(
+    session: Option<&std::sync::Arc<crate::cassandra_util::CassandraSession>>,
+    batch: &mut BatchQueryBuilder,
+    account_keyspace: &str,
+    key_info: &extenddb_core::types::TableKeyInfo,
+    indexes: &[IndexMeta],
+    old_item: Option<&extenddb_core::types::Item>,
+    new_item: Option<&extenddb_core::types::Item>,
+    system_default_delay: u64,
+    index_stamp: i64,
+) -> Result<usize, StorageError> {
     use crate::gsi_queue::{GsiApplyContext, GsiIndexDef, jitter_delay_ms, partition_for};
     use extenddb_storage::util::composite_pk_to_text;
 
@@ -409,7 +465,7 @@ pub(crate) async fn enqueue_async_indexes(
         };
 
         // Read last_ready_at for this partition (O(1) static column lookup).
-        let last_ready_at = {
+        let last_ready_at = if let Some(session) = session {
             use cdrs_tokio::query_values;
             use cdrs_tokio::types::IntoRustByName as _;
             let cql = format!(
@@ -426,12 +482,19 @@ pub(crate) async fn enqueue_async_indexes(
             .and_then(|rows| {
                 crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(rows), Err)
             })
-            // An unclaimed write commits its base row before this read.
+            // Every caller writes before this read: an unclaimed write or a
+            // delete within the batch budget commits its base row through its
+            // lightweight transaction first, a claimed write or delete holds
+            // its TTL claim, and a delete past the budget holds the row with
+            // its own lightweight transaction. A delete sizes its rows before
+            // that write with `size_async_indexes`, which does not read.
             .map_err(crate::cassandra_util::written)?;
             rows.into_iter()
                 .next()
                 .and_then(|row| row.get_by_name("last_ready_at").ok().flatten())
                 .unwrap_or(0)
+        } else {
+            0
         };
 
         let now_ms = crate::cassandra_util::now_millis();
