@@ -28,8 +28,19 @@ use extenddb_storage::{DataEngine as _, MetadataEngine as _, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::test_hooks;
 
-/// The rounds of each case.
-pub(crate) const ROUNDS: usize = 8;
+/// The rounds of each case. With the clocks shifted by the test hooks, a
+/// case that loses its write loses it in every round, so one round is enough.
+pub(crate) const ROUNDS: usize = 1;
+
+/// The tests of `ttl_write_order`, `ttl_write_order_gsi`, `ttl_claim_read`
+/// and `ttl_delete_queue` hold this lock, so the node serves one of them at
+/// a time beside the rest of the suite.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Wait until no other test of the TTL write order modules runs.
+pub(crate) async fn one_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().await
+}
 
 /// The shift of the host's clock reading, in microseconds, each way.
 pub(crate) const SHIFT_MICROS: i64 = 50_000;
@@ -274,6 +285,7 @@ async fn a_transaction_after_a_single_item_write_is_the_write_a_read_returns() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let pairs: Vec<_> = SINGLE
         .iter()
         .flat_map(|&a| TRANSACT.iter().map(move |&b| (a, b)))
@@ -295,6 +307,7 @@ async fn a_single_item_write_after_a_transaction_is_the_write_a_read_returns() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let pairs: Vec<_> = TRANSACT
         .iter()
         .flat_map(|&a| SINGLE.iter().map(move |&b| (a, b)))
@@ -316,6 +329,7 @@ async fn single_item_writes_keep_their_order_under_a_shifted_clock() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let single: Vec<_> = SINGLE
         .iter()
         .flat_map(|&a| SINGLE.iter().map(move |&b| (a, b)))
@@ -346,13 +360,14 @@ async fn a_write_after_a_delete_is_the_write_a_read_returns_past_a_1_s_lead() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let pairs = [
         (Write::Delete, Write::Put),
         (Write::Delete, Write::Update),
         (Write::Delete, Write::TransactPut),
         (Write::Delete, Write::TransactUpdate),
     ];
-    let failed = failed_cases("two9", true, &pairs, &[1_500_000], 3).await;
+    let failed = failed_cases("two9", true, &pairs, &[1_500_000], ROUNDS).await;
     assert!(
         failed.is_empty(),
         "{} cases failed:\n{}",

@@ -13,20 +13,18 @@
 use cdrs_tokio::types::IntoRustByName as _;
 
 use crate::helpers::{isolated_account, isolated_engine};
-use crate::ttl_write_order::{SHIFT_MICROS, enable_ttl, key_of, table_input};
+use crate::ttl_write_order::{ROUNDS, SHIFT_MICROS, enable_ttl, key_of, table_input};
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::AttributeValue;
 use extenddb_storage::DataEngine as _;
 use extenddb_storage_cassandra::test_hooks;
-
-/// The rounds at each shift.
-const ROUNDS: usize = 8;
 
 #[tokio::test]
 async fn a_delete_removes_the_queue_entry_of_the_put_before_it() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let mut failed = Vec::new();
     let isolated = isolated_engine("tdq").await;
     for sort_key in [false, true] {

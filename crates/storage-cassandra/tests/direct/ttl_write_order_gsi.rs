@@ -241,6 +241,7 @@ async fn index_rows_follow_the_later_write_under_a_shifted_clock() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let (isolated, account) = gsi_fixture("two5").await;
     let writes = [
         Write::Put,
@@ -284,6 +285,7 @@ async fn a_write_after_a_delete_keeps_its_index_row_when_the_transaction_host_le
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let (isolated, account) = gsi_fixture("two7").await;
     let mut failed = Vec::new();
     for (prefix, writes) in [
@@ -323,6 +325,7 @@ async fn a_delete_removes_the_index_row_of_an_identical_write_before_its_claim()
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let (isolated, account) = gsi_fixture("two8").await;
     let engine = &isolated.engine;
     let key_info = &account.key_info;

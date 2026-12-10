@@ -156,6 +156,7 @@ async fn a_write_whose_claim_is_gone_writes_after_the_other_owner() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let (isolated, accounts) = fixture("tcr1").await;
     for (account, sort_key) in accounts.iter().zip([false, true]) {
         for write in [Write::Put, Write::Update] {
@@ -179,6 +180,7 @@ async fn a_write_whose_claim_read_fails_answers_the_error_and_releases_the_claim
     if crate::helpers::skip_without_cassandra() {
         return;
     }
+    let _one_at_a_time = crate::ttl_write_order::one_at_a_time().await;
     let (isolated, accounts) = fixture("tcr2").await;
     let engine = &isolated.engine;
     for (account, sort_key) in accounts.iter().zip([false, true]) {
