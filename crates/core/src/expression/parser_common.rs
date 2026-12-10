@@ -29,6 +29,18 @@ pub fn check_path_levels(levels: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `message` is the refusal [`check_path_levels`] builds, behind its
+/// `Invalid <Kind>: ` prefix. Only the sentence right after the prefix counts:
+/// a later error can quote a resolved attribute name that holds the same words.
+#[must_use]
+pub fn is_path_levels_error(message: &str) -> bool {
+    message.strip_prefix("Invalid ").is_some_and(|rest| {
+        rest.split_once(": ").is_some_and(|(_, body)| {
+            body.starts_with("The document path has too many nesting levels;")
+        })
+    })
+}
+
 /// Parse a document path from a token stream.
 ///
 /// Handles `ident`, `#name`, `.attr`, and `[index]` syntax. It does not count
@@ -135,4 +147,27 @@ pub fn check_redundant_parens(tokens: &[Token]) -> Result<(), String> {
 
 fn validation_err(msg: &str) -> DynamoDbError {
     DynamoDbError::ValidationException(format!("Invalid expression: {msg}"))
+}
+
+#[cfg(test)]
+mod path_levels_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_sentence_after_the_prefix_is_the_levels_refusal() {
+        let own = format!(
+            "Invalid UpdateExpression: {}",
+            check_path_levels(33).unwrap_err()
+        );
+        assert!(is_path_levels_error(&own));
+        for other in [
+            "Invalid UpdateExpression: Two document paths overlap with each other; must remove \
+             or rewrite one of these paths; path one: [too many nesting levels]",
+            "Invalid UpdateExpression: Syntax error; token: \": The document path has too many \
+             nesting levels;\"",
+            "The document path has too many nesting levels; nesting levels: 33",
+        ] {
+            assert!(!is_path_levels_error(other), "{other}");
+        }
+    }
 }

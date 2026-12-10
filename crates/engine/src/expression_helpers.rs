@@ -630,6 +630,20 @@ mod tests {
             parse(&format!("pk = :k AND {} = :k", indexed(32))),
             Some(too_deep("KeyConditionExpression", 33))
         );
+        // One pass in text order (#597, measured 2026-11-12): a path's names,
+        // then its levels, then the next value or path.
+        for expr in [
+            format!("{} = :k AND pk = :nope", deep_path(33)),
+            format!("{} = :k AND #zz = :k", deep_path(33)),
+            format!("pk = :k AND {} = :nope", deep_path(33)),
+            format!("pk = :k AND begins_with({}, :nope)", deep_path(33)),
+        ] {
+            assert_eq!(
+                parse(&expr),
+                Some(too_deep("KeyConditionExpression", 33)),
+                "{expr}"
+            );
+        }
         // The names are read before the levels are counted.
         for expr in [
             format!("pk = :k AND #zz.{} = :k", deep_path(33)),

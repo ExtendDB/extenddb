@@ -21,7 +21,9 @@ use crate::transact_write_helpers::{
 };
 use crate::{DispatchMetrics, DispatchResult};
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::expression::{
+    Expr, ExpressionMaps, PathElement, UpdateAction, is_path_levels_error,
+};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     CancellationReason, Item, TransactWriteItem, TransactWriteItemsInput, TransactWriteItemsOutput,
@@ -577,9 +579,15 @@ fn parse_write_expressions(
             crate::expression_helpers::parse_update_expr_checked(expr, &maps, limits).map_err(
                 |err| {
                     // An Update path of too many levels is the one update
-                    // fault the service answers after the condition's faults
-                    // (#597 measured the condition first, 2026-11-12).
-                    if err.message().contains("too many nesting levels") {
+                    // fault that yields to a condition fault here (#597
+                    // measured the condition first, 2026-11-12). #597 also
+                    // measured more update faults that the service answers
+                    // after an undefined name in the condition: a syntax
+                    // error, an undefined name or value, overlapping paths,
+                    // a reserved word and an ADD operand of the wrong type.
+                    // Main checks those first and this change keeps main's
+                    // order for them.
+                    if is_path_levels_error(err.message()) {
                         parse_condition().err().unwrap_or(err)
                     } else {
                         err
@@ -740,8 +748,12 @@ mod tests {
     }
 
     /// The service answers a fault in an Update's condition ahead of an
-    /// update path of too many levels (#597, measured 2026-11-12), while the
-    /// other update faults keep their place ahead of the condition.
+    /// update path of too many levels (#597, measured 2026-11-12). #597 also
+    /// measured more update faults that the service answers after an
+    /// undefined name in the condition (a syntax error, an undefined name or
+    /// value, overlapping paths, a reserved word, an `ADD` operand of the
+    /// wrong type). Main checks those first, and this change keeps main's
+    /// order for them: only the depth refusal yields to a condition fault.
     #[test]
     fn an_update_path_of_too_many_levels_yields_to_a_condition_fault() {
         let limits = LimitsConfig::default();
@@ -756,6 +768,28 @@ mod tests {
         assert!(
             message("SET q = :v junk", "#zz = :v").is_some_and(|m| !m.contains("#zz")),
             "an update syntax error still comes first"
+        );
+    }
+
+    /// An update fault whose text quotes a resolved name that holds the depth
+    /// sentence is not the depth refusal, so the condition does not replace it.
+    #[test]
+    fn a_name_quoting_the_depth_sentence_does_not_yield_to_the_condition() {
+        let item: TransactWriteItem = serde_json::from_value(serde_json::json!({"Update": {
+            "TableName": "t",
+            "Key": {"pk": {"S": "k"}},
+            "UpdateExpression": "SET #n = :v, #n = :v",
+            "ConditionExpression": "#zz = :v",
+            "ExpressionAttributeNames": {"#n": "too many nesting levels"},
+            "ExpressionAttributeValues": {":v": {"S": "x"}},
+        }}))
+        .unwrap();
+        let message = parse_write_expressions(&item, &LimitsConfig::default())
+            .err()
+            .map(|e| e.message().to_owned());
+        assert!(
+            message.is_some_and(|m| m.contains("overlap") && !m.contains("#zz")),
+            "the overlap is answered, not the condition"
         );
     }
 }

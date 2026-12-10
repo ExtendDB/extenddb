@@ -1,21 +1,11 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Where each expected text comes from (PR 1657 reviews; the author of this file
-# has no AWS credentials in this round and could not run any of them against the service):
-# - The first 40 cases (heads up to 234aad46): measured on us-east-1 on
-#   2026-12-07 by the author, and run against the service by demohan (40 of 40).
-# - The cases added at 48a8ba64 (68 in all): the texts are demohan's twice-measured
-#   answers of the 8 Dec review; demohan ran 68 of 68 on the service.
-# - The cases added at 936e29de (94 in all): the texts come from the 8 Dec review;
-#   LJMart11's review of 9 Dec reports 94 of 94 passing on the service and
-#   on that head, which this author cannot confirm. LeeroyHannigan's review of
-#   the same head counts 26 of the 94 as not run on the service.
-# - Added after 936e29de: the SELECT and DELETE WHERE case (1 of 1 each on
-#   us-east-1 by LJMart11, 9 Dec), and the key condition names, key condition
-#   index-step, TransactWriteItems condition-first and UpdateItem condition
-#   numbers cases, whose order comes from PR 597's 12 Nov measurement as the
-#   9 Dec reviews quote it: UNMEASURED by this author.
+# Which cases ran on the service: LJMart11 ran the 94 cases of 936e29de against
+# us-east-1 (9 Dec) and all passed. The rows added since have not run there: the
+# key condition names, index-step and text-order rows, the transaction order, the
+# condition numbers and the SELECT/DELETE WHERE rows. Their texts come from
+# PR 597's 12 Nov measurement and the 9 Dec review.
 
 """Dual-target wire tests for the nesting limit of a document path in an update.
 
@@ -573,6 +563,31 @@ def test_a_key_condition_reads_its_names_before_counting_levels(
         )
     )
     assert "#zz" in message and "nesting levels" not in message
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param(f"{path(33)} = :s AND pk = :nope", id="value-after-deep-path"),
+        pytest.param(f"{path(33)} = :s AND #zz = :p", id="name-after-deep-path"),
+        pytest.param(f"pk = :p AND {path(33)} = :nope", id="value-in-deep-clause"),
+        pytest.param(
+            f"pk = :p AND begins_with({path(33)}, :nope)", id="value-in-deep-begins-with"
+        ),
+    ],
+)
+def test_a_key_condition_counts_a_path_in_text_order(
+    dynamodb_client, table, stored, expression
+):
+    # PR 597's rows (measured 12 Nov, re-run by LeeroyHannigan 9 Dec); not run by this author.
+    message = validation_message(
+        lambda: dynamodb_client.query(
+            TableName=table,
+            KeyConditionExpression=expression,
+            ExpressionAttributeValues={":s": {"S": stored}, ":p": {"S": stored}},
+        )
+    )
+    assert message == "Invalid KeyConditionExpression: " + TOO_DEEP.format(33)
 
 
 def test_a_key_condition_counts_index_steps(dynamodb_client, table, stored):

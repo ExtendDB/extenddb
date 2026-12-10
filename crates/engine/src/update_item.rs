@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction, is_path_levels_error};
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
     item_size_bytes,
@@ -175,7 +175,7 @@ pub(crate) async fn handle_update_item_with(
     // The service reads the numbers of the values ahead of the nesting of a
     // path; the other checks of the numbers follow the table lookup here.
     let numbers_first = |err: DynamoDbError| {
-        if err.message().contains("too many nesting levels") {
+        if is_path_levels_error(err.message()) {
             extenddb_core::validation::number::operations::update_item_values(&input)
                 .err()
                 .unwrap_or(err)
