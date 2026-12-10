@@ -291,65 +291,91 @@ fn item_at(key: &Item, round: usize) -> Item {
     item
 }
 
+/// One `#[tokio::test]` per row of a data table, named by the row, so a
+/// failing row hides no other.
+macro_rules! cases {
+    ($run:path { $($name:ident($($arg:expr),+);)* }) => {$(
+        #[tokio::test]
+        async fn $name() {
+            $run($($arg),+).await;
+        }
+    )*};
+}
+
 /// A put or update on a TTL table whose caller gives up between its batch and
 /// its release, as a client that closes the connection does, leaves the key
 /// writable: the dropped request releases its claim in a task of its own
 /// instead of holding the key until the claim expires.
-#[tokio::test]
-async fn a_write_dropped_before_its_release_leaves_the_key_writable() {
+async fn a_write_dropped_before_its_release_leaves_the_key_writable(
+    tag: &str,
+    sort_key: bool,
+    update: bool,
+) {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    for (tag, sort_key) in [("uir7", false), ("uir8", true)] {
-        let (input, key) = claim_table(sort_key);
-        let (isolated, account) = table_fixture(tag, input, true).await;
-        let engine = &isolated.engine;
-        let key_info = &account.key_info;
-        let maps = ExpressionMaps::default();
-        for (round, update) in [false, true].into_iter().enumerate() {
-            let label = format!("sort key {sort_key}, update {update}");
-            let pause = test_hooks::pause_before_ttl_release(&key_info.account_id);
-            let dropped = if update {
-                tokio::select! {
-                    _ = update_hot(&isolated, &account, &key) => false,
-                    () = pause.reached() => true,
-                }
-            } else {
-                let write =
-                    engine.put_item(key_info, item_at(&key, round), false, None, &maps, None);
-                tokio::select! {
-                    _ = write => false,
-                    () = pause.reached() => true,
-                }
-            };
-            if !update {
-                let stored = engine.get_item(key_info, &key).await.expect("get_item");
-                assert_eq!(
-                    stored,
-                    Some(item_at(&key, round)),
-                    "{label}: the row at the release"
-                );
-            }
-            pause.release();
-            assert!(
-                dropped,
-                "{label}: the write answered before its caller gave up"
-            );
-            claim_within_2_s(&isolated, &account, &key, &label).await;
-        }
+    let (input, key) = claim_table(sort_key);
+    let (isolated, account) = table_fixture(tag, input, true).await;
+    let engine = &isolated.engine;
+    let key_info = &account.key_info;
+    let maps = ExpressionMaps::default();
+    let label = format!("sort key {sort_key}, update {update}");
+    let item = item_at(&key, 0);
+    if update {
+        // The update changes a stored item.
+        engine
+            .put_item(key_info, item.clone(), false, None, &maps, None)
+            .await
+            .expect("put_item");
     }
+    let pause = test_hooks::pause_before_ttl_release(&key_info.account_id);
+    let dropped = if update {
+        tokio::select! {
+            _ = update_hot(&isolated, &account, &key) => false,
+            () = pause.reached() => true,
+        }
+    } else {
+        let write = engine.put_item(key_info, item.clone(), false, None, &maps, None);
+        tokio::select! {
+            _ = write => false,
+            () = pause.reached() => true,
+        }
+    };
+    if !update {
+        let stored = engine.get_item(key_info, &key).await.expect("get_item");
+        assert_eq!(stored, Some(item), "{label}: the row at the release");
+    }
+    pause.release();
+    assert!(
+        dropped,
+        "{label}: the write answered before its caller gave up"
+    );
+    claim_within(&isolated, &account, &key, 2_000, &label).await;
 }
 
-/// Claim `key` with the image it stores and release the claim, retrying for
-/// up to 2 s after a caller gave up. Answers the stored item.
-async fn claim_within_2_s(
+mod a_write_dropped_before_its_release_leaves_the_key_writable {
+    // (tag, the table has a sort key, an UpdateItem writes the item instead
+    // of a PutItem)
+    cases!(super::a_write_dropped_before_its_release_leaves_the_key_writable {
+        no_sort_key_put("uir7", false, false);
+        no_sort_key_update("uir9", false, true);
+        sort_key_put("uir8", true, false);
+        sort_key_update("uir10", true, true);
+    });
+}
+
+/// Claim `key` with the image it stores and release the claim, retrying
+/// every 100 ms for up to `within_ms` after a caller gave up. Answers the
+/// stored item.
+async fn claim_within(
     isolated: &IsolatedEngine,
     account: &IsolatedAccount,
     key: &Item,
+    within_ms: u64,
     label: &str,
 ) -> Option<Item> {
     let (engine, key_info) = (&isolated.engine, &account.key_info);
-    for _ in 0..20 {
+    for _ in 0..=within_ms / 100 {
         let stored = engine.get_item(key_info, key).await.expect("get_item");
         match engine
             .acquire_ttl_mutation_claim(key_info, key, stored.as_ref())
@@ -367,7 +393,7 @@ async fn claim_within_2_s(
             Err(error) => panic!("{label}: claim: {error:?}"),
         }
     }
-    panic!("{label}: the key is held 2 s after the caller gave up");
+    panic!("{label}: the key is held {within_ms} ms after the caller gave up");
 }
 
 /// What writes the item before the delete.
@@ -394,17 +420,6 @@ fn transaction_put<'a>(
     }]
 }
 
-/// One `#[tokio::test]` per row of a data table, named by the row, so a
-/// failing row hides no other.
-macro_rules! cases {
-    ($run:path { $($name:ident($($arg:expr),+);)* }) => {$(
-        #[tokio::test]
-        async fn $name() {
-            $run($($arg),+).await;
-        }
-    )*};
-}
-
 /// After a PutItem or an UpdateItem on a TTL table, the next writer's claim
 /// on the item is seen by the writer after it, with the application clock
 /// 50 ms ahead of the Cassandra coordinator's (#1541).
@@ -419,7 +434,7 @@ macro_rules! cases {
 /// clock leads the coordinator's would, and every claim in that window was
 /// hidden. The batch now leaves the claim to a Paxos release, whatever the
 /// clocks do. Both branches of `put_item_impl` pin their batch's timestamp,
-/// so the PutItem runs on a table with a sort key and on one without.
+/// so each write runs on a table with a sort key and on one without.
 /// Each round is one write, then two claims on the image it wrote: the
 /// first must apply and the second must find the row held.
 async fn a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim(
@@ -436,7 +451,7 @@ async fn a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim(
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
     test_hooks::lead_update_item_timestamps(&key_info.account_id, 50_000);
-    for round in 0..20 {
+    for round in 0..50 {
         let label = format!("sort key {sort_key}, update {update}, round {round}");
         let image = if update {
             update_hot(&isolated, &account, &key)
@@ -482,6 +497,7 @@ mod a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim {
         no_sort_key_put("uir5", false, false);
         sort_key_put("uir6", true, false);
         no_sort_key_update("uir4", false, true);
+        sort_key_update("uir11", true, true);
     });
 }
 
@@ -724,7 +740,7 @@ mod a_write_that_stalls_past_its_claim_meets_a_delete {
 /// batch. The hook leads the UpdateItem that writes the item and the delete
 /// 200 ms, so the delete waits about 200 ms after its batch, and the caller
 /// in the wait gives up after 100 ms. The key must then accept a claim
-/// within 2 s, and hold the item only when the caller gave up before the
+/// within 300 ms, and hold the item only when the caller gave up before the
 /// batch.
 async fn a_delete_whose_caller_gives_up_releases_its_claim(
     tag: &str,
@@ -764,7 +780,7 @@ async fn a_delete_whose_caller_gives_up_releases_its_claim(
             gave_up,
             "{label}: the delete answered before its caller gave up"
         );
-        let stored = claim_within_2_s(&isolated, &account, &key, &label).await;
+        let stored = claim_within(&isolated, &account, &key, 300, &label).await;
         assert_eq!(stored.is_some(), after_claim, "{label}: the item is stored");
     }
     test_hooks::clear_update_item_losses(&key_info.account_id);
