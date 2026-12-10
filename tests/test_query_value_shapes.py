@@ -491,9 +491,8 @@ class TestNullNameBesideAnInvalidStartKey:
     """An ExclusiveStartKey with an empty AttributeValue answers its own text
     beside a null name, not the empty name (measured by the reviewers of #1617
     on 2026-12-08). The service words it "The provided starting key is
-    invalid: Supplied AttributeValue is empty, ..."; extenddb answers the
-    deserializer's text without the first part, so the row matches the part
-    both share."""
+    invalid: Supplied AttributeValue is empty, ...", as extenddb does since
+    #1444; the row checks the part after the prefix."""
 
     @pytest.mark.parametrize("names_first", [True, False], ids=["names first", "names last"])
     def test_start_key(self, dynamodb_client, ss_table, names_first):
