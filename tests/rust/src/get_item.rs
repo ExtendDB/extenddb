@@ -496,3 +496,54 @@ async fn get_item_with_null_types() {
         .unwrap();
     check_item(c, &t.simple_key_string, &item).await;
 }
+
+// ========== ATTRIBUTESTOGET NAMES AN ATTRIBUTE TWICE ==========
+
+const DUPLICATE_ATTRIBUTE_TEXT: &str =
+    "One or more parameter values were invalid: Duplicate value in attribute name: a";
+
+#[tokio::test]
+async fn get_item_attributes_to_get_repeated_name_rejected() {
+    let c = client();
+    let t = tables().await;
+    let item = create_item(&t.simple_key_string);
+    let key = get_key(&t.simple_key_string, &item);
+    let err = c
+        .get_item()
+        .table_name(&t.simple_key_string)
+        .set_key(Some(key))
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .send()
+        .await
+        .expect_err("a repeated AttributesToGet name must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
+}
+
+#[tokio::test]
+async fn get_item_attributes_to_get_repeated_name_rejected_before_table_lookup() {
+    let c = client();
+    let key = HashMap::from([(HASH_KEY_S.to_owned(), s("alice"))]);
+    let err = c
+        .get_item()
+        .table_name("no_such_table_for_atg_repeat")
+        .set_key(Some(key))
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .send()
+        .await
+        .expect_err("a repeated AttributesToGet name must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
+}
