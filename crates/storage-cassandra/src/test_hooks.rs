@@ -10,6 +10,10 @@
 //!
 //! The hooks:
 //!
+//! * a failed schema agreement wait in one GSI backfill recovery pass of an
+//!   engine, as when the live nodes disagree, which a single node never
+//!   does, so a test can see that pass leave a CREATING index and its table
+//!   as they are;
 //! * the heartbeat period of the jobs of one account, in place of
 //!   [`extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL`], so a test
 //!   can watch a short create or restore beat;
@@ -78,6 +82,9 @@
 //!   of one row's rewrite after its first write or after its transaction, so
 //!   a test can see the serial re-read settle a lost rewrite and see where a
 //!   stopped rewrite leaves the row listed;
+//! * a pause in a put or update on a TTL table between its batch and the
+//!   release of its claim, so a test can drop the request there, as a client
+//!   that gives up does, and see the claim released;
 //! * a pause in one row's `rewrite_store` between the new root's status
 //!   entry and the lightweight transaction, so a test can delete or move
 //!   the row in that gap and see the transaction's conditions and the
@@ -92,7 +99,11 @@
 //! * a lost version check on the write of `update_item_impl`, a lost TTL claim
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
-//!   attempt waits in, and how many.
+//!   attempt waits in, and how many;
+//! * a lead on the timestamp `update_item_impl` and `put_item_impl` pin for
+//!   their claimed batch, the shape of an application host whose clock runs
+//!   ahead of the Cassandra coordinator's, so a test can see what that batch
+//!   hides.
 
 use std::time::Duration;
 
@@ -163,6 +174,7 @@ mod armed {
 
     #[derive(Default)]
     pub(super) struct Hooks {
+        pub(super) failed_control_plane_agreements: std::collections::HashSet<String>,
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
         pub(super) before_prepare_marker: HashMap<String, Arc<Pause>>,
@@ -188,6 +200,7 @@ mod armed {
         pub(super) rewrite_stops: HashMap<String, RewriteStop>,
         pub(super) before_rewrite_write: HashMap<String, Arc<Pause>>,
         pub(super) before_deleted_write: HashMap<String, Arc<Pause>>,
+        pub(super) before_ttl_release: HashMap<String, Arc<Pause>>,
         pub(super) after_delete_claim: HashMap<String, Arc<Pause>>,
         pub(super) after_deleted_write: HashMap<String, Arc<Pause>>,
         pub(super) before_tombstone_removal: HashMap<String, Arc<Pause>>,
@@ -203,6 +216,7 @@ mod armed {
         pub(super) update_item_lost_writes: HashMap<String, usize>,
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
+        pub(super) update_item_timestamp_lead: HashMap<String, i64>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -217,6 +231,39 @@ mod armed {
 
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
+
+/// Make the next schema agreement wait of a GSI backfill recovery pass of
+/// the engine on `keyspace_prefix` fail, as it fails while the live nodes
+/// disagree. Taken once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .insert(keyspace_prefix.to_owned());
+    });
+}
+
+/// `wait`, the schema agreement wait of a GSI backfill recovery pass of the
+/// engine on `keyspace_prefix`, or a failure without running it if a test
+/// armed [`fail_control_plane_agreement`].
+pub(crate) async fn control_plane_agreement(
+    keyspace_prefix: &str,
+    wait: impl std::future::Future<Output = Result<(), extenddb_storage::migrations::MigrationError>>,
+) -> Result<(), extenddb_storage::migrations::MigrationError> {
+    #[cfg(feature = "test-hooks")]
+    if armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .remove(keyspace_prefix)
+    }) {
+        return Err(extenddb_storage::migrations::MigrationError::Store(
+            "test hook: the live Cassandra nodes did not agree on the schema".to_owned(),
+        ));
+    }
+    let _ = keyspace_prefix;
+    wait.await
+}
 
 /// Make the jobs of `account_id` heartbeat every `interval` instead of
 /// `JOB_HEARTBEAT_INTERVAL`.
@@ -1142,6 +1189,30 @@ pub(crate) async fn after_deleted_write(backup_arn: &str) {
     let _ = backup_arn;
 }
 
+/// Pause the next put or update on tables of `account_id` that holds a TTL
+/// claim, after its batch and before the release of the claim. The pause is
+/// taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_ttl_release
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause before the TTL claim release of a put
+/// or update on tables of `account_id`.
+pub(crate) async fn before_ttl_release(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_ttl_release.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
 /// Hold here if a test armed a pause for the tombstone removal of
 /// `backup_arn`.
 pub(crate) async fn before_tombstone_removal(backup_arn: &str) {
@@ -1299,8 +1370,9 @@ pub fn lose_update_item_claims(account_id: &str, count: usize) {
     });
 }
 
-/// Record the window of every retry sleep of `update_item_impl` on tables of
-/// `account_id`, and skip the sleeps, until [`take_update_item_sleeps`].
+/// Record the window of every retry sleep of `update_item_impl`,
+/// `put_item_impl` and `delete_item_impl` on tables of `account_id`, and skip
+/// the sleeps, until [`take_update_item_sleeps`].
 #[cfg(feature = "test-hooks")]
 pub fn record_update_item_sleeps(account_id: &str) {
     armed::with_hooks(|hooks| {
@@ -1323,12 +1395,28 @@ pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
     })
 }
 
-/// Disarm the lost writes and lost claims armed for `account_id`.
+/// Stamp the claimed batch of every `update_item_impl` and `put_item_impl`
+/// call on tables of `account_id` `lead` ahead of the clock reading it pins,
+/// until
+/// [`clear_update_item_losses`].
+#[cfg(feature = "test-hooks")]
+pub fn lead_update_item_timestamps(account_id: &str, lead: Duration) {
+    armed::with_hooks(|hooks| {
+        hooks.update_item_timestamp_lead.insert(
+            account_id.to_owned(),
+            i64::try_from(lead.as_micros()).expect("a lead below 292,000 years"),
+        );
+    });
+}
+
+/// Disarm the lost writes, lost claims and timestamp lead armed for
+/// `account_id`.
 #[cfg(feature = "test-hooks")]
 pub fn clear_update_item_losses(account_id: &str) {
     armed::with_hooks(|hooks| {
         hooks.update_item_lost_writes.remove(account_id);
         hooks.update_item_lost_claims.remove(account_id);
+        hooks.update_item_timestamp_lead.remove(account_id);
     });
 }
 
@@ -1368,6 +1456,27 @@ fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: 
             true
         }
         _ => false,
+    }
+}
+
+/// The microseconds a test asked `update_item_impl` and `put_item_impl` on
+/// `account_id` to add to the timestamp they pin for their claimed batch; 0
+/// when none is armed.
+pub(crate) fn update_item_timestamp_lead_micros(account_id: &str) -> i64 {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| {
+            hooks
+                .update_item_timestamp_lead
+                .get(account_id)
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        0
     }
 }
 

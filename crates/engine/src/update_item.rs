@@ -194,7 +194,7 @@ pub(crate) async fn handle_update_item_with(
     // Some("") still errors via parse_update_expr_checked. The checked parse
     // runs the service's ordered walk over the parsed actions (function
     // names, operand counts and types, undefined references, repeated
-    // sections) and then the overlapping-path rule, all ahead of the table
+    // sections) and then the overlap and conflict path rule, all ahead of the table
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
         crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
