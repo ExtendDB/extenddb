@@ -500,9 +500,9 @@ mod a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim {
 /// With a trailing clock the pinned time is below the item's cells, which a
 /// delete at the pinned time alone left in place. Each table shape also runs
 /// with items that TransactWriteItems wrote, whose row marker cell deletes
-/// leave. The hook leads or lags the delete, the UpdateItem and the
-/// transaction's start time, as a host whose clock is off would, and not
-/// PutItem.
+/// leave. The write before the delete runs with the hook's lead at 0. The
+/// hook then leads or lags the delete and the transaction's start time, as
+/// a host whose clock is off would.
 async fn delete_then_claims_or_transaction(
     tag: &str,
     sort_key: bool,
@@ -524,16 +524,17 @@ async fn delete_then_claims_or_transaction(
         if sort_key { " AND sk_s = 's'" } else { "" }
     );
     let maps = ExpressionMaps::default();
-    test_hooks::lead_update_item_timestamps(&key_info.account_id, lead_micros);
 
     for round in 0..20 {
         let label = format!(
             "sort key {sort_key}, written by {writer:?}, then a transaction \
              {then_transaction}, lead {lead_micros} us, round {round}"
         );
-        // A PutItem, which the hook does not lead, written within the lead
-        // of the last round's delete would land below its tombstones, so
-        // each round starts after the lead.
+        // The hook leads PutItem too (#1586), so the write runs with the
+        // lead at 0: with a lag, its cells are above the delete's pinned
+        // time. A write within the lead of the last round's delete would
+        // land below its tombstones, so each round starts after the lead.
+        test_hooks::lead_update_item_timestamps(&key_info.account_id, 0);
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         match writer {
             Writer::PutItem => engine
@@ -547,6 +548,7 @@ async fn delete_then_claims_or_transaction(
                 .map(drop),
         }
         .unwrap_or_else(|e| panic!("{label}: the write: {e:?}"));
+        test_hooks::lead_update_item_timestamps(&key_info.account_id, lead_micros);
         let deleted = engine
             .delete_item(key_info, &key, true, None, &maps, None)
             .await
