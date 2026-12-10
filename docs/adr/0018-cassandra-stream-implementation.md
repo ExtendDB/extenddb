@@ -177,6 +177,7 @@ Limits:
 - A batch that Cassandra applies from its batchlog after the write saw a timeout can store a record below a reader that has passed its number.
 - A TTL retry that runs after the hold ends, 1,800 s after this server's last attempt or after a restart, can store the REMOVE record below a reader that passed its number.
 - When another server runs the retry of a stopped TTL attempt, GetRecords on this server returns no record of that shard above the kept number for up to 1,800 s after this server's last attempt.
+- When a TTL claim LWT fails with a timeout after Paxos commits it, the attempt returns an error before it keeps the saved REMOVE number. Nothing holds the number until a retry keeps it, so the retry can store the record below a reader that passed the number.
 - A server whose clock leads another server's holds that server's readers back by the skew.
 - A LATEST iterator, or an AT_TIMESTAMP iterator past the newest record, starts after the newest stored record, so it does not return a record held below that point (#1686).
 

@@ -230,10 +230,11 @@ pub fn release_sequence(hlc: &SharedHlc, shard_id: &str, sequence_number: &str) 
 /// write with a higher number can store its record first. A reader that
 /// returned that record would move past the lower number and never see its
 /// record. Below the limit, each number this server took is stored, or its
-/// record will not be stored. Three cases are outside this: a batch the
+/// record will not be stored. Four cases are outside this: a batch the
 /// coordinator applies from its batchlog after the write saw a timeout, a TTL
-/// REMOVE whose kept number passed its time before the retry stored it, and
-/// the numbers another server took.
+/// REMOVE whose kept number passed its time before the retry stored it, a TTL
+/// REMOVE whose claim LWT committed and returned an error, and the numbers
+/// another server took.
 pub fn read_limit(hlc: &SharedHlc, shard_id: &str) -> String {
     let mut clock = hlc
         .lock()
