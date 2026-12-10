@@ -121,6 +121,15 @@ jobs:
         run: cargo test -p extenddb-storage-cassandra --test ttl_update_state
         env:
           EXTENDDB_TEST_CASSANDRA: required
+      - name: The catalog-check command test
+        # `extenddb catalog-check` run as the Cassandra binary: it opens no
+        # PostgreSQL connection, it refuses a catalog that no `init`
+        # created, and after `init` it exits 0 and prints the checks that
+        # did not run (crates/bin/tests/catalog_check.rs).
+        if: ${{ !cancelled() }}
+        run: cargo test -p extenddb --no-default-features --features cassandra --test catalog_check
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
       - name: Direct storage-trait integration tests
         # Ported from the plug-in repo's tests/rust suite. Each test
         # provisions its own account and keyspace, and a GSI backfill
@@ -132,6 +141,18 @@ jobs:
         # It runs after a failed TTL step too, so a run reports both suites.
         if: ${{ !cancelled() }}
         run: cargo test -p extenddb-storage-cassandra --features test-hooks --test direct_integration
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
+      - name: Scan past deleted rows on a node that times range reads out
+        # One test of the step above again, on the node after `nodetool
+        # settimeout range 20`: its reads of many deleted rows time out after
+        # 20 ms, and each one runs again with half the rows (#1511). This is
+        # the last step, so no later step sees the 20 ms timeout.
+        if: ${{ !cancelled() }}
+        run: |
+          docker exec ${{ job.services.cassandra.id }} nodetool settimeout range 20
+          cargo test -p extenddb-storage-cassandra --features test-hooks --test direct_integration -- \
+            --exact scan_sort_key_types::test_scan_after_items_past_partitions_with_many_deleted_rows
         env:
           EXTENDDB_TEST_CASSANDRA: required
 

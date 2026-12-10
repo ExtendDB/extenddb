@@ -152,7 +152,7 @@ fn conflict_answer(
                  {stored}"
             ))
         }
-        (TimeToLiveStatus::Enabled | TimeToLiveStatus::Enabling, Some(_)) if requested_enabled => {
+        (TimeToLiveStatus::Enabled | TimeToLiveStatus::Enabling, _) if requested_enabled => {
             DynamoDbError::ValidationException("TimeToLive is already enabled".to_owned())
         }
         (TimeToLiveStatus::Disabled | TimeToLiveStatus::Disabling, _) if !requested_enabled => {
@@ -188,8 +188,6 @@ pub async fn handle_update_time_to_live(
     validate_table_name(&input.table_name, &ctx.limits)?;
     validate_ttl_attribute_name(&input.time_to_live_specification.attribute_name)?;
 
-    // S4: Idempotency check — DynamoDB rejects enabling TTL when already
-    // enabled, and disabling when already disabled.
     let current = ctx
         .storage
         .describe_ttl(&ctx.account_id, &input.table_name)
@@ -458,6 +456,27 @@ mod tests {
         }
     }
 
+    /// A disable naming another attribute is refused with the stored name. The
+    /// comparison is byte-exact: `TTL` and `ttl ` are other attributes than
+    /// `ttl`. A disable with the stored name, or on a table without a stored
+    /// name, passes.
+    #[test]
+    fn disable_naming_another_attribute_is_refused() {
+        use TimeToLiveStatus::Enabled;
+        let check = |name, requested| {
+            check_disable_attribute(&state(Enabled, name), false, requested)
+                .err()
+                .map(message)
+        };
+        assert_eq!(check(Some("ttl"), "ttl"), None);
+        assert_eq!(check(None, "ttl"), None);
+        for requested in ["other", "TTL", "ttl "] {
+            assert_eq!(check(Some("ttl"), requested).as_deref(), Some(DIFFERENT));
+        }
+        // An enable is never refused here.
+        assert!(check_disable_attribute(&state(Enabled, Some("ttl")), true, "other").is_ok());
+    }
+
     #[test]
     fn valid_ttl_attribute_names() {
         assert!(validate_ttl_attribute_name("ttl").is_ok());
@@ -540,6 +559,8 @@ mod tests {
         for status in [Disabled, Disabling] {
             assert_eq!(gate(status, None, false, "ttl").as_deref(), Some(OFF));
         }
+        // An ENABLED table without a stored name still answers a repeat enable.
+        assert_eq!(gate(Enabled, None, true, "ttl").as_deref(), Some(ON));
         // A request that is not a repeat of the state it is moving to keeps
         // the retry text.
         assert_eq!(gate(Disabling, None, true, "ttl").as_deref(), Some(RETRY));
