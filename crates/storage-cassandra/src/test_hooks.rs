@@ -980,8 +980,9 @@ pub(crate) async fn gsi_worker_before_wait(keyspace_prefix: &str, worker_id: u64
 }
 
 /// Arm a pause in the next GSI backfill of the table `table_id`, after the
-/// index writes of a full page and before the read of the token that starts
-/// the next page. Taken once, then disarmed.
+/// index writes of a page, or of the rest of the partition the page ended
+/// in, and before the read of the token that starts the next page. Taken
+/// once, then disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn pause_before_backfill_token(table_id: &str) -> std::sync::Arc<Pause> {
     let pause = std::sync::Arc::new(Pause::new());

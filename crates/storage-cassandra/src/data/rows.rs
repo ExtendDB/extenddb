@@ -137,6 +137,13 @@ pub(super) async fn rows_of(
     Ok(body.into_rows().unwrap_or_default())
 }
 
+/// The error of a read of [`rows_of`] that failed with `error`, as
+/// `query_rows` maps it.
+pub(super) fn read_failed(context: &str, error: &CdrsError) -> StorageError {
+    tracing::error!("{context} query failed: {error}");
+    StorageError::from_driver(format!("{context}: {error}"), Stmt::Read, error)
+}
+
 /// Up to `limit` rows of a scan within the inclusive `token_bounds` (the
 /// whole ring when `None`). With no `position`, the rows from the lower
 /// bound. Else the rows after `position`: the rest of its partition past its
@@ -235,14 +242,7 @@ where
                 *limit /= 2;
                 *ceiling = *limit;
             }
-            Err((context, error)) => {
-                tracing::error!("{context} query failed: {error}");
-                return Err(StorageError::from_driver(
-                    format!("{context}: {error}"),
-                    Stmt::Read,
-                    &error,
-                ));
-            }
+            Err((context, error)) => return Err(read_failed(context, &error)),
         }
     }
 }

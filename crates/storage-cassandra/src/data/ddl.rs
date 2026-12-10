@@ -432,6 +432,8 @@ pub(crate) async fn backfill_gsi(
     projection: &extenddb_core::types::Projection,
 ) -> Result<(), StorageError> {
     use crate::data::index::{insert_index_row_multi, item_has_index_keys, project_item_for_index};
+    use cdrs_tokio::error::Error as CdrsError;
+    use cdrs_tokio::frame::message_error::ErrorType;
     use cdrs_tokio::types::IntoRustByName as _;
 
     const PAGE_SIZE: i64 = 500;
@@ -473,13 +475,30 @@ pub(crate) async fn backfill_gsi(
     loop {
         let rows = if let (Some((pk, after)), Some(query)) = (&in_partition, &partition_page_query)
         {
-            crate::cassandra_util::query_rows::<StorageError>(
-                session,
-                query,
-                cdrs_tokio::query_values!(pk.as_str(), after.clone()),
-                "backfill_gsi",
-            )
-            .await?
+            let values = vec![pk.as_str().into(), after.clone()];
+            match super::rows::rows_of(session, query, values, "backfill_gsi").await {
+                Ok(rows) => rows,
+                // Cassandra refuses a read that passes more deleted rows than
+                // its `tombstone_failure_threshold` (#1642). The backfill then
+                // takes the read as the end of the partition, and the items
+                // in the rest of it are not indexed. Under protocol V4 the
+                // error carries no reason code. Cassandra 4.1 names each
+                // replica's reason in the message
+                // (`READ_TOO_MANY_TOMBSTONES from <replica>`).
+                Err((context, CdrsError::Server { body, .. }))
+                    if matches!(body.ty, ErrorType::ReadFailure(_))
+                        && body.message.contains("READ_TOO_MANY_TOMBSTONES") =>
+                {
+                    tracing::warn!(
+                        "{context}: index {index_name} of table {account_keyspace}.{base_table}: \
+                         Cassandra refused the read of the rest of a partition ({}); the items \
+                         in the rest of it are not indexed",
+                        body.message
+                    );
+                    Vec::new()
+                }
+                Err((context, error)) => return Err(super::rows::read_failed(context, &error)),
+            }
         } else if let Some(tok) = last_token {
             crate::cassandra_util::query_rows::<StorageError>(
                 session,
