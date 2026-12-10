@@ -121,6 +121,9 @@ mod stream_disable;
 mod stream_endings;
 #[path = "direct/stream_ownership.rs"]
 mod stream_ownership;
+#[path = "direct/stream_unstored_number.rs"]
+#[cfg(feature = "test-hooks")]
+mod stream_unstored_number;
 #[path = "direct/streams.rs"]
 mod streams;
 #[path = "direct/table_engine.rs"]
