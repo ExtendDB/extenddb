@@ -13,15 +13,23 @@ three rounds:
   WriteCapacityUnits, and the counter reads 1. Each other send answers 200
   with ReadCapacityUnits, a replay, or TransactionInProgressException with
   `Message` "Transaction from previous request is still in progress": all
-  seven answered TransactionInProgressException in most rounds, and some or
-  all of them replayed in others.
+  seven answered TransactionInProgressException in most rounds, and one or
+  more replayed in others.
 - Eight sends of a transaction that cancels (a ConditionCheck
   `attribute_exists(pk)` on a missing key, or an INSERT of an existing
   item): each send answers TransactionCanceledException or
   TransactionInProgressException, and nothing is written. The service also
-  answered InternalServerError to 1 of 24 such sends at 8 (2026-12-08; 0 of
-  48 on 2026-12-09) and to 1 to 5 of 32 at 32, so the cancel tests accept
-  at most one InternalServerError among the 8 answers.
+  answered InternalServerError to 1 of 24 such sends at 8 (2026-12-08), 0
+  of 48 (2026-12-09), 2 in 1 of 4 rounds and 0 in 20 other rounds
+  (2026-12-10), and to 1 to 5 of 32 at 32, so the cancel tests accept at
+  most two InternalServerError among the 8 answers.
+- Eight sends of a committed token at once, 0.2 s and 1 s after the
+  commit: 160 of 160 replayed (2026-12-10).
+- A send of 98 Puts and `ADD c :one` in flight, and 7 sends of the same
+  token with another ReturnConsumedCapacity 5 ms later: 133 of 140 answered
+  IdempotentParameterMismatchException. In the one round where one of the
+  7 won the token, the first send answered the mismatch and the other 6
+  TransactionInProgressException (2026-12-10).
 - A same-token send after a cancelled one, with the condition then true:
   200 with WriteCapacityUnits, and the items are written. The token of a
   cancelled transaction does not answer as a replay. (A send after the cancel
@@ -42,6 +50,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 import uuid
 
 import boto3
@@ -56,7 +65,7 @@ PUTS = 20
 IN_PROGRESS_MESSAGE = "Transaction from previous request is still in progress"
 # The most InternalServerError answers the service gave to 8 sends of a
 # cancelling transaction in one round.
-MAX_SERVICE_ERRORS = 1
+MAX_SERVICE_ERRORS = 2
 
 
 @pytest.fixture(scope="module")
@@ -303,3 +312,98 @@ def test_a_send_after_a_cancel_runs_as_a_new_request(client, dynamodb_client, ta
     )
     assert "WriteCapacityUnits" in resp["ConsumedCapacity"][0]
     assert _written(dynamodb_client, table, prefix) == 5
+
+
+def _together(sends) -> list[dict]:
+    """Run each callable in `sends` at once; return each answer as in
+    `_concurrently`, in the order of `sends`."""
+    answers: list[dict] = [{} for _ in sends]
+    start = threading.Barrier(len(sends))
+
+    def one(i: int) -> None:
+        start.wait()
+        try:
+            resp = sends[i]()
+            answers[i] = {"capacity": resp["ConsumedCapacity"]}
+        except ClientError as e:
+            answers[i] = {"error": (e.response["Error"]["Code"], e.response["Error"].get("Message"))}
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(len(sends))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return answers
+
+
+def _counter_update(table: str, counter: str) -> dict:
+    return {
+        "Update": {
+            "TableName": table,
+            "Key": {"pk": {"S": counter}},
+            "UpdateExpression": "ADD c :one",
+            "ExpressionAttributeValues": {":one": {"N": "1"}},
+        }
+    }
+
+
+def test_concurrent_sends_of_a_committed_token_replay(client, dynamodb_client, table):
+    prefix = uuid.uuid4().hex[:12]
+    counter = f"{prefix}-counter"
+    items = _puts(table, prefix) + [_counter_update(table, counter)]
+    token = f"tok-{uuid.uuid4().hex}"
+    first = client.transact_write_items(
+        TransactItems=items, ClientRequestToken=token, ReturnConsumedCapacity="TOTAL"
+    )
+    assert "WriteCapacityUnits" in first["ConsumedCapacity"][0]
+    time.sleep(0.2)
+
+    answers = _send_concurrently(client, items, token)
+
+    assert all("ReadCapacityUnits" in a.get("capacity", [{}])[0] for a in answers), answers
+    got = dynamodb_client.get_item(
+        TableName=table, Key={"pk": {"S": counter}}, ConsistentRead=True
+    )
+    assert got["Item"]["c"] == {"N": "1"}
+
+
+def test_sends_with_other_parameters_during_a_send_answer_mismatch(
+    client, dynamodb_client, table
+):
+    prefix = uuid.uuid4().hex[:12]
+    counter = f"{prefix}-counter"
+    items = [
+        {"Put": {"TableName": table, "Item": {"pk": {"S": f"{prefix}-{i:02d}"}}}}
+        for i in range(98)
+    ] + [_counter_update(table, counter)]
+    token = f"tok-{uuid.uuid4().hex}"
+
+    def send(capacity: str, delay: float):
+        def run():
+            time.sleep(delay)
+            return client.transact_write_items(
+                TransactItems=items, ClientRequestToken=token, ReturnConsumedCapacity=capacity
+            )
+
+        return run
+
+    kinds = ["TOTAL"] + ["INDEXES"] * 7
+    answers = _together([send("TOTAL", 0)] + [send("INDEXES", 0.005)] * 7)
+
+    winners = [
+        i for i, a in enumerate(answers) if "WriteCapacityUnits" in a.get("capacity", [{}])[0]
+    ]
+    assert len(winners) == 1, answers
+    for i, a in enumerate(answers):
+        if i == winners[0]:
+            continue
+        if kinds[i] == kinds[winners[0]]:
+            assert a.get("error") == ("TransactionInProgressException", IN_PROGRESS_MESSAGE) or (
+                "ReadCapacityUnits" in a.get("capacity", [{}])[0]
+            ), (i, answers)
+        else:
+            assert a.get("error", ("",))[0] == "IdempotentParameterMismatchException", (i, answers)
+    got = dynamodb_client.get_item(
+        TableName=table, Key={"pk": {"S": counter}}, ConsistentRead=True
+    )
+    assert got["Item"]["c"] == {"N": "1"}
