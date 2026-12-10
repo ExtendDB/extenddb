@@ -55,6 +55,36 @@ pub fn check_get_item_request(
     Ok(CheckedGetItem { input, projection })
 }
 
+/// [`check_get_item_request`] for a body the deserializer reads; `Ok(None)`
+/// for a body with a member it refuses for its JSON type, or without a `Key`
+/// (see `wrong_type_members`). The server made no check of a `GetItem` body
+/// before the IAM decision before #1191, so such a body is checked by the
+/// handler after the decision, as it was.
+///
+/// # Errors
+///
+/// The `SerializationException` or `ValidationException` of the first fault.
+pub fn check_get_item_request_if_read(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<Option<CheckedGetItem>, DynamoDbError> {
+    use serde::Deserialize;
+    match GetItemInput::deserialize(body) {
+        Ok(input) => {
+            let projection = checked_projection(&input, limits)?;
+            Ok(Some(CheckedGetItem { input, projection }))
+        }
+        Err(err) => {
+            let stand_in = [("Key", Value::Object(serde_json::Map::new()))];
+            if crate::wrong_type::wrong_type_members::<GetItemInput>(body, &stand_in).is_empty() {
+                Err(crate::deserialize_error(err))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// The checks of a `GetItem` request that read no table, in the service's
 /// order, and the compiled projection.
 fn checked_projection(

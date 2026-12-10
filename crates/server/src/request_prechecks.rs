@@ -13,14 +13,16 @@
 //! check that needs the table, such as the key schema check of a key
 //! condition, stays after authorization.
 //!
-//! A body with a string in `ConsistentRead` or `ScanIndexForward`, or a
-//! `Limit` that is a number but not an integer, gets exactly the checks the
-//! server made before the decision before this module, in the same order
+//! A body with a member ExtendDB's deserializer refuses for its JSON type (a
+//! string or a number in `ConsistentRead`, a null in `ScanIndexForward`, a
+//! string in `Limit`, no `Key`) gets exactly the checks the server made
+//! before the decision before this module, in the same order
 //! (`validate_query_request_body`, then `refuse_duplicate_key_condition`, for
 //! a Query; none for a GetItem), so every principal gets the same answer for
 //! it as before. The handler checks the rest after the decision. The service
-//! reads some of these members where ExtendDB's deserializer refuses them;
-//! that divergence is older than this module and is not changed here.
+//! reads some of these members where ExtendDB's deserializer refuses them
+//! (#1845). A Query `ExpressionAttributeNames` value of another JSON type,
+//! which #1191 records, is checked here as the other faults are.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
@@ -87,33 +89,17 @@ fn checked_marked(
     limits: &LimitsConfig,
 ) -> Result<Option<PreChecked>, (DynamoDbError, bool)> {
     match operation {
-        "Query" if reads_a_coerced_member(operation, input) => {
-            checked_before(input, limits).map_err(|fault| (fault, true))?;
-            Ok(None)
-        }
         "Query" => extenddb_engine::check_query_request_marked(
             input.clone(),
             &crate::leading_keys::names_map(input),
             limits,
         )
-        .map(|checked| Some(PreChecked::Query(Box::new(checked)))),
-        "GetItem" if reads_a_coerced_member(operation, input) => Ok(None),
-        "GetItem" => extenddb_engine::check_get_item_request(input.clone(), limits)
-            .map(|checked| Some(PreChecked::GetItem(checked)))
+        .map(|checked| checked.map(|checked| PreChecked::Query(Box::new(checked)))),
+        "GetItem" => extenddb_engine::check_get_item_request_if_read(input, limits)
+            .map(|checked| checked.map(PreChecked::GetItem))
             .map_err(|fault| (fault, false)),
         _ => Ok(None),
     }
-}
-
-/// The checks the server made on a Query before the decision before this
-/// module, in the same order.
-fn checked_before(input: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
-    extenddb_engine::query_key_values::validate_query_request_body(input)?;
-    extenddb_engine::refuse_duplicate_key_condition(
-        input,
-        &crate::leading_keys::names_map(input),
-        limits,
-    )
 }
 
 /// Run a checked request in the engine.
@@ -157,19 +143,6 @@ pub(crate) fn record_refusal(
             total_us: handler_start.elapsed().as_micros() as f64,
         },
     );
-}
-
-/// Whether `input` has a member ExtendDB's deserializer refuses and the
-/// service may read: a string in `ConsistentRead`, or in `ScanIndexForward` on
-/// `Query`, and a number in `Limit` on `Query` that is not an integer.
-fn reads_a_coerced_member(operation: &str, input: &Value) -> bool {
-    let string = |member: &str| input.get(member).is_some_and(Value::is_string);
-    string("ConsistentRead")
-        || (operation == "Query"
-            && (string("ScanIndexForward")
-                || input
-                    .get("Limit")
-                    .is_some_and(|limit| limit.is_number() && limit.as_i64().is_none())))
 }
 
 #[cfg(test)]
@@ -309,6 +282,89 @@ mod tests {
                            "ExpressionAttributeValues": {":own": {"S": "alice"}},
                            "ExpressionAttributeNames": {"#k": 5}, "ConsistentRead": "yes"});
         assert!(matches!(checked("Query", &names), Ok(None)));
+    }
+
+    /// A member the deserializer refuses for its JSON type leaves the body
+    /// to the handler, as before the checks moved here.
+    #[test]
+    fn a_body_with_a_member_of_another_json_type_is_left_to_the_handler() {
+        let key = json!({"pk": {"S": "alice"}});
+        let query = |member: Value| {
+            let mut body = json!({"TableName": "t", "KeyConditionExpression": "pk = :own",
+                                  "ExpressionAttributeValues": {":own": {"S": "alice"}}});
+            if let (Some(body), Value::Object(member)) = (body.as_object_mut(), member) {
+                body.extend(member);
+            }
+            ("Query", body)
+        };
+        let rows = [
+            query(json!({"ConsistentRead": 1})),
+            query(json!({"ConsistentRead": 0})),
+            query(json!({"ConsistentRead": [true]})),
+            query(json!({"ScanIndexForward": 1})),
+            query(json!({"ScanIndexForward": null})),
+            query(json!({"ReturnConsumedCapacity": null})),
+            query(json!({"ReturnConsumedCapacity": 1})),
+            query(json!({"Limit": "5"})),
+            query(json!({"Limit": true})),
+            query(json!({"ExclusiveStartKey": "x"})),
+            query(json!({"Select": 1})),
+            query(json!({"IndexName": 5})),
+            query(json!({"FilterExpression": 5})),
+            query(json!({"KeyConditionExpression": 5})),
+            query(json!({"ProjectionExpression": 5})),
+            query(json!({"ExpressionAttributeNames": {"#k": 5}, "ConsistentRead": 1})),
+            (
+                "GetItem",
+                json!({"TableName": "t", "Key": key, "ConsistentRead": 1}),
+            ),
+            (
+                "GetItem",
+                json!({"TableName": "t", "Key": key, "ConsistentRead": [true]}),
+            ),
+            (
+                "GetItem",
+                json!({"TableName": "t", "Key": key, "ReturnConsumedCapacity": null}),
+            ),
+            (
+                "GetItem",
+                json!({"TableName": "t", "Key": key, "ProjectionExpression": 5}),
+            ),
+            (
+                "GetItem",
+                json!({"TableName": "t", "Key": key, "ProjectionExpression": "#n",
+                               "ExpressionAttributeNames": {"#n": 5}}),
+            ),
+            (
+                "GetItem",
+                json!({"TableName": "t", "Key": key, "ConsistentRead": 1,
+                               "ProjectionExpression": "#n", "ExpressionAttributeNames": {"n": "a"}}),
+            ),
+            ("GetItem", json!({"TableName": "t", "Key": "x"})),
+            ("GetItem", json!({"TableName": "t", "Key": null})),
+            ("GetItem", json!({"TableName": "t"})),
+        ];
+        for (operation, input) in rows {
+            let got = checked(operation, &input);
+            assert!(
+                matches!(got, Ok(None)),
+                "{operation} {input}: {:?}",
+                got.err()
+            );
+        }
+    }
+
+    /// #1191 records a Query names value of another JSON type answered with
+    /// `SerializationException` for a principal the policy denies.
+    #[test]
+    fn a_query_name_of_another_json_type_is_refused() {
+        let input = json!({"TableName": "t", "KeyConditionExpression": "pk = :own AND sk = :b",
+                           "ExpressionAttributeNames": {"#k": 5},
+                           "ExpressionAttributeValues": {":own": {"S": "alice"}, ":b": {"S": "x"}}});
+        assert!(matches!(
+            checked("Query", &input),
+            Err(DynamoDbError::SerializationException(_))
+        ));
     }
 
     #[test]

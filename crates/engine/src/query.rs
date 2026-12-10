@@ -31,12 +31,12 @@ use crate::start_key::{
 };
 use crate::{DispatchMetrics, DispatchResult};
 
+mod marked;
 mod request_checks;
 
+pub use marked::check_query_request_marked;
 use request_checks::CheckedRequest;
-pub use request_checks::{
-    CheckedQuery, check_query_request, check_query_request_marked, refuse_duplicate_key_condition,
-};
+pub use request_checks::{CheckedQuery, check_query_request, refuse_duplicate_key_condition};
 
 /// Handle a `Query` request.
 ///

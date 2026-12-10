@@ -52,17 +52,7 @@ fn check_request_after_body_checks(
     mut body: Value,
     limits: &LimitsConfig,
 ) -> Result<CheckedRequest, DynamoDbError> {
-    // The service checks Select after Limit, the request's parameters and the
-    // expression checks below (measured 2026-11-11 and 2026-12-08), so an
-    // invalid Select is left out of the typed input and its error waits for
-    // those checks. A shape fault elsewhere in the body is reported ahead of
-    // it (see `validate_query_select`).
-    let select_check = crate::query_key_values::validate_query_select(&body);
-    if select_check.is_err()
-        && let Some(fields) = body.as_object_mut()
-    {
-        fields.remove("Select");
-    }
+    let select_check = without_invalid_select(&mut body);
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
     let input: QueryInput = match serde_json::from_value(body) {
@@ -72,7 +62,33 @@ fn check_request_after_body_checks(
             return Err(crate::deserialize_error(err));
         }
     };
+    check_input(input, select_check, limits)
+}
 
+/// The `Select` check of `body`, with an invalid `Select` taken out of it.
+///
+/// The service checks Select after Limit, the request's parameters and the
+/// expression checks of [`check_input`] (measured 2026-11-11 and 2026-12-08),
+/// so an invalid Select is left out of the typed input and its error waits
+/// for those checks. A shape fault elsewhere in the body is reported ahead of
+/// it (see `validate_query_select`).
+pub(super) fn without_invalid_select(body: &mut Value) -> Result<(), DynamoDbError> {
+    let select_check = crate::query_key_values::validate_query_select(body);
+    if select_check.is_err()
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.remove("Select");
+    }
+    select_check
+}
+
+/// The checks of [`check_request`] on the typed input, with the result of
+/// [`without_invalid_select`].
+pub(super) fn check_input(
+    input: QueryInput,
+    select_check: Result<(), DynamoDbError>,
+    limits: &LimitsConfig,
+) -> Result<CheckedRequest, DynamoDbError> {
     let has_cond_op = input.conditional_operator.is_some();
 
     // An explicitly empty KeyConditionExpression is rejected up front, before
@@ -360,7 +376,7 @@ pub fn refuse_duplicate_key_condition(
 
 /// Whether `body` has two conditions on one key attribute or an invalid
 /// `Select`, the bodies [`refuse_duplicate_key_condition`] checks.
-fn duplicate_or_invalid_select(
+pub(super) fn duplicate_or_invalid_select(
     body: &Value,
     names: &HashMap<String, String>,
     limits: &LimitsConfig,
@@ -377,32 +393,6 @@ fn duplicate_or_invalid_select(
             .is_ok_and(|tokens| has_duplicate_key_condition(&tokens, names))
         });
     duplicate || crate::query_key_values::validate_query_select(body).is_err()
-}
-
-/// [`check_query_request`], with each fault marked `true` when
-/// `validate_query_request_body` or [`refuse_duplicate_key_condition`] gives
-/// it too: the checks the server made before the IAM decision before
-/// [`check_query_request`] ran there. `names` is the body's
-/// `ExpressionAttributeNames` without the `#`. The mark reads the key
-/// condition and `Select`, and the checks then read them again, as
-/// [`refuse_duplicate_key_condition`] and the handler did; each check that
-/// can refuse the request runs once.
-///
-/// # Errors
-///
-/// The error [`check_query_request`] returns, and its mark.
-pub fn check_query_request_marked(
-    body: Value,
-    names: &HashMap<String, String>,
-    limits: &LimitsConfig,
-) -> Result<CheckedQuery, (DynamoDbError, bool)> {
-    if let Err(fault) = crate::query_key_values::validate_query_request_body(&body) {
-        return Err((fault, true));
-    }
-    let earlier = duplicate_or_invalid_select(&body, names, limits);
-    check_request_after_body_checks(body, limits)
-        .map(CheckedQuery)
-        .map_err(|fault| (fault, earlier))
 }
 
 #[cfg(test)]

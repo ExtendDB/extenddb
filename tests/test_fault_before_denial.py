@@ -107,6 +107,11 @@ SPECIFIC = (
     "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression "
     "when choosing to get SPECIFIC_ATTRIBUTES"
 )
+COUNT = (
+    "1 validation error detected: Cannot specify the ProjectionExpression when choosing to get "
+    "only the Count"
+)
+EQ_ALICE = {"AttributeValueList": [{"S": "alice"}], "ComparisonOperator": "EQ"}
 PROJECTED = (
     "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when Querying "
     "using an IndexName"
@@ -168,9 +173,6 @@ FAULTS = {
     "GetItem name key without #": ("GetItem", {
         "Key": KEY, "ProjectionExpression": "#n", "ExpressionAttributeNames": {"n": "a"},
     }, ("ValidationException", BAD_KEY)),
-    "GetItem name of another JSON type": ("GetItem", {
-        "Key": KEY, "ProjectionExpression": "#n", "ExpressionAttributeNames": {"#n": 5},
-    }, SERIALIZATION),
     "GetItem undefined projection name": ("GetItem", {"Key": KEY, "ProjectionExpression": "#n"}, (
         "ValidationException",
         "Invalid ProjectionExpression: An expression attribute name used in the document path "
@@ -221,6 +223,25 @@ FAULTS = {
     "key condition syntax error": ("Query", {
         "KeyConditionExpression": "pk = = :own", "ExpressionAttributeValues": OWN,
     }, ("ValidationException", None)),
+    # The Select rules come ahead of the index lookup and the key schema
+    # checks: measured 2026-12-10 on a table, a missing table and a table ARN
+    # in another account, each twice per run in two runs.
+    "SPECIFIC_ATTRIBUTES ahead of a missing index": (
+        "Query", _query(Select="SPECIFIC_ATTRIBUTES", IndexName="nosuch"),
+        ("ValidationException", SPECIFIC)),
+    "COUNT with a projection ahead of a missing index": (
+        "Query", _query(Select="COUNT", ProjectionExpression="a", IndexName="nosuch"),
+        ("ValidationException", COUNT)),
+    "SPECIFIC_ATTRIBUTES ahead of a legacy key condition on another attribute": ("Query", {
+        "Select": "SPECIFIC_ATTRIBUTES", "KeyConditions": {"nokey": EQ_ALICE},
+    }, ("ValidationException", SPECIFIC)),
+    "SPECIFIC_ATTRIBUTES ahead of a legacy key condition beside the key": ("Query", {
+        "Select": "SPECIFIC_ATTRIBUTES", "KeyConditions": {"pk": EQ_ALICE, "nokey": EQ_ALICE},
+    }, ("ValidationException", SPECIFIC)),
+    "SPECIFIC_ATTRIBUTES ahead of a key condition on another attribute": ("Query", {
+        "Select": "SPECIFIC_ATTRIBUTES", "KeyConditionExpression": "nokey = :own",
+        "ExpressionAttributeValues": OWN,
+    }, ("ValidationException", SPECIFIC)),
     "GetItem invalid ReturnConsumedCapacity": ("GetItem", {
         "Key": KEY, "ReturnConsumedCapacity": "BOGUS",
     }, ("ValidationException",
@@ -243,9 +264,10 @@ SERVICE_READS = {
     "Query Limit 1.5": ("Query", _query(Limit=1.5)),
 }
 
-# Bodies with a member ExtendDB's deserializer refuses (a string in
-# ConsistentRead or ScanIndexForward, a Limit that is not an integer) get the
-# checks the server made before the IAM decision before #1191, and nothing
+# Bodies with a member ExtendDB's deserializer refuses for its JSON type (a
+# string or a number in ConsistentRead, a null in ScanIndexForward, a Limit
+# that is not an integer, a GetItem without a Key) get the checks the server
+# made before the IAM decision before #1191, and nothing
 # else, so every principal keeps the answer it got before: the owner's fault
 # for those checks ("owner"), AccessDeniedException otherwise ("denied").
 # These rows pin that answer, taken from a build of the base of this change;
@@ -313,6 +335,51 @@ UNCHANGED = {
         "Key": KEY, "AttributesToGet": "a", "ConsistentRead": "yes"}, SERDE, "denied"),
     "GetItem sk S true, ConsistentRead yes": ("GetItem", {
         "Key": {"pk": {"S": "alice"}, "sk": {"S": True}}, "ConsistentRead": "yes"}, SERDE, "denied"),
+    # A member of another JSON type, alone. The owner's answers on the
+    # service, measured 2026-12-10 (each twice per run in two runs): a null
+    # ConsistentRead, ScanIndexForward or ReturnConsumedCapacity is served
+    # (200); a GetItem whose Key is null or absent answers "1 validation error
+    # detected: Value null at 'key' failed to satisfy constraint: Member must
+    # not be null"; each other row answers SerializationException. A table
+    # ARN in another account gets that SerializationException, and
+    # AccessDeniedException for the null and Key rows. #1845 tracks the
+    # answers that differ.
+    **{name: ("Query", _query(**member), SERDE, "denied") for name, member in {
+        "ConsistentRead 1": {"ConsistentRead": 1},
+        "ConsistentRead 0": {"ConsistentRead": 0},
+        "ConsistentRead a list": {"ConsistentRead": [True]},
+        "ScanIndexForward 1": {"ScanIndexForward": 1},
+        "ScanIndexForward 0": {"ScanIndexForward": 0},
+        "ScanIndexForward null": {"ScanIndexForward": None},
+        "ReturnConsumedCapacity null": {"ReturnConsumedCapacity": None},
+        "ReturnConsumedCapacity 1": {"ReturnConsumedCapacity": 1},
+        "Limit string 5": {"Limit": "5"},
+        "Limit true": {"Limit": True},
+        "ExclusiveStartKey a string": {"ExclusiveStartKey": "x"},
+        "Select 1": {"Select": 1},
+        "IndexName a number": {"IndexName": 5},
+        "FilterExpression a number": {"FilterExpression": 5},
+        "ProjectionExpression a number": {"ProjectionExpression": 5},
+    }.items()},
+    # With no partition key value to read, a ForAllValues fence without a
+    # Null guard allows the request on the table, as before this change, so
+    # that principal gets the owner's answer there ("no key").
+    "KeyConditionExpression a number": ("Query", {
+        "KeyConditionExpression": 5, "ExpressionAttributeValues": OWN}, SERDE, "no key"),
+    **{f"GetItem {name}": ("GetItem", members, SERDE, others) for name, (members, others) in {
+        "ConsistentRead 1": ({"Key": KEY, "ConsistentRead": 1}, "denied"),
+        "ConsistentRead 0": ({"Key": KEY, "ConsistentRead": 0}, "denied"),
+        "ConsistentRead a list": ({"Key": KEY, "ConsistentRead": [True]}, "denied"),
+        "ReturnConsumedCapacity null": ({"Key": KEY, "ReturnConsumedCapacity": None}, "denied"),
+        "ReturnConsumedCapacity 1": ({"Key": KEY, "ReturnConsumedCapacity": 1}, "denied"),
+        "ProjectionExpression a number": ({"Key": KEY, "ProjectionExpression": 5}, "denied"),
+        "name of another JSON type": ({
+            "Key": KEY, "ProjectionExpression": "#n", "ExpressionAttributeNames": {"#n": 5}},
+            "denied"),
+        "Key a string": ({"Key": "x"}, "no key"),
+        "Key null": ({"Key": None}, "no key"),
+        "no Key": ({}, "no key"),
+    }.items()},
 }
 
 SEARCH = {"IndexName": "vidx", "SearchVector": [{"N": "0.1"}, {"N": "0.2"}], "TopK": 5,
@@ -467,7 +534,8 @@ class TestFaultBeforeDenial:
                         failures.append(f"{row} ({where}) / owner: {got}")
                     for name, client in denied.items():
                         answer = _answer(client, operation, body)
-                        want_denied = others == "denied"
+                        want_denied = others == "denied" or (others == "no key" and not (
+                            name == "ForAllValues fence" and where == table))
                         if (answer[1] == "AccessDeniedException") != want_denied or (
                                 not want_denied and answer != got):
                             failures.append(f"{row} ({where}) / {name}: {answer}")
@@ -560,6 +628,35 @@ class TestFaultBeforeDenial:
         for row, body in before.items():
             assert _answer(owner, "Query", body)[1] == "ValidationException", row
             assert counts() == {"Query": 3, "GetItem": 3}, row
+
+    def test_the_select_rules_come_ahead_of_the_index_checks(self):
+        """On a table with a global secondary index the Select rules come
+        ahead of the ConsistentRead refusal for that index and of the key
+        schema check of the index queried (measured 2026-12-10 on such a
+        table, each twice per run in two runs)."""
+        owner = self._client(ALLOW_ALL)
+        index = {"IndexName": "gsi1", "KeySchema": [{"AttributeName": "gpk", "KeyType": "HASH"}],
+                 "Projection": {"ProjectionType": "ALL"}}
+        on_index = {"IndexName": "gsi1", "KeyConditionExpression": "gpk = :own",
+                    "ExpressionAttributeValues": OWN}
+        rows = {
+            "SPECIFIC_ATTRIBUTES ahead of ConsistentRead on the index": (
+                "Query", {**on_index, "Select": "SPECIFIC_ATTRIBUTES", "ConsistentRead": True},
+                ("ValidationException", SPECIFIC)),
+            "COUNT with a projection ahead of ConsistentRead on the index": (
+                "Query", {**on_index, "Select": "COUNT", "ProjectionExpression": "a",
+                          "ConsistentRead": True}, ("ValidationException", COUNT)),
+            "SPECIFIC_ATTRIBUTES ahead of the index key schema": (
+                "Query", _query(IndexName="gsi1", Select="SPECIFIC_ATTRIBUTES"),
+                ("ValidationException", SPECIFIC)),
+        }
+        with scoped_table(owner, attribute_definitions=[
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "gpk", "AttributeType": "S"}],
+                GlobalSecondaryIndexes=[index]) as table:
+            _, denied = self._principals(table)
+            failures = self._check_faults(owner, denied, rows, {"table": table})
+        assert not failures, "\n".join(failures)
 
     def test_search_vectors_fault_comes_before_the_denial(self):
         """The checks read no table, so a table that does not exist serves."""
