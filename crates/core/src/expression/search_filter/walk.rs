@@ -162,7 +162,7 @@ fn path(elements: &[Element], maps: &Maps<'_>) -> Result<(), String> {
                      attribute name: {name}"
                 ));
             }
-        } else if crate::expression::reserved_words::is_listed(name) {
+        } else if crate::expression::reserved_words::is_reserved(name) {
             return Err(format!(
                 "Attribute name is a reserved keyword; reserved keyword: {name}"
             ));

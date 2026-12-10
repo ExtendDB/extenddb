@@ -25,7 +25,7 @@ fn read(kind: ExpressionKind, expr: &str) -> String {
             Update => format!("{:?}", parse_update(&tokens)?),
             KeyCondition => format!("{:?}", parse_key_condition(&tokens)?.pk_path),
             Condition | Filter => format!("{:?}", parse_condition(&tokens)?),
-            SearchCondition => unreachable!("read by size_stays_reserved_in_a_search_condition"),
+            SearchCondition => unreachable!("a search condition has its own test below"),
         })
     });
     match parsed {
@@ -80,14 +80,19 @@ fn size_with_no_paren_after_it_is_an_attribute_name() {
     }
 }
 
+/// SearchVectors requests sent to us-east-1 on 2026-12-10, twice each: the
+/// service passed `size = :s` to the access check and refused
+/// `size = :s AND year = :s` for `year`.
 #[test]
-fn size_stays_reserved_in_a_search_condition() {
+fn size_is_an_attribute_name_in_a_search_condition() {
     let values = HashMap::from([(":v".to_owned(), AttributeValue::S("k".to_owned()))]);
-    let err = validate_search_condition_expression("size = :v", None, Some(&values));
+    let read = validate_search_condition_expression("size = :v", None, Some(&values));
+    assert!(read.is_ok(), "got {read:?}");
+    let err = validate_search_condition_expression("size = :v AND year = :v", None, Some(&values));
     assert!(
         matches!(&err, Err(DynamoDbError::ValidationException(msg)) if msg
             == "Invalid SearchConditionExpression: Attribute name is a reserved keyword; \
-                reserved keyword: size"),
+                reserved keyword: year"),
         "got {err:?}"
     );
 }
