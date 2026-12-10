@@ -386,12 +386,7 @@ impl DataEngine for MongoEngine {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GsiBackfillMode {
     Live,
-    #[allow(dead_code)]
     Restore,
-}
-
-fn uses_live_backfill_transaction(mode: GsiBackfillMode) -> bool {
-    matches!(mode, GsiBackfillMode::Live)
 }
 
 /// Invariants shared by every item in one GSI backfill batch.
@@ -405,13 +400,6 @@ pub(crate) struct GsiBackfillContext<'a> {
 
 #[async_trait::async_trait]
 trait GsiIndexWriter: Send + Sync {
-    async fn replace(
-        &self,
-        filter: Document,
-        replacement: Document,
-        options: mongodb::options::ReplaceOptions,
-    ) -> Result<(), StorageError>;
-
     async fn replace_in_session(
         &self,
         filter: Document,
@@ -423,19 +411,6 @@ trait GsiIndexWriter: Send + Sync {
 
 #[async_trait::async_trait]
 impl GsiIndexWriter for mongodb::Collection<Document> {
-    async fn replace(
-        &self,
-        filter: Document,
-        replacement: Document,
-        options: mongodb::options::ReplaceOptions,
-    ) -> Result<(), StorageError> {
-        self.replace_one(filter, replacement)
-            .with_options(options)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        Ok(())
-    }
-
     async fn replace_in_session(
         &self,
         filter: Document,
@@ -3371,8 +3346,7 @@ impl MongoEngine {
         cursor: Option<&bson::Bson>,
         batch_size: i64,
     ) -> Result<GsiBackfillProgress, StorageError> {
-        use futures::TryStreamExt;
-
+        let internal_error = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
         let base_coll_name = data_collection_name(&context.key_info.table_id);
         let base_coll = self.data_db.collection::<Document>(&base_coll_name);
         let idx_coll_name = data_collection_name(context.index_id);
@@ -3396,23 +3370,34 @@ impl MongoEngine {
         // cursor batch is only a bounded work list; each live item gets its
         // own short transaction below, so a backfill cannot hold write locks
         // across hundreds of base documents.
-        let mut base_cursor = base_coll
+        let mut base_cursor = self
+            .data_db
+            .collection::<bson::RawDocumentBuf>(&base_coll_name)
             .find(filter)
             .with_options(opts)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let mut docs = Vec::new();
-        while let Some(result) = base_cursor
-            .try_next()
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
-        {
-            docs.push(result);
+        // The batch is held encoded, and each document is decoded only while
+        // it is converted, so what the batch holds is its encoded size. A
+        // restore batch also ends at `restore_backfill::BATCH_BYTES` of it.
+        let restore = context.mode == GsiBackfillMode::Restore;
+        let (mut docs, mut bytes, mut cut_short) = (Vec::new(), 0usize, false);
+        while base_cursor.advance().await.map_err(internal_error)? {
+            bytes += base_cursor.current().as_bytes().len();
+            docs.push(base_cursor.current().to_raw_document_buf());
+            restore_backfill::pace(restore, docs.len()).await;
+            if restore && bytes >= restore_backfill::BATCH_BYTES {
+                cut_short = true;
+                break;
+            }
         }
 
         let scanned = docs.len();
-        let last_id = docs.last().and_then(|d| d.get("_id").cloned());
+        let last_id = docs
+            .last()
+            .and_then(|d| d.get("_id").ok().flatten())
+            .and_then(|id| bson::Bson::try_from(id.to_raw_bson()).ok());
 
         // The test gate is outside any transaction. It lets an API test commit
         // a DeleteItem after this batch has been read but before the per-item
@@ -3423,8 +3408,16 @@ impl MongoEngine {
         }
 
         let mut skipped_items = 0usize;
-        for doc in &docs {
-            let item = match document_to_item(doc) {
+        let mut restore_rows = restore_backfill::RestoreRows::new(&self.data_db, &idx_coll_name);
+        for (n, raw) in docs.iter().enumerate() {
+            restore_backfill::pace(restore, n).await;
+            // A stored document that does not decode fails the batch, as a
+            // read of it fails; one that decodes but is not an item is
+            // skipped below.
+            let doc = raw
+                .to_document()
+                .map_err(|e| StorageError::Internal(format!("GSI backfill: base document: {e}")))?;
+            let item = match document_to_item(&doc) {
                 Ok(item) => item,
                 Err(error) => {
                     skipped_items += 1;
@@ -3458,10 +3451,18 @@ impl MongoEngine {
                 continue;
             }
 
-            match self
-                .backfill_gsi_item(&base_coll, &idx_coll, context, doc, &item)
-                .await
-            {
+            // A restore's rows are written in bulk (`restore_backfill`); a
+            // live backfill writes each in its own claim transaction.
+            let written = if context.mode == GsiBackfillMode::Restore {
+                match restore_backfill::restore_index_row(context, &item) {
+                    Ok(row) => restore_rows.push(row),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.backfill_gsi_item(&base_coll, &idx_coll, context, &doc, &item)
+                    .await
+            };
+            match written {
                 Ok(()) => {}
                 Err(StorageError::Validation(error)) => {
                     skipped_items += 1;
@@ -3475,6 +3476,8 @@ impl MongoEngine {
             }
         }
 
+        restore_rows.flush().await?;
+
         if skipped_items > 0 {
             tracing::warn!(
                 index_id = %context.index_id,
@@ -3486,19 +3489,18 @@ impl MongoEngine {
         let progress = GsiBackfillProgress {
             scanned,
             last_id,
-            done: (scanned as i64) < batch_size,
+            done: !cut_short && (scanned as i64) < batch_size,
         };
 
-        // A short-read (fewer docs than the batch size) means we've
-        // reached the end of the base collection. Upstream flips the
-        // index to ACTIVE when that happens.
+        // `done` means the base collection has been read to its end: the
+        // read returned fewer documents than the batch size and was not cut
+        // at the restore byte bound. Upstream flips the index to ACTIVE then.
         Ok(progress)
     }
 
-    /// Backfill one item. Live backfills claim the exact base snapshot and
-    /// write its index row in one short transaction. Restore backfills skip
-    /// the claim because the target table remains unavailable until the copy
-    /// and all index rows are complete.
+    /// Backfill one item of a live backfill: claim the exact base snapshot
+    /// and write its index row in one short transaction. A restore backfill
+    /// writes its batch in bulk instead (`restore_backfill`).
     async fn backfill_gsi_item<W: GsiIndexWriter>(
         &self,
         base_coll: &mongodb::Collection<Document>,
@@ -3537,13 +3539,6 @@ impl MongoEngine {
         let replace_opts = mongodb::options::ReplaceOptions::builder()
             .upsert(true)
             .build();
-
-        if !uses_live_backfill_transaction(context.mode) {
-            idx_coll
-                .replace(index_filter, idx_doc, replace_opts)
-                .await?;
-            return Ok(());
-        }
 
         let mut session = self
             .client
@@ -4438,6 +4433,9 @@ fn project_item(
 #[path = "data_engine_key_repair.rs"]
 pub(crate) mod key_repair;
 
+#[path = "data_engine_restore_backfill.rs"]
+mod restore_backfill;
+
 #[path = "data_engine_update_create.rs"]
 mod update_create;
 
@@ -4448,7 +4446,6 @@ mod live_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Build a labelless server command error with the given code.
     fn command_error(code: i32) -> mongodb::error::Error {
@@ -4578,103 +4575,6 @@ mod tests {
         assert!(!is_transient_write_conflict(&command_error(11000)));
     }
 
-    #[derive(Default)]
-    struct RecordingGsiIndexWriter {
-        direct_writes: AtomicUsize,
-        transactional_writes: AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl GsiIndexWriter for RecordingGsiIndexWriter {
-        async fn replace(
-            &self,
-            _filter: Document,
-            _replacement: Document,
-            _options: mongodb::options::ReplaceOptions,
-        ) -> Result<(), StorageError> {
-            self.direct_writes.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn replace_in_session(
-            &self,
-            _filter: Document,
-            _replacement: Document,
-            _options: mongodb::options::ReplaceOptions,
-            _session: &mut mongodb::ClientSession,
-        ) -> Result<(), StorageError> {
-            self.transactional_writes.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn restore_backfill_writes_index_without_live_claim_transaction() {
-        let client = mongodb::Client::with_uri_str("mongodb://localhost:27017")
-            .await
-            .expect("MongoDB URI must parse without connecting");
-        let engine = MongoEngine {
-            client: client.clone(),
-            catalog_db: client.database("extenddb_catalog"),
-            data_db: client.database("extenddb_data"),
-            region: "us-east-1".to_owned(),
-            gsi_cache: Default::default(),
-            tx_read_concern: mongodb::options::ReadConcern::snapshot(),
-            backup_liveness: Default::default(),
-        };
-        let base_coll = engine.data_db.collection::<Document>("base");
-        let key_schema = vec![KeySchemaElement {
-            attribute_name: "pk".to_owned(),
-            key_type: extenddb_core::types::KeyType::Hash,
-        }];
-        let idx_key_schema = vec![KeySchemaElement {
-            attribute_name: "gsi".to_owned(),
-            key_type: extenddb_core::types::KeyType::Hash,
-        }];
-        let key_info = TableKeyInfo {
-            table_id: "restore-test-table".to_owned(),
-            key_schema: key_schema.clone(),
-            base_key_schema: key_schema.clone(),
-            attribute_definitions: vec![
-                extenddb_core::types::AttributeDefinition {
-                    attribute_name: "pk".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                },
-                extenddb_core::types::AttributeDefinition {
-                    attribute_name: "gsi".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                },
-            ],
-            ..Default::default()
-        };
-        let mut item = Item::new();
-        item.insert("pk".to_owned(), AttributeValue::S("partition-1".to_owned()));
-        item.insert("gsi".to_owned(), AttributeValue::S("index-1".to_owned()));
-        let base_doc =
-            item_to_document(&item, &key_info.key_schema, &key_info.attribute_definitions)
-                .expect("test item must convert to a base document");
-        let projection = Projection {
-            projection_type: ProjectionType::All,
-            non_key_attributes: None,
-        };
-        let context = GsiBackfillContext {
-            key_info: &key_info,
-            index_id: "restore-test-index",
-            idx_key_schema: &idx_key_schema,
-            projection: &projection,
-            mode: GsiBackfillMode::Restore,
-        };
-        let writer = RecordingGsiIndexWriter::default();
-
-        engine
-            .backfill_gsi_item(&base_coll, &writer, &context, &base_doc, &item)
-            .await
-            .expect("Restore backfill must write through the direct path");
-
-        assert_eq!(writer.direct_writes.load(Ordering::Relaxed), 1);
-        assert_eq!(writer.transactional_writes.load(Ordering::Relaxed), 0);
-    }
-
     #[test]
     fn configured_read_concern_reaches_read_and_write_transaction_options() {
         let config: crate::config::MongoStorageConfig = toml::from_str(
@@ -4706,12 +4606,6 @@ transaction_read_concern = "majority""#,
                     .build()
             )
         );
-    }
-
-    #[test]
-    fn restore_backfill_skips_live_claim_transaction() {
-        assert!(!uses_live_backfill_transaction(GsiBackfillMode::Restore));
-        assert!(uses_live_backfill_transaction(GsiBackfillMode::Live));
     }
 
     #[test]

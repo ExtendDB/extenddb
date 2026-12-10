@@ -367,18 +367,20 @@ impl CassandraEngine {
         ttl_claim: Option<uuid::Uuid>,
         mutation_timestamp: Option<i64>,
     ) -> Result<bool, StorageError> {
-        let stream_stmt = stream.and_then(|cap| {
-            stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                pre_mutation_item,
-                Some(new_item),
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        });
+        let (stream_stmt, stream_unstored) = stream
+            .and_then(|cap| {
+                stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    pre_mutation_item,
+                    Some(new_item),
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
 
         // The version this write stores, and the write timestamp of the index
         // rows it produces (see `data::version`). On the claimed path the clock
@@ -566,10 +568,14 @@ impl CassandraEngine {
         let built = batch
             .build()
             .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session
-            .run_batch(built)
-            .await
-            .map_err(|error| StorageError::Internal(format!("occ_write batch: {error}")))?;
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|error| StorageError::Internal(format!("occ_write batch: {error}")))?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();

@@ -152,9 +152,10 @@ pub(crate) async fn handle_request(
     };
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
-    // and an enable here, for every caller and before any table is read, where
-    // the service would authorize them first. The point-in-time refusal is the
-    // only one `admit` makes, so the log line names it.
+    // here, for every caller and before any table is read, where the service
+    // would authorize it first. An enable is admitted and refused by its
+    // handler once its table is found. The point-in-time refusal is the only
+    // one `admit` makes, so the log line names it.
     let input: Value = match known_operation.with_body(input).admit() {
         Ok(input) => input,
         Err(e) => {
