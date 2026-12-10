@@ -85,8 +85,9 @@ pub(super) async fn check_idempotency_token_in_tx(
     Err(StorageError::TransactionInProgress)
 }
 
-/// How many times a send that lost the token lock looks again when the
-/// holder it lost to has ended before `pg_locks` was read.
+/// How many passes a send that lost the token lock makes while the holder
+/// it reads in `pg_locks` is ending (no request lock) or gone (its
+/// transaction ended before the read).
 const HOLDER_PASSES: usize = 4;
 
 /// The fingerprint of the committed row of the token, if one is in the
