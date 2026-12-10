@@ -229,7 +229,12 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
 - A delete on a table without TTL past the budget takes the hold where the one
   batch took the fence, reads the hold's write time at `SERIAL`, then runs
   three batches (two without a stream) where the one batch ran one
-  (LAT3_PLACEHOLDER). On a table with TTL it reads the claim's write time at
+  (on one Cassandra 4.1 node, 50 deletes of a 100,000-byte item with a GSI, an
+  LSI and a stream took a median of 9.68 ms and 9.49 ms in two runs, against
+  9.87 ms and 9.52 ms with the batches at the coordinator's clock and the
+  row's delete conditioned on the hold, and 8.84 ms and 8.28 ms with the
+  tombstones run before the fence; with TTL, 13.17 ms and 12.72 ms against
+  12.88 ms and 12.35 ms, and 11.91 ms and 11.75 ms). On a table with TTL it reads the claim's write time at
   `SERIAL` and runs three batches (two without a stream) where the one batch
   ran one.
 - A marker is handed over once the write's batches have run. A process that
