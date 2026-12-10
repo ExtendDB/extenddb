@@ -162,9 +162,9 @@ impl CassandraEngine {
             return Ok(None);
         }
         let held = async {
+            let stamp = self.held_at(row, hold).await?;
             let (units, enqueued) = self.effects_of(&effects, true).await?;
-            self.run_held_delete(row, units, record, None, Some(hold))
-                .await?;
+            self.run_held_delete(row, units, record, stamp).await?;
             Ok::<_, StorageError>(enqueued)
         }
         .await;
@@ -248,68 +248,83 @@ impl CassandraEngine {
                 .await?;
             return Ok(enqueued);
         }
+        let stamp = match claim {
+            Some(claim) => self.held_at(row, claim).await?,
+            None => timestamp,
+        };
         let (units, enqueued) = self.effects_of(effects, true).await?;
-        self.run_held_delete(row, units, after, Some(timestamp), claim)
-            .await?;
+        self.run_held_delete(row, units, after, stamp).await?;
         Ok(enqueued)
     }
 
-    /// The writes of a delete that holds `row` for `owner`, in order: one
-    /// batch with `effects` and the delete of the item's image and version
-    /// (the row then holds no item, which every read answers as absent, and
-    /// keeps its owner); `record`; and the row's delete, a lightweight
-    /// transaction conditioned on `owner`, which also deletes the owner. The
-    /// batches carry `timestamp` when set (a TTL claim's pinned mutation
-    /// timestamp), and Cassandra's otherwise.
+    /// The write time of `owner`'s hold on `row`, read at `SERIAL`: the
+    /// timestamp of the lightweight transaction that took it. Answers
+    /// TransactionConflict when another owner holds the row.
+    async fn held_at(&self, row: &ClaimedRow<'_>, owner: uuid::Uuid) -> Result<i64, StorageError> {
+        use cdrs_tokio::types::IntoRustByName as _;
+        let found = super::select_by_pk_at(
+            &self.session,
+            row.keyspace,
+            row.table,
+            "prepared_txn_id, WRITETIME(prepared_txn_id) AS held_at",
+            row.pk_text,
+            row.sk.map(|(sk, _)| sk),
+            row.sk.map(|(_, sk_col)| sk_col),
+            crate::cassandra_util::Stmt::SerialRead,
+        )
+        .await?;
+        let held = found.and_then(|found| {
+            let current: Option<uuid::Uuid> = found.get_by_name("prepared_txn_id").ok().flatten();
+            let at: Option<i64> = found.get_by_name("held_at").ok().flatten();
+            at.filter(|_| current == Some(owner))
+        });
+        held.ok_or_else(|| {
+            StorageError::TransactionConflict(
+                "Item is being modified by a concurrent operation".to_owned(),
+            )
+        })
+    }
+
+    /// The writes of a delete that holds `row`, in order, each at `stamp`,
+    /// the write time of the hold: one batch with `effects` and the delete of
+    /// the item's image and version (the row then holds no item, which every
+    /// read answers as absent, and keeps its owner); `record`; and the row's
+    /// delete, which also deletes the owner. Statements that carry their own
+    /// timestamp (the index tombstones of a delete without TTL) keep it.
     ///
     /// The first batch is one logged batch whatever its size, so the item and
     /// its index rows go together. Its statements carry keys only, and
     /// Cassandra refuses it only when those keys pass its threshold, which
-    /// leaves the item as it was. A timestamp read from a host clock can sit
-    /// below the cells of the item's last write, which a node's clock stamped;
-    /// the row's delete takes a Paxos ballot above them, so the item is gone
-    /// once it lands whatever the host clock reads.
+    /// leaves the item as it was.
+    ///
+    /// `stamp` comes from the lightweight transaction that took the hold, so
+    /// it is above the cells of every earlier Paxos write of the row and below
+    /// the ballot of every later one. A batch stamped with a clock read
+    /// elsewhere could sit below the item's cells (a host clock behind the
+    /// nodes'), leaving the item stored, or above a later write's cells (a
+    /// coordinator clock ahead, or a hold that expired during a stall),
+    /// deleting that write. The row's delete at `stamp` also removes the
+    /// row marker that a transaction's insert leaves, whether or not the hold
+    /// still stands.
     async fn run_held_delete(
         &self,
         row: &ClaimedRow<'_>,
         mut effects: Units,
         record: Units,
-        timestamp: Option<i64>,
-        owner: Option<uuid::Uuid>,
+        stamp: i64,
     ) -> Result<(), StorageError> {
         let (cql, values) = row.delete_image();
         effects.push(cql, values);
-        let mut steps = vec![effects, record];
-        let Some(owner) = owner else {
-            let mut last = Units::default();
-            let (cql, values) = row.delete_row();
-            last.push(cql, values);
-            steps.push(last);
-            return self
-                .run_sequence(row.keyspace, steps, timestamp, "delete")
-                .await;
-        };
-        let run = steps.iter().filter(|units| !units.is_empty()).count();
-        self.run_sequence(row.keyspace, steps, timestamp, "delete")
-            .await?;
-        if super::write_batches::fault::stops_at(row.keyspace, run).await {
-            return Err(StorageError::Internal(format!(
-                "delete: batch {run} stopped by a test hook"
-            )));
-        }
-        let (cql, values) = row.delete_held(owner);
-        let result = crate::cassandra_util::query_lwt(&self.session, &cql, values)
-            .await
-            .map_err(|error| StorageError::Internal(format!("Delete the held row: {error}")))?;
-        if !crate::cassandra_util::lwt_applied(&result)? {
-            // Only a hold that expired during a stall longer than its TTL lets
-            // another owner in; that owner's write landed after this delete.
-            tracing::warn!(
-                table = row.table,
-                "a held delete's row had another owner at its last step"
-            );
-        }
-        Ok(())
+        let mut last = Units::default();
+        let (cql, values) = row.delete_row();
+        last.push(cql, values);
+        self.run_sequence(
+            row.keyspace,
+            vec![effects, record, last],
+            Some(stamp),
+            "delete",
+        )
+        .await
     }
 }
 
@@ -403,24 +418,14 @@ impl ClaimedRow<'_> {
         self.delete("item_data, version ")
     }
 
-    /// The lightweight transaction that deletes the row if `owner` still owns
-    /// it.
-    fn delete_held(&self, owner: uuid::Uuid) -> (String, QueryValues) {
-        let (keyspace, table) = (self.keyspace, self.table);
-        let mut values = Vec::new();
-        let key = self.key(&mut values);
-        values.push(cdrs_tokio::types::value::Value::from(
-            cdrs_tokio::types::value::Bytes::new(owner.as_bytes().to_vec()),
-        ));
-        let cql = format!("DELETE FROM {keyspace}.{table} WHERE {key} IF prepared_txn_id = ?");
-        (cql, QueryValues::SimpleValues(values))
-    }
-
     /// The lightweight transaction that makes `owner` the row's owner if the
     /// row is at `version` and has none, for as long as a TTL claim lasts.
     fn hold(&self, version: Option<i64>, owner: uuid::Uuid) -> (String, QueryValues) {
         let (keyspace, table) = (self.keyspace, self.table);
-        let seconds = super::delete_item::TTL_REQUEST_CLAIM_SECONDS;
+        let seconds = super::write_batches::fault::hold_seconds(
+            keyspace,
+            super::delete_item::TTL_REQUEST_CLAIM_SECONDS,
+        );
         let mut values = vec![
             cdrs_tokio::types::value::Value::from(cdrs_tokio::types::value::Bytes::new(
                 owner.as_bytes().to_vec(),
@@ -500,24 +505,6 @@ mod tests {
         let (cql, bound) = row(None).hold(None, owner);
         assert!(cql.ends_with("WHERE pk = ? IF version = ? AND prepared_txn_id = null"));
         assert_eq!(values(&bound), 4);
-    }
-
-    #[test]
-    fn a_held_row_is_deleted_only_while_its_owner_holds_it() {
-        let sk = SortKeyValue::S("s1".to_owned());
-        let owner = super::super::delete_item::delete_hold_id();
-        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_held(owner);
-        assert_eq!(
-            cql,
-            "DELETE FROM ks.items_t WHERE pk = ? AND sk_s = ? IF prepared_txn_id = ?"
-        );
-        assert_eq!(values(&bound), 3);
-        let (cql, bound) = row(None).delete_held(owner);
-        assert_eq!(
-            cql,
-            "DELETE FROM ks.items_t WHERE pk = ? IF prepared_txn_id = ?"
-        );
-        assert_eq!(values(&bound), 2);
     }
 
     #[test]

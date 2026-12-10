@@ -54,6 +54,9 @@ mod keyspace_migrations;
 #[path = "direct/large_item_delete_claim.rs"]
 mod large_item_delete_claim;
 #[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_hold_lost.rs"]
+mod large_item_delete_hold_lost;
+#[cfg(feature = "test-hooks")]
 #[path = "direct/large_item_delete_outcomes.rs"]
 mod large_item_delete_outcomes;
 #[path = "direct/large_item_deletes.rs"]

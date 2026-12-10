@@ -160,19 +160,17 @@ impl CassandraEngine {
         expected_item: Option<&Item>,
     ) -> Result<Option<uuid::Uuid>, StorageError> {
         let claim = uuid::Uuid::new_v4();
+        let seconds = super::write_batches::fault::hold_seconds(
+            &self.account_keyspace(&key_info.account_id),
+            TTL_REQUEST_CLAIM_SECONDS,
+        );
         let applied = match expected_item {
             Some(expected_item) => {
-                self.claim_ttl_item(
-                    key_info,
-                    key,
-                    expected_item,
-                    claim,
-                    Some(TTL_REQUEST_CLAIM_SECONDS),
-                )
-                .await?
+                self.claim_ttl_item(key_info, key, expected_item, claim, Some(seconds))
+                    .await?
             }
             None => {
-                self.claim_absent_ttl_item(key_info, key, claim, Some(TTL_REQUEST_CLAIM_SECONDS))
+                self.claim_absent_ttl_item(key_info, key, claim, Some(seconds))
                     .await?
             }
         };

@@ -84,9 +84,10 @@ pub fn pause_delete_before_fence(keyspace: &str) -> Arc<SplitPause> {
 static CLOCK_BEHIND: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Make every delete in `keyspace` past the batch budget read the host clock
-/// `micros` behind, as on a host whose clock trails the Cassandra nodes'.
-/// Stays set until set to 0.
+/// Make every claimed delete in `keyspace` pin its mutation timestamp
+/// `micros` behind the host clock, as on a host whose clock trails the
+/// Cassandra nodes' (ahead when `micros` is negative). Stays set until set
+/// to 0.
 #[cfg(feature = "test-hooks")]
 pub fn set_host_clock_behind(keyspace: &str, micros: i64) {
     CLOCK_BEHIND
@@ -110,6 +111,50 @@ pub(crate) fn host_clock_behind(keyspace: &str) -> i64 {
     }
     let _ = keyspace;
     0
+}
+
+#[cfg(feature = "test-hooks")]
+static SETTINGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, &'static str), i64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(feature = "test-hooks")]
+fn set(keyspace: &str, name: &'static str, value: i64) {
+    SETTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((keyspace.to_owned(), name), value);
+}
+
+fn get(keyspace: &str, name: &'static str) -> Option<i64> {
+    #[cfg(feature = "test-hooks")]
+    {
+        return SETTINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(keyspace.to_owned(), name))
+            .copied();
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (keyspace, name);
+        None
+    }
+}
+
+/// Make every hold and request claim taken in `keyspace` last `seconds`, so a
+/// test can see what a stall longer than a hold leaves.
+#[cfg(feature = "test-hooks")]
+pub fn set_hold_seconds(keyspace: &str, seconds: u32) {
+    set(keyspace, "hold_seconds", i64::from(seconds));
+}
+
+/// How long a hold or request claim in `keyspace` lasts: `default` unless a
+/// test set it.
+pub(crate) fn hold_seconds(keyspace: &str, default: u32) -> u32 {
+    get(keyspace, "hold_seconds")
+        .and_then(|seconds| u32::try_from(seconds).ok())
+        .unwrap_or(default)
 }
 
 /// Remove whatever is armed for `keyspace`, for a test whose write did not
