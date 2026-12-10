@@ -124,13 +124,14 @@ exec extenddb serve --foreground --config "$CONFIG"
 
 `extenddb stop` cannot stop a foreground server, because there is no PID file to
 read; stop the container instead, which delivers `SIGTERM` and triggers the same
-graceful shutdown. With a backup job running the shutdown takes up to 35
-seconds before the workers stop, and up to 76 seconds in all when the database
-is slow to answer (the admin guide's Stopping section); a runtime whose grace
-period is shorter (Docker's default is 10 s) kills the process during the job
-drain, and the reconciler resolves the job's row as it does after a crash. The
-repository's compose files set `stop_grace_period: 80s`, above that sum; a
-compose file of your own needs the same. Outside a container, where you may want `stop` to work, add
+graceful shutdown. With a request and a backup job still running the shutdown
+takes up to 65 seconds before the workers stop, and up to 106 seconds in all
+when the database is slow to answer (the admin guide's Stopping section); a
+runtime whose grace period is shorter (Docker's default is 10 s) kills the
+process during the request or job drain, and the reconciler resolves the job's
+row as it does after a crash. The repository's compose files set
+`stop_grace_period: 110s`, above that sum; a compose file of your own needs
+the same. Outside a container, where you may want `stop` to work, add
 `--write-pid-file`; it writes the PID file to the usual `run_dir` path, which
 then has to be writable.
 
@@ -216,6 +217,12 @@ extenddb init \
   --pg-user extenddb_admin \
   --pg-pass
 ```
+
+### Transaction isolation
+
+ExtendDB's PostgreSQL statements are written for `READ COMMITTED`. The server sets `default_transaction_isolation` to `read committed` before the first statement of each connection of the pools that serve requests and run background work, and of the session that holds a backup or restore job's claim. That setting replaces a default from `postgresql.conf`, `ALTER DATABASE`, `ALTER ROLE` or the connection string's `options`. The `settings` and `backup` commands, and `encryption-key status`, `rewrap` and `set-data-connection`, set it on the pools they read and write settings, accounts and items through. `verify` sets it on the connection it checks the catalog with. The serving registration is the catalog session that keeps one transaction open while a server or a command runs, so that no migration can run. It opens that transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so it holds no snapshot between its statements, and `VACUUM` can remove the rows that die while it runs. The migration runner's sessions, `init`, `destroy` and `catalog-check` keep the server's default. So do `encryption-key switch`, `rotate` and `reset`, which take the migration lock and write through the migration runner's catalog session while every server is stopped. A transaction that needs one snapshot, such as TransactGetItems or the read of a backup, names its own level.
+
+Behind a connection pooler in transaction mode (PgBouncer with `pool_mode = transaction`), the setting reaches only the server connection that runs it. It stays on that server connection for the pool's later clients. Behind such a pooler, keep `default_transaction_isolation` at `read committed`, PostgreSQL's default, for the role and the database ExtendDB connects as and to.
 
 ## Production Checklist
 

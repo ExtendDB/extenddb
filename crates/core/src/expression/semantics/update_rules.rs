@@ -15,7 +15,7 @@ use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
 /// Validate a parsed update expression against the service's semantic rules,
-/// in the service's order, then reject overlapping paths.
+/// in the service's order, then reject paths that overlap or conflict.
 ///
 /// Messages carry the `Invalid UpdateExpression:` prefix.
 ///
@@ -52,7 +52,7 @@ pub fn validate_update_semantics(
         }
         seen.push(section.keyword);
     }
-    super::super::resolver::validate_update_paths_disjoint(&parsed.actions, maps)
+    super::super::resolver::validate_update_paths(&parsed.actions, maps)
 }
 
 /// Walk a SET value. `nested` is true inside a function's operands or an

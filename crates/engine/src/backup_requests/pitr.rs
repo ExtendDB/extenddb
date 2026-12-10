@@ -90,14 +90,16 @@ fn check_table_name(name: &str, bounds: (usize, usize)) -> Result<(), DynamoDbEr
     super::validate_name_member(name, "tableName", bounds)
 }
 
-/// A restore's `SourceTableName` or `TargetTableName`, at the member path
-/// `path`, checked before any table is looked up. A length outside the
+/// A restore's `SourceTableName` or `TargetTableName`, or an `ImportTable`'s
+/// `TableCreationParameters.TableName`, at the member path `path`, checked
+/// before any table is looked up. A length outside the
 /// bounds is the service's "TableName must be at least <min> characters
 /// long and at most <max> characters long" (the model's 3 and 255 on the
 /// service, the deployment's bounds here). That length counts UTF-16 code
 /// units. A name within the bounds is then checked against the model's
 /// constraints at `path`, which count characters (measured on DynamoDB in
-/// us-east-1 on 20 Nov 2026 for both members).
+/// us-east-1 on 20 Nov 2026 for the restore's members, and on 8 Dec 2026 for
+/// the import's).
 ///
 /// # Errors
 ///
@@ -107,13 +109,23 @@ pub fn check_restore_table_name(
     path: &str,
     (min, max): (usize, usize),
 ) -> Result<(), DynamoDbError> {
+    check_table_name_length(name, (min, max))?;
+    super::validate_name_member(name, path, (min, max))
+}
+
+/// The length half of [`check_restore_table_name`], which `ImportTable` also
+/// runs before authorization on `TableCreationParameters.TableName`.
+pub(crate) fn check_table_name_length(
+    name: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
     let length = name.encode_utf16().count();
     if length < min || length > max {
         return Err(DynamoDbError::ValidationException(format!(
             "TableName must be at least {min} characters long and at most {max} characters long"
         )));
     }
-    super::validate_name_member(name, path, (min, max))
+    Ok(())
 }
 
 /// The service's refusal for a missing member, by its model path.
