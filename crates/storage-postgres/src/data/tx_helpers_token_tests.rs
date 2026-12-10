@@ -227,7 +227,7 @@ async fn a_send_after_the_holder_rolled_back_runs() {
     drop_schema(pool, &schema).await;
 }
 
-/// Eight sends of one request at once, 100 times: in each round one send
+/// Eight sends of one request at once, 400 times: in each round one send
 /// takes the token and the others answer TransactionInProgress. None
 /// answers IdempotentMismatch, which a send reads only from a holder with
 /// another fingerprint.
@@ -253,7 +253,7 @@ async fn concurrent_sends_of_one_request_never_answer_mismatch() {
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .expect("connect");
-    for round in 0..100 {
+    for round in 0..400 {
         let token = format!("tok-{schema}-{round}");
         let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
         let sends: Vec<_> = (0..8)
