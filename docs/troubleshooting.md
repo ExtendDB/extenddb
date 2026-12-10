@@ -1073,7 +1073,7 @@ the file's directory entry.
 
 The items ahead of the line or item that ends the file are imported, and the lines after it are not read. An item that fails a check is skipped, and the import reads the next line. The checks are a missing key, a key of another type, a number out of range, and a size or nesting limit. Each counts as one error in `ErrorCount`. `ProcessedItemCount` is the imported items plus the errors. The table keeps the imported items.
 
-**Fix:** The server log has one line per refused line or item, with the import ARN, the line or item number and the cause. Each line must be one JSON object of the form `{"Item": {"pk": {"S": "val"}, ...}}`. Fix the file and import it into a new table.
+**Fix:** The server log has one line per refused line or item, with the import ARN, the line or item number and the cause. Each line must be one JSON object of the form `{"Item": {"pk": {"S": "val"}, ...}}`. This holds for an `ION` import too, because ExtendDB reads an `ION` file with the `DYNAMODB_JSON` reader. A file in Amazon Ion text, whose lines start with an Ion version marker such as `$ion_1_0`, ends at line 1 with nothing imported. Fix the file and import it into a new table.
 
 ### `Cannot create export file`
 
