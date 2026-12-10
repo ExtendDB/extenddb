@@ -50,6 +50,8 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+#[cfg(test)]
+mod index_read_stale_key_info_tests;
 mod int32_member;
 mod item_authorizer;
 mod java_hash_order;

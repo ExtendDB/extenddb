@@ -231,6 +231,14 @@ pub(crate) async fn handle_request(
 
     // --- Authz segment ---
     let authz_start = std::time::Instant::now();
+    // aws:SourceIp is the connection peer address; aws:UserAgent is the
+    // User-Agent header. Behind a proxy only the peer address is trusted,
+    // never an X-Forwarded-For header.
+    let source_ip = crate::authorization::condition_source_ip(&peer_addr);
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
     let authorized_key_info;
     let item_authorizer;
     {
@@ -243,14 +251,6 @@ pub(crate) async fn handle_request(
                 &request_id,
             );
         }
-        // aws:SourceIp is the connection peer address; aws:UserAgent is the
-        // User-Agent header. Behind a proxy only the peer address is trusted,
-        // never an X-Forwarded-For header.
-        let source_ip = crate::authorization::condition_source_ip(&peer_addr);
-        let user_agent = headers
-            .get("user-agent")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
         match authorize_request(
             &state,
             &identity,
@@ -274,14 +274,19 @@ pub(crate) async fn handle_request(
             }
         }
         // The engine authorizes each PartiQL statement through it.
-        item_authorizer =
-            crate::item_authz::for_request(&state, identity, &account_id, source_ip, user_agent);
+        item_authorizer = crate::item_authz::for_request(
+            &state,
+            identity.clone(),
+            &account_id,
+            source_ip.clone(),
+            user_agent.clone(),
+        );
     }
     #[allow(clippy::cast_precision_loss)]
     let authz_us = authz_start.elapsed().as_micros() as f64;
 
     // Dispatch
-    let ctx = OperationContext {
+    let mut ctx = OperationContext {
         storage: state.storage.clone(),
         backup: state.backup_runtime.clone(),
         limits: state.limits.clone(),
@@ -373,10 +378,34 @@ pub(crate) async fn handle_request(
 
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
-    let dispatch_result = match checked_search {
+    // An index read with key info older than the table runs once more (see
+    // `index_read_rerun`).
+    let rerun_input = crate::index_read_rerun::input(&operation, &input);
+    let mut dispatch_result = match checked_search {
         Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
         None => extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await,
     };
+    if let Some(input) = rerun_input
+        && crate::index_read_rerun::wanted(&dispatch_result, &ctx, table_name.as_deref())
+    {
+        dispatch_result = match authorize_request(
+            &state,
+            &identity,
+            &input,
+            &operation,
+            &ctx.account_id,
+            Some(source_ip.as_str()),
+            user_agent.as_deref(),
+        )
+        .await
+        {
+            Ok(ki) => {
+                ctx.authorized_key_info = ki;
+                extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await
+            }
+            Err(e) => Err(e),
+        };
+    }
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
     // P120c: Record storage query metrics for the request's dispatch phase.
