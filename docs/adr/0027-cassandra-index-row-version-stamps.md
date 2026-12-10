@@ -62,7 +62,9 @@ Ordinary deletes without TTL go through the same `IF version = ?` fence as
 writes, so a delete and a concurrent write to one key commit in one order. A
 delete that loses the fence is retried from a fresh read, as a lost write is.
 A delete stores no version, and its index tombstones carry the deleted row's
-version plus one, with no clock reading. A row whose `version` is null or a
+version plus one, with no clock reading. ADR-0033 amends this for an
+unclaimed DeleteItem, whose tombstones carry the deleted row's version
+itself; the transactional Delete keeps the version plus one. A row whose `version` is null or a
 counter from before this change (below 10^15, which is 2001-09-09 in
 microseconds) keeps `max(previous + 1, now)`, because its index rows carry
 Cassandra's timestamps. The transactional Delete and the recovery of one
@@ -89,9 +91,11 @@ the ledger's image.
 - With timestamps that increase with the version, a later version's index
   mutation beats an earlier version's whatever order the batches arrive in, and
   a tie between a tombstone and a cell can only occur within one batch, which
-  the same-row rule removes. ADR-0033 amends this for a DeleteItem: its
-  tombstones carry the version read, and a tombstone and a cell can tie
-  across batches only for a create stamped exactly at that version.
+  the same-row rule removes. ADR-0033 amends this for an unclaimed
+  DeleteItem: its tombstones carry the version read, so across batches they
+  tie with the deleted image's own index rows, which carry that version and
+  which the tombstone removes, and with a create stamped exactly at that
+  version.
 - `max(previous + 1, now)` keeps the value strictly increasing across the row's
   history by construction and keeps it in the domain of the timestamps Cassandra
   assigns to writes that carry none (TTL expiration, rows written before this

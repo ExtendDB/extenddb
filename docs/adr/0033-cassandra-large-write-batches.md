@@ -212,16 +212,20 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   that owner and the delete writes nothing.
 - On a table with TTL a claimed write stores the item and its index rows at
   the mutation timestamp it pins from its host clock, not through Paxos, so
-  the claim's write time orders the delete against other writes only as far
-  as the hosts' clocks agree with the nodes'. A claimed write that follows
-  the delete, from a host whose clock trails the claim's write time, stores
-  cells that the delete's steps shadow: with that host 50 ms behind, a
-  PutItem after the delete answered 200 and left no item, past the budget and
-  within it. A claimed write that came before the delete, from a host whose
-  clock ran ahead, is removed by a large delete, whose first batch carries
-  the write time of that write's cells, and left by a delete within the
-  budget from a host whose clock agrees with the nodes', whose one batch
-  carries that host's pinned clock.
+  the delete's stamps order it against other writes only as far as the
+  hosts' clocks agree. A claimed write that follows a large delete is
+  shadowed when its pinned clock is at or below the write time of the
+  deleted item's cells, which the first batch carries when they are later
+  than the claim's: with the item put from a host 5 s ahead and the delete
+  and the next PutItem from hosts that agree with the nodes, the PutItem
+  answered 200 and left no item, with its index rows written. The same
+  PutItem with no delete in between also left the first item with the
+  PutItem's index rows, so the delete adds no loss there. Within the budget
+  the one batch carries the deleting host's pinned clock, and a following
+  claimed write from a host 50 ms behind that clock is shadowed in the same
+  way. A claimed write that came before the delete, from a host whose clock
+  ran ahead, is removed by a large delete and left by a delete within the
+  budget from a host whose clock agrees with the nodes'.
 - A delete's hold is a request claim in all but its owner's UUID version. A
   writer or another delete that meets it retries as it does on a TTL table and
   answers TransactionConflictException if every attempt meets it; a
@@ -256,10 +260,12 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   then a write to the key answers TransactionConflictException after its
   retries; the delete runs no further step in those cases.
 - A first batch that timed out can land after the delete released its hold.
-  It then deletes the image and index rows of the item it read, and a write
-  that landed on the key in between keeps its image cells (on a table without
-  TTL its ballot is later than the hold's) but can lose index rows that tie
-  with the tombstones.
+  It then deletes the image and index rows of the item it read. A write that
+  landed on the key in between keeps its cells and index rows when they carry
+  later timestamps than the batch: on a table without TTL its ballot is later
+  than the hold's write time and its version later than the version read,
+  and on a table with TTL its pinned clock must be later than the write time
+  of the deleted item's cells.
 - Cassandra refuses the first batch, which leaves the item as it was and
   answers 500, only when the keys of the item's indexes and the GSI queue
   rows' index definitions pass `batch_size_fail_threshold` (many indexes with
