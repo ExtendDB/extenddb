@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use extenddb_storage::error::StorageError;
 
-use super::tx_helpers::check_idempotency_token_in_tx;
 use super::tx_helpers_token_tests::{ACCOUNT, FP_A, FP_B, drop_schema, scratch};
+use super::tx_token::check_idempotency_token_in_tx;
 
 const HOLD: Duration = Duration::from_millis(20);
 

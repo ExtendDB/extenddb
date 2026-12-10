@@ -21,10 +21,10 @@ use super::index::{
 };
 use super::key_text::{NUL_IN_KEY, pk_to_text, refuse_nul_index_keys, refuse_nul_key};
 use super::tx_helpers::{
-    check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
-    insert_item_if_absent_in_tx, stream_record_shard_in_tx, upsert_item_in_tx,
-    write_stream_record_to_shard_in_tx,
+    delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx, insert_item_if_absent_in_tx,
+    stream_record_shard_in_tx, upsert_item_in_tx, write_stream_record_to_shard_in_tx,
 };
+use super::tx_token::check_idempotency_token_in_tx;
 use crate::PostgresEngine;
 use crate::pg_util::is_conflict_abort;
 

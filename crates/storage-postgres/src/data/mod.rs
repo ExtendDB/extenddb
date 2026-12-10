@@ -169,6 +169,7 @@ mod tx_helpers;
 mod tx_helpers_token_race_tests;
 #[cfg(test)]
 mod tx_helpers_token_tests;
+mod tx_token;
 mod update_item;
 pub mod vector_index;
 

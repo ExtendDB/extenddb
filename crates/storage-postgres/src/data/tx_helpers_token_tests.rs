@@ -15,7 +15,7 @@ use std::time::Duration;
 use extenddb_storage::error::StorageError;
 use sqlx::postgres::PgPoolOptions;
 
-use super::tx_helpers::{check_idempotency_token_in_tx, check_idempotency_token_passes};
+use super::tx_token::{check_idempotency_token_in_tx, check_idempotency_token_passes};
 
 /// A pool on the server's maintenance database whose sessions use the
 /// schema `schema`, or `None` to skip. With `EXTENDDB_TEST_PG_REQUIRED` set
