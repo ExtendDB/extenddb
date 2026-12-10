@@ -1,8 +1,9 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Data rows for the Cassandra Scan and Query: the item a row holds, reads
-//! that go on after the last row read, and reads that Cassandra refuses.
+//! Data rows for the Cassandra Scan, Query and GSI backfill: the item a row
+//! holds, reads that go on after the last row read, and reads that
+//! Cassandra refuses.
 //!
 //! A partition whose items have all been deleted answers a read with one row
 //! of its static columns. A TTL claim on an absent key, and a transaction
@@ -11,14 +12,18 @@
 //! full read holds no item, the scan reads on after the last row read (its
 //! partition key and, for a row with one, its sort key), with up to twice as
 //! many rows each time and at most [`RUN_READ_ROWS`] (or the read's own
-//! LIMIT, if larger). Cassandra counts a tombstone for each deleted row in
-//! the partitions a read passes, so every read of a call, the first one
-//! included, that Cassandra refuses with a read failure (for example
-//! `READ_TOO_MANY_TOMBSTONES`) or that times out is tried again with half as
-//! many rows, down to one, and the later reads in the same call stay at that
-//! size. After a read of the call timed out, the scan also reads on past
-//! rows that hold items, until it has its LIMIT and one more item or a read
-//! is short.
+//! LIMIT, if larger). A Query reads on the same way inside its partition,
+//! after the last row's sort key, but selects only the sort key and the
+//! write time of `item_data`. From the first row with a write time, it reads
+//! the items with the LIMIT of its first read. Cassandra counts a tombstone
+//! for each deleted row in the partitions a read passes, so every read of a
+//! Scan call, the first one included, that Cassandra refuses with a read
+//! failure (for example `READ_TOO_MANY_TOMBSTONES`) or that times out is
+//! tried again with half as many rows, down to one, and the later reads in
+//! the same call stay at that size. A Query's reads after its first read get
+//! the same retry. After a read of a Scan call timed out, the scan also reads
+//! on past rows that hold items, until it has its LIMIT and one more item or
+//! a read is short.
 
 use cdrs_tokio::error::Error as CdrsError;
 use cdrs_tokio::frame::message_error::ErrorType;
@@ -56,6 +61,22 @@ pub(super) fn row_item(row: &Row, context: &str) -> Result<Option<Item>, Storage
     item_data.map(json_to_item).transpose()
 }
 
+/// The items `rows` hold, in order, without the rows that hold no item.
+pub(super) fn row_items(rows: &[Row], context: &str) -> Result<Vec<Item>, StorageError> {
+    rows.iter()
+        .map(|row| row_item(row, context))
+        .filter_map(Result::transpose)
+        .collect()
+}
+
+/// Whether `row`, read with `writetime(item_data) AS written`, holds an item.
+pub(super) fn row_written(row: &Row) -> Result<bool, StorageError> {
+    let written: Option<i64> = row
+        .get_by_name("written")
+        .map_err(|error| StorageError::Internal(format!("query parse written failed: {error}")))?;
+    Ok(written.is_some())
+}
+
 /// The position of a base-table row, to read on after it: its partition key
 /// text, and its sort key as a clustering predicate when the row has one. A
 /// static-only row has no sort key, and neither does a hash-only table's row.
@@ -63,15 +84,28 @@ pub(super) fn row_position(
     row: &Row,
     sk_type: Option<ScalarAttributeType>,
 ) -> Result<Position, StorageError> {
-    let parse =
-        |error: CdrsError| StorageError::Internal(format!("scan parse row key failed: {error}"));
-    let pk: Option<String> = row.get_by_name("pk").map_err(parse)?;
+    let pk: Option<String> = row
+        .get_by_name("pk")
+        .map_err(|error| StorageError::Internal(format!("scan parse row key failed: {error}")))?;
     let pk = pk.ok_or_else(|| StorageError::Internal("scan row without pk".to_owned()))?;
     let Some(sk_type) = sk_type else {
         return Ok((pk, None));
     };
     let col = sk_column(sk_type);
-    let value = match sk_type {
+    let clustering = row_sort_key(row, sk_type)?.map(|v| (format!("{col} > ?"), vec![v]));
+    Ok((pk, clustering))
+}
+
+/// The sort key of a base-table row of a table whose sort key has type
+/// `sk_type`, as a bind value; `None` for a static-only row.
+pub(super) fn row_sort_key(
+    row: &Row,
+    sk_type: ScalarAttributeType,
+) -> Result<Option<Value>, StorageError> {
+    let parse =
+        |error: CdrsError| StorageError::Internal(format!("parse row sort key failed: {error}"));
+    let col = sk_column(sk_type);
+    Ok(match sk_type {
         ScalarAttributeType::S => IntoRustByName::<String>::get_by_name(row, col)
             .map_err(parse)?
             .map(Value::from),
@@ -81,13 +115,12 @@ pub(super) fn row_position(
         ScalarAttributeType::B => IntoRustByName::<Blob>::get_by_name(row, col)
             .map_err(parse)?
             .map(Value::from),
-    };
-    Ok((pk, value.map(|v| (format!("{col} > ?"), vec![v]))))
+    })
 }
 
 /// Runs one read at the consistency level of [`Stmt::Read`] and returns its
 /// rows, keeping the driver's error.
-async fn rows_of(
+pub(super) async fn rows_of(
     session: &Arc<CassandraSession>,
     query: &str,
     values: Vec<Value>,
@@ -102,6 +135,13 @@ async fn rows_of(
         .map_err(|e| (context, e))?;
     let body = result.response_body().map_err(|e| (context, e))?;
     Ok(body.into_rows().unwrap_or_default())
+}
+
+/// The error of a read of [`rows_of`] that failed with `error`, as
+/// `query_rows` maps it.
+pub(super) fn read_failed(context: &str, error: &CdrsError) -> StorageError {
+    tracing::error!("{context} query failed: {error}");
+    StorageError::from_driver(format!("{context}: {error}"), Stmt::Read, error)
 }
 
 /// Up to `limit` rows of a scan within the inclusive `token_bounds` (the
@@ -202,14 +242,7 @@ where
                 *limit /= 2;
                 *ceiling = *limit;
             }
-            Err((context, error)) => {
-                tracing::error!("{context} query failed: {error}");
-                return Err(StorageError::from_driver(
-                    format!("{context}: {error}"),
-                    Stmt::Read,
-                    &error,
-                ));
-            }
+            Err((context, error)) => return Err(read_failed(context, &error)),
         }
     }
 }

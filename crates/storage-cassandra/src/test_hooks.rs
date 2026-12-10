@@ -10,6 +10,10 @@
 //!
 //! The hooks:
 //!
+//! * a failed schema agreement wait in one GSI backfill recovery pass of an
+//!   engine, as when the live nodes disagree, which a single node never
+//!   does, so a test can see that pass leave a CREATING index and its table
+//!   as they are;
 //! * the heartbeat period of the jobs of one account, in place of
 //!   [`extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL`], so a test
 //!   can watch a short create or restore beat;
@@ -29,6 +33,12 @@
 //!   fence's own `heartbeat_at = ?` condition leave it alone.
 //! * a lost answer on the maintenance claim's insert, so a test can see the
 //!   re-read settle a claim whose `INSERT ... IF NOT EXISTS` committed;
+//! * a pause in a write that stores a stream record, between taking the
+//!   record's sequence number and the batch that stores the record, so a test
+//!   can store a record with a higher number in that gap and read the shard;
+//! * a pause in a TTL sweep between taking the REMOVE record's number and
+//!   the claim LWT, so a test can read the shard while only the taken number
+//!   holds it;
 //! * a pause between a maintenance claim takeover's read and its write, so
 //!   a test can hold two takers of one stale row there and see one win;
 //! * a pause in `claim_dead_backup` between its `LOCAL_SERIAL` read and its
@@ -170,6 +180,7 @@ mod armed {
 
     #[derive(Default)]
     pub(super) struct Hooks {
+        pub(super) failed_control_plane_agreements: std::collections::HashSet<String>,
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
         pub(super) before_prepare_marker: HashMap<String, Arc<Pause>>,
@@ -200,6 +211,8 @@ mod armed {
         pub(super) after_deleted_write: HashMap<String, Arc<Pause>>,
         pub(super) before_tombstone_removal: HashMap<String, Arc<Pause>>,
         pub(super) gsi_worker_before_wait: HashMap<String, Arc<Pause>>,
+        pub(super) before_stream_record_batch: HashMap<String, Arc<Pause>>,
+        pub(super) before_ttl_claim: HashMap<String, Arc<Pause>>,
         pub(super) convert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) convert_stops: std::collections::HashSet<String>,
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
@@ -227,6 +240,39 @@ mod armed {
 
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
+
+/// Make the next schema agreement wait of a GSI backfill recovery pass of
+/// the engine on `keyspace_prefix` fail, as it fails while the live nodes
+/// disagree. Taken once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .insert(keyspace_prefix.to_owned());
+    });
+}
+
+/// `wait`, the schema agreement wait of a GSI backfill recovery pass of the
+/// engine on `keyspace_prefix`, or a failure without running it if a test
+/// armed [`fail_control_plane_agreement`].
+pub(crate) async fn control_plane_agreement(
+    keyspace_prefix: &str,
+    wait: impl std::future::Future<Output = Result<(), extenddb_storage::migrations::MigrationError>>,
+) -> Result<(), extenddb_storage::migrations::MigrationError> {
+    #[cfg(feature = "test-hooks")]
+    if armed::with_hooks(|hooks| {
+        hooks
+            .failed_control_plane_agreements
+            .remove(keyspace_prefix)
+    }) {
+        return Err(extenddb_storage::migrations::MigrationError::Store(
+            "test hook: the live Cassandra nodes did not agree on the schema".to_owned(),
+        ));
+    }
+    let _ = keyspace_prefix;
+    wait.await
+}
 
 /// Make the jobs of `account_id` heartbeat every `interval` instead of
 /// `JOB_HEARTBEAT_INTERVAL`.
@@ -975,6 +1021,58 @@ pub fn pause_gsi_worker_before_wait(
     pause
 }
 
+/// Arm a pause in the next write of `account_id` that stores a stream record
+/// (a `PutItem`, `UpdateItem` or `DeleteItem`, a `TransactWriteItems`
+/// mutation, or a TTL delete), after it took the record's sequence number and
+/// before the batch that stores the record. A request write pauses in the
+/// task that runs its batch, so a test can drop the request during the pause.
+/// The pause is taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_stream_record_batch(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_stream_record_batch
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause for a stream record write of
+/// `account_id`.
+pub(crate) async fn before_stream_record_batch(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) =
+        armed::with_hooks(|hooks| hooks.before_stream_record_batch.remove(account_id))
+    {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
+/// Arm a pause in the next TTL sweep of `account_id` that claims expired
+/// work, after it took the REMOVE record's number and before the claim LWT.
+/// The pause is taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_ttl_claim(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_ttl_claim
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause for a TTL claim of `account_id`.
+pub(crate) async fn before_ttl_claim(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_ttl_claim.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
 /// Hold here if a test armed a pause for GSI worker `worker_id` of the
 /// engine on `keyspace_prefix`.
 pub(crate) async fn gsi_worker_before_wait(keyspace_prefix: &str, worker_id: u64) {
@@ -990,8 +1088,9 @@ pub(crate) async fn gsi_worker_before_wait(keyspace_prefix: &str, worker_id: u64
 }
 
 /// Arm a pause in the next GSI backfill of the table `table_id`, after the
-/// index writes of a full page and before the read of the token that starts
-/// the next page. Taken once, then disarmed.
+/// index writes of a page, or of the rest of the partition the page ended
+/// in, and before the read of the token that starts the next page. Taken
+/// once, then disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn pause_before_backfill_token(table_id: &str) -> std::sync::Arc<Pause> {
     let pause = std::sync::Arc::new(Pause::new());

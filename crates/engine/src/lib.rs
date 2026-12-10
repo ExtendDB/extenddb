@@ -42,6 +42,7 @@ mod expected;
 mod export_file;
 mod expression_helpers;
 mod get_item;
+mod gsi_create_keys;
 mod gsi_updates;
 mod import_export;
 // The filesystem helpers of import/export; the WebAssembly build has no
@@ -51,6 +52,7 @@ mod import_export_io;
 mod index_helpers;
 mod int32_member;
 mod item_authorizer;
+mod java_hash_order;
 mod legacy_filter;
 mod list_tables;
 #[cfg(feature = "partiql")]

@@ -45,6 +45,7 @@ fn no_default_marker_matches_the_example_keys() {
     let mut expected: Vec<&str> = vec![
         // Excluded from value comparison in the pin tests.
         "server.throttling_enabled",
+        "server.dev_allowed_hosts",
         "storage.postgres.catalog_pool_size",
         "storage.mongodb.max_connections",
         "storage.mongodb.max_catalog_connections",
@@ -82,14 +83,15 @@ fn storage_section_names_only_the_backend() {
 #[test]
 fn server_section_matches_server_config() {
     let root = support::sample();
-    // `throttling_enabled` is `Option<bool>` with no default; the sample shows
-    // `false` as the example and its value is not compared. A dev-mode build
-    // defaults `catalog_upgrade` to `apply`, as the sample says, so that build
-    // checks the value's type only.
+    // `throttling_enabled` is `Option<bool>` and `dev_allowed_hosts` is
+    // `Option<String>`, both with no default; the sample shows an example for
+    // each and their values are not compared. A dev-mode build defaults
+    // `catalog_upgrade` to `apply`, as the sample says, so that build checks
+    // the value's type only.
     let examples: &[&str] = if cfg!(feature = "dev-mode") {
-        &["throttling_enabled", "catalog_upgrade"]
+        &["throttling_enabled", "catalog_upgrade", "dev_allowed_hosts"]
     } else {
-        &["throttling_enabled"]
+        &["throttling_enabled", "dev_allowed_hosts"]
     };
     support::pin_with_default::<ServerConfig>(&root, "server", examples);
 }

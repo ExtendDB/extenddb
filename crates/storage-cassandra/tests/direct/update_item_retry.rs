@@ -33,7 +33,7 @@ fn expected_windows() -> Vec<u64> {
     windows
 }
 
-fn table_input(name: &str) -> CreateTableInput {
+pub(crate) fn table_input(name: &str) -> CreateTableInput {
     CreateTableInput {
         table_name: name.to_string(),
         key_schema: vec![KeySchemaElement {
