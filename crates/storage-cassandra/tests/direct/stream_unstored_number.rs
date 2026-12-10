@@ -395,9 +395,14 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
             }
         };
         let during_hold = async {
-            tokio::time::timeout(std::time::Duration::from_secs(60), pause.reached())
+            if tokio::time::timeout(std::time::Duration::from_secs(60), pause.reached())
                 .await
-                .unwrap_or_else(|_| panic!("{hold}: the write did not reach the pause"));
+                .is_err()
+            {
+                // A later write of the account passes the pause.
+                pause.release();
+                return None;
+            }
             if dropped {
                 drop_write.notify_one();
                 write_dropped.notified().await;
@@ -407,9 +412,13 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
                 None => other_write_and_read().await,
             };
             pause.release();
-            page
+            Some(page)
         };
-        let ((), (first_page, position)) = tokio::join!(held_write, during_hold);
+        let ((), page) = tokio::join!(held_write, during_hold);
+        let Some((first_page, position)) = page else {
+            failures.push(format!("{hold}: the write did not reach the pause"));
+            continue;
+        };
         // A dropped write's batch stores the record after the release, in the
         // task that holds its number.
         let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(10);

@@ -211,3 +211,74 @@ fn every_batch_carries_the_levels_and_the_timestamp() {
         assert!(crate::cassandra_util::batch_level_error(batch).is_none());
     }
 }
+
+fn record_units(sizes: &[(&str, usize)], record_at: usize) -> Units {
+    let mut units = Units::default();
+    for (index, (name, len)) in sizes.iter().enumerate() {
+        let BatchQuerySubj::QueryString(cql) = statement(name, *len).subject else {
+            unreachable!("built as CQL strings");
+        };
+        if index == record_at {
+            units.push_record(cql, None, "account");
+        } else {
+            units.push(cql, QueryValues::SimpleValues(vec![]));
+        }
+    }
+    units
+}
+
+fn record_batch(record: Option<RecordBatch>) -> Option<usize> {
+    record.map(|record| record.batch)
+}
+
+/// Within the budget the record is in the one batch. Past it, the record is
+/// in the batch its unit lands in, which is not the first when earlier units
+/// fill a batch.
+#[test]
+fn the_record_is_in_the_batch_its_unit_lands_in() {
+    let small = record_units(&[("a", 100), ("r", 200)], 1);
+    let (batches, record) = small.into_record_batches(None).unwrap();
+    assert_eq!((batches.len(), record_batch(record)), (1, Some(0)));
+
+    let split = record_units(&[("a", 100), ("big", 30_000), ("r", 30_000)], 2);
+    let (batches, record) = split.into_record_batches(None).unwrap();
+    assert_eq!((batches.len(), record_batch(record)), (3, Some(2)));
+
+    let first = record_units(&[("r", 30_000), ("a", 100), ("big", 30_000)], 0);
+    let (batches, record) = first.into_record_batches(None).unwrap();
+    assert_eq!((batches.len(), record_batch(record)), (3, Some(0)));
+
+    let shared = record_units(&[("big", 30_000), ("a", 100), ("r", 200)], 2);
+    let (batches, record) = shared.into_record_batches(None).unwrap();
+    assert_eq!((batches.len(), record_batch(record)), (2, Some(1)));
+}
+
+/// Appended units keep their record at its place after the units before
+/// them, as a claimed write appends its effects to its base row.
+#[test]
+fn an_appended_record_keeps_its_place() {
+    let mut base = record_units(&[("base", 30_000)], usize::MAX);
+    base.append(record_units(&[("ttl", 100), ("r", 30_000)], 1));
+    let (batches, record) = base.into_record_batches(Some(1)).unwrap();
+    assert_eq!((batches.len(), record_batch(record)), (3, Some(2)));
+
+    let mut base = record_units(&[("a", 100), ("b", 100)], usize::MAX);
+    base.append(record_units(&[("r", 30_000)], 0));
+    let (batches, record) = base.into_record_batches(None).unwrap();
+    assert_eq!((batches.len(), record_batch(record)), (2, Some(1)));
+}
+
+/// A held delete's steps are one batch each; empty steps are skipped, and
+/// the record is in its own step's batch.
+#[test]
+fn a_sequence_has_its_record_in_its_step() {
+    let steps = vec![
+        (record_units(&[("effects", 100)], usize::MAX), Some(1)),
+        (Units::default(), Some(1)),
+        (record_units(&[("r", 30_000)], 0), Some(1)),
+        (record_units(&[("row", 100)], usize::MAX), Some(2)),
+    ];
+    let (batches, record) = sequence_batches(steps).unwrap();
+    assert_eq!((batches.len(), record_batch(record)), (3, Some(1)));
+    assert_eq!(batches[2].request.timestamp, Some(2));
+}

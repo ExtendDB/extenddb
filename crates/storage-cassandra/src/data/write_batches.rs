@@ -196,6 +196,29 @@ impl Units {
     }
 }
 
+/// The batches of [`CassandraEngine::run_sequence`]: one per step that holds
+/// a statement, in order, and the batch that stores the stream record.
+fn sequence_batches(
+    steps: Vec<(Units, Option<i64>)>,
+) -> Result<(Vec<QueryBatch>, Option<RecordBatch>), StorageError> {
+    let mut batches = Vec::new();
+    let mut record = None;
+    for (units, timestamp) in steps.into_iter().filter(|(units, _)| !units.is_empty()) {
+        if let Some(held) = units.record {
+            record = Some(RecordBatch {
+                batch: batches.len(),
+                unstored: held.unstored,
+                account_id: held.account_id,
+            });
+        }
+        batches.push(batch_of(
+            units.units.into_iter().flatten().collect(),
+            timestamp,
+        )?);
+    }
+    Ok((batches, record))
+}
+
 /// One logged batch of `queries`, at `timestamp` when set.
 fn batch_of(queries: Vec<BatchQuery>, timestamp: Option<i64>) -> Result<QueryBatch, StorageError> {
     let mut builder = crate::cassandra_util::batch();
@@ -320,21 +343,7 @@ impl CassandraEngine {
         steps: Vec<(Units, Option<i64>)>,
         context: &str,
     ) -> Result<(), StorageError> {
-        let mut batches = Vec::new();
-        let mut record = None;
-        for (units, timestamp) in steps.into_iter().filter(|(units, _)| !units.is_empty()) {
-            if let Some(held) = units.record {
-                record = Some(RecordBatch {
-                    batch: batches.len(),
-                    unstored: held.unstored,
-                    account_id: held.account_id,
-                });
-            }
-            batches.push(batch_of(
-                units.units.into_iter().flatten().collect(),
-                timestamp,
-            )?);
-        }
+        let (batches, record) = sequence_batches(steps)?;
         let hooks = Hooks {
             stops: true,
             in_flight: false,
