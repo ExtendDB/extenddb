@@ -27,7 +27,6 @@ static PENDING_DROPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec:
 /// stops on it; a deployment runs it again. A run applies only what an
 /// earlier run did not commit.
 pub async fn rerun_migration<F, Fut>(
-    what: &str,
     mut run: F,
 ) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError>
 where
@@ -52,10 +51,7 @@ where
     let mut attempt = 1;
     loop {
         match run().await {
-            Err(error) if attempt < 3 && no_answer(&error) => {
-                eprintln!("{what}: migration run {attempt} stopped ({error}); running it again");
-                attempt += 1;
-            }
+            Err(error) if attempt < 3 && no_answer(&error) => attempt += 1,
             other => return other,
         }
     }
@@ -68,7 +64,7 @@ pub async fn migrate_catalog(
     prefix: &str,
     timeout: std::time::Duration,
 ) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
-    rerun_migration(prefix, || {
+    rerun_migration(|| {
         extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
             session.clone(),
             prefix,
@@ -86,7 +82,7 @@ pub async fn migrate_account(
     prefix: &str,
     keyspace: &str,
 ) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
-    rerun_migration(keyspace, || {
+    rerun_migration(|| {
         extenddb_storage_cassandra::migrations::migrate_account(
             session.clone(),
             prefix,

@@ -1689,7 +1689,7 @@ async fn isolated_engine(
     } else {
         MigrationId::LATEST
     };
-    crate::helpers::rerun_migration(&config.keyspace_prefix, || {
+    crate::helpers::rerun_migration(|| {
         extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through(
             session.clone(),
             &config.keyspace_prefix,
