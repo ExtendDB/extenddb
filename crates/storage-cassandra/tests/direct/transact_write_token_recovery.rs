@@ -3,19 +3,22 @@
 
 //! The recovery worker and the `ClientRequestToken` of `TransactWriteItems`
 //! (#1718): the worker takes an entry over from a send that is still
-//! running, resolves the token before it deletes the entry, resolves an
-//! entry whose table is gone; a commit whose token mark fails still answers
-//! the commit; a token row in flight expires; a token 1.1.0 stored still
-//! answers.
+//! running, with a token or without one, resolves the token before it
+//! deletes the entry, resolves an entry whose table is gone; a commit whose
+//! token mark fails still answers the commit; a token row in flight
+//! expires; a token 1.1.0 stored still answers.
 //!
-//! Each counter test sends `ADD c :one` on one key, so a transaction that
+//! Each counter test sends `ADD c :one` on a key, so a transaction that
 //! is applied twice leaves `c` at 2.
 
 use std::sync::Arc;
 
 use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::CassandraEngine;
-use extenddb_storage_cassandra::test_hooks::transact_token::{self, TokenPoint};
+use extenddb_storage_cassandra::test_hooks::{
+    self as test_hooks,
+    transact_token::{self, TokenPoint},
+};
 
 use crate::helpers::{TestTable, setup_engine};
 use crate::transact_token_support::{
@@ -89,6 +92,57 @@ async fn recovery_of_a_running_send_keeps_it_from_committing() {
         matches!(replay, Err(StorageError::IdempotentReplay)),
         "after both: {replay:?}"
     );
+}
+
+/// The worker takes over the entry of a send with no token that is still
+/// running, while the send waits before its second PREPARE marker, and
+/// rolls the entry back. With no token row to stop it, only the move to
+/// COMMITTING keeps the send from committing once it resumes: it answers
+/// Transient and clears the marker it then wrote, so a later send on the
+/// second key commits.
+#[tokio::test]
+async fn recovery_of_a_running_send_without_a_token_keeps_it_from_committing() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = Arc::new(setup_engine().await);
+    let table = live_table(&engine, "TokenlessRecoverLive").await;
+    let account = table.key_info.account_id.clone();
+    let keyspace = engine.account_keyspace(&account);
+
+    let on_first = test_hooks::pause_before_prepare_marker(&account);
+    let first = Send::adds(&["ctr1", "ctr2"]).send_without_token(&engine, &table.key_info);
+    reached(&on_first).await;
+    let on_second = test_hooks::pause_before_prepare_marker(&account);
+    on_first.release();
+    reached(&on_second).await;
+    let entries = engine
+        .scan_old_transactions(&keyspace, i64::MAX)
+        .await
+        .expect("scan ledger");
+    assert_eq!(entries.len(), 1, "the entries of the send");
+    assert_eq!(entries[0].client_token, None);
+    engine
+        .recover_transaction(&keyspace, entries[0].txn_id)
+        .await
+        .expect("recover_transaction");
+
+    on_second.release();
+    let first = first.await.expect("join");
+    assert!(
+        matches!(first, Err(StorageError::Transient(_))),
+        "the send recovery took over: {first:?}"
+    );
+    let later = Send::add("ctr2")
+        .send_without_token(&engine, &table.key_info)
+        .await
+        .expect("join");
+    assert!(later.is_ok(), "a later send on the second key: {later:?}");
+    assert_eq!(
+        counter(&engine, &table.key_info, "ctr2").await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(counter(&engine, &table.key_info, "ctr1").await, None);
 }
 
 /// The worker marks the token of a COMMITTING entry before it deletes the

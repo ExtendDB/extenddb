@@ -48,8 +48,8 @@ pub struct Send {
     pub puts: Vec<&'static str>,
     /// A ConditionCheck `attribute_exists(id)` on this key.
     pub check: Option<&'static str>,
-    /// An Update `ADD c :one` on this key.
-    pub add: Option<&'static str>,
+    /// An Update `ADD c :one` on each of these keys.
+    pub adds: Vec<&'static str>,
     /// The request fingerprint, [`FINGERPRINT`] when `None`.
     pub fingerprint: Option<&'static str>,
 }
@@ -68,8 +68,12 @@ impl Send {
     }
 
     pub fn add(key: &'static str) -> Self {
+        Self::adds(&[key])
+    }
+
+    pub fn adds(keys: &[&'static str]) -> Self {
         Self {
-            add: Some(key),
+            adds: keys.to_vec(),
             ..Self::default()
         }
     }
@@ -86,14 +90,32 @@ impl Send {
         key_info: &TableKeyInfo,
         token: &str,
     ) -> JoinHandle<Result<TransactWriteImages, StorageError>> {
+        self.spawn(engine, key_info, Some(token))
+    }
+
+    /// Send it with no token, in a task of its own.
+    pub fn send_without_token(
+        &self,
+        engine: &Arc<CassandraEngine>,
+        key_info: &TableKeyInfo,
+    ) -> JoinHandle<Result<TransactWriteImages, StorageError>> {
+        self.spawn(engine, key_info, None)
+    }
+
+    fn spawn(
+        &self,
+        engine: &Arc<CassandraEngine>,
+        key_info: &TableKeyInfo,
+        token: Option<&str>,
+    ) -> JoinHandle<Result<TransactWriteImages, StorageError>> {
         let engine = Arc::clone(engine);
         let key_info = key_info.clone();
         let this = self.clone();
-        let token = token.to_owned();
+        let token = token.map(str::to_owned);
         tokio::spawn(async move {
             let puts: Vec<Item> = this.puts.iter().map(|id| item(id)).collect();
             let check = this.check.map(item);
-            let add = this.add.map(item);
+            let adds: Vec<Item> = this.adds.iter().map(|id| item(id)).collect();
             let maps = ExpressionMaps::new(
                 HashMap::new(),
                 HashMap::from([("one".to_owned(), AttributeValue::N("1".to_owned()))]),
@@ -117,7 +139,7 @@ impl Send {
                     stream: None,
                 })
                 .collect();
-            if let Some(key) = add.as_ref() {
+            for key in &adds {
                 ops.push(TransactWriteOp::Update {
                     key_info: &key_info,
                     key,
@@ -137,12 +159,12 @@ impl Send {
                     return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
                 });
             }
-            let idempotency = IdempotencyKey {
+            let idempotency = token.as_deref().map(|token| IdempotencyKey {
                 account_id: &key_info.account_id,
-                token: &token,
+                token,
                 fingerprint: this.fingerprint.unwrap_or(FINGERPRINT),
-            };
-            engine.transact_write_items(&ops, Some(idempotency)).await
+            });
+            engine.transact_write_items(&ops, idempotency).await
         })
     }
 
