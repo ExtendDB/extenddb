@@ -382,7 +382,13 @@ async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
         (
             "an unused value",
             json!({"ExpressionAttributeValues": {":us": {"S": "US"}, ":x": {"S": "x"}}}),
-            ":x",
+            // The extended grammar names the unused key; the equality-only
+            // grammar answers the message without it.
+            if cfg!(feature = "search-inequality-filters") {
+                ":x"
+            } else {
+                "Value provided in ExpressionAttributeValues unused in expressions"
+            },
         ),
         (
             "an unused name",

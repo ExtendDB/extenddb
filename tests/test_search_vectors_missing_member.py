@@ -185,6 +185,8 @@ class TestReturnConsumedCapacity:
 BAD_ELEMENT = [{"N": "abc"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]
 S_ELEMENT = [{"S": "x"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]
 
+UNUSED_VALUES = "Value provided in ExpressionAttributeValues unused in expressions"
+
 # Faults the service checks after the ReturnConsumedCapacity enum error
 # (measured in the review of #1842): each answers only when the enum is valid.
 LATER_FAULTS = {
@@ -194,7 +196,7 @@ LATER_FAULTS = {
     "bad_condition": ({"SearchConditionExpression": "a = = b"}, None),
     "unused_value": (
         {"SearchConditionExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}, ":w": {"S": "y"}}},
-        ":w",
+        UNUSED_VALUES,
     ),
     "unused_name": (
         {"SearchConditionExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}}, "ExpressionAttributeNames": {"#u": "u"}},
@@ -221,6 +223,10 @@ class TestFaultsAfterTheEnum:
         assert "ResourceNotFound" not in resp.text, resp.text
         if text:
             assert text in message(resp), resp.text
+        if name == "unused_value":
+            # The extended grammar names the unused key; the equality-only
+            # grammar answers the same message without it.
+            assert message(resp) in (UNUSED_VALUES, f"{UNUSED_VALUES}: keys: {{:w}}"), resp.text
 
     @pytest.mark.parametrize("first", [True, False])
     @pytest.mark.parametrize("value", ["BAD", "total"])
