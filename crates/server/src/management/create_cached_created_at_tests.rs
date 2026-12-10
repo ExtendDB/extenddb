@@ -391,8 +391,8 @@ fn role_body(name: &str) -> axum::Json<iam_role::CreateRoleRequest> {
 /// cached "no such user", so the next request reads the creation time of the
 /// user the failed create left behind.
 ///
-/// On MongoDB and Cassandra the store can answer an error after the user row
-/// is committed (#1841). The store here does the same.
+/// On MongoDB the store can answer an error after the user row is committed
+/// (#1841). The store here does the same.
 #[tokio::test]
 async fn management_create_user_that_failed_after_commit_gives_the_next_request_its_own_userid() {
     let f = Fixture::new().await;

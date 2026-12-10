@@ -7,8 +7,8 @@
 //! Two things a real store can do cannot be reached with SQLite alone:
 //!
 //! - `fail_after_commit`: the create commits the row and then answers an
-//!   error. MongoDB and Cassandra do this when a step after the insert fails
-//!   (#1841).
+//!   error. MongoDB does this when a step after the insert fails (#1841);
+//!   Cassandra is not measured.
 //! - `before_create`: a hook that runs before the create commits, as a
 //!   request that reads the catalog while the create is in flight.
 

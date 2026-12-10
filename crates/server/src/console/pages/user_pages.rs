@@ -161,8 +161,8 @@ pub async fn create_user(
     // Drop the cached creation time on every outcome, after the store call
     // returns. A cached "no such user" left by a request signed before a
     // delete would otherwise hide the new user's creation time in
-    // `aws:userid`. On MongoDB and Cassandra the store can answer an error
-    // after the row is committed (#1841), so an `Err` must drop it too.
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
     // The drop must come after the create: a read that lands between a
     // drop above the create and the commit would cache the miss again.
     state
