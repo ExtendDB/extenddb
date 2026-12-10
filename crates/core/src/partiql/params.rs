@@ -99,21 +99,25 @@ pub fn check_parameter_types(parameters: &[Value]) -> Result<(), String> {
 
 fn check_types(value: &Value) -> Result<(), String> {
     let Value::Object(members) = value else {
-        return Err(AttributeValue::deserialize(value).err().map_or_else(
-            || "an attribute value must be a JSON object".to_owned(),
-            |e| e.to_string(),
-        ));
+        // Only a string is measured; any other value keeps the model's text.
+        return Err(match value {
+            Value::String(_) => "Unexpected value type in payload".to_owned(),
+            _ => AttributeValue::deserialize(value).err().map_or_else(
+                || prefixed("an attribute value must be a JSON object"),
+                |e| prefixed(&e.to_string()),
+            ),
+        });
     };
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
             ("B", Value::String(text)) => drop(decode_padded_base64(text)?),
             ("SS" | "NS", Value::Array(items)) => {
-                if items
+                if let Some(item) = items
                     .iter()
-                    .any(|item| !item.is_string() && !item.is_null())
+                    .find(|item| !item.is_string() && !item.is_null())
                 {
-                    return Err(format!("{tag} member must be a string"));
+                    return Err(member_fault(tag, item));
                 }
             }
             ("BS", Value::Array(items)) => {
@@ -121,7 +125,7 @@ fn check_types(value: &Value) -> Result<(), String> {
                     match item {
                         Value::String(text) => drop(decode_padded_base64(text)?),
                         Value::Null => {}
-                        _ => return Err("BS member must be a base64 string".to_owned()),
+                        _ => return Err(BYTES_FAULT.to_owned()),
                     }
                 }
             }
@@ -135,23 +139,59 @@ fn check_types(value: &Value) -> Result<(), String> {
                     check_types(item)?;
                 }
             }
-            (tag, _) => return Err(wrong_payload(tag)),
+            (tag, payload) => return Err(wrong_payload(tag, payload)),
         }
     }
     Ok(())
 }
 
-/// The description of a payload of the wrong JSON type, in the attribute
-/// value deserializer's words.
-fn wrong_payload(tag: &str) -> String {
-    let expected = match tag {
-        "S" | "N" => "a string",
-        "B" => "a base64 string",
-        "NULL" | "BOOL" => "a boolean",
-        "M" => "an object",
-        _ => "an array",
-    };
-    format!("{tag} value must be {expected}")
+/// The text the classic handlers put before the attribute value
+/// deserializer's words.
+const NOT_EXPECTED: &str = "Start of structure or map found where not expected";
+
+/// What the service says of a `B` value or a `BS` member that is not a
+/// string (measured for a `BS` member that is a number).
+const BYTES_FAULT: &str = "only base-64-encoded strings are convertible to bytes";
+
+fn prefixed(detail: &str) -> String {
+    format!("{NOT_EXPECTED}: {detail}")
+}
+
+/// The service's text for a payload of the wrong JSON type, for the
+/// combinations measured 2026-11-06 in all three operations. A combination
+/// not measured keeps the attribute value deserializer's words after the
+/// prefix the classic handlers use.
+fn wrong_payload(tag: &str, payload: &Value) -> String {
+    match (tag, payload) {
+        ("BOOL" | "NULL", Value::String(_)) => "Unexpected token received from parser".to_owned(),
+        ("BOOL", Value::Number(_)) => "NUMBER_VALUE cannot be converted to Boolean".to_owned(),
+        ("S" | "N", Value::Number(_)) => "NUMBER_VALUE cannot be converted to String".to_owned(),
+        ("S" | "N" | "M", Value::Array(_)) => String::new(),
+        ("SS" | "NS" | "BS" | "L" | "M", Value::String(_)) => "Unexpected field type".to_owned(),
+        ("B", Value::Number(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_)) => {
+            BYTES_FAULT.to_owned()
+        }
+        _ => {
+            let expected = match tag {
+                "S" | "N" => "a string",
+                "B" => "a base64 string",
+                "NULL" | "BOOL" => "a boolean",
+                "M" => "an object",
+                _ => "an array",
+            };
+            prefixed(&format!("{tag} value must be {expected}"))
+        }
+    }
+}
+
+/// The text for a member of an `SS` or `NS` that is not a string.
+fn member_fault(tag: &str, item: &Value) -> String {
+    match item {
+        Value::Number(_) => "NUMBER_VALUE cannot be converted to String".to_owned(),
+        Value::Bool(true) => "TRUE_VALUE cannot be converted to String".to_owned(),
+        Value::Object(_) => NOT_EXPECTED.to_owned(),
+        _ => prefixed(&format!("{tag} member must be a string")),
+    }
 }
 
 /// The members of an attribute value the model reads: those it names whose
@@ -539,48 +579,56 @@ mod tests {
             }
             format!("[{v}]")
         };
+        const UNEXPECTED_TOKEN: &str = "Unexpected token received from parser";
+        const NUMBER_TO_STRING: &str = "NUMBER_VALUE cannot be converted to String";
         const LENGTH_3: &str =
             "Base64 encoded length is expected a multiple of 4 bytes but found: 3";
         for (json, message) in [
-            ("[{\"BOOL\":\"x\"}]", "BOOL value must be a boolean"),
-            ("[{\"NULL\":\"x\"}]", "NULL value must be a boolean"),
-            ("[{\"BOOL\":1}]", "BOOL value must be a boolean"),
-            ("[{\"S\":1}]", "S value must be a string"),
-            ("[{\"N\":true}]", "N value must be a string"),
-            ("[{\"B\":1}]", "B value must be a base64 string"),
-            ("[{\"SS\":\"a\"}]", "SS value must be an array"),
-            ("[{\"L\":\"x\"}]", "L value must be an array"),
-            ("[{\"M\":\"x\"}]", "M value must be an object"),
-            ("[{\"M\":[]}]", "M value must be an object"),
-            ("[{\"SS\":[1]}]", "SS member must be a string"),
-            ("[{\"SS\":[\"a\",null,1]}]", "SS member must be a string"),
-            ("[{\"SS\":[{\"S\":\"a\"}]}]", "SS member must be a string"),
-            ("[{\"NS\":[1]}]", "NS member must be a string"),
-            ("[{\"NS\":[true]}]", "NS member must be a string"),
-            ("[{\"BS\":[1]}]", "BS member must be a base64 string"),
+            // The service's texts (measured 2026-11-06 in all three
+            // operations).
+            ("[{\"BOOL\":\"x\"}]", UNEXPECTED_TOKEN),
+            ("[{\"NULL\":\"x\"}]", UNEXPECTED_TOKEN),
             (
-                "[{\"M\":{\"x\":{\"SS\":[1]}}}]",
-                "SS member must be a string",
+                "[{\"BOOL\":1}]",
+                "NUMBER_VALUE cannot be converted to Boolean",
+            ),
+            ("[{\"S\":1}]", NUMBER_TO_STRING),
+            ("[{\"N\":1}]", NUMBER_TO_STRING),
+            ("[{\"SS\":[1]}]", NUMBER_TO_STRING),
+            ("[{\"NS\":[1]}]", NUMBER_TO_STRING),
+            ("[{\"SS\":[\"a\",null,1]}]", NUMBER_TO_STRING),
+            (
+                "[{\"SS\":[true]}]",
+                "TRUE_VALUE cannot be converted to String",
+            ),
+            ("[{\"SS\":[{\"S\":\"a\"}]}]", NOT_EXPECTED),
+            ("[{\"SS\":\"a\"}]", "Unexpected field type"),
+            ("[{\"L\":\"x\"}]", "Unexpected field type"),
+            ("[{\"M\":[]}]", ""),
+            ("[{\"S\":[]}]", ""),
+            (
+                "[{\"BS\":[1]}]",
+                "only base-64-encoded strings are convertible to bytes",
+            ),
+            ("[\"a\"]", "Unexpected value type in payload"),
+            // A value inside an `M` or an `L` gets the answer it gets alone.
+            ("[{\"M\":{\"x\":{\"SS\":[1]}}}]", NUMBER_TO_STRING),
+            ("[{\"L\":[{\"S\":1}]}]", NUMBER_TO_STRING),
+            // Not measured: they keep the deserializer's words.
+            (
+                "[{\"N\":true}]",
+                "Start of structure or map found where not expected: N value must be a string",
             ),
             (
-                "[{\"L\":[{\"BS\":[1]}]}]",
-                "BS member must be a base64 string",
+                "[{\"NS\":[false]}]",
+                "Start of structure or map found where not expected: NS member must be a string",
             ),
             // The content and the nesting of a value come after its JSON
             // types, in every parameter (measured 2026-11-06).
-            (
-                "[{\"SS\":[]},{\"BOOL\":\"x\"}]",
-                "BOOL value must be a boolean",
-            ),
-            (
-                "[{\"N\":\"abc\"},{\"BOOL\":\"x\"}]",
-                "BOOL value must be a boolean",
-            ),
-            (
-                "[{\"L\":[{\"SS\":[]},{\"BOOL\":\"x\"}]}]",
-                "BOOL value must be a boolean",
-            ),
-            (deep_bool.as_str(), "BOOL value must be a boolean"),
+            ("[{\"SS\":[]},{\"BOOL\":\"x\"}]", UNEXPECTED_TOKEN),
+            ("[{\"N\":\"abc\"},{\"BOOL\":\"x\"}]", UNEXPECTED_TOKEN),
+            ("[{\"L\":[{\"SS\":[]},{\"BOOL\":\"x\"}]}]", UNEXPECTED_TOKEN),
+            (deep_bool.as_str(), UNEXPECTED_TOKEN),
             // A `B` value or a `BS` member the service cannot decode, with
             // its text (measured 2026-11-20, 2026-11-21 and 2026-11-25). A
             // parameter must carry its `=` padding, where an item may leave
@@ -600,8 +648,11 @@ mod tests {
                 "{json}"
             );
         }
-        let refusal = check_parameter_types(&doc("[\"a\"]")).unwrap_err();
-        assert!(refusal.starts_with("invalid type: string"), "{refusal}");
+        let refusal = check_parameter_types(&doc("[1]")).unwrap_err();
+        assert!(
+            refusal.starts_with("Start of structure or map found where not expected: invalid type"),
+            "{refusal}"
+        );
     }
 
     #[test]
