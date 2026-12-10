@@ -84,9 +84,7 @@ pub async fn handle_batch_get_item(
         // is looked up (measured 2026-11-14, issue #1852). With repeats in
         // several tables, which table is reported first is not measured.
         if let Some(attrs) = &ka.attributes_to_get {
-            crate::read_helpers::refuse_repeated_attribute_name(
-                attrs.iter().map(String::as_str),
-            )?;
+            crate::read_helpers::refuse_repeated_attribute_name(attrs.iter().map(String::as_str))?;
         }
 
         let (effective_proj_str, extra_proj_names) = if ka.projection_expression.is_some() {
