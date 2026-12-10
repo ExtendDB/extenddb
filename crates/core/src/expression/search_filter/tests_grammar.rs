@@ -7,7 +7,10 @@
 //! eu-north-1, each request twice with the same answer. The cases checked
 //! through `outcome` were sent on 2026-11-23 to a missing table, with the
 //! names and values each case uses; `Ok` stands for a request the service
-//! passed to the table lookup. The combined size of substituted names was
+//! passed to the table lookup. The `size = :s` row is the exception: it was
+//! sent to us-east-1 on 2026-12-10, twice, and the service answered
+//! `AccessDeniedException`, the answer of the access check that follows the
+//! expression checks. The combined size of substituted names was
 //! measured on 2026-11-19 against a vector table, and the unused value
 //! message on 2026-11-19 against a vector table and on 2026-11-23 against a
 //! missing table, with a parse failure answering ahead of it.
@@ -278,6 +281,9 @@ fn names_and_values_resolve_before_any_rule() {
                 "year = :s",
                 p("Attribute name is a reserved keyword; reserved keyword: year"),
             ),
+            // us-east-1 on 2026-12-10: the service passed it to the access
+            // check, so a bare `size` is a name here too.
+            ("size = :s", OK.to_owned()),
             (
                 "YEAR = :s",
                 p("Attribute name is a reserved keyword; reserved keyword: YEAR"),
