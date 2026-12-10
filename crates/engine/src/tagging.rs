@@ -102,11 +102,15 @@ enum WhileDeleting {
 /// (measured 2026-11-20, five runs). ExtendDB keeps the first answers for the
 /// whole window. On the table's stream ARN both writes are served in the same
 /// window (measured 2026-10-26), so `resource` decides: a stream's tags belong
-/// to the stream, which stays describable after its table is deleted. That
-/// holds for any stream `DescribeStream` resolves, an earlier stream of the
-/// table or of a deleted table of the name included (measured 2026-12-09). A
-/// label that names no stream is `ResourceNotFoundException` (measured
-/// 2026-11-20 on a `DELETING` table). The key info carries no
+/// to the stream, which stays describable after its table is deleted.
+/// ExtendDB serves any stream `DescribeStream` resolves. On the stream of a
+/// deleted table of the name the service served `ListTagsOfResource`,
+/// `UntagResource` and a `TagResource` of a tag the stream held. On an
+/// earlier stream of the table it served `ListTagsOfResource` and
+/// `TagResource`, and an `UntagResource` sent 0.1 s after that tag change
+/// answered `LimitExceededException` (measured 2026-12-09). A label that
+/// names no stream is `ResourceNotFoundException` (measured 2026-11-20 on a
+/// `DELETING` table). The key info carries no
 /// status, and the data plane reads a `DELETING` table as found on PostgreSQL
 /// and SQLite, so the status is read from the catalog
 /// (`table_lifecycle::read_table_description`). A failed read answers as the
@@ -170,9 +174,9 @@ async fn describable_stream(arn: &str, ctx: &OperationContext) -> Result<(), Dyn
 
 /// Validate that the ARN names a resource of the caller's: an existing table,
 /// a stream ARN under an existing table, or a stream that `DescribeStream`
-/// resolves after its table is deleted. Under an existing table the stream
-/// label is not checked, where the service answers `ResourceNotFoundException`
-/// for a label the table never had (#452).
+/// resolves after its table is deleted. Under an existing table that is not
+/// `DELETING` the stream label is not checked, where the service answers
+/// `ResourceNotFoundException` for a label the table never had (#452).
 ///
 /// The error classes and messages below match `DynamoDB`, verified against the
 /// service:

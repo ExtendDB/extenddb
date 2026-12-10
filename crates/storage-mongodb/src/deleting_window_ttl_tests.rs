@@ -184,8 +184,8 @@ async fn a_ttl_index_build_refuses_a_deleting_document_only() {
 /// status first. The tag rows match the service: for the table ARN its first
 /// answers after `DeleteTable` returns (measured 2026-10-25), for the stream
 /// ARN its answers in the window (measured 2026-10-26), for the stream of a
-/// deleted table of the name its answers in the window (measured 2026-12-09),
-/// and for a stream label that names no stream its `ResourceNotFoundException`
+/// deleted table of the name its answers in the window (measured 2026-12-09,
+/// with a `TagResource` of a tag the stream held), and for a stream label that names no stream its `ResourceNotFoundException`
 /// (measured 2026-11-20).
 /// The `DescribeTimeToLive` rows for `DELETING` and `CREATING` match it too.
 /// The enable runs after the data collection is dropped, as the delete call
