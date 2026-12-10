@@ -253,8 +253,16 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     // service does (measured in the review of #1842): a wrong-typed member,
     // written before or after `ReturnConsumedCapacity`, and a `TopK` of 0.
     for (member, wrong, text) in [
-        ("TopK", json!("x"), "invalid type: string \"x\", expected i32"),
-        ("TableName", json!(5), "invalid type: integer `5`, expected a string"),
+        (
+            "TopK",
+            json!("x"),
+            "invalid type: string \"x\", expected i32",
+        ),
+        (
+            "TableName",
+            json!(5),
+            "invalid type: integer `5`, expected a string",
+        ),
     ] {
         for first in [true, false] {
             let mut typed = request("missing", 4, us(), None);

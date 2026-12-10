@@ -136,10 +136,8 @@ pub(super) async fn check(
     // Last, so that any other fault in the body answers first.
     let return_consumed_capacity = match input.return_consumed_capacity.as_deref() {
         None => ReturnConsumedCapacity::default(),
-        Some(value) => {
-            ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
-                .map_err(read_error)?
-        }
+        Some(value) => ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
+            .map_err(read_error)?,
     };
 
     Ok(Checked {
