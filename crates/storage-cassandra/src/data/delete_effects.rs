@@ -146,11 +146,10 @@ impl CassandraEngine {
     /// While the effects and the stream record total at most
     /// [`BATCH_BUDGET_BYTES`] this is the delete as before: `fence`, the
     /// lightweight transaction that deletes the base row if it is still at the
-    /// version read, then one batch with the tombstones one above that
-    /// version (`version::delete_stamp`) and the record. Past it the delete
-    /// holds the row at the version read and runs [`Self::run_held_delete`].
-    /// The hold keeps every other writer off the row, so the tombstones take
-    /// the same stamp as the one batch.
+    /// version read, then one batch with the tombstones at that version and
+    /// the record. Past it the delete holds the row at the version read and
+    /// runs [`Self::run_held_delete`], with the tombstones at the same stamp.
+    /// A row with a null or counter version takes `version::delete_stamp`.
     pub(super) async fn run_unclaimed_delete<F>(
         &self,
         delete: &UnclaimedDelete<'_>,

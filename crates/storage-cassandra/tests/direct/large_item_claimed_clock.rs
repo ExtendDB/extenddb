@@ -129,16 +129,128 @@ async fn test_a_large_delete_from_the_host_ahead_deletes_its_item() {
     .await;
 }
 
-fn small(g: &str, n: &str) -> Item {
+fn small(g: &str, n: &str, hash_only: bool) -> Item {
     let mut item = sized_item("p1", 1_000, Some(g), Some("l1"), None);
     item.insert("n".to_owned(), s(n));
+    if hash_only {
+        item.remove("sk");
+    }
     item
 }
 
-/// A claimed PutItem whose request is dropped while its batch is in flight
-/// (the batch lands 1.5 s later), then at once a second PutItem of the key.
-/// The key stays claimed until the late batch lands, so the second put does
-/// not land first: whatever the key ends up holding, its GSI rows match it.
+/// The first write of a claimed write's key, dropped while its batch is in
+/// flight (the batch lands 1.5 s later): a PutItem of `g = b`, or an
+/// UpdateItem `SET g = :b` when `update`.
+async fn dropped_write(
+    engine: &CassandraEngine,
+    key_info: &TableKeyInfo,
+    update: bool,
+    hash_only: bool,
+) {
+    let maps = {
+        let mut maps = ExpressionMaps::default();
+        maps.values.insert(":b".to_owned(), s("b"));
+        maps
+    };
+    let first = small("b", "1", hash_only);
+    let set_g = [extenddb_core::expression::UpdateAction::Set {
+        path: vec![extenddb_core::expression::PathElement::Attribute(
+            "g".to_owned(),
+        )],
+        value: extenddb_core::expression::Expr::Placeholder(":b".to_owned()),
+    }];
+    let write = async {
+        if update {
+            engine
+                .update_item(
+                    key_info,
+                    &key_of_any(&first),
+                    &set_g,
+                    false,
+                    false,
+                    None,
+                    &maps,
+                    None,
+                )
+                .await
+                .map(drop)
+        } else {
+            engine
+                .put_item(key_info, first.clone(), false, None, &maps, None)
+                .await
+                .map(drop)
+        }
+    };
+    let dropped = tokio::time::timeout(Duration::from_millis(300), write).await;
+    assert!(dropped.is_err(), "the first write is dropped in flight");
+}
+
+/// The key attributes of `item`, with or without a sort key.
+fn key_of_any(item: &Item) -> Item {
+    ["pk", "sk"]
+        .iter()
+        .filter_map(|name| {
+            item.get(*name)
+                .map(|value| ((*name).to_owned(), value.clone()))
+        })
+        .collect()
+}
+
+/// A claimed write whose request is dropped while its batch is in flight
+/// (the batch lands 1.5 s later), then at once a PutItem of the key. The key
+/// stays claimed until the late batch lands, so the second put does not land
+/// first: whatever the key ends up holding, its GSI rows match it. Run for a
+/// PutItem on a table with a sort key and on one keyed by `pk` alone, and for
+/// an UpdateItem.
+async fn a_write_dropped_in_flight(name: &str, update: bool, hash_only: bool) {
+    let shape = Shape {
+        lsi: None,
+        stream: false,
+        ..ttl_table()
+    };
+    let engine = setup_engine().await;
+    let (key_info, _guard) = if hash_only {
+        crate::large_item_support::create_hash_only(&engine, name, shape).await
+    } else {
+        create(&engine, name, shape).await
+    };
+    put(&engine, &key_info, shape, &small("a", "0", hash_only)).await;
+    land_next_batch_after(&keyspace(&key_info), 1_500);
+    dropped_write(&engine, &key_info, update, hash_only).await;
+    let second = engine
+        .put_item(
+            &key_info,
+            small("a", "2", hash_only),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(second, Ok(_) | Err(StorageError::TransactionConflict(_))),
+        "the second put: {second:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stored = engine
+        .get_item(&key_info, &key_of_any(&small("a", "0", hash_only)))
+        .await
+        .unwrap();
+    let g = stored.as_ref().and_then(|item| match item.get("g") {
+        Some(AttributeValue::S(g)) => Some(g.clone()),
+        _ => None,
+    });
+    for value in ["a", "b"] {
+        let rows = query_index(&engine, &key_info, "gsi1", "g", value).await;
+        let want = usize::from(g.as_deref() == Some(value));
+        assert_eq!(
+            rows.len(),
+            want,
+            "gsi1 rows for g = {value} when the item holds g = {g:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_a_claimed_write_dropped_with_its_batch_in_flight_keeps_the_index_consistent() {
     if crate::helpers::skip_without_cassandra() {
@@ -146,52 +258,31 @@ async fn test_a_claimed_write_dropped_with_its_batch_in_flight_keeps_the_index_c
     }
     within_deadline(
         "test_a_claimed_write_dropped_with_its_batch_in_flight_keeps_the_index_consistent",
-        async {
-            let shape = Shape {
-                lsi: None,
-                stream: false,
-                ..ttl_table()
-            };
-            let engine = setup_engine().await;
-            let (key_info, _guard) = create(&engine, "ClaimedInFlight", shape).await;
-            put(&engine, &key_info, shape, &small("a", "0")).await;
-            land_next_batch_after(&keyspace(&key_info), 1_500);
-            let maps = ExpressionMaps::default();
-            let dropped = tokio::time::timeout(
-                Duration::from_millis(300),
-                engine.put_item(&key_info, small("b", "1"), false, None, &maps, None),
-            )
-            .await;
-            assert!(dropped.is_err(), "the first put is dropped in flight");
-            let second = engine
-                .put_item(&key_info, small("a", "2"), false, None, &maps, None)
-                .await;
-            assert!(
-                matches!(second, Ok(_) | Err(StorageError::TransactionConflict(_))),
-                "the second put: {second:?}"
-            );
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let key: Item = [
-                ("pk".to_owned(), s("p1")),
-                ("sk".to_owned(), AttributeValue::N("1".to_owned())),
-            ]
-            .into_iter()
-            .collect();
-            let stored = engine.get_item(&key_info, &key).await.unwrap();
-            let g = stored.as_ref().and_then(|item| match item.get("g") {
-                Some(AttributeValue::S(g)) => Some(g.clone()),
-                _ => None,
-            });
-            for value in ["a", "b"] {
-                let rows = query_index(&engine, &key_info, "gsi1", "g", value).await;
-                let want = usize::from(g.as_deref() == Some(value));
-                assert_eq!(
-                    rows.len(),
-                    want,
-                    "gsi1 rows for g = {value} when the item holds g = {g:?}"
-                );
-            }
-        },
+        a_write_dropped_in_flight("ClaimedInFlight", false, false),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_claimed_put_on_a_hash_key_table_dropped_in_flight_keeps_the_index_consistent() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_a_claimed_put_on_a_hash_key_table_dropped_in_flight_keeps_the_index_consistent",
+        a_write_dropped_in_flight("ClaimedInFlightHash", false, true),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_claimed_update_dropped_with_its_batch_in_flight_keeps_the_index_consistent() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_a_claimed_update_dropped_with_its_batch_in_flight_keeps_the_index_consistent",
+        a_write_dropped_in_flight("ClaimedInFlightUpdate", true, false),
     )
     .await;
 }
