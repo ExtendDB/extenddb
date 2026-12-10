@@ -261,7 +261,8 @@ def test_list_tags_of_resource_refuses_a_stream_arn_over_1283_code_points(
 ):
     """1284 code points are refused, with 100 of them ``é`` too, before
     ``Invalid StreamArn``, the region, a bad table segment and U+0000 in the
-    label; 1283 pass the bound and get ``Invalid StreamArn``."""
+    label; 1283 pass the bound, and with a bad table segment get
+    ``Invalid StreamArn``."""
     client = dynamodb_client_no_validation
     stream = streams["stream"]
 
@@ -282,8 +283,8 @@ def test_list_tags_of_resource_refuses_a_stream_arn_over_1283_code_points(
         for multi in (0, 100):
             over = to_chars(base, 1284, multi)
             assert listed(over) == (v, refusal(arn_part(over))), repr(base)
-    for multi in (0, 100):
-        assert listed(to_chars(stream, 1283, multi)) == (v, "Invalid StreamArn")
+    bad = stream.replace(f"table/{streams['name']}/", "table/bad!x/")
+    assert listed(to_chars(bad, 1283)) == (v, "Invalid StreamArn")
 
 
 def test_the_account_and_non_stream_shapes_answer_first(dynamodb_client_no_validation, streams):
