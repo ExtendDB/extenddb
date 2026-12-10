@@ -54,7 +54,9 @@ async fn burst_holding(
                 )
                 .await
                 .expect("the check waited on another send");
-                tokio::time::sleep(hold).await;
+                if !hold.is_zero() {
+                    tokio::time::sleep(hold).await;
+                }
                 tx.rollback().await.expect("rollback");
                 answer
             })
@@ -198,7 +200,7 @@ async fn a_race_of_two_requests_answers_by_the_winner() {
 }
 
 /// Eight sends of one request at once whose transactions end as soon as
-/// their check answers, as a cancelled send's does, 400 times. Senders that
+/// their check answers, as a cancelled send's does, 2000 times. Senders that
 /// lose the token read `pg_locks` while holders end around them; none
 /// answers a mismatch, which only another request earns.
 #[tokio::test]
@@ -206,7 +208,7 @@ async fn sends_of_one_request_never_answer_mismatch_while_holders_end() {
     let Some((pool, schema)) = scratch("ending").await else {
         return;
     };
-    for round in 0..400 {
+    for round in 0..2000 {
         let token = format!("tok-{schema}-{round}");
         let answers = burst_holding(&pool, &token, &[FP_A; 8], Duration::ZERO).await;
         assert!(
