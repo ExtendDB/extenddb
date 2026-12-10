@@ -33,7 +33,7 @@ impl CassandraEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
     ) -> Result<Option<Item>, StorageError> {
-        use super::delete_item::{TTL_CLAIM_MAX_RETRIES, ttl_claim_backoff};
+        use super::delete_item::TTL_CLAIM_MAX_RETRIES;
 
         // The system delay, read at most once for all attempts.
         let sys_delay_read = tokio::sync::OnceCell::new();
@@ -63,7 +63,9 @@ impl CassandraEngine {
                 // surface as TransactionConflict (DynamoDB's behaviour for
                 // persistent write contention). A genuine condition failure is
                 // returned as ConditionFailed *before* the write and is not retried.
-                Err(StorageError::TransactionConflict(_)) => ttl_claim_backoff(attempt).await,
+                Err(StorageError::TransactionConflict(_)) => {
+                    super::update_item::occ_backoff(&key_info.account_id, attempt).await;
+                }
                 other => return other,
             }
         }
@@ -330,7 +332,10 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
             let write_result = self
                 .occ_write(
@@ -354,12 +359,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
+            held.release().await;
             let applied = write_result?;
 
             if !applied {
@@ -440,7 +441,10 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
             let write_result = self
                 .occ_write(
@@ -464,12 +468,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
+            held.release().await;
             let applied = write_result?;
 
             if !applied {
@@ -581,18 +581,20 @@ impl CassandraEngine {
 
         // The LWT linearizes the insert. Persist every secondary effect and a
         // durable TTL reconciliation outbox entry in the following LOGGED BATCH.
-        let stream_stmt = stream.and_then(|cap| {
-            stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                None,
-                Some(&item),
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        });
+        let (stream_stmt, stream_unstored) = stream
+            .and_then(|cap| {
+                stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    None,
+                    Some(&item),
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
         if indexes.is_empty() && stream_stmt.is_none() {
             return Ok(None);
         }
@@ -638,7 +640,14 @@ impl CassandraEngine {
         let built = batch
             .build()
             .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session.run_batch(built).await.map_err(|error| {
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|error| {
             StorageError::Internal(format!("put_item_if_not_exists batch: {error}"))
         })?;
 

@@ -22,7 +22,8 @@ use crate::{CONNECTION_DRAIN_TIMEOUT, ServerTlsConfig};
 /// shutdown handle and `TCP_NODELAY` apply to every listener mode, and a
 /// signal and a stop drain the listener the same way: for up to
 /// [`CONNECTION_DRAIN_TIMEOUT`], after which the connections still open are
-/// closed and the function returns.
+/// closed and the function returns. A request on a closed connection runs on
+/// to its end (see `run_to_completion`); `start_server` waits for it.
 pub(crate) async fn serve_app(
     listener: tokio::net::TcpListener,
     app: Router,
@@ -43,7 +44,12 @@ pub(crate) async fn serve_app(
         shutdown_handle.graceful_shutdown(Some(CONNECTION_DRAIN_TIMEOUT));
         // P50: Log timeout but don't call std::process::exit — let the
         // runtime shut down normally so destructors (including ZeroizeOnDrop) run.
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // The requests still running after the drain have their own wait in
+        // `start_server`; this warns only once both bounds have passed.
+        tokio::time::sleep(
+            CONNECTION_DRAIN_TIMEOUT + crate::REQUEST_DRAIN_TIMEOUT + Duration::from_secs(5),
+        )
+        .await;
         tracing::warn!("Graceful shutdown timed out, forcing PID file cleanup");
         cleanup_pid_file(shutdown_pid.as_deref());
     });

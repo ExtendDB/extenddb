@@ -824,6 +824,25 @@ impl CassandraEngine {
                         return Err(e);
                     }
 
+                    // Answer once every live node has the table (#1610), so a
+                    // write sent after the answer finds it on whichever node
+                    // it reaches. Such a write can still fail while the
+                    // recovery pass that this answer wakes drops the table
+                    // and creates it again. A synchronous index writes into
+                    // the table from the CREATING row on, so a write sent
+                    // before the answer can still reach a node without it
+                    // (#1670). When the nodes do not agree in time, the
+                    // index stays CREATING: the backfill recovery waits
+                    // again before it drops the table.
+                    if let Err(e) = crate::migrations::wait_for_agreement(
+                        &self.session,
+                        crate::migrations::AGREEMENT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        tracing::warn!("UpdateTable {}: {e}", input.table_name);
+                    }
+
                     // The backfill recovery worker picks up any CREATING index
                     // with a null or stale heartbeat. Wake it immediately so
                     // the new index doesn't wait for the periodic scan interval.

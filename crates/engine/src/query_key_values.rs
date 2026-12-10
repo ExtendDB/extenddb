@@ -4,9 +4,10 @@
 //! any row is read.
 //!
 //! Measured on 2026-10-24 (tables with S/S, S/N and B/B keys, a GSI and an
-//! LSI) and on 2026-11-11:
+//! LSI), on 2026-11-11 and on 2026-11-22:
 //!
-//! 1. an `N` value in `ExpressionAttributeValues` that is not a number answers
+//! 1. an `N` value in `ExpressionAttributeValues`, or in the values of a
+//!    `QueryFilter` or `KeyConditions` condition, that is not a number answers
 //!    `The parameter cannot be converted to a numeric value: <value>` (or the
 //!    overflow, underflow and 38-digit messages). Every value in the map is
 //!    checked, whether the key condition, the filter or nothing reads it. The
@@ -37,9 +38,11 @@ use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+mod condition_values;
 mod unreadable;
 
-use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+use condition_values::validate_condition_value_numbers;
+use unreadable::{has_null_name, readable_for_shape_check, unreadable, unreadable_value_checks};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -73,10 +76,13 @@ const SELECT: &[&str] = &[
 /// deserialized and before the table is looked up, in the service's order:
 /// `Limit`, the `ReturnConsumedCapacity` enum, the expression and
 /// non-expression parameter mix, the `ExpressionAttributeNames` map (see
-/// `validate_names`), then every number in `ExpressionAttributeValues`. The
-/// `Select` enum comes after them and after the `FilterExpression` and
-/// `KeyConditionExpression` checks of `handle_query`; see
-/// [`validate_query_select`] (measured 2026-10-24 and 2026-11-11: a `Limit` of 0 is
+/// `validate_names`), every number in `ExpressionAttributeValues`, then the
+/// numbers of the `QueryFilter` and then the `KeyConditions` values, unless
+/// the request fails a check that the service makes ahead of them (see
+/// `validate_condition_value_numbers`). The `Select` enum comes after them
+/// and after the `FilterExpression` and `KeyConditionExpression` checks of
+/// `handle_query`; see [`validate_query_select`] (measured 2026-10-24 and
+/// 2026-11-11: a `Limit` of 0 is
 /// reported ahead of an invalid enum value of either field and of a parameter
 /// mix, an invalid `ReturnConsumedCapacity` ahead of a mix with
 /// `AttributesToGet`, `QueryFilter`, `ConditionalOperator` or `KeyConditions`
@@ -87,8 +93,8 @@ const SELECT: &[&str] = &[
 /// is not a number, a set with a duplicate member and an invalid `Select`).
 ///
 /// A request whose `ExpressionAttributeValues` holds a value the service
-/// cannot read as one type takes another order; see
-/// `unreadable_value_checks`.
+/// cannot read as one type, or whose `ExpressionAttributeNames` holds a null
+/// name, takes another order; see `unreadable_value_checks`.
 ///
 /// The checks read the raw body, so a field that does not deserialize (an
 /// invalid `Select`, for one) does not stop the ones before it. When a check
@@ -290,10 +296,8 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values);
+    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        return unreadable_value_checks(body, values.unwrap_or(&Map::new()));
     }
 
     if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
@@ -322,7 +326,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values)?;
     }
-    Ok(())
+    validate_condition_value_numbers(body)
 }
 
 /// The expression and non-expression parameter mix check.
@@ -594,10 +598,15 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
 ) -> Result<(), DynamoDbError> {
-    match sorted_entries(values)
-        .into_iter()
-        .find_map(|(_, value)| first_fault(value, None, false))
-    {
+    refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))
+}
+
+/// Refuse the first fault [`first_fault`] finds in `values`, with its
+/// request-time text.
+fn refuse_first_fault<'a>(
+    mut values: impl Iterator<Item = &'a Value>,
+) -> Result<(), DynamoDbError> {
+    match values.find_map(|value| first_fault(value, None, false)) {
         Some(fault) => Err(DynamoDbError::ValidationException(
             fault.request_time_text(),
         )),

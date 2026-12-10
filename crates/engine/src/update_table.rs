@@ -107,17 +107,6 @@ pub async fn handle_update_table(
         ));
     }
 
-    // A disable carries no view type (measured 2026-10-24 on a never-streamed
-    // table and on an enabled one alike; checked before the no-stream rule).
-    if let Some(spec) = &input.stream_specification
-        && !spec.stream_enabled
-        && spec.stream_view_type.is_some()
-    {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: If stream is being disabled, then UpdateViewType must not be specified".to_owned(),
-        ));
-    }
-
     // Switching to PROVISIONED requires explicit throughput values.
     if matches!(input.billing_mode, Some(BillingMode::Provisioned))
         && input.provisioned_throughput.is_none()
@@ -147,8 +136,28 @@ pub async fn handle_update_table(
         return Err(e);
     }
 
+    // The index rules answer before the stream rules and the table
+    // WarmThroughput rule below, and after the billing mode and throughput
+    // rules above (measured 2026-12-09: a 9-element index Create, an undefined
+    // index key, two actions in one element and a repeated index name each
+    // answered first beside StreamEnabled without a view type; a 9-element
+    // Create answered first beside a stream disable with a view type and
+    // beside WarmThroughput with BillingMode; PROVISIONED without throughput,
+    // PAY_PER_REQUEST with throughput and a table throughput of 0 each
+    // answered before the stream rule and the index length).
     crate::gsi_updates::validate_gsi_updates(&input)?;
+
     validate_stream_specification(&input)?;
+    // A disable carries no view type (measured 2026-10-24 on a never-streamed
+    // table and on an enabled one alike; checked before the no-stream rule).
+    if let Some(spec) = &input.stream_specification
+        && !spec.stream_enabled
+        && spec.stream_view_type.is_some()
+    {
+        return Err(DynamoDbError::ValidationException(
+            "One or more parameter values were invalid: If stream is being disabled, then UpdateViewType must not be specified".to_owned(),
+        ));
+    }
 
     // A table-level WarmThroughput stands alone in its request, with the
     // measured per-companion sentences (measured 2026-10-23). Checked before
