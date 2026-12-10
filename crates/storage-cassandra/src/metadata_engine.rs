@@ -818,7 +818,7 @@ impl CassandraEngine {
         require_ready: bool,
     ) -> Result<Vec<(String, String)>, StorageError> {
         let query = format!(
-            "SELECT table_name, table_status, ttl_attribute, ttl_index_ready \
+            "SELECT table_name, table_id, table_status, ttl_attribute, ttl_index_ready \
              FROM {}.tables WHERE account_id = ?",
             self.catalog_keyspace()
         );
@@ -831,6 +831,12 @@ impl CassandraEngine {
         .await?;
         let mut tables = Vec::new();
         for row in rows {
+            // A row with no `table_id` is no table: `drop_ttl_index` wrote it
+            // for a deleted table before the fix for #912.
+            let table_id: Option<String> = row.get_by_name("table_id").ok().flatten();
+            if table_id.is_none() {
+                continue;
+            }
             let status: String =
                 crate::cassandra_util::get_column(&row, "table_status", "ttl_tables_for_account")?;
             let attribute: Option<String> = row.get_by_name("ttl_attribute").ok().flatten();
@@ -1236,28 +1242,15 @@ impl MetadataEngine for CassandraEngine {
 
     fn drop_ttl_index(
         &self,
-        account_id: &str,
-        table_name: &str,
+        _account_id: &str,
+        _table_name: &str,
         _ttl_attribute: &str,
     ) -> BoxFuture<'_, Result<(), StorageError>> {
-        let account_id = account_id.to_owned();
-        let table_name = table_name.to_owned();
-        Box::pin(async move {
-            let ready_query = format!(
-                "UPDATE {}.tables SET ttl_index_ready = false \
-                 WHERE account_id = ? AND table_name = ? IF ttl_attribute = null",
-                self.catalog_keyspace()
-            );
-            let ready_result = crate::cassandra_util::query_lwt(
-                &self.session,
-                &ready_query,
-                cdrs_tokio::query_values!(account_id.as_str(), table_name.as_str()),
-            )
-            .await
-            .map_err(|error| StorageError::Internal(format!("Disable TTL queue: {error}")))?;
-            let _ = metadata_lwt_applied(&ready_result)?;
-            Ok(())
-        })
+        // Nothing to write: the disable write of `update_ttl` already set
+        // `ttl_index_ready = false` and `ttl_cleanup_generation`, and only an
+        // enabled table can be marked ready again. The pending-cleanup pass
+        // drains the retired queue.
+        Box::pin(async { Ok(()) })
     }
 
     fn find_expired_items_indexed(

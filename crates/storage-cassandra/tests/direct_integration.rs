@@ -101,6 +101,9 @@ mod transact_get_items;
 mod transact_token_support;
 #[path = "direct/transact_write_items.rs"]
 mod transact_write_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_prepare_window.rs"]
+mod transact_write_prepare_window;
 #[path = "direct/transact_write_rollback_after_commit.rs"]
 mod transact_write_rollback_after_commit;
 #[path = "direct/transact_write_stream_batch_limit.rs"]

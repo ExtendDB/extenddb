@@ -3,8 +3,8 @@
 mod messages;
 
 pub use messages::{
-    ErrorMessageKey, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED, error_message,
-    hash_attributes_without_equality, missed_key_schema_element, validation_error,
+    ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED,
+    error_message, hash_attributes_without_equality, missed_key_schema_element, validation_error,
     validation_errors, validation_errors_detected,
 };
 
