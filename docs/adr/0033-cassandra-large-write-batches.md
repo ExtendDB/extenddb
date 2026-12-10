@@ -104,6 +104,12 @@ The paths that go through the units, and their order past the budget:
   TTL queue delete need nothing else, and a GSI queue row of a delete carries
   no new image, so the worker reads only those keys of the old one. That batch
   is sent as one batch whatever its size.
+- On every path that writes a stream record, the record's sequence number
+  stays held (ADR-0018, #660) until the batch that stores the record returns,
+  whether that batch stored it or failed. While a request holds a number its
+  batches run in a task that owns it, so a request dropped part way leaves the
+  number held and its batches still run. The TTL sweep keeps its REMOVE
+  record's number as ADR-0018 describes.
 - **The TTL sweep's effects** (index tombstones, queue rows, the REMOVE record,
   replayed at the recorded delete timestamp), and its restore of a surviving
   item's index rows. The base row is deleted after them, as before.
