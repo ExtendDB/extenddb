@@ -21,8 +21,9 @@ three rounds:
   TransactionInProgressException, and nothing is written. The service also
   answered InternalServerError to 1 of 24 such sends at 8 (2026-12-08), 0
   of 48 (2026-12-09), 2 in 1 of 4 rounds and 0 in 20 other rounds
-  (2026-12-10), and to 1 to 5 of 32 at 32, so the cancel tests accept at
-  most two InternalServerError among the 8 answers.
+  (2026-12-10), and to 1 to 5 of 32 at 32 (0 to 6 of 32 per round, 22 of
+  256 sends, on 2026-12-10), so the cancel tests accept at most two
+  InternalServerError among the 8 answers.
 - Eight sends of a committed token at once, 0.2 s and 1 s after the
   commit: 160 of 160 replayed (2026-12-10).
 - A send of 98 Puts and `ADD c :one` in flight, and 7 sends of the same
