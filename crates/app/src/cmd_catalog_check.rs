@@ -47,16 +47,34 @@ pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
     let port = app_config.server.port;
     let run_dir = config::expand_tilde(&app_config.server.run_dir);
 
-    // Refuse to run while server is up.
-    let pid_path = extenddb_config::pid_file_path(&run_dir, port);
-    if let Ok(contents) = std::fs::read_to_string(&pid_path)
-        && let Ok(pid) = contents.trim().parse::<i32>()
-        && crate::util::is_process_alive(pid)
-    {
-        anyhow::bail!(
-            "Server is running (PID {pid}). Stop it with `extenddb stop` before \
-                     running catalog-check."
-        );
+    // Refuse to run while server is up. A server configured with port 0
+    // names its PID file for the port the system gave it, so then every PID
+    // file in the run directory counts.
+    let pid_paths: Vec<std::path::PathBuf> = if port == 0 {
+        std::fs::read_dir(&run_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("extenddb-") && name.ends_with(".pid"))
+            })
+            .collect()
+    } else {
+        vec![extenddb_config::pid_file_path(&run_dir, port)]
+    };
+    for pid_path in pid_paths {
+        if let Ok(contents) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = contents.trim().parse::<i32>()
+            && crate::util::is_process_alive(pid)
+        {
+            anyhow::bail!(
+                "Server is running (PID {pid}). Stop it with `extenddb stop` before \
+                 running catalog-check."
+            );
+        }
     }
 
     println!("=== extenddb catalog-check ===");
