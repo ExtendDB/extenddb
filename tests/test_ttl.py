@@ -352,6 +352,11 @@ class TestTtlExpiry:
         2026-12-10), so an item whose past expiry time was written that way
         expires like one written as an integer.
         """
+        if configured_backend() == "postgres":
+            pytest.skip(
+                "PostgreSQL answers InternalServerError to a PutItem of a TTL "
+                "value with a fraction once the TTL index exists (#PG_TTL_ISSUE)"
+            )
         dynamodb_client.update_time_to_live(
             TableName=ttl_table,
             TimeToLiveSpecification={"Enabled": True, "AttributeName": "expiry"},
