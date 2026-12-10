@@ -244,8 +244,6 @@ impl Drop for HeldClaim {
         let (engine, key_info, key) =
             (self.engine.clone(), self.key_info.clone(), self.key.clone());
         runtime.spawn(async move {
-            // After 10 s the task stops waiting for the release and returns
-            // its permit.
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 engine.release_ttl_mutation_claim(&key_info, &key, Some(claim)),
