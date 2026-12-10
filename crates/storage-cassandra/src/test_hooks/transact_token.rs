@@ -24,8 +24,8 @@ pub enum TokenPoint {
     /// In a reservation that found a row in flight without a ledger entry,
     /// between that ledger read and the delete of the row.
     BeforeStaleRowDelete,
-    /// In the recovery of a ledger entry, after its token row is resolved
-    /// and before the entry is deleted.
+    /// In the recovery of a ledger entry, after its items are resolved and
+    /// its token row, if it has one, and before the entry is deleted.
     BeforeRecoveryLedgerDelete,
     /// In the recovery of a ledger entry, after the first read found it
     /// PREPARING and before the worker moves it to CANCELLING.

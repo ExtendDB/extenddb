@@ -2580,6 +2580,8 @@ impl CassandraEngine {
             let committed = state == Some(TransactionState::Committing);
             self.resolve_idempotency_token(account_id, token, fingerprint, txn_id, committed)
                 .await?;
+        }
+        if let Some(account_id) = self.account_of_keyspace(keyspace) {
             crate::test_hooks::transact_token::before_recovery_ledger_delete(account_id).await;
         }
 
