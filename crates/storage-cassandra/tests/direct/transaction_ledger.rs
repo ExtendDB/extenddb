@@ -431,7 +431,31 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             NoRow => {}
             Marked => {
                 crate::helpers::put(&engine, &table, key.clone()).await;
-                crate::helpers::prepare_row(&engine, &table, "kept", sk, txn_id).await;
+                // On a TTL table the put clears the marker columns in its
+                // batch at its own clock reading in microseconds (#1541), and
+                // the marker's LWT writes at the Paxos ballot timestamp: the
+                // millisecond times 1,000 plus a counter. In the same
+                // millisecond the cleared columns hide the marker, so plant
+                // it again until the row holds it, up to 10 plants.
+                for plants in 1.. {
+                    crate::helpers::prepare_row(&engine, &table, "kept", sk.clone(), txn_id).await;
+                    let marker = base_row_state(
+                        &engine,
+                        &keyspace,
+                        &table.key_info.table_id,
+                        "kept",
+                        sk_val,
+                    )
+                    .await
+                    .and_then(|(_, marker)| marker);
+                    if marker == Some(txn_id) {
+                        break;
+                    }
+                    assert!(
+                        plants < 10,
+                        "{case}: no marker on the row after {plants} plants"
+                    );
+                }
             }
             Stamp => crate::helpers::emptied_partition(&engine, &table, "kept", &[]).await,
             Held => crate::helpers::claim_row(&engine, &table, "kept", sk).await,
