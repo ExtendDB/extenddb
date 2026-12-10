@@ -23,5 +23,5 @@ holds one value. The buckets are never dropped, so the throttle manager now
 holds one bucket pair for each partition key value that a request named, about
 230 bytes each at 100,000 values and 350 at a million with a 10-character
 value (see Process Memory in the [deployment
-guide](../11-deployment-guide.md#process-memory)). No catalog migration or
+guide](11-deployment-guide.md#process-memory)). No catalog migration or
 configuration change is required.
