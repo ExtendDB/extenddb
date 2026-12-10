@@ -7018,6 +7018,40 @@ async fn list_backups_limit_is_bounded() {
         let msg = validation_message(list(&fake, json!({ "Limit": bad })).await.unwrap_err());
         assert!(msg.contains("'limit'"), "{msg}");
     }
+    // A bad BackupType beside a bad Limit joins the service's two clauses,
+    // limit first (issue #1843). Both values are measured.
+    let enum_clause = "Value 'BAD' at 'backupType' failed to satisfy constraint: \
+                       Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]";
+    for (limit, clause) in [
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: Member must have value \
+             less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": "BAD", "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(msg, format!("2 validation errors detected: {clause}; {enum_clause}"));
+    }
+    // A valid BackupType adds no clause.
+    let msg = validation_message(
+        list(&fake, json!({ "BackupType": "USER", "Limit": 0 }))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        msg,
+        "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: \
+         Member must have value greater than or equal to 1"
+    );
     assert!(matches!(
         list(&fake, json!({ "Limit": "ten" })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)

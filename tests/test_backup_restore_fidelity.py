@@ -1598,6 +1598,32 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         _cleanup(client, None, source)
 
 
+def test_list_backups_bad_limit_and_bad_type_lists_both_clauses(raw_client):
+    """Limit out of range and a BackupType outside the set are two faults, and
+    the service lists the limit clause first (issue #1843)."""
+    enum_clause = (
+        "Value 'BAD' at 'backupType' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+    )
+    for limit, clause in (
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: "
+            "Member must have value less than or equal to 100",
+        ),
+    ):
+        with pytest.raises(ClientError) as exc_info:
+            raw_client.list_backups(BackupType="BAD", Limit=limit)
+        error = exc_info.value.response["Error"]
+        assert error["Code"] == "ValidationException"
+        assert error["Message"] == f"2 validation errors detected: {clause}; {enum_clause}"
+
+
 def _simple_source(client, name: str, **extra) -> None:
     client.create_table(
         TableName=name,
