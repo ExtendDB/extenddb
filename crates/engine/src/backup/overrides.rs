@@ -121,10 +121,7 @@ fn unknown_members(entry: &Value, known: &[&str]) -> Vec<String> {
 }
 
 /// A list member, or `None` for absent or null.
-pub(super) fn list<'a>(
-    body: &'a Value,
-    field: &str,
-) -> Result<Option<&'a Vec<Value>>, DynamoDbError> {
+fn list<'a>(body: &'a Value, field: &str) -> Result<Option<&'a Vec<Value>>, DynamoDbError> {
     match body.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(list)) => Ok(Some(list)),

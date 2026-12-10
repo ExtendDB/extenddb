@@ -750,7 +750,8 @@ mod tests {
     }
 
     /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and for
-    /// `VectorIndexOverride` as reported in a review of #1284 on 10 Dec 2026:
+    /// `VectorIndexOverride` and the entries of the index lists as reported in
+    /// reviews of #1284 on 10 Dec 2026:
     /// with a target name the gate refuses, an override member of another JSON
     /// kind is answered first, and a `BackupArn` of another account is passed
     /// on to the cross-account refusal. Any other override fault keeps the
@@ -777,6 +778,13 @@ mod tests {
             (json!({ "BackupArn": other, gsi: {} }), "a*", ser),
             (json!({ "BackupArn": other, vector: 5 }), "a*", ser),
             (json!({ "BackupArn": other, vector: {} }), "a*", ser),
+            (json!({ "BackupArn": other, gsi: [5] }), "a*", ser),
+            (
+                json!({ "BackupArn": other, "LocalSecondaryIndexOverride": [5] }),
+                "a*",
+                ser,
+            ),
+            (json!({ "BackupArn": other, vector: [5] }), "a*", ser),
             (json!({ gsi: {} }), "a*", ser),
             (json!({ gsi: {} }), "a b", ser),
             (json!({ "LocalSecondaryIndexOverride": {} }), "a*", ser),
@@ -785,6 +793,9 @@ mod tests {
             (json!({ "OnDemandThroughputOverride": 5 }), "a*", ser),
             (json!({ vector: 5 }), "a*", ser),
             (json!({ vector: {} }), "a*", ser),
+            (json!({ gsi: [5] }), "a*", ser),
+            (json!({ "LocalSecondaryIndexOverride": [5] }), "a*", ser),
+            (json!({ vector: [5] }), "a*", ser),
             (json!({ bm: 5 }), "a*", ser),
             (json!({ bm: "PAY", sse: 5 }), "a*", ser),
             (json!({ bm: "PAY" }), "a*", len),
