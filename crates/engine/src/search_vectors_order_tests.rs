@@ -255,11 +255,7 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     // The service names `i32` where `TopK` is read as `i64` here, and adds a
     // position; both are #1690, so the check stops before the type name.
     for (member, wrong, text) in [
-        (
-            "TopK",
-            json!("x"),
-            "invalid type: string \"x\", expected i",
-        ),
+        ("TopK", json!("x"), "invalid type: string \"x\", expected i"),
         (
             "TableName",
             json!(5),
