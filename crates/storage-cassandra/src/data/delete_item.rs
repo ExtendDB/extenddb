@@ -355,11 +355,11 @@ impl CassandraEngine {
                     }
                     return Ok(None);
                 };
-                // The tombstones are stamped from the version read above,
-                // before the fence, so a create of this key that commits after
-                // the delete stamps its index rows above them
-                // (`version::delete_stamp`). Refused here, before any write,
-                // when that version is the largest bigint.
+                // The tombstones are stamped from the version read above, not
+                // from a clock read after the base row's delete, so a create of
+                // this key that commits after the delete stamps its index rows
+                // above them (`version::delete_stamp`). Refused here, before
+                // any write, when that version is the largest bigint.
                 super::version::delete_stamp(version)?;
                 self.update_partition_max_delete_timestamp_at(
                     &data_keyspace,
@@ -402,7 +402,8 @@ impl CassandraEngine {
                 }
                 return Ok(if return_old { Some(old_item) } else { None });
             };
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros();
+            let mutation_timestamp = chrono::Utc::now().timestamp_micros()
+                - super::write_batches::fault::host_clock_behind(&data_keyspace);
 
             // Delete the item (with index updates if needed).
             let delete_cql =
@@ -486,7 +487,7 @@ impl CassandraEngine {
                     ttl,
                 };
                 let result = self
-                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp)
+                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp, ttl_claim)
                     .await;
                 let async_enqueued = match result {
                     Ok(enqueued) => enqueued,
@@ -640,7 +641,8 @@ impl CassandraEngine {
             // yet strictly older than anything a later owner commits. A request
             // suspended past its claim lifetime therefore loses to that later
             // owner instead of overwriting it.
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros();
+            let mutation_timestamp = chrono::Utc::now().timestamp_micros()
+                - super::write_batches::fault::host_clock_behind(&data_keyspace);
 
             // Delete the item (with index updates if needed).
             let delete_cql = format!("DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
@@ -723,7 +725,7 @@ impl CassandraEngine {
                     ttl,
                 };
                 let result = self
-                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp)
+                    .run_claimed_delete(&row, &effects, stream_stmt, mutation_timestamp, ttl_claim)
                     .await;
                 let async_enqueued = match result {
                     Ok(enqueued) => enqueued,

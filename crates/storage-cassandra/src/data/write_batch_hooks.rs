@@ -80,6 +80,38 @@ pub fn pause_delete_before_fence(keyspace: &str) -> Arc<SplitPause> {
     pause
 }
 
+#[cfg(feature = "test-hooks")]
+static CLOCK_BEHIND: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Make every delete in `keyspace` past the batch budget read the host clock
+/// `micros` behind, as on a host whose clock trails the Cassandra nodes'.
+/// Stays set until set to 0.
+#[cfg(feature = "test-hooks")]
+pub fn set_host_clock_behind(keyspace: &str, micros: i64) {
+    CLOCK_BEHIND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(keyspace.to_owned(), micros);
+}
+
+/// How far behind a test set the host clock for `keyspace`, 0 without the
+/// `test-hooks` feature.
+pub(crate) fn host_clock_behind(keyspace: &str) -> i64 {
+    #[cfg(feature = "test-hooks")]
+    {
+        if let Some(micros) = CLOCK_BEHIND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(keyspace)
+        {
+            return *micros;
+        }
+    }
+    let _ = keyspace;
+    0
+}
+
 /// Remove whatever is armed for `keyspace`, for a test whose write did not
 /// reach the batch it armed.
 #[cfg(feature = "test-hooks")]

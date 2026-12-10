@@ -161,19 +161,15 @@ impl CassandraEngine {
         if !self.hold_row(row, delete.version, hold).await? {
             return Ok(None);
         }
-        let timestamp = super::version::now_micros();
         let held = async {
             let (units, enqueued) = self.effects_of(&effects, true).await?;
-            self.run_held_delete(row, units, record, timestamp, true)
+            self.run_held_delete(row, units, record, None, Some(hold))
                 .await?;
             Ok::<_, StorageError>(enqueued)
         }
         .await;
         match held {
-            Ok(enqueued) => {
-                self.spawn_release_ttl_claim(delete.key_info, delete.key, Some(hold));
-                Ok(Some(enqueued))
-            }
+            Ok(enqueued) => Ok(Some(enqueued)),
             Err(error) => {
                 self.release_ttl_mutation_claim(delete.key_info, delete.key, Some(hold))
                     .await;
@@ -235,9 +231,10 @@ impl CassandraEngine {
         effects: &DeleteEffects<'_>,
         record: Option<String>,
         timestamp: i64,
+        claim: Option<uuid::Uuid>,
     ) -> Result<usize, StorageError> {
         let mut base = Units::default();
-        let (cql, values) = row.delete_row(None);
+        let (cql, values) = row.delete_row();
         base.push(cql, values);
         let mut after = Units::default();
         if let Some(record) = record {
@@ -252,45 +249,67 @@ impl CassandraEngine {
             return Ok(enqueued);
         }
         let (units, enqueued) = self.effects_of(effects, true).await?;
-        self.run_held_delete(row, units, after, timestamp, false)
+        self.run_held_delete(row, units, after, Some(timestamp), claim)
             .await?;
         Ok(enqueued)
     }
 
-    /// The batches of a delete that holds `row`, in order: `effects` with the
-    /// item's image and version deleted (the row then holds no item, which
-    /// every read answers as absent, and keeps its owner); `record`; the
-    /// row's delete, which also deletes the owner. `timestamp`, pinned after
-    /// the hold, is the write timestamp of the image's and the row's delete
-    /// and, unless `effects_stamped` (their statements carry their own), of
-    /// every batch.
+    /// The writes of a delete that holds `row` for `owner`, in order: one
+    /// batch with `effects` and the delete of the item's image and version
+    /// (the row then holds no item, which every read answers as absent, and
+    /// keeps its owner); `record`; and the row's delete, a lightweight
+    /// transaction conditioned on `owner`, which also deletes the owner. The
+    /// batches carry `timestamp` when set (a TTL claim's pinned mutation
+    /// timestamp), and Cassandra's otherwise.
     ///
     /// The first batch is one logged batch whatever its size, so the item and
     /// its index rows go together. Its statements carry keys only, and
     /// Cassandra refuses it only when those keys pass its threshold, which
-    /// leaves the item as it was.
+    /// leaves the item as it was. A timestamp read from a host clock can sit
+    /// below the cells of the item's last write, which a node's clock stamped;
+    /// the row's delete takes a Paxos ballot above them, so the item is gone
+    /// once it lands whatever the host clock reads.
     async fn run_held_delete(
         &self,
         row: &ClaimedRow<'_>,
         mut effects: Units,
         record: Units,
-        timestamp: i64,
-        effects_stamped: bool,
+        timestamp: Option<i64>,
+        owner: Option<uuid::Uuid>,
     ) -> Result<(), StorageError> {
-        let own = effects_stamped.then_some(timestamp);
-        let (cql, values) = row.delete_image(own);
+        let (cql, values) = row.delete_image();
         effects.push(cql, values);
-        let mut last = Units::default();
-        let (cql, values) = row.delete_row(own);
-        last.push(cql, values);
-        let batch_timestamp = (!effects_stamped).then_some(timestamp);
-        self.run_sequence(
-            row.keyspace,
-            vec![effects, record, last],
-            batch_timestamp,
-            "delete",
-        )
-        .await
+        let mut steps = vec![effects, record];
+        let Some(owner) = owner else {
+            let mut last = Units::default();
+            let (cql, values) = row.delete_row();
+            last.push(cql, values);
+            steps.push(last);
+            return self
+                .run_sequence(row.keyspace, steps, timestamp, "delete")
+                .await;
+        };
+        let run = steps.iter().filter(|units| !units.is_empty()).count();
+        self.run_sequence(row.keyspace, steps, timestamp, "delete")
+            .await?;
+        if super::write_batches::fault::stops_at(row.keyspace, run).await {
+            return Err(StorageError::Internal(format!(
+                "delete: batch {run} stopped by a test hook"
+            )));
+        }
+        let (cql, values) = row.delete_held(owner);
+        let result = crate::cassandra_util::query_lwt(&self.session, &cql, values)
+            .await
+            .map_err(|error| StorageError::Internal(format!("Delete the held row: {error}")))?;
+        if !crate::cassandra_util::lwt_applied(&result)? {
+            // Only a hold that expired during a stall longer than its TTL lets
+            // another owner in; that owner's write landed after this delete.
+            tracing::warn!(
+                table = row.table,
+                "a held delete's row had another owner at its last step"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -365,27 +384,36 @@ impl ClaimedRow<'_> {
         }
     }
 
-    /// `DELETE <columns> FROM` the row, every column when `columns` is empty,
-    /// at `timestamp` when set.
-    fn delete(&self, columns: &str, timestamp: Option<i64>) -> (String, QueryValues) {
+    /// `DELETE <columns> FROM` the row, every column when `columns` is empty.
+    fn delete(&self, columns: &str) -> (String, QueryValues) {
         let (keyspace, table) = (self.keyspace, self.table);
-        let using = timestamp
-            .map(|timestamp| format!("USING TIMESTAMP {timestamp} "))
-            .unwrap_or_default();
         let mut values = Vec::new();
         let key = self.key(&mut values);
-        let cql = format!("DELETE {columns}FROM {keyspace}.{table} {using}WHERE {key}");
+        let cql = format!("DELETE {columns}FROM {keyspace}.{table} WHERE {key}");
         (cql, QueryValues::SimpleValues(values))
     }
 
     /// The row's delete, the owner with it.
-    fn delete_row(&self, timestamp: Option<i64>) -> (String, QueryValues) {
-        self.delete("", timestamp)
+    fn delete_row(&self) -> (String, QueryValues) {
+        self.delete("")
     }
 
     /// The item's image and version, with the owner kept.
-    fn delete_image(&self, timestamp: Option<i64>) -> (String, QueryValues) {
-        self.delete("item_data, version ", timestamp)
+    fn delete_image(&self) -> (String, QueryValues) {
+        self.delete("item_data, version ")
+    }
+
+    /// The lightweight transaction that deletes the row if `owner` still owns
+    /// it.
+    fn delete_held(&self, owner: uuid::Uuid) -> (String, QueryValues) {
+        let (keyspace, table) = (self.keyspace, self.table);
+        let mut values = Vec::new();
+        let key = self.key(&mut values);
+        values.push(cdrs_tokio::types::value::Value::from(
+            cdrs_tokio::types::value::Bytes::new(owner.as_bytes().to_vec()),
+        ));
+        let cql = format!("DELETE FROM {keyspace}.{table} WHERE {key} IF prepared_txn_id = ?");
+        (cql, QueryValues::SimpleValues(values))
     }
 
     /// The lightweight transaction that makes `owner` the row's owner if the
@@ -434,29 +462,26 @@ mod tests {
     #[test]
     fn a_claimed_delete_names_the_row_by_its_table_and_key() {
         let sk = SortKeyValue::S("s1".to_owned());
-        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_image(None);
+        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_image();
         assert_eq!(
             cql,
             "DELETE item_data, version FROM ks.items_t WHERE pk = ? AND sk_s = ?"
         );
         assert_eq!(values(&bound), 2);
-        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_row(Some(7));
-        assert_eq!(
-            cql,
-            "DELETE FROM ks.items_t USING TIMESTAMP 7 WHERE pk = ? AND sk_s = ?"
-        );
+        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_row();
+        assert_eq!(cql, "DELETE FROM ks.items_t WHERE pk = ? AND sk_s = ?");
         assert_eq!(values(&bound), 2);
     }
 
     #[test]
     fn a_claimed_delete_on_a_hash_key_table_names_the_partition_key() {
-        let (cql, bound) = row(None).delete_image(Some(7));
+        let (cql, bound) = row(None).delete_image();
         assert_eq!(
             cql,
-            "DELETE item_data, version FROM ks.items_t USING TIMESTAMP 7 WHERE pk = ?"
+            "DELETE item_data, version FROM ks.items_t WHERE pk = ?"
         );
         assert_eq!(values(&bound), 1);
-        let (cql, bound) = row(None).delete_row(None);
+        let (cql, bound) = row(None).delete_row();
         assert_eq!(cql, "DELETE FROM ks.items_t WHERE pk = ?");
         assert_eq!(values(&bound), 1);
     }
@@ -475,6 +500,24 @@ mod tests {
         let (cql, bound) = row(None).hold(None, owner);
         assert!(cql.ends_with("WHERE pk = ? IF version = ? AND prepared_txn_id = null"));
         assert_eq!(values(&bound), 4);
+    }
+
+    #[test]
+    fn a_held_row_is_deleted_only_while_its_owner_holds_it() {
+        let sk = SortKeyValue::S("s1".to_owned());
+        let owner = super::super::delete_item::delete_hold_id();
+        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_held(owner);
+        assert_eq!(
+            cql,
+            "DELETE FROM ks.items_t WHERE pk = ? AND sk_s = ? IF prepared_txn_id = ?"
+        );
+        assert_eq!(values(&bound), 3);
+        let (cql, bound) = row(None).delete_held(owner);
+        assert_eq!(
+            cql,
+            "DELETE FROM ks.items_t WHERE pk = ? IF prepared_txn_id = ?"
+        );
+        assert_eq!(values(&bound), 2);
     }
 
     #[test]

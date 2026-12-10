@@ -409,7 +409,7 @@ async fn test_a_paused_claimed_write_holds_its_key() {
         stream.as_ref(),
     );
     let others = async {
-        crate::large_item_fence_race::reached(&pause).await;
+        crate::large_item_fence_race::reached_by(&pause, "the write").await;
         extenddb_storage_cassandra::ttl_worker::sweep_once(&engine, &MetricsCollector::new()).await;
         let stored = engine.get_item(&key_info, &key_of(&second)).await.unwrap();
         let markers = engine
@@ -549,7 +549,7 @@ async fn test_an_lsi_read_during_a_move_finds_the_item_once() {
             stream.as_ref(),
         ));
         let rows = tokio::select! {
-            () = crate::large_item_fence_race::reached(&pause) => {
+            () = crate::large_item_fence_race::reached_by(&pause, "the write") => {
                 let rows = query_index(&engine, &key_info, "lsi1", "pk", "p1").await.len();
                 pause.release();
                 Some(rows)

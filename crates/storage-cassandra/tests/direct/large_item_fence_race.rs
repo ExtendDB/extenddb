@@ -43,9 +43,26 @@ pub(crate) fn key_of(item: &Item) -> Item {
 /// Wait for a paused delete to reach its pause, failing the test after 30 s
 /// when it never does.
 pub(crate) async fn reached(pause: &SplitPause) {
-    tokio::time::timeout(std::time::Duration::from_secs(30), pause.reached())
+    reached_by(pause, "the delete").await;
+}
+
+/// [`reached`] for a pause in `what`, the operation the failure names.
+pub(crate) async fn reached_by(pause: &SplitPause, what: &str) {
+    if tokio::time::timeout(std::time::Duration::from_secs(30), pause.reached())
         .await
-        .expect("the delete reached its pause within 30 s");
+        .is_err()
+    {
+        panic!("{what} did not reach its pause within 30 s");
+    }
+}
+
+/// Run `test`, failing with `name` when it has not finished in 300 s, so a
+/// stalled node fails the test with a message instead of holding the run.
+pub(crate) async fn within_deadline<F: std::future::Future>(name: &str, test: F) -> F::Output {
+    match tokio::time::timeout(std::time::Duration::from_secs(300), test).await {
+        Ok(output) => output,
+        Err(_) => panic!("{name} did not finish within 300 s"),
+    }
 }
 
 /// Move the version of the table's one base row to an hour past the clock,
@@ -186,14 +203,20 @@ async fn test_a_write_that_wins_a_large_delete_fence_keeps_its_index_rows() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    let shape = Shape {
-        gsi: true,
-        gsi_queued: false,
-        lsi: Some(ProjectionType::All),
-        stream: true,
-        ttl: false,
-    };
-    a_write_that_wins_the_fence_keeps_its_index_rows("LargeFenceRace", shape).await;
+    within_deadline(
+        "test_a_write_that_wins_a_large_delete_fence_keeps_its_index_rows",
+        async {
+            let shape = Shape {
+                gsi: true,
+                gsi_queued: false,
+                lsi: Some(ProjectionType::All),
+                stream: true,
+                ttl: false,
+            };
+            a_write_that_wins_the_fence_keeps_its_index_rows("LargeFenceRace", shape).await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -201,14 +224,20 @@ async fn test_a_write_that_wins_a_large_delete_fence_keeps_its_queued_gsi_row() 
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    let shape = Shape {
-        gsi: true,
-        gsi_queued: true,
-        lsi: Some(ProjectionType::All),
-        stream: true,
-        ttl: false,
-    };
-    a_write_that_wins_the_fence_keeps_its_index_rows("LargeFenceRaceQueued", shape).await;
+    within_deadline(
+        "test_a_write_that_wins_a_large_delete_fence_keeps_its_queued_gsi_row",
+        async {
+            let shape = Shape {
+                gsi: true,
+                gsi_queued: true,
+                lsi: Some(ProjectionType::All),
+                stream: true,
+                ttl: false,
+            };
+            a_write_that_wins_the_fence_keeps_its_index_rows("LargeFenceRaceQueued", shape).await;
+        },
+    )
+    .await;
 }
 
 /// A large delete of a row whose version is a write counter, as a row last
@@ -219,39 +248,45 @@ async fn test_a_large_delete_of_a_row_with_a_counter_version_removes_its_index_r
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    let shape = Shape {
-        gsi: true,
-        gsi_queued: false,
-        lsi: Some(ProjectionType::All),
-        stream: true,
-        ttl: false,
-    };
-    let engine = setup_engine().await;
-    let (key_info, _guard) = create(&engine, "LargeCounterDelete", shape).await;
-    let stream = stream_capture(shape);
-    let maps = ExpressionMaps::default();
-    let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), None);
-    engine
-        .put_item(&key_info, item.clone(), false, None, &maps, stream.as_ref())
-        .await
-        .unwrap();
-    set_version(&engine, &key_info, Some(7)).await;
-    let deleted = engine
-        .delete_item(
-            &key_info,
-            &key_of(&item),
-            true,
-            None,
-            &maps,
-            stream.as_ref(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        deleted.as_ref() == Some(&item),
-        "the delete returns the item"
-    );
-    let insert = ("Insert", Some(&item), None);
-    let remove = ("Remove", None, Some(&item));
-    assert_deleted(&engine, &key_info, shape, &item, &[insert, remove]).await;
+    within_deadline(
+        "test_a_large_delete_of_a_row_with_a_counter_version_removes_its_index_rows",
+        async {
+            let shape = Shape {
+                gsi: true,
+                gsi_queued: false,
+                lsi: Some(ProjectionType::All),
+                stream: true,
+                ttl: false,
+            };
+            let engine = setup_engine().await;
+            let (key_info, _guard) = create(&engine, "LargeCounterDelete", shape).await;
+            let stream = stream_capture(shape);
+            let maps = ExpressionMaps::default();
+            let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), None);
+            engine
+                .put_item(&key_info, item.clone(), false, None, &maps, stream.as_ref())
+                .await
+                .unwrap();
+            set_version(&engine, &key_info, Some(7)).await;
+            let deleted = engine
+                .delete_item(
+                    &key_info,
+                    &key_of(&item),
+                    true,
+                    None,
+                    &maps,
+                    stream.as_ref(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                deleted.as_ref() == Some(&item),
+                "the delete returns the item"
+            );
+            let insert = ("Insert", Some(&item), None);
+            let remove = ("Remove", None, Some(&item));
+            assert_deleted(&engine, &key_info, shape, &item, &[insert, remove]).await;
+        },
+    )
+    .await;
 }

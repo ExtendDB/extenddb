@@ -31,8 +31,8 @@ The threshold is node-wide. `system_views.settings` refuses an update
 the native protocol's batch frame carries a size option.
 
 The base row, an index row that projects the item, a GSI queue row and a stream
-record each carry the item, so a write that needs two of them is refused from an
-item of about 25 KB. The service accepts items up to 409,600 bytes on any mix of
+record each carry the item, so a write that needs two of them on different
+partition keys is refused from an item of about 25 KB. The service accepts items up to 409,600 bytes on any mix of
 indexes, stream and TTL (an LSI entry counts toward that limit, so an item on a
 table whose LSI projects every attribute is at most 204,800 bytes).
 
@@ -78,13 +78,14 @@ The paths that go through the units, and their order past the budget:
   logged batch with the index tombstones, stamped one above the version read
   as in the one batch (`version::delete_stamp`), the GSI queue rows applied at
   that stamp, and the delete of the item's image and version; the stream
-  record; the row's delete, which ends the hold. A row whose version is null
+  record; the row's delete, a lightweight transaction conditioned on the
+  hold (`IF prepared_txn_id = ?`), which ends it. A row whose version is null
   or a counter takes the same order, with the clock as its tombstones' stamp.
 - **DeleteItem, claimed** (TTL on). The TTL claim is the hold. One logged batch
   with the index tombstones, the GSI queue rows, the TTL queue delete and the
   delete of the item's image and version; the stream record; the row's delete,
-  which deletes the claim. Every batch carries the mutation timestamp pinned
-  after the claim.
+  a lightweight transaction conditioned on the claim, which deletes it. Both
+  batches carry the mutation timestamp pinned after the claim.
 - In both delete orders the first batch is built from the item's keys alone
   (the table's key, each index's key and the TTL attribute): a tombstone and a
   TTL queue delete need nothing else, and a GSI queue row of a delete carries
@@ -140,12 +141,26 @@ rows in one batch (issue #1765).
   The one batch within the budget is unchanged; whether it stamps the version
   read or one above makes no difference there, because its fence has already
   applied when it runs.
+- The held delete ends with a lightweight transaction because a timestamp read
+  from the ExtendDB host's clock can sit below the cells of the item's last
+  write, which the coordinator's clock stamped through Paxos. A row delete at
+  such a timestamp leaves those cells, so the item stayed stored after a
+  delete that answered 200, removed its index rows and wrote its REMOVE
+  record. Measured with a test hook that reads the host clock 50 ms behind,
+  for a delete sent right after the item's write: the 100,000-byte item stayed
+  stored with no GSI or LSI row, on a table without TTL and on one with TTL.
+  The row's delete conditioned on the hold takes a Paxos ballot above every
+  earlier write of the row, so the item is gone once it lands whatever the
+  host clock reads. On a table without TTL the first batch carries no
+  timestamp of its own and its image delete takes the coordinator's.
 - A delete's hold is a request claim in all but its owner's UUID version. A
   writer or another delete that meets it retries as it does on a TTL table and
   answers TransactionConflictException if every attempt meets it; a
   transaction's PREPARE (`IF prepared_txn_id = null`) does not apply to a held
-  row and cancels with a `TransactionConflict` reason; a held row reads as the
-  item until the first batch, then as absent. Transaction recovery acts only on
+  row and cancels with a `TransactionConflict` reason; a TransactGetItems that
+  includes a held row is canceled with a `TransactionConflict` reason; GetItem,
+  Query and Scan read a held row as the item until the first batch, then as
+  absent. Transaction recovery acts only on
   rows whose owner is a transaction in its ledger, so it leaves a hold alone.
 - The TTL queue row is the effect nothing else rebuilds. The repair marker makes
   the TTL worker reconcile the key from the item at quorum on every pass while
@@ -162,10 +177,13 @@ rows in one batch (issue #1765).
   a missing index row or stream record is not.
 - A delete past the budget that fails before its first batch leaves the item
   stored with its index rows, and the client's retry deletes it. One that
-  fails after it leaves the item deleted with no REMOVE record; nothing writes
-  that record later. On a failure the delete releases its hold; a process that
-  stops while holding the row leaves the hold until its TTL (120 seconds), and
-  until then a write to the key answers TransactionConflictException after its
+  fails after it and before its REMOVE record leaves the item deleted with no
+  REMOVE record; nothing writes that record later. One that fails at the
+  row's delete leaves the item deleted with its record, and the hold until it
+  is released. On a failure after the hold the delete releases it. A hold
+  whose answer was lost, a release that fails twice, or a process that stops
+  while holding the row leaves the hold until its TTL (120 seconds), and until
+  then a write to the key answers TransactionConflictException after its
   retries.
 - A first batch that timed out can land after the delete released its hold.
   It then deletes the image and index rows of the item it read, and a write
@@ -176,10 +194,11 @@ rows in one batch (issue #1765).
   rows' index definitions pass `batch_size_fail_threshold` (many indexes with
   large keys).
 - A delete on a table without TTL past the budget takes the hold where the one
-  batch took the fence, then runs three batches where the one batch ran one,
-  and releases the hold with a lightweight transaction off the request's path
-  (on one Cassandra 4.1 node, a delete of a 100,000-byte item with a GSI, an LSI and a stream took a median of 9.75 ms and 9.05 ms in two runs of 50, against 9.29 ms and 8.68 ms when it ran its tombstones before the fence). On a table with TTL it runs three batches where the
-  one batch ran one.
+  batch took the fence, then runs two batches (one without a stream) and the
+  row's lightweight transaction where the one batch ran one batch
+  (LATENCY2_PLACEHOLDER). On a table with TTL it runs two batches (one without
+  a stream) and the row's lightweight transaction where the one batch ran one
+  batch.
 - A marker is handed over once the write's batches have run. A process that
   stops in the middle leaves it for an hour, during which the worker reconciles
   the key on every pass. A batch that timed out and lands after the hand-over's
