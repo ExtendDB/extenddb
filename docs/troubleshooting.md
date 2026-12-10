@@ -367,6 +367,8 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Fix:** Check that ExtendDB is running with `extenddb status`. If using a non-default port or config, pass the same `--config` or `--port` to `extenddb stop`.
 
+For a server started with `--port 0`, pass the port that `serve` printed.
+
 ### `Failed to read PID file <path>: <error>`
 
 **Cause:** The PID file exists but cannot be read (permission denied, I/O error).
@@ -379,15 +381,27 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Fix:** Delete the PID file manually and use `extenddb status` or `ps` to find the ExtendDB process. Stop it with `kill <pid>`.
 
+### `PID file <path> names process <pid>, which is not an extenddb server`
+
+**Cause:** A running server holds a lock on its PID file, and nothing holds this one. The process it names is alive, but nothing accepts connections on the port at the bind address `stop` reads from the config file and the `EXTENDDB__` variables, or at 127.0.0.1. `stop` takes the process for one the system gave the PID to after the server exited without removing its file, for example after a crash. It does not signal it, removes the stale file, and exits 0.
+
+**Fix:** If no server should be running, none. A server that an earlier release started with `serve --foreground --write-pid-file`, bound to an address the config `stop` read does not name, also holds no lock: if `extenddb serve` then fails to bind the port, find that server with `ss -ltnp` and stop it with `kill <pid>`.
+
+### `PID file <path> names process <pid>, but no extenddb server holds the file`
+
+**Cause:** Nothing holds the PID file's lock, but the process it names is alive and something accepts connections on the server's address, so `stop` cannot tell whether that process is the server and does not signal it. A server that an earlier release started with `serve --foreground --write-pid-file` holds no lock on its PID file.
+
+**Fix:** Check the process with `ps -p <pid>`. If it is the server, stop it with `kill <pid>`; a server started by this release holds the lock, and `extenddb stop` works with it.
+
 ### `Failed to send SIGTERM to pid <pid>: <error>`
 
 **Cause:** `extenddb stop` found a valid PID but could not send SIGTERM. Common causes: permission denied (the ExtendDB process is owned by a different user) or the process exited between the liveness check and the signal send.
 
 **Fix:** If permission denied, run `extenddb stop` as the same user that started ExtendDB. If the process already exited, the stale PID file will be cleaned up on the next `extenddb stop` invocation.
 
-### `extenddb (pid <pid>) did not exit within 76s after SIGTERM`
+### `extenddb (pid <pid>) did not exit within 106s after SIGTERM`
 
-**Cause:** The server received SIGTERM but did not shut down within the 76-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck draining long-running requests or waiting on a database operation.
+**Cause:** The server received SIGTERM but did not shut down within the 106-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for requests still running to end, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck on a request or a backup job that outlived its bound, or waiting on a database operation.
 
 **Fix:** Send SIGKILL to force termination: `kill -9 <pid>`. Check PostgreSQL for long-running queries that may be blocking shutdown.
 
