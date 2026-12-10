@@ -396,7 +396,9 @@ mod order_tests;
 #[cfg(test)]
 mod tests {
     use super::condition::resolve_search_scope;
-    use super::request::{MAX_SEARCH_VECTOR_LENGTH, parse_search_vector};
+    use super::request::{
+        MAX_SEARCH_VECTOR_LENGTH, check_search_vector_length, parse_search_vector_elements,
+    };
     use super::*;
     use extenddb_core::expression::SearchCondition;
     use extenddb_core::types::AttributeValue;
@@ -505,17 +507,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_search_vector_ok() {
+    fn parse_search_vector_elements_ok() {
         let v = vec![
             AttributeValue::N("0.1".to_owned()),
             AttributeValue::N("-2".to_owned()),
         ];
-        assert_eq!(parse_search_vector(&v).unwrap(), vec![0.1f32, -2.0]);
+        assert_eq!(parse_search_vector_elements(&v).unwrap(), vec![0.1f32, -2.0]);
     }
 
     #[test]
-    fn parse_search_vector_rejects_empty_with_length_message() {
-        let err = parse_search_vector(&[]).unwrap_err();
+    fn check_search_vector_length_rejects_empty_with_length_message() {
+        let err = check_search_vector_length(&[]).unwrap_err();
         let DynamoDbError::ValidationException(msg) = err else {
             panic!("expected ValidationException");
         };
@@ -526,11 +528,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_search_vector_rejects_over_max_length() {
+    fn check_search_vector_length_rejects_over_max_length() {
         let big: Vec<AttributeValue> = (0..=MAX_SEARCH_VECTOR_LENGTH)
             .map(|i| AttributeValue::N(i.to_string()))
             .collect();
-        let err = parse_search_vector(&big).unwrap_err();
+        let err = check_search_vector_length(&big).unwrap_err();
         let DynamoDbError::ValidationException(msg) = err else {
             panic!("expected ValidationException");
         };
@@ -538,8 +540,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_search_vector_rejects_non_number() {
-        let err = parse_search_vector(&[AttributeValue::S("x".to_owned())]).unwrap_err();
+    fn parse_search_vector_elements_rejects_non_number() {
+        let err = parse_search_vector_elements(&[AttributeValue::S("x".to_owned())]).unwrap_err();
         let DynamoDbError::ValidationException(msg) = err else {
             panic!("expected ValidationException");
         };
@@ -551,9 +553,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_search_vector_rejects_non_finite() {
-        assert!(parse_search_vector(&[AttributeValue::N("NaN".to_owned())]).is_err());
-        assert!(parse_search_vector(&[AttributeValue::N("inf".to_owned())]).is_err());
+    fn parse_search_vector_elements_rejects_non_finite() {
+        assert!(parse_search_vector_elements(&[AttributeValue::N("NaN".to_owned())]).is_err());
+        assert!(parse_search_vector_elements(&[AttributeValue::N("inf".to_owned())]).is_err());
     }
 
     /// A 16-dimension search at TopK 1 reported exactly 1024, so the floor

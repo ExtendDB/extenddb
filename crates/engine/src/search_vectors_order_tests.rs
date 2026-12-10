@@ -301,9 +301,10 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
     );
     assert!(crate::search_vectors_lacks_required_member(&wrong_type));
 
-    // `null` is refused when the body is read, as a value that is not a
-    // string is, alone and beside a missing member or another fault.
-    for missing in [None, Some("TopK"), Some("TableName")] {
+    // `null` reads as a left-out member, as the service does (measured in
+    // the review of #1842): a complete body goes on to the table lookup, a
+    // missing member is named, and a `TopK` of 0 answers the `TopK` error.
+    for missing in [Some("TopK"), Some("TableName")] {
         let mut null = request("missing", 4, us(), None);
         if let Some(member) = missing {
             null.as_object_mut().unwrap().remove(member);
@@ -311,21 +312,24 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
         null["ReturnConsumedCapacity"] = Value::Null;
         let refused = answer(&ctx, null.clone()).await;
         assert!(
-            matches!(&refused, DynamoDbError::SerializationException(m)
-                if m.contains("invalid type: null, expected a string")),
+            matches!(&refused, DynamoDbError::ValidationException(m)
+                if m.starts_with("missing field `")),
             "{missing:?}: {refused:?}"
         );
-        assert_eq!(
-            crate::search_vectors_lacks_required_member(&null),
-            missing.is_some()
-        );
     }
+    let mut null_complete = request("missing", 4, us(), None);
+    null_complete["ReturnConsumedCapacity"] = Value::Null;
+    let refused = answer(&ctx, null_complete).await;
+    assert!(
+        matches!(refused, DynamoDbError::ResourceNotFoundException(_)),
+        "{refused:?}"
+    );
     let mut null_with_zero = request("missing", 4, us(), None);
     null_with_zero["TopK"] = json!(0);
     null_with_zero["ReturnConsumedCapacity"] = Value::Null;
     let refused = answer(&ctx, null_with_zero).await;
     assert!(
-        matches!(refused, DynamoDbError::SerializationException(_)),
+        matches!(&refused, DynamoDbError::ValidationException(m) if m.contains("Value at 'TopK'")),
         "{refused:?}"
     );
 
@@ -337,4 +341,98 @@ async fn a_missing_member_answers_before_a_bad_return_consumed_capacity() {
         !matches!(answered, DynamoDbError::SerializationException(_)),
         "{answered:?}"
     );
+}
+
+/// The `ReturnConsumedCapacity` enum error answers after the type errors, the
+/// `IndexName` length, the `SearchVector` length and a `TopK` below 1, and
+/// before a `TopK` above 100, the `SearchVector` element types and the
+/// expression checks (measured in the review of #1842, us-east-1, twice
+/// each). Each row has the bad value beside the other fault; the same body
+/// with a valid value answers that other fault.
+#[tokio::test]
+async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
+    let dir = TempDir::new().unwrap();
+    let ctx = catalog_context(&dir).await;
+    let enum_error = |e: &DynamoDbError| {
+        matches!(e, DynamoDbError::ValidationException(m)
+            if m.contains("Value 'BAD' at 'returnConsumedCapacity'")
+                || m.contains("Value 'total' at 'returnConsumedCapacity'"))
+    };
+    let rows: Vec<(&str, Value, &str)> = vec![
+        ("TopK 101", json!({"TopK": 101}), "Provided TopK value '101'"),
+        (
+            "an N that is not a number",
+            json!({"SearchVector": [{"N": "abc"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]}),
+            "Search vector contains invalid values",
+        ),
+        (
+            "an S element",
+            json!({"SearchVector": [{"S": "x"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]}),
+            "Search vector contains invalid values",
+        ),
+        (
+            "a condition that does not parse",
+            json!({"SearchConditionExpression": "a = = b"}),
+            "Invalid SearchConditionExpression",
+        ),
+        (
+            "an unused value",
+            json!({"ExpressionAttributeValues": {":us": {"S": "US"}, ":x": {"S": "x"}}}),
+            ":x",
+        ),
+        (
+            "an unused name",
+            json!({"ExpressionAttributeNames": {"#u": "Country"}}),
+            "#u",
+        ),
+        (
+            "an undefined name",
+            json!({"SearchConditionExpression": "#n = :us"}),
+            "#n",
+        ),
+        (
+            "a projection that does not parse",
+            json!({"ProjectionExpression": "a,,b"}),
+            "Invalid ProjectionExpression",
+        ),
+    ];
+    for (label, changes, other) in rows {
+        for value in ["BAD", "total"] {
+            for first in [true, false] {
+                let mut other_fault = request("missing", 4, us(), None);
+                for (k, v) in changes.as_object().unwrap() {
+                    other_fault[k] = v.clone();
+                }
+                let valid = answer(&ctx, other_fault.clone()).await;
+                assert!(
+                    matches!(&valid, DynamoDbError::ValidationException(m) if m.contains(other)),
+                    "{label} alone: {valid:?}"
+                );
+                let mut members = serde_json::Map::new();
+                if first {
+                    members.insert("ReturnConsumedCapacity".into(), json!(value));
+                }
+                members.extend(other_fault.as_object().unwrap().clone());
+                members.insert("ReturnConsumedCapacity".into(), json!(value));
+                let refused = answer(&ctx, Value::Object(members)).await;
+                assert!(enum_error(&refused), "{label} {value} first={first}: {refused:?}");
+            }
+        }
+    }
+
+    // Faults that answer before the enum error: the index name length, a
+    // search vector of `[]` and a `TopK` of -1.
+    for changes in [
+        json!({"IndexName": "ab"}),
+        json!({"SearchVector": []}),
+        json!({"TopK": -1}),
+    ] {
+        let mut body = request("missing", 4, us(), None);
+        for (k, v) in changes.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body["ReturnConsumedCapacity"] = json!("BAD");
+        let refused = answer(&ctx, body).await;
+        assert!(!enum_error(&refused), "{changes}: {refused:?}");
+    }
 }

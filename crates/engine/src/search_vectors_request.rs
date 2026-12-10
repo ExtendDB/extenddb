@@ -46,31 +46,20 @@ pub(super) struct SearchVectorsInput {
     pub(super) expression_attribute_names: Option<HashMap<String, String>>,
     #[serde(rename = "ExpressionAttributeValues")]
     pub(super) expression_attribute_values: Option<HashMap<String, AttributeValue>>,
-    #[serde(
-        rename = "ReturnConsumedCapacity",
-        default,
-        deserialize_with = "text_not_null"
-    )]
+    #[serde(rename = "ReturnConsumedCapacity", default)]
     pub(super) return_consumed_capacity: Option<String>,
-}
-
-/// Read a member that may be left out but not set to `null`: a present value
-/// must be a string. Without this, serde reads `null` as an absent member.
-fn text_not_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
 }
 
 /// Read the body. serde reads the members in key order (as written with
 /// `serde_json/preserve_order`), so the first wrong-typed member answers, or
 /// else the first missing member in declaration order. A missing member
 /// answers only after every member was read without a type error.
-/// `ReturnConsumedCapacity` is read as text (`null` is refused) and checked
-/// last, in [`check`], so a value outside its set answers after the other
-/// members. The review of #1842 measured the service answering a wrong-typed
-/// member and a `TopK` of 0 ahead of that enum error. The other faults in the
-/// body (index name length, search vector length, `TopK` above 100, the
-/// expressions and their maps) are checked in the same place and were not
-/// measured.
+/// `ReturnConsumedCapacity` is read as text and checked in [`check`], right
+/// after the `TopK` lower bound. A `null` reads as a left-out member. The
+/// review of #1842 measured the service answering the enum error after the
+/// type errors, the `IndexName` length, a `SearchVector` of `[]` or over 4096
+/// elements and a `TopK` below 1, and before a `TopK` above 100, the
+/// `SearchVector` element types and the expression checks.
 fn read(body: &Value) -> Result<SearchVectorsInput, serde_json::Error> {
     SearchVectorsInput::deserialize(body)
 }
@@ -110,11 +99,10 @@ pub(super) async fn check(
         )));
     }
 
-    // SearchVector length and element types.
-    let query_vector = parse_search_vector(&input.search_vector)?;
+    // SearchVector length.
+    check_search_vector_length(&input.search_vector)?;
 
-    // TopK bounds. The lower bound reports the standard constraint message; the
-    // upper bound reports the documented range message.
+    // TopK lower bound, with the standard constraint message.
     if input.top_k < 1 {
         return Err(DynamoDbError::ValidationException(
             "1 validation error detected: Value at 'TopK' failed to satisfy constraint: \
@@ -122,6 +110,16 @@ pub(super) async fn check(
                 .to_owned(),
         ));
     }
+
+    // ReturnConsumedCapacity, right after the TopK lower bound: the service
+    // answers its enum error after these checks and before the ones below.
+    let return_consumed_capacity = match input.return_consumed_capacity.as_deref() {
+        None => ReturnConsumedCapacity::default(),
+        Some(value) => ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
+            .map_err(read_error)?,
+    };
+
+    // TopK upper bound, with the documented range message.
     if input.top_k > MAX_TOP_K {
         return Err(DynamoDbError::ValidationException(format!(
             "Provided TopK value '{}' is out of valid range. \
@@ -129,6 +127,9 @@ pub(super) async fn check(
             input.top_k
         )));
     }
+
+    // SearchVector element types.
+    let query_vector = parse_search_vector_elements(&input.search_vector)?;
 
     crate::search_vectors_params::check(
         input.expression_attribute_names.as_ref(),
@@ -148,13 +149,6 @@ pub(super) async fn check(
         limits,
     )
     .await?;
-
-    // Last, so that any other fault in the body answers first.
-    let return_consumed_capacity = match input.return_consumed_capacity.as_deref() {
-        None => ReturnConsumedCapacity::default(),
-        Some(value) => ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
-            .map_err(read_error)?,
-    };
 
     Ok(Checked {
         input,
@@ -199,11 +193,8 @@ fn read_error(e: serde_json::Error) -> DynamoDbError {
     crate::deserialize_error(e)
 }
 
-/// Validate a `SearchVector` and convert it into `f32`.
-///
-/// Checks the length bounds (1..=`MAX_SEARCH_VECTOR_LENGTH`) and that every
-/// element is a finite number before converting.
-pub(super) fn parse_search_vector(values: &[AttributeValue]) -> Result<Vec<f32>, DynamoDbError> {
+/// Check the length bounds of a `SearchVector` (1..=`MAX_SEARCH_VECTOR_LENGTH`).
+pub(super) fn check_search_vector_length(values: &[AttributeValue]) -> Result<(), DynamoDbError> {
     if values.is_empty() {
         return Err(DynamoDbError::ValidationException(
             "1 validation error detected: Value at 'SearchVector' failed to satisfy constraint: \
@@ -217,6 +208,15 @@ pub(super) fn parse_search_vector(values: &[AttributeValue]) -> Result<Vec<f32>,
              Member must have length less than or equal to {MAX_SEARCH_VECTOR_LENGTH}"
         )));
     }
+    Ok(())
+}
+
+/// Convert a `SearchVector` into `f32`. Every element must be a finite
+/// number. The length is checked by [`check_search_vector_length`], which
+/// runs ahead of this.
+pub(super) fn parse_search_vector_elements(
+    values: &[AttributeValue],
+) -> Result<Vec<f32>, DynamoDbError> {
     let mut out = Vec::with_capacity(values.len());
     for v in values {
         match v {

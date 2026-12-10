@@ -125,24 +125,25 @@ class TestReturnConsumedCapacity:
         assert resp.json()["__type"].endswith("SerializationException"), resp.text
 
     @pytest.mark.parametrize(
-        "changes",
+        "changes,expected",
         [
-            {},
-            {"TopK": None},
-            {"TableName": "bad name!", "TopK": None},
-            {"TopK": 0},
+            ({}, "ResourceNotFoundException"),
+            ({"TopK": None}, "missing field `TopK`"),
+            ({"TableName": "bad name!", "TopK": None}, "missing field `TopK`"),
+            ({"TopK": 0}, "Value at 'TopK'"),
+            ({"TopK": 101}, "Provided TopK value '101'"),
         ],
-        ids=["alone", "no_topk", "bad_table_no_topk", "top_k_of_zero"],
+        ids=["alone", "no_topk", "bad_table_no_topk", "top_k_of_zero", "top_k_101"],
     )
-    def test_a_null_value_fails_the_read(self, changes):
-        # Refused at read time, as a value that is not a string is: it is
-        # not read as a left-out member.
+    def test_a_null_value_is_a_left_out_value(self, changes, expected):
+        # The service reads null as a left-out member (measured in the
+        # review of #1842: 8 of 8 shapes).
         request = body(**changes)
         request["ReturnConsumedCapacity"] = None
         resp = search(request)
         assert resp.status_code == 400, resp.text
-        assert resp.json()["__type"].endswith("SerializationException"), resp.text
-        assert "invalid type: null, expected a string" in message(resp), resp.text
+        assert "SerializationException" not in resp.text, resp.text
+        assert expected in resp.text, resp.text
 
     def test_control_a_left_out_value_is_not_a_fault(self):
         resp = search(body())
@@ -179,6 +180,68 @@ class TestReturnConsumedCapacity:
         request = body(TableName="bad name!", TopK=None, ReturnConsumedCapacity="BAD")
         resp = search(request)
         names_missing(resp, "TopK")
+
+
+BAD_ELEMENT = [{"N": "abc"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]
+S_ELEMENT = [{"S": "x"}, {"N": "1"}, {"N": "1"}, {"N": "1"}]
+
+# Faults the service checks after the ReturnConsumedCapacity enum error
+# (measured in the review of #1842): each answers only when the enum is valid.
+LATER_FAULTS = {
+    "top_k_101": ({"TopK": 101}, "Provided TopK value '101'"),
+    "n_not_a_number": ({"SearchVector": BAD_ELEMENT}, "Search vector contains invalid"),
+    "s_element": ({"SearchVector": S_ELEMENT}, "Search vector contains invalid"),
+    "bad_condition": ({"SearchConditionExpression": "a = = b"}, None),
+    "unused_value": (
+        {"SearchConditionExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}, ":w": {"S": "y"}}},
+        ":w",
+    ),
+    "unused_name": (
+        {"SearchConditionExpression": "a = :v", "ExpressionAttributeValues": {":v": {"S": "x"}}, "ExpressionAttributeNames": {"#u": "u"}},
+        "#u",
+    ),
+    "undefined_name": (
+        {"SearchConditionExpression": "#n = :v", "ExpressionAttributeValues": {":v": {"S": "x"}}},
+        "#n",
+    ),
+    "bad_projection": ({"ProjectionExpression": "a,,b"}, None),
+}
+
+
+class TestFaultsAfterTheEnum:
+    """The enum error answers before these faults, written first or last."""
+
+    @pytest.mark.parametrize("name", list(LATER_FAULTS))
+    def test_control_the_fault_alone_answers_itself(self, name):
+        changes, text = LATER_FAULTS[name]
+        resp = search(body(**changes))
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("ValidationException"), resp.text
+        assert "returnConsumedCapacity" not in message(resp), resp.text
+        assert "ResourceNotFound" not in resp.text, resp.text
+        if text:
+            assert text in message(resp), resp.text
+
+    @pytest.mark.parametrize("first", [True, False])
+    @pytest.mark.parametrize("value", ["BAD", "total"])
+    @pytest.mark.parametrize("name", list(LATER_FAULTS))
+    def test_a_bad_value_beside_the_fault_answers_the_enum(self, name, value, first):
+        changes, _ = LATER_FAULTS[name]
+        request = body(**changes, ReturnConsumedCapacity=value)
+        resp = search(rcc_first(request) if first else request)
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("ValidationException"), resp.text
+        assert f"Value '{value}' at 'returnConsumedCapacity'" in message(resp), resp.text
+
+    @pytest.mark.parametrize(
+        "changes",
+        [{"IndexName": "ab"}, {"SearchVector": []}, {"TopK": -1}],
+        ids=["short_index_name", "empty_vector", "top_k_below_1"],
+    )
+    def test_faults_before_the_enum_still_answer_first(self, changes):
+        resp = search(body(**changes, ReturnConsumedCapacity="BAD"))
+        assert resp.status_code == 400, resp.text
+        assert "returnConsumedCapacity" not in message(resp), resp.text
 
 
 class TestPrincipalWithNoPolicy:
