@@ -362,8 +362,9 @@
 # ca_path = "/etc/extenddb/cassandra-ca.pem"
 
 # The name every node certificate is checked against, a DNS name or an IP
-# address. Unset: each node's IP address, the address the server connects to
-# it at. No default.
+# address. Unset: the host name of a contact point given as one, for the
+# nodes reached through it, and each other node's IP address, the address the
+# server connects to it at. No default.
 # server_name = "cassandra.example.internal"
 
 # PEM client certificate for nodes that require one (require_client_auth),

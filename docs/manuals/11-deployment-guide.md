@@ -385,7 +385,7 @@ TCP. On a network that is not private to the servers and the cluster, turn on
 ```toml
 [storage.cassandra.tls]
 ca_path = "/etc/extenddb/cassandra-ca.pem"   # the CA that signed the node certificates
-# server_name = "cassandra.example.internal"  # default: each node's IP address
+# server_name = "cassandra.example.internal"  # default: a contact point's host name, else each node's IP address
 # client_cert_path = "/etc/extenddb/cassandra-client.pem"       # for require_client_auth
 # client_key_path = "/etc/extenddb/cassandra-client-key.pem"    # the KEK file's owner, mode and ACL checks
 ```

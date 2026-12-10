@@ -4,12 +4,13 @@
 //! TLS to the Cassandra nodes: the rustls client configuration that
 //! `[storage.cassandra.tls]` describes (issue #472).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use cdrs_tokio::authenticators::SaslAuthenticatorProvider;
-use cdrs_tokio::cluster::NodeRustlsConfigBuilder;
 use cdrs_tokio::cluster::session::RustlsSessionBuilder;
+use cdrs_tokio::cluster::{NodeAddress, NodeRustlsConfigBuilder};
 use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use extenddb_storage::error::StorageError;
 use rustls::pki_types::pem::PemObject;
@@ -25,9 +26,10 @@ const SECTION: &str = "[storage.cassandra.tls]";
 
 impl CassandraTlsConfig {
     /// The name every node certificate is checked against, when
-    /// `server_name` is set. `None` when it is not: each node's certificate
-    /// is then checked against the address the driver connects to
-    /// ([`node_name`]), the contact points and the nodes it discovers alike.
+    /// `server_name` is set. `None` when it is not: a node reached through a
+    /// contact point given as a host name is then checked against that name
+    /// ([`create_session`]), and every other node against the address the
+    /// driver connects to it at ([`node_name`]).
     ///
     /// # Errors
     ///
@@ -173,18 +175,38 @@ pub(crate) async fn create_session(
 ) -> Result<CassandraSession, StorageError> {
     let client_config = tls.client_config()?;
     let fixed = tls.server_name()?;
-    let name_of =
-        move |address: std::net::SocketAddr| fixed.clone().unwrap_or_else(|| node_name(address));
+    // Each contact point is resolved once, here, as the driver resolves it,
+    // and the driver gets these addresses and dials no other contact point.
+    // Without server_name, each address of a contact point given as a host
+    // name is checked against that name.
+    let (mut addresses, mut names) = (Vec::new(), HashMap::new());
+    for point in &config.contact_points {
+        let resolved = NodeAddress::from(point.as_str())
+            .resolve_address()
+            .await
+            .map_err(build_failed)?;
+        let (host, _) = point.rsplit_once(':').unwrap_or((point.as_str(), ""));
+        if fixed.is_none()
+            && let Ok(name @ ServerName::DnsName(_)) = ServerName::try_from(host.to_owned())
+        {
+            names.extend(resolved.iter().map(|&address| (address, name.clone())));
+        }
+        addresses.extend(resolved.into_iter().map(NodeAddress::Direct));
+    }
+    let name_of = move |address: SocketAddr| match (&fixed, names.get(&address)) {
+        (Some(name), _) | (None, Some(name)) => name.clone(),
+        (None, None) => node_name(address),
+    };
     // The resolver names every node, so the driver never uses the
     // name `new` takes.
     let unused = node_name(([0, 0, 0, 0], 0).into());
-    let mut node_builder = NodeRustlsConfigBuilder::new(unused, client_config.clone())
+    let cluster_config = NodeRustlsConfigBuilder::new(unused, client_config.clone())
         .with_server_name_resolver(name_of.clone())
-        .with_authenticator_provider(authenticator);
-    for contact_point in &config.contact_points {
-        node_builder = node_builder.with_contact_point(contact_point.clone().into());
-    }
-    let cluster_config = node_builder.build().await.map_err(build_failed)?;
+        .with_authenticator_provider(authenticator)
+        .with_contact_points(addresses)
+        .build()
+        .await
+        .map_err(build_failed)?;
     let builder = RustlsSessionBuilder::new(RoundRobinLoadBalancingStrategy::new(), cluster_config);
     match build_session(builder, config).await {
         Ok(session) => Ok(CassandraSession::Tls(session)),
@@ -208,7 +230,9 @@ pub(crate) fn hint(tls: Option<&CassandraTlsConfig>) -> String {
             },
             match &tls.server_name {
                 Some(name) => format!("server_name {name:?}"),
-                None => "each node's IP address (server_name is not set)".to_owned(),
+                None => "the host name of a contact point given as one, else each node's IP \
+                         address (server_name is not set)"
+                    .to_owned(),
             },
             match &tls.client_cert_path {
                 Some(path) => format!("that the nodes accept the client certificate {path:?}"),
@@ -222,7 +246,8 @@ pub(crate) fn hint(tls: Option<&CassandraTlsConfig>) -> String {
 }
 
 /// The name a node's certificate is checked against when `server_name` is
-/// not set: the IP address the driver connects to it at.
+/// not set and no contact point given as a host name reached it: the IP
+/// address the driver connects to it at.
 fn node_name(address: SocketAddr) -> ServerName<'static> {
     ServerName::IpAddress(address.ip().into())
 }

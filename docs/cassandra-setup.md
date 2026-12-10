@@ -466,12 +466,14 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
   leading `~` expands. Every command then reads the same file, whatever its
   working directory is later, and `init` writes the absolute path.
 - `server_name` is the name every node certificate is checked against, a DNS
-  name or an IP address. Without it, each node's certificate is checked against
-  the IP address the server connects to that node at: the addresses of the
-  contact points, and the addresses of the other nodes, which the driver
+  name or an IP address. Without it, a node that the server reaches through a
+  contact point given as a host name is checked against that name. Every other
+  node is checked against the IP address the server connects to it at: a
+  contact point given as an IP address, and the other nodes, which the driver
   discovers from the cluster. Issue each node a certificate with its IP address
-  in its Subject Alternative Names, or give the certificates a name they share
-  and set `server_name` to it.
+  in its Subject Alternative Names, and the host name of its contact point if
+  it has one, or give the certificates a name they share and set `server_name`
+  to it.
 - `client_cert_path` and `client_key_path` are a PEM client certificate and its
   PEM private key (PKCS#8, PKCS#1 or SEC1), for nodes with
   `require_client_auth: true`. Set both or neither. The server applies the
