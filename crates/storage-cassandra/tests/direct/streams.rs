@@ -850,10 +850,11 @@ async fn set_row_owner(
 /// write takes its sequence number and holds before the batch that stores its
 /// record. A row can drop the request there, as when its client disconnects,
 /// and the batch still runs. A `PutItem` on another item of the same shard
-/// takes a higher number and stores its record. One `GetRecords` call from the
-/// shard's start runs during the hold. The next call, from the position the
-/// first call returned, runs after the held record is stored. The records the
-/// shard stores are read with CQL.
+/// takes a higher number and stores its record, then one `GetRecords` call
+/// reads from the shard's start. Both run during the hold, or, on the retry
+/// row, after the first attempt stopped and before the retry. The next call,
+/// from the position the first call returned, runs after the held record is
+/// stored. The records the shard stores are read with CQL.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
@@ -960,15 +961,29 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
                 .unwrap();
         }
         let metrics = extenddb_core::metrics::MetricsCollector::new();
-        if matches!(write, TtlRetry) {
+        let other_write_and_read = async || {
+            engine
+                .put_item(&key_info, item(&other_pk), false, None, &maps, Some(&view))
+                .await
+                .unwrap();
+            engine
+                .get_stream_records(&account_id, &arn, &shard_id, None, 100)
+                .await
+                .unwrap()
+        };
+        let read_before_retry = if matches!(write, TtlRetry) {
             // The first sweep saves the REMOVE number in its queue row and
-            // stops at the row another transaction holds. The sweep below
-            // retries it.
+            // stops at the row another transaction holds. The other write and
+            // the first read run before the sweep below retries it.
             let other_owner = Some(uuid::Uuid::new_v4());
             set_row_owner(&engine, &key_info, &held_pk, None, other_owner).await;
             extenddb_storage_cassandra::ttl_worker::sweep_once(&engine, &metrics).await;
+            let page = other_write_and_read().await;
             set_row_owner(&engine, &key_info, &held_pk, other_owner, None).await;
-        }
+            Some(page)
+        } else {
+            None
+        };
 
         let pause =
             extenddb_storage_cassandra::test_hooks::pause_before_stream_record_batch(&account_id);
@@ -1043,14 +1058,10 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
                 drop_write.notify_one();
                 write_dropped.notified().await;
             }
-            engine
-                .put_item(&key_info, item(&other_pk), false, None, &maps, Some(&view))
-                .await
-                .unwrap();
-            let page = engine
-                .get_stream_records(&account_id, &arn, &shard_id, None, 100)
-                .await
-                .unwrap();
+            let page = match read_before_retry {
+                Some(page) => page,
+                None => other_write_and_read().await,
+            };
             pause.release();
             page
         };
