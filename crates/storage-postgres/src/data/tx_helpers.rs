@@ -493,18 +493,29 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
 /// tokens (inserted), `Err(IdempotentReplay)` for matching replays,
 /// `Err(IdempotentMismatch)` for fingerprint conflicts.
 ///
-/// A send that finds the token held by a concurrent send, one whose
-/// transaction has not ended, answers `TransactionInProgress` at once, as
-/// the service does, or `IdempotentMismatch` when its fingerprint differs.
-/// Before its insert a send takes two exclusive transaction-scoped advisory
-/// locks, without waiting: first one on the account, token and
-/// fingerprint, then one on the account and token. A send that cannot take
-/// the first meets a send of the same request and answers
-/// `TransactionInProgress`; a send that holds the first and cannot take
-/// the second meets a holder with another fingerprint and answers
-/// `IdempotentMismatch`. Both locks end with the holder's transaction, so a
-/// send after a commit reads the committed row and replays, and a send
-/// after a rollback inserts the token and runs.
+/// A token that committed answers from its row, read without a lock, as
+/// a replay or a mismatch. Otherwise a send that finds the token held by a
+/// concurrent send, one whose transaction has not ended, answers
+/// `TransactionInProgress` at once, as the service does, or
+/// `IdempotentMismatch` when its fingerprint differs from the holder's.
+///
+/// The holder of a token is the send that holds the exclusive
+/// transaction-scoped advisory lock on the account and token. Every send
+/// first takes a shared lock on its request (account, token and
+/// fingerprint), which no send takes exclusively, so it never fails and no
+/// send masks another. A send that cannot take the token lock reads
+/// `pg_locks` for the backend that holds it: when that backend also holds
+/// this send's request lock, the request in flight is this one
+/// (`TransactionInProgress`); otherwise it is another
+/// (`IdempotentMismatch`). The holder takes its request lock before the
+/// token lock, so a backend seen holding the token lock already holds its
+/// request lock. When no backend holds the token lock any more (its
+/// transaction ended between the two reads), the send starts again; after
+/// [`HOLDER_PASSES`] such passes it answers `TransactionInProgress`. The
+/// locks end with the holder's transaction, so a send after a commit reads
+/// the committed row, and a send after a rollback takes the token and runs.
+/// A send that took the token lock runs the token statement, which still
+/// replays when the holder committed after the first read.
 pub(super) async fn check_idempotency_token_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: &str,
@@ -512,15 +523,98 @@ pub(super) async fn check_idempotency_token_in_tx(
     fingerprint: &str,
 ) -> Result<(), StorageError> {
     let (request_key, token_key) = token_lock_keys(account_id, token, fingerprint);
-    if !try_token_lock(tx, &request_key).await? {
-        return Err(StorageError::TransactionInProgress);
+    for _ in 0..HOLDER_PASSES {
+        if let Some(stored) = committed_fingerprint(tx, account_id, token).await? {
+            return Err(if stored == fingerprint {
+                StorageError::IdempotentReplay
+            } else {
+                StorageError::IdempotentMismatch
+            });
+        }
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, $2))")
+            .bind(&request_key)
+            .bind(TOKEN_LOCK_SEED)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        let taken: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))")
+                .bind(&token_key)
+                .bind(TOKEN_LOCK_SEED)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db_error)?;
+        if taken {
+            return check_idempotency_token_passes(tx, account_id, token, fingerprint, 3).await;
+        }
+        match holder_holds_request(tx, &token_key, &request_key).await? {
+            Some(true) => return Err(StorageError::TransactionInProgress),
+            Some(false) => return Err(StorageError::IdempotentMismatch),
+            None => {}
+        }
     }
-    if !try_token_lock(tx, &token_key).await? {
-        return Err(StorageError::IdempotentMismatch);
-    }
-    // With the token key's lock held, no other open transaction holds the
-    // row, so the statement does not wait; the extra passes are a margin.
-    check_idempotency_token_passes(tx, account_id, token, fingerprint, 3).await
+    Err(StorageError::TransactionInProgress)
+}
+
+/// How many times a send that lost the token lock looks again when the
+/// holder it lost to has ended before `pg_locks` was read.
+const HOLDER_PASSES: usize = 4;
+
+/// The fingerprint of the committed row of the token, if one is in the
+/// idempotency window.
+async fn committed_fingerprint(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+    token: &str,
+) -> Result<Option<String>, StorageError> {
+    sqlx::query_scalar(
+        "SELECT fingerprint FROM idempotency_tokens WHERE account_id = $1 AND token = $2 \
+         AND created_at > NOW() - INTERVAL '10 minutes'",
+    )
+    .bind(account_id)
+    .bind(token)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)
+}
+
+/// Whether the backend that holds the exclusive lock on `token_key` also
+/// holds the lock on `request_key`; `None` when no backend holds the token
+/// lock. `pg_locks` shows a bigint advisory key with its high half in
+/// `classid`, its low half in `objid` and `objsubid` 1.
+async fn holder_holds_request(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    token_key: &str,
+    request_key: &str,
+) -> Result<Option<bool>, StorageError> {
+    let (holders, same): (i64, bool) = sqlx::query_as(
+        r"WITH k AS (
+            SELECT hashtextextended($1, $3) AS t, hashtextextended($2, $3) AS r,
+                   (SELECT oid FROM pg_database WHERE datname = current_database()) AS db
+          ),
+          holder AS (
+            SELECT l.pid FROM pg_locks l, k
+            WHERE l.locktype = 'advisory' AND l.database = k.db AND l.objsubid = 1
+              AND l.granted AND l.mode = 'ExclusiveLock'
+              AND l.classid = ((k.t >> 32) & 4294967295)::oid
+              AND l.objid = (k.t & 4294967295)::oid
+          )
+          SELECT (SELECT count(*) FROM holder),
+                 EXISTS (
+                   SELECT 1 FROM pg_locks l, k, holder h
+                   WHERE l.pid = h.pid AND l.locktype = 'advisory' AND l.database = k.db
+                     AND l.objsubid = 1 AND l.granted
+                     AND l.classid = ((k.r >> 32) & 4294967295)::oid
+                     AND l.objid = (k.r & 4294967295)::oid
+                 )",
+    )
+    .bind(token_key)
+    .bind(request_key)
+    .bind(TOKEN_LOCK_SEED)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok((holders > 0).then_some(same))
 }
 
 /// The seed of the advisory-lock keys of `ClientRequestToken`s in the data
@@ -539,20 +633,6 @@ fn token_lock_keys(account_id: &str, token: &str, fingerprint: &str) -> (String,
         ),
         format!("token:{}:{account_id}:{token}", account_id.len()),
     )
-}
-
-/// Try the exclusive transaction-scoped advisory lock on `key`, without
-/// waiting.
-async fn try_token_lock(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    key: &str,
-) -> Result<bool, StorageError> {
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))")
-        .bind(key)
-        .bind(TOKEN_LOCK_SEED)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_error)
 }
 
 /// [`check_idempotency_token_in_tx`] with at most `passes` runs of the

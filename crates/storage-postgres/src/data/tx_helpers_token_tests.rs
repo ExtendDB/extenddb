@@ -37,7 +37,7 @@ async fn pool(schema: &str) -> Option<sqlx::PgPool> {
     let set_path = format!("SET search_path TO {schema}");
     Some(
         PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(10)
             .after_connect(move |conn, _| {
                 let set_path = set_path.clone();
                 Box::pin(async move {
@@ -54,7 +54,7 @@ async fn pool(schema: &str) -> Option<sqlx::PgPool> {
 }
 
 /// A schema of the test's own with the catalog's `idempotency_tokens` table.
-async fn scratch(tag: &str) -> Option<(sqlx::PgPool, String)> {
+pub(super) async fn scratch(tag: &str) -> Option<(sqlx::PgPool, String)> {
     let schema = format!("token_{tag}_{}", uuid::Uuid::new_v4().simple());
     let pool = pool(&schema).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
@@ -125,7 +125,7 @@ async fn answer_after_a_concurrent_commit(
     waiter.await.expect("join")
 }
 
-async fn drop_schema(pool: sqlx::PgPool, schema: &str) {
+pub(super) async fn drop_schema(pool: sqlx::PgPool, schema: &str) {
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
@@ -161,20 +161,39 @@ async fn a_send_whose_passes_end_without_a_row_answers_transient() {
     drop_schema(pool, &schema).await;
 }
 
-/// The answer of the token check of a send of `token` and `fingerprint`
-/// in a transaction of its own, rolled back after the check. Fails the test when
-/// the check waits longer than 10 s, as it waits on an open holder without
-/// the advisory locks.
-async fn check(pool: &sqlx::PgPool, token: &str, fingerprint: &str) -> Result<(), StorageError> {
+/// A fingerprint as the engine computes one: 16 hex characters.
+pub(super) const FP_A: &str = "0123456789abcdef";
+/// Another fingerprint of the same length.
+pub(super) const FP_B: &str = "fedcba9876543210";
+/// The account of the tests.
+pub(super) const ACCOUNT: &str = "111111111111";
+
+/// The answer of the token check of a send of `token` and `fingerprint` in
+/// `account`, in a transaction of its own that stays open `hold` after the
+/// check, as a send's does while it writes, and then rolls back. Fails the
+/// test when the check waits longer than 10 s, as it waits on an open
+/// holder without the advisory locks.
+pub(super) async fn send(
+    pool: &sqlx::PgPool,
+    account: &str,
+    token: &str,
+    fingerprint: &str,
+    hold: Duration,
+) -> Result<(), StorageError> {
     let mut tx = pool.begin().await.expect("begin");
     let answer = tokio::time::timeout(
         Duration::from_secs(10),
-        check_idempotency_token_in_tx(&mut tx, "111111111111", token, fingerprint),
+        check_idempotency_token_in_tx(&mut tx, account, token, fingerprint),
     )
     .await
     .expect("the check waited on the open send");
+    tokio::time::sleep(hold).await;
     tx.rollback().await.expect("rollback");
     answer
+}
+
+async fn check(pool: &sqlx::PgPool, token: &str, fingerprint: &str) -> Result<(), StorageError> {
+    send(pool, ACCOUNT, token, fingerprint, Duration::ZERO).await
 }
 
 /// A send while another holds the token answers TransactionInProgress at
@@ -188,21 +207,21 @@ async fn a_send_while_the_token_is_held_answers_in_progress() {
     // Advisory locks span the database, so each test has a token of its own.
     let token = format!("tok-{schema}");
     let mut holder = pool.begin().await.expect("begin the holder");
-    check_idempotency_token_in_tx(&mut holder, "111111111111", &token, "fp")
+    check_idempotency_token_in_tx(&mut holder, ACCOUNT, &token, FP_A)
         .await
         .expect("the holder inserts the token");
-    let same = check(&pool, &token, "fp").await;
+    let same = check(&pool, &token, FP_A).await;
     assert!(
         matches!(same, Err(StorageError::TransactionInProgress)),
         "same request: {same:?}"
     );
-    let other = check(&pool, &token, "fp2").await;
+    let other = check(&pool, &token, FP_B).await;
     assert!(
         matches!(other, Err(StorageError::IdempotentMismatch)),
         "other request: {other:?}"
     );
     holder.commit().await.expect("commit the holder");
-    let replay = check(&pool, &token, "fp").await;
+    let replay = check(&pool, &token, FP_A).await;
     assert!(
         matches!(replay, Err(StorageError::IdempotentReplay)),
         "after the commit: {replay:?}"
@@ -218,69 +237,29 @@ async fn a_send_after_the_holder_rolled_back_runs() {
     };
     let token = format!("tok-{schema}");
     let mut holder = pool.begin().await.expect("begin the holder");
-    check_idempotency_token_in_tx(&mut holder, "111111111111", &token, "fp")
+    check_idempotency_token_in_tx(&mut holder, ACCOUNT, &token, FP_A)
         .await
         .expect("the holder inserts the token");
     holder.rollback().await.expect("roll the holder back");
-    let after = check(&pool, &token, "fp").await;
+    let after = check(&pool, &token, FP_A).await;
     assert!(after.is_ok(), "after the rollback: {after:?}");
     drop_schema(pool, &schema).await;
 }
 
-/// Eight sends of one request at once, 400 times: in each round one send
-/// takes the token and the others answer TransactionInProgress. None
-/// answers IdempotentMismatch, which a send reads only from a holder with
-/// another fingerprint.
+/// The locks are per account: while a send holds a token in one account, a
+/// send of the same token in another account takes it and runs.
 #[tokio::test]
-async fn concurrent_sends_of_one_request_never_answer_mismatch() {
-    let Some((pool, schema)) = scratch("eight").await else {
+async fn a_token_held_in_another_account_does_not_hold_this_one() {
+    let Some((pool, schema)) = scratch("account").await else {
         return;
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(9)
-        .after_connect({
-            let set_path = format!("SET search_path TO {schema}");
-            move |conn, _| {
-                let set_path = set_path.clone();
-                Box::pin(async move {
-                    sqlx::query(sqlx::AssertSqlSafe(set_path))
-                        .execute(conn)
-                        .await?;
-                    Ok(())
-                })
-            }
-        })
-        .connect_with(pool.connect_options().as_ref().clone())
+    let token = format!("tok-{schema}");
+    let mut holder = pool.begin().await.expect("begin the holder");
+    check_idempotency_token_in_tx(&mut holder, ACCOUNT, &token, FP_A)
         .await
-        .expect("connect");
-    for round in 0..400 {
-        let token = format!("tok-{schema}-{round}");
-        let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
-        let sends: Vec<_> = (0..8)
-            .map(|_| {
-                let (pool, token, start) = (pool.clone(), token.clone(), start.clone());
-                tokio::spawn(async move {
-                    let mut tx = pool.begin().await.expect("begin");
-                    start.wait().await;
-                    let answer =
-                        check_idempotency_token_in_tx(&mut tx, "111111111111", &token, "fp").await;
-                    // Hold the token a moment, as a send does while it writes.
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    tx.rollback().await.expect("rollback");
-                    answer
-                })
-            })
-            .collect();
-        let mut taken = 0;
-        for send in sends {
-            match send.await.expect("join") {
-                Ok(()) => taken += 1,
-                Err(StorageError::TransactionInProgress) => {}
-                other => panic!("round {round}: {other:?}"),
-            }
-        }
-        assert!(taken >= 1, "round {round}: no send took the token");
-    }
-    let base = pool;
-    drop_schema(base, &schema).await;
+        .expect("the holder inserts the token");
+    let other = send(&pool, "222222222222", &token, FP_A, Duration::ZERO).await;
+    assert!(other.is_ok(), "the other account: {other:?}");
+    holder.rollback().await.expect("roll the holder back");
+    drop_schema(pool, &schema).await;
 }
