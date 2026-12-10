@@ -12,7 +12,7 @@ use extenddb_core::types::{Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::{DataEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::{
-    pause_split_write_before, set_hold_seconds, with_host_clock_behind,
+    pause_delete_after_hold, pause_split_write_before, set_hold_seconds, with_host_clock_behind,
 };
 
 use crate::helpers::setup_engine;
@@ -285,9 +285,11 @@ async fn test_a_put_after_a_hold_expired_at_the_row_delete_is_kept() {
     .await;
 }
 
-/// A PutItem sent right after a large delete, run with the host clock 50 ms
-/// ahead, is stored with both index rows. A delete whose batches were stamped
-/// with a clock ahead of the put's ballot (that host clock, or a
+/// A PutItem sent right after a large delete, run with the host clock 5 s
+/// ahead, is stored with both index rows. On a table without TTL the put's
+/// ballot is later than the hold's write time; on a TTL table the put's cells
+/// carry its host clock, which here agrees with the nodes'. A delete whose
+/// batches were stamped with a clock ahead (that host clock, or a
 /// coordinator's) would hide the put's item.
 async fn a_put_right_after_a_delete_stamped_ahead(name: &str, ttl: bool) {
     let shape = indexed(ttl);
@@ -296,7 +298,7 @@ async fn a_put_right_after_a_delete_stamped_ahead(name: &str, ttl: bool) {
     let first = item(ttl, "1");
     let second = item(ttl, "2");
     put(&engine, &key_info, shape, &first).await;
-    with_host_clock_behind(-50_000, delete(&engine, &key_info, shape, &first)).await;
+    with_host_clock_behind(-5_000_000, delete(&engine, &key_info, shape, &first)).await;
     put(&engine, &key_info, shape, &second).await;
     assert_eq!(
         state(&engine, &key_info).await,
@@ -325,6 +327,76 @@ async fn test_a_put_right_after_a_claimed_delete_stamped_ahead_is_kept() {
     within_deadline(
         "test_a_put_right_after_a_claimed_delete_stamped_ahead_is_kept",
         a_put_right_after_a_delete_stamped_ahead("LargeClaimedDeleteAhead", true),
+    )
+    .await;
+}
+
+/// A delete whose 2-second hold expired before it read the hold's write
+/// time, while a transaction's PREPARE took the row in the meantime. The
+/// delete writes nothing: it does not stamp its steps at the PREPARE's write
+/// time, and the item, its index rows and the PREPARE stay.
+async fn a_delete_whose_hold_passed_to_another_owner() {
+    use crate::large_item_delete_claim::{TXN, lwt, prepare, rollback, row_of};
+    use cdrs_tokio::types::IntoRustByName as _;
+    let shape = indexed(false);
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, "LargeHoldPassed", shape).await;
+    set_hold_seconds(&keyspace(&key_info), 2);
+    let item = item(false, "1");
+    put(&engine, &key_info, shape, &item).await;
+    let pause = pause_delete_after_hold(&keyspace(&key_info));
+    let deleted = engine.delete_item(
+        &key_info,
+        &key_of(&item),
+        false,
+        None,
+        &ExpressionMaps::default(),
+        stream_capture(shape).as_ref(),
+    );
+    let others = async {
+        reached(&pause).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let prepared = lwt(&engine, prepare(&key_info)).await;
+        pause.release();
+        prepared
+    };
+    let (deleted, prepared) = tokio::join!(deleted, others);
+    assert!(prepared, "the PREPARE takes the row once the hold expired");
+    assert!(
+        deleted.is_err(),
+        "the delete meets the PREPARE: {deleted:?}"
+    );
+    let rows = engine
+        .session_arc()
+        .query(format!("SELECT prepared_txn_id FROM {}", row_of(&key_info)))
+        .await
+        .unwrap()
+        .response_body()
+        .unwrap()
+        .into_rows()
+        .unwrap();
+    let owner: Option<uuid::Uuid> = rows[0].get_by_name("prepared_txn_id").ok().flatten();
+    assert_eq!(
+        owner.map(|owner| owner.to_string()),
+        Some(TXN.to_owned()),
+        "the PREPARE still owns the row"
+    );
+    assert!(lwt(&engine, rollback(&key_info)).await, "the rollback");
+    assert_eq!(
+        state(&engine, &key_info).await,
+        (Some(item), 1, 1),
+        "the item, its gsi1 rows and its lsi1 rows"
+    );
+}
+
+#[tokio::test]
+async fn test_a_delete_whose_hold_passed_to_another_owner_writes_nothing() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_a_delete_whose_hold_passed_to_another_owner_writes_nothing",
+        a_delete_whose_hold_passed_to_another_owner(),
     )
     .await;
 }

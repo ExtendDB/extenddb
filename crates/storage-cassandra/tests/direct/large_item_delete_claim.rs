@@ -44,7 +44,7 @@ fn indexed(queued: bool) -> Shape {
 }
 
 /// The CQL `WHERE` clause of the table's one item.
-fn row_of(key_info: &TableKeyInfo) -> String {
+pub(crate) fn row_of(key_info: &TableKeyInfo) -> String {
     let table = format!(
         "{}.items_{}",
         keyspace(key_info),
@@ -58,7 +58,7 @@ fn row_of(key_info: &TableKeyInfo) -> String {
 }
 
 /// Run `cql`, a lightweight transaction, and answer whether it applied.
-async fn lwt(engine: &CassandraEngine, cql: String) -> bool {
+pub(crate) async fn lwt(engine: &CassandraEngine, cql: String) -> bool {
     let rows = engine
         .session_arc()
         .query(cql)
@@ -71,10 +71,10 @@ async fn lwt(engine: &CassandraEngine, cql: String) -> bool {
     rows[0].get_r_by_name("[applied]").unwrap()
 }
 
-const TXN: &str = "5c1d0000-0000-4000-8000-000000000001";
+pub(crate) const TXN: &str = "5c1d0000-0000-4000-8000-000000000001";
 
 /// The statement a transaction's PREPARE sends for an existing item.
-fn prepare(key_info: &TableKeyInfo) -> String {
+pub(crate) fn prepare(key_info: &TableKeyInfo) -> String {
     let (table, key) = row_of(key_info)
         .split_once(" WHERE ")
         .map_or_else(|| unreachable!(), |(t, k)| (t.to_owned(), k.to_owned()));
@@ -85,7 +85,7 @@ fn prepare(key_info: &TableKeyInfo) -> String {
 }
 
 /// The statement a transaction's rollback sends to release that PREPARE.
-fn rollback(key_info: &TableKeyInfo) -> String {
+pub(crate) fn rollback(key_info: &TableKeyInfo) -> String {
     let (table, key) = row_of(key_info)
         .split_once(" WHERE ")
         .map_or_else(|| unreachable!(), |(t, k)| (t.to_owned(), k.to_owned()));

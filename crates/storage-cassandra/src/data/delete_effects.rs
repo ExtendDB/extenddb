@@ -162,6 +162,7 @@ impl CassandraEngine {
             return Ok(None);
         }
         let held = async {
+            super::write_batches::fault::after_hold(keyspace).await;
             let stamp = self.held_at(row, hold).await?;
             let (units, enqueued) = self.effects_of(&effects, true).await?;
             self.run_held_delete(row, units, record, stamp).await?;
@@ -217,14 +218,13 @@ impl CassandraEngine {
         crate::cassandra_util::lwt_applied(&result)
     }
 
-    /// The base row's delete and the effects of a claimed delete of `row`, at
-    /// the mutation timestamp pinned after the claim. Returns the number of
-    /// GSI queue rows written.
+    /// The base row's delete and the effects of a claimed delete of `row`.
+    /// Returns the number of GSI queue rows written.
     ///
-    /// Within [`BATCH_BUDGET_BYTES`] this is one batch, the base row's delete
-    /// first, as before. Past it the claim is the delete's hold, and the
-    /// delete runs [`Self::run_held_delete`] with every batch at the pinned
-    /// timestamp.
+    /// Within [`BATCH_BUDGET_BYTES`] this is one batch at `timestamp`, the
+    /// mutation timestamp pinned after the claim, the base row's delete first,
+    /// as before. Past it the claim is the delete's hold, and the delete runs
+    /// [`Self::run_held_delete`] at the claim's write time (`held_at`).
     pub(super) async fn run_claimed_delete(
         &self,
         row: &ClaimedRow<'_>,

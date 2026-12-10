@@ -7,7 +7,7 @@
 //! On a table without TTL the item's cells carry the write time of the
 //! lightweight transaction that stored them, from a node's clock; on a TTL
 //! table, the claimed write's clock. A test hook makes every host clock read
-//! on the delete's task 50 ms behind, and the delete runs right after the
+//! on the delete's task 5 s behind, and the delete runs right after the
 //! item's write, so a delete stamped with that clock would sit below the
 //! item's cells.
 
@@ -24,6 +24,11 @@ use crate::large_item_fence_race::{key_of, keyspace, set_version, within_deadlin
 use crate::large_item_support::{
     Shape, assert_deleted, create, future_expiry, sized_item, stream_capture,
 };
+
+/// How far behind the host clock runs in these tests, in microseconds. A
+/// delete stamped from that clock sits below the item's cells even when its
+/// steps start seconds after the item's write.
+const CLOCK_BEHIND: i64 = 5_000_000;
 
 /// A table with a synchronous GSI on `g`, an LSI that projects every
 /// attribute, a stream, and TTL when `ttl`.
@@ -51,7 +56,7 @@ async fn put(engine: &CassandraEngine, key_info: &TableKeyInfo, shape: Shape, it
         .unwrap();
 }
 
-/// Put a 100,000-byte item and delete it at once with the host clock 50 ms
+/// Put a 100,000-byte item and delete it at once with the host clock 5 s
 /// behind: the item is gone from the table and both indexes, with one REMOVE
 /// record, and a later write of the key lands.
 async fn a_delete_behind_the_nodes_clock(name: &str, ttl: bool) {
@@ -68,7 +73,7 @@ async fn a_delete_behind_the_nodes_clock(name: &str, ttl: bool) {
     );
     put(&engine, &key_info, shape, &item).await;
     let deleted = with_host_clock_behind(
-        50_000,
+        CLOCK_BEHIND,
         engine.delete_item(
             &key_info,
             &key_of(&item),
@@ -154,7 +159,7 @@ async fn test_a_large_delete_of_a_null_version_removes_its_index_rows() {
     .await;
 }
 
-/// A large delete with the host clock 50 ms behind, stopped before the row's
+/// A large delete with the host clock 5 s behind, stopped before the row's
 /// delete: the item is gone from the table and both indexes with its REMOVE
 /// record, the delete released its hold, and a later write of the key lands.
 async fn a_delete_stopped_before_its_row_delete(name: &str, ttl: bool) {
@@ -174,7 +179,7 @@ async fn a_delete_stopped_before_its_row_delete(name: &str, ttl: bool) {
     // 2 deletes the row.
     stop_split_write_before(&keyspace(&key_info), 2);
     let stopped = with_host_clock_behind(
-        50_000,
+        CLOCK_BEHIND,
         engine.delete_item(
             &key_info,
             &key_of(&item),

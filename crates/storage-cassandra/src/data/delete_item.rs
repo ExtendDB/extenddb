@@ -458,9 +458,11 @@ impl CassandraEngine {
                     sk: Some((&sk, sk_col)),
                 };
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch stays at the pinned mutation
-                // timestamp for the same reason as the claimed write path; the
-                // queue entries carry the version-domain stamp for the worker.
+                // took the fence above). Within the budget the batch stays at
+                // the pinned mutation timestamp for the same reason as the
+                // claimed write path; past it the batches carry the claim's
+                // write time (`held_at`). The queue entries carry the
+                // version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -695,9 +697,11 @@ impl CassandraEngine {
                     sk: None,
                 };
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch stays at the pinned mutation
-                // timestamp for the same reason as the claimed write path; the
-                // queue entries carry the version-domain stamp for the worker.
+                // took the fence above). Within the budget the batch stays at
+                // the pinned mutation timestamp for the same reason as the
+                // claimed write path; past it the batches carry the claim's
+                // write time (`held_at`). The queue entries carry the
+                // version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,

@@ -38,6 +38,7 @@ enum Armed {
     Stop(usize),
     Pause(usize, Arc<SplitPause>),
     BeforeFence(Arc<SplitPause>),
+    AfterHold(Arc<SplitPause>),
 }
 
 #[cfg(feature = "test-hooks")]
@@ -85,12 +86,14 @@ tokio::task_local! {
     static CLOCK_BEHIND: i64;
 }
 
-/// Run `operation` with every host clock read on its task (`version::now_micros`)
-/// `micros` behind, or ahead when `micros` is negative, as on a host whose
-/// clock trails or leads the Cassandra nodes'. A delete reads that clock for
-/// its index tombstones' stamp on a null or counter version and for a claimed
-/// delete's mutation timestamp; any other clock read put on the delete path
-/// goes through the same function.
+/// Run `operation` with the host clock that `version::now_micros` reads on its
+/// task `micros` behind, or ahead when `micros` is negative, as on a host
+/// whose clock trails or leads the Cassandra nodes'. On a delete that clock
+/// gives the index tombstones' stamp on a null or counter version, a claimed
+/// delete's mutation timestamp, the delete's start time (which a stale
+/// absence is compared with) and the partition delete timestamp. The owner
+/// timestamps a hold or a claim records (`prepared_txn_timestamp`) read the
+/// clock directly and are not skewed.
 #[cfg(feature = "test-hooks")]
 pub async fn with_host_clock_behind<F: std::future::Future>(
     micros: i64,
@@ -155,6 +158,16 @@ pub(crate) fn hold_seconds(keyspace: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+/// Make the next delete in `keyspace` past the batch budget on a table without
+/// TTL wait right after it takes its hold, before it reads the hold's write
+/// time, until the returned pause is released. The pause fires once.
+#[cfg(feature = "test-hooks")]
+pub fn pause_delete_after_hold(keyspace: &str) -> Arc<SplitPause> {
+    let pause = Arc::new(SplitPause::default());
+    arm(keyspace, Armed::AfterHold(Arc::clone(&pause)));
+    pause
+}
+
 /// Remove whatever is armed for `keyspace`, for a test whose write did not
 /// reach the batch it armed.
 #[cfg(feature = "test-hooks")]
@@ -177,7 +190,7 @@ pub(crate) async fn stops_at(keyspace: &str, index: usize) -> bool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let hit = match armed.get(keyspace) {
                 Some(Armed::Stop(at)) | Some(Armed::Pause(at, _)) => *at == index,
-                Some(Armed::BeforeFence(_)) | None => false,
+                Some(Armed::BeforeFence(_) | Armed::AfterHold(_)) | None => false,
             };
             if hit { armed.remove(keyspace) } else { None }
         };
@@ -187,7 +200,7 @@ pub(crate) async fn stops_at(keyspace: &str, index: usize) -> bool {
                 pause.reached.notify_one();
                 pause.released.notified().await;
             }
-            Some(Armed::BeforeFence(_)) | None => {}
+            Some(Armed::BeforeFence(_) | Armed::AfterHold(_)) | None => {}
         }
     }
     let _ = (keyspace, index);
@@ -210,6 +223,30 @@ pub(crate) async fn before_fence(keyspace: &str) {
             }
         };
         if let Some(Armed::BeforeFence(pause)) = fired {
+            pause.reached.notify_one();
+            pause.released.notified().await;
+        }
+    }
+    let _ = keyspace;
+}
+
+/// Hold a delete in `keyspace` between taking its hold and reading the hold's
+/// write time while a pause armed by `pause_delete_after_hold` is unreleased,
+/// disarming it.
+pub(crate) async fn after_hold(keyspace: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let fired = {
+            let mut armed = ARMED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(armed.get(keyspace), Some(Armed::AfterHold(_))) {
+                armed.remove(keyspace)
+            } else {
+                None
+            }
+        };
+        if let Some(Armed::AfterHold(pause)) = fired {
             pause.reached.notify_one();
             pause.released.notified().await;
         }
