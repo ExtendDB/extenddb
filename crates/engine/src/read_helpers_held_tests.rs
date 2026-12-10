@@ -135,3 +135,41 @@ fn a_read_of_only_held_keys_ends_without_a_key() {
     assert_eq!(page.post.scanned_count, 0);
     assert_eq!(page.post.last_evaluated_key, None);
 }
+
+/// Under Limit 1, a run of 99 held keys before the first item takes a few
+/// fetches, not one per held key: each fetch also asks for the held rows
+/// passed before it.
+#[test]
+fn a_run_of_held_keys_under_a_limit_takes_few_fetches() {
+    let mut run: Vec<ReadRow> = (0..99)
+        .map(|i| ReadRow::Held(key(&format!("h{i:03}"))))
+        .collect();
+    run.push(ReadRow::Item(item("z")));
+    let schema = schema();
+    let maps = ExpressionMaps::default();
+    let post = PostRead {
+        filter: None,
+        projection: None,
+        maps: &maps,
+        lek_key_schema: &schema,
+        select: None,
+        index_proj: None,
+        base_key_schema: &schema,
+    };
+    let fetches = std::cell::Cell::new(0);
+    let page = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(read_page(Some(1), None, &post, |cursor, count| {
+            fetches.set(fetches.get() + 1);
+            fetch(run.clone(), cursor, count)
+        }))
+        .unwrap();
+    assert_eq!(page.post.count, 1);
+    assert_eq!(page.post.scanned_count, 1);
+    assert!(
+        fetches.get() <= 10,
+        "99 held keys under Limit 1 took {} fetches",
+        fetches.get()
+    );
+}

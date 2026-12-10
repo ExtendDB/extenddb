@@ -259,10 +259,18 @@ where
 {
     let mut acc = PostReadAccumulator::new(post);
     let mut cursor: Option<Item> = exclusive_start_key.cloned();
+    // Held rows this page passed over. They take no unit of the Limit, so
+    // each fetch under a Limit also asks for as many rows as were held
+    // before it: a run of held keys then costs a number of fetches that
+    // grows with its logarithm, not with its length.
+    let mut held_seen: i64 = 0;
 
     loop {
         let want = match limit {
-            Some(l) => acc.next_chunk().min(l - acc.scanned_count).max(1),
+            Some(l) => acc
+                .next_chunk()
+                .min(l - acc.scanned_count + held_seen)
+                .max(1),
             None => acc.next_chunk(),
         };
         let (rows, storage_lek) = fetch(cursor.as_ref(), want)
@@ -280,7 +288,7 @@ where
                     Pushed::Evaluated => {}
                     Pushed::PageFull => return Ok(acc.finish(true)),
                 },
-                ReadRow::Held(_) => {}
+                ReadRow::Held(_) => held_seen += 1,
             }
         }
 
