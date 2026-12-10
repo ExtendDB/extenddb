@@ -38,6 +38,9 @@ use crate::authz_cache::tests::fast_authz_cfg;
 use crate::authz_resource::AuthzTarget;
 use crate::rate_limit::tests::peer;
 
+// Each test calls a handler from its own peer address. The login limit counts
+// attempts in flight per address and principal across the whole test process,
+// so tests that share an address can be answered 429 when they run together.
 pub(crate) const ACCOUNT: &str = "123456789012";
 pub(crate) const ADMIN: &str = "root";
 const PASSWORD: &str = "correct horse";
@@ -318,7 +321,7 @@ async fn management_create_user_gives_the_first_request_its_own_userid() {
     let response = iam_user::create_user(
         State(f.management_state().await),
         Fixture::admin_headers(),
-        ConnectInfo(peer("127.0.0.1")),
+        ConnectInfo(peer("203.0.113.11")),
         Path(ACCOUNT.to_owned()),
         axum::Json(serde_json::from_value(json!({"user_name": "dave"})).expect("request")),
     )
@@ -344,7 +347,7 @@ async fn management_create_role_gives_the_role_its_own_creation_time() {
     let response = iam_role::create_role(
         State(f.management_state().await),
         Fixture::admin_headers(),
-        ConnectInfo(peer("127.0.0.1")),
+        ConnectInfo(peer("203.0.113.12")),
         Path(ACCOUNT.to_owned()),
         axum::Json(
             serde_json::from_value(json!({"role_name": "app", "trust_policy": trust_policy()}))
@@ -401,7 +404,7 @@ async fn management_create_user_that_failed_after_commit_gives_the_next_request_
     let response = iam_user::create_user(
         State(state),
         Fixture::admin_headers(),
-        ConnectInfo(peer("127.0.0.1")),
+        ConnectInfo(peer("203.0.113.13")),
         Path(ACCOUNT.to_owned()),
         user_body("frank"),
     )
@@ -429,7 +432,7 @@ async fn management_create_role_that_failed_after_commit_gives_the_next_session_
     let response = iam_role::create_role(
         State(state),
         Fixture::admin_headers(),
-        ConnectInfo(peer("127.0.0.1")),
+        ConnectInfo(peer("203.0.113.14")),
         Path(ACCOUNT.to_owned()),
         role_body("app"),
     )
@@ -457,7 +460,7 @@ async fn management_create_user_drops_the_cached_time_after_the_store_call() {
     let response = iam_user::create_user(
         State(state),
         Fixture::admin_headers(),
-        ConnectInfo(peer("127.0.0.1")),
+        ConnectInfo(peer("203.0.113.15")),
         Path(ACCOUNT.to_owned()),
         user_body("gina"),
     )
@@ -484,7 +487,7 @@ async fn management_create_role_drops_the_cached_time_after_the_store_call() {
     let response = iam_role::create_role(
         State(state),
         Fixture::admin_headers(),
-        ConnectInfo(peer("127.0.0.1")),
+        ConnectInfo(peer("203.0.113.16")),
         Path(ACCOUNT.to_owned()),
         role_body("app"),
     )
