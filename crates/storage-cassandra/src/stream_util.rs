@@ -141,7 +141,9 @@ pub fn new_shared_hlc(instance_id: &str) -> SharedHlc {
 /// A sequence number taken for a stream record of one shard that is not
 /// stored yet. Until it is dropped, [`read_limit`] keeps `get_stream_records`
 /// below it on that shard. A write keeps it until the batch that stores the
-/// record returns, in the task of [`run_record_batches`].
+/// record returns: a transaction in the task of [`run_record_batches`], a
+/// single-item write or delete in the task of `data::write_batches`, which
+/// may split its statements over several batches.
 #[must_use]
 pub struct UnstoredSequence {
     hlc: SharedHlc,
