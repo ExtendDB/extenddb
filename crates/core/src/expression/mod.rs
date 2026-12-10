@@ -56,3 +56,14 @@ pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
     ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
 };
+
+/// The refusal of a first operand that is repeated among the other operands
+/// of an operator or function, naming the operator (or function) and the
+/// printed first operand. The one text for the search filters, the
+/// `contains` condition function and the PartiQL parser.
+pub(crate) fn distinct_first_operand_text(operator: &str, first_operand: &str) -> String {
+    format!(
+        "The first operand must be distinct from the remaining operands for this \
+         operator or function; operator: {operator}, first operand: {first_operand}"
+    )
+}

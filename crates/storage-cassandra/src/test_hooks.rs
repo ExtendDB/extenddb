@@ -20,6 +20,9 @@
 //!   delete (the legacy `delete` and `start_backup_delete`), so a test can
 //!   register a restore in that gap and see the claim's own
 //!   `active_restores = null` condition refuse the delete;
+//! * a pause in a GSI backfill between the index writes of a full page and
+//!   the read of the token that starts the next page, so a test can delete
+//!   the page's last partition in that gap;
 //! * a pause in the reconciler's scan of abandoned in-catalog creates,
 //!   between the read of a CREATING row and the fence that moves it to
 //!   DELETING, so a test can heartbeat the row in that gap and see the
@@ -81,7 +84,11 @@
 //!   serial re-read after it;
 //! * a pause in `set_backup_deleted` between its read of the row and its
 //!   lightweight transaction, so a test can move the row in that gap and see
-//!   the transaction's store condition send it under the root it names.
+//!   the transaction's store condition send it under the root it names;
+//! * a pause in the PREPARE of a transaction on tables of one account,
+//!   between its read of the item and the marker it plants, so a test can
+//!   land a single-item write in that gap and see the marker's own
+//!   `version = ?` condition refuse the stale marker;
 //! * a lost version check on the write of `update_item_impl`, a lost TTL claim
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
@@ -158,7 +165,9 @@ mod armed {
     pub(super) struct Hooks {
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
+        pub(super) before_prepare_marker: HashMap<String, Arc<Pause>>,
         pub(super) before_delete_claim: HashMap<String, Arc<Pause>>,
+        pub(super) before_backfill_token: HashMap<String, Arc<Pause>>,
         pub(super) before_abandoned_fence: HashMap<String, Arc<Pause>>,
         pub(super) lose_maintenance_insert_answer: bool,
         pub(super) before_maintenance_takeover: Option<Arc<Pause>>,
@@ -244,6 +253,20 @@ pub fn fail_heartbeats(account_id: &str, count: usize) {
 #[cfg(feature = "test-hooks")]
 pub fn pending_heartbeat_errors(account_id: &str) -> usize {
     armed::with_hooks(|hooks| hooks.heartbeat_errors.get(account_id).copied().unwrap_or(0))
+}
+
+/// Arm a pause in the next PREPARE marker of a transaction on tables of
+/// `account_id`, between the read of the item and the marker's lightweight
+/// transaction. The pause is taken once and then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_prepare_marker(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_prepare_marker
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
 }
 
 /// Arm a pause in the next delete of `backup_arn`, between its in-use read
@@ -956,6 +979,30 @@ pub(crate) async fn gsi_worker_before_wait(keyspace_prefix: &str, worker_id: u64
     let _ = (keyspace_prefix, worker_id);
 }
 
+/// Arm a pause in the next GSI backfill of the table `table_id`, after the
+/// index writes of a full page and before the read of the token that starts
+/// the next page. Taken once, then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_before_backfill_token(table_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .before_backfill_token
+            .insert(table_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause before the token read of a GSI
+/// backfill of the table `table_id`.
+pub(crate) async fn before_backfill_token(table_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_backfill_token.remove(table_id)) {
+        pause.hold().await;
+    }
+    let _ = table_id;
+}
+
 /// The period the jobs of `account_id` heartbeat at.
 pub(crate) fn heartbeat_interval(account_id: &str) -> Duration {
     #[cfg(feature = "test-hooks")]
@@ -1036,6 +1083,15 @@ pub(crate) fn heartbeat_error(account_id: &str) -> Option<StorageError> {
     }
     let _ = account_id;
     None
+}
+
+/// Hold here if a test armed a pause for the PREPARE markers of `account_id`.
+pub(crate) async fn before_prepare_marker(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.before_prepare_marker.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
 }
 
 /// Hold here if a test armed a pause for the delete of `backup_arn`.
