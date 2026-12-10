@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The checks `handle_query` makes on a request before it reads the table,
-//! and the refusal authorization makes with them for a key condition with two
-//! conditions on one key attribute.
+//! which the server also makes for a `Query` the policy denies.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +18,9 @@ use extenddb_core::types::QueryInput;
 
 use crate::expression_helpers::build_expression_maps;
 use crate::legacy_filter::{desugar_filter, validate_key_conditions};
+
+/// The service's text for a Query with neither key condition parameter.
+pub(super) const NO_KEY_CONDITION: &str = "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request.";
 
 /// A `Query` request read from its body, with its expressions parsed.
 pub(super) struct CheckedRequest {
@@ -38,10 +40,18 @@ pub(super) struct CheckedRequest {
 /// Read a `Query` body and refuse its faults that come before the table is
 /// read, in the order the service reports them.
 pub(super) fn check_request(
-    mut body: Value,
+    body: Value,
     limits: &LimitsConfig,
 ) -> Result<CheckedRequest, DynamoDbError> {
     crate::query_key_values::validate_query_request_body(&body)?;
+    check_request_after_body_checks(body, limits)
+}
+
+/// [`check_request`] after its `validate_query_request_body` step.
+fn check_request_after_body_checks(
+    mut body: Value,
+    limits: &LimitsConfig,
+) -> Result<CheckedRequest, DynamoDbError> {
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for
@@ -226,7 +236,32 @@ pub(super) fn check_request(
             &kc_values,
         )?;
     }
+    // A Query with no key condition, then an invalid Select, then a Select
+    // that does not fit the projection or the index, answer after the unused
+    // names and values and before the table is read (measured 2026-12-10, on
+    // a table, a missing table and a table ARN in another account: an unused
+    // name or value, a projection fault and a filter fault are reported ahead
+    // of each, and a missing key condition ahead of an invalid Select, a
+    // SPECIFIC_ATTRIBUTES Select without a projection and a missing index).
+    if input.key_condition_expression.is_none() && input.key_conditions.is_none() {
+        return Err(DynamoDbError::ValidationException(
+            NO_KEY_CONDITION.to_owned(),
+        ));
+    }
     select_check?;
+    extenddb_core::validation::validate_select_projection(
+        input.select,
+        input
+            .projection_expression
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        input
+            .attributes_to_get
+            .as_ref()
+            .is_some_and(|a| !a.is_empty()),
+        input.index_name.is_some(),
+        extenddb_core::validation::IS_QUERY,
+    )?;
     Ok(CheckedRequest {
         input,
         maps,
@@ -268,6 +303,38 @@ fn key_condition_refs(
     (names, values)
 }
 
+/// A `Query` request whose checks that read no table passed, as
+/// [`check_query_request`] returns it. The server checks a `Query` this way
+/// before the IAM decision and hands the result to
+/// [`super::handle_checked_query`], so the checks run once per request and
+/// in the same place for every principal.
+pub struct CheckedQuery(pub(super) CheckedRequest);
+
+/// Check a `Query` body as far as the checks read no table: [`check_request`].
+///
+/// The service makes these checks before the policy decision. #1191 records
+/// that a principal with no Allow and principals fenced by
+/// `dynamodb:LeadingKeys` get the owner's fault for an undefined key
+/// condition value, an undefined filter name, a `Limit` of 0 and a name of
+/// another JSON type, and #484 the same for two conditions on one key
+/// attribute (us-east-1, 2026-11-19). The other checks follow the same rule:
+/// each reads only the body, and each was measured on 2026-12-10 with the
+/// owner's session against a table ARN in another account, which the service
+/// refuses with `AccessDeniedException` for a body without a fault and
+/// answers with the fault otherwise. A key condition whose shape is a fault
+/// needs the key schema, so `handle_query` reports it after the table checks:
+/// for that ARN the service answers `pk > :v` with `AccessDeniedException`.
+///
+/// # Errors
+///
+/// The error [`check_request`] returns for the body.
+pub fn check_query_request(
+    body: Value,
+    limits: &LimitsConfig,
+) -> Result<CheckedQuery, DynamoDbError> {
+    check_request(body, limits).map(CheckedQuery)
+}
+
 /// Refuse a `Query` body whose `KeyConditionExpression` has two conditions on
 /// one attribute, or whose `Select` is invalid, with the first fault
 /// [`check_request`] finds in it. `names` is the body's
@@ -285,6 +352,19 @@ pub fn refuse_duplicate_key_condition(
     names: &HashMap<String, String>,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
+    if duplicate_or_invalid_select(body, names, limits) {
+        check_request(body.clone(), limits)?;
+    }
+    Ok(())
+}
+
+/// Whether `body` has two conditions on one key attribute or an invalid
+/// `Select`, the bodies [`refuse_duplicate_key_condition`] checks.
+fn duplicate_or_invalid_select(
+    body: &Value,
+    names: &HashMap<String, String>,
+    limits: &LimitsConfig,
+) -> bool {
     let duplicate = body
         .get("KeyConditionExpression")
         .and_then(Value::as_str)
@@ -296,15 +376,38 @@ pub fn refuse_duplicate_key_condition(
             )
             .is_ok_and(|tokens| has_duplicate_key_condition(&tokens, names))
         });
-    if duplicate || crate::query_key_values::validate_query_select(body).is_err() {
-        check_request(body.clone(), limits)?;
+    duplicate || crate::query_key_values::validate_query_select(body).is_err()
+}
+
+/// [`check_query_request`], with each fault marked `true` when
+/// `validate_query_request_body` or [`refuse_duplicate_key_condition`] gives
+/// it too: the checks the server made before the IAM decision before
+/// [`check_query_request`] ran there. `names` is the body's
+/// `ExpressionAttributeNames` without the `#`. The mark reads the key
+/// condition and `Select`, and the checks then read them again, as
+/// [`refuse_duplicate_key_condition`] and the handler did; each check that
+/// can refuse the request runs once.
+///
+/// # Errors
+///
+/// The error [`check_query_request`] returns, and its mark.
+pub fn check_query_request_marked(
+    body: Value,
+    names: &HashMap<String, String>,
+    limits: &LimitsConfig,
+) -> Result<CheckedQuery, (DynamoDbError, bool)> {
+    if let Err(fault) = crate::query_key_values::validate_query_request_body(&body) {
+        return Err((fault, true));
     }
-    Ok(())
+    let earlier = duplicate_or_invalid_select(&body, names, limits);
+    check_request_after_body_checks(body, limits)
+        .map(CheckedQuery)
+        .map_err(|fault| (fault, earlier))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, refuse_duplicate_key_condition};
+    use super::check_query_request;
     use extenddb_core::error::DynamoDbError;
     use extenddb_core::limits::LimitsConfig;
     use serde_json::{Value, json};
@@ -320,7 +423,7 @@ mod tests {
         if let (Some(body), Value::Object(extra)) = (body.as_object_mut(), extra) {
             body.extend(extra);
         }
-        refuse_duplicate_key_condition(&body, &HashMap::new(), &LimitsConfig::default())
+        check_query_request(body, &LimitsConfig::default()).map(|_| ())
     }
 
     /// The service gave each answer below to the table's owner and to every
@@ -361,11 +464,26 @@ mod tests {
     }
 
     /// The service authorizes these first: a principal fenced away from
-    /// `alice` gets AccessDeniedException for both (us-east-1, 2026-11-19).
+    /// `alice` gets AccessDeniedException for both (us-east-1, 2026-11-19),
+    /// and so does the table owner for `pk > :own` on a table ARN in another
+    /// account (2026-12-10). The shape of a key condition needs the key
+    /// schema, so the check leaves it to `handle_query`.
     #[test]
     fn a_key_condition_without_a_duplicate_goes_on_to_authorization() {
-        for kce in ["pk = :own AND sk = :b", "pk > :own"] {
-            assert!(refuse(kce, json!({})).is_ok(), "{kce}");
+        for (kce, values) in [
+            (
+                "pk = :own AND sk = :b",
+                json!({":own": {"S": "alice"}, ":b": {"S": "x"}}),
+            ),
+            ("pk > :own", json!({":own": {"S": "alice"}})),
+        ] {
+            let body = json!({
+                "TableName": "t",
+                "KeyConditionExpression": kce,
+                "ExpressionAttributeValues": values,
+            });
+            let got = check_query_request(body, &LimitsConfig::default()).map(|_| ());
+            assert!(got.is_ok(), "{kce}: {got:?}");
         }
     }
 
@@ -406,6 +524,72 @@ mod tests {
             assert!(
                 matches!(&got, Err(DynamoDbError::ValidationException(msg)) if msg == want),
                 "{label}: {got:?}"
+            );
+        }
+    }
+
+    /// A missing key condition and the Select rules read no table. Measured
+    /// 2026-12-10 on a table, a missing table and a table ARN in another
+    /// account, each twice per run in two runs.
+    #[test]
+    fn the_key_condition_presence_and_select_rules_read_no_table() {
+        let no_kc = "Either the KeyConditions or KeyConditionExpression parameter must be \
+                     specified in the request.";
+        let specific = "1 validation error detected: Must specify the AttributesToGet or \
+                        ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES";
+        let count = "1 validation error detected: Cannot specify the ProjectionExpression when \
+                     choosing to get only the Count";
+        let projected = "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only \
+                         when Querying using an IndexName";
+        let unused =
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}";
+        let own = json!({":own": {"S": "alice"}});
+        let own_u = json!({":own": {"S": "alice"}, ":u": {"S": "x"}});
+        let rows = [
+            (json!({}), no_kc),
+            (json!({"Select": "BOGUS"}), no_kc),
+            (json!({"Select": "SPECIFIC_ATTRIBUTES"}), no_kc),
+            (json!({"IndexName": "nosuch"}), no_kc),
+            (
+                json!({"FilterExpression": "a = :v",
+                       "ExpressionAttributeValues": {":v": {"S": "x"}, ":u": {"S": "y"}}}),
+                unused,
+            ),
+            (
+                json!({"KeyConditionExpression": "pk = :own", "ExpressionAttributeValues": own,
+                       "Select": "SPECIFIC_ATTRIBUTES"}),
+                specific,
+            ),
+            (
+                json!({"KeyConditionExpression": "pk > :own", "ExpressionAttributeValues": own,
+                       "Select": "SPECIFIC_ATTRIBUTES"}),
+                specific,
+            ),
+            (
+                json!({"KeyConditionExpression": "pk = :own", "ExpressionAttributeValues": own_u,
+                       "Select": "SPECIFIC_ATTRIBUTES"}),
+                unused,
+            ),
+            (
+                json!({"KeyConditionExpression": "pk = :own", "ExpressionAttributeValues": own,
+                       "Select": "COUNT", "ProjectionExpression": "a"}),
+                count,
+            ),
+            (
+                json!({"KeyConditionExpression": "pk > :own", "ExpressionAttributeValues": own,
+                       "Select": "ALL_PROJECTED_ATTRIBUTES"}),
+                projected,
+            ),
+        ];
+        for (extra, want) in rows {
+            let mut body = json!({"TableName": "t"});
+            if let (Some(body), Value::Object(extra)) = (body.as_object_mut(), extra.clone()) {
+                body.extend(extra);
+            }
+            let got = check_query_request(body, &LimitsConfig::default()).map(|_| ());
+            assert!(
+                matches!(&got, Err(DynamoDbError::ValidationException(msg)) if msg == want),
+                "{extra}: {got:?}"
             );
         }
     }

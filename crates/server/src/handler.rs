@@ -232,6 +232,7 @@ pub(crate) async fn handle_request(
     let authz_start = std::time::Instant::now();
     let authorized_key_info;
     let item_authorizer;
+    let mut prechecked = crate::request_prechecks::Precheck::default();
     {
         if state.catalog_store.is_none() {
             tracing::error!("Authorization required but catalog_store is not configured");
@@ -258,10 +259,27 @@ pub(crate) async fn handle_request(
             &account_id,
             Some(source_ip.as_str()),
             user_agent.as_deref(),
+            &mut prechecked,
         )
         .await
         {
             Ok(ki) => authorized_key_info = ki,
+            // A Query or GetItem the checks refused is recorded as an engine
+            // error is, as SearchVectors records its checks (see
+            // `request_prechecks`).
+            Err(e) if prechecked.refused => {
+                let response = error_response(&e, &request_id);
+                crate::request_prechecks::record_refusal(
+                    &state.metrics,
+                    &e,
+                    &account_id,
+                    &operation,
+                    auth_us,
+                    authz_start,
+                    handler_start,
+                );
+                return response;
+            }
             Err(e) => {
                 // A request refused here (a table name or ARN that breaks the
                 // rules, a batch outside its count limits, an IAM denial)
@@ -372,9 +390,12 @@ pub(crate) async fn handle_request(
 
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
-    let dispatch_result = match checked_search {
-        Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
-        None => extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await,
+    let dispatch_result = match (checked_search, prechecked.checked) {
+        (Some(checked), _) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
+        (None, Some(checked)) => crate::request_prechecks::dispatch(checked, &ctx).await,
+        (None, None) => {
+            extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await
+        }
     };
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;

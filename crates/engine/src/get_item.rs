@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::Projection;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::GetItemInput;
 use extenddb_core::types::GetItemOutput;
 use extenddb_core::types::item_size_bytes;
@@ -22,24 +23,48 @@ use crate::expression_helpers::build_expression_maps;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
-/// Handle a `GetItem` request.
+/// A `GetItem` request whose checks that read no table passed, as
+/// [`check_get_item_request`] returns it, with its compiled projection. The
+/// server checks a `GetItem` this way before the IAM decision and hands the
+/// result to [`handle_checked_get_item`], so the checks run once per request.
+pub struct CheckedGetItem {
+    input: GetItemInput,
+    projection: Option<Projection>,
+}
+
+/// Check a `GetItem` body as far as the checks read no table.
 ///
-/// Validates the input, reads the item by primary key, and returns it.
-/// A nonexistent item returns an empty response (HTTP 200), not an error.
+/// The service makes these checks before the policy decision. The comment on
+/// #1191 records that, under a Deny of `dynamodb:GetItem`, it answers a name
+/// key that is not `#` and a name with the `ValidationException` (us-east-1,
+/// 2026-11-21). The other checks follow the same rule: each reads only the
+/// body, and each was measured on 2026-12-10 with the owner's session against
+/// a table ARN in another account, which the service refuses with
+/// `AccessDeniedException` for a body without a fault and answers with the
+/// fault otherwise.
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
-pub async fn handle_get_item(
+/// The `SerializationException` or `ValidationException` of the first fault.
+pub fn check_get_item_request(
     body: Value,
-    ctx: &OperationContext,
-) -> Result<DispatchResult, DynamoDbError> {
+    limits: &LimitsConfig,
+) -> Result<CheckedGetItem, DynamoDbError> {
     let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let projection = checked_projection(&input, limits)?;
+    Ok(CheckedGetItem { input, projection })
+}
 
+/// The checks of a `GetItem` request that read no table, in the service's
+/// order, and the compiled projection.
+fn checked_projection(
+    input: &GetItemInput,
+    limits: &LimitsConfig,
+) -> Result<Option<Projection>, DynamoDbError> {
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks
     // (measured 2026-10-27).
-    extenddb_core::validation::number::operations::get_item(&input)?;
+    extenddb_core::validation::number::operations::get_item(input)?;
 
     // Validate the projection (and EAN usage) before the existence
     // check, so a missing table returns ValidationException, not
@@ -58,7 +83,7 @@ pub async fn handle_get_item(
         &[],
     )?;
 
-    // M4: Mutual exclusivity — real DynamoDB rejects both at once.
+    // M4: Mutual exclusivity: real DynamoDB rejects both at once.
     if input.projection_expression.is_some()
         && input
             .attributes_to_get
@@ -102,9 +127,9 @@ pub async fn handle_get_item(
 
     // Parse and validate the projection once, before existence and before the
     // item fetch, so validation runs whether or not the table or item exists.
-    let projection = match effective_projection {
+    Ok(match effective_projection {
         Some(ref proj_str) => {
-            let parsed = crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
+            let parsed = crate::expression_helpers::parse_projection_expr(proj_str, limits)?;
             // Compile once: resolves #names and rejects overlapping paths.
             // DynamoDB checks overlap before the unused-name check, so this
             // runs first. Overlap rejection is scoped to a user-supplied
@@ -123,7 +148,35 @@ pub async fn handle_get_item(
             Some(compiled)
         }
         None => None,
-    };
+    })
+}
+
+/// Handle a `GetItem` request.
+///
+/// Validates the input, reads the item by primary key, and returns it.
+/// A nonexistent item returns an empty response (HTTP 200), not an error.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
+pub async fn handle_get_item(
+    body: Value,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    handle_checked_get_item(check_get_item_request(body, &ctx.limits)?, ctx).await
+}
+
+/// Handle a `GetItem` request that [`check_get_item_request`] checked.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for the key checks, missing tables, or storage
+/// errors.
+pub async fn handle_checked_get_item(
+    checked: CheckedGetItem,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    let CheckedGetItem { input, projection } = checked;
 
     let key_info = ctx
         .table_key_info(&input.table_name)

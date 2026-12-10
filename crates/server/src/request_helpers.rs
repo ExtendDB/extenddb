@@ -167,6 +167,7 @@ fn key_info_for_authz(
 /// All authorization data is fetched via `state.authz_cache`, which sits on
 /// top of the underlying `AuthorizationStore` and serves cached, pre-parsed
 /// `PolicyDocument`s.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_request(
     state: &AppState,
     identity: &extenddb_auth::AuthIdentity,
@@ -175,6 +176,7 @@ pub(crate) async fn authorize_request(
     account_id: &str,
     source_ip: Option<&str>,
     user_agent: Option<&str>,
+    prechecked: &mut crate::request_prechecks::Precheck,
 ) -> Result<extenddb_engine::AuthorizedKeyInfo, DynamoDbError> {
     // A table name, index name or ARN that the service refuses, in TableName
     // or in any other field that carries one (RequestItems, TransactItems, the
@@ -251,12 +253,10 @@ pub(crate) async fn authorize_request(
         authz_resource::validate_tag_resource_arn_shape(arn)?;
     }
 
-    // A Query's request-time checks run before the IAM decision, after the
-    // cross-account refusal above; see
-    // `extenddb_engine::query_key_values::validate_query_request_body`.
-    if operation == "Query" {
-        extenddb_engine::query_key_values::validate_query_request_body(input)?;
-    }
+    // A Query or GetItem body is checked here, for every principal, after the
+    // cross-account refusal above and before the IAM decision; the checked
+    // request goes to the engine at dispatch (see `request_prechecks`).
+    crate::request_prechecks::run(operation, input, &state.limits, prechecked)?;
 
     // A StreamArn (DescribeStream, GetShardIterator) or BackupArn
     // (DescribeBackup, DeleteBackup) that is not a well-formed ARN of that kind,
@@ -483,14 +483,6 @@ pub(crate) async fn authorize_request(
             }
         }
         return Ok(authorized_key_info);
-    }
-
-    if operation == "Query" {
-        extenddb_engine::refuse_duplicate_key_condition(
-            input,
-            &crate::leading_keys::names_map(input),
-            &state.limits,
-        )?;
     }
 
     // Derive the targets the service authorizes this operation against. The
