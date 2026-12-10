@@ -1580,13 +1580,18 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         assert listed(TimeRangeLowerBound=at(between), Limit=1) == [second]
         assert listed(BackupType="USER", Limit=1) == both
 
-        if not _is_real_dynamodb():
-            # Not measured on the service: the enum refusal's text.
+        # The text, the echoed value and the order of the list are the ones
+        # measured on the service (issue #1727). `user` has the wrong case.
+        for bad in ("BAD", "user"):
             with pytest.raises(ClientError) as exc_info:
-                client.list_backups(TableName=source, BackupType="user")
+                client.list_backups(TableName=source, BackupType=bad)
             error = exc_info.value.response["Error"]
             assert error["Code"] == "ValidationException"
-            assert "'backupType'" in error["Message"]
+            assert error["Message"] == (
+                f"1 validation error detected: Value '{bad}' at 'backupType' failed "
+                "to satisfy constraint: Member must satisfy enum value set: "
+                "[ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
     finally:
         for arn in arns:
             _cleanup(client, arn)
