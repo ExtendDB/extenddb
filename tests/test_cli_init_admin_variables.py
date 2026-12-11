@@ -45,8 +45,8 @@ BAD_VALUES = [
     ("name-with-space", "ops admin", GOOD_PASSWORD, f"EXTENDDB_ADMIN_USER is not valid: {NAME_RULE}"),
     ("name-65-chars", "a" * 65, GOOD_PASSWORD, f"EXTENDDB_ADMIN_USER is not valid: {NAME_RULE}"),
     ("password-73-bytes", "svc_admin_x1", "p" * 73, f"EXTENDDB_ADMIN_PASSWORD is not valid: {PASSWORD_RULE}"),
-    ("name-not-utf8", "ops\udcff", GOOD_PASSWORD, "EXTENDDB_ADMIN_USER must contain valid UTF-8"),
-    ("password-not-utf8", "svc_admin_x1", "pw\udcff", "EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8"),
+    ("name-not-utf8", "nm_bad_x1\udcff", GOOD_PASSWORD, "EXTENDDB_ADMIN_USER must contain valid UTF-8"),
+    ("password-not-utf8", "svc_admin_x1", "pw_bad_x1\udcff", "EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8"),
 ]
 
 
@@ -84,10 +84,15 @@ def _text(data):
 
 
 def _assert_not_printed(res, *values):
-    """None of the values, as the bytes the child received, is in the output."""
+    """None of the values is in the output: not as the bytes the child
+    received, and, for a value that is not UTF-8, not as its readable part
+    either, which a lossy print would leave."""
     output = res.stdout + res.stderr
     for value in values:
         assert os.fsencode(value) not in output, "a refused value was printed"
+        if "\udcff" in value:
+            assert value.split("\udcff")[0].encode() not in output, "its readable part was printed"
+            assert "\ufffd" not in _text(output), "a lossy copy of it was printed"
 
 
 def _files(*roots):
