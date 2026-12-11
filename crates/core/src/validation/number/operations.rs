@@ -46,8 +46,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use super::{
-    MAX_MAGNITUDE, MAX_SIGNIFICANT_DIGITS, MIN_MAGNITUDE, NumberFault, is_long_zero,
-    normalize_number,
+    MAX_MAGNITUDE, MAX_SIGNIFICANT_DIGITS, MIN_MAGNITUDE, NUMBER_SET_DUPLICATES, NumberFault,
+    is_long_zero, normalize_number,
 };
 use crate::error::DynamoDbError;
 use crate::types::{
@@ -463,23 +463,17 @@ fn attribute_numbers(empty: EmptyText, value: &AttributeValue) -> Result<(), Str
 /// Refuse a number set of `BatchWriteItem` that holds two zeros once the zeros
 /// of 19 or more characters are read as `0` (see [`batch_write_zero`]):
 /// `["0", "00000000000000E-131"]` (measured 2026-12-08: `Input collection
-/// contains duplicates`). The deserializer cannot refuse it, as `PutItem`
-/// refuses the long zero as out of range instead. The message lists the
-/// members in set order.
+/// contains duplicates`, with no prefix and no member list). The deserializer
+/// cannot refuse it, as `PutItem` refuses the long zero as out of range
+/// instead. The text is [`NUMBER_SET_DUPLICATES`], as for the other
+/// `BatchWriteItem` number sets with a repeated member.
 fn batch_write_zero_members(set: &BTreeSet<String>) -> Result<(), String> {
     let zeros = set
         .iter()
         .filter(|n| is_long_zero(n) || normalize_number(n).is_ok_and(|n| n == "0"))
         .count();
     if zeros > 1 {
-        let repr = set
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!(
-            "One or more parameter values were invalid: Input collection [{repr}] contains duplicates."
-        ));
+        return Err(NUMBER_SET_DUPLICATES.to_owned());
     }
     Ok(())
 }

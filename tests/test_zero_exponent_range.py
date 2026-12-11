@@ -729,7 +729,7 @@ def test_batch_write_item_refuses_a_number_set_of_two_zeros(
         ]})
     err = ei.value.response["Error"]
     assert err["Code"] == "ValidationException"
-    assert "contains duplicates" in err["Message"], err["Message"]
+    assert err["Message"] == "Input collection contains duplicates", err["Message"]
     assert "Item" not in _stored(dynamodb_client, string_table, {"pk": {"S": "a"}})
 
 

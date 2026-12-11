@@ -965,7 +965,7 @@ fn a_number_set_of_a_long_zero_and_a_zero_is_a_duplicate_only_on_batch_write_ite
         )
         .unwrap();
         assert!(
-            refused(batch_write_item(&batch)).contains("contains duplicates"),
+            refused(batch_write_item(&batch)) == NUMBER_SET_DUPLICATES,
             "{members}"
         );
         let put: PutItemInput =
