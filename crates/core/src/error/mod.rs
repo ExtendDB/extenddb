@@ -148,8 +148,8 @@ pub enum DynamoDbError {
     /// SP-ERR-002: HTTP 400. Returned when continuous backups (point-in-time
     /// recovery) cannot be enabled. The service models this exception on
     /// `UpdateContinuousBackups`; ExtendDB returns it there for
-    /// `PointInTimeRecoveryEnabled: true`, because no storage backend
-    /// implements point-in-time recovery.
+    /// `PointInTimeRecoveryEnabled: true` on a table that exists, because no
+    /// storage backend implements point-in-time recovery.
     #[error("{0}")]
     ContinuousBackupsUnavailableException(String),
     /// SP-ERR-002: HTTP 400. Returned by `RestoreTableToPointInTime` when

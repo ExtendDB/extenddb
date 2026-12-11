@@ -468,12 +468,19 @@ async fn test_restore_uses_immutable_snapshot_with_sort_key() {
 
     let target_description =
         wait_active(&engine, &account_id, target, Duration::from_secs(60)).await;
-    assert_eq!(target_description.item_count, 2);
+    assert_eq!(
+        (
+            target_description.item_count,
+            target_description.table_size_bytes
+        ),
+        (0, 0)
+    );
 
     let restored_key_info = engine
         .table_key_info(&account_id, target)
         .await
         .expect("restored table key info");
+    assert_eq!(scan_count(&engine, &restored_key_info).await, 2);
     let restored_one = engine
         .get_item(&restored_key_info, &key("partition", Some("one")))
         .await
@@ -744,7 +751,7 @@ async fn test_restore_reproduces_gsi_and_lsi_contents() {
     );
 
     let active = wait_active(&engine, &account_id, target, Duration::from_secs(120)).await;
-    assert_eq!(active.item_count, ITEMS);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let restored = engine
         .table_key_info(&account_id, target)
         .await
@@ -853,7 +860,12 @@ async fn test_restore_applies_billing_overrides() {
     );
     assert_eq!(target.provisioned_throughput.read_capacity_units, 7);
     assert_eq!(target.provisioned_throughput.write_capacity_units, 9);
-    assert_eq!(target.item_count, 5);
+    assert_eq!((target.item_count, target.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "ToProvisioned")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 5);
 
     // PROVISIONED 3/4 source -> PAY_PER_REQUEST.
     let provisioned = create_active_table(
@@ -918,7 +930,12 @@ async fn test_restore_applies_billing_overrides() {
         Some(BillingMode::PayPerRequest)
     );
     assert_eq!(target.provisioned_throughput.read_capacity_units, 0);
-    assert_eq!(target.item_count, 3);
+    assert_eq!((target.item_count, target.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "ToOnDemand")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 3);
 
     // Without an override the source's own billing is kept.
     restore(
@@ -987,9 +1004,7 @@ async fn test_restore_returns_creating_and_survives_the_request() {
         Duration::from_secs(180),
     )
     .await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let key_info = observer
         .table_key_info(&account_id, "DetachedTarget")
         .await
@@ -1064,9 +1079,7 @@ async fn test_dropped_restore_request_still_reaches_active() {
         Duration::from_secs(180),
     )
     .await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let key_info = engine
         .table_key_info(&account_id, "DroppedTarget")
         .await
@@ -1154,9 +1167,12 @@ async fn test_backup_and_target_are_held_while_restoring() {
     assert!(summary.restore_in_progress);
 
     let active = wait_active(&engine, &account_id, "HeldTarget", Duration::from_secs(180)).await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "HeldTarget")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, ITEMS);
     assert!(
         !active
             .restore_summary
@@ -1488,7 +1504,12 @@ async fn test_backup_without_definition_restores_as_legacy() {
         Duration::from_secs(60),
     )
     .await;
-    assert_eq!(active.item_count, 70);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "LegacyTarget")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 70);
     assert!(
         active.global_secondary_indexes.is_none(),
         "legacy restores keys only"

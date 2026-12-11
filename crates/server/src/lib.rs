@@ -15,9 +15,11 @@ pub(crate) mod authz_resource;
 pub mod backup_store;
 pub mod console;
 pub mod dev_credentials;
+pub(crate) mod dev_host_guard;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
+mod index_read_rerun;
 mod item_authz;
 pub mod key_file;
 pub mod key_info_cache;
@@ -43,6 +45,10 @@ mod table_name_gate;
 mod throttle_helpers;
 mod workers;
 
+pub use dev_host_guard::{
+    dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
+    rule_line as dev_host_rule_line,
+};
 pub use request_parse::REQUEST_WORKER_STACK_SIZE;
 pub use run_to_completion::REQUEST_DRAIN_TIMEOUT;
 pub use serve::{
@@ -95,6 +101,10 @@ pub struct AppState {
     /// is still verified). Only ever true in a `dev-mode` build bound to
     /// loopback; the bin's serve path enforces those preconditions.
     pub dev_mode: bool,
+    /// The names kept from `server.dev_allowed_hosts`, lowercased, for the
+    /// dev-mode host guard (`dev_host_guard`). Empty outside dev mode, where
+    /// the guard is not installed.
+    pub dev_allowed_hosts: std::sync::Arc<[String]>,
     /// Allowed directories for import file operations. Empty means imports
     /// are disabled (secure default).
     pub import_paths: Arc<[Arc<std::path::PathBuf>]>,
@@ -175,6 +185,8 @@ pub async fn start_server(
     let tls_enabled = state.tls_enabled;
     let request_timeout = state.request_timeout;
     let catalog_store = state.catalog_store.clone();
+    let dev_mode = state.dev_mode;
+    let dev_allowed_hosts = state.dev_allowed_hosts.clone();
     let auth_cache_for_mgmt = state.auth_cache.clone();
     let auth_cache_for_console = state.auth_cache.clone();
     let metrics_for_console = state.metrics.clone();
@@ -260,6 +272,8 @@ pub async fn start_server(
         requests.clone(),
         request_timeout,
         tls_enabled,
+        dev_mode,
+        dev_allowed_hosts,
     );
 
     let served =
@@ -273,15 +287,18 @@ pub async fn start_server(
 }
 
 /// The layers in front of every route, inside out: run the request on a task
-/// of its own, refuse it while the serving registration is lost, refuse a
-/// repeated header, add the security headers, bound the body read, and add
-/// HSTS under TLS.
+/// of its own, refuse it while the serving registration is lost, in dev mode
+/// refuse a browser or admin request for a foreign host (`dev_host_guard`),
+/// refuse a repeated header, add the security headers, bound the body read,
+/// and add HSTS under TLS.
 pub(crate) fn with_request_layers(
     app: Router,
     admission: registration::Admission,
     requests: run_to_completion::Requests,
     request_timeout: Duration,
     tls_enabled: bool,
+    dev_mode: bool,
+    dev_allowed_hosts: std::sync::Arc<[String]>,
 ) -> Router {
     // Security headers applied to all responses.
     let security_layers = ServiceBuilder::new()
@@ -310,6 +327,10 @@ pub(crate) fn with_request_layers(
         admission,
         registration::refuse_while_unregistered,
     ));
+
+    // Dev-mode host guard. Added before the security headers so its 403s carry
+    // them; it still runs before every handler and before authentication.
+    let app = dev_host_guard::install(app, dev_mode, dev_allowed_hosts);
 
     // Refuse a repeated host or authorization header on every route, then
     // apply security headers to all routes (the refusal carries them too).

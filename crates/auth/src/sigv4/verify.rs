@@ -160,9 +160,17 @@ pub fn verify_signature(
 ///
 /// Returns the `X-Amz-Date` value, which the caller passes to `check_scope`.
 ///
-/// Returns `UnrecognizedClientException` if the timestamp is missing or out of range.
+/// `ignore_clock_skew` skips the ±15 minute comparison, not the format check.
+///
+/// # Errors
+///
+/// Returns `IncompleteSignature` if the timestamp is missing or unreadable.
+/// Returns `UnrecognizedClientException` if the timestamp is out of range.
 /// Returns `InternalServerError` if the system clock is misconfigured.
-pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
+pub fn validate_timestamp(
+    headers: &HeaderMap,
+    ignore_clock_skew: bool,
+) -> Result<String, DynamoDbError> {
     let timestamp = extract_timestamp(headers)?;
 
     // Parse X-Amz-Date: YYYYMMDDTHHMMSSZ
@@ -177,6 +185,10 @@ pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> 
             "Date must be in ISO 8601 basic format (YYYYMMDDTHHMMSSZ)".to_owned(),
         )
     })?;
+
+    if ignore_clock_skew {
+        return Ok(timestamp);
+    }
 
     let skew = (now - request_epoch).abs();
     if skew > MAX_CLOCK_SKEW_SECS {
@@ -258,6 +270,14 @@ mod tests {
         assert!(parse_iso8601_basic("2026-04-15T12:00:00Z").is_none());
         assert!(parse_iso8601_basic("20260415T12000Z").is_none());
         assert!(parse_iso8601_basic("").is_none());
+    }
+
+    #[test]
+    fn validate_timestamp_rejects_an_unreadable_date_with_skew_ignored() {
+        assert!(matches!(
+            validate_timestamp(&make_headers("20210101T000000z"), true),
+            Err(DynamoDbError::IncompleteSignature(_))
+        ));
     }
 
     #[test]
@@ -376,7 +396,7 @@ mod tests {
             now.second(),
         );
         let headers = make_headers(&value);
-        assert_eq!(validate_timestamp(&headers).unwrap(), value);
+        assert_eq!(validate_timestamp(&headers, false).unwrap(), value);
     }
 
     /// CB-6: Reject SignedHeaders missing "host".

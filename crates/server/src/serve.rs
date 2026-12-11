@@ -112,6 +112,9 @@ pub struct ServeParams {
     /// Only a `dev-mode` build of the app crate ever sets this, and it enforces
     /// the loopback-only bind before handing over the listener.
     pub dev_mode: bool,
+    /// Skip the ±15 minute `X-Amz-Date` check (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`).
+    /// Ignored unless `dev_mode` is also set.
+    pub ignore_clock_skew: bool,
     /// The config file `serve` was started with, named in the command a
     /// catalog refusal prints. `None` when it started from built-in defaults.
     pub config_path: Option<String>,
@@ -133,6 +136,7 @@ impl ServeParams {
             log_target: LogTarget::Syslog,
             build,
             dev_mode: false,
+            ignore_clock_skew: false,
             config_path: None,
         }
     }
@@ -149,6 +153,13 @@ impl ServeParams {
     #[must_use]
     pub fn with_dev_mode(mut self, dev_mode: bool) -> Self {
         self.dev_mode = dev_mode;
+        self
+    }
+
+    /// Skip the ±15 minute `X-Amz-Date` check. Ignored unless dev mode is on.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
         self
     }
 
@@ -381,6 +392,12 @@ fn take_pid_file(pid_file: Option<PathBuf>) -> anyhow::Result<PidFileGuard> {
     })
 }
 
+/// Whether to skip the clock skew check: only in dev mode, which prints the
+/// banner and warning that say it is off.
+fn skips_clock_skew_check(ignore_clock_skew: bool, dev_mode: bool) -> bool {
+    ignore_clock_skew && dev_mode
+}
+
 /// Inner serve function — separated so [`serve`] can clean up the PID file on
 /// any error path.
 async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
@@ -391,6 +408,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         log_target,
         build,
         dev_mode,
+        ignore_clock_skew,
         config_path,
     } = params;
     let catalog_version = extenddb_storage::migrations::binary_catalog_label();
@@ -587,6 +605,13 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
             config::redact_password(app_config.storage.connection_config()),
             crate::dev_credentials::describe(&dev_creds),
         );
+        if ignore_clock_skew {
+            tracing::warn!(
+                "{} is set: the 15-minute X-Amz-Date window is off, so a captured \
+                 signed request can be replayed at any time.",
+                crate::dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+            );
+        }
         if let Some(ignored) = crate::dev_credentials::ignored_aws_env_key(&dev_creds) {
             let alternative = if crate::dev_credentials::example_pair_active(&dev_creds) {
                 "or sign with the built-in example pair"
@@ -659,7 +684,8 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         )
     });
     let auth: Arc<dyn extenddb_auth::AuthProvider> = Arc::new(
-        extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone()),
+        extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone())
+            .with_ignore_clock_skew(skips_clock_skew_check(ignore_clock_skew, dev_mode)),
     );
 
     // Phase 3: Build the authorization cache.
@@ -734,6 +760,10 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     // Dev mode serves plain HTTP regardless of the configured TLS state; the
     // app crate's `config::is_tls_enabled` applies the same rule for clients.
     let tls_enabled = app_config.server.tls.enabled && !dev_mode;
+
+    // Dev-mode host guard names, parsed and logged by `dev_host_guard`.
+    let raw_hosts = app_config.server.dev_allowed_hosts.as_deref();
+    let dev_allowed_hosts = crate::dev_host_guard::allowed_hosts(dev_mode, raw_hosts);
 
     // P53: Resolve import and export path lists. Supports both the new
     // [import]/[export] sections and the deprecated import_export_root.
@@ -886,6 +916,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         tls_enabled,
         request_timeout: Duration::from_secs(app_config.server.request_timeout_secs),
         dev_mode,
+        dev_allowed_hosts,
         import_paths,
         export_paths,
         throttle: throttle.clone(),
@@ -1358,7 +1389,9 @@ mod tests {
     use extenddb_storage::CancellationToken;
     use extenddb_storage::hooks::{Reregistration, ServingRegistrar};
 
-    use super::{BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file};
+    use super::{
+        BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file, skips_clock_skew_check,
+    };
 
     type Events = Arc<Mutex<Vec<&'static str>>>;
 
@@ -1662,5 +1695,11 @@ mod tests {
         std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
         remove_own_pid_file(&path);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn ignore_clock_skew_needs_dev_mode() {
+        assert!(!skips_clock_skew_check(true, false));
+        assert!(skips_clock_skew_check(true, true));
     }
 }
