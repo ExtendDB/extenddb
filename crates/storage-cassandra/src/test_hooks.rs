@@ -229,6 +229,10 @@ mod armed {
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
         pub(super) update_item_timestamp_lead: HashMap<String, i64>,
+        pub(super) after_prepare: HashMap<String, Arc<Pause>>,
+        pub(super) after_first_commit: HashMap<String, Arc<Pause>>,
+        pub(super) commit_failures: HashMap<String, usize>,
+        pub(super) before_ledger_read: HashMap<String, Arc<Pause>>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -1625,3 +1629,5 @@ pub(crate) fn update_item_sleep_skipped(account_id: &str, window_ms: u64) -> boo
         false
     }
 }
+
+pub mod transact_prepared;
