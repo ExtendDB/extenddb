@@ -24,9 +24,11 @@
 //! body within [`UNAUTHENTICATED_PARSE_DEPTH`] with [`check_request_value`],
 //! unless the body is empty, and a deeper body with [`check_request_syntax`],
 //! which does not recurse. It builds the tree with [`parse_request_value`]
-//! once the caller is authenticated. So an unauthenticated request holds memory
-//! in proportion to its depth, not its size (#1416), and none recurses past
-//! `serde_json`'s default depth.
+//! once the caller is authenticated. So an unauthenticated request builds no
+//! tree and holds at most about one copy of its body: the leading zero retry
+//! copies the body ([`read_json`]), and a string with escapes fills the
+//! parser's scratch buffer up to the length of the string (#1416). None
+//! recurses past `serde_json`'s default depth.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -178,18 +180,22 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 }
 
 /// Read a request body whose [`nesting_depth`] is `depth` as
-/// [`parse_request_value`] does, and build nothing. It gives the answer
-/// `parse_request_value` gives for every body, the refusal of a body nested
-/// past the ceiling and the retry of a number with leading zeros included, but
-/// holds no tree: the handler calls it for a body within
-/// [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication, so an
-/// unauthenticated request costs memory in proportion to its depth, not to
-/// its size. A 16 MiB array of numbers builds a tree of about 300 MB in
-/// [`parse_request_value`] (release build, #1416).
+/// [`parse_request_value`] does, and build nothing. It accepts and refuses the
+/// same bodies as `parse_request_value`, with the same refusal: a body nested
+/// past the ceiling, the retry of a number with leading zeros and an object
+/// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
+/// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
+/// builds no tree and holds at most about one copy of the body: the retry for
+/// leading zeros copies the body, and a string with escapes fills the scratch
+/// buffer up to its length. A 16 MiB array of numbers builds a tree of about
+/// 300 MB in [`parse_request_value`] (release build, #1416).
 ///
 /// It drives the same deserializer through `deserialize_any`, as
 /// `Value::deserialize` does, so every syntax fault, string check and number
-/// range check is the parser's own.
+/// range check is the parser's own. The one rule of `Value::deserialize`
+/// that is not the parser's is the raw value key, which `Skip` repeats. A test
+/// compares the two over mutated bodies; it is not a proof that no other body
+/// differs.
 pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
@@ -250,10 +256,91 @@ impl<'de> serde::de::Visitor<'de> for SkipVisitor {
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Skip, A::Error> {
-        while map.next_key::<Skip>()?.is_some() {
-            map.next_value::<Skip>()?;
+        // `Value::deserialize` classifies the first key of an object, and
+        // this does the same: see [`RAW_VALUE_KEY`].
+        match map.next_key_seed(FirstKey)? {
+            None => {}
+            Some(KeyClass::RawValue) => {
+                let text = map.next_value_seed(RawText)?;
+                serde_json::from_str::<Skip>(&text).map_err(serde::de::Error::custom)?;
+            }
+            Some(KeyClass::Member) => {
+                map.next_value::<Skip>()?;
+                while map.next_key::<Skip>()?.is_some() {
+                    map.next_value::<Skip>()?;
+                }
+            }
         }
         Ok(Skip)
+    }
+}
+
+/// The key `serde_json` reserves for a raw value. `serde_json`'s `raw_value`
+/// feature is on in this crate (the `Cargo.toml` names it), and with it
+/// `Value::deserialize` reads an object whose first key is this one as the
+/// JSON text its string value holds: `{"$serde_json::private::RawValue":"[1]"}`
+/// is the array `[1]`, and a value that is not a string, or a string that is
+/// not one JSON value, is a fault. [`check_request_value`] has to read the key
+/// the same way, or it would accept a body the parse refuses. The text is read
+/// with a fresh deserializer, as `serde_json` does, so it has `serde_json`'s
+/// default recursion limit. The server reads such a body this way after
+/// authentication too; this module does not change that.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// What the first key of an object is.
+enum KeyClass {
+    RawValue,
+    Member,
+}
+
+/// Reads the first key of an object as `serde_json`'s `Value` does.
+struct FirstKey;
+
+impl<'de> serde::de::DeserializeSeed<'de> for FirstKey {
+    type Value = KeyClass;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<KeyClass, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for FirstKey {
+    type Value = KeyClass;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string key")
+    }
+
+    fn visit_str<E>(self, key: &str) -> Result<KeyClass, E> {
+        Ok(if key == RAW_VALUE_KEY {
+            KeyClass::RawValue
+        } else {
+            KeyClass::Member
+        })
+    }
+}
+
+/// The string value of a raw value key, as `serde_json` reads it: a string,
+/// and nothing else.
+struct RawText;
+
+impl<'de> serde::de::DeserializeSeed<'de> for RawText {
+    type Value = String;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for RawText {
+    type Value = String;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("raw value")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<String, E> {
+        Ok(text.to_owned())
     }
 }
 
@@ -654,58 +741,5 @@ mod tests {
             assert!(depth > UNAUTHENTICATED_PARSE_DEPTH, "{} bytes", body.len());
             assert!(check_request_syntax(body).is_ok(), "{} bytes", body.len());
         }
-    }
-
-    #[test]
-    fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
-        // The pre-auth check of a shallow body must refuse exactly the bodies
-        // the parse refuses. Each seed is cut short at every length and has
-        // each byte replaced by each of a set of bytes (quote, escape, control
-        // byte, high byte, digit, structural bytes); every result gets the
-        // same answer from both.
-        let seeds: [&[u8]; 6] = [
-            br#"{"TableName":"t","Item":{"pk":{"S":"a\u00e9\n"},"n":{"N":"12"},"l":{"L":[{"BOOL":true},{"NULL":true}]}}}"#,
-            br#"{"x": 01, "a": [00, -01, 01.5, 1e5, 1E-5, -0], "m": {"y": null}}"#,
-            b"{\"k\":\"caf\xc3\xa9\",\"b\":[1,2,[3,[4]]]}",
-            br#"[1e400]"#,
-            br#"{"a":"\ud83d\ude00","b":"\ud83d"}"#,
-            br#"  [ ]  "#,
-        ];
-        let bytes = [
-            b'"', b'\\', b'{', b'}', b'[', b']', b',', b':', b'0', b'-', b'.', b'e', b'+', 0x00,
-            0x0c, 0x1f, 0x7f, 0x80, 0xff, b' ',
-        ];
-        let mut checked = 0_usize;
-        let mut refused = 0_usize;
-        let mut run = |body: &[u8]| {
-            let depth = nesting_depth(body);
-            let parsed = parse_request_value(body, depth).map(drop);
-            let checked_value = check_request_value(body, depth);
-            assert_eq!(
-                parsed.is_ok(),
-                checked_value.is_ok(),
-                "{:?}",
-                String::from_utf8_lossy(body)
-            );
-            if let (Err(a), Err(b)) = (&parsed, &checked_value) {
-                assert_eq!(a.to_string(), b.to_string());
-                refused += 1;
-            }
-            checked += 1;
-        };
-        for seed in seeds {
-            for cut in 0..=seed.len() {
-                run(&seed[..cut]);
-            }
-            for at in 0..seed.len() {
-                for b in bytes {
-                    let mut body = seed.to_vec();
-                    body[at] = b;
-                    run(&body);
-                }
-            }
-        }
-        assert!(checked > 2000, "{checked}");
-        assert!(refused > 500 && refused < checked, "{refused} of {checked}");
     }
 }

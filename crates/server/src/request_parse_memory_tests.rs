@@ -7,6 +7,13 @@
 //! The crate's test binary counts, per thread, the bytes the thread has
 //! allocated and not freed, so a test reads the peak of its own work whatever
 //! the other tests do. It counts requested bytes, not resident memory.
+//!
+//! The count is per thread, so the tests see a tree built on the calling
+//! thread and do not see one built on another thread. A tree built in
+//! `std::thread::scope` inside the check, or with `spawn_blocking` in the
+//! handler above the check, passes every test here. The handler test runs on a
+//! `current_thread` runtime so that the handler's own work stays on the test
+//! thread.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -144,7 +151,7 @@ fn a_wide_object_costs_no_tree_before_authentication() {
 }
 
 /// An authentication provider that knows no caller.
-struct NoCaller;
+pub(crate) struct NoCaller;
 
 #[async_trait::async_trait]
 impl extenddb_auth::AuthProvider for NoCaller {
@@ -159,6 +166,11 @@ impl extenddb_auth::AuthProvider for NoCaller {
 
 /// A server on an in-memory SQLite catalog whose callers are all refused.
 async fn refusing_server() -> Arc<AppState> {
+    server_with(Arc::new(NoCaller)).await
+}
+
+/// A server on an in-memory SQLite catalog that authenticates with `auth`.
+pub(crate) async fn server_with(auth: Arc<dyn extenddb_auth::AuthProvider>) -> Arc<AppState> {
     let config = extenddb_storage_sqlite::SqliteConfig {
         path: ":memory:".to_owned(),
         pool_size: 1,
@@ -183,7 +195,7 @@ async fn refusing_server() -> Arc<AppState> {
     Arc::new(AppState {
         storage,
         backup_runtime: Arc::new(extenddb_engine::BackupRuntime::new(1)),
-        auth: Arc::new(NoCaller),
+        auth,
         limits: Arc::default(),
         region: Arc::from("us-east-1"),
         server_addr: "localhost:8000".to_owned(),

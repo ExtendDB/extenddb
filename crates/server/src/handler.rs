@@ -109,14 +109,16 @@ pub(crate) async fn handle_request(
     // after authentication. Any other body within serde_json's default depth
     // is read here with the parser's own rules, as it always was, but builds no
     // tree. A deeper one only has its syntax checked, by a walk that does not
-    // recurse. Neither holds memory in proportion to the body, and the body is
-    // parsed once the caller is authenticated (see request_parse; #1416). No
-    // check before authentication reads a member of the body: the operation
-    // comes from the X-Amz-Target header, and the table name, ARN and limit
-    // checks run in `authorize_request`.
-    // Do not parse the body into a tree above this line: the handler tests in
-    // `request_parse_memory_tests` fail when a tree is built before
-    // `authenticate` (#1416).
+    // recurse. Neither builds a tree; each holds at most about one copy of
+    // the body (see request_parse), and the body is parsed once the caller is
+    // authenticated (#1416). No check before authentication reads a member of
+    // the body: the operation comes from the X-Amz-Target header, and the
+    // table name, ARN and limit checks run in `authorize_request`.
+    // Do not parse the body into a tree above this line: the handler test in
+    // `request_parse_memory_tests` fails when this thread builds a tree before
+    // `authenticate` (#1416). The test counts the heap of the calling thread
+    // only, so a tree built on another thread (`std::thread::scope` in the
+    // check, `spawn_blocking` above it) is not seen by it.
     let depth = crate::request_parse::nesting_depth(&body);
     let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
     if let Err(e) = pre_auth_check {
