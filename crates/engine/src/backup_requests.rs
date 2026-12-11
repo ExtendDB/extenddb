@@ -209,8 +209,9 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
                 None
             };
             if let Some(clause) = clause {
-                // The service lists the `limit` clause first and then the
-                // `backupType` one when both are wrong.
+                // The service lists the `limit` clause and then the
+                // `backupType` one (measured with `BAD` beside `Limit` 0 and
+                // 101, issue #1843). No other member's clause is joined here.
                 let mut clauses = vec![clause];
                 clauses.extend(crate::enum_clauses(body, &[backup_type_field()]));
                 return Err(DynamoDbError::ValidationException(
