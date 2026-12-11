@@ -662,7 +662,12 @@ mod tests {
     /// port, user, password and database, and so does one for a socket path.
     #[test]
     fn the_app_connection_url_reads_back_for_an_ipv6_host_and_a_socket() {
-        for host in ["[::1]", "[2001:db8::7]", "/var/run/postgresql", "db.example"] {
+        for host in [
+            "[::1]",
+            "[2001:db8::7]",
+            "/var/run/postgresql",
+            "db.example",
+        ] {
             let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
                 host: host.to_owned(),
                 port: 5433,
