@@ -158,6 +158,16 @@ pub fn test_contact_point() -> String {
         .unwrap_or_else(|_| "127.0.0.1:9042".to_string())
 }
 
+/// The replication factor of the catalog and account keyspaces the tests
+/// create: `EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR`, else 1.
+pub fn test_replication_factor() -> u32 {
+    std::env::var("EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR").map_or(1, |rf| {
+        rf.parse::<std::num::NonZeroU32>()
+            .expect("EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR is a positive integer")
+            .get()
+    })
+}
+
 /// Returns a standard test configuration for Cassandra.
 pub fn test_config() -> CassandraStorageConfig {
     let mut config = CassandraStorageConfig {
@@ -166,7 +176,7 @@ pub fn test_config() -> CassandraStorageConfig {
         password: Some("cassandra".to_string()),
         keyspace_prefix: "extenddb_ttl_test".to_string(),
         datacenter: "datacenter1".to_string(),
-        replication_factor: 1,
+        replication_factor: test_replication_factor(),
         max_connections: 5,
         cached_connection_string: None,
         instance_id: None,
@@ -703,16 +713,22 @@ pub async fn test_account_id(
     Ok(account_id.to_string())
 }
 
-/// Ensures a keyspace has RF=1 for single-node testing.
+/// Sets a keyspace to [`test_replication_factor`] replicas in datacenter1.
 pub async fn ensure_keyspace_rf(
     engine: &extenddb_storage_cassandra::CassandraEngine,
     keyspace: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cql = format!(
-        "ALTER KEYSPACE {} WITH replication = {{'class': 'NetworkTopologyStrategy', 'datacenter1': 1}}",
-        keyspace
+        "ALTER KEYSPACE {} WITH replication = {{'class': 'NetworkTopologyStrategy', 'datacenter1': {}}}",
+        keyspace,
+        test_replication_factor()
     );
-    engine.session_arc().query(cql).await?;
+    // On more than one node, the node that runs a statement may not have
+    // the keyspace that another node just created or altered yet.
+    let session = engine.session_arc();
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session).await?;
+    session.query(cql).await?;
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session).await?;
     Ok(())
 }
 
