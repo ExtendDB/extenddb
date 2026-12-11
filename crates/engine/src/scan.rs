@@ -21,7 +21,7 @@ use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
-    unresolved_index_error,
+    index_read_result, unresolved_index_error,
 };
 use crate::legacy_filter::desugar_filter;
 use crate::read_helpers::{PostRead, read_page};
@@ -39,9 +39,10 @@ use crate::{DispatchMetrics, DispatchResult};
 /// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
 #[allow(clippy::cast_possible_wrap)] // item counts won't exceed i64::MAX
 pub async fn handle_scan(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
     // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
     // enums with Select's clause ahead of ReturnConsumedCapacity's, the
     // opposite of Query on both counts (Query stops at the first, RCC-first).
@@ -133,6 +134,11 @@ pub async fn handle_scan(
             ("FilterExpression", has_fe),
         ],
     )?;
+    // An empty FilterExpression comes next (see `expression_helpers::empty`).
+    crate::expression_helpers::empty::refuse_empty_expression(
+        input.filter_expression.as_deref(),
+        ExpressionKind::Filter,
+    )?;
 
     let maps = build_expression_maps(
         input.expression_attribute_names.as_ref(),
@@ -177,7 +183,7 @@ pub async fn handle_scan(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) if !expr.is_empty() => (
+                Some(expr) => (
                     Some(crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
@@ -187,7 +193,7 @@ pub async fn handle_scan(
                     )?),
                     None,
                 ),
-                _ => (None, None),
+                None => (None, None),
             }
         };
 
@@ -339,9 +345,9 @@ pub async fn handle_scan(
                 Err(err @ StorageError::IndexNotFound(_)) => {
                     return Err(
                         match classify_unresolved_index_read(ctx, &key_info, idx_name).await? {
-                            VectorIndexReadRefusal::NotFound => {
-                                unresolved_index_error(ctx, &key_info, err).await
-                            }
+                            VectorIndexReadRefusal::NotFound => storage_err_to_dynamo(
+                                unresolved_index_error(ctx, &key_info, err).await,
+                            ),
                             VectorIndexReadRefusal::Backfilling => {
                                 DynamoDbError::ValidationException(format!(
                                     "{VECTOR_INDEX_BACKFILLING_SCAN_PREFIX}{idx_name}"
@@ -462,6 +468,8 @@ pub async fn handle_scan(
                     total,
                     input.index_name.as_deref(),
                 )
+                .await;
+            let in_segment = index_read_result(ctx, &key_info, in_segment)
                 .await
                 .map_err(storage_err_to_dynamo)?;
             if !in_segment {
@@ -495,14 +503,16 @@ pub async fn handle_scan(
         input.exclusive_start_key.as_ref(),
         &post,
         |cursor, count| {
-            ctx.storage.scan(
+            let read = ctx.storage.scan(
                 &scan_key_info,
                 Some(count),
                 cursor,
                 input.segment,
                 input.total_segments,
                 input.index_name.as_deref(),
-            )
+            );
+            let key_info = &key_info;
+            Box::pin(async move { index_read_result(ctx, key_info, read.await).await })
         },
     )
     .await?;

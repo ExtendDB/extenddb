@@ -3,8 +3,9 @@
 mod messages;
 
 pub use messages::{
-    ErrorMessageKey, INVALID_STREAM_ARN, error_message, validation_error, validation_errors,
-    validation_errors_detected,
+    ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED,
+    error_message, hash_attributes_without_equality, missed_key_schema_element, validation_error,
+    validation_errors, validation_errors_detected,
 };
 
 use serde::ser::{SerializeMap as _, Serializer as _};
@@ -147,8 +148,8 @@ pub enum DynamoDbError {
     /// SP-ERR-002: HTTP 400. Returned when continuous backups (point-in-time
     /// recovery) cannot be enabled. The service models this exception on
     /// `UpdateContinuousBackups`; ExtendDB returns it there for
-    /// `PointInTimeRecoveryEnabled: true`, because no storage backend
-    /// implements point-in-time recovery.
+    /// `PointInTimeRecoveryEnabled: true` on a table that exists, because no
+    /// storage backend implements point-in-time recovery.
     #[error("{0}")]
     ContinuousBackupsUnavailableException(String),
     /// SP-ERR-002: HTTP 400. Returned by `RestoreTableToPointInTime` when

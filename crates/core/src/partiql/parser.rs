@@ -9,7 +9,9 @@
 
 use super::ast::Statement;
 use super::lexer::{Token, TokenKind, WordClass, lex, word_class};
+use super::operand_types::unorderable_types;
 use super::{PARSE_ERROR_PREFIX, parse_error};
+use crate::types::AttributeValue;
 
 mod condition;
 mod forms;
@@ -125,15 +127,15 @@ pub fn parse(input: &str) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, None, false, inline))
 }
 
-/// [`parse`] for a request that gives `parameters` values for the statement's
-/// `?` placeholders. A statement past the operator limit with more
+/// [`parse`] for a request that gives `parameters` as the values of the
+/// statement's `?` placeholders. A statement past the operator limit with more
 /// placeholders than that is refused for the parameter count rather than the
 /// operator count (measured 2026-11-02).
 ///
 /// # Errors
 ///
 /// As [`parse`].
-pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
+pub fn parse_for_request(input: &str, parameters: &[AttributeValue]) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), false, inline))
 }
 
@@ -145,7 +147,10 @@ pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
 /// # Errors
 ///
 /// As [`parse`].
-pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
+pub fn parse_for_execute_statement(
+    input: &str,
+    parameters: &[AttributeValue],
+) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, inline))
 }
 
@@ -173,7 +178,7 @@ pub(crate) fn parse_with_full_caps(input: &str) -> PResult<Statement> {
 /// ran out (see [`limits`]).
 fn parse_attempt(
     input: &str,
-    parameters: Option<usize>,
+    parameters: Option<&[AttributeValue]>,
     refuse_exists: bool,
     inline: bool,
 ) -> Option<PResult<Statement>> {
@@ -190,7 +195,7 @@ fn parse_attempt(
 /// `sets` (see [`written_number_sets`]).
 fn parse_attempt_into(
     input: &str,
-    parameters: Option<usize>,
+    parameters: Option<&[AttributeValue]>,
     refuse_exists: bool,
     inline: bool,
     sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
@@ -203,7 +208,8 @@ fn parse_attempt_into(
         tokens,
         pos: 0,
         next_param: 0,
-        parameters,
+        parameters: parameters.map(<[AttributeValue]>::len),
+        parameter_types: parameters.map(unorderable_types).unwrap_or_default(),
         refuse_exists: false,
         found: Findings::default(),
         select_list_call: None,
@@ -254,6 +260,9 @@ struct Parser {
     /// How many parameters the request gives, when the statement is parsed
     /// for a request.
     parameters: Option<usize>,
+    /// For each parameter the request gives, its type code when an ordering
+    /// operator refuses it (see [`operand_types::ordering_fault`]).
+    parameter_types: Vec<Option<&'static str>>,
     /// Whether the statement is an `EXISTS(SELECT ...)` that the request
     /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,

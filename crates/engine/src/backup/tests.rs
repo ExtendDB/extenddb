@@ -5266,6 +5266,42 @@ fn gsi2_entry(nka: Value, pt: Option<(i64, i64)>) -> Value {
     entry
 }
 
+/// A backup of a table whose GSI names one attribute in two key elements
+/// (`[a HASH, b HASH, a RANGE]`, which an UpdateTable GSI `Create` and three
+/// shapes of 1.0.0's CreateTable accepted before #1509) restores, because
+/// `validate_recorded_table` skips the repeated-name rule. Both restore
+/// paths validate the recorded table: the legacy one in `backup.rs` and the
+/// manifest one in `backup/restore.rs`.
+/// `restored_input` runs both and requires them to agree.
+#[tokio::test]
+async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema = vec![
+        key("a", KeyType::Hash),
+        key("b", KeyType::Hash),
+        key("a", KeyType::Range),
+    ];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("a"), attr("b"), attr("lsk")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    let names: Vec<&str> = input.global_secondary_indexes.as_ref().unwrap()[0]
+        .key_schema
+        .iter()
+        .map(|k| k.attribute_name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "a"]);
+    // CreateTable refuses the same input, so the restore is not simply
+    // running CreateTable's rules.
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m == extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE
+    ));
+}
+
 /// Measured on DynamoDB: an empty index override list
 /// restores no index of that kind. The attribute definitions only those
 /// indexes used go with them, or CreateTable's validation would refuse the
@@ -6001,20 +6037,22 @@ async fn one_hundred_projected_attributes_are_accepted() {
     assert_eq!(fake.restores().len(), 1);
 }
 
-/// A PROVISIONED table whose GSI has no throughput (CreateTable accepts one)
-/// or 0/0 (what UpdateTable to PROVISIONED leaves on an on-demand table's
-/// GSIs) restores with no override, the GSI taking the target table's
+/// A PROVISIONED table whose GSI has no throughput (one created before
+/// CreateTable refused that shape) or 0/0 (what UpdateTable to PROVISIONED
+/// leaves on an on-demand table's GSIs) restores with no override, the GSI
+/// taking the target table's
 /// throughput. With `BillingModeOverride` `PROVISIONED` and no GSI list it is
 /// refused like any backup with a GSI (the override, not the recorded
 /// throughput, decides); the list route restores it.
 #[tokio::test]
 async fn a_table_create_table_accepted_restores() {
-    // The CreateTable half: the shape is accepted there.
+    // CreateTable now refuses the shape, as the service does; a catalog
+    // can still hold such a table from an earlier release.
     let mut created = source(Some(definition("PROVISIONED")))
         .restore_input("Music", &RestoreTableOverrides::default());
     created.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput = None;
     extenddb_core::validation::validate_create_table(&created, &LimitsConfig::default())
-        .expect("CreateTable accepts a PROVISIONED GSI without throughput");
+        .expect_err("CreateTable refuses a PROVISIONED GSI without throughput");
 
     let provisioned = json!({
         "BillingModeOverride": "PROVISIONED",
@@ -7308,16 +7346,17 @@ async fn list_backups_filters_on_backup_type() {
     let page = list(&fake, json!({})).await.unwrap();
     assert_eq!(arns(&page), vec![user.backup_arn.clone()]);
 
-    let msg = validation_message(
-        list(&fake, json!({ "BackupType": "user" }))
-            .await
-            .unwrap_err(),
-    );
-    assert_eq!(
-        msg,
-        "1 validation error detected: Value 'user' at 'backupType' failed to satisfy \
-         constraint: Member must satisfy enum value set: [USER, SYSTEM, AWS_BACKUP, ALL]"
-    );
+    // A value in the wrong case is refused too, and the message echoes it.
+    for bad in ["BAD", "user"] {
+        let msg = validation_message(list(&fake, json!({ "BackupType": bad })).await.unwrap_err());
+        assert_eq!(
+            msg,
+            format!(
+                "1 validation error detected: Value '{bad}' at 'backupType' failed to satisfy \
+                 constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
+        );
+    }
     assert!(matches!(
         list(&fake, json!({ "BackupType": 1 })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
