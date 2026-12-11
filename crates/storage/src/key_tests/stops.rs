@@ -269,6 +269,87 @@ async fn a_delete_that_does_not_land_stops_the_run() {
     }
 }
 
+/// A `reset` that stops at a read-back after its deletes names the access
+/// key and session IDs whose delete returned, because the re-run lists only
+/// the rows it finds and the manual's steps for a lost KEK use that list.
+#[tokio::test]
+async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
+    use crate::key_commands::{KeyStores, RunFlags, reset};
+
+    let yes = RunFlags {
+        yes: true,
+        ..RunFlags::default()
+    };
+    let ring = ring_text(&[0x5b; 32], &[1], false, None);
+    let settings = [
+        (CATALOG_ID_SETTING, CATALOG_ID),
+        (CATALOG_KEY_SETTING, CATALOG_KEY_B64),
+        (KEY_RING_SETTING, ring.as_str()),
+    ];
+    let rows = [
+        ("AKIAKEY000000000001", Under::Dek(1)),
+        ("AKIAKEY000000000002", Under::Dek(1)),
+        ("ASIASESSION00000001", Under::Dek(1)),
+    ];
+    let marker = "returned without an error before the run stopped";
+
+    // The first table's read-back stops the run: its IDs are named and the
+    // session, which no delete reached, is not.
+    let store = catalog_with(&rows, &settings);
+    *store.lossy_deletes.lock().unwrap() = true;
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(
+        message.contains("access_keys table still holds a row after the delete"),
+        "{message}"
+    );
+    assert!(message.contains(marker), "{message}");
+    assert!(
+        message.contains("AKIAKEY000000000001, AKIAKEY000000000002"),
+        "{message}"
+    );
+    assert!(!message.contains("ASIASESSION00000001"), "{message}");
+
+    // The secret rows delete and the `encryption_key` row stays: every ID is
+    // named.
+    let store = catalog_with(&rows, &settings);
+    *store.lossy_setting_deletes.lock().unwrap() = true;
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(
+        message.contains("encryption_key row is still there after the delete"),
+        "{message}"
+    );
+    for id in rows.map(|(id, _)| id) {
+        assert!(message.contains(id), "{id}: {message}");
+    }
+
+    // No secret row, nothing to name.
+    let store = catalog_with(&[], &settings);
+    *store.lossy_setting_deletes.lock().unwrap() = true;
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(!message.contains(marker), "{message}");
+}
+
 /// The rebuild that erases replaced ciphertexts (SQLite's `VACUUM`) runs
 /// after the last write. A failed rebuild says that every row is written and
 /// that a run of the same command again rebuilds the file, and that run,

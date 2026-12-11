@@ -9,7 +9,7 @@ use crate::secret_keys::{DATA_CONNECTION_SETTING, SecretKeys, SecretTable};
 use super::{
     KekFile, KeyCommandError, KeyStores, Outcome, Preview, RunFlags, Summary, catalog_id,
     delete_catalog_key, delete_secret_rows, erase_free_space, read_kek, refuse, refused, seal,
-    write_ring,
+    with_deleted_ids, write_ring,
 };
 
 /// `extenddb encryption-key reset --key-file <path> --discard-secrets`
@@ -78,19 +78,21 @@ pub async fn reset(
     }
 
     // Every row it deletes, by table.
-    let mut doomed: Vec<(SecretTable, Vec<String>)> = Vec::new();
+    let mut doomed: Vec<(SecretTable, Vec<String>, Vec<String>)> = Vec::new();
     let mut deleted_access_key_ids = Vec::new();
     for table in SecretTable::ALL {
         let mut keys = Vec::new();
+        let mut ids = Vec::new();
         for_each_page(stores.management, table, |rows| {
             for row in rows {
-                deleted_access_key_ids.push(row.access_key_id);
+                deleted_access_key_ids.push(row.access_key_id.clone());
+                ids.push(row.access_key_id);
                 keys.push(row.key);
             }
             Ok(Vec::new())
         })
         .await?;
-        doomed.push((table, keys));
+        doomed.push((table, keys, ids));
     }
     let next_id = match &old_ring {
         Some(Ok(ring)) => ring.next_dek_id().map_err(refused)?,
@@ -99,7 +101,7 @@ pub async fn reset(
     if !flags.yes {
         let mut steps: Vec<String> = doomed
             .iter()
-            .map(|(table, keys)| format!("delete the {} rows of {}", keys.len(), table.name()))
+            .map(|(table, keys, _)| format!("delete the {} rows of {}", keys.len(), table.name()))
             .collect();
         if rows.catalog_key.is_some() {
             steps.push("delete the encryption_key row".to_owned());
@@ -125,11 +127,18 @@ pub async fn reset(
     }
 
     // Steps 2 to 4. The old ring stays until the last write.
-    for (table, keys) in &doomed {
-        delete_secret_rows(stores, *table, keys).await?;
+    // A stop after some deletes names the IDs whose delete returned.
+    let mut sent_ids: Vec<String> = Vec::new();
+    for (table, keys, ids) in &doomed {
+        let mut sent = 0;
+        let result = delete_secret_rows(stores, *table, keys, &mut sent).await;
+        sent_ids.extend_from_slice(&ids[..sent]);
+        result.map_err(|e| with_deleted_ids(e, &sent_ids))?;
     }
     if rows.catalog_key.is_some() {
-        delete_catalog_key(stores, "reset").await?;
+        delete_catalog_key(stores, "reset")
+            .await
+            .map_err(|e| with_deleted_ids(e, &sent_ids))?;
     }
     let dek = new_dek(next_id, catalog_id).map_err(refuse)?;
     if let Some(connection) = data_connection {

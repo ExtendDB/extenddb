@@ -235,6 +235,22 @@ pub fn catalog_key_is_retiring(
         && ring.retiring_catalog_key_id.as_ref() == Some(&catalog_key_id(kek, catalog_key))
 }
 
+/// `error` with the access key and session IDs whose delete had returned
+/// without an error when the run stopped, so that an operator who needs the
+/// list of deleted keys (the manual's steps for a lost KEK) has it though a
+/// re-run lists only the rows it finds. The text is a refusal whatever the
+/// error was; its words are those of `error`.
+fn with_deleted_ids(error: KeyCommandError, ids: &[String]) -> KeyCommandError {
+    if ids.is_empty() {
+        return error;
+    }
+    refuse(format!(
+        "{error}. The delete of these access key and session IDs returned without an error \
+         before the run stopped: {}",
+        ids.join(", ")
+    ))
+}
+
 fn refused(refusal: KeyRefusal) -> KeyCommandError {
     KeyCommandError::Refused(refusal.to_string())
 }
@@ -446,13 +462,18 @@ async fn delete_catalog_key(stores: KeyStores<'_>, command: &str) -> Result<(), 
 ///
 /// [`KeyCommandError::Store`] from either call, or
 /// [`KeyCommandError::Refused`] when a row survived the deletes.
+///
+/// `sent` is set to the number of leading `keys` whose delete returned
+/// without an error, also when the run stops.
 async fn delete_secret_rows(
     stores: KeyStores<'_>,
     table: SecretTable,
     keys: &[String],
+    sent: &mut usize,
 ) -> Result<(), KeyCommandError> {
     for batch in keys.chunks(PAGE_SIZE) {
         stores.management.delete_secrets(table, batch).await?;
+        *sent += batch.len();
     }
     let page = stores.management.read_secret_page(table, None, 1).await?;
     if !page.rows.is_empty() {

@@ -54,6 +54,9 @@ pub(crate) struct FakeCatalog {
     /// Deletes that report success and leave the row, as a Cassandra
     /// `DELETE` whose timestamp is below the row's own write time does.
     pub(crate) lossy_deletes: Mutex<bool>,
+    /// Like `lossy_deletes`, for `delete_setting` only: the secret tables
+    /// delete as they should and the settings rows stay.
+    pub(crate) lossy_setting_deletes: Mutex<bool>,
     /// For each `replace_setting` in order, the text that another writer
     /// puts in its row first, between a command's read and its write.
     pub(crate) written_before_replace: Mutex<std::collections::VecDeque<Option<String>>>,
@@ -284,7 +287,7 @@ impl ManagementStore for FakeCatalog {
     }
 
     fn delete_setting(&self, key: &str) -> BoxFuture<'_, OpResult<()>> {
-        if !*self.lossy_deletes.lock().unwrap() {
+        if !*self.lossy_deletes.lock().unwrap() && !*self.lossy_setting_deletes.lock().unwrap() {
             self.settings.lock().unwrap().remove(key);
         }
         Box::pin(async { Ok(()) })

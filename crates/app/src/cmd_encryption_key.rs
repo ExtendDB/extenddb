@@ -24,7 +24,7 @@
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use extenddb_server::key_file::{COMMAND_SLOTS, KeyFile, init_key_store};
+use extenddb_server::key_file::KeyFile;
 use extenddb_storage::key_commands::{self, KekFile, KeyCommandError, KeyStores, RunFlags};
 use extenddb_storage::management_store::{ManagementStore, SettingsStore};
 use extenddb_storage::migrations::{CatalogMigrations, CatalogStatus, MigrationError, Target};
@@ -227,14 +227,11 @@ impl Context {
     /// Set up the locked key store before any key is read (RFC-0000 section
     /// 7, the last rows). A command that reads a KEK file holds a KEK.
     fn init_key_store(&self, kek_in_use: bool) -> Result<(), Failure> {
-        let protection = init_key_store(
+        crate::util::init_command_key_store(
             kek_in_use,
             self.config.auth.encryption.require_locked_memory,
-            COMMAND_SLOTS,
         )
-        .map_err(Failure::new)?;
-        tracing::info!("Locked key store: {protection}");
-        Ok(())
+        .map_err(Failure::new)
     }
 }
 

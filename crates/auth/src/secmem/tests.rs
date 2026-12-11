@@ -21,7 +21,7 @@ fn a_slot_before_init_is_a_heap_buffer() {
 #[test]
 fn slots_are_distinct_refused_when_full_and_wiped_when_freed() {
     let stores = [
-        ("unlocked", Arc::new(Store::unlocked(3))),
+        ("unlocked", Arc::new(Store::unlocked(3).unwrap())),
         ("locked", Arc::new(Store::locked(3).unwrap())),
     ];
     for (name, store) in stores {
@@ -224,8 +224,39 @@ fn required_bytes_rounds_up_to_pages() {
         (20_001, (20_001 * SLOT_BYTES).div_ceil(page) * page),
     ];
     for (slots, bytes) in cases {
-        assert_eq!(required_bytes(slots), bytes, "{slots} slots");
+        assert_eq!(required_bytes(slots), Some(bytes), "{slots} slots");
     }
+}
+
+/// A slot count whose bytes do not fit is refused, not wrapped. The counts
+/// below wrap to a small or zero byte count when multiplied unchecked:
+/// `2^59 * 32` is `2^64`, which is 0, and `usize::MAX` rounds up to page 0.
+/// A wrapped size would give a store with a few bytes and a free list of
+/// that many slots, whose slots then point outside the region.
+#[test]
+fn a_slot_count_that_overflows_is_refused_not_wrapped() {
+    let page = platform::page_size();
+    let wraps_to_zero = 1usize << (usize::BITS - 5);
+    let too_big_for_an_allocation = (usize::MAX >> 1) / SLOT_BYTES + 1;
+    for slots in [
+        wraps_to_zero,
+        wraps_to_zero + 1,
+        too_big_for_an_allocation,
+        usize::MAX,
+    ] {
+        assert_eq!(required_bytes(slots), None, "{slots} slots");
+        let locked = Store::locked(slots).err().expect("locked store refused");
+        let unlocked = Store::unlocked(slots).err().expect("unlocked store refused");
+        for error in [locked, unlocked] {
+            assert_eq!(error.call, "size", "{slots} slots");
+            let text = error.to_string();
+            assert!(text.contains("[auth.cache] max_entries"), "{text}");
+            assert!(!text.contains("memlock"), "{text}");
+        }
+    }
+    // The largest count that fits is not refused for its size.
+    let largest = (usize::MAX >> 1) / page * page / SLOT_BYTES;
+    assert!(required_bytes(largest).is_some());
 }
 
 /// The refusal names the bytes, the call and both fixes, and no key.
@@ -309,7 +340,7 @@ fn memlock_limit_child_process() {
         "1 MiB store refused: call {}, errno {}",
         error.call, error.errno
     );
-    assert_eq!(error.bytes, required_bytes(slots));
+    assert_eq!(Some(error.bytes), required_bytes(slots));
     assert!(
         matches!(error.call, "mlock" | "mmap"),
         "{}: {error}",
@@ -323,7 +354,7 @@ fn memlock_limit_child_process() {
     assert_ne!(small.protection, Protection::Unlocked);
     drop(small);
 
-    assert_eq!(init_unlocked(4), Protection::Unlocked);
+    assert_eq!(init_unlocked(4), Ok(Protection::Unlocked));
     assert_eq!(protection(), Protection::Unlocked);
     assert_eq!(init(4), Ok(Protection::Unlocked), "the first call decides");
     let slot = KeySlot::from_bytes(&[3; SLOT_BYTES]).unwrap();
