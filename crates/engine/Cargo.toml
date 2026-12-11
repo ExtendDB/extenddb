@@ -80,6 +80,12 @@ tempfile = "3"
 # Captures the import and export access log in the tests of its escapes.
 tracing-subscriber = { workspace = true }
 
+# The filesystem store opened without the ancestor rule, for the backup tests
+# that run on a real store root (`FilesystemStore::open_without_ancestor_rule`).
+# By path with no version, so the published manifest leaves it out.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+extenddb-backup-store = { path = "../backup-store", features = ["test-util"] }
+
 # The export file's directory sync reads the error number of a failure, and
 # its tests lower the file size limit and check the effective uid.
 # `tests/private_modes.rs` sets umask 0.

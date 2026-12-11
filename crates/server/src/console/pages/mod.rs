@@ -205,6 +205,9 @@ fn op_error_message(e: extenddb_storage::management_store::OpError) -> String {
 }
 
 #[cfg(test)]
+mod create_cached_created_at_tests;
+
+#[cfg(test)]
 mod tests {
     use axum::http::header::LOCATION;
 
