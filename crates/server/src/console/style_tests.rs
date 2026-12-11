@@ -35,7 +35,8 @@ pub(crate) fn inline_styles(text: &str) -> Vec<String> {
                 .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '\\' | '/'));
         let is_element = before == Some('<');
         let is_set = ["setattribute", "createelement"].iter().any(|call| {
-            lower[..at].ends_with(&format!("{call}('")) || lower[..at].ends_with(&format!("{call}(\""))
+            lower[..at].ends_with(&format!("{call}('"))
+                || lower[..at].ends_with(&format!("{call}(\""))
         });
         if is_attribute || is_element || is_set {
             let end = (at + 40).min(bytes.len());
@@ -236,7 +237,10 @@ fn the_script_marks_the_active_window_link() {
         ),
         "{update}"
     );
-    assert!(update.contains("querySelectorAll('.window-link')"), "{update}");
+    assert!(
+        update.contains("querySelectorAll('.window-link')"),
+        "{update}"
+    );
     let css = include_str!("assets/console.css");
     assert!(css.contains(".con-win-link-on{"));
 }
