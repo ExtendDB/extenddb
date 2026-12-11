@@ -414,7 +414,17 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
             pause.release();
             Some(page)
         };
-        let ((), page) = tokio::join!(held_write, during_hold);
+        // A row that does not finish in time is a failure, so a regression
+        // that leaves a write waiting fails the test at a deadline.
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            tokio::join!(held_write, during_hold)
+        })
+        .await;
+        let Ok(((), page)) = joined else {
+            pause.release();
+            failures.push(format!("{hold}: the row did not finish within 120 s"));
+            continue;
+        };
         let Some((first_page, position)) = page else {
             failures.push(format!("{hold}: the write did not reach the pause"));
             continue;
