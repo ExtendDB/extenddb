@@ -711,6 +711,17 @@ jobs:
           AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
         run: python3 -m pytest tests/test_dev_mode_clock_skew.py -v
 
+      # Starts and stops servers of its own from the dev-mode build, with no
+      # configuration file, on ports it picks.
+      - name: Run dev-mode foreground configuration tests
+        env:
+          EXTENDDB_TEST_ENDPOINT: http://127.0.0.1:18444
+          EXTENDDB_TEST_DEV_MODE: "1"
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
+          AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        run: python3 -m pytest tests/test_dev_mode_foreground.py -v
+
   run-rust-integration:
     runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     # The job took 33 min 21 s on #740's merge queue run and 29 min 39 s on
