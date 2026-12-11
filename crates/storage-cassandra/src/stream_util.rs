@@ -141,9 +141,8 @@ pub fn new_shared_hlc(instance_id: &str) -> SharedHlc {
 /// A sequence number taken for a stream record of one shard that is not
 /// stored yet. Until it is dropped, [`read_limit`] keeps `get_stream_records`
 /// below it on that shard. A write keeps it until the batch that stores the
-/// record returns: a transaction in the task of [`run_record_batches`], a
-/// single-item write or delete in the task of `data::write_batches`, which
-/// may split its statements over several batches.
+/// record returns, in the task of `data::write_batches` that runs the write's
+/// batches, which a single-item write or delete may split over several.
 #[must_use]
 pub struct UnstoredSequence {
     hlc: SharedHlc,
@@ -250,47 +249,6 @@ pub fn read_limit(hlc: &SharedHlc, shard_id: &str) -> String {
         clock.unstored.remove(shard_id);
     }
     clock.generate()
-}
-
-/// Send `batches`, the last of which stores the stream record whose number
-/// `unstored` holds, in a task that owns the hold until the batches return.
-/// A caller dropped while they run (a client that disconnects) does not
-/// release the number, and the record the batches store later is still
-/// above the reader's position. With no hold the batches run on the caller's
-/// task.
-///
-/// # Errors
-/// Returns the driver's error of the first batch that fails.
-pub async fn run_record_batches(
-    session: &Arc<crate::cassandra_util::CassandraSession>,
-    batches: Vec<cdrs_tokio::query::QueryBatch>,
-    unstored: Option<UnstoredSequence>,
-    account_id: &str,
-) -> Result<(), cdrs_tokio::error::Error> {
-    use crate::cassandra_util::PolicySession as _;
-
-    let held = unstored.is_some();
-    let session = Arc::clone(session);
-    let account_id = account_id.to_owned();
-    let run = async move {
-        if held {
-            crate::test_hooks::before_stream_record_batch(&account_id).await;
-        }
-        for batch in batches {
-            session.run_batch(batch).await?;
-        }
-        drop(unstored);
-        Ok(())
-    };
-    if !held {
-        return run.await;
-    }
-    match tokio::spawn(run).await {
-        Ok(result) => result,
-        Err(error) => Err(cdrs_tokio::error::Error::General(format!(
-            "stream record batch task: {error}"
-        ))),
-    }
 }
 
 /// Compute the shard ID for a given partition key and table ID.

@@ -352,6 +352,30 @@ impl CassandraEngine {
             .await
     }
 
+    /// Run a transaction member's `batches`, the last of which stores the
+    /// stream record whose number `unstored` holds, as [`run_batches`] runs a
+    /// write's. `context` names the batches in the error.
+    pub(super) async fn run_record_batches(
+        &self,
+        keyspace: &str,
+        batches: Vec<QueryBatch>,
+        unstored: Option<UnstoredSequence>,
+        account_id: &str,
+        context: &str,
+    ) -> Result<(), StorageError> {
+        let record = unstored.map(|unstored| RecordBatch {
+            batch: batches.len().saturating_sub(1),
+            unstored: Some(unstored),
+            account_id: account_id.to_owned(),
+        });
+        let hooks = Hooks {
+            stops: false,
+            in_flight: false,
+        };
+        self.run_batches(keyspace, batches, record, hooks, context)
+            .await
+    }
+
     /// Run `batches` in order, stopping at the first that fails.
     ///
     /// Before the batch that stores the stream record a test can pause the
