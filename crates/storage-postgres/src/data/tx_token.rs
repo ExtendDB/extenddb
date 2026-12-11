@@ -110,7 +110,7 @@ async fn committed_fingerprint(
 
 /// What one read of `pg_locks` shows of the backend that holds a token lock.
 #[derive(Debug, PartialEq, Eq)]
-enum Holder {
+pub(super) enum Holder {
     /// It holds this send's request lock.
     ThisRequest,
     /// It holds a request lock of another fingerprint.
@@ -126,7 +126,7 @@ enum Holder {
 /// no other shared advisory lock. `pg_locks` shows a bigint advisory key
 /// with its high half in `classid`, its low half in `objid` and `objsubid`
 /// 1.
-async fn token_holder(
+pub(super) async fn token_holder(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     token_key: &str,
     request_key: &str,

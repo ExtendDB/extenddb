@@ -16,7 +16,8 @@ use extenddb_storage::error::StorageError;
 use sqlx::postgres::PgPoolOptions;
 
 use super::tx_token::{
-    TOKEN_LOCK_SEED, check_idempotency_token_in_tx, check_idempotency_token_passes, token_lock_keys,
+    TOKEN_LOCK_SEED, check_idempotency_token_in_tx, check_idempotency_token_passes, token_holder,
+    token_lock_keys,
 };
 
 /// A pool on the server's maintenance database whose sessions use the
@@ -295,5 +296,56 @@ async fn a_holder_seen_without_a_request_lock_answers_in_progress() {
         );
     }
     ending.rollback().await.expect("roll the holder back");
+    drop_schema(pool, &schema).await;
+}
+
+/// Advisory locks are per database, and so is the holder lookup: a backend
+/// in another database of the server that holds the same token and request
+/// keys is no holder here.
+#[tokio::test]
+async fn a_holder_in_another_database_is_no_holder_here() {
+    let Some((pool, schema)) = scratch("otherdb").await else {
+        return;
+    };
+    let token = format!("tok-{schema}");
+    let other_db = format!("token_other_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {other_db}")))
+        .execute(&pool)
+        .await
+        .expect("create the other database");
+    let base = std::env::var("EXTENDDB_TEST_PG_CONNECTION_STRING").expect("connection string");
+    let other = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{}/{other_db}", base.trim().trim_end_matches('/')))
+        .await
+        .expect("connect to the other database");
+    let (request_b, token_key) = token_lock_keys(ACCOUNT, &token, FP_B);
+    let (request_a, _) = token_lock_keys(ACCOUNT, &token, FP_A);
+    let mut there = other.begin().await.expect("begin in the other database");
+    for (key, lock) in [
+        (&request_b, "pg_advisory_xact_lock_shared"),
+        (&token_key, "pg_advisory_xact_lock"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {lock}(hashtextextended($1, $2))"
+        )))
+        .bind(key)
+        .bind(TOKEN_LOCK_SEED)
+        .execute(&mut *there)
+        .await
+        .expect("lock in the other database");
+    }
+    let mut here = pool.begin().await.expect("begin here");
+    let holder = token_holder(&mut here, &token_key, &request_a)
+        .await
+        .expect("read pg_locks");
+    assert_eq!(holder, None);
+    here.rollback().await.expect("rollback here");
+    there.rollback().await.expect("rollback there");
+    other.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {other_db}")))
+        .execute(&pool)
+        .await
+        .expect("drop the other database");
     drop_schema(pool, &schema).await;
 }
