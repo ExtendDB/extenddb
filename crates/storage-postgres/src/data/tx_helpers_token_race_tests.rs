@@ -3,7 +3,8 @@
 
 //! Concurrent token checks of a TransactWriteItems (#1718). Each round
 //! starts its sends at one barrier, and each send keeps its transaction
-//! open 100 ms after its check, as a send does while it writes. The answers
+//! open until every send of the round has its answer and 100 ms more, as
+//! a send does while it writes. The answers
 //! are the service's (measured in us-east-1 on 2026-12-10, 8 sends released
 //! together, client retries off): sends of a committed token replay, or
 //! answer a mismatch for other parameters; while a send runs, a send of the
@@ -37,11 +38,20 @@ async fn burst_holding(
     hold: Duration,
 ) -> Vec<Result<(), StorageError>> {
     let start = Arc::new(tokio::sync::Barrier::new(fingerprints.len()));
+    // Every send has its answer before any send's transaction ends, so a
+    // slow send cannot find the winner rolled back and take the token a
+    // second time.
+    let answered = Arc::new(tokio::sync::Barrier::new(fingerprints.len()));
     let sends: Vec<_> = fingerprints
         .iter()
         .map(|fingerprint| {
-            let (pool, token, start, fingerprint) =
-                (pool.clone(), token.to_owned(), start.clone(), *fingerprint);
+            let (pool, token, start, answered, fingerprint) = (
+                pool.clone(),
+                token.to_owned(),
+                start.clone(),
+                answered.clone(),
+                *fingerprint,
+            );
             tokio::spawn(async move {
                 // The transaction opens before the barrier, so a send that
                 // opens a new connection does not start after the others
@@ -55,6 +65,7 @@ async fn burst_holding(
                 .await
                 .expect("the check waited on another send");
                 if !hold.is_zero() {
+                    answered.wait().await;
                     tokio::time::sleep(hold).await;
                 }
                 tx.rollback().await.expect("rollback");
