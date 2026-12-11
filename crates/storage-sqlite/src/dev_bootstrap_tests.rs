@@ -99,8 +99,16 @@ async fn a_value_that_is_not_utf8_is_refused_only_where_an_admin_is_written() {
     assert!(matches!(started, Ok(None)), "{started:?}");
 
     for (user, password, text) in [
-        (not_utf8(), None, "EXTENDDB_ADMIN_USER must contain valid UTF-8"),
-        (None, not_utf8(), "EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8"),
+        (
+            not_utf8(),
+            None,
+            "EXTENDDB_ADMIN_USER must contain valid UTF-8",
+        ),
+        (
+            None,
+            not_utf8(),
+            "EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8",
+        ),
     ] {
         let engine = self::engine().await;
         let started = engine.bootstrap_dev_rows(user, password).await;

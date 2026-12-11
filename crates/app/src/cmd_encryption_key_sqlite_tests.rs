@@ -108,8 +108,8 @@ impl Deployment {
             (None, None),
             &mut |_| {},
         )
-            .await
-            .expect("init");
+        .await
+        .expect("init");
 
         let keks = [1u8, 2, 3].map(|n| {
             let path = dir.path().join(format!("kek-{n}"));

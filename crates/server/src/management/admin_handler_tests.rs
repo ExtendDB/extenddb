@@ -37,8 +37,8 @@ async fn create(ip: &str, name: &str, password: &str) -> (Response, Fixture) {
 async fn change(ip: &str, name: &str, password: &str) -> Response {
     let f = Fixture::new().await;
     let state = f.management_state_over(f.catalog.clone()).await;
-    let request = serde_json::from_value(serde_json::json!({ "password": password }))
-        .expect("request");
+    let request =
+        serde_json::from_value(serde_json::json!({ "password": password })).expect("request");
     change_admin_password(
         State(state),
         Fixture::admin_headers(),
