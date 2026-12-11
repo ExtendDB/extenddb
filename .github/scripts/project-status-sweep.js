@@ -51,10 +51,16 @@
  * NEEDS ATTENTION.
  *
  * GitHub read errors: an INTERNAL error that names cards is answered from the
- * error's own data without those cards. Any other one is read again in
- * smaller pages, down to one card, which is stepped over if it still fails.
+ * error's own data without those cards. A named card whose error sits inside
+ * its issue or PR keeps its own fields; when those already leave it alone
+ * (archived on the board, Auto status Off, or a Status the sweep does not
+ * manage, such as Done) it is counted under "not returned by GitHub" and is
+ * not a problem. Every other card GitHub does not return is unreadable: a
+ * problem, and the run is degraded. Any other INTERNAL error is
+ * read again in smaller pages, down to one card, which is stepped over (and
+ * unreadable) if it still fails.
  * The run stops, red and with nothing changed, when more than MAX_UNREADABLE
- * cards cannot be read, when reading the board passes READ_DEADLINE_MS, or
+ * cards are unreadable, when reading the board passes READ_DEADLINE_MS, or
  * when another error stops the read. The health card gets the reason only if it
  * was already read; otherwise it keeps its old text, because a card GitHub
  * could not return may be the health card, and writing a new one would
@@ -85,6 +91,7 @@ const MIN_RATE_REMAINING = 500;
 const RETRIES = 2;
 const PAGE_SIZE = 50;
 // More unreadable cards than this means GitHub is broadly failing, not one bad card.
+// Cards GitHub does not return that their own fields already leave alone do not count.
 const MAX_UNREADABLE = 5;
 // Time the board read may take, from the first read. The job has 10 minutes; this
 // leaves room for the token steps, the Status writes and the health card.
@@ -285,6 +292,18 @@ function lastMove(content) {
   return (content.moves?.nodes ?? []).filter((e) => e.project?.number === PROJECT_NUMBER).at(-1);
 }
 
+/**
+ * Why a card is left alone whatever its issue or PR says, from the card's own
+ * fields (board archive, Auto status, Status), or null.
+ */
+function ownSkip(item) {
+  if (item.isArchived) return 'archived';
+  if (item.hold?.name === HOLD_OFF) return 'auto status off';
+  const current = item.status?.name ?? null;
+  if (current !== null && rank(current) === -1) return `status "${current}" not managed`;
+  return null;
+}
+
 /** Decide what to do with one board item: { target } or { skip: reason }. */
 function decide(item) {
   if (item.isArchived) return { skip: 'archived' };
@@ -292,10 +311,10 @@ function decide(item) {
   if (!c) return { skip: 'inaccessible' };
   if (c.__typename !== 'PullRequest' && c.__typename !== 'Issue') return { skip: 'draft item' };
   if (c.state !== 'OPEN') return { skip: 'closed' };
-  if (item.hold?.name === HOLD_OFF) return { skip: 'auto status off' };
+  const own = ownSkip(item);
+  if (own) return { skip: own };
 
   const current = item.status?.name ?? null;
-  if (current !== null && rank(current) === -1) return { skip: `status "${current}" not managed` };
 
   // A person moved this card: keep it until the work changes again.
   const move = lastMove(c);
@@ -336,9 +355,13 @@ const ITEMS_PATH = ['organization', 'projectV2', 'items', 'nodes'];
 /**
  * The error carries the page GitHub could build. When every error sits inside
  * a card (path organization.projectV2.items.nodes.<i>...), return that page
- * without those cards and count them. A card the error touched is never kept:
- * its status or hold value may have been nulled by the error, and decide()
- * would act on that. Any other error shape returns null.
+ * without those cards, and list each of them in `unread`. A card the error
+ * touched is never decided. Its own fields (board archive, Auto status,
+ * Status) are passed on as `item` only when every error for it sits inside its
+ * `content`: GraphQL nulls only the field that failed, and `content` may be
+ * null, so the card's other fields are what GitHub stored. Any other error on
+ * the card may have nulled those fields, so its `item` is null. Any other
+ * error shape returns null.
  */
 function salvagePage(err) {
   const paths = (err.errors ?? []).map((e) => e.path);
@@ -352,11 +375,23 @@ function salvagePage(err) {
   const { hasNextPage, endCursor } = items.pageInfo ?? {};
   // A page that says more follows must say where, or the rest of the board would be dropped silently.
   if (typeof hasNextPage !== 'boolean' || (hasNextPage && typeof endCursor !== 'string')) return null;
-  const bad = new Set(paths.map((path) => path[ITEMS_PATH.length]).filter((i) => i >= 0 && i < items.nodes.length));
-  const nodes = items.nodes.filter((node, i) => node && !bad.has(i));
+  const at = ITEMS_PATH.length;
+  // Card index -> whether every error for it sits inside its content.
+  const touched = new Map();
+  for (const path of paths) {
+    const i = path[at];
+    if (i < 0 || i >= items.nodes.length) continue;
+    touched.set(i, (touched.get(i) ?? true) && path[at + 1] === 'content');
+  }
+  const nodes = [];
+  const unread = [];
+  items.nodes.forEach((node, i) => {
+    if (node && !touched.has(i)) nodes.push(node);
+    else unread.push({ item: node && touched.get(i) ? node : null });
+  });
   return {
     data: { ...err.data, organization: { projectV2: { ...p, items: { ...items, nodes } } } },
-    unreadable: items.nodes.length - nodes.length,
+    unread,
   };
 }
 
@@ -405,7 +440,7 @@ async function readPage(github, after, sleep, log = () => {}, budget = { level: 
         (err) => notStop(err) && (last || !isInternal(err)),
       );
       consume(data.organization.projectV2.items.nodes.length);
-      return { data, unreadable: 0 };
+      return { data, unread: [] };
     } catch (err) {
       if (!isInternal(err)) throw err;
       // Public log: field names, list positions and GitHub's request id, never card data.
@@ -414,7 +449,7 @@ async function readPage(github, after, sleep, log = () => {}, budget = { level: 
       log(`GitHub internal error reading ${size} card(s) at path ${paths.join(' | ') || '(none given)'}${requestId ? `, request id ${requestId}` : ''}`);
       const salvaged = salvagePage(err);
       if (salvaged) {
-        consume(salvaged.data.organization.projectV2.items.nodes.length + salvaged.unreadable);
+        consume(salvaged.data.organization.projectV2.items.nodes.length + salvaged.unread.length);
         return salvaged;
       }
       if (!last) {
@@ -424,7 +459,7 @@ async function readPage(github, after, sleep, log = () => {}, budget = { level: 
       const data = await withRetry(() => call(SKIP_QUERY), sleep, notStop);
       const p = data.organization.projectV2;
       Object.assign(budget, { level: 0, stickyLeft: 0 });
-      return { data: { ...data, organization: { projectV2: { ...p, items: { ...p.items, nodes: [] } } } }, unreadable: 1 };
+      return { data: { ...data, organization: { projectV2: { ...p, items: { ...p.items, nodes: [] } } } }, unread: [{ item: null }] };
     }
   }
   throw new Error('unreachable');
@@ -505,7 +540,8 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   let heartbeat = null;
   let after = null;
   let cost = 0;
-  let unreadable = 0;
+  let unreadable = 0; // cards GitHub did not return that the sweep might have moved
+  let hidden = 0; // every card GitHub did not return, the unreadable ones included
   let reads = 0;
 
   const budget = { level: 0, stickyLeft: 0, deadline: clock() + READ_DEADLINE_MS, clock };
@@ -513,8 +549,18 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   try {
     do {
       reads += 1;
-      const { data, unreadable: n } = await readPage(github, after, sleep, (m) => core.info(`Read ${reads}: ${m}`), budget);
-      unreadable += n;
+      const { data, unread } = await readPage(github, after, sleep, (m) => core.info(`Read ${reads}: ${m}`), budget);
+      for (const u of unread) {
+        hidden += 1;
+        // A card left alone whatever its content says needs no content: not a problem.
+        const own = u.item ? ownSkip(u.item) : null;
+        if (own) {
+          const key = `not returned by GitHub, ${own}`;
+          skipped[key] = (skipped[key] ?? 0) + 1;
+        } else {
+          unreadable += 1;
+        }
+      }
       if (unreadable > MAX_UNREADABLE) {
         throw new Stop(`GitHub could not return more than ${MAX_UNREADABLE} board cards; stopped instead of skipping them one by one, nothing was changed.`);
       }
@@ -627,9 +673,10 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
   let outcome = failed || stopReason ? 'failed' : problems.length ? 'degraded' : 'ok';
   const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
   const label = dryRun ? 'DRY RUN' : outcome === 'ok' ? 'OK' : 'NEEDS ATTENTION';
-  // A card GitHub could not return, or a read that stopped early, may hide the health card;
-  // adding a new one would leave a duplicate, so without one in hand the run fails and says why.
-  const cardUnsafe = (unreadable || stopReason) && !heartbeat;
+  // A card GitHub could not return (even one left alone), or a read that stopped early, may
+  // hide the health card; adding a new one would leave a duplicate, so without one in hand
+  // the run fails and says why.
+  const cardUnsafe = (hidden || stopReason) && !heartbeat;
   const cardWritten = project && !cardUnsafe
     ? await writeHeartbeat({
       github,
@@ -657,12 +704,12 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
       why = stopReason
         ? `${stopReason} See the board's "${HEARTBEAT_PREFIX}" card.`
         : `${failed} card update(s) failed; see the board's "${HEARTBEAT_PREFIX}" card.`;
-    } else if (cardUnsafe && stopReason && unreadable) {
-      why = `${stopReason} ${notSeen} (it may be one of the ${unreadable} unreadable card(s)).`;
+    } else if (cardUnsafe && stopReason && hidden) {
+      why = `${stopReason} ${notSeen} (it may be one of the ${hidden} card(s) that could not be read).`;
     } else if (cardUnsafe && stopReason) {
       why = `${stopReason} ${notSeen}.`;
     } else if (cardUnsafe) {
-      why = `${unreadable} card(s) could not be read. ${notSeen} (it may be one of them). `
+      why = `${hidden} card(s) could not be read. ${notSeen} (it may be one of them). `
         + `${moves.length} card(s) ${dryRun ? 'would move' : 'moved'}.`;
     } else {
       why = `Could not write the board's "${HEARTBEAT_PREFIX}" card; check the GitHub App's install and permissions.`;
