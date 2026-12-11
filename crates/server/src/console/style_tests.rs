@@ -29,10 +29,11 @@ pub(crate) fn inline_styles(text: &str) -> Vec<String> {
         let before = lower[..at].chars().next_back();
         let after = lower[at + 5..].trim_start_matches([' ', '\t', '\n', '\r']);
         let is_attribute = after.starts_with('=')
-            && before.is_some_and(|c| c.is_ascii_whitespace() || c == '"' || c == '\'' || c == '\\');
+            && before
+                .is_some_and(|c| c.is_ascii_whitespace() || c == '"' || c == '\'' || c == '\\');
         let is_element = before == Some('<');
-        let is_set = lower[..at].ends_with("setattribute('")
-            || lower[..at].ends_with("setattribute(\"");
+        let is_set =
+            lower[..at].ends_with("setattribute('") || lower[..at].ends_with("setattribute(\"");
         if is_attribute || is_element || is_set {
             let end = (at + 40).min(bytes.len());
             found.push(text[at.saturating_sub(10)..end].to_owned());
@@ -49,10 +50,8 @@ fn console_files() -> Vec<PathBuf> {
             let path = entry.expect("dir entry").path();
             if path.is_dir() {
                 walk(&path, out);
-            } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("rs" | "js")
-            ) && path.file_name().and_then(|n| n.to_str()) != Some("style_tests.rs")
+            } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "js"))
+                && path.file_name().and_then(|n| n.to_str()) != Some("style_tests.rs")
             {
                 out.push(path);
             }
@@ -127,7 +126,7 @@ fn every_class_the_pages_name_is_in_the_stylesheet() {
                 .next_back()
                 .is_none_or(|c| matches!(c, '"' | ' ' | '\'' | '\\'));
             // The part classes of metrics.js end in a name the script adds.
-            let built = name == "con-seg-";
+            let built = name == "con-seg";
             if boundary && !built && !css.contains(&format!(".{name}{{")) {
                 missing.push(format!("{}: {name}", file.display()));
             }
@@ -143,7 +142,10 @@ fn every_class_the_pages_name_is_in_the_stylesheet() {
 fn each_latency_part_has_a_colour_class() {
     let css = include_str!("assets/console.css");
     for name in ["auth", "authz", "throttle", "dispatch", "response"] {
-        assert!(css.contains(&format!(".con-seg-{name}{{background:#")), "{name}");
+        assert!(
+            css.contains(&format!(".con-seg-{name}{{background:#")),
+            "{name}"
+        );
     }
     let script = include_str!("assets/metrics.js");
     assert!(script.contains("const SEG_NAMES=['auth','authz','throttle','dispatch','response'];"));
@@ -159,7 +161,8 @@ fn the_layout_links_the_stylesheet_and_holds_no_inline_style() {
         (None, Some("https://127.0.0.1:8443")),
         (Some("1.2.3 · catalog 4"), Some("https://127.0.0.1:8443")),
     ] {
-        let page = html::layout_full_with_url("T", "<nav></nav>", "<p>x</p>", version, Some("t"), url);
+        let page =
+            html::layout_full_with_url("T", "<nav></nav>", "<p>x</p>", version, Some("t"), url);
         assert!(
             page.contains(r#"<link rel="stylesheet" href="/console/assets/console.css">"#),
             "{page}"
