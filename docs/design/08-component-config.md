@@ -94,38 +94,28 @@ fn load_config(cli: &Cli) -> Result<AppConfig, anyhow::Error> {
 [server]
 bind_addr = "0.0.0.0"
 port = 18443
-max_connections = 10000
+region = "us-east-1"     # Region for SigV4 validation and the ARNs the server issues
 request_timeout_secs = 30
-shutdown_drain_secs = 30       # Time to wait for in-flight requests before force-closing
-max_request_size_bytes = 16777216  # 16 MB
 
 [server.tls]
 enabled = true
 cert_path = "/etc/extenddb/tls/cert.pem"
 key_path = "/etc/extenddb/tls/key.pem"
 
-[server.rate_limit]
-global_rps = 0          # 0 = disabled
-per_table_rps = 0       # 0 = disabled
-
 [storage]
 backend = "postgres"     # "postgres" | future: "sqlite", "mysql"
 
 [storage.postgres]
-connection_string = "postgresql://localhost:5432/extenddb"  # Set credentials via env var in production
+connection_string = "postgresql://localhost:5432/extenddb_catalog"  # Set credentials via env var in production
 pool_size = 20
 # catalog_pool_size = 20   # management pool, defaults to pool_size; minimum 10
 
 [auth]
-provider = "builtin"     # "none" | "builtin" | "aws_iam" | future: "azure_ad"
-region = "us-east-1"     # Region for SigV4 validation
+provider = "builtin"     # the only provider `serve` accepts
 # The credential encryption key is not read from this file: `extenddb init` generates it
 # and stores it in the catalog `settings` table (see docs/manuals/10-security-model.md).
 # With [auth.encryption] key_file set, the catalog holds that key wrapped under the
 # key-encryption key in the named file (see docs/manuals/05-admin-guide.md, Encryption Key).
-credential_cache_ttl_secs = 300
-policy_cache_ttl_secs = 300
-timestamp_skew_secs = 300
 
 [auth.encryption]
 # key_file = "/etc/extenddb/kek"   # set after `extenddb encryption-key switch --yes`; unset keeps the catalog key
@@ -137,57 +127,28 @@ max_item_size_bytes = 409600           # 400 KB
 max_partition_key_size_bytes = 2048
 max_sort_key_size_bytes = 1024
 max_attribute_name_bytes = 65535
-max_index_key_name_length = 255
-max_nesting_depth = 32
 max_expression_length_bytes = 4096
-max_expression_attribute_names = 100
-max_expression_attribute_values = 100
-max_projected_attributes = 100
 
 # Table & index limits
 max_tables_per_account = 2500
 max_gsis_per_table = 20
 max_lsis_per_table = 5
-max_item_collection_size_gb = 10
 
 # Throughput limits
 per_table_max_rcu = 40000
 per_table_max_wcu = 40000
 per_account_max_rcu = 80000
 per_account_max_wcu = 80000
-per_partition_max_rcu = 3000
-per_partition_max_wcu = 1000
 
 # Operation limits
-batch_get_max_items = 100
-batch_get_max_response_bytes = 16777216   # 16 MB
-batch_write_max_items = 25
-transact_get_max_items = 100
-transact_write_max_items = 100
-query_scan_max_response_bytes = 1048576   # 1 MB
 list_tables_max_per_page = 100
 
 [logging]
 level = "info"           # trace, debug, info, warn, error
 format = "json"          # "json" | "pretty" (human-readable)
-request_logging = true   # Log every request
 # Logging output is determined by launch mode:
 #   extenddb serve → syslog (facility: daemon, ident: extenddb)
 #   Read logs with: journalctl -t extenddb
-
-[metrics]
-enabled = true
-endpoint = "/metrics"    # JSON metrics endpoint path
-
-[ttl]
-enabled = true
-scan_interval_secs = 60
-batch_size = 100         # Items to delete per scan cycle
-
-[streams]
-default_shard_count = 4
-retention_hours = 24
-cleanup_interval_secs = 3600
 ```
 
 ## 4. Configuration Types
