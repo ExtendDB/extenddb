@@ -159,6 +159,101 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
     })
 }
 
+/// The check the handler makes of a request body before it authenticates the
+/// caller, for a body whose [`nesting_depth`] is `depth`. An empty body passes
+/// (the service checks it after authentication). A body within
+/// [`UNAUTHENTICATED_PARSE_DEPTH`] is read by [`check_request_value`], a deeper
+/// one by [`check_request_syntax`]. Neither builds a tree.
+pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
+    if body.is_empty() {
+        Ok(())
+    } else if depth <= UNAUTHENTICATED_PARSE_DEPTH {
+        check_request_value(body, depth)
+    } else {
+        check_request_syntax(body)
+    }
+}
+
+/// Read a request body whose [`nesting_depth`] is `depth` as
+/// [`parse_request_value`] does, and build nothing. It gives the answer
+/// `parse_request_value` gives for every body, the refusal of a body nested
+/// past the ceiling and the retry of a number with leading zeros included, but
+/// holds no tree: the handler calls it for a body within
+/// [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication, so an
+/// unauthenticated request costs memory in proportion to its depth, not to
+/// its size. A 16 MiB array of numbers builds a tree of about 550 MB in
+/// [`parse_request_value`] (#1416).
+///
+/// It drives the same deserializer through `deserialize_any`, as
+/// `Value::deserialize` does, so every syntax fault, string check and number
+/// range check is the parser's own.
+pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
+    if depth > MAX_REQUEST_JSON_DEPTH {
+        return Err(serialization_refusal());
+    }
+    read_json(body, |body| {
+        let mut de = serde_json::Deserializer::from_slice(body);
+        de.disable_recursion_limit();
+        Skip::deserialize(&mut de)?;
+        de.end()
+    })
+}
+
+/// A JSON value read and dropped, element by element.
+struct Skip;
+
+impl<'de> Deserialize<'de> for Skip {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(SkipVisitor)
+    }
+}
+
+struct SkipVisitor;
+
+impl<'de> serde::de::Visitor<'de> for SkipVisitor {
+    type Value = Skip;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Skip, E> {
+        Ok(Skip)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Skip, E> {
+        Ok(Skip)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Skip, E> {
+        Ok(Skip)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Skip, E> {
+        Ok(Skip)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Skip, E> {
+        Ok(Skip)
+    }
+
+    fn visit_unit<E>(self) -> Result<Skip, E> {
+        Ok(Skip)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Skip, A::Error> {
+        while seq.next_element::<Skip>()?.is_some() {}
+        Ok(Skip)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Skip, A::Error> {
+        while map.next_key::<Skip>()?.is_some() {
+            map.next_value::<Skip>()?;
+        }
+        Ok(Skip)
+    }
+}
+
 /// Run `read` on `body`. When it fails and a number in `body` is written with
 /// leading zeros, run it again on the body without them, since the service
 /// reads such a number as the decimal number it spells and `serde_json`
@@ -509,7 +604,11 @@ mod tests {
                     if let (Ok(value), Some(spelled)) = (&parsed, reads_as) {
                         assert_eq!(*value, parse(spelled).unwrap(), "row {row}");
                     }
-                    for answer in [parsed.map(drop), check_request_syntax(body)] {
+                    for answer in [
+                        parsed.map(drop),
+                        check_request_syntax(body),
+                        check_request_value(body, nesting_depth(body)),
+                    ] {
                         match answer {
                             Ok(()) => assert!(reads_as.is_some(), "row {row} must be refused"),
                             Err(DynamoDbError::SerializationException(m)) => {
@@ -552,5 +651,58 @@ mod tests {
             assert!(depth > UNAUTHENTICATED_PARSE_DEPTH, "{} bytes", body.len());
             assert!(check_request_syntax(body).is_ok(), "{} bytes", body.len());
         }
+    }
+
+    #[test]
+    fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
+        // The pre-auth check of a shallow body must refuse exactly the bodies
+        // the parse refuses. Each seed is cut short at every length and has
+        // each byte replaced by each of a set of bytes (quote, escape, control
+        // byte, high byte, digit, structural bytes); every result gets the
+        // same answer from both.
+        let seeds: [&[u8]; 6] = [
+            br#"{"TableName":"t","Item":{"pk":{"S":"a\u00e9\n"},"n":{"N":"12"},"l":{"L":[{"BOOL":true},{"NULL":true}]}}}"#,
+            br#"{"x": 01, "a": [00, -01, 01.5, 1e5, 1E-5, -0], "m": {"y": null}}"#,
+            b"{\"k\":\"caf\xc3\xa9\",\"b\":[1,2,[3,[4]]]}",
+            br#"[1e400]"#,
+            br#"{"a":"\ud83d\ude00","b":"\ud83d"}"#,
+            br#"  [ ]  "#,
+        ];
+        let bytes = [
+            b'"', b'\\', b'{', b'}', b'[', b']', b',', b':', b'0', b'-', b'.', b'e', b'+', 0x00,
+            0x0c, 0x1f, 0x7f, 0x80, 0xff, b' ',
+        ];
+        let mut checked = 0_usize;
+        let mut refused = 0_usize;
+        let mut run = |body: &[u8]| {
+            let depth = nesting_depth(body);
+            let parsed = parse_request_value(body, depth).map(drop);
+            let checked_value = check_request_value(body, depth);
+            assert_eq!(
+                parsed.is_ok(),
+                checked_value.is_ok(),
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
+            if let (Err(a), Err(b)) = (&parsed, &checked_value) {
+                assert_eq!(a.to_string(), b.to_string());
+                refused += 1;
+            }
+            checked += 1;
+        };
+        for seed in seeds {
+            for cut in 0..=seed.len() {
+                run(&seed[..cut]);
+            }
+            for at in 0..seed.len() {
+                for b in bytes {
+                    let mut body = seed.to_vec();
+                    body[at] = b;
+                    run(&body);
+                }
+            }
+        }
+        assert!(checked > 2000, "{checked}");
+        assert!(refused > 500 && refused < checked, "{refused} of {checked}");
     }
 }

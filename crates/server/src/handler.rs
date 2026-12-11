@@ -107,23 +107,18 @@ pub(crate) async fn handle_request(
     // MissingAuthenticationTokenException, and a body of one space is
     // SerializationException). So an empty body is parsed, and refused, only
     // after authentication. Any other body within serde_json's default depth
-    // is parsed here, as it always was. A deeper one only has its syntax
-    // checked, by a walk that does not recurse, until the caller is
-    // authenticated, so no unauthenticated request makes this thread recurse
-    // past that depth (see request_parse).
+    // is read here with the parser's own rules, as it always was, but builds no
+    // tree. A deeper one only has its syntax checked, by a walk that does not
+    // recurse. Neither holds memory in proportion to the body, and the body is
+    // parsed once the caller is authenticated (see request_parse; #1416). No
+    // check before authentication reads a member of the body: the operation
+    // comes from the X-Amz-Target header, and the table name, ARN and limit
+    // checks run in `authorize_request`.
     let depth = crate::request_parse::nesting_depth(&body);
-    let pre_auth_input = if body.is_empty() {
-        None
-    } else if depth <= crate::request_parse::UNAUTHENTICATED_PARSE_DEPTH {
-        match crate::request_parse::parse_request_value(&body, depth) {
-            Ok(v) => Some(v),
-            Err(e) => return error_response(&e, &request_id),
-        }
-    } else if let Err(e) = crate::request_parse::check_request_syntax(&body) {
+    let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
+    if let Err(e) = pre_auth_check {
         return error_response(&e, &request_id);
-    } else {
-        None
-    };
+    }
 
     // --- Auth segment ---
     let auth_start = std::time::Instant::now();
@@ -134,14 +129,11 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let auth_us = auth_start.elapsed().as_micros() as f64;
 
-    // An empty body, or one deeper than the pre-auth depth, is parsed now, on
-    // a thread whose stack `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match pre_auth_input {
-        Some(v) => v,
-        None => match crate::request_parse::parse_request_value(&body, depth) {
-            Ok(v) => v,
-            Err(e) => return error_response(&e, &request_id),
-        },
+    // The body is parsed now, on a thread whose stack
+    // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
+    let input: Value = match crate::request_parse::parse_request_value(&body, depth) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e, &request_id),
     };
 
     let account_id: Arc<str> = match &identity {

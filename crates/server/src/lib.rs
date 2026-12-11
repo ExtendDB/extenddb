@@ -36,6 +36,8 @@ mod repeated_headers;
 mod request_attributes;
 mod request_helpers;
 mod request_parse;
+#[cfg(test)]
+mod request_parse_memory_tests;
 mod request_syntax;
 mod request_tags;
 mod response;
