@@ -286,3 +286,64 @@ async fn test_a_claimed_update_dropped_with_its_batch_in_flight_keeps_the_index_
     )
     .await;
 }
+
+/// A 100,000-byte item written from a host 5 s ahead of the nodes, then
+/// deleted. The delete's first batch carries the item's cells' write time and
+/// its row's delete the claim's write time, so the next claim on the key is
+/// seen: a second claim taken right after the first answers
+/// TransactionConflict. A row's delete at the cells' write time would hide the
+/// first claim, and both would apply.
+async fn the_next_claims_after_a_delete_of_an_item_written_ahead(name: &str) {
+    let shape = ttl_table();
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, name, shape).await;
+    let expiry = future_expiry();
+    let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), Some(&expiry));
+    lead_update_item_timestamps(&key_info.account_id, Duration::from_secs(5));
+    put(&engine, &key_info, shape, &item).await;
+    clear_update_item_losses(&key_info.account_id);
+    engine
+        .delete_item(
+            &key_info,
+            &key_of(&item),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            stream_capture(shape).as_ref(),
+        )
+        .await
+        .unwrap();
+    let key = key_of(&item);
+    let first = engine
+        .acquire_ttl_mutation_claim(&key_info, &key, None)
+        .await
+        .expect("the first claim after the delete applies");
+    let second = engine
+        .acquire_ttl_mutation_claim(&key_info, &key, None)
+        .await;
+    let held = matches!(second, Err(StorageError::TransactionConflict(_)));
+    engine
+        .release_ttl_mutation_claim(&key_info, &key, first)
+        .await;
+    if let Ok(claim) = second {
+        engine
+            .release_ttl_mutation_claim(&key_info, &key, claim)
+            .await;
+    }
+    assert!(
+        held,
+        "a second claim applied right after the first, so the delete hid the first claim"
+    );
+}
+
+#[tokio::test]
+async fn test_the_next_claim_after_a_large_delete_of_an_item_written_ahead_is_seen() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_the_next_claim_after_a_large_delete_of_an_item_written_ahead_is_seen",
+        the_next_claims_after_a_delete_of_an_item_written_ahead("LargeAheadClaims"),
+    )
+    .await;
+}
