@@ -142,6 +142,9 @@ pub struct FilesystemStore {
     /// removals made so far; `None` except in the crate's own tests, which
     /// pause the walk at a chosen entry to drop the call there.
     removal_hook: Option<RemovalHook>,
+    /// Whether `validate` applies the ancestor rule; `false` only for a store
+    /// opened with the `test-util` constructor that skips it.
+    ancestor_rule: bool,
 }
 
 /// The deletion walk's removal hook; set only through the `test-util`
@@ -157,7 +160,23 @@ impl FilesystemStore {
     /// Returns an error when the root path is empty, the root does not exist,
     /// cannot be resolved, or is not a directory.
     pub async fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let root = root.as_ref();
+        Self::open_with(root.as_ref(), true).await
+    }
+
+    /// [`Self::open`] without the ancestor rule, at `open` and at
+    /// `validate`: the root's own owner-only rule and every other check
+    /// still apply. For tests of the store's callers on a host where an
+    /// ancestor of every directory belongs to a third user (`/` owned by
+    /// the overflow uid in a user namespace), where `open` refuses every
+    /// root. Compiles only with the `test-util` feature; not part of the
+    /// supported API surface.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub async fn open_without_ancestor_rule(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with(root.as_ref(), false).await
+    }
+
+    async fn open_with(root: &Path, ancestor_rule: bool) -> Result<Self, StoreError> {
         if root.as_os_str().is_empty() {
             return Err(StoreError::Other(
                 "the backup root path is empty; name the directory".to_owned(),
@@ -175,10 +194,15 @@ impl FilesystemStore {
                 canonical.display()
             )));
         }
-        check_root_ownership(&canonical, &meta)?;
+        if ancestor_rule {
+            check_root_ownership(&canonical, &meta)?;
+        } else {
+            check_owner_only(&canonical, &meta)?;
+        }
         Ok(Self {
             root: canonical,
             removal_hook: None,
+            ancestor_rule,
         })
     }
 
@@ -724,13 +748,18 @@ impl FilesystemStore {
         // blocking thread and not the runtime, and a caller's timeout on
         // this future can fire.
         let root = self.root.clone();
+        let ancestor_rule = self.ancestor_rule;
         tokio::task::spawn_blocking(move || {
             let meta = std::fs::symlink_metadata(&root).map_err(|e| {
                 StoreError::io(format!("backup root {} is not usable", root.display()), e)
             })?;
             check_root_is_directory(&root, &meta)?;
             check_root_location(&root)?;
-            check_root_ownership(&root, &meta)
+            if ancestor_rule {
+                check_root_ownership(&root, &meta)
+            } else {
+                check_owner_only(&root, &meta)
+            }
         })
         .await
         .map_err(|e| StoreError::Other(format!("root check task failed: {e}")))??;

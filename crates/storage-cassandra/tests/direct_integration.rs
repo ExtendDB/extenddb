@@ -101,8 +101,17 @@ mod transact_get_items;
 #[cfg(feature = "test-hooks")]
 #[path = "direct/transact_token_support.rs"]
 mod transact_token_support;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_commit_window.rs"]
+mod transact_write_commit_window;
 #[path = "direct/transact_write_items.rs"]
 mod transact_write_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_marked_reads.rs"]
+mod transact_write_marked_reads;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_planted_rows.rs"]
+mod transact_write_planted_rows;
 #[cfg(feature = "test-hooks")]
 #[path = "direct/transact_write_prepare_window.rs"]
 mod transact_write_prepare_window;
@@ -131,6 +140,9 @@ mod transact_write_token_in_flight;
 #[cfg(feature = "test-hooks")]
 #[path = "direct/transact_write_token_recovery.rs"]
 mod transact_write_token_recovery;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_uncommitted_reads.rs"]
+mod transact_write_uncommitted_reads;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
 #[cfg(feature = "test-hooks")]

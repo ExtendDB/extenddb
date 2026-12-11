@@ -21,6 +21,7 @@ pub mod ddl;
 mod delete_item;
 mod idempotency_token;
 pub mod index;
+mod marked_rows;
 mod put_get_item;
 mod query;
 mod query_helpers;

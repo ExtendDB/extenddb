@@ -677,6 +677,10 @@ impl CassandraEngine {
         if any_failed {
             Err(reasons)
         } else {
+            crate::test_hooks::transact_prepared::after_prepare(transact_write_op_account_id(
+                &ops[0],
+            ))
+            .await;
             Ok(computed)
         }
     }
@@ -1198,7 +1202,12 @@ impl CassandraEngine {
 
         // TODO: Execute COMMIT operations for each item in parallel
         // For now, sequential execution
-        for (op, prepared_item) in ops.iter().zip(prepared_items) {
+        for (member, (op, prepared_item)) in ops.iter().zip(prepared_items).enumerate() {
+            crate::test_hooks::transact_prepared::before_commit_of_member(
+                transact_write_op_account_id(op),
+                member,
+            )
+            .await?;
             self.commit_single_operation(
                 op,
                 prepared_item.as_deref(),
@@ -3215,7 +3224,10 @@ fn ledger_sk(
 /// Reconstruct a `SortKeyValue` from the text representation stored in `LedgerOp`.
 ///
 /// `sk_col` encodes the type ("`sk_s`" → S, "`sk_n`" → N, "`sk_b`" → B).
-fn ledger_sk_to_sort_key(sk_col: &str, sk_val: &str) -> Result<SortKeyValue, StorageError> {
+pub(super) fn ledger_sk_to_sort_key(
+    sk_col: &str,
+    sk_val: &str,
+) -> Result<SortKeyValue, StorageError> {
     match sk_col {
         "sk_s" => Ok(SortKeyValue::S(sk_val.to_owned())),
         "sk_n" => {
