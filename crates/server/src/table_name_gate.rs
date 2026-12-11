@@ -312,13 +312,15 @@ fn bare_name_error(name: &str, location: &str) -> DynamoDbError {
 /// refuse. The sentence from `at 'requestItems'` onward is the service's; the
 /// offending key alone is rendered where the service renders the whole map.
 ///
-/// `BatchWriteItem` refuses a key for its account segment only when the
-/// segment carries U+0000; any other bad account segment is passed on to the
+/// `BatchWriteItem` refuses a `table/` ARN key for its account segment only
+/// when the segment carries U+0000; any other bad account segment is passed on to the
 /// cross-account answer for an account that does not exist, `Access is
 /// denied`. Measured 2026-11-06: a letter and 13 digits got `Access is denied`
 /// on every request, and U+0000 and 11 digits got either that or the map-key
 /// constraint from one request to the next. `BatchGetItem` refused all four
-/// here on every request.
+/// here on every request. A key of another resource type (`backup/`,
+/// `Table/`, `global-table/`) is always refused with the map-key text, as on
+/// main, whatever its account.
 fn check_request_items_keys(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
@@ -330,8 +332,13 @@ fn check_request_items_keys(operation: &str, input: &Value) -> Result<(), Dynamo
         if key.starts_with("arn:") {
             let refused = match arn_gate::table_arn_fault(key) {
                 None => false,
+                // Only a table ARN that `arn::parse` reads goes on to the
+                // cross-account answer; a key of another resource type
+                // (`backup/`, `Table/`, `global-table/`) keeps this refusal.
                 Some(arn_gate::ArnFault::Account) if operation == "BatchWriteItem" => {
-                    extenddb_core::arn::fields(key).is_some_and(|f| f.account.contains('\u{0}'))
+                    extenddb_core::arn::parse(key).is_none()
+                        || extenddb_core::arn::fields(key)
+                            .is_some_and(|f| f.account.contains('\u{0}'))
                 }
                 Some(_) => true,
             };
@@ -921,6 +928,30 @@ mod tests {
                 one(&k, "requestItems", arn_gate::MAP_KEYS_ARN),
                 "{op}"
             );
+        }
+    }
+
+    /// A key that is a `backup/` or `global-table/` ARN keeps the map-key
+    /// constraint; without the refusal the request would reach the engine and
+    /// answer `ResourceNotFoundException`.
+    #[test]
+    fn batch_keys_of_another_resource_type_keep_the_map_key_text() {
+        for key in [
+            "arn:aws:dynamodb:us-east-1:123456789012:backup/t367name",
+            "arn:aws:dynamodb::123456789012:global-table/t367name",
+            "arn:aws:dynamodb:us-east-1:123456789012:Table/t367name",
+            "arn:aws:dynamodb:us-east-1::backup/t367name",
+            "arn:aws:dynamodb:us-east-1::Table/t367name",
+            "arn:aws:dynamodb:::global-table/t367name",
+            "arn:aws:dynamodb:::backup/t367name",
+        ] {
+            for op in ["BatchGetItem", "BatchWriteItem"] {
+                assert_eq!(
+                    message(op, json!({ "RequestItems": { key: {} } })).unwrap(),
+                    one(key, "requestItems", arn_gate::MAP_KEYS_ARN),
+                    "{op} {key}"
+                );
+            }
         }
     }
 
