@@ -135,6 +135,8 @@ pub(crate) fn capture_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard
     let subscriber = tracing_subscriber::fmt()
         .with_writer(move || writer.clone())
         .with_ansi(false)
+        // TRACE, so a leak through `debug!`, `trace!` or a span field is caught.
+        .with_max_level(tracing::Level::TRACE)
         .finish();
     (logs, tracing::subscriber::set_default(subscriber))
 }
@@ -312,6 +314,31 @@ async fn the_refusal_log_line_does_not_hold_the_principal() {
         "{text}"
     );
     assert!(text.contains("5 failed attempts and 0 in flight"), "{text}");
+    assert!(!text.contains("not-a-real-secret"), "{text}");
+    assert!(!text.contains("forged line"), "{text}");
+}
+
+#[tokio::test]
+async fn the_ip_refusal_log_line_does_not_hold_the_principal() {
+    let store = MemoryStore::default();
+    for n in 0..MAX_FAILURES_PER_IP {
+        fail_times(&store, &format!("user{n}"), "198.51.100.86", 1).await;
+    }
+    // A made-up secret sent in the name field, from the limited address.
+    let principal = "not-a-real-secret\nERROR forged line";
+
+    let (logs, _guard) = capture_logs();
+    assert_eq!(
+        begin_login(&store, principal, peer("198.51.100.86"))
+            .await
+            .err(),
+        Some(LoginRefusal::TooManyAttempts(SOURCE_LIMITED))
+    );
+    let text = logs.text();
+    assert!(
+        text.contains("WARN") && text.contains("IP rate limit: 198.51.100.86 has"),
+        "{text}"
+    );
     assert!(!text.contains("not-a-real-secret"), "{text}");
     assert!(!text.contains("forged line"), "{text}");
 }
