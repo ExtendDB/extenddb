@@ -178,8 +178,10 @@ async fn begin_login_from(
         })?;
     if recorded_for_pair + pair_in_flight > MAX_FAILURES_PER_PRINCIPAL {
         // The principal is not logged. It is the caller's text, and a client
-        // can send a password in the name field. The source address and the
-        // counts are enough to find the caller.
+        // can send a password in the name field. The source and the counts
+        // say which limit refused and how far over it was. The source is the
+        // IPv4 address or the IPv6 /64 prefix (`limiter_source`), so for an
+        // IPv6 caller the line does not name one host.
         tracing::warn!(
             "Login refused: a principal from {} has {recorded_for_pair} failed attempts \
              and {} in flight in window",
