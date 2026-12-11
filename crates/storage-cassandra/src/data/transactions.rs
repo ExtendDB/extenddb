@@ -1156,6 +1156,13 @@ impl CassandraEngine {
     }
 
     /// Execute ROLLBACK phase: clean up prepared items.
+    ///
+    /// Every op is rolled back, even after the rollback of one fails, for
+    /// example on a database error, so that the ops after it do not keep this
+    /// transaction's markers. If an op failed, the ledger entry stays for the
+    /// recovery worker, whose statements apply only to a row that holds this
+    /// transaction's marker. The first error is returned, and the only caller
+    /// logs it and builds its answer from the reasons of PREPARE alone.
     async fn execute_rollback_phase(
         &self,
         account_keyspace: &str,
@@ -1168,13 +1175,15 @@ impl CassandraEngine {
 
         // TODO: Execute ROLLBACK operations for each item in parallel
         // For now, sequential execution
+        let mut first_error = None;
         for op in ops {
             if let Err(e) = self.rollback_single_operation(op, txn_id).await {
                 tracing::error!("execute_rollback_phase: rollback_single_operation failed: {e}");
-                // Continue rolling back other ops even if one fails, then return the error.
-                // For now, return immediately to preserve existing behaviour.
-                return Err(e);
+                first_error.get_or_insert(e);
             }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         // Delete transaction from ledger
@@ -2390,6 +2399,7 @@ impl CassandraEngine {
     ///
     /// For items created during PREPARE (`created_to_prepare=true)`: DELETE the item
     /// For existing items: Clear `prepared_txn_id` to restore unprepared state
+    /// For a key with no item: release this transaction's marker row
     async fn rollback_single_operation(
         &self,
         op: &TransactWriteOp<'_>,
@@ -2399,10 +2409,10 @@ impl CassandraEngine {
         // marker (the item's own prepared_txn_id fencing handles conflicts), so
         // there is nothing to roll back for it. A ConditionCheck on an ABSENT item
         // plants a created_to_prepare marker (see prepare_single_operation) and
-        // DOES need cleanup here — the generic logic below handles both: it reads
-        // the row (skipping this txn's own PREPARE), returns immediately if there
-        // is no row whatsoever, and otherwise deletes a created_to_prepare row or
-        // clears prepared_txn_id on a pre-existing one.
+        // DOES need cleanup here. The generic logic below handles both: it reads
+        // the row, returns at once if another writer's marker is on it, releases
+        // this txn's marker when the key holds no item, and otherwise deletes a
+        // created_to_prepare row or clears prepared_txn_id on a pre-existing one.
         let key_info = match op {
             TransactWriteOp::Put { key_info, .. }
             | TransactWriteOp::Delete { key_info, .. }
@@ -2421,17 +2431,50 @@ impl CassandraEngine {
         let pk_text = composite_pk_to_text(key, &key_info.key_schema)?;
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
 
-        // We need to check if this item was created during PREPARE (created_to_prepare=true)
-        // or if it was an existing item. Fetch the item to check.
-        let existing = self
-            .fetch_item_for_transaction(key_info, key, Some(txn_id))
-            .await?
-            .item;
-
-        // If item doesn't exist, it's already been cleaned up (idempotent)
-        if existing.is_none() {
+        // The statements below change the row only while it holds this
+        // transaction's marker. Every marker write needs a row with no marker
+        // or with the writer's own, and this transaction writes none after
+        // PREPARE, so a row that holds another marker has nothing to roll
+        // back: the read does not wait on it as PREPARE's read does.
+        //
+        // The read is at `LOCAL_SERIAL`, as COMMIT's read is: whether it finds
+        // an item decides between the DELETE of PREPARE's placeholder and the
+        // release below. A read at `LOCAL_QUORUM` does not see a PREPARE that
+        // Paxos accepted and did not commit, as when PREPARE's answer was
+        // lost. A read at `LOCAL_SERIAL` completes that proposal first.
+        let (sk, sk_col) = resolve_sk(key_info, key)?;
+        let read = Stmt::SerialRead;
+        let row = super::select_by_pk_at(
+            &self.session,
+            &keyspace,
+            &ddb_table,
+            "item_data, prepared_txn_id",
+            pk_text.as_str(),
+            sk.as_ref(),
+            sk_col.as_deref(),
+            read,
+        )
+        .await?
+        .filter(|_| !crate::test_hooks::rollback_read_missed(&key_info.account_id, &pk_text, read));
+        let marker: Option<Uuid> = row
+            .as_ref()
+            .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten());
+        if marker.is_some_and(|marker| marker != txn_id) {
             return Ok(());
         }
+        let existing: Option<String> =
+            row.and_then(|row| row.get_by_name("item_data").ok().flatten());
+
+        // No item: PREPARE's UPDATE-IF of an unconditional Delete, or a Delete
+        // whose read again finds the key absent, wrote the row. The row holds
+        // only the two marker columns, the row shape a TTL claim writes. Clear
+        // both if the marker is ours: clearing `prepared_txn_id` alone leaves
+        // the row, and a later `INSERT ... IF NOT EXISTS` on the key fails.
+        if existing.is_none() {
+            return self.release_ttl_claim(key_info, key, txn_id).await;
+        }
+
+        crate::test_hooks::rollback_write_failure(&key_info.account_id, &pk_text)?;
 
         // Try DELETE first (for items created during PREPARE with created_to_prepare=true).
         // If that fails, fall back to clearing prepared_txn_id (for pre-existing items).
