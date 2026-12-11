@@ -994,10 +994,11 @@ table and backup id from the request, in the server's region and the
 caller's account, whatever region or account the caller wrote (see the
 paragraph above the compatibility notes). A statement that names a backup ARN
 should therefore spell the server's region, or use `*` in the region field as
-the example does. The engine resolves a `BackupArn` of the caller's account
-under the server's region first and, if that names no backup, under the ARN as
-written (a backup created under an earlier `server.region`; see the upgrade
-manual); both are the same backup identity, which is what was evaluated. A
+the example does. The engine looks a `BackupArn` of the caller's account in
+the server's region up in that region, and one in another region up as
+written only (a backup created under an earlier `server.region`; see the
+upgrade manual); either way it acts on the table and backup id that were
+evaluated. A
 `CreateBackup` whose `TableName` is the table's ARN is evaluated on the
 `table/<name>` the ARN names.
 

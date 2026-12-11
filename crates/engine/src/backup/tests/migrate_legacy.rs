@@ -790,8 +790,9 @@ async fn a_lost_maintenance_claim_cancels_the_writers_token() {
     );
 }
 
-/// `<arn>` names the backup as DescribeBackup resolves it: another region
-/// written by the operator finds the backup this server issued. An ARN no
+/// `<arn>` names the backup as written or rebuilt in the server's region:
+/// another region written by the operator finds the backup this server
+/// issued (a request does not; the command keeps both spellings). An ARN no
 /// in-catalog backup has is refused; one a row of the configured store
 /// holds is already in the store.
 #[tokio::test]

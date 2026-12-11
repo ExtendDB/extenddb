@@ -1456,7 +1456,10 @@ caller's account in two steps: first the ARN rebuilt in the server's current
 region, then, if that names no backup and the caller wrote a different ARN, the
 ARN as written. So the ARN `ListBackups` reports for a pre-change backup keeps
 working; the same backup's ARN rewritten with the new region does not (it is
-`BackupNotFoundException`). `ListBackups` pages past such a backup: an
+`BackupNotFoundException`). Since #1880 (see that release's entry), an ARN in
+another region is looked up as written only, so the ARN `ListBackups` reports
+still works and another region's spelling of a backup names nothing.
+`ListBackups` pages past such a backup: an
 `ExclusiveStartBackupArn` in another region is accepted when it is the stored
 ARN of a listed backup, which is what `LastEvaluatedBackupArn` hands out, and
 refused with `ValidationException` "does not match the region" otherwise (including
