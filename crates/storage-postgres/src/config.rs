@@ -554,7 +554,10 @@ mod tests {
         )
         .expect_err("sslmode must be refused");
         let text = format!("{err:#}");
-        assert!(text.contains("sslmode, application_name and 1 other option(s)"), "{text}");
+        assert!(
+            text.contains("sslmode, application_name and 1 other option(s)"),
+            "{text}"
+        );
         assert!(!text.contains("Zq"), "{text}");
         let err = super::refuse_uncarried_options("postgresql://u@h:5432/d?options[x]=ZqVal")
             .expect_err("options[...] must be refused");
