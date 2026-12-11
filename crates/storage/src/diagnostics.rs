@@ -68,6 +68,20 @@ pub enum OrphanDrop {
     Failed(String),
 }
 
+/// A table that [`DiagnosticsStore::stuck_transitions`] found in a
+/// transitional status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StuckTable {
+    /// The table's name.
+    pub table_name: String,
+    /// The table's status, `CREATING` or `DELETING`.
+    pub status: String,
+}
+
+/// The reason the catalog consistency checks give on a backend that does not
+/// implement them: only the `PostgreSQL` backend implements them.
+const POSTGRES_ONLY: &str = "this check runs on PostgreSQL only";
+
 fn unsupported(operation: &str) -> DiagError {
     DiagError::Unsupported(format!(
         "{operation} is not implemented for this storage backend"
@@ -130,5 +144,69 @@ pub trait DiagnosticsStore: Send + Sync {
         _orphaned: Vec<String>,
     ) -> BoxFuture<'_, DiagResult<Vec<(String, OrphanDrop)>>> {
         Box::pin(async { Err(unsupported("dropping orphaned data relations")) })
+    }
+
+    /// The names of the secondary index rows in the catalog whose table has
+    /// no catalog row, for `extenddb catalog-check`.
+    ///
+    /// The default reports that the check runs on `PostgreSQL` only.
+    fn orphaned_index_entries(&self) -> BoxFuture<'_, DiagResult<Vec<String>>> {
+        Box::pin(async { Err(DiagError::Unsupported(POSTGRES_ONLY.to_owned())) })
+    }
+
+    /// The tables whose status has been `CREATING` or `DELETING` for more
+    /// than 10 minutes, for `extenddb catalog-check`.
+    ///
+    /// The default reports that the check runs on `PostgreSQL` only.
+    fn stuck_transitions(&self) -> BoxFuture<'_, DiagResult<Vec<StuckTable>>> {
+        Box::pin(async { Err(DiagError::Unsupported(POSTGRES_ONLY.to_owned())) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store that implements only the required methods.
+    struct Minimal;
+
+    impl DiagnosticsStore for Minimal {
+        fn count_tables(&self) -> BoxFuture<'_, DiagResult<i64>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn count_indexes(&self) -> BoxFuture<'_, DiagResult<i64>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn test_data_database_connection(
+            &self,
+            _key: &crate::server_components::KeySource,
+        ) -> BoxFuture<'_, DiagResult<String>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
+    /// The reason the default gives, or a panic naming what it returned.
+    fn unsupported_reason<T: std::fmt::Debug>(result: DiagResult<T>) -> String {
+        match result {
+            Err(DiagError::Unsupported(reason)) => reason,
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    /// The catalog consistency checks a store does not implement report
+    /// the reason `catalog-check` prints for them on such a backend.
+    #[test]
+    fn catalog_consistency_checks_default_to_postgres_only() {
+        let store = Minimal;
+        assert_eq!(
+            unsupported_reason(futures::executor::block_on(store.orphaned_index_entries())),
+            "this check runs on PostgreSQL only"
+        );
+        assert_eq!(
+            unsupported_reason(futures::executor::block_on(store.stuck_transitions())),
+            "this check runs on PostgreSQL only"
+        );
     }
 }

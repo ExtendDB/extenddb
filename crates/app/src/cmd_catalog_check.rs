@@ -7,28 +7,20 @@
 //! relations are gone, and catalog inconsistencies. Refuses to run while the
 //! server is up (PID file check).
 //!
-//! The data relations are named by the storage backend from catalog ids, so
-//! checks 1 and 2 run through the backend's `DiagnosticsStore`, which
-//! computes the expected names with the same functions the engine uses to
-//! create them. Checks 3 and 4 read the catalog with raw `sqlx` queries, as
-//! the command always has; they need direct access to cross-reference catalog
-//! rows against each other.
+//! Every check runs through the backend's `DiagnosticsStore`. The data
+//! relations are named by the storage backend from catalog ids, so for
+//! checks 1 and 2 the store computes the expected names with the same
+//! functions the engine uses to create them. Checks 3 and 4 cross-reference
+//! the catalog rows against each other.
 //!
-//! Only a PostgreSQL catalog answers those queries, so the command opens a
-//! PostgreSQL connection on PostgreSQL only. Another backend's connection
-//! string is not a PostgreSQL URL, and it can hold that backend's password.
-//! On another backend checks 3 and 4 do not run, checks 1 and 2 run if its
-//! `DiagnosticsStore` implements them, and the command prints each check
-//! that did not run with the reason.
+//! A check the backend's store does not implement does not run, and the
+//! command prints it with the reason the store gives.
 
 use clap::Args;
-use sqlx::postgres::PgPoolOptions;
 
 use extenddb_config as config;
 use extenddb_storage::diagnostics::{DiagError, OrphanDrop, StorageRelationCheck};
-
-/// Why checks 3 and 4 do not run on a backend other than PostgreSQL.
-const POSTGRES_ONLY: &str = "this check runs on PostgreSQL only";
+use extenddb_storage::diagnostics_store::DiagnosticsStoreError;
 
 #[derive(Args)]
 pub struct CatalogCheckArgs {
@@ -43,7 +35,7 @@ pub struct CatalogCheckArgs {
 
 // A linear sequence of 4 independent checks. Splitting it into helpers would
 // scatter the logic without improving readability, and each helper would need
-// the same pool and fix parameters threaded through.
+// the same store and fix parameters threaded through.
 #[allow(clippy::too_many_lines)]
 pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
     if !std::path::Path::new(&args.config).exists() {
@@ -91,15 +83,21 @@ pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
     let mut errors = 0u32;
     let mut not_run = 0u32;
 
-    // Connect to catalog, on PostgreSQL only (see the module comment).
-    let catalog_pool = if crate::util::is_postgres() {
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(app_config.storage.connection_config())
-            .await
-            .map_err(|e| anyhow::anyhow!("Cannot connect to catalog: {e}"))?;
+    // On PostgreSQL, the diagnostics store opens first: its connection is
+    // the catalog connection, and a catalog it cannot reach is refused here.
+    let opened = if crate::util::is_postgres() {
+        let store = extenddb_storage::diagnostics_store::create_diagnostics_store(
+            app_config.storage.connection_config(),
+        )
+        .await
+        .map_err(|e| match e {
+            DiagnosticsStoreError::ConnectionFailed(msg) => {
+                anyhow::anyhow!("Cannot connect to catalog: {msg}")
+            }
+            e => anyhow::anyhow!("Cannot open the storage backend's diagnostics: {e}"),
+        })?;
         println!("Connected to catalog.");
-        Some(pool)
+        Some(store)
     } else {
         None
     };
@@ -114,7 +112,7 @@ pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
     // On another backend, the catalog status as `verify` reads it, before
     // the diagnostics store opens: the read writes nothing, so a catalog
     // that no `init` created is refused and not created.
-    if catalog_pool.is_none()
+    if opened.is_none()
         && let Some(migrations) = extenddb_storage::migrations::installed()
     {
         use extenddb_storage::migrations::{CatalogStatus, MigrationError, Target, advice};
@@ -145,11 +143,14 @@ pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
     // The backend's own view of its data relations. It connects to the data
     // database the catalog names, and refuses a catalog that names none, as
     // this command always has.
-    let diag_store = extenddb_storage::diagnostics_store::create_diagnostics_store(
-        app_config.storage.connection_config(),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("Cannot open the storage backend's diagnostics: {e}"))?;
+    let diag_store = match opened {
+        Some(store) => store,
+        None => extenddb_storage::diagnostics_store::create_diagnostics_store(
+            app_config.storage.connection_config(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Cannot open the storage backend's diagnostics: {e}"))?,
+    };
     // A store that does not implement the comparison gives the reason that
     // checks 1 and 2 print.
     let compared = diag_store.check_storage_relations(&key_source).await;
@@ -224,53 +225,43 @@ pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
 
     // Check 3: Indexes without parent table in catalog.
     println!("--- Checking for orphaned index catalog entries...");
-    if let Some(catalog_pool) = &catalog_pool {
-        let orphaned_indexes: Vec<(String,)> = sqlx::query_as(
-            "SELECT i.index_name FROM indexes i \
-             LEFT JOIN tables t ON i.table_id = t.table_id \
-             WHERE t.table_id IS NULL",
-        )
-        .fetch_all(catalog_pool)
-        .await?;
-        if orphaned_indexes.is_empty() {
+    match diag_store.orphaned_index_entries().await {
+        Ok(orphaned_indexes) if orphaned_indexes.is_empty() => {
             println!("  OK: No orphaned index catalog entries.");
-        } else {
+        }
+        Ok(orphaned_indexes) => {
             println!(
                 "  FOUND: {} orphaned index catalog entries:",
                 orphaned_indexes.len()
             );
-            for (name,) in &orphaned_indexes {
+            for name in &orphaned_indexes {
                 println!("    - {name}");
             }
             errors += u32::try_from(orphaned_indexes.len()).unwrap_or(u32::MAX);
         }
-    } else {
-        println!("  NOT RUN: {POSTGRES_ONLY}");
-        not_run += 1;
+        Err(DiagError::Unsupported(reason)) => {
+            println!("  NOT RUN: {reason}");
+            not_run += 1;
+        }
+        Err(e) => anyhow::bail!("Cannot check for orphaned index catalog entries: {e}"),
     }
 
     // Check 4: Tables stuck in transitional states.
     println!("--- Checking for stuck transitions...");
-    if let Some(catalog_pool) = &catalog_pool {
-        let stuck: Vec<(String, String)> = sqlx::query_as(
-            "SELECT table_name, table_status FROM tables \
-             WHERE table_status IN ('CREATING', 'DELETING') \
-             AND status_transition_at < NOW() - INTERVAL '10 minutes'",
-        )
-        .fetch_all(catalog_pool)
-        .await?;
-        if stuck.is_empty() {
-            println!("  OK: No stuck transitions.");
-        } else {
+    match diag_store.stuck_transitions().await {
+        Ok(stuck) if stuck.is_empty() => println!("  OK: No stuck transitions."),
+        Ok(stuck) => {
             println!("  FOUND: {} stuck table(s):", stuck.len());
-            for (name, status) in &stuck {
-                println!("    - {name} ({status})");
+            for table in &stuck {
+                println!("    - {} ({})", table.table_name, table.status);
             }
             errors += u32::try_from(stuck.len()).unwrap_or(u32::MAX);
         }
-    } else {
-        println!("  NOT RUN: {POSTGRES_ONLY}");
-        not_run += 1;
+        Err(DiagError::Unsupported(reason)) => {
+            println!("  NOT RUN: {reason}");
+            not_run += 1;
+        }
+        Err(e) => anyhow::bail!("Cannot check for stuck transitions: {e}"),
     }
 
     println!();

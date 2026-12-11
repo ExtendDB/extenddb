@@ -19,6 +19,8 @@ use sqlx::PgPool;
 
 use crate::data::catalog_check::CheckFailure;
 
+#[path = "catalog_rows_check.rs"]
+mod rows_check;
 #[path = "catalog_settings_read.rs"]
 mod settings_read;
 
@@ -263,6 +265,15 @@ impl extenddb_storage::diagnostics::DiagnosticsStore for PostgresCatalogStore {
                 .await
                 .map_err(|e| catalog_check_error(&e, budget, "nothing was dropped"))
         })
+    }
+    fn orphaned_index_entries(&self) -> BoxFuture<'_, DiagResult<Vec<String>>> {
+        Box::pin(rows_check::orphaned_index_entries(&self.pool))
+    }
+
+    fn stuck_transitions(
+        &self,
+    ) -> BoxFuture<'_, DiagResult<Vec<extenddb_storage::diagnostics::StuckTable>>> {
+        Box::pin(rows_check::stuck_transitions(&self.pool))
     }
 }
 
