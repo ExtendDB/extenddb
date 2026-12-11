@@ -268,7 +268,10 @@ fn rendered_per_level(message: String) -> String {
 /// The value of one type descriptor: `key` is the descriptor (`S`, `L`, ...)
 /// and `value` its payload. The error is the message; the caller turns it
 /// into its deserializer's error.
-fn from_descriptor(key: &str, value: serde_json::Value) -> Result<AttributeValue, String> {
+pub(crate) fn from_descriptor(
+    key: &str,
+    value: serde_json::Value,
+) -> Result<AttributeValue, String> {
     use serde_json::Value;
     match key {
         "S" => match value {

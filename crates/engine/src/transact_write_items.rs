@@ -546,36 +546,32 @@ fn parse_write_expressions(
     // an earlier item's).
     validate_value_map_nesting(values)?;
 
-    // Inside a transaction the service checks an Update item's
-    // UpdateExpression (syntax, the ordered semantic walk, overlapping paths)
-    // before its ConditionExpression, the reverse of UpdateItem; then the
-    // unused names and values; then, for a Put, the item's size and the
-    // item's nesting (measured: an oversize Put with an unused value reports
-    // the value, an oversize item one reports its size ahead of the next
-    // item's defects, and one item with a long attribute name, an oversize
-    // item and a deep item reports the name first and the nesting last).
+    // The service answers a fault of an Update item's ConditionExpression (a
+    // syntax error, a reserved word, an undefined name or value, an operand
+    // type) ahead of any fault of its UpdateExpression, as on UpdateItem
+    // (measured 2026-12-09); then the unused names and values;
+    // then, for a Put, the item's size and the item's nesting (measured: an
+    // oversize Put with an unused value reports the value, an oversize item
+    // one reports its size ahead of the next item's defects, and one item with
+    // a long attribute name, an oversize item and a deep item reports the name
+    // first and the nesting last). An empty ConditionExpression is refused by
+    // the condition parse (see `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
+    let condition = match condition_expression {
+        Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
+            expr,
+            &maps,
+            limits,
+            true,
+            ExpressionKind::Condition,
+        )?),
+        None => None,
+    };
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
             expr, &maps, limits,
         )?),
         None => None,
-    };
-    let condition = match condition_expression {
-        // A ConditionCheck's expression is required, so an empty string is
-        // parsed and refused as empty (measured 2026-10-27: `Invalid
-        // ConditionExpression: The expression can not be empty;`). Put,
-        // Delete and Update treat an empty string as no condition.
-        Some(expr) if twi.condition_check.is_some() || !expr.is_empty() => {
-            Some(crate::expression_helpers::parse_condition_checked(
-                expr,
-                &maps,
-                limits,
-                true,
-                ExpressionKind::Condition,
-            )?)
-        }
-        _ => None,
     };
     // Transactions accept names/values with no expression (unlike single-item
     // APIs); only check for unused refs when some expression is present.
@@ -687,7 +683,7 @@ async fn prepare_write_op(
             .map_err(storage_err_to_dynamo)?;
         let Some(condition) = condition else {
             // `parse_write_expressions` returns a condition for every
-            // ConditionCheck, an empty expression included, or its error.
+            // ConditionCheck, or its error (an empty one is refused there).
             return Err(DynamoDbError::ValidationException(
                 "ConditionCheck requires a ConditionExpression".to_owned(),
             ));
