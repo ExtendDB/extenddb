@@ -588,6 +588,17 @@ async fn get_item_attributes_to_get_repeated_name_is_reported_ahead_of_other_par
     })
     .await;
     assert_eq!(names, DUPLICATE_ATTRIBUTE_TEXT, "ExpressionAttributeNames");
+    let empty_map = get_item_attributes_to_get_answer(table, &["a", "a"], |r| {
+        r.set_expression_attribute_names(Some(HashMap::new()))
+    })
+    .await;
+    assert_eq!(empty_map, DUPLICATE_ATTRIBUTE_TEXT, "empty ExpressionAttributeNames");
+    // Beside a good list the empty map keeps its own refusal.
+    let good_list = get_item_attributes_to_get_answer(table, &["a", "b"], |r| {
+        r.set_expression_attribute_names(Some(HashMap::new()))
+    })
+    .await;
+    assert_eq!(good_list, "ExpressionAttributeNames must not be empty");
 }
 
 #[tokio::test]

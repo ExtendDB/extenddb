@@ -31,9 +31,11 @@ use crate::{DispatchMetrics, DispatchResult};
 ///
 /// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
 pub async fn handle_get_item(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // An empty ExpressionAttributeNames map waits for the name check below.
+    crate::attributes_to_get::defer_empty_names_map(&mut body, &ctx.limits);
     let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // A number the service cannot read in the key is reported ahead of the

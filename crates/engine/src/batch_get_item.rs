@@ -33,9 +33,16 @@ use crate::{DispatchMetrics, DispatchResult};
 ///
 /// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
 pub async fn handle_batch_get_item(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // An empty ExpressionAttributeNames map in a table with a bad
+    // AttributesToGet name waits for the name check below.
+    if let Some(tables) = body.get_mut("RequestItems").and_then(Value::as_object_mut) {
+        for table in tables.values_mut() {
+            crate::attributes_to_get::defer_empty_names_map(table, &ctx.limits);
+        }
+    }
     let input: BatchGetItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 

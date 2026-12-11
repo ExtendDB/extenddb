@@ -78,6 +78,8 @@ pub async fn handle_scan(
     } else {
         crate::validate_enum_fields(&body, &[select, return_consumed_capacity])?;
     }
+    // An empty ExpressionAttributeNames map waits for the name check below.
+    crate::attributes_to_get::defer_empty_names_map(&mut body, &ctx.limits);
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // Limit and the Segment range checks come first, then the Filter and
@@ -136,8 +138,12 @@ pub async fn handle_scan(
     // An empty, oversized or repeated AttributesToGet name comes after the
     // Limit and Segment range checks and ahead of the parameter mix, the
     // ExpressionAttributeNames and ExpressionAttributeValues usage checks and
-    // both ConditionalOperator checks (measured in Dec 2026; the mix with
-    // FilterExpression follows the ProjectionExpression row).
+    // both ConditionalOperator checks (measured in Dec 2026). Of the mix
+    // rows, only AttributesToGet with ProjectionExpression is measured for
+    // Scan. The same place also puts the name check ahead of these, not
+    // measured for Scan: a FilterExpression (valid, not parsing, with an
+    // undefined value, or empty), ScanFilter with ProjectionExpression or
+    // FilterExpression, and ProjectionExpression with FilterExpression.
     if let Some(attrs) = &input.attributes_to_get {
         crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
     }

@@ -517,6 +517,13 @@ async fn scan_attributes_to_get_repeated_name_is_reported_ahead_of_other_paramet
             .await,
         ),
         (
+            "empty ExpressionAttributeNames",
+            scan_attributes_to_get_answer(table, &["a", "a"], |r| {
+                r.set_expression_attribute_names(Some(std::collections::HashMap::new()))
+            })
+            .await,
+        ),
+        (
             "ExpressionAttributeValues without an expression",
             scan_attributes_to_get_answer(table, &["a", "a"], |r| {
                 r.expression_attribute_values(":v", s("x"))
@@ -568,6 +575,16 @@ async fn scan_attributes_to_get_repeated_name_comes_after_limit_and_segment_rang
         segments,
         "The parameter TotalSegments should be greater than or equal to 1"
     );
+}
+
+#[tokio::test]
+async fn scan_attributes_to_get_good_list_keeps_the_empty_names_map_refusal() {
+    let t = tables().await;
+    let msg = scan_attributes_to_get_answer(&t.simple_key_string, &["a", "b"], |r| {
+        r.set_expression_attribute_names(Some(std::collections::HashMap::new()))
+    })
+    .await;
+    assert_eq!(msg, "ExpressionAttributeNames must not be empty");
 }
 
 #[tokio::test]

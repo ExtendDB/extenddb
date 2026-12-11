@@ -349,6 +349,32 @@ async fn batch_get_attributes_to_get_repeated_name_is_reported_ahead_of_other_ta
         DUPLICATE_ATTRIBUTE_TEXT,
         "ExpressionAttributeNames"
     );
+    let item = create_item(table);
+    let empty_map = KeysAndAttributes::builder()
+        .keys(get_key(table, &item))
+        .set_expression_attribute_names(Some(HashMap::new()))
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .build()
+        .unwrap();
+    assert_eq!(
+        batch_get_attributes_to_get_answer(table, empty_map).await,
+        DUPLICATE_ATTRIBUTE_TEXT,
+        "empty ExpressionAttributeNames"
+    );
+    let item = create_item(table);
+    let good_list = KeysAndAttributes::builder()
+        .keys(get_key(table, &item))
+        .set_expression_attribute_names(Some(HashMap::new()))
+        .attributes_to_get("a")
+        .attributes_to_get("b")
+        .build()
+        .unwrap();
+    assert_eq!(
+        batch_get_attributes_to_get_answer(table, good_list).await,
+        "ExpressionAttributeNames must not be empty",
+        "empty ExpressionAttributeNames beside a good list"
+    );
     let missing = "no_such_table_for_atg_batch";
     let item = create_item(table);
     let missing_items = KeysAndAttributes::builder()

@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
@@ -72,6 +72,31 @@ pub(crate) fn check_raw(body: &Value, limits: &LimitsConfig) -> Result<(), Dynam
     };
     check_names(names, limits)
 }
+
+/// Drop an empty `ExpressionAttributeNames` map from `request` when its
+/// `AttributesToGet` holds a bad name.
+///
+/// The deserializer refuses an empty map (`ExpressionAttributeNames must not
+/// be empty`) before a handler runs, but the service answers the bad name
+/// first on `GetItem` and `Scan` (measured in Dec 2026). The handler's name
+/// check runs on the same list and refuses the request, so dropping the map
+/// never lets it through. Beside a good list the map stays and keeps its
+/// refusal.
+pub(crate) fn defer_empty_names_map(request: &mut Value, limits: &LimitsConfig) {
+    let empty_map = request
+        .get("ExpressionAttributeNames")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty);
+    if empty_map
+        && check_raw(request, limits).is_err()
+        && let Some(fields) = request.as_object_mut()
+    {
+        fields.remove("ExpressionAttributeNames");
+    }
+}
+
+#[cfg(test)]
+mod handler_tests;
 
 #[cfg(test)]
 mod tests {
@@ -151,6 +176,28 @@ mod tests {
             msg,
             "Attribute name is too large, must be less than 11 bytes"
         );
+    }
+
+    #[test]
+    fn an_empty_names_map_is_dropped_only_beside_a_bad_list() {
+        let limits = LimitsConfig::default();
+        let defer = |mut body: Value| {
+            defer_empty_names_map(&mut body, &limits);
+            body
+        };
+        let dropped = defer(json!({"ExpressionAttributeNames": {}, "AttributesToGet": ["a", "a"]}));
+        assert_eq!(dropped, json!({"AttributesToGet": ["a", "a"]}));
+        let dropped = defer(json!({"ExpressionAttributeNames": {}, "AttributesToGet": [""]}));
+        assert_eq!(dropped, json!({"AttributesToGet": [""]}));
+        for kept in [
+            json!({"ExpressionAttributeNames": {}, "AttributesToGet": ["a", "b"]}),
+            json!({"ExpressionAttributeNames": {}}),
+            json!({"ExpressionAttributeNames": {"#x": "x"}, "AttributesToGet": ["a", "a"]}),
+            json!({"ExpressionAttributeNames": {}, "AttributesToGet": ["a", 1, "a"]}),
+            json!({"ExpressionAttributeValues": {}, "AttributesToGet": ["a", "a"]}),
+        ] {
+            assert_eq!(defer(kept.clone()), kept);
+        }
     }
 
     #[test]
