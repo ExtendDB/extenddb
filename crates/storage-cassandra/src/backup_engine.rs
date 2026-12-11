@@ -371,7 +371,6 @@ struct RestoreJob {
     table_id: String,
     backup_arn: String,
     item_count: i64,
-    backup_size_bytes: i64,
     key_schema: Vec<KeySchemaElement>,
     attribute_definitions: Vec<AttributeDefinition>,
     /// The claim's fencing token on the target row.
@@ -1070,20 +1069,17 @@ impl CassandraEngine {
     /// Flip the target ACTIVE and mark its job record DONE in one lightweight
     /// transaction, conditioned on the table still being a CREATING target
     /// whose record is RUNNING under this claim's generation. `false` when
-    /// another owner (the reconciler) claimed the target first.
-    async fn activate_restore_target(
-        &self,
-        job: &RestoreJob,
-        item_count: i64,
-        table_size_bytes: i64,
-    ) -> Result<bool, StorageError> {
+    /// another owner (the reconciler) claimed the target first. ItemCount and
+    /// TableSizeBytes are 0 at ACTIVE, as the service reports a restored
+    /// table and as the store-backed restore writes them.
+    async fn activate_restore_target(&self, job: &RestoreJob) -> Result<bool, StorageError> {
         self.activate_restore_target_row(
             &job.account_id,
             &job.target_name,
             &job.table_id,
             job.generation,
-            item_count,
-            table_size_bytes,
+            0,
+            0,
         )
         .await
     }
@@ -1268,7 +1264,7 @@ impl CassandraEngine {
         &self,
         job: &RestoreJob,
         heartbeat: &JobHeartbeat,
-    ) -> Result<(i64, i64), CopyError> {
+    ) -> Result<i64, CopyError> {
         let key_info = TableKeyInfo {
             table_name: job.target_name.clone(),
             account_id: job.account_id.clone(),
@@ -1332,13 +1328,12 @@ impl CassandraEngine {
         // a payload read with nothing in flight; the write stage runs
         // RESTORE_WRITE_CONCURRENCY items at a time across bucket boundaries.
         let mut restored_count = 0_i64;
-        let mut restored_size = 0_i64;
         let mut writes = futures::stream::iter(0..bucket_count(job.item_count))
             .map(read_bucket)
             .buffered(RESTORE_READ_AHEAD_BUCKETS)
             .map_ok(|items| futures::stream::iter(items.into_iter().map(Ok)))
             .try_flatten()
-            .map_ok(|(item, item_len)| {
+            .map_ok(|(item, _)| {
                 let key_info = &key_info;
                 let indexes = &indexes;
                 async move {
@@ -1357,15 +1352,12 @@ impl CassandraEngine {
                     self.put_restored_item_at(key_info, indexes, &item, stamp)
                         .await
                         .map_err(CopyError::Failed)?;
-                    Ok::<usize, CopyError>(item_len)
+                    Ok::<(), CopyError>(())
                 }
             })
             .try_buffer_unordered(RESTORE_WRITE_CONCURRENCY);
         while let Some(result) = writes.next().await {
-            let item_len = result?;
-            #[allow(clippy::cast_possible_wrap)]
-            let item_len = item_len as i64;
-            restored_size = restored_size.saturating_add(item_len);
+            result?;
             restored_count += 1;
         }
         if restored_count != job.item_count {
@@ -1374,7 +1366,7 @@ impl CassandraEngine {
                 job.item_count
             ))));
         }
-        Ok((restored_count, job.backup_size_bytes.max(restored_size)))
+        Ok(restored_count)
     }
 
     /// The detached restore task: copy, then activate or remove. `heartbeat`
@@ -1386,7 +1378,7 @@ impl CassandraEngine {
         let outcome = self.copy_backup_into_target(&job, &heartbeat).await;
         drop(heartbeat);
         match outcome {
-            Ok((count, size)) => match self.activate_restore_target(&job, count, size).await {
+            Ok(count) => match self.activate_restore_target(&job).await {
                 Ok(true) => {
                     tracing::info!(
                         "Restored table {} from {} ({count} items); ACTIVE",
@@ -1626,7 +1618,6 @@ impl CassandraEngine {
             table_id,
             backup_arn,
             item_count: backup.item_count,
-            backup_size_bytes: backup.backup_size_bytes,
             key_schema,
             attribute_definitions,
             generation,

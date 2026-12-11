@@ -91,8 +91,14 @@ pub(super) fn check_input(
 ) -> Result<CheckedRequest, DynamoDbError> {
     let has_cond_op = input.conditional_operator.is_some();
 
-    // An explicitly empty KeyConditionExpression is rejected up front, before
-    // the expression-parameter-usage checks (matching real DynamoDB).
+    // An empty FilterExpression, then an empty KeyConditionExpression, is
+    // rejected up front, before the expression-parameter-usage checks and
+    // the Select check (matching real DynamoDB; see
+    // `expression_helpers::empty`).
+    crate::expression_helpers::empty::refuse_empty_expression(
+        input.filter_expression.as_deref(),
+        ExpressionKind::Filter,
+    )?;
     super::reject_empty_key_condition_expression(input.key_condition_expression.as_deref())?;
 
     // Build expression maps from request (used for expression-based parameters)
@@ -107,10 +113,7 @@ pub(super) fn check_input(
         .key_condition_expression
         .as_ref()
         .is_some_and(|s| !s.is_empty());
-    let has_filter_expr = input
-        .filter_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_filter_expr = input.filter_expression.is_some();
     let has_proj_expr = input
         .projection_expression
         .as_ref()
@@ -150,7 +153,7 @@ pub(super) fn check_input(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) if !expr.is_empty() => (
+                Some(expr) => (
                     Some(crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
@@ -160,7 +163,7 @@ pub(super) fn check_input(
                     )?),
                     None,
                 ),
-                _ => (None, None),
+                None => (None, None),
             }
         };
     if let Some(kc) = input.key_conditions.as_ref() {

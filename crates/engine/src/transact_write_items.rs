@@ -554,23 +554,18 @@ fn parse_write_expressions(
     // oversize Put with an unused value reports the value, an oversize item
     // one reports its size ahead of the next item's defects, and one item with
     // a long attribute name, an oversize item and a deep item reports the name
-    // first and the nesting last).
+    // first and the nesting last). An empty ConditionExpression is refused by
+    // the condition parse (see `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
     let condition = match condition_expression {
-        // A ConditionCheck's expression is required, so an empty string is
-        // parsed and refused as empty (measured 2026-10-27: `Invalid
-        // ConditionExpression: The expression can not be empty;`). Put,
-        // Delete and Update treat an empty string as no condition.
-        Some(expr) if twi.condition_check.is_some() || !expr.is_empty() => {
-            Some(crate::expression_helpers::parse_condition_checked(
-                expr,
-                &maps,
-                limits,
-                true,
-                ExpressionKind::Condition,
-            )?)
-        }
-        _ => None,
+        Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
+            expr,
+            &maps,
+            limits,
+            true,
+            ExpressionKind::Condition,
+        )?),
+        None => None,
     };
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
@@ -688,7 +683,7 @@ async fn prepare_write_op(
             .map_err(storage_err_to_dynamo)?;
         let Some(condition) = condition else {
             // `parse_write_expressions` returns a condition for every
-            // ConditionCheck, an empty expression included, or its error.
+            // ConditionCheck, or its error (an empty one is refused there).
             return Err(DynamoDbError::ValidationException(
                 "ConditionCheck requires a ConditionExpression".to_owned(),
             ));
