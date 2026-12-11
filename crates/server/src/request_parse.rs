@@ -20,11 +20,13 @@
 //! an over deep body only after it (measured 2026-11-19, us-east-1: unsigned, a
 //! 20000 wrapper PutItem is a `MissingAuthenticationTokenException`, and the
 //! same body without its last byte a `SerializationException`). The handler
-//! follows that order. It parses a body within [`UNAUTHENTICATED_PARSE_DEPTH`]
-//! before authentication unless it is empty. For a deeper body it runs only
-//! [`check_request_syntax`], which does not recurse, and parses the body after
-//! the caller is authenticated, so no request recurses past `serde_json`'s
-//! default depth on an unauthenticated connection.
+//! follows that order. Before authentication it builds no tree. It reads a
+//! body within [`UNAUTHENTICATED_PARSE_DEPTH`] with [`check_request_value`],
+//! unless the body is empty, and a deeper body with [`check_request_syntax`],
+//! which does not recurse. It builds the tree with [`parse_request_value`]
+//! once the caller is authenticated. So an unauthenticated request holds memory
+//! in proportion to its depth, not its size (#1416), and none recurses past
+//! `serde_json`'s default depth.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -63,12 +65,13 @@ use extenddb_core::error::DynamoDbError;
 /// recursive work, so the stack is bounded whatever the depth.
 const MAX_REQUEST_JSON_DEPTH: usize = 5200;
 
-/// Deepest structural nesting the handler parses before the caller is
-/// authenticated: the 127 levels `serde_json`'s default recursion limit of 128
-/// accepts (it refuses the 128th), which the server parsed on a default 2 MiB
-/// worker stack before the limit was lifted. A deeper body only goes through
-/// [`check_request_syntax`] until authentication succeeds, so an
-/// unauthenticated request can never make the handler recurse past this depth.
+/// Deepest structural nesting the handler reads with [`check_request_value`]
+/// before the caller is authenticated: the 127 levels `serde_json`'s default
+/// recursion limit of 128 accepts (it refuses the 128th), which the server
+/// parsed on a default 2 MiB worker stack before the limit was lifted. A deeper
+/// body only goes through [`check_request_syntax`] until authentication
+/// succeeds, so an unauthenticated request can never make the handler recurse
+/// past this depth.
 pub(crate) const UNAUTHENTICATED_PARSE_DEPTH: usize = 127;
 
 /// Stack each thread that handles requests needs, in bytes.
@@ -181,8 +184,8 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 /// holds no tree: the handler calls it for a body within
 /// [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication, so an
 /// unauthenticated request costs memory in proportion to its depth, not to
-/// its size. A 16 MiB array of numbers builds a tree of about 550 MB in
-/// [`parse_request_value`] (#1416).
+/// its size. A 16 MiB array of numbers builds a tree of about 300 MB in
+/// [`parse_request_value`] (release build, #1416).
 ///
 /// It drives the same deserializer through `deserialize_any`, as
 /// `Value::deserialize` does, so every syntax fault, string check and number
@@ -492,9 +495,9 @@ mod tests {
 
     #[test]
     fn the_unauthenticated_depth_is_serde_json_default() {
-        // The handler parses a body within this depth before authentication, as
-        // the server did with the deserializer's default limit on a default
-        // stack; a deeper one only has its syntax checked until authentication.
+        // The handler reads a body within this depth with the deserializer's
+        // default limit on a default stack, as the server did when it parsed
+        // it; a deeper one only has its syntax checked until authentication.
         // Checked against serde_json itself: with its default limit, a body at
         // this depth parses and a body one level deeper is the recursion error.
         let nested = |levels: usize| [b"[".repeat(levels), b"]".repeat(levels)].concat();

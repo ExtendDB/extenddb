@@ -114,6 +114,9 @@ pub(crate) async fn handle_request(
     // check before authentication reads a member of the body: the operation
     // comes from the X-Amz-Target header, and the table name, ARN and limit
     // checks run in `authorize_request`.
+    // Do not parse the body into a tree above this line: the handler tests in
+    // `request_parse_memory_tests` fail when a tree is built before
+    // `authenticate` (#1416).
     let depth = crate::request_parse::nesting_depth(&body);
     let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
     if let Err(e) = pre_auth_check {

@@ -10,8 +10,17 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use extenddb_core::error::DynamoDbError;
+use extenddb_storage::server_components::ServerComponentsOptions;
 
 use crate::request_parse::{check_before_authentication, nesting_depth, parse_request_value};
+use crate::{AppState, CachedAuthzStore, CachedTableKeyInfoStore};
 
 /// The system allocator, counting per thread.
 struct Counting;
@@ -74,52 +83,182 @@ fn wide_array(bytes: usize) -> Vec<u8> {
     body
 }
 
-#[test]
-fn a_wide_array_costs_no_tree_before_authentication() {
-    let body = wide_array(4 * 1024 * 1024);
-    let depth = nesting_depth(&body);
-    assert_eq!(depth, 1);
+/// `{"k0":1,"k1":"v",...}` of about `bytes` bytes.
+fn wide_object(bytes: usize) -> Vec<u8> {
+    let mut body = b"{\"k0\":1".to_vec();
+    let mut i = 1_usize;
+    while body.len() < bytes {
+        body.extend_from_slice(format!(",\"k{i}\":\"v\"").as_bytes());
+        i += 1;
+    }
+    body.push(b'}');
+    body
+}
 
-    // The check the handler makes must not hold memory in proportion to the
-    // body.
-    let (answer, check_peak) = peak_of(|| check_before_authentication(&body, depth));
+/// The check holds under 1% of the body. Measured: 0 bytes for both bodies
+/// below.
+const CHECK_BOUND_DIVISOR: usize = 100;
+
+/// The tree of the same body holds at least this many times the body, so the
+/// test fails if the bodies stop being what it guards against. Measured: the
+/// array's tree is 16 times its body (`Vec` doubles to a power of two, so the
+/// figure is exact for this size and moves with it) and the object's tree is
+/// 8 times its body. The floor is half of the smaller figure.
+const TREE_FLOOR_FACTOR: usize = 4;
+
+/// Check that the pre-authentication check of `body` holds no tree, and that
+/// the parse of the same body does.
+fn assert_no_tree_before_authentication(label: &str, body: &[u8]) {
+    let depth = nesting_depth(body);
+    let (answer, check_peak) = peak_of(|| check_before_authentication(body, depth));
     answer.expect("a valid body passes");
 
-    // The parse after authentication builds the tree: the same body, for
-    // comparison, so the bound is tied to what a tree costs here.
-    let (tree, parse_peak) = peak_of(|| parse_request_value(&body, depth).unwrap());
+    let (tree, parse_peak) = peak_of(|| parse_request_value(body, depth).unwrap());
     drop(tree);
 
     println!(
-        "wide array, {} bytes: check peak {check_peak} bytes, parse peak {parse_peak} bytes",
+        "{label}, {} bytes: check peak {check_peak} bytes, parse peak {parse_peak} bytes",
         body.len()
     );
     assert!(
-        parse_peak > 8 * body.len(),
+        parse_peak >= TREE_FLOOR_FACTOR * body.len(),
         "the tree is the cost this test guards against: {parse_peak}"
     );
     assert!(
-        check_peak < body.len() / 100,
+        check_peak < body.len() / CHECK_BOUND_DIVISOR,
         "the pre-authentication check held {check_peak} bytes for a {} byte body",
         body.len()
     );
 }
 
 #[test]
+fn a_wide_array_costs_no_tree_before_authentication() {
+    let body = wide_array(4 * 1024 * 1024);
+    assert_eq!(nesting_depth(&body), 1);
+    assert_no_tree_before_authentication("wide array", &body);
+}
+
+#[test]
 fn a_wide_object_costs_no_tree_before_authentication() {
-    let mut body = b"{\"k0\":1".to_vec();
-    let mut i = 1_usize;
-    while body.len() < 2 * 1024 * 1024 {
-        body.extend_from_slice(format!(",\"k{i}\":\"v\"").as_bytes());
-        i += 1;
+    assert_no_tree_before_authentication("wide object", &wide_object(2 * 1024 * 1024));
+}
+
+/// An authentication provider that knows no caller.
+struct NoCaller;
+
+#[async_trait::async_trait]
+impl extenddb_auth::AuthProvider for NoCaller {
+    async fn authenticate(
+        &self,
+        _headers: &HeaderMap,
+        _body: &[u8],
+    ) -> Result<extenddb_auth::AuthIdentity, DynamoDbError> {
+        Err(DynamoDbError::missing_authentication_token())
     }
-    body.push(b'}');
-    let depth = nesting_depth(&body);
-    let (answer, peak) = peak_of(|| check_before_authentication(&body, depth));
-    answer.expect("a valid body passes");
+}
+
+/// A server on an in-memory SQLite catalog whose callers are all refused.
+async fn refusing_server() -> Arc<AppState> {
+    let config = extenddb_storage_sqlite::SqliteConfig {
+        path: ":memory:".to_owned(),
+        pool_size: 1,
+    };
+    let components = (extenddb_storage_sqlite::backend().server_components)(
+        &config,
+        "us-east-1",
+        ServerComponentsOptions::default(),
+    )
+    .await
+    .expect("an in-memory catalog opens");
+    let storage = components.engine;
+    let catalog = components.catalog_store;
+    let table_key_info_cache = Arc::new(CachedTableKeyInfoStore::new(
+        storage.clone(),
+        extenddb_cache::SwrCacheConfig {
+            name: "table_key_info",
+            ..extenddb_cache::SwrCacheConfig::default()
+        },
+    ));
+    let authz: Arc<dyn extenddb_storage::authorization_store::AuthorizationStore> = catalog.clone();
+    Arc::new(AppState {
+        storage,
+        backup_runtime: Arc::new(extenddb_engine::BackupRuntime::new(1)),
+        auth: Arc::new(NoCaller),
+        limits: Arc::default(),
+        region: Arc::from("us-east-1"),
+        server_addr: "localhost:8000".to_owned(),
+        catalog_store: Some(catalog),
+        version_info: Arc::from("test"),
+        metrics: Arc::default(),
+        tls_enabled: false,
+        request_timeout: Duration::from_secs(30),
+        dev_mode: false,
+        dev_allowed_hosts: Arc::from(Vec::new()),
+        import_paths: Arc::from(Vec::new()),
+        export_paths: Arc::from(Vec::new()),
+        throttle: Arc::default(),
+        auth_cache: extenddb_auth::AuthCacheRegistry::empty()
+            .with_table_key_info_invalidator(table_key_info_cache.clone()),
+        authz_cache: Arc::new(CachedAuthzStore::pass_through(authz, Default::default())),
+        table_key_info_cache,
+        config_entries: Vec::new(),
+        docs_store: None,
+        admission: crate::registration::Admission::default(),
+    })
+}
+
+/// The handler on `body`: the status, the answer's error type and the peak
+/// heap growth of the call on this thread. The handler runs on this thread
+/// because the test runtime is `current_thread`.
+async fn handler_peak(state: &Arc<AppState>, body: &[u8]) -> (StatusCode, String, usize) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-amz-target",
+        HeaderValue::from_static("DynamoDB_20120810.PutItem"),
+    );
+    let body = Bytes::copy_from_slice(body);
+    let base = LIVE.get();
+    PEAK.set(base);
+    let response = crate::handler::handle_request(
+        State(state.clone()),
+        Uri::from_static("/"),
+        ConnectInfo("127.0.0.1:1".parse().unwrap()),
+        headers,
+        Ok(body),
+    )
+    .await;
+    let peak = usize::try_from(PEAK.get() - base).unwrap_or(0);
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let error = answer["__type"].as_str().unwrap_or_default().to_owned();
+    (status, error, peak)
+}
+
+/// An unauthenticated wide array that reaches the handler is refused at
+/// authentication without a tree. This test fails when `handle_request`
+/// parses the body before `authenticate` again.
+#[tokio::test]
+async fn the_handler_builds_no_tree_before_authenticating() {
+    let state = refusing_server().await;
+    let body = wide_array(4 * 1024 * 1024);
+    let (status, error, peak) = handler_peak(&state, &body).await;
+    println!(
+        "handler, wide array, {} bytes: {status} {error}, peak {peak} bytes",
+        body.len()
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(
-        peak < body.len() / 100,
-        "the check held {peak} bytes for a {} byte body",
+        error.ends_with("MissingAuthenticationTokenException"),
+        "{error}"
+    );
+    // The body is copied into `Bytes` before the counter starts, so the
+    // handler holds almost nothing of its own. A tree of this body is 64 MiB.
+    assert!(
+        peak < body.len() / 4,
+        "the handler held {peak} bytes for a {} byte body before it refused the caller",
         body.len()
     );
 }
