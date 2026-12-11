@@ -98,8 +98,17 @@ mod streams;
 mod table_engine;
 #[path = "direct/transact_get_items.rs"]
 mod transact_get_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_commit_window.rs"]
+mod transact_write_commit_window;
 #[path = "direct/transact_write_items.rs"]
 mod transact_write_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_marked_reads.rs"]
+mod transact_write_marked_reads;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_planted_rows.rs"]
+mod transact_write_planted_rows;
 #[cfg(feature = "test-hooks")]
 #[path = "direct/transact_write_prepare_window.rs"]
 mod transact_write_prepare_window;
@@ -119,6 +128,9 @@ mod transact_write_stream_sequence;
 mod transact_write_stream_size_sweep;
 #[path = "direct/transact_write_stream_tables.rs"]
 mod transact_write_stream_tables;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_uncommitted_reads.rs"]
+mod transact_write_uncommitted_reads;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
 #[cfg(feature = "test-hooks")]
