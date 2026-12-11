@@ -30,7 +30,7 @@
 //! the signs (see [`is_zero_decimal`]).
 
 use crate::types::AttributeValue;
-use crate::validation::number::is_long_zero;
+use crate::validation::number::{is_long_zero, normalize_number};
 
 use super::ast::Operand;
 use super::lexer::{Token, TokenKind};
@@ -230,6 +230,18 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
 /// is left to [`check_number`]: its answer for a long zero was not measured.
 pub(crate) fn is_zero_past_the_scale(text: &str) -> bool {
     is_long_zero(text) && read_decimal(text).is_some()
+}
+
+/// The value a number set member reads as in PartiQL, for the check of a
+/// repeated member: `0` for a zero past the scale (see
+/// [`is_zero_past_the_scale`]), the normalized text otherwise, and the text
+/// as written when it is not a number (another check refuses that).
+pub(crate) fn member_value(text: &str) -> String {
+    if is_zero_past_the_scale(text) {
+        "0".to_owned()
+    } else {
+        normalize_number(text).unwrap_or_else(|_| text.to_owned())
+    }
 }
 
 /// The text of a number literal as the statement carries on: a zero past the

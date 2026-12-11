@@ -436,3 +436,14 @@ fn a_negative_zero_decimal_comes_in_statement_order_with_the_number_rules() {
     let sql = select("a = -0.0 AND b = 1e126");
     assert_eq!(err(&sql), negative_zero(&sql, "0.0", "root", 0));
 }
+
+#[test]
+fn a_member_reads_as_zero_past_the_scale_and_as_its_normalized_text_otherwise() {
+    for zero in ["0", "00000000000000E-131", "0.0", &format!("0.{}", "0".repeat(131))] {
+        assert_eq!(member_value(zero), "0", "{zero}");
+    }
+    assert_eq!(member_value("1.50"), "1.5");
+    assert_eq!(member_value("00042"), "42");
+    // Not a number: the text stays as written, for another check to refuse.
+    assert_eq!(member_value("abc"), "abc");
+}

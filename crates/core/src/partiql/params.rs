@@ -50,11 +50,10 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::number::{check_number, is_zero_past_the_scale, parameter_message};
+use super::number::{check_number, is_zero_past_the_scale, member_value, parameter_message};
 use crate::types::{AttributeValue, decode_padded_base64};
 use crate::validation::MAX_ITEM_NESTING_DEPTH;
 pub use crate::validation::number::NUMBER_SET_DUPLICATES;
-use crate::validation::number::normalize_number;
 
 /// The service's nesting-depth message, the same for parameters as for items.
 pub const NESTING_MESSAGE: &str = "Nesting Levels have exceeded supported limits: \
@@ -212,14 +211,10 @@ pub fn modelled_value(value: &Value) -> Value {
 /// the long zero as out of range. A member that is not a string is skipped.
 fn has_equal_parameter_numbers(items: &[Value]) -> bool {
     let mut values = HashSet::with_capacity(items.len());
-    items.iter().filter_map(Value::as_str).any(|text| {
-        let value = if is_zero_past_the_scale(text) {
-            "0".to_owned()
-        } else {
-            normalize_number(text).unwrap_or_else(|_| text.to_owned())
-        };
-        !values.insert(value)
-    })
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|text| !values.insert(member_value(text)))
 }
 
 /// Check a statement's parameters (wire attribute values) in order, the
