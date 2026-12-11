@@ -264,8 +264,8 @@ use super::job::failure::{Written, write_status};
 use super::restore::{self, OTHER_STORE, TARGET_NOT_EMPTY};
 use super::{BackupRuntime, ConfiguredStore, StoreFence};
 
-mod tombstone_prefix;
-use tombstone_prefix::clear_hidden_entries;
+mod prefix_deletion;
+use prefix_deletion::delete_prefix_within;
 
 /// The two durations a reconciler reads from `[backup]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2106,52 +2106,7 @@ async fn delete_prefix_if_listed<S: BackupCatalog + ?Sized>(
         Fenced::Skip => return Acted::Skipped,
         Fenced::OutOfTime => return Acted::OutOfTime,
     };
-    // The store checks the deadline before each removal, so a call that
-    // resumes past it (a paused process) starts no other; the timeout ends
-    // a step that does not answer.
-    match tokio::time::timeout_at(deadline, store.delete_prefix_before(&prefix, deadline)).await {
-        Ok(Ok(done)) if done.finished => {
-            tracing::info!(
-                "deleted {} object(s) left under the prefix of {status} backup {} (account {})",
-                done.deleted,
-                row.backup_arn,
-                row.account_id
-            );
-            Acted::Done
-        }
-        Ok(Ok(done)) => {
-            tracing::warn!(
-                "the deletion of the prefix of {status} backup {} (account {}) reached its {} s \
-                 bound after {} object(s) and stopped; the duty stops for this cycle and the \
-                 next cycle continues",
-                row.backup_arn,
-                row.account_id,
-                DUTY_DELETION_BOUND.as_secs(),
-                done.deleted
-            );
-            Acted::OutOfTime
-        }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "could not delete the prefix of {status} backup {} (account {}); the next cycle \
-                 retries: {e}",
-                row.backup_arn,
-                row.account_id
-            );
-            Acted::Skipped
-        }
-        Err(_) => {
-            tracing::warn!(
-                "the deletion of the prefix of {status} backup {} (account {}) did not end \
-                 within {} s and was stopped; the duty stops for this cycle and the next cycle \
-                 continues",
-                row.backup_arn,
-                row.account_id,
-                DUTY_DELETION_BOUND.as_secs()
-            );
-            Acted::OutOfTime
-        }
-    }
+    delete_prefix_within(store, row, status, &prefix, deadline, "").await
 }
 
 /// The tombstone duty (module doc): FAILED and DELETED rows whose
@@ -2211,7 +2166,10 @@ async fn remove_tombstones<S: BackupCatalog + ?Sized>(
             // multipart upload), and once the row is gone nothing names
             // the prefix, so the prefix is deleted whole first, within the
             // same deadline.
-            match clear_hidden_entries(store, &row, status, &prefix, deadline).await {
+            let clause = " before removing its row";
+            match delete_prefix_within(store, &row, &status.to_string(), &prefix, deadline, clause)
+                .await
+            {
                 Acted::Done => {}
                 Acted::Skipped => continue,
                 Acted::OutOfTime => return Ok(removed),

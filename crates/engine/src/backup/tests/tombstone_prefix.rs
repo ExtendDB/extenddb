@@ -9,7 +9,11 @@
 use super::*;
 use extenddb_backup_store::{BackupStore, FilesystemStore};
 
-/// A filesystem root the store accepts: a fresh directory, owner-only.
+/// A fresh owner-only directory, the root the store's owner-only rule
+/// accepts. The store is opened on it without the ancestor rule, which
+/// refuses every root on a host where `/` belongs to a third user (the
+/// overflow uid in a user namespace); the backup store's own tests cover
+/// that rule.
 fn private_root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     #[cfg(unix)]
@@ -81,7 +85,11 @@ async fn abandon_put_mid_write(store: &FilesystemStore, key: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tombstone_whose_prefix_holds_a_killed_puts_temporary_is_removed_with_it() {
     let root = private_root();
-    let fs = Arc::new(FilesystemStore::open(root.path()).await.unwrap());
+    let fs = Arc::new(
+        FilesystemStore::open_without_ancestor_rule(root.path())
+            .await
+            .unwrap(),
+    );
     fs.put(
         STORE_IDENTITY_KEY,
         body(identity_file("store-1", "catalog-1")),
