@@ -495,7 +495,7 @@ mod tests {
             "host=h password=Zq7sec",
             "postgresql://u:%FFZq7sec@h:5432/d",
             "postgresql://u@h:5432/%FFZq7sec",
-            "postgresql://u@%FFZq7sec:5432/d",
+            "postgresql://u@h:5432/d?port=%FFZq7sec",
             "postgresql://%FFZq7sec@h:5432/d",
         ];
         for conn in bad {
@@ -513,6 +513,8 @@ mod tests {
             "host=h password=Zq7sec",
             "postgresql://u:%FFZq7sec@h:5432/d",
             "postgresql://u@h:5432/%FFZq7sec",
+            "postgresql://u@h:5432/d?port=%FFZq7sec",
+            "postgresql://%FFZq7sec@h:5432/d",
             "postgresql://u@h:5432/d?password=Zq7sec&port=notaport",
         ] {
             assert!(parse_connection_string(conn).is_err(), "{conn}");

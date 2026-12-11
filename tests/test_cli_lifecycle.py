@@ -483,7 +483,8 @@ class TestCliLifecycle:
         role name, and the database names `init` left that hold a `?`."""
         import psycopg2
 
-        role = f"fx1620_{uuid.uuid4().hex[:8]}"
+        role = f"fx2066_{uuid.uuid4().hex[:8]}"
+        cli_env.setdefault("roles", []).append(role)
         conn_string = (
             f"postgresql://{userinfo.format(role=role)}"
             f"@{cli_env['pg_host']}:{cli_env['pg_port']}/{cli_env['db_name']}{query}"
@@ -512,30 +513,15 @@ class TestCliLifecycle:
                 )
         return result, role, odd
 
-    def _drop_role(self, role):
-        import psycopg2
-
-        try:
-            admin = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
-            admin.autocommit = True
-            with admin.cursor() as cur:
-                cur.execute(f'DROP ROLE IF EXISTS "{role}"')
-            admin.close()
-        except Exception:
-            pass
-
     def test_init_reads_a_query_password_like_sqlx(self, cli_env):
         """Issue #1786: a `password` query parameter is not part of the catalog
         database name that `init` creates, and no output holds the password."""
         result, role, odd = self._init_from_connection_string(
             cli_env, "{role}", "?password=Zq7Qpw1"
         )
-        try:
-            assert odd == [], f"init created a database named after the query: {odd}"
-            assert result.returncode == 0, result.stderr.replace("Zq7Qpw1", "<pw>")
-            assert "Zq7Qpw1" not in result.stdout + result.stderr
-        finally:
-            self._drop_role(role)
+        assert odd == [], f"init created a database named after the query: {odd}"
+        assert result.returncode == 0, result.stderr.replace("Zq7Qpw1", "<pw>")
+        assert "Zq7Qpw1" not in result.stdout + result.stderr
 
     def test_init_reads_a_raw_at_sign_in_the_password_like_sqlx(self, cli_env):
         """Issues #1620 and #1786: an `@` in the password, not percent-encoded,
@@ -544,12 +530,9 @@ class TestCliLifecycle:
         result, role, odd = self._init_from_connection_string(
             cli_env, "{role}:Zq7@Xq", ""
         )
-        try:
-            out = result.stdout + result.stderr
-            assert "Zq7" not in out and "@Xq" not in out
-            assert result.returncode == 0, out
-        finally:
-            self._drop_role(role)
+        out = result.stdout + result.stderr
+        assert "Zq7" not in out and "@Xq" not in out
+        assert result.returncode == 0, out
 
     def _pg_has(self, sql, arg):
         import psycopg2
@@ -566,7 +549,8 @@ class TestCliLifecycle:
         """`init` opens its connections from the parts of the string and writes
         the string back, so `sslmode` would be dropped unseen. It refuses the
         string before it connects, creates a database, or rewrites the config."""
-        role = f"fx1620_{uuid.uuid4().hex[:8]}"
+        role = f"fx2066_{uuid.uuid4().hex[:8]}"
+        cli_env.setdefault("roles", []).append(role)
         conn_string = (
             f"postgresql://{role}:Zq7Opw1@{cli_env['pg_host']}:{cli_env['pg_port']}"
             f"/{cli_env['db_name']}?sslmode=require&application_name=ZqApp"
@@ -581,18 +565,15 @@ class TestCliLifecycle:
             env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
         )
         out = result.stdout + result.stderr
-        try:
-            assert result.returncode != 0, out
-            assert "sslmode" in out and "application_name" in out, out
-            assert "Zq7Opw1" not in out and "ZqApp" not in out, out
-            with open(cli_env["config_path"]) as f:
-                assert f.read() == text, "init rewrote the config"
-            assert not self._pg_has(
-                "SELECT 1 FROM pg_database WHERE datname LIKE %s", cli_env["db_name"][:-8] + "%"
-            ), "init created a database"
-            assert not self._pg_has("SELECT 1 FROM pg_roles WHERE rolname = %s", role)
-        finally:
-            self._drop_role(role)
+        assert result.returncode != 0, out
+        assert "sslmode" in out and "application_name" in out, out
+        assert "Zq7Opw1" not in out and "ZqApp" not in out, out
+        with open(cli_env["config_path"]) as f:
+            assert f.read() == text, "init rewrote the config"
+        assert not self._pg_has(
+            "SELECT 1 FROM pg_database WHERE datname LIKE %s", cli_env["db_name"][:-8] + "%"
+        ), "init created a database"
+        assert not self._pg_has("SELECT 1 FROM pg_roles WHERE rolname = %s", role)
 
     def test_destroy_refuses_a_query_option_it_cannot_carry(self, cli_env):
         """`destroy` opens its admin connection from the parts of the string, so
@@ -619,6 +600,8 @@ class TestCliLifecycle:
             out = result.stdout + result.stderr
             assert result.returncode != 0, out
             assert "sslmode" in out, out
+            # Nothing connected, so the refusal is not a connection failure.
+            assert "Cannot connect as admin" not in out, out
             assert self._pg_has(
                 "SELECT 1 FROM pg_database WHERE datname = %s", cli_env["db_name"]
             ), "destroy dropped the catalog database"
