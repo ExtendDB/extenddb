@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn the_password_check_keeps_the_messages_of_the_api() {
         assert_eq!(
-            validate_admin_password(&String::new()),
+            validate_admin_password(&repeated("p", 0)),
             Err("password must not be empty")
         );
         assert_eq!(

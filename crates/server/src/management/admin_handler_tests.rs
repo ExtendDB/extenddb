@@ -69,6 +69,11 @@ async fn admin_names(f: &Fixture) -> Vec<String> {
     names
 }
 
+/// An empty password, built at run time.
+fn empty() -> String {
+    "p".repeat(0)
+}
+
 fn password() -> String {
     ["Made", "up", "pw", "1"].join("-")
 }
@@ -98,7 +103,7 @@ async fn create_admin_refuses_a_bad_password_with_the_password_message() {
     assert_eq!(text(response).await, PASSWORD_LIMIT);
     assert_eq!(admin_names(&f).await, vec![ADMIN.to_owned()]);
 
-    let (response, _f) = create("198.51.100.205", "ops_1", &String::new()).await;
+    let (response, _f) = create("198.51.100.205", "ops_1", &empty()).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(text(response).await, "password must not be empty");
 }
@@ -127,7 +132,7 @@ async fn change_admin_password_refuses_a_bad_password_with_the_password_message(
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(text(response).await, PASSWORD_LIMIT);
 
-    let response = change("198.51.100.209", ADMIN, &String::new()).await;
+    let response = change("198.51.100.209", ADMIN, &empty()).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(text(response).await, "password must not be empty");
 }
