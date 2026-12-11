@@ -1603,9 +1603,12 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         _cleanup(client, None, source)
 
 
-def test_list_backups_bad_limit_and_bad_type_lists_both_clauses(raw_client):
+def test_list_backups_bad_limit_and_bad_type_lists_both_clauses(
+    dynamodb_client_no_validation,
+):
     """Limit out of range and a BackupType outside the set are two faults, and
-    the service lists the limit clause first (issue #1843)."""
+    the service lists the limit clause first (issue #1843). The SDK refuses
+    `Limit=0` before sending, so the client has parameter validation off."""
     enum_clause = (
         "Value 'BAD' at 'backupType' failed to satisfy constraint: "
         "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
@@ -1623,7 +1626,7 @@ def test_list_backups_bad_limit_and_bad_type_lists_both_clauses(raw_client):
         ),
     ):
         with pytest.raises(ClientError) as exc_info:
-            raw_client.list_backups(BackupType="BAD", Limit=limit)
+            dynamodb_client_no_validation.list_backups(BackupType="BAD", Limit=limit)
         error = exc_info.value.response["Error"]
         assert error["Code"] == "ValidationException"
         assert error["Message"] == f"2 validation errors detected: {clause}; {enum_clause}"
