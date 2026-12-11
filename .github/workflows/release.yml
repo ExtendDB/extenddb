@@ -222,6 +222,7 @@ jobs:
           # The files release-please updates: the manifest, the extra-files
           # and the changelog of release-please-config.json, read from main's
           # side (HEAD^), so the release PR's commit cannot add to the list.
+          # release-pr.yml reads the same config.
           pkg = json.loads(git("show", "HEAD^:release-please-config.json"))["packages"]["."]
           VERSIONED = {".release-please-manifest.json"} | {
               f if isinstance(f, str) else f["path"] for f in pkg.get("extra-files", [])

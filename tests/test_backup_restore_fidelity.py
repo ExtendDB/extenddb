@@ -1603,6 +1603,75 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         _cleanup(client, None, source)
 
 
+def test_list_backups_bad_limit_and_bad_type_lists_both_clauses(
+    dynamodb_client_no_validation,
+):
+    """Limit out of range and a BackupType outside the set are two faults, and
+    the service lists the limit clause first (issue #1843). The SDK refuses
+    `Limit=0` before sending, so the client has parameter validation off."""
+    enum_clause = (
+        "Value 'BAD' at 'backupType' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+    )
+    for limit, clause in (
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: "
+            "Member must have value less than or equal to 100",
+        ),
+    ):
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client_no_validation.list_backups(BackupType="BAD", Limit=limit)
+        error = exc_info.value.response["Error"]
+        assert error["Code"] == "ValidationException"
+        assert error["Message"] == f"2 validation errors detected: {clause}; {enum_clause}"
+
+
+@pytest.mark.parametrize(
+    "backup_type,limit,clause",
+    [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            "user",
+            2147483647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: "
+            "Member must have value less than or equal to 100",
+        ),
+    ],
+    ids=["empty-type-limit-0", "lower-case-type-limit-minus-1", "lower-case-type-limit-int-max"],
+)
+def test_list_backups_other_bad_types_and_limits_list_both_clauses(
+    dynamodb_client_no_validation, backup_type, limit, clause
+):
+    """Every string outside the set joins the limit clause, and so do the
+    limits -1 and 2147483647."""
+    with pytest.raises(ClientError) as exc_info:
+        dynamodb_client_no_validation.list_backups(BackupType=backup_type, Limit=limit)
+    error = exc_info.value.response["Error"]
+    assert error["Code"] == "ValidationException"
+    assert error["Message"] == (
+        f"2 validation errors detected: {clause}; "
+        f"Value '{backup_type}' at 'backupType' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+    )
+
+
 def _simple_source(client, name: str, **extra) -> None:
     client.create_table(
         TableName=name,
