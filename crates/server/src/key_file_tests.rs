@@ -577,5 +577,9 @@ fn address_space_child_process() {
             assert!(!message.contains("memlock"), "{case}");
         }
     }
-    assert_eq!(secmem::protection(), Protection::Unlocked, "no store was set up");
+    assert_eq!(
+        secmem::protection(),
+        Protection::Unlocked,
+        "no store was set up"
+    );
 }

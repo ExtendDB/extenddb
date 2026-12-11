@@ -312,9 +312,7 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         "{message}"
     );
     assert!(
-        message.contains(&format!(
-            "{sent}AKIAKEY000000000001, AKIAKEY000000000002"
-        )),
+        message.contains(&format!("{sent}AKIAKEY000000000001, AKIAKEY000000000002")),
         "{message}"
     );
     assert!(!message.contains(gone), "{message}");
@@ -399,7 +397,10 @@ async fn a_reset_that_stops_at_a_failed_delete_batch_names_the_batch() {
         .await
         .expect_err("the run should stop")
         .to_string();
-    assert!(message.contains("storage error: the delete failed"), "{message}");
+    assert!(
+        message.contains("storage error: the delete failed"),
+        "{message}"
+    );
     let listed = &message[message.find(sent).expect("the sent list") + sent.len()..];
     assert_eq!(listed, ids[..2 * PAGE_SIZE].join(", "));
     assert!(!message.contains(gone), "{message}");
