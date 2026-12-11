@@ -734,7 +734,9 @@ mod tests {
             data_db: "data".to_owned(),
         });
         assert!(
-            bootstrapper.app_connection_url("cat").contains("%3A%3A1.example"),
+            bootstrapper
+                .app_connection_url("cat")
+                .contains("%3A%3A1.example"),
             "a non-address host must stay encoded"
         );
     }
