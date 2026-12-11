@@ -97,8 +97,8 @@ pub struct ConnParts {
 /// decodes to invalid UTF-8.
 pub fn parse_connection_string(conn: &str) -> anyhow::Result<ConnParts> {
     const SCHEME_ERROR: &str = "Connection string must start with postgresql:// or postgres://";
-    let url = sqlx::Url::parse(conn).map_err(|e| match e {
-        sqlx::url::ParseError::RelativeUrlWithoutBase => anyhow::anyhow!(SCHEME_ERROR),
+    let url = url::Url::parse(conn).map_err(|e| match e {
+        url::ParseError::RelativeUrlWithoutBase => anyhow::anyhow!(SCHEME_ERROR),
         // `ParseError` names the fault and holds no text of the input.
         other => anyhow::anyhow!("Connection string is not a valid URL: {other}"),
     })?;
@@ -322,9 +322,8 @@ mod tests {
     /// parameter is not part of the database name.
     #[test]
     fn a_query_password_is_not_part_of_the_database_name() {
-        let parts =
-            parse_connection_string("postgresql://ext@127.0.0.1:5432/cat?password=Zq7pw")
-                .expect("must parse");
+        let parts = parse_connection_string("postgresql://ext@127.0.0.1:5432/cat?password=Zq7pw")
+            .expect("must parse");
         assert_eq!(parts.database, "cat");
         assert_eq!(parts.password, "Zq7pw");
     }
@@ -333,9 +332,8 @@ mod tests {
     /// percent-encoded form, belongs to the password.
     #[test]
     fn reads_percent_encoded_delimiters_in_the_password() {
-        let parts =
-            parse_connection_string("postgresql://u:a%40b%3Ac%2Fd%3Fe%23f%25g@h:5432/db")
-                .expect("must parse");
+        let parts = parse_connection_string("postgresql://u:a%40b%3Ac%2Fd%3Fe%23f%25g@h:5432/db")
+            .expect("must parse");
         assert_eq!(parts.password, "a@b:c/d?e#f%g");
         assert_eq!(parts.host, "h");
         assert_eq!(parts.database, "db");
@@ -387,7 +385,9 @@ mod tests {
     fn refuses_the_key_value_form_as_sqlx_does() {
         let conn = "host=127.0.0.1 port=5432 user=u password=Zq7key dbname=d";
         assert!(conn.parse::<sqlx::postgres::PgConnectOptions>().is_err());
-        let err = parse_connection_string(conn).err().expect("must be refused");
+        let err = parse_connection_string(conn)
+            .err()
+            .expect("must be refused");
         let text = format!("{err:#}");
         assert!(!text.contains("Zq7key"), "{text}");
         assert!(text.contains("must start with postgresql://"), "{text}");
@@ -456,7 +456,11 @@ mod tests {
             assert_eq!(ours.host, theirs.get_host(), "{conn}");
             assert_eq!(ours.port, theirs.get_port(), "{conn}");
             assert_eq!(ours.user, theirs.get_username(), "{conn}");
-            assert_eq!(Some(ours.database.as_str()), theirs.get_database(), "{conn}");
+            assert_eq!(
+                Some(ours.database.as_str()),
+                theirs.get_database(),
+                "{conn}"
+            );
         }
     }
 }
