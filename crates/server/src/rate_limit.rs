@@ -177,13 +177,12 @@ async fn begin_login_from(
             LoginRefusal::Internal
         })?;
     if recorded_for_pair + pair_in_flight > MAX_FAILURES_PER_PRINCIPAL {
-        // The principal is the caller's text, at most MAX_PRINCIPAL_LEN bytes
-        // here. `{:?}` escapes newlines and control characters, so it cannot
-        // start a new log line.
+        // The principal is not logged. It is the caller's text, and a client
+        // can send a password in the name field. The source address and the
+        // counts are enough to find the caller.
         tracing::warn!(
-            "Login refused: principal {:?} from {} has {recorded_for_pair} failed attempts \
+            "Login refused: a principal from {} has {recorded_for_pair} failed attempts \
              and {} in flight in window",
-            attempt.principal,
             attempt.source_ip,
             pair_in_flight - 1,
         );
