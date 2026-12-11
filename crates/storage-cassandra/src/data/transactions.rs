@@ -2841,6 +2841,7 @@ impl CassandraEngine {
         txn_id: Uuid,
         txn_timestamp: i64,
     ) -> Result<Option<i64>, StorageError> {
+        crate::test_hooks::recovery_op_failure(&op.table_id, &op.pk)?;
         if op.op == "CHECK" || (op.op == "UPDATE" && op.item_data.is_none()) {
             // A ConditionCheck never materializes an item. If PREPARE planted a
             // created_to_prepare marker (because the checked item was absent — see
@@ -3078,6 +3079,7 @@ impl CassandraEngine {
         op: &crate::data::transaction_ledger::LedgerOp,
         txn_id: Uuid,
     ) -> Result<(), StorageError> {
+        crate::test_hooks::recovery_op_failure(&op.table_id, &op.pk)?;
         // CHECK falls through to the generic logic below: a created_to_prepare
         // marker (planted when the checked item was absent) is deleted; a
         // pre-existing checked item was never prepared, so neither the DELETE nor
