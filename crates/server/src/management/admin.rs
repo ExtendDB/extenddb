@@ -10,8 +10,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use super::auth::authenticate_admin;
 use super::ManagementState;
+use super::auth::authenticate_admin;
 use extenddb_storage::admin_credentials::{validate_admin_name, validate_admin_password};
 
 #[derive(Deserialize)]
