@@ -4,11 +4,11 @@
 //! Concurrent token checks of a TransactWriteItems (#1718). Each round
 //! starts its sends at one barrier, and each send keeps its transaction
 //! open until every send of the round has its answer and 100 ms more, as
-//! a send does while it writes. The answers are the service's (measured in us-east-1 on 2026-12-10, 8 sends released
-//! together, client retries off): sends of a committed token replay, or
-//! answer a mismatch for other parameters; while a send runs, a send of the
-//! same request answers TransactionInProgress and one of another request a
-//! mismatch.
+//! a send does while it writes. The answers are the service's (measured in
+//! us-east-1 on 2026-12-10, 8 sends released together, client retries
+//! off): sends of a committed token replay, or answer a mismatch for other
+//! parameters; while a send runs, a send of the same request answers
+//! TransactionInProgress and one of another request a mismatch.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,9 @@ async fn burst(
     burst_holding(pool, token, fingerprints, HOLD).await
 }
 
-/// [`burst`] with each send open `hold` after its check.
+/// [`burst`] with each send open `hold` after every send of the round has
+/// its answer. With a `hold` of zero each send ends as soon as its own
+/// check answers, without waiting for the others.
 async fn burst_holding(
     pool: &sqlx::PgPool,
     token: &str,
