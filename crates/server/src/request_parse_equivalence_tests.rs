@@ -27,6 +27,9 @@ use crate::request_parse_memory_tests::{NoCaller, server_with};
 /// The key `serde_json` reserves for a raw value, as a JSON string.
 const RAW: &str = r#""$serde_json::private::RawValue""#;
 
+/// [`RAW`] escaped for use inside a JSON string.
+const RAW_IN_STRING: &str = r#"\"$serde_json::private::RawValue\""#;
+
 #[test]
 fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
     // The pre-auth check of a shallow body must refuse exactly the bodies the
@@ -44,7 +47,7 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
         format!(r#"{{{RAW}:"1","y":2}}"#),
         format!(r#"{{"a":{{{RAW}:"[1]"}}}}"#),
         format!(r#"{{"y":1,{RAW}:"[1]"}}"#),
-        format!(r#"{{{RAW}:"{{{RAW}:\"[1]\"}}"}}"#),
+        format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#),
         format!(r#"{{{RAW}:"[1] x"}}"#),
         format!(r#"{{{RAW}:"\ud800"}}"#),
     ]
@@ -95,7 +98,10 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
         }
     }
     assert!(checked > 10_000, "{checked}");
-    assert!(refused > 2_500 && refused < checked, "{refused} of {checked}");
+    assert!(
+        refused > 2_500 && refused < checked,
+        "{refused} of {checked}"
+    );
 }
 
 #[test]
@@ -108,8 +114,8 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
         (format!(r"{{{RAW}:1}}"), false),
         (format!(r#"{{{RAW}:"1","y":2}}"#), false),
         (format!(r#"{{"y":1,{RAW}:"[1]"}}"#), true),
-        (format!(r#"{{{RAW}:"{{{RAW}:\"[1]\"}}"}}"#), true),
-        (format!(r#"{{{RAW}:"{{{RAW}:\"x\"}}"}}"#), false),
+        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#), true),
+        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"x\"}}"}}"#), false),
     ];
     for (body, accepted) in &rows {
         let body = body.as_bytes();
@@ -142,9 +148,8 @@ fn the_check_covers_a_body_nested_to_exactly_the_unauthenticated_depth() {
     // byte) is refused. A body one level deeper gets the syntax walk, which
     // passes them. This fails if the comparison in
     // `check_before_authentication` moves by one level.
-    let with_tail = |levels: usize, leaf: &[u8], tail: &[u8]| {
-        [nested(levels, leaf), tail.to_vec()].concat()
-    };
+    let with_tail =
+        |levels: usize, leaf: &[u8], tail: &[u8]| [nested(levels, leaf), tail.to_vec()].concat();
     let rows: [(&str, &[u8], &[u8]); 3] = [
         ("lone surrogate", br#""\ud800""#, b""),
         ("invalid UTF-8 byte", b"\"\xff\"", b""),

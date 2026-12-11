@@ -299,7 +299,10 @@ struct FirstKey;
 impl<'de> serde::de::DeserializeSeed<'de> for FirstKey {
     type Value = KeyClass;
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<KeyClass, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<KeyClass, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
