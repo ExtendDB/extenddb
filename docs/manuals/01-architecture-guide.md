@@ -314,7 +314,7 @@ The console reads all data through four of the traits that `CatalogStore` combin
 
 ### Unauthenticated Routes
 
-The login page, the documentation browser at `/console/docs` and the console's two script files under `/console/assets/` are accessible without login. All other console routes require authentication.
+The login page, the documentation browser at `/console/docs` and the console's two script files and its stylesheet under `/console/assets/` are accessible without login. All other console routes require authentication.
 
 ## Configuration
 
