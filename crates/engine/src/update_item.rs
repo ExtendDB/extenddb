@@ -233,6 +233,8 @@ pub(crate) async fn handle_update_item_with(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     // Vector and search-schema attributes are deliberately NOT validated here.
     // Their validity is a property of the stored value, and the stored value

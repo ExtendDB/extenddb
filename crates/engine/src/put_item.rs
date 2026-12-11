@@ -209,6 +209,8 @@ pub async fn handle_put_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     // The nesting-depth limit applies to every ExpressionAttributeValue on the
     // single-item write paths, condition-only placeholders included: measured

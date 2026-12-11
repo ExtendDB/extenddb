@@ -17,6 +17,12 @@ measured 2026-12-10, us-east-1, twice each). A conditional write on MongoDB
 compiled such a chain to a filter nested once per term, which MongoDB refuses
 past 100 levels, and answered 500.
 
+The service sizes an `Expected` map as it sizes an item, the bytes of every
+attribute name plus the size of every value, and refuses a PutItem, UpdateItem
+or DeleteItem whose map exceeds 409,600 bytes with ValidationException, after
+the table lookup and the key checks (measured 2026-12-11, us-east-1, twice
+each). A map of exactly 409,600 bytes is evaluated.
+
 Dual-target against Amazon DynamoDB and extenddb.
 """
 
@@ -26,10 +32,13 @@ import itertools
 import string
 
 import pytest
+from botocore.exceptions import ClientError
 
 from conftest import scoped_table
 
 ENTRIES = 130_000
+ITEM_LIMIT = 409_600
+TOO_LARGE = "Item size has exceeded the maximum allowed size"
 
 
 def _names(count: int) -> list[str]:
@@ -46,6 +55,23 @@ def _filter(count: int) -> dict:
     }
     conditions["a000000"] = {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "v"}]}
     return conditions
+
+
+def _expected_of_size(total: int) -> dict:
+    """`Expected` entries whose names and values total `total` bytes: `v` with
+    a 100-byte string, `w` with a 30-digit number (16 bytes, its text is 30),
+    and `{"Exists": False}` on the other names. Joined with OR, the map holds
+    on an item without those names."""
+    entries = {
+        "v": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "y" * 100}]},
+        "w": {"Value": {"N": "1" * 30}},
+    }
+    rest = total - (2 + 100 + 16)
+    count = rest // 8 - 1
+    for i in range(count):
+        entries[f"n{i:07d}"] = {"Exists": False}
+    entries["r" * (rest - count * 8)] = {"Exists": False}
+    return entries
 
 
 @pytest.fixture(scope="class")
@@ -113,3 +139,70 @@ class TestLegacyConditionManyEntries:
         )
         item = dynamodb_client.get_item(TableName=table, Key={"pk": {"S": "p"}})["Item"]
         assert item["c"] == {"S": joiner}
+
+
+@pytest.fixture(scope="class")
+def size_table(dynamodb_client):
+    with scoped_table(dynamodb_client) as name:
+        yield name
+
+
+def _write(client, op: str, table: str, key: str, total: int) -> None:
+    expected = _expected_of_size(total)
+    if op == "update":
+        client.update_item(
+            TableName=table,
+            Key={"pk": {"S": key}},
+            AttributeUpdates={"b": {"Value": {"S": "q"}, "Action": "PUT"}},
+            Expected=expected,
+            ConditionalOperator="OR",
+        )
+    elif op == "delete":
+        client.delete_item(
+            TableName=table, Key={"pk": {"S": key}}, Expected=expected, ConditionalOperator="OR"
+        )
+    else:
+        client.put_item(
+            TableName=table,
+            Item={"pk": {"S": key}, "b": {"S": "q"}},
+            Expected=expected,
+            ConditionalOperator="OR",
+        )
+
+
+class TestExpectedSizeLimit:
+    @pytest.mark.parametrize("op", ["update", "delete", "put"])
+    def test_expected_at_the_item_limit_is_evaluated(self, dynamodb_client, size_table, op):
+        key = f"{op}-at"
+        dynamodb_client.put_item(TableName=size_table, Item={"pk": {"S": key}})
+        _write(dynamodb_client, op, size_table, key, ITEM_LIMIT)
+        item = dynamodb_client.get_item(TableName=size_table, Key={"pk": {"S": key}}).get("Item")
+        assert item is None if op == "delete" else item["b"] == {"S": "q"}
+
+    @pytest.mark.parametrize("op", ["update", "delete", "put"])
+    def test_expected_over_the_item_limit_is_refused(self, dynamodb_client, size_table, op):
+        key = f"{op}-over"
+        dynamodb_client.put_item(TableName=size_table, Item={"pk": {"S": key}})
+        with pytest.raises(ClientError) as err:
+            _write(dynamodb_client, op, size_table, key, ITEM_LIMIT + 1)
+        assert err.value.response["Error"]["Code"] == "ValidationException"
+        assert err.value.response["Error"]["Message"] == TOO_LARGE
+        item = dynamodb_client.get_item(TableName=size_table, Key={"pk": {"S": key}})["Item"]
+        assert item == {"pk": {"S": key}}
+
+    def test_the_key_check_comes_first(self, dynamodb_client, size_table):
+        with pytest.raises(ClientError) as err:
+            dynamodb_client.delete_item(
+                TableName=size_table,
+                Key={"pk": {"N": "1"}},
+                Expected=_expected_of_size(ITEM_LIMIT + 1),
+                ConditionalOperator="OR",
+            )
+        assert err.value.response["Error"]["Message"] == (
+            "The provided key element does not match the schema"
+        )
+
+    def test_the_table_lookup_comes_first(self, dynamodb_client, size_table):
+        with pytest.raises(ClientError) as err:
+            _write(dynamodb_client, "update", f"{size_table}-missing", "p", ITEM_LIMIT + 1)
+        assert err.value.response["Error"]["Code"] == "ResourceNotFoundException"

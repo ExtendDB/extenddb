@@ -11,7 +11,10 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement};
-use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
+use extenddb_core::limits::LimitsConfig;
+use extenddb_core::types::{
+    AttributeValue, ConditionalOperator, ExpectedAttributeValue, attribute_value_size,
+};
 
 /// Desugar a legacy `Expected` map into a condition expression AST and maps.
 ///
@@ -55,6 +58,41 @@ pub fn desugar_expected(
     let maps = ExpressionMaps::new(HashMap::new(), value_map);
 
     Ok((combined, maps))
+}
+
+/// Refuse an `Expected` map larger than the item size limit.
+///
+/// The service sizes the map as it sizes an item: the UTF-8 bytes of every
+/// attribute name, plus the size of every `Value` and `AttributeValueList`
+/// member under the item sizing rules. A PutItem, UpdateItem or DeleteItem
+/// whose map exceeds `max_item_size_bytes` is refused after the table lookup
+/// and the key checks, and before the condition is evaluated (measured
+/// 2026-12-11, us-east-1). `ScanFilter` and `QueryFilter` have no such limit.
+///
+/// # Errors
+///
+/// Returns `ValidationException` when the map exceeds `max_item_size_bytes`.
+pub fn validate_expected_size(
+    expected: Option<&HashMap<String, ExpectedAttributeValue>>,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    let mut size = 0usize;
+    for (name, entry) in expected.into_iter().flatten() {
+        size += name.len();
+        size += entry.value.iter().map(attribute_value_size).sum::<usize>();
+        size += entry
+            .attribute_value_list
+            .iter()
+            .flatten()
+            .map(attribute_value_size)
+            .sum::<usize>();
+        if size > limits.max_item_size_bytes {
+            return Err(DynamoDbError::ValidationException(
+                "Item size has exceeded the maximum allowed size".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Desugar a single `ExpectedAttributeValue` into a condition expression.
@@ -335,6 +373,98 @@ mod tests {
         expected.insert("attr".to_owned(), make_expected(None, Some("EQ"), None));
         let result = desugar_expected(&expected, ConditionalOperator::And);
         assert!(result.is_err());
+    }
+
+    fn exists_false() -> ExpectedAttributeValue {
+        ExpectedAttributeValue {
+            value: None,
+            exists: Some(false),
+            comparison_operator: None,
+            attribute_value_list: None,
+        }
+    }
+
+    /// Entries whose values the service sizes as an item's: 100 bytes for the
+    /// two strings, 16 for a 30-digit number (its text is 30), 10 for the
+    /// binary, 9 for the list, 7 for the map. Their names are 10 bytes.
+    fn valued_entries() -> (HashMap<String, ExpectedAttributeValue>, usize) {
+        let s = |t: &str| AttributeValue::S(t.to_owned());
+        let mut entries = HashMap::new();
+        entries.insert(
+            "v".to_owned(),
+            make_expected(Some(s(&"y".repeat(50))), Some("EQ"), None),
+        );
+        entries.insert(
+            "w".to_owned(),
+            make_expected(
+                None,
+                Some("BETWEEN"),
+                Some(vec![s(&"a".repeat(25)), s(&"b".repeat(25))]),
+            ),
+        );
+        entries.insert(
+            "x".to_owned(),
+            make_expected(Some(AttributeValue::N("1".repeat(30))), None, None),
+        );
+        entries.insert(
+            "y".to_owned(),
+            make_expected(
+                None,
+                Some("EQ"),
+                Some(vec![AttributeValue::B(b"0123456789".to_vec())]),
+            ),
+        );
+        entries.insert(
+            "z1".to_owned(),
+            make_expected(
+                None,
+                Some("EQ"),
+                Some(vec![AttributeValue::L(vec![
+                    s("ab"),
+                    AttributeValue::N("1".to_owned()),
+                ])]),
+            ),
+        );
+        entries.insert(
+            "z2".to_owned(),
+            make_expected(
+                None,
+                Some("EQ"),
+                Some(vec![AttributeValue::M(std::collections::BTreeMap::from([
+                    ("k".to_owned(), s("ab")),
+                ]))]),
+            ),
+        );
+        entries.insert("é".to_owned(), exists_false());
+        (entries, 10 + 50 + 50 + 16 + 10 + 9 + 7)
+    }
+
+    /// An `Expected` map whose names and values total `total` bytes.
+    fn expected_of_size(total: usize) -> HashMap<String, ExpectedAttributeValue> {
+        let (mut entries, used) = valued_entries();
+        let rest = total - used;
+        let count = rest / 8 - 1;
+        for i in 0..count {
+            entries.insert(format!("n{i:07}"), exists_false());
+        }
+        entries.insert("r".repeat(rest - count * 8), exists_false());
+        entries
+    }
+
+    #[test]
+    fn expected_size_counts_names_and_values_up_to_the_item_limit() {
+        let limits = LimitsConfig::default();
+        assert_eq!(limits.max_item_size_bytes, 409_600);
+        let at_limit = expected_of_size(409_600);
+        assert!(validate_expected_size(Some(&at_limit), &limits).is_ok());
+        let over = expected_of_size(409_601);
+        match validate_expected_size(Some(&over), &limits) {
+            Err(DynamoDbError::ValidationException(msg)) => {
+                assert_eq!(msg, "Item size has exceeded the maximum allowed size");
+            }
+            other => panic!("expected the size refusal, got {other:?}"),
+        }
+        assert!(validate_expected_size(None, &limits).is_ok());
     }
 
     #[test]
