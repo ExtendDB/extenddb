@@ -756,7 +756,6 @@ impl PostgresEngine {
     ) -> Result<(), StorageError> {
         use futures::TryStreamExt;
 
-        let ddb_table = data_table_name(&desc.table_id);
         let target = RestoreTarget::load(
             &self.pool,
             &desc.table_id,
@@ -797,7 +796,6 @@ impl PostgresEngine {
         .fetch(&mut *snapshot);
         let mut batch: Vec<(Item, String)> = Vec::with_capacity(COPY_BATCH_ITEMS);
         let mut batch_bytes: usize = 0;
-        let mut item_count: i64 = 0;
         while let Some(item_json) = rows.try_next().await.map_err(db_err)? {
             // The stored text carries the control-character escape; it is
             // copied into the target's `item_data` as it is, and decoded here
@@ -813,7 +811,6 @@ impl PostgresEngine {
             batch.push((item, item_json));
             if batch.len() == COPY_BATCH_ITEMS || batch_bytes >= COPY_BATCH_BYTES {
                 self.write_restore_batch(&target, &batch).await?;
-                item_count += i64::try_from(batch.len()).unwrap_or(i64::MAX);
                 batch.clear();
                 batch_bytes = 0;
             }
@@ -822,22 +819,17 @@ impl PostgresEngine {
         snapshot.commit().await.map_err(db_err)?;
         if !batch.is_empty() {
             self.write_restore_batch(&target, &batch).await?;
-            item_count += i64::try_from(batch.len()).unwrap_or(i64::MAX);
         }
-
-        let (table_size,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT COALESCE(pg_total_relation_size('{ddb_table}'), 0)"
-        )))
-        .fetch_one(&self.data_pool)
-        .await
-        .map_err(db_err)?;
 
         // Mark the restored table ACTIVE now that every batch has committed,
         // and its job record DONE, in one catalog transaction. The table was
         // created with the transition deferred, so this is the first point it
-        // can become ACTIVE, by ordering rather than by timing.
+        // can become ACTIVE, by ordering rather than by timing. ItemCount and
+        // TableSizeBytes are 0 at ACTIVE, as the service reports a restored
+        // table and as the store-backed restore writes them; the size refresh
+        // worker rewrites both from the restored rows.
         if !self
-            .activate_restore_target(&desc.table_id, generation, item_count, table_size)
+            .activate_restore_target(&desc.table_id, generation, 0, 0)
             .await?
         {
             // The target was claimed for removal while the copy ran, or the

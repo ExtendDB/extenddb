@@ -105,6 +105,8 @@ mod transact_write_items;
 mod transact_write_prepare_window;
 #[path = "direct/transact_write_rollback_after_commit.rs"]
 mod transact_write_rollback_after_commit;
+#[path = "direct/transact_write_rollback_release.rs"]
+mod transact_write_rollback_release;
 #[path = "direct/transact_write_stream_batch_limit.rs"]
 mod transact_write_stream_batch_limit;
 #[path = "direct/transact_write_stream_images.rs"]

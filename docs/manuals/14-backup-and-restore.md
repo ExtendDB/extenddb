@@ -483,8 +483,8 @@ the request to Amazon DynamoDB, with whatever credentials the host's profile hol
    `DeleteTable` on it is refused. Note the elapsed time.
 4. Compare: `aws dynamodb scan --table-name orders-drill --select COUNT` (follow `LastEvaluatedKey`) against
    the backup's `SourceTableDetails.ItemCount` from `describe-backup`, and read a few known keys with `get-item`.
-   `DescribeTable` reports `ItemCount` 0 until the statistics pass next runs, as the service does, so count
-   with a scan.
+   `DescribeTable` reports `ItemCount` 0 at `ACTIVE`, as the service does, until the table size refresh
+   rewrites it (every 300 s, PostgreSQL and SQLite only), so count with a scan.
 5. Delete the drill table: `aws dynamodb delete-table --table-name orders-drill --endpoint-url https://<host>:18443`.
 
 A drill on the same server proves the backup. To prove the off-host copy, run it on a separate deployment:
@@ -1186,8 +1186,8 @@ is created or with the target removed:
 - Into MongoDB, an `N` sort-key value of more than 34 significant digits fails the restore (the sort-key
   column is Decimal128); other numbers keep their 38 digits.
 
-`DescribeTable` on a restored table reports `ItemCount` and `TableSizeBytes` 0 until the statistics pass
-rewrites them. The differences document's [Backup and Restore](../differences-from-dynamodb.md#backup-and-restore)
+`DescribeTable` on a restored table reports `ItemCount` and `TableSizeBytes` 0 until the table size
+refresh rewrites them (every 300 s, PostgreSQL and SQLite only). The differences document's [Backup and Restore](../differences-from-dynamodb.md#backup-and-restore)
 section has each of these rows in full, with the multi-part-key preview and the restore's error texts.
 
 ## Moving data to and from Amazon DynamoDB

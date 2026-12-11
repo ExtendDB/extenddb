@@ -19,6 +19,7 @@ pub(crate) mod dev_host_guard;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
+mod index_read_rerun;
 mod item_authz;
 pub mod key_file;
 pub mod key_info_cache;
