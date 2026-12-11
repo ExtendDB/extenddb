@@ -115,7 +115,7 @@ pub fn init_key_store(
     match secmem::init(slots) {
         Ok(protection) => Ok(protection),
         // No setting lets such a store start, locked or not.
-        Err(error) if error.call == "size" => Err(error.to_string()),
+        Err(error) if matches!(error.call, "size" | "alloc") => Err(error.to_string()),
         Err(error) => {
             let warning = lock_failure(kek_in_use, require_locked_memory, &error)?;
             tracing::warn!("{warning}");

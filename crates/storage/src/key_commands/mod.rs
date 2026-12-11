@@ -239,14 +239,22 @@ pub fn catalog_key_is_retiring(
 /// without an error when the run stopped, so that an operator who needs the
 /// list of deleted keys (the manual's steps for a lost KEK) has it though a
 /// re-run lists only the rows it finds. The text is a refusal whatever the
-/// error was; its words are those of `error`.
-fn with_deleted_ids(error: KeyCommandError, ids: &[String]) -> KeyCommandError {
+/// error was; its words are those of `error`. `rows_may_remain` is true for
+/// a stop at or before a read-back of the secret tables: a store's `Ok` from
+/// a delete does not prove the row is gone, so the text says that some of
+/// the rows may still exist.
+fn with_deleted_ids(error: KeyCommandError, ids: &[String], rows_may_remain: bool) -> KeyCommandError {
     if ids.is_empty() {
         return error;
     }
+    let caveat = if rows_may_remain {
+        ", and some of these rows may still exist"
+    } else {
+        ""
+    };
     refuse(format!(
         "{error}. The delete of these access key and session IDs returned without an error \
-         before the run stopped: {}",
+         before the run stopped{caveat}: {}",
         ids.join(", ")
     ))
 }
@@ -458,13 +466,13 @@ async fn delete_catalog_key(stores: KeyStores<'_>, command: &str) -> Result<(), 
 /// is a delete that did not land, or a row a server wrote after the deletes.
 /// Either stops the run, as [`delete_catalog_key`] describes.
 ///
+/// `sent` is set to the number of leading `keys` whose delete returned
+/// without an error, also when the run stops.
+///
 /// # Errors
 ///
 /// [`KeyCommandError::Store`] from either call, or
 /// [`KeyCommandError::Refused`] when a row survived the deletes.
-///
-/// `sent` is set to the number of leading `keys` whose delete returned
-/// without an error, also when the run stops.
 async fn delete_secret_rows(
     stores: KeyStores<'_>,
     table: SecretTable,

@@ -310,6 +310,7 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         "{message}"
     );
     assert!(message.contains(marker), "{message}");
+    assert!(message.contains("some of these rows may still exist"), "{message}");
     assert!(
         message.contains("AKIAKEY000000000001, AKIAKEY000000000002"),
         "{message}"
@@ -348,6 +349,88 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         .expect_err("the run should stop")
         .to_string();
     assert!(!message.contains(marker), "{message}");
+}
+
+/// A `reset` that stops after its deletes names the IDs at every later stop
+/// too: the ring changed, the ring write failed, the connection string row
+/// write failed (PostgreSQL), and the rebuild of the file failed. Past the
+/// read-backs the rows are gone, so the text carries no "may still exist".
+/// A re-run after the last of these answers nothing to do, so the list is
+/// lost without the text.
+#[tokio::test]
+async fn a_reset_that_stops_after_its_deletes_names_the_ids_it_deleted() {
+    use crate::key_commands::{KeyStores, RunFlags, reset};
+    use crate::secret_keys::DATA_CONNECTION_SETTING;
+
+    enum Stop {
+        RingChanged,
+        RingWriteFails,
+        ConnectionWriteFails,
+        RebuildFails,
+    }
+    let yes = RunFlags {
+        yes: true,
+        ..RunFlags::default()
+    };
+    let ring = ring_text(&[0x5b; 32], &[1], false, None);
+    let settings = [
+        (CATALOG_ID_SETTING, CATALOG_ID),
+        (CATALOG_KEY_SETTING, CATALOG_KEY_B64),
+        (KEY_RING_SETTING, ring.as_str()),
+    ];
+    let rows = [
+        ("AKIAKEY000000000001", Under::Dek(1)),
+        ("ASIASESSION00000001", Under::Dek(1)),
+    ];
+    let cases = [
+        (Stop::RingChanged, "the key ring changed while", None),
+        (Stop::RingWriteFails, "storage error: the write failed", None),
+        (
+            Stop::ConnectionWriteFails,
+            "storage error: the write failed",
+            Some("postgres://made-up-host/made-up-db"),
+        ),
+        (Stop::RebuildFails, "the rebuild of the database file", None),
+    ];
+    for (index, (stop, text, connection)) in cases.into_iter().enumerate() {
+        let store = catalog_with(&rows, &settings);
+        match stop {
+            Stop::RingChanged => store
+                .written_before_replace
+                .lock()
+                .unwrap()
+                .push_back(Some(ring_text(&[0x6c; 32], &[1], false, None))),
+            Stop::RingWriteFails => store
+                .failing_setting_writes
+                .lock()
+                .unwrap()
+                .push(KEY_RING_SETTING.to_owned()),
+            Stop::ConnectionWriteFails => store
+                .failing_setting_writes
+                .lock()
+                .unwrap()
+                .push(DATA_CONNECTION_SETTING.to_owned()),
+            Stop::RebuildFails => *store.erase_fails.lock().unwrap() = true,
+        }
+        let stores = KeyStores {
+            management: &store,
+            settings: &store,
+        };
+        let message = reset(stores, &FakeKek::new(KEK), yes, true, connection)
+            .await
+            .expect_err("the run should stop")
+            .to_string();
+        assert!(message.contains(text), "case {index}: {message}");
+        assert!(
+            message.contains("returned without an error before the run stopped: "),
+            "case {index}: {message}"
+        );
+        for id in rows.map(|(id, _)| id) {
+            assert!(message.contains(id), "case {index}: {id}: {message}");
+        }
+        assert!(!message.contains("may still exist"), "case {index}: {message}");
+        assert!(store.rows.lock().unwrap().is_empty(), "case {index}");
+    }
 }
 
 /// The rebuild that erases replaced ciphertexts (SQLite's `VACUUM`) runs

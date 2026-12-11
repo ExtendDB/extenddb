@@ -261,6 +261,26 @@ fn a_slot_count_that_overflows_is_refused_not_wrapped() {
     assert!(required_bytes(largest).is_some());
 }
 
+/// A slot count under the size cap that the allocator cannot serve is the
+/// `alloc` refusal and not an abort of the process. `isize::MAX / 32` slots
+/// pass the cap and need 2^63 bytes of heap and 2^58 free list entries, which
+/// no machine has.
+#[test]
+fn a_slot_count_the_allocator_cannot_serve_is_refused_not_aborted() {
+    let slots = (usize::MAX >> 1) / SLOT_BYTES;
+    let error = Store::unlocked(slots).err().expect("unlocked store refused");
+    assert_eq!(error.call, "alloc");
+    let text = error.to_string();
+    assert!(text.contains("[auth.cache] max_entries"), "{text}");
+    assert!(!text.contains("memlock"), "{text}");
+    // A region that the allocator serves and a free list that it does not.
+    let region = platform::Region::heap(SLOT_BYTES).unwrap();
+    let error = Store::new(region, usize::MAX >> 4, Protection::Unlocked)
+        .err()
+        .expect("free list refused");
+    assert_eq!(error.call, "alloc");
+}
+
 /// The refusal names the bytes, the call and both fixes, and no key.
 #[test]
 fn lock_error_names_the_limit_and_the_fixes() {

@@ -57,6 +57,9 @@ pub(crate) struct FakeCatalog {
     /// Like `lossy_deletes`, for `delete_setting` only: the secret tables
     /// delete as they should and the settings rows stay.
     pub(crate) lossy_setting_deletes: Mutex<bool>,
+    /// Settings keys whose `set_setting` and `replace_setting` fail with a
+    /// store error.
+    pub(crate) failing_setting_writes: Mutex<Vec<String>>,
     /// For each `replace_setting` in order, the text that another writer
     /// puts in its row first, between a command's read and its write.
     pub(crate) written_before_replace: Mutex<std::collections::VecDeque<Option<String>>>,
@@ -313,6 +316,9 @@ impl SettingsStore for FakeCatalog {
     }
 
     fn set_setting(&self, key: &str, value: &str) -> BoxFuture<'_, OpResult<()>> {
+        if self.failing_setting_writes.lock().unwrap().iter().any(|k| k == key) {
+            return Box::pin(async { Err(OpError::Internal("the write failed".to_owned())) });
+        }
         self.set(key, value);
         Box::pin(async { Ok(()) })
     }
@@ -323,6 +329,9 @@ impl SettingsStore for FakeCatalog {
         expected: &str,
         value: &str,
     ) -> BoxFuture<'_, OpResult<bool>> {
+        if self.failing_setting_writes.lock().unwrap().iter().any(|k| k == key) {
+            return Box::pin(async { Err(OpError::Internal("the write failed".to_owned())) });
+        }
         if let Some(Some(other)) = self.written_before_replace.lock().unwrap().pop_front() {
             self.set(key, &other);
         }

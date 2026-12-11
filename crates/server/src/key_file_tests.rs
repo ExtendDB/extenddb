@@ -493,3 +493,24 @@ mod files {
         }
     }
 }
+
+/// A slot count whose bytes do not fit is refused whatever the settings say:
+/// no `require_locked_memory` value lets such a store start, so the refusal
+/// is the size text and not the advice to set `require_locked_memory` to
+/// false. A refused `init` sets no process-wide store up, so the test may
+/// call `init_key_store` in a process that shares its store.
+#[test]
+fn an_oversize_slot_count_is_refused_whatever_the_settings() {
+    for slots in [usize::MAX, (usize::MAX >> 1) / 32 + 1, 1 << 59] {
+        for kek_in_use in [true, false] {
+            for require_locked_memory in [true, false] {
+                let message = init_key_store(kek_in_use, require_locked_memory, slots)
+                    .expect_err("an oversize store is refused");
+                let case = format!("{slots} {kek_in_use} {require_locked_memory}: {message}");
+                assert!(message.contains("[auth.cache] max_entries"), "{case}");
+                assert!(!message.contains("require_locked_memory"), "{case}");
+                assert!(!message.contains("memlock"), "{case}");
+            }
+        }
+    }
+}
