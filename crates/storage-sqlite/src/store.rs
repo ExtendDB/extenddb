@@ -348,7 +348,9 @@ impl SqliteEngine {
             return Ok(None);
         }
         // The admin is written from here on: the variables must pass the
-        // management API's checks, and a refusal writes nothing.
+        // management API's checks. A refusal keeps the rows written above
+        // (the encryption key, the default account and `default_account_id`)
+        // and writes no admin. The next start with valid variables writes it.
         let (admin_user, admin_password) =
             extenddb_storage::admin_credentials::from_env(admin_user, admin_password)
                 .map_err(DevBootstrapError::Refused)?;
