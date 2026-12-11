@@ -153,7 +153,7 @@ def refused_create(client, table_name: str, **kwargs) -> str:
         try:
             wait_for_active(client, table_name)
             client.delete_table(TableName=table_name)
-        except ClientError:
+        except (ClientError, TimeoutError):
             pass
 
 

@@ -241,9 +241,9 @@ mod tests {
         ])
     }
 
-    // Measured in us-east-1 on 2026-12-10, twice each, by a reviewer on
-    // PR #1576. The index that names an attribute twice answers its own
-    // sentence when it comes before the GSI without throughput. When the
+    // Measured on DynamoDB in us-east-1 on 2026-12-10, twice each. The index
+    // that names an attribute twice answers its own sentence when it comes
+    // before the GSI without throughput. When the
     // GSI without throughput comes first and the repeat is in `gsi2`, the
     // throughput sentence answers (`the_index_s_own_faults_come_after`
     // covers the repeat in the GSI without throughput itself).
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(message(later), format!("{MISSING}gsi1"));
     }
 
-    // Measured in us-east-1 on 2026-12-10, twice, by the same reviewer: an
+    // Measured on DynamoDB in us-east-1 on 2026-12-10, twice: an
     // LSI `[pk HASH, pk HASH]` beside a GSI without throughput gets the
     // repeated-name sentence.
     #[test]

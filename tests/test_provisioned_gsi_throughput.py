@@ -419,6 +419,52 @@ def test_checks_the_service_makes_before_the_gsi_throughput(
         assert expected in message, message
 
 
+REPEATED_NAME = "The KeySchema contains multiple key attributes with the same name"
+
+# A key schema that names an attribute twice, against a GSI without throughput.
+# The order was measured on DynamoDB in us-east-1 on 2026-12-10, twice each.
+REPEAT_ORDER = [
+    (
+        "repeat_in_an_earlier_gsi",
+        table(
+            AttributeDefinitions=defs("pk", "g", "h"),
+            GlobalSecondaryIndexes=[
+                gsi("gsi1", [hash_("g"), hash_("g")], pt=dict(PT)),
+                gsi("gsi2", [hash_("h")]),
+            ],
+        ),
+        REPEATED_NAME,
+    ),
+    (
+        "repeat_in_a_later_gsi",
+        table(
+            AttributeDefinitions=defs("pk", "g", "h"),
+            GlobalSecondaryIndexes=[
+                gsi("gsi1"),
+                gsi("gsi2", [hash_("h"), hash_("h")], pt=dict(PT)),
+            ],
+        ),
+        missing("gsi1"),
+    ),
+    (
+        "repeat_in_an_lsi",
+        table(
+            KeySchema=[hash_("pk"), range_("h")],
+            AttributeDefinitions=defs("pk", "g", "h"),
+            LocalSecondaryIndexes=[lsi(keys=[hash_("pk"), hash_("pk")])],
+        ),
+        REPEATED_NAME,
+    ),
+]
+
+
+@pytest.mark.parametrize("label,body,expected", REPEAT_ORDER, ids=[r[0] for r in REPEAT_ORDER])
+def test_a_repeated_name_is_answered_by_its_place_in_the_order(
+    dynamodb_client_no_validation, unique_table_name, label, body, expected
+):
+    assert refused_create(dynamodb_client_no_validation, unique_table_name, **body) == expected
+
+
 def test_the_table_throughput_is_checked_first(dynamodb_client, unique_table_name):
     """The table's own missing throughput answers first. Its sentence is
     not asserted here: ExtendDB words it its own way."""

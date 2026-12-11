@@ -135,6 +135,45 @@ fn earlier_rules_and_elements_answer_before_the_length() {
     assert_eq!(message(validate_gsi_updates(&r)), too_long(&k));
 }
 
+/// The order of the repeated-name rule and the length rule, as the service
+/// answers it: a repeated name in an earlier `Create` answers before the
+/// length of a later one; a 9-element `Create` that comes first, or that
+/// itself names an attribute twice, answers the length sentence.
+#[test]
+fn the_repeated_name_rule_and_the_length_rule_answer_in_request_order() {
+    let nine = names("a", 0..9);
+    let mut defined = nine.clone();
+    defined.push("g".to_owned());
+    let repeat = || create("g1x", keys(["g".to_owned(), "g".to_owned()]));
+    let long = || create("g2x", keys(nine.clone()));
+
+    let r = request(json!([repeat(), long()]), Some(defs(defined.clone())));
+    let m = message(validate_gsi_updates(&r));
+    assert!(
+        m.contains("multiple key attributes with the same name"),
+        "a repeating Create before a 9-element one: {m}"
+    );
+
+    let r = request(json!([long(), repeat()]), Some(defs(defined.clone())));
+    assert_eq!(
+        message(validate_gsi_updates(&r)),
+        too_long(&nine),
+        "a 9-element Create before a repeating one"
+    );
+
+    let mut twice = nine.clone();
+    twice[1] = twice[0].clone();
+    let r = request(
+        json!([create("gix", keys(twice.clone()))]),
+        Some(defs(nine.clone())),
+    );
+    assert_eq!(
+        message(validate_gsi_updates(&r)),
+        too_long(&twice),
+        "one 9-element Create that names a0000000 twice"
+    );
+}
+
 /// The definition check costs one probe per key element: 2,000 `Create`
 /// actions of 8 elements each, keyed on the last 16,000 of 150,000
 /// definitions, are checked well inside the deadline. A scan of the whole

@@ -129,12 +129,12 @@ pub(crate) fn validate_create_key_schema(
     // A repeated name answers after the count check above, so a repeat with
     // too few definitions gets the count sentence, and before the definitions
     // are read. An absent member and a key schema over the length limit answer
-    // first. Measured in us-east-1 on 2026-12-10, twice each, on a table name
-    // that does not exist, by a reviewer on PR #1576: a `Create` of
-    // `[g HASH, g HASH]` before a 9-element `Create` answers the repeated-name
-    // sentence. With the 9-element `Create` first, and with one 9-element
-    // `Create` that names `a0000000` twice, the service answers the length
-    // sentence, as this function does.
+    // first. Measured on DynamoDB in us-east-1 on 2026-12-10, twice each, on
+    // a table name that does not exist: a `Create` of `[g HASH, g HASH]`
+    // before a 9-element `Create` answers the repeated-name sentence. With the
+    // 9-element `Create` first, and with one 9-element `Create` that names
+    // `a0000000` twice, the service answers the length sentence, as this
+    // function does.
     extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
     let names = defined.names();
     if create
