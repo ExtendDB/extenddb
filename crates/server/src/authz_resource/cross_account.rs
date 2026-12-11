@@ -17,9 +17,9 @@
 //! | `CreateTable`, `DescribeTimeToLive`, `UpdateTimeToLive`, `DescribeContinuousBackups`, `UpdateContinuousBackups`, `CreateBackup`, `ListBackups`, `DescribeBackup`, `RestoreTableFromBackup`, `ExportTableToPointInTime` | ValidationException [`OWNER_ONLY`] | "Access is denied" |
 //! | `RestoreTableToPointInTime` | ValidationException [`OWNER_ONLY`] | the same |
 //!
-//! The server refuses every `RestoreTableToPointInTime`, and an
-//! `UpdateContinuousBackups` that enables point-in-time recovery, before this
-//! code runs.
+//! The server refuses every `RestoreTableToPointInTime` before this code
+//! runs. An `UpdateContinuousBackups` that enables point-in-time recovery
+//! gets these answers, as a disable does.
 //!
 //! `DeleteTable`, `DeleteItem` and `DeleteBackup` were not sent to the
 //! service; they take the answers of `UpdateTable`, `UpdateItem` and

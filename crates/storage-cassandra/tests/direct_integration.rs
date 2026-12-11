@@ -62,6 +62,8 @@ mod pool_size;
 mod put_get_item;
 #[path = "direct/query.rs"]
 mod query;
+#[path = "direct/query_rows_without_item.rs"]
+mod query_rows_without_item;
 #[path = "direct/restore_timing.rs"]
 mod restore_timing;
 #[path = "direct/restore_write.rs"]
@@ -103,6 +105,8 @@ mod transact_write_items;
 mod transact_write_prepare_window;
 #[path = "direct/transact_write_rollback_after_commit.rs"]
 mod transact_write_rollback_after_commit;
+#[path = "direct/transact_write_rollback_release.rs"]
+mod transact_write_rollback_release;
 #[path = "direct/transact_write_stream_batch_limit.rs"]
 mod transact_write_stream_batch_limit;
 #[path = "direct/transact_write_stream_images.rs"]

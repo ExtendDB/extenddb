@@ -147,7 +147,10 @@ async fn restore_timing_60k_plain() {
     let restored = restore_and_time(&engine, &account_id, &backup_arn, "TimingPlainTarget").await;
 
     let description = describe(&engine, &account_id, "TimingPlainTarget").await;
-    assert_eq!(description.item_count, ITEMS as i64);
+    assert_eq!(
+        (description.item_count, description.table_size_bytes),
+        (0, 0)
+    );
     assert_eq!(scan_count(&engine, &restored).await, ITEMS);
     let on_source = scan_all(&engine, &source).await;
     let on_target = scan_all(&engine, &restored).await;
@@ -234,7 +237,10 @@ async fn restore_timing_20k_indexed() {
     let restored = restore_and_time(&engine, &account_id, &backup_arn, "TimingIndexedTarget").await;
 
     let description = describe(&engine, &account_id, "TimingIndexedTarget").await;
-    assert_eq!(description.item_count, ITEMS as i64);
+    assert_eq!(
+        (description.item_count, description.table_size_bytes),
+        (0, 0)
+    );
     let on_source = scan_all(&engine, &source).await;
     let on_target = scan_all(&engine, &restored).await;
     assert_eq!(on_source.len(), ITEMS);
