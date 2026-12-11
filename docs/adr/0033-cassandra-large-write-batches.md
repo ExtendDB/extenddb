@@ -126,7 +126,8 @@ The paths that go through the units, and their order past the budget:
 BatchWriteItem, PartiQL statements and ImportTable reach these paths through
 PutItem, UpdateItem and DeleteItem (PartiQL `UPDATE` through UpdateItem).
 Left out: TransactWriteItems and PartiQL ExecuteTransaction, which send each
-member's index rows and record in one batch (issue #1764), and the GSI
+member's index rows in one batch and its record in the same batch, or in a
+second batch when the two together pass the budget (issue #1764), and the GSI
 backfill of UpdateTable, which sends a page of index rows in one batch (issue
 #1765).
 
@@ -270,8 +271,8 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   row's delete, or whose process stops before it, leaves the item deleted
   with its record, and the hold until it is released or expires. The first
   batch removed the rest of the row, so after the hold the key takes a write,
-  or a TransactWriteItems Put, as an absent item's. A failure of the read of the hold's write time leaves the
-  item stored. On a failure after the hold the delete releases it. A hold
+  or a TransactWriteItems Put, as an absent item's. A failure of the read of
+  the hold's write time leaves the item stored. On a failure after the hold the delete releases it. A hold
   whose answer was lost, a release that fails twice, or a process that stops
   while holding the row leaves the hold until its TTL (120 seconds), and until
   then a write to the key answers TransactionConflictException after its
