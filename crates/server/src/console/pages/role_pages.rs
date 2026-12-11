@@ -162,11 +162,22 @@ pub async fn create_role(
         .into_response();
     }
 
-    match state
+    let result = state
         .catalog_store
         .create_role(&account_id, &form.role_name, &tp)
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such role" left by a request signed before a
+    // delete would otherwise hide the new role's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_role_created_at(&account_id, &form.role_name)
+        .await;
+    match result {
         Ok(()) => Redirect::to(&format!(
             "/console/accounts/{}/roles/{}",
             account_id, form.role_name

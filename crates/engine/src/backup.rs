@@ -1112,6 +1112,48 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
     })
 }
 
+/// The `SerializationException` for a top-level override member whose JSON
+/// kind is not the model's. An index override's kind is a list whose entries
+/// are objects; a null entry is left to the later checks. An index override
+/// of another kind gets the text that names it, whatever its entries hold,
+/// and another member gets the text of the overrides' parse. The parse reads
+/// two members of another kind with no error (#1106): a
+/// `ProvisionedThroughputOverride` list of two integers, and a
+/// `BillingModeOverride` object whose one key is `PROVISIONED` or
+/// `PAY_PER_REQUEST` and whose value is null. Reads no storage.
+pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
+    let wrong_kinds: serde_json::Map<String, Value> = body
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(member, value)| match member.as_str() {
+            "BillingModeOverride" => !value.is_string(),
+            "GlobalSecondaryIndexOverride"
+            | "LocalSecondaryIndexOverride"
+            | "VectorIndexOverride" => !value
+                .as_array()
+                .is_some_and(|l| l.iter().all(|e| e.is_object() || e.is_null())),
+            "ProvisionedThroughputOverride"
+            | "OnDemandThroughputOverride"
+            | "SSESpecificationOverride" => !value.is_object(),
+            _ => false,
+        })
+        .map(|(member, value)| (member.clone(), value.clone()))
+        .collect();
+    let wrong_kinds = Value::Object(wrong_kinds);
+    for member in [
+        "GlobalSecondaryIndexOverride",
+        "LocalSecondaryIndexOverride",
+        "VectorIndexOverride",
+    ] {
+        if wrong_kinds.get(member).is_some_and(|v| !v.is_null()) {
+            return Err(crate::serialization_exception(member.to_owned()));
+        }
+    }
+    parse_restore_table_overrides(&wrong_kinds)?;
+    overrides::IndexOverrides::parse(&wrong_kinds).map(drop)
+}
+
 /// Handle `RestoreTableFromBackup`.
 pub(crate) async fn handle_restore_table_from_backup(
     body: Value,
@@ -1335,9 +1377,11 @@ where
 
     // 8. A stored definition the service would refuse at CreateTable is
     // refused here too (the service re-validates on restore): a backup row
-    // is data, and data can be wrong. Only CreateTable's rules apply, so a
-    // table CreateTable or UpdateTable accepted restores.
-    extenddb_core::validation::validate_create_table(&input, limits)?;
+    // is data, and data can be wrong. CreateTable's rules apply except the
+    // one that refuses a key schema naming an attribute twice (for the table
+    // and for a GSI): 1.0.0's CreateTable accepted three such GSI rows and an
+    // UpdateTable index `Create` accepted them, so such a table restores.
+    extenddb_core::validation::validate_recorded_table(&input, limits)?;
     let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
     // 9. The maintenance claim, then the permit last: every refusal above
