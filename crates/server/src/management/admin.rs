@@ -42,9 +42,7 @@ pub fn validate_admin_name(name: &str) -> Result<(), &'static str> {
         return Err("admin_name must not be empty");
     }
     if !is_valid_admin_name(name) {
-        return Err(
-            "admin_name must be 1-64 characters, alphanumeric, hyphens, or underscores",
-        );
+        return Err("admin_name must be 1-64 characters, alphanumeric, hyphens, or underscores");
     }
     Ok(())
 }
@@ -244,7 +242,10 @@ mod credential_check_tests {
 
     #[test]
     fn the_password_check_keeps_the_messages_of_the_api() {
-        assert_eq!(validate_admin_password(""), Err("password must not be empty"));
+        assert_eq!(
+            validate_admin_password(""),
+            Err("password must not be empty")
+        );
         assert_eq!(
             validate_admin_password(&"p".repeat(73)),
             Err("password must not exceed 72 bytes (bcrypt limit)")

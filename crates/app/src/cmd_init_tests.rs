@@ -323,7 +323,10 @@ mod admin_variables {
     fn a_refusal_does_not_show_the_value() {
         let long = "q".repeat(80);
         let message = refusal(os("bad name"), os(&long));
-        assert!(!message.contains("bad name") && !message.contains(&long), "{message}");
+        assert!(
+            !message.contains("bad name") && !message.contains(&long),
+            "{message}"
+        );
         let message = refusal(None, os(&long));
         assert!(!message.contains(&long), "{message}");
     }
