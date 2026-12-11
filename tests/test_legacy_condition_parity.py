@@ -546,3 +546,75 @@ class TestBatchGetAbsentKeyCapacity:
             assert resp["Responses"] == {ss_table: [], sn_table: []}
             listed = sorted(resp["ConsumedCapacity"], key=lambda entry: entry["TableName"])
             assert listed == [{"TableName": t, "CapacityUnits": 0.5} for t in sorted(items)]
+
+
+class TestLegacyNotContainsMissingAttribute:
+    """Legacy NOT_CONTAINS fails on an item that lacks the attribute, in
+    ScanFilter, QueryFilter and Expected, where the expression
+    `NOT contains(a, :v)` holds of it. Measured 2026-12-11 (#1944)."""
+
+    NC = {"status": _cond("NOT_CONTAINS", [_s("al")])}
+    MARK = {"marker": _s("applied")}
+
+    @pytest.fixture()
+    def pk(self, dynamodb_client, ss_table):
+        pk = f"nc-{uuid.uuid4().hex[:8]}"
+        for sk, status in [("has-match", "alpha"), ("has-other", "beta"), ("has-prefix", "al"), ("no-attr", None)]:
+            item = {"pk": _s(pk), "sk": _s(sk)}
+            if status is not None:
+                item["status"] = _s(status)
+            dynamodb_client.put_item(TableName=ss_table, Item=item)
+        return pk
+
+    def _get(self, client, table, pk, sk):
+        return client.get_item(TableName=table, Key={"pk": _s(pk), "sk": _s(sk)}, ConsistentRead=True).get("Item")
+
+    def _write_refused(self, call):
+        with pytest.raises(ClientError) as ei:
+            call()
+        err = ei.value.response["Error"]
+        assert (err["Code"], err["Message"]) == ("ConditionalCheckFailedException", "The conditional request failed")
+
+    def test_scan_and_query_filter(self, dynamodb_client, ss_table, pk):
+        client = dynamodb_client
+        sks = lambda resp: sorted(i["sk"]["S"] for i in resp["Items"])
+        scan = client.scan(TableName=ss_table, ScanFilter={"pk": _cond("EQ", [_s(pk)]), **self.NC}, ConsistentRead=True)
+        query = client.query(TableName=ss_table, KeyConditions={"pk": _cond("EQ", [_s(pk)])}, QueryFilter=self.NC, ConsistentRead=True)
+        expr = client.query(TableName=ss_table, KeyConditionExpression="pk = :p", FilterExpression="NOT contains(#s, :v)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":p": _s(pk), ":v": _s("al")}, ConsistentRead=True)
+        got = {"scan": sks(scan), "query": (sks(query), query["Count"], query["ScannedCount"]), "expression": sks(expr)}
+        assert got == {"scan": ["has-other"], "query": (["has-other"], 1, 4), "expression": ["has-other", "no-attr"]}
+
+    def test_expected_writes(self, dynamodb_client, ss_table, pk):
+        client, t = dynamodb_client, ss_table
+        key = lambda sk: {"pk": _s(pk), "sk": _s(sk)}
+        stored = self._get(client, t, pk, "no-attr")
+        self._write_refused(lambda: client.put_item(TableName=t, Item={**key("no-attr"), **self.MARK}, Expected=self.NC))
+        self._write_refused(lambda: client.update_item(TableName=t, Key=key("no-attr"), AttributeUpdates={"marker": {"Action": "PUT", "Value": _s("applied")}}, Expected=self.NC))
+        self._write_refused(lambda: client.delete_item(TableName=t, Key=key("no-attr"), Expected=self.NC))
+        assert self._get(client, t, pk, "no-attr") == stored
+        self._write_refused(lambda: client.put_item(TableName=t, Item={**key("empty"), **self.MARK}, Expected=self.NC))
+        self._write_refused(lambda: client.update_item(TableName=t, Key=key("empty-u"), AttributeUpdates={"marker": {"Action": "PUT", "Value": _s("applied")}}, Expected=self.NC))
+        self._write_refused(lambda: client.delete_item(TableName=t, Key=key("empty-d"), Expected=self.NC))
+        assert self._get(client, t, pk, "empty") is None
+        assert self._get(client, t, pk, "empty-u") is None
+        assert self._get(client, t, pk, "empty-d") is None
+        # The attribute present without the value, and present as a number.
+        client.put_item(TableName=t, Item={**key("has-other"), **self.MARK}, Expected=self.NC)
+        client.put_item(TableName=t, Item={**key("num"), "status": _n("5")})
+        client.put_item(TableName=t, Item={**key("num"), **self.MARK}, Expected=self.NC)
+        assert self._get(client, t, pk, "num") == {**key("num"), **self.MARK}
+
+    def test_expected_or_and_expression(self, dynamodb_client, ss_table, pk):
+        client, t = dynamodb_client, ss_table
+        key = lambda sk: {"pk": _s(pk), "sk": _s(sk)}
+        client.put_item(TableName=t, Item={**key("o"), "other": _s("o")})
+        joined = lambda v: {**self.NC, "other": _cond("EQ", [_s(v)])}
+        self._write_refused(lambda: client.put_item(TableName=t, Item={**key("o"), **self.MARK}, Expected=joined("o"), ConditionalOperator="AND"))
+        self._write_refused(lambda: client.put_item(TableName=t, Item={**key("o"), **self.MARK}, Expected=joined("zzz"), ConditionalOperator="OR"))
+        client.put_item(TableName=t, Item={**key("o"), **self.MARK}, Expected=joined("o"), ConditionalOperator="OR")
+        assert self._get(client, t, pk, "o") == {**key("o"), **self.MARK}
+        # The expression form holds of a missing attribute and of a missing item.
+        cond = {"ConditionExpression": "NOT contains(#s, :v)", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":v": _s("al")}}
+        client.put_item(TableName=t, Item={**key("no-attr"), **self.MARK}, **cond)
+        client.put_item(TableName=t, Item={**key("expr-empty"), **self.MARK}, **cond)
+        assert self._get(client, t, pk, "expr-empty") == {**key("expr-empty"), **self.MARK}

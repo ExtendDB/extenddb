@@ -219,10 +219,7 @@ fn desugar_one(
             }
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), vals[0].clone());
-            Ok(Expr::Not(Box::new(Expr::Function {
-                name: "contains".to_owned(),
-                args: vec![path.clone(), Expr::Placeholder(placeholder)],
-            })))
+            Ok(not_contains(path, placeholder))
         }
         "IN" => {
             if vals.is_empty() {
@@ -277,6 +274,26 @@ fn next_placeholder(counter: &mut u32) -> String {
     *counter += 1;
     name
 }
+
+/// The legacy `NOT_CONTAINS` condition (`Expected`, `ScanFilter` and
+/// `QueryFilter`): `attribute_exists(path) AND NOT contains(path, value)`. A
+/// missing attribute fails it, where the expression `NOT contains(path, :v)`
+/// holds of a missing attribute (measured 2026-12-11).
+pub(crate) fn not_contains(path: &Expr, placeholder: String) -> Expr {
+    let exists = Expr::Function {
+        name: "attribute_exists".to_owned(),
+        args: vec![path.clone()],
+    };
+    let contains = Expr::Function {
+        name: "contains".to_owned(),
+        args: vec![path.clone(), Expr::Placeholder(placeholder)],
+    };
+    Expr::And(Box::new(exists), Box::new(Expr::Not(Box::new(contains))))
+}
+
+#[cfg(test)]
+#[path = "not_contains_tests.rs"]
+mod not_contains_tests;
 
 #[cfg(test)]
 mod tests {
