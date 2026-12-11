@@ -12,8 +12,9 @@
 //! | `TableName` | sentence at `'tableName'` |
 //! |---|---|
 //! | not a plain table ARN (too few fields, a resource without a `/`, an index, stream or backup suffix) | the `Valid ARN format is ...` frame |
-//! | a `dynamodb` ARN whose resource has exactly one `/` and a type other than `table` (`backup/`, `import/`, `stream/`, `Table/`) | `Invalid resource type` (measured 2026-12-10 in the caller's account); a region with a bad character or, on item operations, an empty account is answered first as below |
-//! | the same with an empty region (`global-table/`) | control plane: `Invalid AWS region in '<arn>'`; item operations: the frame (measured) |
+//! | a `dynamodb` ARN whose resource has exactly one `/` and a type other than `table` (`backup/`, `import/`, `stream/`, `Table/`) | `Invalid resource type` (measured 2026-12-10 in the caller's account); a region with a bad character, an empty region or, on item operations, an empty account is answered first, in that order, as below |
+//! | the same with an empty region (`global-table/`), whatever the account | control plane: `Invalid AWS region in '<arn>'`; item operations: the frame (measured) |
+//! | the same with a region and an empty account | `Invalid subscriber ID` on the item operations (measured) |
 //! | the same with an empty partition, or a resource with two or more `/` | the frame |
 //! | a plain table ARN of another service | `Invalid vendor code` (measured 2026-11-07) |
 //! | a bad region segment | `Invalid AWS region` |
@@ -156,14 +157,14 @@ fn region_chars_ok(region: &str) -> bool {
 /// A `dynamodb` ARN whose resource type is not `table`. The resource has a
 /// type only when it has exactly one `/` (`backup/<name>`); more or fewer
 /// keep the frame, as does an empty partition (measured in the review of
-/// #1963). Before the type, the region characters and an empty account are
-/// checked, as the service does (the region on every operation, the empty
-/// account on the item operations; the control plane answers an account of
-/// another caller before it gets here). A resource type was measured with
-/// `backup/`, `import/`, `stream/`, `Table/` in the caller's account and
-/// `global-table/` with an empty region. The account of 11 or 13 digits,
-/// letters or U+0000 and a region other than the server's own are not checked
-/// and get `Invalid resource type`; all are refused.
+/// #1963). Before the type, the service checks the region characters, then an
+/// empty region (the frame), then an empty account (`Invalid subscriber ID`
+/// on the item operations; the control plane answers an account of another
+/// caller before it gets here). A resource type was measured with `backup/`,
+/// `import/`, `stream/`, `Table/` in the caller's account and `global-table/`
+/// with an empty region. An account of 11 or 13 digits, letters or U+0000 and
+/// a region other than the server's own are not checked and get `Invalid
+/// resource type`.
 fn foreign_type_fault(arn: &str) -> Option<ArnFault> {
     let f = fields(arn)?;
     if f.service != "dynamodb" || f.partition.is_empty() {
@@ -176,14 +177,13 @@ fn foreign_type_fault(arn: &str) -> Option<ArnFault> {
     if !region_chars_ok(f.region) {
         return Some(ArnFault::Region);
     }
+    if f.region.is_empty() {
+        return Some(ArnFault::RegionMissing);
+    }
     if f.account.is_empty() {
         return Some(ArnFault::Account);
     }
-    Some(if f.region.is_empty() {
-        ArnFault::RegionMissing
-    } else {
-        ArnFault::ResourceType
-    })
+    Some(ArnFault::ResourceType)
 }
 
 fn arn_constraint(fault: ArnFault) -> &'static str {
@@ -760,18 +760,68 @@ mod tests {
         ))
         .unwrap();
         assert!(m.ends_with("constraint: Invalid subscriber ID"), "{m}");
-        for account in ["12345678901", "1234567890123", "12345678901x", "1234\u{0}"] {
+        for (case, account) in ["12345678901", "1234567890123", "12345678901x", "1234\u{0}"]
+            .iter()
+            .enumerate()
+        {
             let arn = format!("arn:aws:dynamodb:us-east-1:{account}:backup/t367name");
             for op in ITEM_OPERATIONS {
                 assert_eq!(
                     message(arn_check(op, &arn)).unwrap(),
                     at_table_name(&arn, "Invalid resource type"),
-                    "{op} {arn:?}"
+                    "{op} account case {case}"
                 );
             }
         }
         for op in CONTROL_PLANE {
             assert!(access_denied(arn_check(op, arn)), "{op}");
+        }
+    }
+
+    /// The empty region comes before the empty account: with both empty the
+    /// item operations get the frame (measured in the review of #1963), not
+    /// `Invalid subscriber ID`. The control plane answers the empty account as
+    /// an account that is not the caller's.
+    #[test]
+    fn an_empty_region_is_checked_before_an_empty_account() {
+        for arn in [
+            "arn:aws:dynamodb:::global-table/t367name",
+            "arn:aws:dynamodb:::backup/t367name",
+        ] {
+            for op in ITEM_OPERATIONS {
+                assert_eq!(
+                    message(arn_check(op, arn)).unwrap(),
+                    at_table_name(arn, FRAME),
+                    "{op} {arn}"
+                );
+            }
+            let location = "transactItems.1.member.get.tableName";
+            let m = message(check_transact_member_arn(arn, location)).unwrap();
+            assert!(m.ends_with(&format!("constraint: {FRAME}")), "{m}");
+            for op in CONTROL_PLANE {
+                assert!(access_denied(arn_check(op, arn)), "{op} {arn}");
+            }
+        }
+    }
+
+    /// The region characters come before the empty account: `US_east` with an
+    /// empty account gets the region sentence on the item operations.
+    #[test]
+    fn a_bad_region_is_checked_before_an_empty_account() {
+        for arn in [
+            "arn:aws:dynamodb:US_east::backup/t367name",
+            "arn:aws:dynamodb:US_east::Table/t367name",
+        ] {
+            for op in ITEM_OPERATIONS {
+                assert_eq!(
+                    message(arn_check(op, arn)).unwrap(),
+                    at_table_name(arn, "Invalid AWS region"),
+                    "{op} {arn}"
+                );
+            }
+            let location = "transactItems.1.member.get.tableName";
+            let m = message(check_transact_member_arn(arn, location)).unwrap();
+            assert!(m.ends_with("constraint: Invalid AWS region"), "{m}");
         }
     }
 

@@ -13,7 +13,8 @@ in '<arn>'` and GetItem the `Valid ARN format is ...` frame.
 Review of #1963 (each sent to the service by the reviewer): a resource has a type
 only with exactly one `/`, an empty partition keeps the frame, the region
 characters come before the type on every operation, and an empty account comes
-before the type on the item operations.
+before the type on the item operations. An empty region comes before an empty
+account (`arn:aws:dynamodb:::backup/<t>` keeps the frame on the item operations).
 """
 
 import pytest
@@ -235,6 +236,38 @@ class TestChecksBeforeTheType:
                 "constraint: Invalid subscriber ID",
             )
 
+    def test_empty_region_comes_before_empty_account(self, raw_client, parts):
+        name, base = parts["name"], parts["base"]
+        _, partition, service, _, _, _ = (base + "x").split(":", 5)
+        for resource in [f"global-table/{name}", f"backup/{name}"]:
+            arn = f"arn:{partition}:{service}:::{resource}"
+            for call in _item_calls(raw_client, arn)[:3]:
+                assert_validation(_refused(call), _frame(arn))
+            for i, call in enumerate(_item_calls(raw_client, arn)[3:]):
+                member = ["get", "put"][i]
+                assert_validation(
+                    _refused(call), _frame(arn, f"transactItems.1.member.{member}.tableName")
+                )
+
+    def test_bad_region_comes_before_empty_account(self, raw_client, parts):
+        name, base = parts["name"], parts["base"]
+        _, partition, service, _, _, _ = (base + "x").split(":", 5)
+        arn = f"arn:{partition}:{service}:US_east::backup/{name}"
+        for call in _item_calls(raw_client, arn)[:3]:
+            assert_validation(
+                _refused(call),
+                f"1 validation error detected: Value '{arn}' at 'tableName' failed to "
+                "satisfy constraint: Invalid AWS region",
+            )
+        for i, call in enumerate(_item_calls(raw_client, arn)[3:]):
+            member = ["get", "put"][i]
+            assert_validation(
+                _refused(call),
+                f"1 validation error detected: Value '{arn}' at "
+                f"'transactItems.1.member.{member}.tableName' failed to satisfy "
+                "constraint: Invalid AWS region",
+            )
+
     def test_other_accounts_keep_the_type(self, raw_client, parts):
         base = parts["base"]
         head = base[: base.rindex(":", 0, len(base) - 1) + 1]
@@ -243,11 +276,22 @@ class TestChecksBeforeTheType:
             assert_validation(_refused(_item_calls(raw_client, arn)[0]), _at(arn))
 
     def test_batch_keys_keep_the_map_key_text(self, raw_client, parts):
-        for arn in [f"{parts['base']}backup/{parts['name']}", parts["global"]]:
+        base, name = parts["base"], parts["name"]
+        _, partition, service, region, _, _ = (base + "x").split(":", 5)
+        for arn in [
+            f"{base}backup/{name}",
+            parts["global"],
+            f"arn:{partition}:{service}:{region}::backup/{name}",
+            f"arn:{partition}:{service}:{region}::Table/{name}",
+            f"arn:{partition}:{service}:::global-table/{name}",
+            f"arn:{partition}:{service}:::backup/{name}",
+        ]:
             key = {"pk": {"S": "one"}}
             for call in [
-                lambda: raw_client.batch_get_item(RequestItems={arn: {"Keys": [key]}}),
-                lambda: raw_client.batch_write_item(
+                lambda arn=arn: raw_client.batch_get_item(
+                    RequestItems={arn: {"Keys": [key]}}
+                ),
+                lambda arn=arn: raw_client.batch_write_item(
                     RequestItems={arn: [{"PutRequest": {"Item": key}}]}
                 ),
             ]:
