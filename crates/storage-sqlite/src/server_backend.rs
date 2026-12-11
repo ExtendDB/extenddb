@@ -241,8 +241,11 @@ pub(crate) fn sqlite_server_components_factory(
         // deployment: written here for an in-memory database and in a dev
         // build, which need no `init`. Each row is written only when absent.
         if in_memory || dev {
-            let admin_user = std::env::var("EXTENDDB_ADMIN_USER").ok();
-            let admin_password = std::env::var("EXTENDDB_ADMIN_PASSWORD").ok();
+            let (admin_user, admin_password) = extenddb_storage::admin_credentials::from_env(
+                std::env::var_os("EXTENDDB_ADMIN_USER"),
+                std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
+            )
+            .map_err(BackendError::InitializationFailed)?;
             if let Some(password) = engine
                 .bootstrap_dev_rows(admin_user.as_deref(), admin_password.as_deref())
                 .await

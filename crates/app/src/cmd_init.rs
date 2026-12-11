@@ -161,36 +161,14 @@ fn discover_docs_dir() -> Option<String> {
 const INIT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The first admin's name and password from `EXTENDDB_ADMIN_USER` and
-/// `EXTENDDB_ADMIN_PASSWORD`. An unset or empty variable is no value, so
-/// `init` generates it. A value that is set must be valid UTF-8 and must pass
-/// the checks the management API applies to a new admin
-/// ([`extenddb_server::management::validate_admin_name`] and
-/// [`extenddb_server::management::validate_admin_password`]). The error
-/// names the variable and the rule, never the value.
+/// `EXTENDDB_ADMIN_PASSWORD`, checked as the management API checks a new
+/// admin ([`extenddb_storage::admin_credentials::from_env`]). The error names
+/// the variable and the rule, never the value.
 fn admin_from_env(
     user: Option<std::ffi::OsString>,
     password: Option<std::ffi::OsString>,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
-    fn utf8(value: Option<std::ffi::OsString>, name: &str) -> anyhow::Result<Option<String>> {
-        value
-            .filter(|v| !v.is_empty())
-            .map(|v| {
-                v.into_string()
-                    .map_err(|_| anyhow::anyhow!("{name} must contain valid UTF-8"))
-            })
-            .transpose()
-    }
-    let user = utf8(user, "EXTENDDB_ADMIN_USER")?;
-    let password = utf8(password, "EXTENDDB_ADMIN_PASSWORD")?;
-    if let Some(name) = &user {
-        extenddb_server::management::validate_admin_name(name)
-            .map_err(|rule| anyhow::anyhow!("EXTENDDB_ADMIN_USER is not valid: {rule}"))?;
-    }
-    if let Some(password) = &password {
-        extenddb_server::management::validate_admin_password(password)
-            .map_err(|rule| anyhow::anyhow!("EXTENDDB_ADMIN_PASSWORD is not valid: {rule}"))?;
-    }
-    Ok((user, password))
+    extenddb_storage::admin_credentials::from_env(user, password).map_err(anyhow::Error::msg)
 }
 
 /// Returns exit code: 0 = success, 255 = existing config preserved.
@@ -225,13 +203,6 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
 
     println!("=== extenddb init (backend: {backend}) ===");
 
-    // Refuse an admin name or password the management API would refuse before
-    // any database work, so a refused value leaves nothing behind.
-    admin_from_env(
-        std::env::var_os("EXTENDDB_ADMIN_USER"),
-        std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
-    )?;
-
     // Check config file conflict early, before any database work
     if Path::new(&args.config).exists() && !args.overwrite {
         eprintln!(
@@ -241,6 +212,15 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
         );
         return Ok(255);
     }
+
+    // Refuse an admin name or password the management API would refuse. This
+    // runs after the config file check, so an existing config still answers
+    // as before, and before any TLS, database or config file work, so a
+    // refused value leaves nothing behind.
+    admin_from_env(
+        std::env::var_os("EXTENDDB_ADMIN_USER"),
+        std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
+    )?;
 
     // Collect CLI args for backend-specific parsing. Environment-sourced
     // secrets are appended only to this in-process copy, not OS-visible argv.

@@ -352,7 +352,7 @@ mod admin_variables {
     /// pass the management API's checks, so the default path still works.
     #[test]
     fn the_generated_default_passes_the_checks() {
-        use extenddb_server::management::{validate_admin_name, validate_admin_password};
+        use extenddb_storage::admin_credentials::{validate_admin_name, validate_admin_password};
         validate_admin_name("admin").unwrap();
         for _ in 0..200 {
             let generated = extenddb_storage::bootstrapper::helpers::generate_random_password();

@@ -11,7 +11,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::auth::authenticate_admin;
-use super::{ManagementState, is_valid_admin_name};
+use super::ManagementState;
+use extenddb_storage::admin_credentials::{validate_admin_name, validate_admin_password};
 
 #[derive(Deserialize)]
 pub struct CreateAdminRequest {
@@ -28,41 +29,6 @@ struct AdminEntry {
 #[derive(Deserialize)]
 pub struct ChangePasswordRequest {
     password: String,
-}
-
-/// Check an admin name: 1 to 64 letters, digits, hyphens or underscores. The
-/// error is the message the management API returns. `extenddb init` applies
-/// the same check to `EXTENDDB_ADMIN_USER`.
-///
-/// # Errors
-///
-/// The name is empty or has a character outside that set.
-pub fn validate_admin_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() {
-        return Err("admin_name must not be empty");
-    }
-    if !is_valid_admin_name(name) {
-        return Err("admin_name must be 1-64 characters, alphanumeric, hyphens, or underscores");
-    }
-    Ok(())
-}
-
-/// Check an admin password: not empty and at most 72 bytes, the bcrypt limit
-/// (bcrypt uses only the first 72 bytes of a longer password). The error is
-/// the message the management API returns. `extenddb init` applies the same
-/// check to `EXTENDDB_ADMIN_PASSWORD`.
-///
-/// # Errors
-///
-/// The password is empty or longer than 72 bytes.
-pub fn validate_admin_password(password: &str) -> Result<(), &'static str> {
-    if password.is_empty() {
-        return Err("password must not be empty");
-    }
-    if password.len() > 72 {
-        return Err("password must not exceed 72 bytes (bcrypt limit)");
-    }
-    Ok(())
 }
 
 /// `POST /management/admins` — create a new admin user.
@@ -223,33 +189,5 @@ pub async fn change_admin_password(
             tracing::error!("Management API: change password failed: {e:?}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-    }
-}
-
-#[cfg(test)]
-mod credential_check_tests {
-    use super::{validate_admin_name, validate_admin_password};
-
-    #[test]
-    fn the_name_check_keeps_the_messages_of_the_api() {
-        assert_eq!(validate_admin_name(""), Err("admin_name must not be empty"));
-        assert_eq!(
-            validate_admin_name("a b"),
-            Err("admin_name must be 1-64 characters, alphanumeric, hyphens, or underscores")
-        );
-        assert_eq!(validate_admin_name("a-b_9"), Ok(()));
-    }
-
-    #[test]
-    fn the_password_check_keeps_the_messages_of_the_api() {
-        assert_eq!(
-            validate_admin_password(""),
-            Err("password must not be empty")
-        );
-        assert_eq!(
-            validate_admin_password(&"p".repeat(73)),
-            Err("password must not exceed 72 bytes (bcrypt limit)")
-        );
-        assert_eq!(validate_admin_password(&"p".repeat(72)), Ok(()));
     }
 }
