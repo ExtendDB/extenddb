@@ -799,6 +799,26 @@ mod tests {
         }
     }
 
+    /// A key that is a `backup/` or `global-table/` ARN keeps the map-key
+    /// constraint; without the refusal the request would reach the engine and
+    /// answer `ResourceNotFoundException`.
+    #[test]
+    fn batch_keys_of_another_resource_type_keep_the_map_key_text() {
+        for key in [
+            "arn:aws:dynamodb:us-east-1:123456789012:backup/t367name",
+            "arn:aws:dynamodb::123456789012:global-table/t367name",
+            "arn:aws:dynamodb:us-east-1:123456789012:Table/t367name",
+        ] {
+            for op in ["BatchGetItem", "BatchWriteItem"] {
+                assert_eq!(
+                    message(op, json!({ "RequestItems": { key: {} } })).unwrap(),
+                    one(key, "requestItems", arn_gate::MAP_KEYS_ARN),
+                    "{op} {key}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn batch_request_items_keys_are_refused_at_request_items() {
         for op in ["BatchWriteItem", "BatchGetItem"] {

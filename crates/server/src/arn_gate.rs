@@ -12,8 +12,9 @@
 //! | `TableName` | sentence at `'tableName'` |
 //! |---|---|
 //! | not a plain table ARN (too few fields, a resource without a `/`, an index, stream or backup suffix) | the `Valid ARN format is ...` frame |
-//! | a `dynamodb` ARN whose resource type is not `table` (`backup/`, `import/`, `stream/`, `Table/`) | `Invalid resource type` (measured 2026-12-10 in the caller's account) |
+//! | a `dynamodb` ARN whose resource has exactly one `/` and a type other than `table` (`backup/`, `import/`, `stream/`, `Table/`) | `Invalid resource type` (measured 2026-12-10 in the caller's account); a region with a bad character or, on item operations, an empty account is answered first as below |
 //! | the same with an empty region (`global-table/`) | control plane: `Invalid AWS region in '<arn>'`; item operations: the frame (measured) |
+//! | the same with an empty partition, or a resource with two or more `/` | the frame |
 //! | a plain table ARN of another service | `Invalid vendor code` (measured 2026-11-07) |
 //! | a bad region segment | `Invalid AWS region` |
 //! | a table segment that fails the pattern | `Table name of ARN must satisfy regular expression pattern: ...` |
@@ -108,7 +109,7 @@ pub(crate) enum ArnFault {
     /// resource is not `table/<name>`, or a shape `arn::parse` rejects.
     NotPlainTable,
     /// A `dynamodb` ARN with a region whose resource type, the part of the
-    /// resource before its first `/`, is not `table` (`backup`, `import`,
+    /// resource before its only `/`, is not `table` (`backup`, `import`,
     /// `stream`, `Table`). The service names the type.
     ResourceType,
     /// The same with an empty region (a `global-table/` ARN). The control-plane
@@ -135,11 +136,7 @@ pub(crate) fn table_arn_fault(arn: &str) -> Option<ArnFault> {
     if res.service != "dynamodb" {
         return Some(ArnFault::Vendor);
     }
-    if !res
-        .region
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
+    if !region_chars_ok(&res.region) {
         return Some(ArnFault::Region);
     }
     if !in_pattern(&res.table) {
@@ -149,17 +146,38 @@ pub(crate) fn table_arn_fault(arn: &str) -> Option<ArnFault> {
     (!extenddb_core::arn::is_account_id(&res.account)).then_some(ArnFault::Account)
 }
 
-/// A `dynamodb` ARN whose resource type is not `table`. Only a resource with a
-/// `/` has a type (measured with `backup/`, `import/`, `stream/`, `Table/` in
-/// the caller's account and `global-table/` with an empty region); a resource
-/// without one keeps the frame. It does not look at the partition, the region
-/// characters, the account or text after the resource, so those shapes get
-/// `Invalid resource type` too; all are still refused.
+/// True when a region segment has only `[a-z0-9-]`; the empty one passes.
+fn region_chars_ok(region: &str) -> bool {
+    region
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A `dynamodb` ARN whose resource type is not `table`. The resource has a
+/// type only when it has exactly one `/` (`backup/<name>`); more or fewer
+/// keep the frame, as does an empty partition (measured in the review of
+/// #1963). Before the type, the region characters and an empty account are
+/// checked, as the service does (the region on every operation, the empty
+/// account on the item operations; the control plane answers an account of
+/// another caller before it gets here). A resource type was measured with
+/// `backup/`, `import/`, `stream/`, `Table/` in the caller's account and
+/// `global-table/` with an empty region. The account of 11 or 13 digits,
+/// letters or U+0000 and a region other than the server's own are not checked
+/// and get `Invalid resource type`; all are refused.
 fn foreign_type_fault(arn: &str) -> Option<ArnFault> {
     let f = fields(arn)?;
-    let (kind, _) = f.resource.split_once('/')?;
-    if f.service != "dynamodb" || kind == "table" {
+    if f.service != "dynamodb" || f.partition.is_empty() {
         return None;
+    }
+    let (kind, name) = f.resource.split_once('/')?;
+    if kind == "table" || name.contains('/') {
+        return None;
+    }
+    if !region_chars_ok(f.region) {
+        return Some(ArnFault::Region);
+    }
+    if f.account.is_empty() {
+        return Some(ArnFault::Account);
     }
     Some(if f.region.is_empty() {
         ArnFault::RegionMissing
@@ -629,13 +647,131 @@ mod tests {
             format!("arn:aws:dynamodb:us-east-1:{ACCT}:tbl"),
             format!("arn:aws:dynamodb:us-east-1:{ACCT}:table/t367name/index/gsi1"),
             format!("arn:aws:dynamodb:us-east-1:{ACCT}:table/t367name/"),
-            format!("arn:aws:s3:us-east-1:{ACCT}:backup/t367name"),
         ] {
             assert_eq!(
                 message(arn_check("GetItem", &arn)).unwrap(),
                 at_table_name(&arn, FRAME),
                 "{arn}"
             );
+        }
+        // `arn:aws:s3:...:backup/<name>` is answered `Invalid vendor code` by
+        // the service; the frame here is main's answer, tracked in #1992.
+    }
+
+    /// A resource has a type only with exactly one `/` (measured in the review
+    /// of #1963): more `/` keep the frame on every operation, including the
+    /// `global-table/` shape with an empty region.
+    #[test]
+    fn a_resource_without_exactly_one_slash_keeps_the_frame() {
+        let t = "t367name";
+        let base = format!("arn:aws:dynamodb:us-east-1:{ACCT}:");
+        let arns = [
+            format!("{base}backup/{t}/extra"),
+            format!("{base}backup/{t}/a/b"),
+            format!("{base}backup//{t}"),
+            format!("{base}backup/{t}/"),
+            format!("{base}import/01700000000000-abcdef12/x"),
+            format!("{base}stream/{t}/x"),
+            format!("{base}Table/{t}/x"),
+            format!("{base}global-table/{t}/x"),
+            format!("arn:aws:dynamodb::{ACCT}:global-table/{t}/x"),
+            format!("{base}backup/{t}/extra/"),
+        ];
+        for arn in &arns {
+            for op in ITEM_OPERATIONS.iter().chain(CONTROL_PLANE) {
+                assert_eq!(
+                    message(arn_check(op, arn)).unwrap(),
+                    at_table_name(arn, FRAME),
+                    "{op} {arn}"
+                );
+            }
+            let location = "transactItems.1.member.get.tableName";
+            let m = message(check_transact_member_arn(arn, location)).unwrap();
+            assert!(m.ends_with(&format!("constraint: {FRAME}")), "{m}");
+        }
+    }
+
+    /// An empty partition keeps the frame, including the `global-table/` shape
+    /// that the control plane would otherwise answer with the region.
+    #[test]
+    fn an_empty_partition_keeps_the_frame() {
+        for arn in [
+            format!("arn::dynamodb:us-east-1:{ACCT}:backup/t367name"),
+            format!("arn::dynamodb::{ACCT}:global-table/t367name"),
+        ] {
+            for op in ITEM_OPERATIONS.iter().chain(CONTROL_PLANE) {
+                assert_eq!(
+                    message(arn_check(op, &arn)).unwrap(),
+                    at_table_name(&arn, FRAME),
+                    "{op} {arn}"
+                );
+            }
+        }
+    }
+
+    /// The region characters come before the type: `US_east` and U+0000 get the
+    /// region sentence of the operation, as on a `table/` ARN.
+    #[test]
+    fn the_region_characters_are_checked_before_the_type() {
+        for region in ["US_east", "us-ea\u{0}st-1"] {
+            for resource in ["backup/t367name", "Table/t367name"] {
+                let arn = format!("arn:aws:dynamodb:{region}:{ACCT}:{resource}");
+                for op in CONTROL_PLANE {
+                    assert_eq!(
+                        message(arn_check(op, &arn)).unwrap(),
+                        format!("1 validation error detected: Invalid AWS region in '{arn}'"),
+                        "{op} {arn:?}"
+                    );
+                }
+                for op in ITEM_OPERATIONS {
+                    assert_eq!(
+                        message(arn_check(op, &arn)).unwrap(),
+                        at_table_name(&arn, "Invalid AWS region"),
+                        "{op} {arn:?}"
+                    );
+                }
+                let m = message(check_transact_member_arn(
+                    &arn,
+                    "transactItems.2.member.put.tableName",
+                ))
+                .unwrap();
+                assert!(m.ends_with("constraint: Invalid AWS region"), "{m}");
+            }
+        }
+    }
+
+    /// On item operations an empty account comes before the type; an account
+    /// of 11 or 13 digits, letters or U+0000 does not (measured in the review
+    /// of #1963). The control plane answers an account that is not the
+    /// caller's before the shape.
+    #[test]
+    fn an_empty_account_is_checked_before_the_type_on_item_operations() {
+        let arn = "arn:aws:dynamodb:us-east-1::backup/t367name";
+        for op in ITEM_OPERATIONS {
+            assert_eq!(
+                message(arn_check(op, arn)).unwrap(),
+                at_table_name(arn, "Invalid subscriber ID"),
+                "{op}"
+            );
+        }
+        let m = message(check_transact_member_arn(
+            arn,
+            "transactItems.1.member.get.tableName",
+        ))
+        .unwrap();
+        assert!(m.ends_with("constraint: Invalid subscriber ID"), "{m}");
+        for account in ["12345678901", "1234567890123", "12345678901x", "1234\u{0}"] {
+            let arn = format!("arn:aws:dynamodb:us-east-1:{account}:backup/t367name");
+            for op in ITEM_OPERATIONS {
+                assert_eq!(
+                    message(arn_check(op, &arn)).unwrap(),
+                    at_table_name(&arn, "Invalid resource type"),
+                    "{op} {arn:?}"
+                );
+            }
+        }
+        for op in CONTROL_PLANE {
+            assert!(access_denied(arn_check(op, arn)), "{op}");
         }
     }
 
