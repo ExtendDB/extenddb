@@ -263,3 +263,49 @@ pub async fn recover(engine: &CassandraEngine, key_info: &TableKeyInfo, token: &
 pub fn is_canceled<T>(result: &Result<T, StorageError>) -> bool {
     matches!(result, Err(StorageError::TransactionCanceled(_)))
 }
+
+/// A send of `ADD c :one` on `ctr1` and `ctr2` with no token, in a task of
+/// its own, held before its second PREPARE marker. Returns the send, the
+/// held pause and the send's ledger entry, the only one in the account.
+pub async fn tokenless_send_held_before_its_second_marker(
+    engine: &Arc<CassandraEngine>,
+    key_info: &TableKeyInfo,
+) -> (
+    JoinHandle<Result<TransactWriteImages, StorageError>>,
+    Arc<Pause>,
+    uuid::Uuid,
+) {
+    use extenddb_storage_cassandra::test_hooks::pause_before_prepare_marker;
+    let account = &key_info.account_id;
+    let on_first = pause_before_prepare_marker(account);
+    let send = Send::adds(&["ctr1", "ctr2"]).send_without_token(engine, key_info);
+    reached(&on_first).await;
+    let on_second = pause_before_prepare_marker(account);
+    on_first.release();
+    reached(&on_second).await;
+    let entries = engine
+        .scan_old_transactions(&engine.account_keyspace(account), i64::MAX)
+        .await
+        .expect("scan ledger");
+    assert_eq!(entries.len(), 1, "the entries of the send");
+    assert_eq!(entries[0].client_token, None);
+    (send, on_second, entries[0].txn_id)
+}
+
+/// After a send on `ctr1` and `ctr2` did not commit: a later send on `ctr2`
+/// commits with `c` at 1, and `ctr1` holds no item.
+pub async fn the_second_key_takes_a_later_send(
+    engine: &Arc<CassandraEngine>,
+    key_info: &TableKeyInfo,
+) {
+    let later = Send::add("ctr2")
+        .send_without_token(engine, key_info)
+        .await
+        .expect("join");
+    assert!(later.is_ok(), "a later send on the second key: {later:?}");
+    assert_eq!(
+        counter(engine, key_info, "ctr2").await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(counter(engine, key_info, "ctr1").await, None);
+}

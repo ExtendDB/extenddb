@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::CassandraEngine;
-use extenddb_storage_cassandra::test_hooks::pause_before_prepare_marker;
 use extenddb_storage_cassandra::test_hooks::transact_token::{self, TokenPoint};
 
 use crate::helpers::{TestTable, setup_engine};
 use crate::transact_token_support::{
-    Send, counter, ledger_entries, new_token, reached, recover, token_row,
+    Send, counter, ledger_entries, new_token, reached, recover, the_second_key_takes_a_later_send,
+    token_row, tokenless_send_held_before_its_second_marker,
 };
 
 /// A table made through CreateTable, whose catalog row recovery reads.
@@ -168,18 +168,8 @@ async fn a_send_with_no_token_does_not_commit_over_a_cancelling_entry() {
     let account = table.key_info.account_id.clone();
     let keyspace = engine.account_keyspace(&account);
 
-    let on_first = pause_before_prepare_marker(&account);
-    let first = Send::adds(&["ctr1", "ctr2"]).send_without_token(&engine, &table.key_info);
-    reached(&on_first).await;
-    let on_second = pause_before_prepare_marker(&account);
-    on_first.release();
-    reached(&on_second).await;
-    let entries = engine
-        .scan_old_transactions(&keyspace, i64::MAX)
-        .await
-        .expect("scan ledger");
-    assert_eq!(entries.len(), 1, "the entries of the send");
-    let txn_id = entries[0].txn_id;
+    let (first, on_second, txn_id) =
+        tokenless_send_held_before_its_second_marker(&engine, &table.key_info).await;
 
     let stop = transact_token::pause_at(TokenPoint::BeforeRecoveryLedgerDelete, &account);
     let pass = {
@@ -203,14 +193,5 @@ async fn a_send_with_no_token_does_not_commit_over_a_cancelling_entry() {
     );
     stop.release();
     pass.await.expect("join").expect("recover_transaction");
-    let later = Send::add("ctr2")
-        .send_without_token(&engine, &table.key_info)
-        .await
-        .expect("join");
-    assert!(later.is_ok(), "a later send on the second key: {later:?}");
-    assert_eq!(
-        counter(&engine, &table.key_info, "ctr2").await.as_deref(),
-        Some("1")
-    );
-    assert_eq!(counter(&engine, &table.key_info, "ctr1").await, None);
+    the_second_key_takes_a_later_send(&engine, &table.key_info).await;
 }
