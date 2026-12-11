@@ -8,6 +8,7 @@
 //! `DynamoDB`-format error responses.
 
 mod attribute_updates;
+mod attributes_to_get;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm; on wasm32 `dispatch` refuses its four operations

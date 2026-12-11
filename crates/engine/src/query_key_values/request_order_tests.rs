@@ -6,8 +6,9 @@
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
+use super::tests::validate_query_request_body;
 use super::tests::{LIMIT_ZERO, NUMERIC_BOB, RCC_BAD, SELECT_BAD, message, one_error};
-use super::{LIMIT_BELOW_ONE, validate_query_request_body, validate_query_select};
+use super::{LIMIT_BELOW_ONE, validate_query_select};
 
 #[test]
 fn request_time_checks_run_limit_then_mix_then_numbers() {
@@ -508,8 +509,9 @@ fn legacy_condition_values_get_the_number_check() {
 
 #[test]
 fn repeated_attributes_to_get_name_is_reported_ahead_of_the_parameter_mix() {
-    // Measured 2026-11-20 (issue #1852): a Query with a KeyConditionExpression
-    // and AttributesToGet ["a", "a"] answers the duplicate text, not the mix.
+    // Measured in Nov 2026 (issue #1852 comment): a Query with a
+    // KeyConditionExpression and AttributesToGet ["a", "a"] answers the
+    // duplicate text, not the mix.
     let duplicate =
         "One or more parameter values were invalid: Duplicate value in attribute name: a";
     let kce = json!({
@@ -547,13 +549,11 @@ fn repeated_attributes_to_get_name_is_reported_ahead_of_the_parameter_mix() {
 }
 
 #[test]
-fn repeated_attributes_to_get_name_beside_other_parameters_keeps_the_mix_answer() {
-    // Not measured (issue #1852 measured only a KeyConditionExpression and
-    // AttributesToGet): beside another expression or legacy parameter the
-    // parameter mix answer stays first, as on main.
-    let mix_start = "Can not use both expression and non-expression parameters in the same request";
+fn a_bad_attributes_to_get_name_is_reported_ahead_of_every_parameter_mix() {
+    // Measured in Dec 2026: the duplicate text, not the mix, for each row,
+    // also when the expression does not parse. The empty and oversized
+    // names follow the same walk.
     let message_of = |body: Value| message(validate_query_request_body(&body)).unwrap();
-    let base = json!({"TableName": "t", "AttributesToGet": ["a", "a"]});
     let rows = [
         json!({"KeyConditionExpression": "pk = :k", "ProjectionExpression": "b",
                "ExpressionAttributeValues": {":k": {"S": "x"}}}),
@@ -562,21 +562,55 @@ fn repeated_attributes_to_get_name_beside_other_parameters_keeps_the_mix_answer(
         json!({"KeyConditionExpression": "pk = :k", "QueryFilter": {"b": {
                "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}},
                "ExpressionAttributeValues": {":k": {"S": "x"}}}),
+        json!({"KeyConditionExpression": "pk = :k", "ConditionalOperator": "AND",
+               "ExpressionAttributeValues": {":k": {"S": "x"}}}),
         json!({"KeyConditionExpression": "pk = :k",
                "KeyConditions": {"pk": {"ComparisonOperator": "EQ",
                "AttributeValueList": [{"S": "x"}]}},
                "ExpressionAttributeValues": {":k": {"S": "x"}}}),
         json!({"KeyConditions": {"pk": {"ComparisonOperator": "EQ",
                "AttributeValueList": [{"S": "x"}]}}, "ProjectionExpression": "b"}),
+        json!({"KeyConditions": {"pk": {"ComparisonOperator": "EQ",
+               "AttributeValueList": [{"S": "x"}]}}, "FilterExpression": "b ="}),
+        json!({"KeyConditionExpression": "pk =", "ProjectionExpression": "("}),
     ];
-    for (i, extra) in rows.iter().enumerate() {
-        let mut body = base.clone();
-        for (k, v) in extra.as_object().unwrap() {
-            body[k] = v.clone();
+    let large = "m".repeat(65_536);
+    let lists = [
+        (
+            json!(["a", "a"]),
+            "One or more parameter values were invalid: Duplicate value in attribute name: a",
+        ),
+        (json!(["a", "", "a"]), "Empty attribute name"),
+        (
+            json!([large, "a", "a"]),
+            "Attribute name is too large, must be less than 65536 bytes",
+        ),
+    ];
+    for (names, text) in &lists {
+        for (i, extra) in rows.iter().enumerate() {
+            let mut body = extra.clone();
+            body["TableName"] = json!("t");
+            body["AttributesToGet"] = names.clone();
+            assert_eq!(message_of(body.clone()), *text, "row {i}");
         }
-        assert!(
-            message_of(body.clone()).starts_with(mix_start),
-            "row {i}: {body}"
-        );
+    }
+}
+
+#[test]
+fn an_unreadable_value_or_a_null_name_keeps_the_mix_ahead_of_a_repeat() {
+    // Measured in Dec 2026: both answer the mix text first.
+    let mix_start = "Can not use both expression and non-expression parameters in the same request";
+    let rows = [
+        json!({"TableName": "t", "KeyConditionExpression": "pk = :k",
+               "ExpressionAttributeValues": {":k": {"N": "bob", "S": "x"}},
+               "AttributesToGet": ["a", "a"]}),
+        json!({"TableName": "t", "KeyConditionExpression": "pk = :k",
+               "ExpressionAttributeNames": {"#n": null},
+               "ExpressionAttributeValues": {":k": {"S": "x"}},
+               "AttributesToGet": ["a", "a"]}),
+    ];
+    for (i, body) in rows.iter().enumerate() {
+        let got = message(validate_query_request_body(body)).unwrap_or_default();
+        assert!(got.starts_with(mix_start), "row {i}: {got}");
     }
 }

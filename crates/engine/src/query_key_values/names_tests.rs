@@ -5,11 +5,12 @@
 
 use serde_json::{Map, Value, json};
 
+use super::LIMIT_BELOW_ONE;
+use super::tests::validate_query_request_body;
 use super::tests::{
     EMPTY, INVALID_KEY, INVALID_VALUE, LIMIT_ZERO, MIX, NULL, NUMERIC_BOB, RCC_BAD, SELECT_BAD,
     SEVERAL, body_with, message, one_error,
 };
-use super::{LIMIT_BELOW_ONE, validate_query_request_body};
 
 /// Fail with every row whose answer differs from the expected one, not the
 /// first.

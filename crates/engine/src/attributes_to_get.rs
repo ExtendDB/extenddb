@@ -1,0 +1,165 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The `AttributesToGet` name checks of `GetItem`, `BatchGetItem`, `Query`
+//! and `Scan`.
+//!
+//! The service walks the list once, in list order, and refuses the first bad
+//! element: an empty name, a name of more than `max_attribute_name_bytes` of
+//! `[limits]` (65535 by default), or a name that came earlier in the list
+//! (measured in Dec 2026: `["", ""]`, `["", "a", "a"]` and `["a", "", "a"]`
+//! answer the empty text, `[<65536 bytes>, "a", "a"]` the size text, and
+//! `["a", "a", ""]` the duplicate text, on all four operations). The same
+//! walk refuses a list of one empty or oversized name, which `GetItem` answers
+//! with the same texts (measured 2026-12-10, issue #1928).
+
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
+
+/// Refuse the first bad name in an `AttributesToGet` list.
+///
+/// Names are compared as exact strings. For a repeated name, the name in the
+/// text is the one whose second copy comes first in the list.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text for
+/// the first empty, oversized or repeated name.
+pub(crate) fn check_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if name.is_empty() {
+            return Err(DynamoDbError::ValidationException(
+                "Empty attribute name".to_owned(),
+            ));
+        }
+        if name.len() > limits.max_attribute_name_bytes {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Attribute name is too large, must be less than {} bytes",
+                limits.max_attribute_name_bytes.saturating_add(1)
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Duplicate value in attribute name: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// [`check_names`] on the `AttributesToGet` member of a raw request body.
+///
+/// A member that is not an array, or a list with an element that is not a
+/// string, is left to the deserializer, so its shape fault keeps its place.
+///
+/// # Errors
+///
+/// As [`check_names`].
+pub(crate) fn check_raw(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+    let Some(Value::Array(names)) = body.get("AttributesToGet") else {
+        return Ok(());
+    };
+    let Some(names) = names.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+        return Ok(());
+    };
+    check_names(names, limits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const EMPTY: &str = "Empty attribute name";
+    const TOO_LARGE: &str = "Attribute name is too large, must be less than 65536 bytes";
+
+    fn answer(names: &[&str]) -> Option<String> {
+        match check_names(names.iter().copied(), &LimitsConfig::default()) {
+            Ok(()) => None,
+            Err(DynamoDbError::ValidationException(msg)) => Some(msg),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn duplicate(name: &str) -> String {
+        format!(
+            "One or more parameter values were invalid: Duplicate value in attribute name: {name}"
+        )
+    }
+
+    #[test]
+    fn repeated_attribute_name_is_refused_with_the_name() {
+        assert_eq!(answer(&["a", "a"]), Some(duplicate("a")));
+    }
+
+    #[test]
+    fn repeated_attribute_name_reports_the_name_whose_second_copy_comes_first() {
+        assert_eq!(answer(&["a", "b", "b", "a"]), Some(duplicate("b")));
+        assert_eq!(answer(&["b", "b", "a", "a"]), Some(duplicate("b")));
+        assert_eq!(answer(&["a", "a", "b", "b"]), Some(duplicate("a")));
+        assert_eq!(answer(&["a", "b", "a", "b"]), Some(duplicate("a")));
+    }
+
+    #[test]
+    fn distinct_attribute_names_are_accepted() {
+        assert_eq!(answer(&[]), None);
+        assert_eq!(answer(&["a"]), None);
+        assert_eq!(answer(&["a", "b", "A", "a "]), None);
+        let largest = "m".repeat(65_535);
+        assert_eq!(answer(&[largest.as_str(), "a"]), None);
+    }
+
+    #[test]
+    fn the_first_bad_element_in_list_order_is_reported() {
+        let large = "m".repeat(65_536);
+        let large = large.as_str();
+        assert_eq!(answer(&["", ""]).as_deref(), Some(EMPTY));
+        assert_eq!(answer(&["", "a", "a"]).as_deref(), Some(EMPTY));
+        assert_eq!(answer(&["a", "", "a"]).as_deref(), Some(EMPTY));
+        assert_eq!(answer(&["a", "a", ""]), Some(duplicate("a")));
+        assert_eq!(answer(&[large, large]).as_deref(), Some(TOO_LARGE));
+        assert_eq!(answer(&[large, "a", "a"]).as_deref(), Some(TOO_LARGE));
+        assert_eq!(answer(&["a", "a", large]), Some(duplicate("a")));
+        // A list of one bad name gets the same walk.
+        assert_eq!(answer(&[""]).as_deref(), Some(EMPTY));
+        assert_eq!(answer(&[large]).as_deref(), Some(TOO_LARGE));
+    }
+
+    #[test]
+    fn the_size_is_counted_in_utf8_bytes_against_the_configured_limit() {
+        let two_byte = "\u{e9}".repeat(32_768);
+        assert_eq!(answer(&[two_byte.as_str()]).as_deref(), Some(TOO_LARGE));
+        let limits = LimitsConfig {
+            max_attribute_name_bytes: 10,
+            ..LimitsConfig::default()
+        };
+        assert!(check_names(["a".repeat(10).as_str()], &limits).is_ok());
+        let Err(DynamoDbError::ValidationException(msg)) =
+            check_names(["a".repeat(11).as_str()], &limits)
+        else {
+            panic!("an 11 byte name is over a limit of 10");
+        };
+        assert_eq!(
+            msg,
+            "Attribute name is too large, must be less than 11 bytes"
+        );
+    }
+
+    #[test]
+    fn a_raw_body_with_a_non_string_element_is_left_to_the_deserializer() {
+        let limits = LimitsConfig::default();
+        assert!(check_raw(&json!({"AttributesToGet": ["a", 1, "a"]}), &limits).is_ok());
+        assert!(check_raw(&json!({"AttributesToGet": ["", null]}), &limits).is_ok());
+        assert!(check_raw(&json!({"AttributesToGet": "a"}), &limits).is_ok());
+        assert!(check_raw(&json!({}), &limits).is_ok());
+        assert!(check_raw(&json!({"AttributesToGet": ["a", "a"]}), &limits).is_err());
+    }
+}

@@ -6,11 +6,11 @@
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
+use super::tests::validate_query_request_body;
 use super::tests::{
     EMPTY, INVALID_KEY, INVALID_VALUE, LIMIT_ZERO, MIX, NULL, NUMERIC_BOB, RCC_BAD, SELECT_BAD,
     SEVERAL, body_with, message, one_error,
 };
-use super::validate_query_request_body;
 
 #[test]
 fn a_value_the_service_cannot_read_as_one_type_is_named_with_its_placeholder() {

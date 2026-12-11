@@ -48,26 +48,36 @@ pub async fn handle_scan(
     // opposite of Query on both counts (Query stops at the first, RCC-first).
     // Measured 2026-08-24 (us-east-1): both invalid answers "2 validation
     // errors detected: ... 'select' ...; ... 'returnConsumedCapacity' ...".
-    crate::validate_enum_fields(
-        &body,
-        &[
-            crate::EnumField {
-                json_name: "Select",
-                valid: &[
-                    "SPECIFIC_ATTRIBUTES",
-                    "COUNT",
-                    "ALL_ATTRIBUTES",
-                    "ALL_PROJECTED_ATTRIBUTES",
-                ],
-                clause: crate::EnumClause::Named("select"),
-            },
-            crate::EnumField {
-                json_name: "ReturnConsumedCapacity",
-                valid: &["INDEXES", "TOTAL", "NONE"],
-                clause: crate::EnumClause::Named("returnConsumedCapacity"),
-            },
+    // An empty, oversized or repeated AttributesToGet name comes ahead of an
+    // invalid Select and after an invalid ReturnConsumedCapacity (measured in
+    // Dec 2026), so an invalid Select is dropped from the body for such a
+    // list; the name check below then refuses the request.
+    let bad_name = crate::attributes_to_get::check_raw(&body, &ctx.limits).is_err();
+    let select = crate::EnumField {
+        json_name: "Select",
+        valid: &[
+            "SPECIFIC_ATTRIBUTES",
+            "COUNT",
+            "ALL_ATTRIBUTES",
+            "ALL_PROJECTED_ATTRIBUTES",
         ],
-    )?;
+        clause: crate::EnumClause::Named("select"),
+    };
+    let return_consumed_capacity = crate::EnumField {
+        json_name: "ReturnConsumedCapacity",
+        valid: &["INDEXES", "TOTAL", "NONE"],
+        clause: crate::EnumClause::Named("returnConsumedCapacity"),
+    };
+    if bad_name {
+        crate::validate_enum_fields(&body, &[return_consumed_capacity])?;
+        if crate::validate_enum_fields(&body, &[select]).is_err()
+            && let Some(fields) = body.as_object_mut()
+        {
+            fields.remove("Select");
+        }
+    } else {
+        crate::validate_enum_fields(&body, &[select, return_consumed_capacity])?;
+    }
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // Limit and the Segment range checks come first, then the Filter and
@@ -123,6 +133,15 @@ pub async fn handle_scan(
         ));
     }
 
+    // An empty, oversized or repeated AttributesToGet name comes after the
+    // Limit and Segment range checks and ahead of the parameter mix, the
+    // ExpressionAttributeNames and ExpressionAttributeValues usage checks and
+    // both ConditionalOperator checks (measured in Dec 2026; the mix with
+    // FilterExpression follows the ProjectionExpression row).
+    if let Some(attrs) = &input.attributes_to_get {
+        crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
+    }
+
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
             ("AttributesToGet", has_atg),
@@ -167,13 +186,6 @@ pub async fn handle_scan(
         has_cond_op,
         input.scan_filter.as_ref().map_or(0, HashMap::len),
     )?;
-
-    // A name that AttributesToGet lists twice is refused (measured
-    // in Nov 2026, issue #1852 comment). Its order against the checks that follow is
-    // not measured.
-    if let Some(attrs) = &input.attributes_to_get {
-        crate::read_helpers::refuse_repeated_attribute_name(attrs.iter().map(String::as_str))?;
-    }
 
     // Parse FilterExpression or desugar legacy ScanFilter. The expression
     // form runs the service's ordered semantic walk (references, functions,

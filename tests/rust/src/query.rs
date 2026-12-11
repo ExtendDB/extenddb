@@ -397,28 +397,75 @@ async fn query_key_condition_expression_attributes_to_get_distinct_names_still_m
     );
 }
 
-#[tokio::test]
-async fn query_attributes_to_get_repeated_name_beside_projection_expression_still_mixed() {
-    // The order of the repeat against this mix is not measured (issue #1852
-    // measured only a KeyConditionExpression with AttributesToGet), so the
-    // mix answer stays first, as before.
-    let c = client();
-    let t = tables().await;
-    let err = c
+/// A Query of `table` on `#h = :hv` with `AttributesToGet` `names`, changed
+/// by `shape`, and the error message it answers.
+async fn query_attributes_to_get_answer(
+    table: &str,
+    names: &[&str],
+    shape: impl FnOnce(
+        aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder,
+    ) -> aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder,
+) -> String {
+    let mut req = client()
         .query()
-        .table_name(&t.simple_key_string)
+        .table_name(table)
         .key_condition_expression("#h = :hv")
         .expression_attribute_names("#h", HASH_KEY_S)
-        .expression_attribute_values(":hv", s("x"))
-        .projection_expression("#h")
-        .attributes_to_get("a")
-        .attributes_to_get("a")
+        .expression_attribute_values(":hv", s("x"));
+    for name in names {
+        req = req.attributes_to_get(*name);
+    }
+    let err = shape(req)
         .send()
         .await
-        .expect_err("AttributesToGet with a ProjectionExpression is refused");
-    assert!(
-        err_msg(&err).starts_with("Can not use both expression and non-expression parameters"),
+        .expect_err("the request must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
         "{}",
         err_msg(&err)
     );
+    err_msg(&err)
+}
+
+#[tokio::test]
+async fn query_attributes_to_get_repeated_name_is_reported_ahead_of_other_parameter_checks() {
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let projection =
+        query_attributes_to_get_answer(table, &["a", "a"], |r| r.projection_expression("#h")).await;
+    assert_eq!(projection, DUPLICATE_ATTRIBUTE_TEXT, "ProjectionExpression");
+    let filter =
+        query_attributes_to_get_answer(table, &["a", "a"], |r| r.filter_expression("#h = :hv"))
+            .await;
+    assert_eq!(filter, DUPLICATE_ATTRIBUTE_TEXT, "FilterExpression");
+    let missing =
+        query_attributes_to_get_answer("no_such_table_for_atg_query", &["a", "a"], |r| r).await;
+    assert_eq!(
+        missing, DUPLICATE_ATTRIBUTE_TEXT,
+        "table that does not exist"
+    );
+}
+
+#[tokio::test]
+async fn query_attributes_to_get_first_bad_name_in_list_order_is_reported() {
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let large = "m".repeat(65_536);
+    let rows: [(&[&str], &str); 3] = [
+        (&["a", "", "a"], "Empty attribute name"),
+        (
+            &[large.as_str(), "a", "a"],
+            "Attribute name is too large, must be less than 65536 bytes",
+        ),
+        (&["a", "a", ""], DUPLICATE_ATTRIBUTE_TEXT),
+    ];
+    for (names, text) in rows {
+        assert_eq!(
+            query_attributes_to_get_answer(table, names, |r| r).await,
+            text,
+            "{}",
+            names.len()
+        );
+    }
 }

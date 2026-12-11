@@ -274,8 +274,9 @@ fn keys_with_attributes(table: &str, names: &[&str]) -> KeysAndAttributes {
 async fn batch_get_attributes_to_get_repeated_name_rejected() {
     let c = client();
     let t = tables().await;
-    // Two tables, each repeating a different name. The table that comes
-    // first in name order is reported, on every call.
+    // Two tables, each repeating a different name. DynamoDB reports either
+    // table at random from call to call; ExtendDB reports the table that
+    // comes first in name order, which is one of DynamoDB's answers.
     let (first, second) = if t.comp_key_string_number < t.simple_key_string {
         (&t.comp_key_string_number, &t.simple_key_string)
     } else {
@@ -311,4 +312,77 @@ async fn batch_get_attributes_to_get_distinct_names_accepted() {
         .send()
         .await
         .expect("distinct AttributesToGet names are served");
+}
+
+/// A BatchGetItem of `table` with `items`, and the error message it answers.
+async fn batch_get_attributes_to_get_answer(table: &str, items: KeysAndAttributes) -> String {
+    let err = client()
+        .batch_get_item()
+        .request_items(table, items)
+        .send()
+        .await
+        .expect_err("the request must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    err_msg(&err)
+}
+
+#[tokio::test]
+async fn batch_get_attributes_to_get_repeated_name_is_reported_ahead_of_other_table_checks() {
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    // ExpressionAttributeNames with no ProjectionExpression in the same table.
+    let item = create_item(table);
+    let names = KeysAndAttributes::builder()
+        .keys(get_key(table, &item))
+        .expression_attribute_names("#x", "x")
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .build()
+        .unwrap();
+    assert_eq!(
+        batch_get_attributes_to_get_answer(table, names).await,
+        DUPLICATE_ATTRIBUTE_TEXT,
+        "ExpressionAttributeNames"
+    );
+    let missing = "no_such_table_for_atg_batch";
+    let item = create_item(table);
+    let missing_items = KeysAndAttributes::builder()
+        .keys(get_key(table, &item))
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .build()
+        .unwrap();
+    assert_eq!(
+        batch_get_attributes_to_get_answer(missing, missing_items).await,
+        DUPLICATE_ATTRIBUTE_TEXT,
+        "table that does not exist"
+    );
+}
+
+#[tokio::test]
+async fn batch_get_attributes_to_get_first_bad_name_in_list_order_is_reported() {
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let large = "m".repeat(65_536);
+    let rows: [(&[&str], &str); 3] = [
+        (&["a", "", "a"], "Empty attribute name"),
+        (
+            &[large.as_str(), "a", "a"],
+            "Attribute name is too large, must be less than 65536 bytes",
+        ),
+        (&["a", "a", ""], DUPLICATE_ATTRIBUTE_TEXT),
+    ];
+    for (names, text) in rows {
+        assert_eq!(
+            batch_get_attributes_to_get_answer(table, keys_with_attributes(table, names)).await,
+            text,
+            "{}",
+            names.len()
+        );
+    }
 }

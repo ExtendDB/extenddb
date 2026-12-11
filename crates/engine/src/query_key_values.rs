@@ -31,6 +31,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
 };
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
 };
@@ -128,8 +129,11 @@ const SELECT: &[&str] = &[
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
-pub fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    shape_fault_ahead_of(body, query_request_checks(body))
+pub fn validate_query_request_body(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    shape_fault_ahead_of(body, query_request_checks(body, limits))
 }
 
 /// The `Select` enum check, with the shape fault rule of
@@ -292,7 +296,7 @@ const UNKNOWN_TYPE_DESCRIPTOR: &str = "unknown AttributeValue type descriptor";
 
 /// The `Query` checks in the service's order; see
 /// [`validate_query_request_body`].
-fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
+fn query_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
@@ -320,46 +324,18 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         }],
     )?;
 
-    // A KeyConditionExpression Query that repeats an AttributesToGet name
-    // answers the duplicate text, not the parameter mix (measured in Nov
-    // 2026, issue #1852 comment). The same repeat beside any other expression parameter, or
-    // beside a legacy parameter other than AttributesToGet, is not measured,
-    // so those keep the mix answer first. The order of the repeat against the
-    // Limit and ReturnConsumedCapacity checks above is not measured.
-    if repeat_measured_ahead_of_mix(body) {
-        validate_attributes_to_get_repeat(body)?;
-        validate_no_parameter_mix(body)?;
-    } else {
-        validate_no_parameter_mix(body)?;
-        validate_attributes_to_get_repeat(body)?;
-    }
+    // An empty, oversized or repeated AttributesToGet name comes after the
+    // Limit and ReturnConsumedCapacity checks and ahead of the parameter mix,
+    // for every mix (measured in Dec 2026). An unreadable value or a null
+    // name, checked above, still answers the mix first.
+    crate::attributes_to_get::check_raw(body, limits)?;
+    validate_no_parameter_mix(body)?;
     validate_names(body)?;
 
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values)?;
     }
     crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
-}
-
-/// Whether the request is the one whose order was measured: a
-/// `KeyConditionExpression` with `AttributesToGet` and no other expression or
-/// legacy parameter that the mix check names.
-fn repeat_measured_ahead_of_mix(body: &Value) -> bool {
-    present(body, "KeyConditionExpression")
-        && !present(body, "ProjectionExpression")
-        && !present(body, "FilterExpression")
-        && !non_empty(body, "QueryFilter")
-        && !present(body, "ConditionalOperator")
-        && !non_empty(body, "KeyConditions")
-}
-
-/// The repeated `AttributesToGet` name check, on the raw body. An element
-/// that is not a string is left to the deserializer.
-fn validate_attributes_to_get_repeat(body: &Value) -> Result<(), DynamoDbError> {
-    let Some(Value::Array(names)) = body.get("AttributesToGet") else {
-        return Ok(());
-    };
-    crate::read_helpers::refuse_repeated_attribute_name(names.iter().filter_map(Value::as_str))
 }
 
 /// The expression and non-expression parameter mix check.

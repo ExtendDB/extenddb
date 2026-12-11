@@ -9,9 +9,12 @@ use extenddb_core::expression::{
 use extenddb_core::types::{AttributeDefinition, AttributeValue, ScalarAttributeType};
 use serde_json::{Value, json};
 
-use super::{
-    KEY_CONDITION_TYPE_MISMATCH, validate_key_condition_types, validate_query_request_body,
-};
+use super::{KEY_CONDITION_TYPE_MISMATCH, validate_key_condition_types};
+
+/// `validate_query_request_body` with the default limits.
+pub(super) fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
+    super::validate_query_request_body(body, &extenddb_core::limits::LimitsConfig::default())
+}
 
 /// The request-time number check on typed values, serialized as a request
 /// carries them.

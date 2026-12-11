@@ -41,6 +41,15 @@ pub async fn handle_get_item(
     // (measured 2026-10-27).
     extenddb_core::validation::number::operations::get_item(&input)?;
 
+    // An empty, oversized or repeated AttributesToGet name is refused after
+    // the key number check and ahead of the ExpressionAttributeNames usage
+    // check, the ProjectionExpression mix and the table lookup (measured in
+    // Dec 2026; the table lookup row is in issue #1852). See
+    // `attributes_to_get`.
+    if let Some(attrs) = &input.attributes_to_get {
+        crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
+    }
+
     // Validate the projection (and EAN usage) before the existence
     // check, so a missing table returns ValidationException, not
     // ResourceNotFoundException. Key validation stays after existence.
@@ -70,14 +79,6 @@ pub async fn handle_get_item(
              Non-expression parameters: {AttributesToGet} Expression parameters: {ProjectionExpression}"
                 .to_owned(),
         ));
-    }
-
-    // A name that AttributesToGet lists twice is refused ahead of the table
-    // lookup (measured in 2026, issue #1852 comment). The name in the text
-    // is the one whose second copy comes first. The order of this check
-    // against the key checks and the table name checks is not measured.
-    if let Some(attrs) = &input.attributes_to_get {
-        crate::read_helpers::refuse_repeated_attribute_name(attrs.iter().map(String::as_str))?;
     }
 
     // M2: Use name placeholders to avoid reserved-word collisions when

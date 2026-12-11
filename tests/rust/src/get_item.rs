@@ -547,3 +547,68 @@ async fn get_item_attributes_to_get_repeated_name_rejected_before_table_lookup()
     );
     assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
 }
+
+/// A GetItem of `table` with `AttributesToGet` `names`, changed by `shape`,
+/// and the error message it answers.
+async fn get_item_attributes_to_get_answer(
+    table: &str,
+    names: &[&str],
+    shape: impl FnOnce(
+        aws_sdk_dynamodb::operation::get_item::builders::GetItemFluentBuilder,
+    ) -> aws_sdk_dynamodb::operation::get_item::builders::GetItemFluentBuilder,
+) -> String {
+    let key = HashMap::from([(HASH_KEY_S.to_owned(), s("alice"))]);
+    let mut req = client().get_item().table_name(table).set_key(Some(key));
+    for name in names {
+        req = req.attributes_to_get(*name);
+    }
+    let err = shape(req)
+        .send()
+        .await
+        .expect_err("the request must be refused");
+    assert_eq!(
+        err_code(&err),
+        Some("ValidationException"),
+        "{}",
+        err_msg(&err)
+    );
+    err_msg(&err)
+}
+
+#[tokio::test]
+async fn get_item_attributes_to_get_repeated_name_is_reported_ahead_of_other_parameter_checks() {
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let projection =
+        get_item_attributes_to_get_answer(table, &["a", "a"], |r| r.projection_expression("b"))
+            .await;
+    assert_eq!(projection, DUPLICATE_ATTRIBUTE_TEXT, "ProjectionExpression");
+    let names = get_item_attributes_to_get_answer(table, &["a", "a"], |r| {
+        r.expression_attribute_names("#x", "x")
+    })
+    .await;
+    assert_eq!(names, DUPLICATE_ATTRIBUTE_TEXT, "ExpressionAttributeNames");
+}
+
+#[tokio::test]
+async fn get_item_attributes_to_get_first_bad_name_in_list_order_is_reported() {
+    let t = tables().await;
+    let table = &t.simple_key_string;
+    let large = "m".repeat(65_536);
+    let rows: [(&[&str], &str); 3] = [
+        (&["a", "", "a"], "Empty attribute name"),
+        (
+            &[large.as_str(), "a", "a"],
+            "Attribute name is too large, must be less than 65536 bytes",
+        ),
+        (&["a", "a", ""], DUPLICATE_ATTRIBUTE_TEXT),
+    ];
+    for (names, text) in rows {
+        assert_eq!(
+            get_item_attributes_to_get_answer(table, names, |r| r).await,
+            text,
+            "{}",
+            names.len()
+        );
+    }
+}
