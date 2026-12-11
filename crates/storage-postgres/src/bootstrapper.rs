@@ -86,10 +86,14 @@ impl PostgresBootstrapper {
     ///
     /// An IPv6 literal such as `[::1]` is written as it is: the brackets are
     /// URL syntax, and an encoded `%5B%3A%3A1%5D` is a name no resolver finds.
+    /// An address without brackets (`::1`, from `--pg-host` or a `host` query
+    /// parameter) is put in brackets, for the same reason.
     fn app_connection_url(&self, database: &str) -> String {
         let host = &self.config.host;
         let host_encoded = if is_ipv6_literal(host) {
             std::borrow::Cow::Borrowed(host.as_str())
+        } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            std::borrow::Cow::Owned(format!("[{host}]"))
         } else {
             urlencoding::encode(host)
         };
@@ -690,6 +694,49 @@ mod tests {
         }
         assert!(!super::is_ipv6_literal("[not-an-address]"));
         assert!(!super::is_ipv6_literal("::1"));
+    }
+
+    /// An IPv6 address without brackets is written in brackets, so the URL
+    /// reads back to the same address.
+    #[test]
+    fn the_app_connection_url_brackets_an_ipv6_address_given_without_brackets() {
+        for (host, shown) in [
+            ("::1", "[::1]"),
+            ("2001:db8::7", "[2001:db8::7]"),
+            ("0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]"),
+        ] {
+            let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+                host: host.to_owned(),
+                port: 5433,
+                admin_user: "postgres".to_owned(),
+                admin_password: None,
+                app_user: "app".to_owned(),
+                app_password: "Zq7made-up".to_owned(),
+                catalog_db: "cat".to_owned(),
+                data_db: "data".to_owned(),
+            });
+            let url = bootstrapper.app_connection_url("cat");
+            let parts = crate::config::parse_connection_string(&url).expect("must read back");
+            assert_eq!(parts.host, shown, "{url}");
+            assert_eq!(parts.port, 5433, "{url}");
+            let theirs: sqlx::postgres::PgConnectOptions = url.parse().expect("sqlx reads it");
+            assert_eq!(theirs.get_port(), 5433, "{url}");
+        }
+        // Control: a name that only looks like an address is still encoded.
+        let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+            host: "::1.example".to_owned(),
+            port: 5433,
+            admin_user: "postgres".to_owned(),
+            admin_password: None,
+            app_user: "app".to_owned(),
+            app_password: "Zq7made-up".to_owned(),
+            catalog_db: "cat".to_owned(),
+            data_db: "data".to_owned(),
+        });
+        assert!(
+            bootstrapper.app_connection_url("cat").contains("%3A%3A1.example"),
+            "a non-address host must stay encoded"
+        );
     }
 
     /// sqlx logs a statement it ran slowly with its text, and the admin
