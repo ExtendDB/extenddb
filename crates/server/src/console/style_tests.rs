@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use super::html;
 
 /// What a page may not hold: a style element, or an attribute named `style`
-/// (any case, blanks before the `=`), or a script that sets one with
-/// `setAttribute`. Returns each hit with a little context.
+/// (any case, after a blank, a quote, a backslash or a slash, with blanks
+/// before the `=`), or a script that sets one with `setAttribute` or makes
+/// a style element with `createElement`. Returns each hit with a little
+/// context.
 pub(crate) fn inline_styles(text: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -30,10 +32,11 @@ pub(crate) fn inline_styles(text: &str) -> Vec<String> {
         let after = lower[at + 5..].trim_start_matches([' ', '\t', '\n', '\r']);
         let is_attribute = after.starts_with('=')
             && before
-                .is_some_and(|c| c.is_ascii_whitespace() || c == '"' || c == '\'' || c == '\\');
+                .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '\\' | '/'));
         let is_element = before == Some('<');
-        let is_set =
-            lower[..at].ends_with("setattribute('") || lower[..at].ends_with("setattribute(\"");
+        let is_set = ["setattribute", "createelement"].iter().any(|call| {
+            lower[..at].ends_with(&format!("{call}('")) || lower[..at].ends_with(&format!("{call}(\""))
+        });
         if is_attribute || is_element || is_set {
             let end = (at + 40).min(bytes.len());
             found.push(text[at.saturating_sub(10)..end].to_owned());
@@ -75,6 +78,10 @@ fn the_finder_sees_each_shape() {
         "<STYLE>",
         "el.setAttribute('style', 'x')",
         "el.setAttribute(\"style\",x)",
+        r#"<p/style="margin:0">"#,
+        "<a/ STYLE ='x'>",
+        "document.createElement('style')",
+        "document.createElement(\"STYLE\")",
     ] {
         assert!(!inline_styles(text).is_empty(), "{text}");
     }
@@ -84,6 +91,9 @@ fn the_finder_sees_each_shape() {
         "a.dataset.style",
         "restyle=1",
         r#"<link rel="stylesheet" href="x.css">"#,
+        "document.createElement('div')",
+        "el.setAttribute('class', 'x')",
+        "a/styles=1",
     ] {
         assert!(inline_styles(text).is_empty(), "{text}");
     }
@@ -191,4 +201,95 @@ fn static_pages_hold_no_inline_style() {
     ] {
         assert_eq!(inline_styles(&page), Vec::<String>::new(), "{page}");
     }
+}
+
+/// The width of each latency part is data, so the script sets it with
+/// `element.style.width` after the HTML is in the page, from the `data-w`
+/// the HTML carries. A page with no such line draws every part at its 2 px
+/// minimum.
+#[test]
+fn the_script_sets_the_width_of_each_latency_part() {
+    let script = include_str!("assets/metrics.js");
+    assert!(
+        script.contains(r#"data-w="'+pct+'""#),
+        "the part does not carry its width as data-w"
+    );
+    let set = "el.querySelectorAll('.con-seg-part').forEach(d=>{d.style.width=d.dataset.w+'%';});";
+    let html_in = script.find("el.innerHTML=h;").expect("the HTML is put in");
+    let width = script.find(set).expect("the width is set from data-w");
+    assert!(html_in < width, "the width is set before the HTML is in");
+}
+
+/// The window link that is active gets `con-win-link-on` from the script,
+/// and the metrics page starts with it on the first link. A script with no
+/// toggle leaves the first link marked whatever the user picks.
+#[test]
+fn the_script_marks_the_active_window_link() {
+    let script = include_str!("assets/metrics.js");
+    let update = script
+        .lines()
+        .find(|l| l.starts_with("function updateWindowLinks()"))
+        .expect("updateWindowLinks");
+    assert!(
+        update.contains(
+            "a.classList.toggle('con-win-link-on',a.dataset.window===currentWindow&&!customStart)"
+        ),
+        "{update}"
+    );
+    assert!(update.contains("querySelectorAll('.window-link')"), "{update}");
+    let css = include_str!("assets/console.css");
+    assert!(css.contains(".con-win-link-on{"));
+}
+
+/// The stylesheet route is part of the console router: a request with no
+/// session cookie gets the file, as CSS.
+#[tokio::test]
+async fn the_router_serves_the_stylesheet_without_a_session() {
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use extenddb_core::metrics::MetricsCollector;
+    use tower::ServiceExt;
+
+    use super::ConsoleState;
+    use super::session::SessionStore;
+    use crate::management::create_cached_created_at_tests::Fixture;
+
+    let f = Fixture::new().await;
+    let state = Arc::new(ConsoleState {
+        sessions: SessionStore::new(),
+        version_info: Arc::from("test-version"),
+        listen_url: "https://127.0.0.1:8000".to_owned(),
+        config_entries: Vec::new(),
+        catalog_store: f.catalog.clone(),
+        docs_store: None,
+        auth_cache: f.auth_cache.clone(),
+        metrics: Arc::new(MetricsCollector::new()),
+        secure_cookies: false,
+    });
+    let app = Router::new().nest("/console", super::router().with_state(state));
+    let request = |path: &str| Request::get(path).body(Body::empty()).expect("request");
+
+    let response = app
+        .clone()
+        .oneshot(request("/console/assets/console.css"))
+        .await
+        .expect("answer");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/css; charset=utf-8"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(body, include_str!("assets/console.css").as_bytes());
+
+    let missing = app
+        .oneshot(request("/console/assets/other.css"))
+        .await
+        .expect("answer");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
