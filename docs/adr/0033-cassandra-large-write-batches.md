@@ -93,12 +93,17 @@ The paths that go through the units, and their order past the budget:
   with the index tombstones, the GSI queue rows, the TTL queue delete and the
   delete of the item's image and version; the stream record; the row's delete,
   which deletes the claim.
+- In both delete orders the first batch also deletes the row one microsecond
+  below the hold's write time. That removes every cell and the row marker
+  written before the hold, a transaction's commit marks among them, and
+  keeps the owner.
 - In both delete orders the delete reads, at `SERIAL` right after taking its
   hold, the hold's write time (the timestamp of the lightweight transaction
   that set `prepared_txn_id`) and the write times of the item's image and
   version. The first batch and the record carry the latest of the three; the
-  row's delete carries the hold's write time. Only the index tombstones of a
-  delete without TTL keep their own stamp.
+  row's delete carries the hold's write time. The index tombstones of a
+  delete without TTL and the first batch's row delete below the hold keep
+  their own stamps.
 - In both delete orders the first batch is built from the item's keys alone
   (the table's key, each index's key and the TTL attribute): a tombstone and a
   TTL queue delete need nothing else, and a GSI queue row of a delete carries
@@ -212,17 +217,21 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   hold's time, leave that write's cells; the stream then has the delete's
   REMOVE record as well as the writer's record. Before the record or the
   row's delete it finds no item and writes a new one, which the remaining
-  steps leave. Without a later writer the row's delete removes what the
-  first batch left, a transaction's row marker included. If another owner
+  steps leave. The first batch has already removed a transaction's row
+  marker and commit marks, and without a later writer the row's delete
+  removes the owner. If another owner
   took the row before the delete read its hold's write time, the read finds
   that owner and the delete writes nothing.
 - On a table with TTL a claimed write stores the item and its index rows at
   the mutation timestamp it pins from its host clock, not through Paxos, so
   the delete's stamps order it against other writes only as far as the
   hosts' clocks agree. A claimed write that follows a large delete is
-  shadowed when its pinned clock is at or below the write time of the
-  deleted item's cells, which the first batch carries when they are later
-  than the claim's: with the item put from a host 5 s ahead and the delete
+  shadowed when its pinned clock is at or below the later of the claim's
+  write time and the write time of the deleted item's cells, the time the
+  first batch carries. When the cells are older than the claim that is the
+  claim's write time, a ballot from the nodes' clock, so a PutItem from a
+  host 50 ms behind the nodes answered 200 and left no item, past the budget
+  and within it. With the item put from a host 5 s ahead and the delete
   and the next PutItem from hosts that agree with the nodes, the PutItem
   answered 200 and left no item, with its index rows written. The same
   PutItem with no delete in between also left the first item with the
@@ -258,8 +267,10 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   stored with its index rows, and the client's retry deletes it. One that
   fails after it and before its REMOVE record leaves the item deleted with no
   REMOVE record; nothing writes that record later. One that fails at the
-  row's delete leaves the item deleted with its record, and the hold until it
-  is released. A failure of the read of the hold's write time leaves the
+  row's delete, or whose process stops before it, leaves the item deleted
+  with its record, and the hold until it is released or expires. The first
+  batch removed the rest of the row, so after the hold the key takes a write,
+  or a TransactWriteItems Put, as an absent item's. A failure of the read of the hold's write time leaves the
   item stored. On a failure after the hold the delete releases it. A hold
   whose answer was lost, a release that fails twice, or a process that stops
   while holding the row leaves the hold until its TTL (120 seconds), and until
@@ -270,8 +281,8 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
   landed on the key in between keeps its cells and index rows when they carry
   later timestamps than the batch: on a table without TTL its ballot is later
   than the hold's write time and its version later than the version read,
-  and on a table with TTL its pinned clock must be later than the write time
-  of the deleted item's cells.
+  and on a table with TTL its pinned clock must be later than the later of
+  the claim's write time and the write time of the deleted item's cells.
 - Cassandra refuses the first batch, which leaves the item as it was and
   answers 500, only when the keys of the item's indexes and the GSI queue
   rows' index definitions pass `batch_size_fail_threshold` (many indexes with

@@ -351,12 +351,19 @@ impl CassandraEngine {
     }
 
     /// The writes of a delete that holds `row`, in order: one batch with
-    /// `effects` and the delete of the item's image and version (the row then
+    /// `effects`, the delete of the item's image and version (the row then
     /// holds no item, which every read answers as absent, and keeps its
-    /// owner), and the `record`, both at `stamps.image`; then the row's delete
-    /// at `stamps.row`, which also deletes the owner. Statements that carry
-    /// their own timestamp (the index tombstones of a delete without TTL) keep
-    /// it.
+    /// owner) and the row's delete one below `stamps.row`, and the `record`,
+    /// both at `stamps.image`; then the row's delete at `stamps.row`, which
+    /// also deletes the owner. Statements that carry their own timestamp (the
+    /// index tombstones of a delete without TTL, the row's delete below the
+    /// hold) keep it.
+    ///
+    /// The row's delete below the hold removes every cell and the row marker
+    /// written before the hold, a transaction's commit marks among them, and
+    /// keeps the owner. A delete that stops after the first batch then leaves
+    /// only the owner, which expires with the hold, and the key takes a
+    /// transaction's PREPARE as an absent item's.
     ///
     /// The first batch is one logged batch whatever its size, so the item and
     /// its index rows go together. Its statements carry keys only, and
@@ -378,6 +385,8 @@ impl CassandraEngine {
         stamps: HeldStamps,
     ) -> Result<(), StorageError> {
         let (cql, values) = row.delete_image();
+        effects.push(cql, values);
+        let (cql, values) = row.delete_row_at(stamps.row - 1);
         effects.push(cql, values);
         let mut last = Units::default();
         let (cql, values) = row.delete_row();
@@ -492,6 +501,15 @@ impl ClaimedRow<'_> {
         self.delete("")
     }
 
+    /// The row's delete at `stamp`, which keeps the cells written after it.
+    fn delete_row_at(&self, stamp: i64) -> (String, QueryValues) {
+        let (keyspace, table) = (self.keyspace, self.table);
+        let mut values = Vec::new();
+        let key = self.key(&mut values);
+        let cql = format!("DELETE FROM {keyspace}.{table} USING TIMESTAMP {stamp} WHERE {key}");
+        (cql, QueryValues::SimpleValues(values))
+    }
+
     /// The item's image and version, with the owner kept.
     fn delete_image(&self) -> (String, QueryValues) {
         self.delete("item_data, version ")
@@ -554,6 +572,12 @@ mod tests {
         assert_eq!(values(&bound), 2);
         let (cql, bound) = row(Some((&sk, "sk_s"))).delete_row();
         assert_eq!(cql, "DELETE FROM ks.items_t WHERE pk = ? AND sk_s = ?");
+        assert_eq!(values(&bound), 2);
+        let (cql, bound) = row(Some((&sk, "sk_s"))).delete_row_at(41);
+        assert_eq!(
+            cql,
+            "DELETE FROM ks.items_t USING TIMESTAMP 41 WHERE pk = ? AND sk_s = ?"
+        );
         assert_eq!(values(&bound), 2);
     }
 

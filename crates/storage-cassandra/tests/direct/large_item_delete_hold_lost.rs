@@ -12,7 +12,8 @@ use extenddb_core::types::{Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::{DataEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::{
-    pause_delete_after_hold, pause_split_write_before, set_hold_seconds, with_host_clock_behind,
+    pause_delete_after_hold, pause_split_write_before, set_hold_seconds, stop_split_write_before,
+    with_host_clock_behind,
 };
 
 use crate::helpers::setup_engine;
@@ -254,6 +255,95 @@ async fn test_a_transaction_created_row_takes_a_transaction_after_a_hold_expired
             "LargeExpireTxnRow",
             false,
         ),
+    )
+    .await;
+}
+
+/// A delete of a 100,000-byte item that a TransactWriteItems Put created and
+/// an UpdateItem grew stops before its row's delete, as when its process
+/// stops. Once its 2-second hold has expired, a TransactWriteItems Put of the
+/// key commits, and the item and both index rows are the transaction's.
+async fn a_transaction_after_a_delete_stopped_before_its_row_delete(name: &str, ttl: bool) {
+    let shape = indexed(ttl);
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, name, shape).await;
+    set_hold_seconds(&keyspace(&key_info), 2);
+    let small = sized_item("p1", 1_000, Some("g1"), Some("l1"), None);
+    let maps = ExpressionMaps::default();
+    let ops = [TransactWriteOp::Put {
+        key_info: &key_info,
+        item: &small,
+        condition: None,
+        maps: &maps,
+        return_values_on_ccf: Default::default(),
+        stream: None,
+    }];
+    engine.transact_write_items(&ops, None).await.unwrap();
+    let mut grow = ExpressionMaps::default();
+    grow.values.insert(":d".to_owned(), s(&"x".repeat(100_000)));
+    let action = UpdateAction::Set {
+        path: vec![PathElement::Attribute("data".to_owned())],
+        value: Expr::Placeholder(":d".to_owned()),
+    };
+    engine
+        .update_item(
+            &key_info,
+            &key_of(&small),
+            &[action],
+            false,
+            false,
+            None,
+            &grow,
+            None,
+        )
+        .await
+        .unwrap();
+    // The steps are the first batch, the record and the row's delete.
+    stop_split_write_before(&keyspace(&key_info), 2);
+    let stopped = engine
+        .delete_item(
+            &key_info,
+            &key_of(&small),
+            false,
+            None,
+            &maps,
+            stream_capture(shape).as_ref(),
+        )
+        .await;
+    assert!(stopped.is_err(), "the stopped delete answers with an error");
+    assert_eq!(state(&engine, &key_info).await, (None, 0, 0), "deleted");
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    engine
+        .transact_write_items(&ops, None)
+        .await
+        .expect("a TransactWriteItems Put of the key after the hold expired");
+    assert_eq!(
+        state(&engine, &key_info).await,
+        (Some(small), 1, 1),
+        "the transaction's item, its gsi1 rows and its lsi1 rows"
+    );
+}
+
+#[tokio::test]
+async fn test_a_transaction_commits_after_a_delete_stopped_before_its_row_delete() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_a_transaction_commits_after_a_delete_stopped_before_its_row_delete",
+        a_transaction_after_a_delete_stopped_before_its_row_delete("LargeStopTxnRow", false),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_transaction_commits_after_a_claimed_delete_stopped_before_its_row_delete() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_a_transaction_commits_after_a_claimed_delete_stopped_before_its_row_delete",
+        a_transaction_after_a_delete_stopped_before_its_row_delete("LargeStopTxnRowTtl", true),
     )
     .await;
 }
