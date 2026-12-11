@@ -21,6 +21,7 @@ pub mod ddl;
 mod delete_effects;
 mod delete_item;
 pub mod index;
+mod marked_rows;
 mod put_get_item;
 mod query;
 mod query_helpers;

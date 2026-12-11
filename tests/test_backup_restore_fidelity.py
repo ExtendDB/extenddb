@@ -187,6 +187,9 @@ def _wait_for_restore(
     while True:
         table = client.describe_table(TableName=table_name)["Table"]
         status = table["TableStatus"]
+        # ItemCount and TableSizeBytes are 0 while CREATING and at ACTIVE
+        # (measured on DynamoDB, also from a source that reported 20 items).
+        assert (table["ItemCount"], table["TableSizeBytes"]) == (0, 0), status
         if status == "ACTIVE":
             assert "RestoreSummary" not in table, table.get("RestoreSummary")
             return seen_creating
@@ -377,6 +380,8 @@ def _round_trip(client, sort_kind: str | None, hash_kind: str = "S") -> None:
         resp = client.restore_table_from_backup(TargetTableName=restored, BackupArn=backup_arn)
         assert resp["TableDescription"]["TableName"] == restored
         assert resp["TableDescription"]["TableStatus"] == "CREATING"
+        desc = resp["TableDescription"]
+        assert (desc["ItemCount"], desc["TableSizeBytes"]) == (0, 0)
         # Omitted from this response by the service (measured on DynamoDB);
         # DescribeTable carries both.
         assert "DeletionProtectionEnabled" not in resp["TableDescription"]
