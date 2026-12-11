@@ -103,7 +103,7 @@ cert_path = "/etc/extenddb/tls/cert.pem"
 key_path = "/etc/extenddb/tls/key.pem"
 
 [storage]
-backend = "postgres"     # "postgres" | future: "sqlite", "mysql"
+backend = "postgres"     # must match this binary's backend: postgres, sqlite, mongodb or cassandra
 
 [storage.postgres]
 connection_string = "postgresql://localhost:5432/extenddb_catalog"  # Set credentials via env var in production
