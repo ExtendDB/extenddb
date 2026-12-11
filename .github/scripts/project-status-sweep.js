@@ -380,7 +380,7 @@ function salvagePage(err) {
   const touched = new Map();
   for (const path of paths) {
     const i = path[at];
-    if (i < 0 || i >= items.nodes.length) continue;
+    if (!(i >= 0 && i < items.nodes.length)) continue;
     touched.set(i, (touched.get(i) ?? true) && path[at + 1] === 'content');
   }
   const nodes = [];
@@ -705,11 +705,12 @@ async function sweep({ github, core, dryRun = false, runUrl = '', now = new Date
         ? `${stopReason} See the board's "${HEARTBEAT_PREFIX}" card.`
         : `${failed} card update(s) failed; see the board's "${HEARTBEAT_PREFIX}" card.`;
     } else if (cardUnsafe && stopReason && hidden) {
-      why = `${stopReason} ${notSeen} (it may be one of the ${hidden} card(s) that could not be read).`;
+      // No count here: it would include cards the sweep leaves alone.
+      why = `${stopReason} ${notSeen} (it may be one of the cards that could not be read).`;
     } else if (cardUnsafe && stopReason) {
       why = `${stopReason} ${notSeen}.`;
     } else if (cardUnsafe) {
-      why = `${hidden} card(s) could not be read. ${notSeen} (it may be one of them). `
+      why = `Some board cards could not be read. ${notSeen} (it may be one of them). `
         + `${moves.length} card(s) ${dryRun ? 'would move' : 'moved'}.`;
     } else {
       why = `Could not write the board's "${HEARTBEAT_PREFIX}" card; check the GitHub App's install and permissions.`;
