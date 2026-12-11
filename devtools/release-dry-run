@@ -217,9 +217,13 @@ clean_tree() {
 }
 run "gate: working tree clean" gate-clean-tree.log -- clean_tree
 
-# The tag gates of release-image.yml's gate job, steps 1 to 4. The remote is
-# read directly (ls-remote and FETCH_HEAD), so a local tag or branch of the
-# same name cannot stand in for it.
+# Mirrors the tag gates of release-image.yml's gate job:
+# devtools/release-commit's `resolve` for a tag (the shape, the tag on
+# origin, its commit on main), then step 1 of the gate (the tag and the
+# workspace version agree), and also requires the tag's commit to be the
+# checked-out commit. The remote is read directly (ls-remote and
+# FETCH_HEAD), so a local tag or branch of the same name cannot stand in for
+# it.
 tag_gates() {
     [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || { echo "tag '$TAG' is not a strict vMAJOR.MINOR.PATCH"; return 1; }
