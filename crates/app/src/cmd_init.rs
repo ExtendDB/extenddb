@@ -160,6 +160,39 @@ fn discover_docs_dir() -> Option<String> {
 /// `init` or a `migrate` may hold.
 const INIT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The first admin's name and password from `EXTENDDB_ADMIN_USER` and
+/// `EXTENDDB_ADMIN_PASSWORD`. An unset or empty variable is no value, so
+/// `init` generates it. A value that is set must be valid UTF-8 and must pass
+/// the checks the management API applies to a new admin
+/// ([`extenddb_server::management::validate_admin_name`] and
+/// [`extenddb_server::management::validate_admin_password`]). The error
+/// names the variable and the rule, never the value.
+fn admin_from_env(
+    user: Option<std::ffi::OsString>,
+    password: Option<std::ffi::OsString>,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    fn utf8(value: Option<std::ffi::OsString>, name: &str) -> anyhow::Result<Option<String>> {
+        value
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.into_string()
+                    .map_err(|_| anyhow::anyhow!("{name} must contain valid UTF-8"))
+            })
+            .transpose()
+    }
+    let user = utf8(user, "EXTENDDB_ADMIN_USER")?;
+    let password = utf8(password, "EXTENDDB_ADMIN_PASSWORD")?;
+    if let Some(name) = &user {
+        extenddb_server::management::validate_admin_name(name)
+            .map_err(|rule| anyhow::anyhow!("EXTENDDB_ADMIN_USER is not valid: {rule}"))?;
+    }
+    if let Some(password) = &password {
+        extenddb_server::management::validate_admin_password(password)
+            .map_err(|rule| anyhow::anyhow!("EXTENDDB_ADMIN_PASSWORD is not valid: {rule}"))?;
+    }
+    Ok((user, password))
+}
+
 /// Returns exit code: 0 = success, 255 = existing config preserved.
 pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
     // The installed backend is authoritative — there is exactly one compiled
@@ -191,6 +224,13 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
     }
 
     println!("=== extenddb init (backend: {backend}) ===");
+
+    // Refuse an admin name or password the management API would refuse before
+    // any database work, so a refused value leaves nothing behind.
+    admin_from_env(
+        std::env::var_os("EXTENDDB_ADMIN_USER"),
+        std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
+    )?;
 
     // Check config file conflict early, before any database work
     if Path::new(&args.config).exists() && !args.overwrite {
@@ -376,8 +416,10 @@ pub(crate) async fn init_on_runner(
             crate::util::print_applied(&report, "    ", "Applied", "migration");
         }
         bootstrapper.hold(&lock);
-        let env_user = std::env::var("EXTENDDB_ADMIN_USER").ok();
-        let env_pass = std::env::var("EXTENDDB_ADMIN_PASSWORD").ok();
+        let (env_user, env_pass) = admin_from_env(
+            std::env::var_os("EXTENDDB_ADMIN_USER"),
+            std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
+        )?;
         let admin = write_bootstrap_rows(bootstrapper, env_user.as_deref(), env_pass.as_deref())
             .await
             .map_err(crate::cmd_migrate::op_err)?;

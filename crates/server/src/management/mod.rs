@@ -37,6 +37,7 @@ use axum::Router;
 use axum::routing::{delete, get, post, put};
 
 pub use auth::CallerIdentity;
+pub use admin::{validate_admin_name, validate_admin_password};
 
 /// Shared state for management API handlers.
 pub struct ManagementState {
