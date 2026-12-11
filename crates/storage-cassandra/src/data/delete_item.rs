@@ -1668,6 +1668,7 @@ impl CassandraEngine {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let table = data_table_name(&key_info.table_id);
         let pk = composite_pk_to_text(key, &key_info.key_schema)?;
+        crate::test_hooks::rollback_write_failure(&key_info.account_id, &pk)?;
         let claim_bytes = cdrs_tokio::types::value::Bytes::new(claim.as_bytes().to_vec());
 
         if let Some((sk_name, sk_type)) =
@@ -1705,7 +1706,7 @@ impl CassandraEngine {
             )
             .await
         }
-        .map_err(|error| StorageError::Internal(format!("Release TTL claim: {error}")))?;
+        .map_err(|error| StorageError::Internal(format!("Release the row's marker: {error}")))?;
         Ok(())
     }
 

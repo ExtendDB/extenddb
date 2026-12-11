@@ -171,6 +171,9 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         // `tracing::warn!` here would print nothing: no subscriber is installed
         // until `serve_inner` runs.
     }
+    let ignore_clock_skew = ignore_clock_skew(std::env::var_os(
+        extenddb_server::dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+    ))?;
 
     let bind_addr = format!("{}:{}", app_config.server.bind_addr, port);
 
@@ -257,7 +260,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         print!("{startup_warnings}");
     }
     if cfg!(feature = "dev-mode") {
-        print_dev_mode_banner(&app_config, port, args.foreground)?;
+        print_dev_mode_banner(&app_config, port, args.foreground, ignore_clock_skew)?;
     }
 
     // D-3: A PID file lets `extenddb status` and `extenddb stop` find the
@@ -352,7 +355,8 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         } else {
             LogTarget::Syslog
         })
-        .with_dev_mode(cfg!(feature = "dev-mode"));
+        .with_dev_mode(cfg!(feature = "dev-mode"))
+        .with_ignore_clock_skew(ignore_clock_skew);
     if config_exists {
         params = params.with_config_path(&args.config);
     }
@@ -463,6 +467,18 @@ fn render_startup_warnings(warnings: &[extenddb_storage::config::StartupWarning]
     out
 }
 
+/// Read `EXTENDDB_DEV_IGNORE_CLOCK_SKEW` from `value`. Only a dev-mode build
+/// reads it; any other build keeps the clock skew check on.
+fn ignore_clock_skew(value: Option<std::ffi::OsString>) -> anyhow::Result<bool> {
+    use extenddb_server::dev_credentials::{ENV_IGNORE_CLOCK_SKEW, read_switch};
+    Ok(cfg!(feature = "dev-mode")
+        && read_switch(
+            ENV_IGNORE_CLOCK_SKEW,
+            "turn off the X-Amz-Date clock skew check",
+            value,
+        )?)
+}
+
 /// True for a bind address that only this host can reach.
 fn is_loopback_host(host: &str) -> bool {
     host == "localhost"
@@ -487,6 +503,7 @@ fn print_dev_mode_banner(
     app_config: &config::AppConfig,
     port: u16,
     foreground: bool,
+    ignore_clock_skew: bool,
 ) -> anyhow::Result<()> {
     use extenddb_server::dev_credentials;
 
@@ -501,6 +518,7 @@ fn print_dev_mode_banner(
         &dev_creds,
         dev_credentials::ignored_aws_env_key(&dev_creds).as_deref(),
         &dev_hosts,
+        ignore_clock_skew,
     );
     // Same stream split as the main banner: stdout for the daemon parent,
     // stderr in foreground mode so supervisors capture one stream.
@@ -528,6 +546,7 @@ fn dev_mode_banner_lines(
     dev_creds: &[extenddb_server::dev_credentials::DevCredential],
     ignored_aws_key: Option<&str>,
     dev_hosts: &(Vec<String>, Vec<String>),
+    ignore_clock_skew: bool,
 ) -> Vec<String> {
     use extenddb_server::dev_credentials;
 
@@ -548,6 +567,13 @@ fn dev_mode_banner_lines(
             dev_credentials::describe(dev_creds)
         ),
     ];
+    if ignore_clock_skew {
+        lines.push(format!(
+            "  WARNING: {} is set: the 15-minute X-Amz-Date window is off, so a captured \
+             signed request can be replayed at any time. Keep this server on loopback.",
+            dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+        ));
+    }
     if !loopback {
         let credential = if example_active {
             "the signing credential above is public, so anyone who can reach this port \
@@ -600,10 +626,14 @@ fn dev_mode_banner_lines(
 
 #[cfg(test)]
 mod tests {
-    use super::{ServeArgs, dev_mode_banner_lines, is_loopback_host, render_startup_warnings};
+    use super::{
+        ServeArgs, dev_mode_banner_lines, ignore_clock_skew, is_loopback_host,
+        render_startup_warnings,
+    };
     use clap::Parser;
     use extenddb_server::dev_credentials::{
-        DevCredential, ENV_DISABLE_EXAMPLE, EXAMPLE_ACCESS_KEY_ID, EXAMPLE_SECRET_ACCESS_KEY,
+        DevCredential, ENV_DISABLE_EXAMPLE, ENV_IGNORE_CLOCK_SKEW, EXAMPLE_ACCESS_KEY_ID,
+        EXAMPLE_SECRET_ACCESS_KEY,
     };
     use extenddb_storage::config::StartupWarning;
 
@@ -625,8 +655,16 @@ mod tests {
 
     /// The banner of a server with no listed hosts, as one string.
     fn banner(host: &str, port: u16, creds: &[DevCredential], ignored: Option<&str>) -> String {
-        dev_mode_banner_lines(":memory:", host, port, creds, ignored, &Default::default())
-            .join("\n")
+        dev_mode_banner_lines(
+            ":memory:",
+            host,
+            port,
+            creds,
+            ignored,
+            &Default::default(),
+            false,
+        )
+        .join("\n")
     }
 
     #[test]
@@ -710,8 +748,15 @@ mod tests {
     #[test]
     fn dev_banner_ends_with_the_host_rule_and_each_dropped_entry() {
         let hosts = extenddb_server::parse_dev_allowed_hosts("app.test, bad host");
-        let lines =
-            dev_mode_banner_lines(":memory:", "127.0.0.1", 18080, &[example()], None, &hosts);
+        let lines = dev_mode_banner_lines(
+            ":memory:",
+            "127.0.0.1",
+            18080,
+            &[example()],
+            None,
+            &hosts,
+            false,
+        );
         assert_eq!(
             lines[lines.len() - 2..],
             [
@@ -723,6 +768,34 @@ mod tests {
                  with no port, scheme or wildcard, such as app.test.",
             ]
         );
+    }
+
+    /// The Test job builds without dev mode, so this fails if the `cfg!` goes.
+    #[test]
+    fn only_a_dev_mode_build_ignores_clock_skew() {
+        assert_eq!(
+            ignore_clock_skew(Some("1".into())).unwrap(),
+            cfg!(feature = "dev-mode")
+        );
+    }
+
+    #[test]
+    fn dev_banner_warns_when_clock_skew_is_ignored() {
+        let text = dev_mode_banner_lines(
+            ":memory:",
+            "127.0.0.1",
+            18080,
+            &[example()],
+            None,
+            &Default::default(),
+            true,
+        )
+        .join("\n");
+        assert!(
+            text.contains(&format!("WARNING: {ENV_IGNORE_CLOCK_SKEW} is set")),
+            "{text}"
+        );
+        assert!(text.contains("replayed at any time"), "{text}");
     }
 
     /// Test wrapper so clap has a top-level `Parser` to drive `ServeArgs`.

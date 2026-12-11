@@ -164,7 +164,7 @@ async fn token_of(engine: &CassandraEngine, pk: &str) -> i64 {
     let rows = engine
         .session_arc()
         .query_with_values(
-            "SELECT token(?) AS t FROM system.local",
+            "SELECT token(?) AS t FROM system.local WHERE key = 'local'",
             cdrs_tokio::query_values!(pk),
         )
         .await
