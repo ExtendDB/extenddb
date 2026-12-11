@@ -23,7 +23,10 @@ async fn body(error: &DynamoDbError) -> String {
 /// uses for that error. An `Item` here holds one attribute, because the service
 /// changed the order of the attributes inside an `Item` between two sends of
 /// one request. The `SerializationException` with an empty text has no measured
-/// body: ExtendDB omits an empty message (REQ-ERR-003).
+/// body: ExtendDB omits an empty message (REQ-ERR-003). The
+/// `TransactionInProgressException` row is not one of the 2026-11-20 bodies.
+/// It has the key `Message` that the service sent for that error (measured
+/// 2026-11-19), and the member order of the other rows.
 #[tokio::test]
 async fn the_members_follow_the_service_per_error() {
     let cancelled = |item: Option<Item>| DynamoDbError::TransactionCanceledException {
@@ -38,7 +41,7 @@ async fn the_members_follow_the_service_per_error() {
     };
     let old_item = Item::from([("pk".to_owned(), AttributeValue::S("e1222".to_owned()))]);
     let failed = "The conditional request failed";
-    let rows: [(DynamoDbError, &str); 8] = [
+    let rows: [(DynamoDbError, &str); 9] = [
         (
             cancelled(None),
             r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
@@ -62,6 +65,12 @@ async fn the_members_follow_the_service_per_error() {
                     .to_owned(),
             ),
             r#"{"__type":"com.amazonaws.dynamodb.v20120810#IdempotentParameterMismatchException","Message":"Specified idempotent token was used with different request parameters within the idempotency window"}"#,
+        ),
+        (
+            DynamoDbError::TransactionInProgressException(
+                "Transaction from previous request is still in progress".to_owned(),
+            ),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionInProgressException","Message":"Transaction from previous request is still in progress"}"#,
         ),
         (
             DynamoDbError::SerializationException(

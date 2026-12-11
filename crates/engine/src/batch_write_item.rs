@@ -569,7 +569,7 @@ fn validate_request(
 
 /// The name and key schema of each global and local secondary index of the
 /// table.
-fn secondary_index_keys(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
+pub(crate) fn secondary_index_keys(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
     key_info
         .global_secondary_indexes
         .iter()
