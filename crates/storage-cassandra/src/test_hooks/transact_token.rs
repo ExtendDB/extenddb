@@ -35,38 +35,13 @@ pub enum TokenPoint {
     BeforeTableKeyInfo,
 }
 
-#[cfg(feature = "test-hooks")]
-mod armed {
-    use std::collections::HashMap;
-    use std::sync::{Arc, LazyLock, Mutex};
-
-    use super::super::Pause;
-    use super::TokenPoint;
-
-    #[derive(Default)]
-    pub(super) struct Hooks {
-        pub(super) pauses: HashMap<(TokenPoint, String), Arc<Pause>>,
-        pub(super) mark_failures: HashMap<String, usize>,
-        pub(super) in_flight_ttl: HashMap<String, i32>,
-    }
-
-    static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
-
-    pub(super) fn with_hooks<T>(f: impl FnOnce(&mut Hooks) -> T) -> T {
-        let mut hooks = HOOKS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut hooks)
-    }
-}
-
 /// Arm a pause at `point` in the next send (or recovery pass) of
 /// `account_id` that reaches it. Taken once.
 #[cfg(feature = "test-hooks")]
 pub fn pause_at(point: TokenPoint, account_id: &str) -> std::sync::Arc<super::Pause> {
     let pause = std::sync::Arc::new(super::Pause::new());
-    armed::with_hooks(|hooks| {
-        hooks.pauses.insert(
+    super::armed::with_hooks(|hooks| {
+        hooks.token_pauses.insert(
             (point, account_id.to_owned()),
             std::sync::Arc::clone(&pause),
         );
@@ -89,23 +64,27 @@ pub fn pause_before_token_resolved(account_id: &str) -> std::sync::Arc<super::Pa
 /// Make the next `count` token marks of `account_id` fail.
 #[cfg(feature = "test-hooks")]
 pub fn fail_token_marks(account_id: &str, count: usize) {
-    armed::with_hooks(|hooks| {
-        hooks.mark_failures.insert(account_id.to_owned(), count);
+    super::armed::with_hooks(|hooks| {
+        hooks
+            .token_mark_failures
+            .insert(account_id.to_owned(), count);
     });
 }
 
 /// Write the rows in flight of `account_id` with a TTL of `secs`.
 #[cfg(feature = "test-hooks")]
 pub fn set_in_flight_ttl(account_id: &str, secs: i32) {
-    armed::with_hooks(|hooks| {
-        hooks.in_flight_ttl.insert(account_id.to_owned(), secs);
+    super::armed::with_hooks(|hooks| {
+        hooks
+            .token_in_flight_ttl
+            .insert(account_id.to_owned(), secs);
     });
 }
 
 async fn hold(point: TokenPoint, account_id: &str) {
     #[cfg(feature = "test-hooks")]
     if let Some(pause) =
-        armed::with_hooks(|hooks| hooks.pauses.remove(&(point, account_id.to_owned())))
+        super::armed::with_hooks(|hooks| hooks.token_pauses.remove(&(point, account_id.to_owned())))
     {
         pause.hold().await;
     }
@@ -149,13 +128,15 @@ pub(crate) async fn before_table_key_info(account_id: &str) {
 pub(crate) fn token_mark_fails(account_id: &str) -> bool {
     #[cfg(feature = "test-hooks")]
     {
-        armed::with_hooks(|hooks| match hooks.mark_failures.get_mut(account_id) {
-            Some(left) if *left > 0 => {
-                *left -= 1;
-                true
-            }
-            _ => false,
-        })
+        super::armed::with_hooks(
+            |hooks| match hooks.token_mark_failures.get_mut(account_id) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            },
+        )
     }
     #[cfg(not(feature = "test-hooks"))]
     {
@@ -167,7 +148,9 @@ pub(crate) fn token_mark_fails(account_id: &str) -> bool {
 /// The TTL of a row in flight of `account_id`.
 pub(crate) fn in_flight_ttl(account_id: &str) -> i32 {
     #[cfg(feature = "test-hooks")]
-    if let Some(secs) = armed::with_hooks(|hooks| hooks.in_flight_ttl.get(account_id).copied()) {
+    if let Some(secs) =
+        super::armed::with_hooks(|hooks| hooks.token_in_flight_ttl.get(account_id).copied())
+    {
         return secs;
     }
     let _ = account_id;

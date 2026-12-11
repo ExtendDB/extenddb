@@ -216,6 +216,9 @@ mod armed {
         pub(super) update_item_lost_writes: HashMap<String, usize>,
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
+        pub(super) token_pauses: HashMap<(super::transact_token::TokenPoint, String), Arc<Pause>>,
+        pub(super) token_mark_failures: HashMap<String, usize>,
+        pub(super) token_in_flight_ttl: HashMap<String, i32>,
         pub(super) update_item_timestamp_lead: HashMap<String, i64>,
     }
 
