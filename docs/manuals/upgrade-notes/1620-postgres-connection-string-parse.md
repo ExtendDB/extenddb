@@ -1,0 +1,5 @@
+### `init`, `verify` and `destroy` read the PostgreSQL connection string as `serve` does
+
+**What changed** (#1620, #1786). The parser behind `init`, `verify` and `destroy` now reads the connection string as sqlx does on the `serve` path. The user information ends at the last `@`, so a password with an `@` that is not percent-encoded is read whole. A `password`, `host`, `port`, `dbname` or `user` query parameter replaces the part of the same name, and the query is no longer part of the database name. 1.1.0 read a query password into the database name that `init` creates and `verify` prints, and its errors quoted part of a password. An error about the connection string now names the fault and quotes no part of the string.
+
+**Who is affected.** Deployments whose connection string holds a query parameter or an unencoded `@` in the password. With such a string `init` now creates the catalog database named in the path, not one named after the query. No configuration or catalog change is required.

@@ -477,6 +477,80 @@ class TestCliLifecycle:
         # (exact behavior depends on implementation)
         assert result.returncode != 0 or "not running" in result.stdout.lower()
 
+    def _init_from_connection_string(self, cli_env, userinfo, query):
+        """Run `init` with a config file whose connection string holds `userinfo`
+        and `query`, and the host and port as flags. Returns the result, the
+        role name, and the database names `init` left that hold a `?`."""
+        import psycopg2
+
+        role = f"i1620_{uuid.uuid4().hex[:8]}"
+        conn_string = (
+            f"postgresql://{userinfo.format(role=role)}"
+            f"@{cli_env['pg_host']}:{cli_env['pg_port']}/{cli_env['db_name']}{query}"
+        )
+        with open(cli_env["config_path"], "w") as f:
+            f.write(f'[storage.postgres]\nconnection_string = "{conn_string}"\n')
+        result = _run_extenddb(
+            "init", *_pg_args(),
+            "--pg-host", cli_env["pg_host"], "--pg-port", cli_env["pg_port"],
+            config=cli_env["config_path"],
+            check=False,
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        try:
+            admin = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+            admin.autocommit = True
+            with admin.cursor() as cur:
+                cur.execute("SELECT datname FROM pg_database WHERE datname LIKE %s", ("%?%",))
+                odd = [row[0] for row in cur.fetchall() if cli_env["db_name"][:-8] in row[0]]
+            admin.close()
+        finally:
+            if result.returncode == 0:
+                _run_extenddb(
+                    "destroy", "--yes", *_pg_args(),
+                    config=cli_env["config_path"], check=False, timeout=60,
+                )
+        return result, role, odd
+
+    def _drop_role(self, role):
+        import psycopg2
+
+        try:
+            admin = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+            admin.autocommit = True
+            with admin.cursor() as cur:
+                cur.execute(f'DROP ROLE IF EXISTS "{role}"')
+            admin.close()
+        except Exception:
+            pass
+
+    def test_init_reads_a_query_password_like_sqlx(self, cli_env):
+        """Issue #1786: a `password` query parameter is not part of the catalog
+        database name that `init` creates, and no output holds the password."""
+        result, role, odd = self._init_from_connection_string(
+            cli_env, "{role}", "?password=Zq7Qpw1"
+        )
+        try:
+            assert odd == [], f"init created a database named after the query: {odd}"
+            assert result.returncode == 0, result.stderr.replace("Zq7Qpw1", "<pw>")
+            assert "Zq7Qpw1" not in result.stdout + result.stderr
+        finally:
+            self._drop_role(role)
+
+    def test_init_reads_a_raw_at_sign_in_the_password_like_sqlx(self, cli_env):
+        """Issues #1620 and #1786: an `@` in the password, not percent-encoded,
+        `init` reads the host after the last `@`, so `--pg-host` does not
+        conflict, and no output holds any of the password."""
+        result, role, odd = self._init_from_connection_string(
+            cli_env, "{role}:Zq7@Xq", ""
+        )
+        try:
+            out = result.stdout + result.stderr
+            assert "Zq7" not in out and "Xq@" not in out
+            assert result.returncode == 0, out
+        finally:
+            self._drop_role(role)
+
     def test_init_with_unix_socket(self, cli_env):
         """extenddb init with Unix socket path generates valid connection string and daemon starts."""
         import platform
