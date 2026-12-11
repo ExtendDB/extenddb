@@ -16,7 +16,7 @@ use extenddb_core::expression::{
 use extenddb_core::types::{
     IndexInfo, Item, KeySchemaElement, Select, extract_key, item_size_bytes,
 };
-use extenddb_storage::{BoxedFuture, QueryResult};
+use extenddb_storage::{BoxedFuture, ReadRow, ReadRowsResult};
 
 use crate::create_table::storage_err_to_dynamo;
 use crate::index_helpers::apply_index_projection;
@@ -252,8 +252,11 @@ impl<'a> PostReadAccumulator<'a> {
 ///
 /// `fetch(cursor, count)` performs the storage read for up to `count` items
 /// after `cursor` (a full `LastEvaluatedKey`-shaped key, or `None` for the
-/// start) and returns the items with the storage layer's own
-/// `LastEvaluatedKey`, which is `Some` when more items exist past the chunk.
+/// start) and returns the rows with the storage layer's own
+/// `LastEvaluatedKey`, which is `Some` when more rows exist past the chunk.
+/// A [`ReadRow::Held`] key holds no committed item: the page passes over it,
+/// counts it in neither `Count` nor `ScannedCount` nor the `Limit`, and goes
+/// on from it (see [`extenddb_storage::read_rows`]).
 ///
 /// The page ends when the next item would exceed [`PAGE_BYTE_BUDGET`], when
 /// `limit` items have been evaluated (always with a `LastEvaluatedKey`, as the
@@ -275,29 +278,40 @@ pub async fn read_page<'s, F>(
     mut fetch: F,
 ) -> Result<PageReadResult, DynamoDbError>
 where
-    F: FnMut(Option<&Item>, i64) -> BoxedFuture<'s, QueryResult>,
+    F: FnMut(Option<&Item>, i64) -> BoxedFuture<'s, ReadRowsResult>,
 {
     let mut acc = PostReadAccumulator::new(post);
     let mut cursor: Option<Item> = exclusive_start_key.cloned();
+    // Held rows this page passed over. They take no unit of the Limit, so
+    // each fetch under a Limit also asks for as many rows as were held
+    // before it: a run of held keys then costs a number of fetches that
+    // grows with its logarithm, not with its length.
+    let mut held_seen: i64 = 0;
 
     loop {
         let want = match limit {
-            Some(l) => acc.next_chunk().min(l - acc.scanned_count).max(1),
+            Some(l) => acc
+                .next_chunk()
+                .min(l - acc.scanned_count + held_seen)
+                .max(1),
             None => acc.next_chunk(),
         };
-        let (items, storage_lek) = fetch(cursor.as_ref(), want)
+        let (rows, storage_lek) = fetch(cursor.as_ref(), want)
             .await
             .map_err(storage_err_to_dynamo)?;
 
-        for item in &items {
+        for row in &rows {
             // A backend that returns more than it was asked for must not push
             // the page past Limit.
             if limit.is_some_and(|l| acc.scanned_count >= l) {
                 return Ok(acc.finish(true));
             }
-            match acc.push(item)? {
-                Pushed::Evaluated => {}
-                Pushed::PageFull => return Ok(acc.finish(true)),
+            match row {
+                ReadRow::Item(item) => match acc.push(item)? {
+                    Pushed::Evaluated => {}
+                    Pushed::PageFull => return Ok(acc.finish(true)),
+                },
+                ReadRow::Held(_) => held_seen += 1,
             }
         }
 
@@ -320,9 +334,9 @@ where
         // from the last one, addressed the way a client would address it. A
         // page that does not move the cursor (empty, or the same key again)
         // would loop forever, so it is an error rather than a retry.
-        let next = items
-            .last()
-            .map(|item| extract_key(item, post.lek_key_schema));
+        let next = rows.last().map(|row| match row {
+            ReadRow::Item(item) | ReadRow::Held(item) => extract_key(item, post.lek_key_schema),
+        });
         if next.is_none() || next == cursor {
             return Err(DynamoDbError::InternalServerError(
                 "storage returned a page that did not advance the read cursor".to_owned(),
@@ -331,6 +345,10 @@ where
         cursor = next;
     }
 }
+
+#[cfg(test)]
+#[path = "read_helpers_held_tests.rs"]
+mod held_tests;
 
 #[cfg(test)]
 mod tests {
@@ -393,6 +411,11 @@ mod tests {
         }]
     }
 
+    /// `items` as the rows a read returns.
+    pub(super) fn rows(items: Vec<Item>) -> Vec<ReadRow> {
+        items.into_iter().map(ReadRow::Item).collect()
+    }
+
     /// `n` items with zero-padded keys and a payload of `payload_bytes`.
     fn items(n: usize, payload_bytes: usize) -> Vec<Item> {
         (0..n)
@@ -420,7 +443,7 @@ mod tests {
     }
 
     impl Store {
-        fn fetch(&self, cursor: Option<&Item>, count: i64) -> BoxedFuture<'static, QueryResult> {
+        fn fetch(&self, cursor: Option<&Item>, count: i64) -> BoxedFuture<'static, ReadRowsResult> {
             let cursor_pk = cursor.and_then(|k| match k.get("pk") {
                 Some(AttributeValue::S(s)) => Some(s.clone()),
                 _ => None,
@@ -441,7 +464,7 @@ mod tests {
             } else {
                 None
             };
-            Box::pin(async move { Ok((page, lek)) })
+            Box::pin(async move { Ok((rows(page), lek)) })
         }
     }
 
@@ -633,7 +656,7 @@ mod tests {
     /// A storage page that does not move the cursor is an error, never a loop.
     fn run_with_fetch<F>(fetch: F) -> Result<PageReadResult, DynamoDbError>
     where
-        F: FnMut(Option<&Item>, i64) -> BoxedFuture<'static, QueryResult>,
+        F: FnMut(Option<&Item>, i64) -> BoxedFuture<'static, ReadRowsResult>,
     {
         let schema = pk_schema();
         let maps = ExpressionMaps::default();
@@ -670,7 +693,7 @@ mod tests {
             *c.borrow_mut() += 1;
             let page = items(3, 10);
             let key = extract_key(&page[2], &pk_schema());
-            Box::pin(async move { Ok((page, Some(key))) })
+            Box::pin(async move { Ok((rows(page), Some(key))) })
         });
         assert!(matches!(err, Err(DynamoDbError::InternalServerError(_))));
         // The first page advances from None; the second repeats it and stops.
@@ -694,7 +717,7 @@ mod tests {
         let page = block_on(read_page(Some(3), None, &post, |_, _| {
             let page = items(10, 10);
             let key = extract_key(&page[9], &pk_schema());
-            Box::pin(async move { Ok((page, Some(key))) })
+            Box::pin(async move { Ok((rows(page), Some(key))) })
         }))
         .unwrap();
         assert_eq!(page.post.count, 3);
