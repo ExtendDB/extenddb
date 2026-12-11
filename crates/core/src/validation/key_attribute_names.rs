@@ -156,7 +156,7 @@ mod tests {
     mod create_table {
         use super::super::*;
         use crate::limits::LimitsConfig;
-        use crate::types::{BillingMode, CreateTableInput, ProvisionedThroughput};
+        use crate::types::{CreateTableInput, ProvisionedThroughput};
         use crate::validation::{validate_create_table, validate_recorded_table};
         use serde_json::{Value, json};
 
