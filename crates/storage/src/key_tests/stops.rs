@@ -291,7 +291,9 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         ("AKIAKEY000000000002", Under::Dek(1)),
         ("ASIASESSION00000001", Under::Dek(1)),
     ];
-    let marker = "returned without an error before the run stopped";
+    let sent = "The run sent the delete of these access keys and sessions before it stopped, and \
+                some of them may still exist: ";
+    let gone = "The run deleted these access keys and sessions: ";
 
     // The first table's read-back stops the run: its IDs are named and the
     // session, which no delete reached, is not.
@@ -309,15 +311,13 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         message.contains("access_keys table still holds a row after the delete"),
         "{message}"
     );
-    assert!(message.contains(marker), "{message}");
     assert!(
-        message.contains("some of these rows may still exist"),
+        message.contains(&format!(
+            "{sent}AKIAKEY000000000001, AKIAKEY000000000002"
+        )),
         "{message}"
     );
-    assert!(
-        message.contains("AKIAKEY000000000001, AKIAKEY000000000002"),
-        "{message}"
-    );
+    assert!(!message.contains(gone), "{message}");
     assert!(!message.contains("ASIASESSION00000001"), "{message}");
 
     // The secret rows delete and the `encryption_key` row stays: every ID is
@@ -336,9 +336,13 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         message.contains("encryption_key row is still there after the delete"),
         "{message}"
     );
-    for id in rows.map(|(id, _)| id) {
-        assert!(message.contains(id), "{id}: {message}");
-    }
+    assert!(
+        message.contains(&format!(
+            "{gone}AKIAKEY000000000001, AKIAKEY000000000002, ASIASESSION00000001"
+        )),
+        "{message}"
+    );
+    assert!(!message.contains(sent), "{message}");
 
     // No secret row, nothing to name.
     let store = catalog_with(&[], &settings);
@@ -351,7 +355,81 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         .await
         .expect_err("the run should stop")
         .to_string();
-    assert!(!message.contains(marker), "{message}");
+    assert!(!message.contains(gone), "{message}");
+    assert!(!message.contains(sent), "{message}");
+}
+
+/// A batch whose delete returned an error may have landed (on SQLite a
+/// delete can commit while the call fails at the WAL checkpoint), so the
+/// batch counts as sent before its call. A stop in a table lists the sent
+/// batches of that table under "may still exist", and the IDs of a table
+/// that read back empty as deleted. A batch after the failed one is not
+/// listed.
+#[tokio::test]
+async fn a_reset_that_stops_at_a_failed_delete_batch_names_the_batch() {
+    use crate::key_commands::{KeyStores, RunFlags, reset};
+    use crate::key_pass::PAGE_SIZE;
+
+    let yes = RunFlags {
+        yes: true,
+        ..RunFlags::default()
+    };
+    let ring = ring_text(&[0x5b; 32], &[1], false, None);
+    let settings = [
+        (CATALOG_ID_SETTING, CATALOG_ID),
+        (KEY_RING_SETTING, ring.as_str()),
+    ];
+    let sent = "some of them may still exist: ";
+    let gone = "The run deleted these access keys and sessions: ";
+
+    // Three batches of access keys; the second delete removes its rows and
+    // returns an error.
+    let ids: Vec<String> = (0..2 * PAGE_SIZE + 1)
+        .map(|i| format!("AKIAKEY{i:012}"))
+        .collect();
+    let mut rows: Vec<(&str, Under)> = ids.iter().map(|id| (id.as_str(), Under::Dek(1))).collect();
+    rows.push(("ASIASESSION00000001", Under::Dek(1)));
+    let store = catalog_with(&rows, &settings);
+    *store.failing_delete_call.lock().unwrap() = Some(1);
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(message.contains("storage error: the delete failed"), "{message}");
+    let listed = &message[message.find(sent).expect("the sent list") + sent.len()..];
+    assert_eq!(listed, ids[..2 * PAGE_SIZE].join(", "));
+    assert!(!message.contains(gone), "{message}");
+    assert!(!message.contains("ASIASESSION00000001"), "{message}");
+
+    // `access_keys` reads back empty and the `iam_sessions` delete fails:
+    // the access key is deleted, and only the session may still exist.
+    let store = catalog_with(
+        &[
+            ("AKIAKEY000000000001", Under::Dek(1)),
+            ("ASIASESSION00000001", Under::Dek(1)),
+        ],
+        &settings,
+    );
+    *store.failing_delete_call.lock().unwrap() = Some(1);
+    let stores = KeyStores {
+        management: &store,
+        settings: &store,
+    };
+    let message = reset(stores, &FakeKek::new(KEK), yes, true, None)
+        .await
+        .expect_err("the run should stop")
+        .to_string();
+    assert!(
+        message.ends_with(&format!(
+            "{gone}AKIAKEY000000000001. The run sent the delete of these access keys and \
+             sessions before it stopped, and {sent}ASIASESSION00000001"
+        )),
+        "{message}"
+    );
 }
 
 /// A `reset` that stops after its deletes names the IDs at every later stop
@@ -429,7 +507,7 @@ async fn a_reset_that_stops_after_its_deletes_names_the_ids_it_deleted() {
             .to_string();
         assert!(message.contains(text), "case {index}: {message}");
         assert!(
-            message.contains("returned without an error before the run stopped: "),
+            message.contains("The run deleted these access keys and sessions: "),
             "case {index}: {message}"
         );
         for id in rows.map(|(id, _)| id) {

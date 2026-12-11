@@ -132,8 +132,10 @@ impl std::error::Error for StoreFull {}
 ///
 /// # Errors
 ///
-/// [`LockError`] when the platform cannot lock `required_bytes(slots)`, or
-/// when `slots` slots need more bytes than the address space holds.
+/// [`LockError`] when the platform cannot lock `required_bytes(slots)`;
+/// with call `size` when `slots` slots need more bytes than the address
+/// space holds; with call `alloc` when the free list of `slots` entries
+/// cannot be allocated.
 pub fn init(slots: usize) -> Result<Protection, LockError> {
     if let Some(store) = STORE.get() {
         return Ok(store.protection);
@@ -149,13 +151,27 @@ pub fn init(slots: usize) -> Result<Protection, LockError> {
 /// # Errors
 ///
 /// [`LockError`] with call `size` when `slots` slots need more bytes than the
-/// address space holds.
+/// address space holds, or with call `alloc` when the heap region or the
+/// free list cannot be allocated.
 pub fn init_unlocked(slots: usize) -> Result<Protection, LockError> {
     if let Some(store) = STORE.get() {
         return Ok(store.protection);
     }
     let store = Store::unlocked(slots)?;
     Ok(STORE.get_or_init(|| Arc::new(store)).protection)
+}
+
+/// Whether a store of `slots` slots in unlocked heap memory can be
+/// allocated: builds one and drops it, and sets nothing up. A caller whose
+/// [`init`] failed asks this before it gives advice that ends in the
+/// unlocked store, which the machine may not hold either.
+///
+/// # Errors
+///
+/// The [`LockError`] of [`init_unlocked`] for the same count: call `size` or
+/// `alloc`.
+pub fn check_unlocked(slots: usize) -> Result<(), LockError> {
+    Store::unlocked(slots).map(drop)
 }
 
 /// The protection in force. [`Protection::Unlocked`] before any init.

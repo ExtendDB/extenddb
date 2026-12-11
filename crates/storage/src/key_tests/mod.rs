@@ -60,6 +60,11 @@ pub(crate) struct FakeCatalog {
     /// Settings keys whose `set_setting` and `replace_setting` fail with a
     /// store error.
     pub(crate) failing_setting_writes: Mutex<Vec<String>>,
+    /// The `delete_secrets` call, counted from 0, that deletes its rows and
+    /// then fails with a store error, as a delete that commits and fails
+    /// after it does.
+    pub(crate) failing_delete_call: Mutex<Option<usize>>,
+    pub(crate) delete_calls: Mutex<usize>,
     /// For each `replace_setting` in order, the text that another writer
     /// puts in its row first, between a command's read and its write.
     pub(crate) written_before_replace: Mutex<std::collections::VecDeque<Option<String>>>,
@@ -285,6 +290,14 @@ impl ManagementStore for FakeCatalog {
             for key in keys {
                 rows.remove(&(table, key.clone()));
             }
+        }
+        let call = {
+            let mut calls = self.delete_calls.lock().unwrap();
+            *calls += 1;
+            *calls - 1
+        };
+        if *self.failing_delete_call.lock().unwrap() == Some(call) {
+            return Box::pin(async { Err(OpError::Internal("the delete failed".to_owned())) });
         }
         Box::pin(async { Ok(()) })
     }

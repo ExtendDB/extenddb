@@ -514,3 +514,68 @@ fn an_oversize_slot_count_is_refused_whatever_the_settings() {
         }
     }
 }
+
+const ADDRESS_SPACE_CHILD: &str = "EXTENDDB_TEST_ADDRESS_SPACE_CHILD";
+
+/// A count under the size cap that the machine cannot map is refused with
+/// the `alloc` text whatever the settings say, not with advice to raise the
+/// memlock limit or to set `require_locked_memory = false`, which end in the
+/// same failure. Runs in a child process, which owns its address-space limit
+/// (`RLIMIT_AS`) and the process-wide store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_the_machine_cannot_map_is_refused_whatever_the_settings() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "key_file::tests::address_space_child_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ADDRESS_SPACE_CHILD, "1")
+        .output()
+        .expect("child");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child {}\nstdout:\n{}\nstderr:\n{stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the child test ran"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn address_space_child_process() {
+    if std::env::var_os(ADDRESS_SPACE_CHILD).is_none() {
+        return;
+    }
+    // 2 GiB of address space, and a store of 8 GiB: the lock's mapping
+    // and the unlocked heap block both fail.
+    let limit = libc::rlimit {
+        rlim_cur: 2 << 30,
+        rlim_max: 2 << 30,
+    };
+    // SAFETY: a valid `rlimit`; lowering a limit needs no privilege.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) },
+        0
+    );
+    let slots = (8usize << 30) / 32;
+    for kek_in_use in [true, false] {
+        for require_locked_memory in [true, false] {
+            let message = init_key_store(kek_in_use, require_locked_memory, slots)
+                .expect_err("a store the machine cannot map is refused");
+            let case = format!("{kek_in_use} {require_locked_memory}: {message}");
+            assert!(message.contains("cannot allocate memory"), "{case}");
+            assert!(message.contains("[auth.cache] max_entries"), "{case}");
+            assert!(!message.contains("require_locked_memory"), "{case}");
+            assert!(!message.contains("memlock"), "{case}");
+        }
+    }
+    assert_eq!(secmem::protection(), Protection::Unlocked, "no store was set up");
+}

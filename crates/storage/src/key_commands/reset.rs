@@ -127,13 +127,15 @@ pub async fn reset(
     }
 
     // Steps 2 to 4. The old ring stays until the last write.
-    // A stop after some deletes names the IDs whose delete returned.
-    let mut sent_ids: Vec<String> = Vec::new();
+    // A stop after some deletes names the IDs it deleted: those of the
+    // tables that read back empty, and those of the table it stopped in
+    // whose delete it sent.
+    let mut gone_ids: Vec<String> = Vec::new();
     for (table, keys, ids) in &doomed {
         let mut sent = 0;
         let result = delete_secret_rows(stores, *table, keys, &mut sent).await;
-        sent_ids.extend_from_slice(&ids[..sent]);
-        result.map_err(|e| with_deleted_ids(e, &sent_ids, true))?;
+        result.map_err(|e| with_deleted_ids(e, &gone_ids, &ids[..sent]))?;
+        gone_ids.extend_from_slice(ids);
     }
     // Every table read back empty. A stop from here on names the IDs too,
     // for the rows are gone and a re-run lists nothing of them.
@@ -193,7 +195,7 @@ pub async fn reset(
         }))
     }
     .await;
-    after_deletes.map_err(|e| with_deleted_ids(e, &sent_ids, false))
+    after_deletes.map_err(|e| with_deleted_ids(e, &gone_ids, &[]))
 }
 
 /// The DEK that `set-data-connection` (section 8.7) encrypts the connection

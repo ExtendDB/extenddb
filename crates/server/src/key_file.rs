@@ -116,7 +116,12 @@ pub fn init_key_store(
         Ok(protection) => Ok(protection),
         // No setting lets such a store start, locked or not.
         Err(error) if matches!(error.call, "size" | "alloc") => Err(error.to_string()),
+        // When the machine cannot allocate the store in ordinary memory
+        // either (a lock that failed with ENOMEM), the advice of
+        // `lock_failure` would end in that same failure: refuse with the
+        // `alloc` text, whatever `require_locked_memory` says.
         Err(error) => {
+            secmem::check_unlocked(slots).map_err(|e| e.to_string())?;
             let warning = lock_failure(kek_in_use, require_locked_memory, &error)?;
             tracing::warn!("{warning}");
             secmem::init_unlocked(slots).map_err(|e| e.to_string())
