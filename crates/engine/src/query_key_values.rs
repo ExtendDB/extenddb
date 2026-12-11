@@ -39,7 +39,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 mod condition_values;
-mod unreadable;
+pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
 use unreadable::{has_null_name, readable_for_shape_check, unreadable, unreadable_value_checks};
@@ -338,7 +338,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values)?;
     }
-    validate_condition_value_numbers(body)
+    crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }
 
 /// Whether the request is the one whose order was measured: a
