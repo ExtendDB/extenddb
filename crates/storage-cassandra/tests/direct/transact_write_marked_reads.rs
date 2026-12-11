@@ -6,7 +6,8 @@
 //! between its row read and its ledger read, a row under a TTL claim (a marker
 //! with no ledger entry), and a Query, through the engine, whose Limit is
 //! reached at the far end of its sort key condition over keys a transaction
-//! holds.
+//! holds, and a Query, through the engine, of the keys a transaction holds
+//! before and after its commit point.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -352,4 +353,132 @@ async fn test_a_read_whose_row_a_finished_transaction_removed_keeps_its_key() {
         .await
         .unwrap();
     assert_eq!(next, vec![ReadRow::Item(item("p", "z", "committed"))]);
+}
+
+/// The `sort` and `val` of each item, Count, ScannedCount and the sort key of
+/// the LastEvaluatedKey that a Query of partition `p` through the engine
+/// answers.
+async fn partition_page(
+    ctx: &extenddb_engine::OperationContext,
+    table: &str,
+    limit: Option<i64>,
+) -> (Vec<(String, String)>, i64, i64, Option<String>) {
+    let mut body = json!({
+        "TableName": table,
+        "KeyConditionExpression": "id = :p",
+        "ExpressionAttributeValues": {":p": {"S": "p"}},
+        "ConsistentRead": true,
+    });
+    if let Some(limit) = limit {
+        body["Limit"] = json!(limit);
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        extenddb_engine::handle_query(body, ctx),
+    )
+    .await
+    .expect("a Query within 30 s")
+    .expect("the Query")
+    .body;
+    let s = |v: &Value, name: &str| v[name]["S"].as_str().map(str::to_owned);
+    let items = out["Items"]
+        .as_array()
+        .expect("Items")
+        .iter()
+        .map(|i| (s(i, "sort").expect("sort"), s(i, "val").expect("val")))
+        .collect();
+    (
+        items,
+        out["Count"].as_i64().expect("Count"),
+        out["ScannedCount"].as_i64().expect("ScannedCount"),
+        out.get("LastEvaluatedKey").and_then(|k| s(k, "sort")),
+    )
+}
+
+/// Partition `p` holds `d` and `e`. A transaction updates `e`, puts the new
+/// `n` and deletes `d`. Held after PREPARE, a Query of `p` through the engine
+/// answers the stored `d` and `e` and counts them, and passes over the row
+/// PREPARE planted for `n`. Held after `e` committed, it answers `e` and `n`
+/// as the transaction writes them, and passes over `d`.
+#[tokio::test]
+async fn test_a_query_answers_each_held_key_as_its_point_in_the_window() {
+    use extenddb_core::types::ReturnValuesOnConditionCheckFailure;
+    use extenddb_storage::TransactWriteOp;
+    use extenddb_storage_cassandra::test_hooks::transact_prepared::pause_after_prepare;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = Arc::new(
+        CassandraEngine::new(&test_config(), "us-east-1")
+            .await
+            .unwrap(),
+    );
+    let (table, _drop) = indexed_table(&engine, "TxnHeldQueryWindow").await;
+    let none = ExpressionMaps::default();
+    for sort in ["d", "e"] {
+        engine
+            .put_item(&table, item("p", sort, "stored"), false, None, &none, None)
+            .await
+            .unwrap();
+    }
+    let (actions, maps) = crate::transact_write_uncommitted_reads::set_val("new");
+    let (d, e) = (key("p", "d"), key("p", "e"));
+    let n = item("p", "n", "new");
+    let ops = vec![
+        TransactWriteOp::Update {
+            key_info: &table,
+            key: &e,
+            actions: &actions,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        },
+        put(&table, &n, &none),
+        TransactWriteOp::Delete {
+            key_info: &table,
+            key: &d,
+            condition: None,
+            maps: &none,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        },
+    ];
+    let ctx = context(Arc::clone(&engine), &table);
+    let name = table.table_name.as_str();
+    let pair = |sort: &str, val: &str| (sort.to_owned(), val.to_owned());
+    let prepared = pause_after_prepare(&table.account_id);
+    let transaction = engine.transact_write_items(&ops, None);
+    let probe = async {
+        prepared.reached().await;
+        let stored = vec![pair("d", "stored"), pair("e", "stored")];
+        assert_eq!(
+            partition_page(&ctx, name, None).await,
+            (stored.clone(), 2, 2, None),
+            "after PREPARE"
+        );
+        assert_eq!(
+            partition_page(&ctx, name, Some(2)).await,
+            (stored, 2, 2, Some("e".to_owned())),
+            "after PREPARE, Limit 2"
+        );
+        let committed = pause_after_first_commit(&table.account_id);
+        prepared.release();
+        committed.reached().await;
+        let written = vec![pair("e", "new"), pair("n", "new")];
+        assert_eq!(
+            partition_page(&ctx, name, None).await,
+            (written.clone(), 2, 2, None),
+            "after e committed"
+        );
+        assert_eq!(
+            partition_page(&ctx, name, Some(2)).await,
+            (written, 2, 2, Some("n".to_owned())),
+            "after e committed, Limit 2"
+        );
+        committed.release();
+    };
+    let (result, ()) = tokio::join!(transaction, probe);
+    result.expect("the transaction commits once released");
 }
