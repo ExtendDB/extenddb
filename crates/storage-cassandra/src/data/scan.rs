@@ -63,9 +63,9 @@ use extenddb_storage::util::{SortKeyValue, composite_pk_to_text, parse_sk, sk_co
 
 use super::ddl::{data_table_name, index_table_name};
 use super::index::fetch_index_by_name;
-use super::marked_rows::RowRead;
 use super::rows::{
-    PLANTED_COLUMNS, RUN_READ_ROWS, read_halving, read_row_item, row_item, row_position, scan_rows,
+    PLANTED_COLUMNS, RUN_READ_ROWS, marked_items, read_halving, read_row_item, row_position,
+    scan_rows,
 };
 use crate::cassandra_util;
 use extenddb_storage::ReadRow;
@@ -258,18 +258,8 @@ impl crate::CassandraEngine {
             };
             // An index row holds a committed item; a base-table row may be
             // under a transaction's marker (`marked_rows`).
-            let mut items = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let read = match index_name {
-                    Some(_) => row_item(row, "scan")?.map(ReadRow::Item),
-                    None => match marked.read(key_info, row).await? {
-                        RowRead::Item(item) => Some(ReadRow::Item(item)),
-                        RowRead::Held(key) => Some(ReadRow::Held(key)),
-                        RowRead::Empty => None,
-                    },
-                };
-                items.extend(read);
-            }
+            let marked = index_name.is_none().then_some((&mut marked, key_info));
+            let items = marked_items(&rows, marked, "scan").await?;
             match resume {
                 Some(resume)
                     if (items.is_empty() || timeouts > 0)
