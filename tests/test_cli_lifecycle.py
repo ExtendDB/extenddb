@@ -491,7 +491,7 @@ class TestCliLifecycle:
         with open(cli_env["config_path"], "w") as f:
             f.write(f'[storage.postgres]\nconnection_string = "{conn_string}"\n')
         result = _run_extenddb(
-            "init", *_pg_args(),
+            "init", "--overwrite", *_pg_args(),
             "--pg-host", cli_env["pg_host"], "--pg-port", cli_env["pg_port"],
             config=cli_env["config_path"],
             check=False,
