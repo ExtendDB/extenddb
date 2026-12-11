@@ -411,13 +411,14 @@ async fn test_reads_of_keys_a_prepared_transaction_holds_answer_the_committed_im
 
 /// Leaves a row PREPARE planted at (`p`, `sort`) for each of `planted`, as
 /// a cancelled transaction whose rollback stops leaves them. A first
-/// transaction, held after PREPARE, keeps its marker on (`p`, `holder`). A
-/// second one puts that key and then each of `planted`, which sort before it:
-/// PREPARE plants them first (key order), finds the held key, and cancels
-/// with TransactionConflict. Its rollback visits the members in request order
-/// and stops at the held key, so the planted rows stay until recovery, which
-/// these tests do not run. `while_held` runs after the cancel, with the first
-/// transaction still held; that one then commits `holder`.
+/// transaction, held after PREPARE, keeps its marker on (`p`, `holder`). For
+/// each of `planted`, which sort before it, another one puts that key and
+/// then the planted key: PREPARE plants it first (key order), finds the held
+/// key, and cancels with TransactionConflict. Its rollback write of the
+/// planted key fails (`fail_rollback_write`), so the planted row stays until
+/// recovery, which these tests do not run. `while_held` runs after the
+/// cancels, with the first transaction still held; that one then commits
+/// `holder`.
 pub(crate) async fn plant_rows<F, Fut>(
     engine: &CassandraEngine,
     table: &TableKeyInfo,
@@ -431,21 +432,27 @@ pub(crate) async fn plant_rows<F, Fut>(
     let none = ExpressionMaps::default();
     let held_item = item("p", holder, "holder");
     let held_ops = vec![put(table, &held_item, &none)];
-    let mut items = vec![item("p", holder, "cancelled")];
-    items.extend(planted.iter().map(|sort| item("p", sort, "cancelled")));
-    let cancelled_ops: Vec<_> = items.iter().map(|i| put(table, i, &none)).collect();
+    let holder_item = item("p", holder, "cancelled");
+    let pk = extenddb_storage::util::composite_pk_to_text(&key("p", holder), &table.key_schema)
+        .expect("the partition key text");
 
     let pause = pause_after_prepare(&table.account_id);
     let held = engine.transact_write_items(&held_ops, None);
     let cancelled = async {
         pause.reached().await;
-        match engine.transact_write_items(&cancelled_ops, None).await {
-            Err(StorageError::TransactionCanceled(reasons)) => {
-                assert_eq!(reasons[0].code, "TransactionConflict", "{reasons:?}");
-            }
-            other => panic!("the second transaction answered {other:?}"),
-        }
         for sort in planted {
+            let planted_item = item("p", sort, "cancelled");
+            let cancelled_ops = vec![
+                put(table, &holder_item, &none),
+                put(table, &planted_item, &none),
+            ];
+            extenddb_storage_cassandra::test_hooks::fail_rollback_write(&table.account_id, &pk);
+            match engine.transact_write_items(&cancelled_ops, None).await {
+                Err(StorageError::TransactionCanceled(reasons)) => {
+                    assert_eq!(reasons[0].code, "TransactionConflict", "{reasons:?}");
+                }
+                other => panic!("the transaction of (p, {sort}) answered {other:?}"),
+            }
             assert_eq!(
                 row_count(engine, table, "p", sort).await,
                 1,
