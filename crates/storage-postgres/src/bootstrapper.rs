@@ -700,10 +700,11 @@ mod tests {
     /// reads back to the same address.
     #[test]
     fn the_app_connection_url_brackets_an_ipv6_address_given_without_brackets() {
+        // The URL parser writes an address in its short form.
         for (host, shown) in [
             ("::1", "[::1]"),
             ("2001:db8::7", "[2001:db8::7]"),
-            ("0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]"),
+            ("0:0:0:0:0:0:0:1", "[::1]"),
         ] {
             let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
                 host: host.to_owned(),
@@ -716,6 +717,7 @@ mod tests {
                 data_db: "data".to_owned(),
             });
             let url = bootstrapper.app_connection_url("cat");
+            assert!(url.contains(&format!("@[{host}]:5433/")), "{url}");
             let parts = crate::config::parse_connection_string(&url).expect("must read back");
             assert_eq!(parts.host, shown, "{url}");
             assert_eq!(parts.port, 5433, "{url}");
