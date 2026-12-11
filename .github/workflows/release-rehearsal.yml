@@ -1,0 +1,251 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Rehearses a release on the release PR's head commit, before the merge
+# creates the tag.
+#
+# Release tags are protected against update and deletion, so a release
+# failure that needs a code change after the tag exists costs a version
+# number. Each push to the release PR's branch (release-please's branch,
+# which the release workflow pushes with the release App's token) starts
+# this workflow on the pushed commit. It runs the three publish workflows'
+# gates and builds with dry_run, so such a failure shows before the merge:
+# release-image for each backend image (both architectures, smoke tests,
+# the vulnerability scan, SBOMs), release-dev-image, and npm-publish (five
+# platform binaries, their smoke tests and the launcher suite). These are
+# the dispatched dry runs of packaging/README.md step 2. The `crates` job
+# runs release-crates.yml's plan and verify steps on the commit, as
+# `devtools/release-dry-run --crates` does. A dry run publishes, signs and
+# attests nothing, and the gates accept a commit input only with dry_run.
+#
+# A dry run of a called workflow takes a concurrency group named after the
+# calling workflow (github.workflow), so a rehearsal and a maintainer's
+# dispatched dry run of the same workflow do not replace each other's
+# pending run.
+#
+# release-pr.yml holds the check to make required on main. On the release
+# PR it waits for this workflow's run on the PR's head commit and passes
+# only if that run succeeded. This workflow never runs on pull_request or
+# merge_group, so a PR from a fork never starts it.
+#
+# A newer push to the branch cancels the run for the older head.
+# workflow_dispatch, from main only, rehearses a commit on main or the
+# release PR's head with the tag it will get; release-pr.yml does not read
+# dispatched runs.
+#
+# The called workflows' publish jobs ask for id-token, packages and
+# attestations write, and a caller must grant at least what a called job
+# asks for, even when that job is skipped. No job of a dry run requests a
+# token, and the environments those jobs name accept only main.
+
+name: release rehearsal
+
+on:
+  push:
+    branches: [release-please--branches--main--components--extenddb]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The tag the commit will get, vX.Y.Z; it must match Cargo.toml at the commit'
+        required: true
+      commit:
+        description: 'Full SHA of the commit to rehearse, on main or the head of the release PR'
+        required: true
+
+permissions:
+  contents: read
+
+# A push run is grouped by the branch, so a newer push cancels the run for
+# the older head. A dispatch is grouped by its commit too, so dispatches for
+# two commits do not cancel each other here. The called workflows' dry-run
+# groups name only this workflow, so two rehearsals still run each build one
+# at a time, and a third replaces the second's pending called run.
+concurrency:
+  group: release-rehearsal-${{ github.ref }}${{ inputs.commit && format('-{0}', inputs.commit) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  target:
+    # A push that deletes the branch has nothing to rehearse.
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      commit: ${{ steps.target.outputs.commit }}
+    steps:
+      - name: A dispatch runs from main
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]] \
+            || { echo "::error::dispatch release-rehearsal.yml from main; a run on ${GITHUB_REF} uses that ref's copy of the release workflows"; exit 1; }
+
+      # The run's own commit: the pushed release PR head, or main for a
+      # dispatch. A dispatched commit is not checked out here: it is checked
+      # below first, because the crates job builds it.
+      - name: Check out the run's commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0         # resolve-release-commit checks ancestry
+
+      - name: Name the tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          RAW_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == "push" ]]; then
+            # The release PR's version is the one release-please wrote to
+            # the manifest; the gates check it against Cargo.toml.
+            TAG="v$(jq -r '."."' .release-please-manifest.json)"
+          else
+            TAG="$RAW_TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # The rule the gates apply: a commit on main or the release PR's head,
+      # and a tag of the right shape. GitHub serves every PR's head by SHA, a
+      # fork's included, so without this a dispatch could build any commit
+      # in a run on main.
+      - name: Check the commit to rehearse
+        id: commit
+        uses: ./.github/actions/resolve-release-commit
+        with:
+          tag: ${{ steps.tag.outputs.tag }}
+          commit: ${{ inputs.commit || github.sha }}
+          dry-run: 'true'
+
+      - name: Record the tag and the commit
+        id: target
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          COMMIT: ${{ steps.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "### Rehearsing ${TAG} on ${COMMIT}" >> "$GITHUB_STEP_SUMMARY"
+
+  # One job per image rather than a matrix, so that each image has its own
+  # result and "Re-run failed jobs" reruns the image that failed.
+  image-postgres:
+    needs: target
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      attestations: write
+    uses: ./.github/workflows/release-image.yml
+    with:
+      tag: ${{ needs.target.outputs.tag }}
+      image: extenddb-postgres
+      dry_run: true
+      commit: ${{ needs.target.outputs.commit }}
+
+  image-mongodb:
+    needs: target
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      attestations: write
+    uses: ./.github/workflows/release-image.yml
+    with:
+      tag: ${{ needs.target.outputs.tag }}
+      image: extenddb-mongodb
+      dry_run: true
+      commit: ${{ needs.target.outputs.commit }}
+
+  image-cassandra:
+    needs: target
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      attestations: write
+    uses: ./.github/workflows/release-image.yml
+    with:
+      tag: ${{ needs.target.outputs.tag }}
+      image: extenddb-cassandra
+      dry_run: true
+      commit: ${{ needs.target.outputs.commit }}
+
+  dev-image:
+    needs: target
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      attestations: write
+    uses: ./.github/workflows/release-dev-image.yml
+    with:
+      tag: ${{ needs.target.outputs.tag }}
+      dry_run: true
+      commit: ${{ needs.target.outputs.commit }}
+
+  npm:
+    needs: target
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/npm-publish.yml
+    with:
+      tag: ${{ needs.target.outputs.tag }}
+      action: candidate
+      dry_run: true
+      commit: ${{ needs.target.outputs.commit }}
+
+  # release-crates.yml's plan and verify job, which hold no credential: the
+  # publish plan against crates.io, every package built from its tarball on
+  # the release's toolchain, and the crates.io package rules.
+  crates:
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # CodeQL's actions/cache-poisoning/poisonable-step query flags this
+      # checkout: a dispatched run executes in main's context, and so in its
+      # Actions cache scope, while it checks out a commit named at dispatch
+      # time. Two properties make that unexploitable, neither of which the
+      # query can see:
+      #
+      #   1. The target job's resolve-release-commit (devtools/release-commit,
+      #      `resolve`) has proved the commit is on origin/main or is the head
+      #      of the release PR's branch, which only the release App can push
+      #      (the branch ruleset of packaging/README.md, "The release PR",
+      #      one-time setup).
+      #   2. Nothing in this job reads or writes the Actions cache: no
+      #      actions/cache step, no rust-cache, no `cache:` input.
+      #
+      # Keep both true if this job grows.
+      - name: Check out the commit to rehearse
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.target.outputs.commit }}
+          # cargo runs third-party build scripts, so the token stays out of
+          # .git/config.
+          persist-credentials: false
+
+      - name: Read the release's toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          T=$(sed -n 's/^  RUST_TOOLCHAIN: "\([0-9.]*\)"$/\1/p' .github/workflows/release-crates.yml)
+          [[ "$T" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no RUST_TOOLCHAIN pin in release-crates.yml"; exit 1; }
+          echo "version=$T" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.version }}
+
+      - name: The publish plan
+        env:
+          TAG: ${{ needs.target.outputs.tag }}
+        run: python3 devtools/publish-crates --dry-run --version "${TAG#v}"
+
+      - name: Build every package from its tarball
+        run: cargo package --workspace --locked
+
+      - name: Check the packages against the crates.io rules
+        run: python3 devtools/check-crate-packages

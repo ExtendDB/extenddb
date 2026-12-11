@@ -139,15 +139,19 @@ async fn pooled_session() -> Arc<CassandraSession> {
 
 async fn create_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String]) {
     let datacenter = crate::helpers::test_config().datacenter;
+    let replicas = crate::helpers::test_replication_factor();
     for keyspace in keyspaces {
         session
             .query(format!(
                 "CREATE KEYSPACE {keyspace} WITH replication = \
-                 {{'class': 'NetworkTopologyStrategy', '{datacenter}': 1}}"
+                 {{'class': 'NetworkTopologyStrategy', '{datacenter}': {replicas}}}"
             ))
             .await
             .expect("create keyspace");
     }
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(session)
+        .await
+        .expect("wait for schema agreement");
 }
 
 /// Drops `keyspaces` now. Each migrated keyspace holds 13 to 26 tables, so

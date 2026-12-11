@@ -125,6 +125,17 @@ pub(super) struct Findings {
     /// breaks an item number rule. The engine reports that number once the
     /// statement parses.
     value_rule_number: bool,
+    /// The first refusal of a repeated first operand in the WHERE condition.
+    /// It is reported once every other check made while the statement is
+    /// parsed has passed, and ahead of the table lookup and of the engine's
+    /// checks (a DELETE keyed `pk = pk`, a missing index and a batch SELECT
+    /// give this refusal; a number overflow, a missing parameter and a
+    /// projection refusal keep their own; measured 2026-12-07).
+    pub(super) distinct_operand: Option<String>,
+    /// Set once a predicate holds an operand an ordering operator refuses
+    /// before any repeat is found: the service reports that refusal, so no
+    /// repeat is kept after it (see `Parser::refuse_repeated_first_operand`).
+    pub(super) ordering_fault_first: bool,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,
 }
@@ -358,6 +369,15 @@ impl Parser {
         }
         if reached >= Part::AfterWhere {
             refusal = refusal.or(found.after_where);
+        }
+        // A repeated first operand comes last of the checks made at parse
+        // time, in every statement that parses and has a WHERE condition. A
+        // refusal that stops the parse (a call with a wrong argument, as in
+        // `a = @a AND attribute_exists(1)`) comes first here; the service
+        // reports the repeat for those (measured 2026-12-08), which is not
+        // changed.
+        if result.is_ok() && condition {
+            refusal = refusal.or(found.distinct_operand);
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {

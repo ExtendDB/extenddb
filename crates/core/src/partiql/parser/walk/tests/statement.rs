@@ -106,7 +106,7 @@ fn the_refusals_found_while_reading_still_come_before_the_operator_count() {
 fn a_select_with_a_call_in_its_select_list_leaves_its_condition_to_the_engine() {
     for condition in ["pk = 1e126".to_owned(), "b = 1 + 1".to_owned(), many()] {
         let sql = format!("SELECT COUNT(*) FROM \"tbl\" WHERE {condition}");
-        let Ok(Statement::Select(select)) = parse_for_request(&sql, 0) else {
+        let Ok(Statement::Select(select)) = parse_for_request(&sql, &[]) else {
             panic!("{sql}");
         };
         assert_eq!(
@@ -190,7 +190,7 @@ fn a_request_outside_a_transaction_refuses_exists_ahead_of_its_other_refusals() 
     ] {
         let sql = statement.replace("<t>", &t);
         assert_eq!(
-            parse_for_execute_statement(&sql, given)
+            parse_for_execute_statement(&sql, &bound(given))
                 .unwrap_err()
                 .message,
             EXISTS_OUTSIDE_TRANSACTION,
@@ -198,7 +198,7 @@ fn a_request_outside_a_transaction_refuses_exists_ahead_of_its_other_refusals() 
         );
         // ExecuteTransaction keeps the order of the statement's checks.
         assert_ne!(
-            parse_for_request(&sql, given)
+            parse_for_request(&sql, &bound(given))
                 .map(drop)
                 .map_err(|e| e.message),
             Err(EXISTS_OUTSIDE_TRANSACTION.to_owned()),
@@ -222,7 +222,7 @@ fn a_request_outside_a_transaction_refuses_exists_ahead_of_its_other_refusals() 
     ] {
         let sql = statement.replace("<t>", &t);
         assert_eq!(
-            parse_for_execute_statement(&sql, 0).unwrap_err().message,
+            parse_for_execute_statement(&sql, &[]).unwrap_err().message,
             format!("{WF}Unexpected term"),
             "{sql}"
         );
