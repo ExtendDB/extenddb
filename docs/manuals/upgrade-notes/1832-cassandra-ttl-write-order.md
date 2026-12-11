@@ -12,14 +12,18 @@ writes, or one of these writes sent right after a transaction, could answer
 differed. Each of these writes now makes one more `LOCAL_QUORUM` read, of the
 claim's write time, before its batch.
 
-During a rolling upgrade, a PutItem or UpdateItem served by a host still on
-the earlier version, whose clock runs behind the Cassandra coordinator's,
-can land below the tombstones of a DeleteItem that an upgraded host served
-just before it: the write answers 200 and a read finds no item, while the
-write's GSI row and TTL queue entry stay, so a Query of a GSI returns an item
-that GetItem does not find. Upgrade the
-hosts of a deployment together, or keep their clocks in step with the
-coordinators' while both versions serve.
+During a rolling upgrade, a host still on the earlier version stamps a
+PutItem or UpdateItem with its own clock, and an upgraded host stamps one
+with its claim's ballot. When the earlier host's clock runs ahead of the
+Cassandra coordinator's, a PutItem or UpdateItem that an upgraded host serves
+right after the earlier host's write lands below it. When the earlier host's
+clock runs behind, a PutItem or UpdateItem that the earlier host serves right
+after an upgraded host's PutItem, UpdateItem or DeleteItem lands below it. In
+both cases the later write answers 200 and a read returns the earlier item,
+or no item after a DeleteItem. After a DeleteItem the lost write's GSI row and
+TTL queue entry stay, so a Query of a GSI returns an item that GetItem does
+not find (#1965). Upgrade the hosts of a deployment together, or keep their
+clocks in step with the coordinators' while both versions serve.
 
 **Who is affected.** Deployments that write to TTL-enabled Cassandra tables
 with PutItem, UpdateItem or DeleteItem and with TransactWriteItems or
