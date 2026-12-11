@@ -157,8 +157,20 @@ mod tests {
 
     #[test]
     fn an_empty_flag_is_used_as_given() {
-        let (password, _) = resolve(value(""), value("from-env"));
+        let (password, warnings) = resolve(value(""), value("from-env"));
         assert_eq!(password.unwrap(), "");
+        assert_eq!(warnings, format!("{PASSWORD_FLAG_WARNING}\n"));
+    }
+
+    /// Only the empty string counts as unset: a value of whitespace is a
+    /// password the server accepts, so it is sent.
+    #[test]
+    fn a_variable_of_only_whitespace_is_used() {
+        for blank in [" ", "\n", " \t "] {
+            let (password, warnings) = resolve(None, value(blank));
+            assert_eq!(password.unwrap(), blank);
+            assert_eq!(warnings, "");
+        }
     }
 
     #[test]
