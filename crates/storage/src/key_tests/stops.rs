@@ -310,7 +310,10 @@ async fn a_reset_that_stops_at_a_read_back_names_the_ids_it_deleted() {
         "{message}"
     );
     assert!(message.contains(marker), "{message}");
-    assert!(message.contains("some of these rows may still exist"), "{message}");
+    assert!(
+        message.contains("some of these rows may still exist"),
+        "{message}"
+    );
     assert!(
         message.contains("AKIAKEY000000000001, AKIAKEY000000000002"),
         "{message}"
@@ -384,7 +387,11 @@ async fn a_reset_that_stops_after_its_deletes_names_the_ids_it_deleted() {
     ];
     let cases = [
         (Stop::RingChanged, "the key ring changed while", None),
-        (Stop::RingWriteFails, "storage error: the write failed", None),
+        (
+            Stop::RingWriteFails,
+            "storage error: the write failed",
+            None,
+        ),
         (
             Stop::ConnectionWriteFails,
             "storage error: the write failed",
@@ -428,7 +435,10 @@ async fn a_reset_that_stops_after_its_deletes_names_the_ids_it_deleted() {
         for id in rows.map(|(id, _)| id) {
             assert!(message.contains(id), "case {index}: {id}: {message}");
         }
-        assert!(!message.contains("may still exist"), "case {index}: {message}");
+        assert!(
+            !message.contains("may still exist"),
+            "case {index}: {message}"
+        );
         assert!(store.rows.lock().unwrap().is_empty(), "case {index}");
     }
 }

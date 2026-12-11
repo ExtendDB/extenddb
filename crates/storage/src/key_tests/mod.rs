@@ -316,7 +316,13 @@ impl SettingsStore for FakeCatalog {
     }
 
     fn set_setting(&self, key: &str, value: &str) -> BoxFuture<'_, OpResult<()>> {
-        if self.failing_setting_writes.lock().unwrap().iter().any(|k| k == key) {
+        if self
+            .failing_setting_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == key)
+        {
             return Box::pin(async { Err(OpError::Internal("the write failed".to_owned())) });
         }
         self.set(key, value);
@@ -329,7 +335,13 @@ impl SettingsStore for FakeCatalog {
         expected: &str,
         value: &str,
     ) -> BoxFuture<'_, OpResult<bool>> {
-        if self.failing_setting_writes.lock().unwrap().iter().any(|k| k == key) {
+        if self
+            .failing_setting_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == key)
+        {
             return Box::pin(async { Err(OpError::Internal("the write failed".to_owned())) });
         }
         if let Some(Some(other)) = self.written_before_replace.lock().unwrap().pop_front() {

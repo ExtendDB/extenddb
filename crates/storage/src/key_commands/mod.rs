@@ -243,7 +243,11 @@ pub fn catalog_key_is_retiring(
 /// a stop at or before a read-back of the secret tables: a store's `Ok` from
 /// a delete does not prove the row is gone, so the text says that some of
 /// the rows may still exist.
-fn with_deleted_ids(error: KeyCommandError, ids: &[String], rows_may_remain: bool) -> KeyCommandError {
+fn with_deleted_ids(
+    error: KeyCommandError,
+    ids: &[String],
+    rows_may_remain: bool,
+) -> KeyCommandError {
     if ids.is_empty() {
         return error;
     }

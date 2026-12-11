@@ -268,7 +268,9 @@ fn a_slot_count_that_overflows_is_refused_not_wrapped() {
 #[test]
 fn a_slot_count_the_allocator_cannot_serve_is_refused_not_aborted() {
     let slots = (usize::MAX >> 1) / SLOT_BYTES;
-    let error = Store::unlocked(slots).err().expect("unlocked store refused");
+    let error = Store::unlocked(slots)
+        .err()
+        .expect("unlocked store refused");
     assert_eq!(error.call, "alloc");
     let text = error.to_string();
     assert!(text.contains("[auth.cache] max_entries"), "{text}");
