@@ -270,8 +270,8 @@ pub fn sync_indexes(
 
 /// [`sync_indexes`] with `stamp`, when set, as the write timestamp of each
 /// index statement (`USING TIMESTAMP`). The other statements of the batch,
-/// such as queue rows and stream records, then keep Cassandra's timestamp. A
-/// batch with a timestamp of its own must pass `None`.
+/// such as queue rows and stream records, keep the batch's timestamp, or
+/// Cassandra's when the batch has none (a statement's own timestamp wins).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_indexes_at(
     batch: &mut BatchQueryBuilder,

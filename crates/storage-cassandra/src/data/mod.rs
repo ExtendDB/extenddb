@@ -15,6 +15,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::SortKeyValue;
 use index::sk_to_value;
 
+mod claim_time;
 mod condition;
 mod data_engine;
 pub mod ddl;

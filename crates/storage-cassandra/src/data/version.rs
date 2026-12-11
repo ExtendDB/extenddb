@@ -36,17 +36,22 @@
 //! ahead forward for the rest of the row's history, so the ExtendDB hosts'
 //! clocks must agree. A write that finds a version more than
 //! [`AHEAD_WARNING_MICROS`] ahead of its own clock logs a warning, at most
-//! once a minute. Only index rows carry the version as their write timestamp:
-//! the queue rows and stream records written beside them keep Cassandra's,
-//! so the GSI worker's delete of an applied queue entry, which carries
-//! Cassandra's timestamp, always lands above the entry.
+//! once a minute. Only index rows carry the version as their write timestamp.
+//! On an unclaimed write the queue rows and stream records written beside them
+//! keep Cassandra's timestamp, so the GSI worker's delete of an applied queue
+//! entry, which carries Cassandra's timestamp, lands above the entry. On a
+//! claimed write on a TTL table they carry the claim's Paxos ballot
+//! (`data::claim_time`), which Cassandra also takes from a coordinator's
+//! clock.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use extenddb_storage::error::StorageError;
 
 /// How far ahead of the writer's clock a stored version may be before the
-/// write logs a warning: one second, in microseconds.
+/// write logs a warning: one second, in microseconds. A claimed delete also
+/// caps its wait for the coordinator's clock at this bound
+/// (`ClaimedRowTimes::wait_for_coordinator` in `delete_item.rs`).
 pub const AHEAD_WARNING_MICROS: i64 = 1_000_000;
 
 /// Microseconds since the Unix epoch, the domain of Cassandra write timestamps.
@@ -86,16 +91,22 @@ fn version_exhausted() -> StorageError {
     StorageError::Internal("the item's version has reached the largest bigint".to_owned())
 }
 
+/// Whether a warning last logged at the time `last` holds may be logged again
+/// at `now`, in microseconds: at most once a minute, by one of the callers
+/// that race. A `last` that starts at `i64::MIN` lets the first call log.
+pub(crate) fn once_a_minute(last: &AtomicI64, now: i64) -> bool {
+    let seen = last.load(Ordering::Relaxed);
+    now.saturating_sub(seen) >= 60_000_000
+        && last
+            .compare_exchange(seen, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
 /// Log that a row's version is ahead of this host's clock, at most once a
 /// minute.
 fn warn_version_ahead(next: i64, now: i64) {
     static LAST_WARNED: AtomicI64 = AtomicI64::new(i64::MIN);
-    let last = LAST_WARNED.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 60_000_000
-        || LAST_WARNED
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    if !once_a_minute(&LAST_WARNED, now) {
         return;
     }
     tracing::warn!(

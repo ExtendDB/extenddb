@@ -204,18 +204,26 @@ impl CassandraEngine {
                 serde_json::to_value(&item).map_err(|e| StorageError::Internal(e.to_string()))?;
             let item_json_str = item_json.to_string();
 
-            let ttl_claim = if ttl_config.is_some() {
+            let (ttl_claim, claimed) = if ttl_config.is_some() {
                 let claim_result =
                     if crate::test_hooks::update_item_claim_lost(&key_info.account_id) {
                         Err(StorageError::TransactionConflict(
                             "Item is being modified by a concurrent operation".to_owned(),
                         ))
                     } else {
-                        self.acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
+                        match self
+                            .acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
                             .await
+                        {
+                            Ok(claim) => self
+                                .claimed_times(key_info, key, claim)
+                                .await
+                                .map(|t| (claim, t)),
+                            Err(error) => Err(error),
+                        }
                     };
                 match claim_result {
-                    Ok(claim) => claim,
+                    Ok(claimed) => claimed,
                     // Losing the claim is the same class of event as losing the
                     // OCC race: the image moved, so re-read and rebuild rather
                     // than failing the caller's write.
@@ -228,12 +236,8 @@ impl CassandraEngine {
                     Err(error) => return Err(error),
                 }
             } else {
-                None
+                (None, None)
             };
-            let mutation_timestamp = ttl_claim.map(|_| {
-                chrono::Utc::now().timestamp_micros()
-                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
-            });
 
             // --- WRITE (with OCC or TTL-claim guard) ---
             let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
@@ -257,15 +261,14 @@ impl CassandraEngine {
                     ttl_config.as_ref().map(|config| config.attribute.as_str()),
                     ttl_config.as_ref().map(|config| config.generation),
                     ttl_claim,
-                    mutation_timestamp,
+                    claimed,
                 )
                 .await
             };
             // The batch leaves the claim in place (`occ_write`), so the request
             // releases it through Paxos before it answers, whether the write
             // landed or not.
-            let held = self.hold_ttl_claim(key_info, key, ttl_claim);
-            held.release().await;
+            self.release_taken_ttl_claim(key_info, key, ttl_claim).await;
             let applied = write_result?;
 
             if applied {
@@ -365,7 +368,7 @@ impl CassandraEngine {
         ttl_attribute: Option<&str>,
         ttl_generation: Option<uuid::Uuid>,
         ttl_claim: Option<uuid::Uuid>,
-        mutation_timestamp: Option<i64>,
+        claimed: Option<super::claim_time::ClaimedTimes>,
     ) -> Result<bool, StorageError> {
         let (stream_stmt, stream_unstored) = stream
             .and_then(|cap| {
@@ -384,10 +387,10 @@ impl CassandraEngine {
 
         // The version this write stores, and the write timestamp of the index
         // rows it produces (see `data::version`). On the claimed path the clock
-        // reading is the mutation timestamp pinned right after the claim.
+        // reading is the one taken right after the claim.
         let next_version = super::version::next_row_version_at(
             version,
-            mutation_timestamp.unwrap_or_else(super::version::now_micros),
+            claimed.map_or_else(super::version::now_micros, |times| times.clock),
         )?;
 
         // Build the LWT statement used when no TTL claim owns the existing row.
@@ -462,23 +465,20 @@ impl CassandraEngine {
 
         // Cassandra cannot mix an LWT with non-LWT statements in one batch. For a
         // claimed row, the exact claim is the fence and the base write joins this
-        // LOGGED BATCH at the pinned mutation timestamp, so a request that
-        // resumes after its claim expired lands below any owner that committed
-        // in the meantime. The batch leaves the claim columns alone: Cassandra
-        // stamps a Paxos write at millisecond precision, so a null this batch
-        // wrote at the microsecond application clock could sit above the next
-        // writer's claim and hide it, and two writers then hold the row (#1541).
-        // The caller releases the claim through Paxos once the batch is in.
-        // For an unclaimed row, the LWT above commits first and this batch
-        // durably records all secondary effects and reconciliation work. Its
-        // index statements carry the version that LWT stored, so index rows
-        // resolve in base-row commit order, and its queue rows and stream
-        // record keep Cassandra's timestamp (`data::version`).
+        // LOGGED BATCH at the claim's Paxos ballot (`data::claim_time`): above
+        // every write before the claim, below every Paxos write after it, and
+        // below any owner that committed while a stalled request's claim
+        // expired. The batch leaves the claim columns alone (#1541); the caller
+        // releases the claim through Paxos. For an unclaimed row, the LWT above
+        // commits first and this batch records the secondary effects, its queue
+        // rows and stream record at Cassandra's timestamp. On both paths the
+        // index statements carry the stored version (`data::version`).
         let mut batch = batch();
-        if let Some(timestamp) = mutation_timestamp {
-            batch = batch.with_timestamp(timestamp);
+        if let Some(times) = claimed {
+            batch = batch.with_timestamp(times.batch);
+            crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
         }
-        let index_stamp = mutation_timestamp.is_none().then_some(next_version);
+        let index_stamp = Some(next_version);
 
         if ttl_claim.is_some() {
             let (update_cql, update_qv) = if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
