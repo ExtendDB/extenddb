@@ -64,7 +64,11 @@ async fn burst_holding(
                 .await
                 .expect("the check waited on another send");
                 if !hold.is_zero() {
-                    answered.wait().await;
+                    // A send that never answers fails its round here, at a
+                    // deadline, in place of holding the others.
+                    tokio::time::timeout(Duration::from_secs(20), answered.wait())
+                        .await
+                        .expect("every send of the round answered");
                     tokio::time::sleep(hold).await;
                 }
                 tx.rollback().await.expect("rollback");
