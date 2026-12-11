@@ -504,6 +504,11 @@ impl PostgresBootstrapper {
 
             let parts = crate::config::parse_connection_string(conn_str)
                 .map_err(|e| StorageError::Internal(format!("Invalid connection string: {e}")))?;
+            // `init` and `destroy` build their connections from the parts, and
+            // `init` writes the string back: a query option the parts cannot
+            // carry (`sslmode`, `sslrootcert`, ...) would be dropped unseen.
+            crate::config::refuse_uncarried_options(conn_str)
+                .map_err(|e| StorageError::Internal(format!("Invalid connection string: {e}")))?;
 
             // Check for conflicts between CLI args and config values
             check_conflict(pg_host.as_ref(), &parts.host, "--pg-host")?;

@@ -147,6 +147,11 @@ pub fn parse_connection_string(conn: &str) -> anyhow::Result<ConnParts> {
         }
     }
 
+    // An empty value from the query is as missing as an empty authority part.
+    let host = host.filter(|h| !h.is_empty());
+    let user = user.filter(|u| !u.is_empty());
+    let database = database.filter(|d| !d.is_empty());
+
     Ok(ConnParts {
         user: user.ok_or_else(|| anyhow::anyhow!("Connection string missing user"))?,
         password: password.unwrap_or_default(),
@@ -154,6 +159,81 @@ pub fn parse_connection_string(conn: &str) -> anyhow::Result<ConnParts> {
         port: port.ok_or_else(|| anyhow::anyhow!("Connection string missing :port"))?,
         database: database.ok_or_else(|| anyhow::anyhow!("Connection string missing /database"))?,
     })
+}
+
+/// The query options sqlx reads that [`ConnParts`] cannot carry. Naming one
+/// is safe: it is a fixed word, never text of the connection string.
+const UNCARRIED_OPTIONS: [&str; 13] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "hostaddr",
+    "application_name",
+    "options",
+];
+
+/// Refuse a connection string whose query holds an option that
+/// [`ConnParts`] does not carry, for a command that opens its own connections
+/// from the parts or writes a connection string back (`init`, `destroy`).
+///
+/// Such a command would drop the option without a word: `sslmode=verify-full`
+/// would not apply to its connections, and `init` would write the string back
+/// without it, so `serve` would then connect without TLS verification. Only
+/// `host`, `port`, `dbname`, `user` and `password` are carried.
+///
+/// The message names the options from [`UNCARRIED_OPTIONS`] (and
+/// `options[...]`) and only counts any other key, since a password with a raw
+/// `&` in the query puts the end of the password in a key. It never quotes a
+/// value.
+///
+/// # Errors
+///
+/// Returns an error if the query holds a key other than the five carried ones.
+pub fn refuse_uncarried_options(conn: &str) -> anyhow::Result<()> {
+    let Ok(url) = url::Url::parse(conn) else {
+        return Ok(());
+    };
+    let mut named: Vec<&str> = Vec::new();
+    let mut other = 0usize;
+    for (key, _) in url.query_pairs() {
+        let key = &*key;
+        if matches!(key, "host" | "port" | "dbname" | "user" | "password") {
+            continue;
+        }
+        let known = if key.starts_with("options[") {
+            Some("options[...]")
+        } else {
+            UNCARRIED_OPTIONS.iter().copied().find(|k| *k == key)
+        };
+        match known {
+            Some(name) if !named.contains(&name) => named.push(name),
+            Some(_) => {}
+            None => other += 1,
+        }
+    }
+    if named.is_empty() && other == 0 {
+        return Ok(());
+    }
+    let mut what = named.join(", ");
+    if other > 0 {
+        if !what.is_empty() {
+            what.push_str(" and ");
+        }
+        what.push_str(&other.to_string());
+        what.push_str(" other option(s)");
+    }
+    anyhow::bail!(
+        "The connection string has query options this command cannot carry into the \
+         connections it opens or the configuration it writes: {what}. Remove them, run \
+         the command, then add them back."
+    )
 }
 
 // ── StorageConfig trait implementation ────────────────────────────────
@@ -461,6 +541,46 @@ mod tests {
                 theirs.get_database(),
                 "{conn}"
             );
+        }
+    }
+
+    /// `init` and `destroy` open their own connections from the parts, and
+    /// `init` writes the string back, so a query option the parts cannot
+    /// carry is refused, by name and never with a value.
+    #[test]
+    fn refuses_a_query_option_the_parts_cannot_carry() {
+        let err = super::refuse_uncarried_options(
+            "postgresql://u:Zq7pw@h:5432/d?sslmode=require&application_name=ZqVal&Zq7tail",
+        )
+        .expect_err("sslmode must be refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("sslmode, application_name and 1 other option(s)"), "{text}");
+        assert!(!text.contains("Zq"), "{text}");
+        let err = super::refuse_uncarried_options("postgresql://u@h:5432/d?options[x]=ZqVal")
+            .expect_err("options[...] must be refused");
+        assert!(format!("{err:#}").contains("options[...]"));
+    }
+
+    /// The five carried keys, with any values, are not refused.
+    #[test]
+    fn allows_the_carried_query_keys() {
+        super::refuse_uncarried_options(
+            "postgresql://u@h:5432/d?host=h2&port=5432&dbname=e&user=v&password=Zq7pw",
+        )
+        .expect("carried keys pass");
+        super::refuse_uncarried_options("postgresql://u:pw@h:5432/d").expect("no query passes");
+    }
+
+    /// An empty `host`, `dbname` or `user` in the query is missing, as an empty
+    /// part of the authority is.
+    #[test]
+    fn an_empty_query_value_counts_as_missing() {
+        for conn in [
+            "postgresql://u@h:5432/d?host=",
+            "postgresql://u@h:5432/d?dbname=",
+            "postgresql://u@h:5432/d?user=",
+        ] {
+            assert!(parse_connection_string(conn).is_err(), "{conn}");
         }
     }
 }
