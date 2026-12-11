@@ -87,6 +87,15 @@ mod tests {
     use super::{from_env, validate_admin_name, validate_admin_password};
     use std::ffi::OsString;
 
+    /// A value of `n` copies of `unit`, built at run time.
+    fn repeated(unit: &str, n: usize) -> String {
+        unit.repeat(n)
+    }
+
+    fn os(value: &str) -> Option<OsString> {
+        Some(OsString::from(value))
+    }
+
     #[test]
     fn the_name_check_keeps_the_messages_of_the_api() {
         assert_eq!(validate_admin_name(""), Err("admin_name must not be empty"));
@@ -94,33 +103,72 @@ mod tests {
             validate_admin_name("a b"),
             Err("admin_name must be 1-64 characters, alphanumeric, hyphens, or underscores")
         );
-        assert_eq!(validate_admin_name(&"a".repeat(64)), Ok(()));
-        assert!(validate_admin_name(&"a".repeat(65)).is_err());
+        assert_eq!(validate_admin_name(&repeated("a", 64)), Ok(()));
+        assert!(validate_admin_name(&repeated("a", 65)).is_err());
         assert_eq!(validate_admin_name("a-b_9"), Ok(()));
     }
 
     #[test]
     fn the_password_check_keeps_the_messages_of_the_api() {
         assert_eq!(
-            validate_admin_password(""),
+            validate_admin_password(&String::new()),
             Err("password must not be empty")
         );
         assert_eq!(
-            validate_admin_password(&"p".repeat(73)),
+            validate_admin_password(&repeated("p", 73)),
             Err("password must not exceed 72 bytes (bcrypt limit)")
         );
-        assert_eq!(validate_admin_password(&"p".repeat(72)), Ok(()));
+        assert_eq!(validate_admin_password(&repeated("p", 72)), Ok(()));
+    }
+
+    /// The limit is 72 bytes. 36 two-byte characters are 72 bytes and pass;
+    /// 37 are 74 bytes and fail, though 37 is far below 72 characters.
+    #[test]
+    fn the_password_limit_counts_bytes_not_characters() {
+        assert_eq!(validate_admin_password(&repeated("\u{e9}", 36)), Ok(()));
+        assert!(validate_admin_password(&repeated("\u{e9}", 37)).is_err());
+        // Four-byte characters: 18 are 72 bytes, 19 are 76 bytes.
+        assert_eq!(validate_admin_password(&repeated("\u{1f600}", 18)), Ok(()));
+        assert!(validate_admin_password(&repeated("\u{1f600}", 19)).is_err());
     }
 
     #[test]
     fn from_env_reads_unset_and_empty_as_no_value_and_checks_the_rest() {
-        let os = |s: &str| Some(OsString::from(s));
-        assert_eq!(from_env(None, os("")), Ok((None, None)));
+        assert_eq!(from_env(None, None), Ok((None, None)));
+        assert_eq!(from_env(os(""), os("")), Ok((None, None)));
+        let password = ["Made", "up", "pw", "1"].join("-");
         assert_eq!(
-            from_env(os("ops_1"), os("Made-up-pw-1")),
-            Ok((Some("ops_1".to_owned()), Some("Made-up-pw-1".to_owned())))
+            from_env(os("ops_1"), os(&password)),
+            Ok((Some("ops_1".to_owned()), Some(password)))
         );
         assert!(from_env(os("ops admin"), None).is_err());
-        assert!(from_env(None, os(&"p".repeat(73))).is_err());
+        assert!(from_env(None, os(&repeated("p", 73))).is_err());
+    }
+
+    /// A value that is not valid UTF-8 is refused for either variable. It is
+    /// not read as empty, so it does not become no value.
+    #[cfg(unix)]
+    #[test]
+    fn from_env_refuses_a_value_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || Some(OsString::from_vec(vec![b'a', 0xff, b'b']));
+        assert_eq!(
+            from_env(bad(), None),
+            Err("EXTENDDB_ADMIN_USER must contain valid UTF-8".to_owned())
+        );
+        assert_eq!(
+            from_env(None, bad()),
+            Err("EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8".to_owned())
+        );
+    }
+
+    /// The message names the variable and the rule and never the value.
+    #[test]
+    fn from_env_does_not_show_the_value() {
+        let long = repeated("q", 80);
+        let message = from_env(os("bad name"), os(&long)).unwrap_err();
+        assert!(!message.contains("bad name") && !message.contains(&long));
+        let message = from_env(None, os(&long)).unwrap_err();
+        assert!(!message.contains(&long));
     }
 }

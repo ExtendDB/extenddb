@@ -217,7 +217,7 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
     // runs after the config file check, so an existing config still answers
     // as before, and before any TLS, database or config file work, so a
     // refused value leaves nothing behind.
-    admin_from_env(
+    let (admin_user, admin_password) = admin_from_env(
         std::env::var_os("EXTENDDB_ADMIN_USER"),
         std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
     )?;
@@ -289,9 +289,15 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
 
     let migrations = extenddb_storage::migrations::installed()
         .ok_or_else(|| anyhow::anyhow!("no storage backend is installed"))?;
-    let admin_result = init_on_runner(bootstrapper.as_ref(), migrations, release, &mut |line| {
-        println!("{line}");
-    })
+    let admin_result = init_on_runner(
+        bootstrapper.as_ref(),
+        migrations,
+        release,
+        (admin_user.as_deref(), admin_password.as_deref()),
+        &mut |line| {
+            println!("{line}");
+        },
+    )
     .await?;
 
     if admin_result.already_existed {
@@ -356,13 +362,16 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
 /// while this one waited). Holding the lock through the rows keeps a server
 /// from starting on a catalog that has no encryption key yet. The target
 /// carries what the bootstrapper resolved from the command line, so the
-/// backend reads no flag itself. `say` prints this function's own lines:
+/// backend reads no flag itself. `admin` is the name and password `run`
+/// checked from `EXTENDDB_ADMIN_USER` and `EXTENDDB_ADMIN_PASSWORD`; no
+/// value means the backend generates it. `say` prints this function's own lines:
 /// the one before the migrations, their notes, and the one that says a
 /// stopped `init` is being finished, before its rows.
 pub(crate) async fn init_on_runner(
     bootstrapper: &dyn extenddb_storage::bootstrapper::Bootstrapper,
     migrations: &dyn extenddb_storage::migrations::CatalogMigrations,
     release: &str,
+    admin: (Option<&str>, Option<&str>),
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<extenddb_storage::bootstrapper::AdminBootstrapResult> {
     use extenddb_storage::bootstrapper::{finishes_a_stopped_init, write_bootstrap_rows};
@@ -396,11 +405,7 @@ pub(crate) async fn init_on_runner(
             crate::util::print_applied(&report, "    ", "Applied", "migration");
         }
         bootstrapper.hold(&lock);
-        let (env_user, env_pass) = admin_from_env(
-            std::env::var_os("EXTENDDB_ADMIN_USER"),
-            std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
-        )?;
-        let admin = write_bootstrap_rows(bootstrapper, env_user.as_deref(), env_pass.as_deref())
+        let admin = write_bootstrap_rows(bootstrapper, admin.0, admin.1)
             .await
             .map_err(crate::cmd_migrate::op_err)?;
         bootstrapper

@@ -44,9 +44,9 @@ PASSWORD_RULE = "password must not exceed 72 bytes (bcrypt limit)"
 BAD_VALUES = [
     ("name-with-space", "ops admin", GOOD_PASSWORD, f"EXTENDDB_ADMIN_USER is not valid: {NAME_RULE}"),
     ("name-65-chars", "a" * 65, GOOD_PASSWORD, f"EXTENDDB_ADMIN_USER is not valid: {NAME_RULE}"),
-    ("password-73-bytes", "ops", "p" * 73, f"EXTENDDB_ADMIN_PASSWORD is not valid: {PASSWORD_RULE}"),
+    ("password-73-bytes", "svc_admin_x1", "p" * 73, f"EXTENDDB_ADMIN_PASSWORD is not valid: {PASSWORD_RULE}"),
     ("name-not-utf8", "ops\udcff", GOOD_PASSWORD, "EXTENDDB_ADMIN_USER must contain valid UTF-8"),
-    ("password-not-utf8", "ops", "pw\udcff", "EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8"),
+    ("password-not-utf8", "svc_admin_x1", "pw\udcff", "EXTENDDB_ADMIN_PASSWORD must contain valid UTF-8"),
 ]
 
 
@@ -60,17 +60,34 @@ def _run(args, home, cwd, user=None, password=None, timeout=60):
         env["EXTENDDB_ADMIN_USER"] = user
     if password is not None:
         env["EXTENDDB_ADMIN_PASSWORD"] = password
-    return subprocess.run(
+    res = subprocess.run(
         [EXTENDDB_BINARY, *args],
         cwd=cwd,
         env=env,
         capture_output=True,
-        text=True,
-        errors="replace",
         stdin=subprocess.DEVNULL,
         timeout=timeout,
         check=False,
     )
+    # `out` and `err` are the output as text, for the message checks. The raw
+    # bytes stay in `stdout` and `stderr` for the checks that a refused value
+    # was not printed.
+    res.out = _text(res.stdout)
+    res.err = _text(res.stderr)
+    return res
+
+
+def _text(data):
+    """Output as text for message checks. Decoding with `replace` can hide a
+    printed non-UTF-8 value, so the value checks use the raw bytes."""
+    return data.decode("utf-8", errors="replace")
+
+
+def _assert_not_printed(res, *values):
+    """None of the values, as the bytes the child received, is in the output."""
+    output = res.stdout + res.stderr
+    for value in values:
+        assert os.fsencode(value) not in output, "a refused value was printed"
 
 
 def _files(*roots):
@@ -104,7 +121,7 @@ class TestInitAdminVariablesSqlite:
             user,
             password,
         )
-        if "this binary is built with" in res.stderr:
+        if "this binary is built with" in res.err:
             pytest.skip("extenddb binary was not built with the SQLite backend")
         return res
 
@@ -115,10 +132,9 @@ class TestInitAdminVariablesSqlite:
     )
     def test_a_bad_value_is_refused_and_leaves_nothing(self, dirs, user, password, message):
         res = self._init(dirs, user=user, password=password)
-        assert res.returncode == 1, (res.stdout, res.stderr)
-        assert f"Error: {message}" in res.stderr, res.stderr
-        for secret in (password,):
-            assert secret not in res.stdout + res.stderr
+        assert res.returncode == 1, (res.out, res.err)
+        assert f"Error: {message}" in res.err, res.err
+        _assert_not_printed(res, user, password)
         # No config, database, lock file or TLS material in the working
         # directory or in the fresh HOME (~/.extenddb/tls).
         assert _files(*dirs) == []
@@ -127,16 +143,17 @@ class TestInitAdminVariablesSqlite:
         """The same run with valid values writes files, so the check above
         is not an empty listing by accident."""
         res = self._init(dirs, user="ops_1", password=GOOD_PASSWORD)
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "Admin user 'ops_1' created" in res.stdout
+        assert res.returncode == 0, (res.out, res.err)
+        assert "Admin user 'ops_1' created" in res.out
         files = _files(*dirs)
         assert "extenddb.toml" in files
         assert os.path.join(".extenddb", "tls", "cert.pem") in files
 
-    def test_unset_and_empty_values_generate_the_admin(self, dirs):
-        res = self._init(dirs, user="", password="")
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "Username: admin" in res.stdout
+    @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+    def test_unset_and_empty_values_generate_the_admin(self, dirs, value):
+        res = self._init(dirs, user=value, password=value)
+        assert res.returncode == 0, (res.out, res.err)
+        assert "Username: admin" in res.out
 
     def test_an_existing_config_is_answered_before_the_values_are_checked(self, dirs):
         """Without --overwrite an existing config gives exit 255, as before
@@ -144,8 +161,8 @@ class TestInitAdminVariablesSqlite:
         _, work = dirs
         (work / "extenddb.toml").write_text("# kept\n")
         res = self._init(dirs, user="ops admin", password=GOOD_PASSWORD)
-        assert res.returncode == 255, (res.stdout, res.stderr)
-        assert "already exists" in res.stderr
+        assert res.returncode == 255, (res.out, res.err)
+        assert "already exists" in res.err
         assert (work / "extenddb.toml").read_text() == "# kept\n"
 
     def test_overwrite_with_a_bad_value_keeps_the_config(self, dirs):
@@ -154,7 +171,7 @@ class TestInitAdminVariablesSqlite:
         home, work = dirs
         (work / "extenddb.toml").write_text("# kept\n")
         res = self._init(dirs, "--overwrite", user="ops admin", password=GOOD_PASSWORD)
-        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert res.returncode == 1, (res.out, res.err)
         assert (work / "extenddb.toml").read_text() == "# kept\n"
         assert _files(home) == []
         assert sorted(os.listdir(work)) == ["extenddb.toml"]
@@ -175,9 +192,9 @@ class TestMemoryServerAdminVariablesSqlite:
             "ops_1",
             GOOD_PASSWORD,
         )
-        if "this binary is built with" in res.stderr:
+        if "this binary is built with" in res.err:
             pytest.skip("extenddb binary was not built with the SQLite backend")
-        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert res.returncode == 0, (res.out, res.err)
         text = config.read_text()
         assert 'path = "' in text
         import re
@@ -196,9 +213,9 @@ class TestMemoryServerAdminVariablesSqlite:
     def test_a_bad_value_stops_the_server(self, memory_config, user, password, message):
         home, work, config, _ = memory_config
         res = _run(["serve", "--foreground", "--config", config], home, work, user, password, 30)
-        assert res.returncode != 0, (res.stdout, res.stderr)
-        assert message in res.stdout + res.stderr, (res.stdout, res.stderr)
-        assert password not in res.stdout + res.stderr
+        assert res.returncode != 0, (res.out, res.err)
+        assert message in res.out + res.err, (res.out, res.err)
+        _assert_not_printed(res, user, password)
 
     def test_valid_values_start_the_server(self, memory_config):
         home, work, config, port = memory_config
@@ -258,10 +275,11 @@ class TestInitAdminVariablesPostgres:
             user,
             password,
         )
-        if "this binary is built with" in res.stderr:
+        if "this binary is built with" in res.err:
             pytest.skip("extenddb binary was not built with the PostgreSQL backend")
-        assert res.returncode == 1, (res.stdout, res.stderr)
-        assert f"Error: {message}" in res.stderr, res.stderr
+        assert res.returncode == 1, (res.out, res.err)
+        assert f"Error: {message}" in res.err, res.err
+        _assert_not_printed(res, user, password)
         assert self._databases() == before
         assert not os.path.exists(pg["config_path"])
         assert _files(*dirs) == []

@@ -318,6 +318,9 @@ fn is_iam_tag_char(c: char) -> bool {
 }
 
 #[cfg(test)]
+mod admin_handler_tests;
+
+#[cfg(test)]
 pub(crate) mod create_cached_created_at_tests;
 
 #[cfg(test)]

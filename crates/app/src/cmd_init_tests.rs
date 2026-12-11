@@ -155,7 +155,7 @@ async fn init(status: CatalogStatus, admin: bool) -> (anyhow::Result<String>, Ve
     };
     let said = Arc::clone(&log);
     let mut say = move |line: &str| record(&said, &format!("say: {line}"));
-    let result = init_on_runner(&bootstrapper, &migrations, "1.0.0-test", &mut say)
+    let result = init_on_runner(&bootstrapper, &migrations, "1.0.0-test", (None, None), &mut say)
         .await
         .map(|admin| admin.username);
     let calls = log.lock().unwrap().clone();
