@@ -327,6 +327,12 @@ fn is_valid_admin_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod create_cached_created_at_tests;
+
+#[cfg(test)]
+pub(crate) mod hooked_catalog_tests;
+
+#[cfg(test)]
 mod tag_validation_tests {
     use super::{duplicate_tag_key_ci, validate_iam_tags};
 

@@ -40,6 +40,12 @@ pub async fn new_role_form(
         (&account_id, Some(&format!("/console/accounts/{eid}"))),
         ("New Role", None),
     ]);
+    // The default principal is the account's root, which every principal of
+    // the account matches. `create_role` refuses a principal ARN that holds a
+    // wildcard, so the default must not carry one.
+    let root_principal = html::escape(
+        &serde_json::Value::String(format!("arn:aws:iam::{account_id}:root")).to_string(),
+    );
 
     let content = format!(
         r#"{crumbs}<h1>Create Role</h1>
@@ -52,7 +58,7 @@ pub async fn new_role_form(
   "Version": "2012-10-17",
   "Statement": [{{
     "Effect": "Allow",
-    "Principal": {{"AWS": "arn:aws:iam::*:user/*"}},
+    "Principal": {{"AWS": {root_principal}}},
     "Action": "sts:AssumeRole"
   }}]
 }}</textarea>
@@ -156,11 +162,22 @@ pub async fn create_role(
         .into_response();
     }
 
-    match state
+    let result = state
         .catalog_store
         .create_role(&account_id, &form.role_name, &tp)
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such role" left by a request signed before a
+    // delete would otherwise hide the new role's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_role_created_at(&account_id, &form.role_name)
+        .await;
+    match result {
         Ok(()) => Redirect::to(&format!(
             "/console/accounts/{}/roles/{}",
             account_id, form.role_name

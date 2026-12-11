@@ -246,7 +246,7 @@ fn an_operand_that_is_the_whole_condition_is_refused() {
     }
     // After what the walk meets in it.
     assert_eq!(
-        parse_for_request("SELECT * FROM \"tbl\" WHERE ?", 0)
+        parse_for_request("SELECT * FROM \"tbl\" WHERE ?", &[])
             .unwrap_err()
             .message,
         PARAMETER_COUNT_MISMATCH

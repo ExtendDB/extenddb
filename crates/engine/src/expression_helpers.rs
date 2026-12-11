@@ -18,6 +18,8 @@ use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttribut
 
 use crate::expected::desugar_expected;
 
+pub(crate) mod empty;
+
 /// Tokenize an expression and optionally validate reserved keywords.
 pub fn tokenize_expression(
     input: &str,
@@ -220,11 +222,7 @@ pub fn parse_condition_checked(
     include_length: bool,
     kind: ExpressionKind,
 ) -> Result<Expr, DynamoDbError> {
-    if expr.is_empty() {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Invalid {kind}: The expression can not be empty;"
-        )));
-    }
+    empty::refuse_empty_expression(Some(expr), kind)?;
     let parsed = parse_condition_expr_with(expr, limits, include_length)
         .map_err(|e| prefix_expression_error(e, kind))?;
     validate_condition_semantics(&parsed, maps, kind)?;
@@ -241,10 +239,10 @@ pub fn parse_optional_filter(
     include_length: bool,
 ) -> Result<Option<Expr>, DynamoDbError> {
     match expr {
-        Some(s) if !s.is_empty() => parse_condition_expr_with(s, limits, include_length)
+        Some(s) => parse_condition_expr_with(s, limits, include_length)
             .map(Some)
             .map_err(|e| prefix_expression_error(e, ExpressionKind::Filter)),
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 
@@ -265,7 +263,7 @@ pub fn resolve_condition(
     conditional_operator: Option<ConditionalOperator>,
     limits: &LimitsConfig,
 ) -> Result<(Option<Expr>, ExpressionMaps), DynamoDbError> {
-    let has_condition = condition_expression.is_some_and(|s| !s.is_empty());
+    let has_condition = condition_expression.is_some();
     let has_expected = expected.is_some_and(|m| !m.is_empty());
 
     extenddb_core::validation::validate_no_expression_param_mixing(
@@ -302,7 +300,7 @@ pub fn resolve_condition(
     // The whole condition, syntax and semantics, is checked here before the
     // caller looks at any other expression, as the service does.
     let condition = match condition_expression {
-        Some(s) if !s.is_empty() => Some(parse_condition_checked(
+        Some(s) => Some(parse_condition_checked(
             s,
             &maps,
             limits,

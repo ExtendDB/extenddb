@@ -124,13 +124,14 @@ exec extenddb serve --foreground --config "$CONFIG"
 
 `extenddb stop` cannot stop a foreground server, because there is no PID file to
 read; stop the container instead, which delivers `SIGTERM` and triggers the same
-graceful shutdown. With a backup job running the shutdown takes up to 35
-seconds before the workers stop, and up to 76 seconds in all when the database
-is slow to answer (the admin guide's Stopping section); a runtime whose grace
-period is shorter (Docker's default is 10 s) kills the process during the job
-drain, and the reconciler resolves the job's row as it does after a crash. The
-repository's compose files set `stop_grace_period: 80s`, above that sum; a
-compose file of your own needs the same. Outside a container, where you may want `stop` to work, add
+graceful shutdown. With a request and a backup job still running the shutdown
+takes up to 65 seconds before the workers stop, and up to 106 seconds in all
+when the database is slow to answer (the admin guide's Stopping section); a
+runtime whose grace period is shorter (Docker's default is 10 s) kills the
+process during the request or job drain, and the reconciler resolves the job's
+row as it does after a crash. The repository's compose files set
+`stop_grace_period: 110s`, above that sum; a compose file of your own needs
+the same. Outside a container, where you may want `stop` to work, add
 `--write-pid-file`; it writes the PID file to the usual `run_dir` path, which
 then has to be writable.
 
@@ -216,6 +217,12 @@ extenddb init \
   --pg-user extenddb_admin \
   --pg-pass
 ```
+
+### Transaction isolation
+
+ExtendDB's PostgreSQL statements are written for `READ COMMITTED`. The server sets `default_transaction_isolation` to `read committed` before the first statement of each connection of the pools that serve requests and run background work, and of the session that holds a backup or restore job's claim. That setting replaces a default from `postgresql.conf`, `ALTER DATABASE`, `ALTER ROLE` or the connection string's `options`. The `settings` and `backup` commands, and `encryption-key status`, `rewrap` and `set-data-connection`, set it on the pools they read and write settings, accounts and items through. `verify` sets it on the connection it checks the catalog with. The serving registration is the catalog session that keeps one transaction open while a server or a command runs, so that no migration can run. It opens that transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so it holds no snapshot between its statements, and `VACUUM` can remove the rows that die while it runs. The migration runner's sessions, `init`, `destroy` and `catalog-check` keep the server's default. So do `encryption-key switch`, `rotate` and `reset`, which take the migration lock and write through the migration runner's catalog session while every server is stopped. A transaction that needs one snapshot, such as TransactGetItems or the read of a backup, names its own level.
+
+Behind a connection pooler in transaction mode (PgBouncer with `pool_mode = transaction`), the setting reaches only the server connection that runs it. It stays on that server connection for the pool's later clients. Behind such a pooler, keep `default_transaction_isolation` at `read committed`, PostgreSQL's default, for the role and the database ExtendDB connects as and to.
 
 ## Production Checklist
 
@@ -447,20 +454,29 @@ request a second per operation, they grow with the request rate. Above it, and
 with the table count or uptime, they do not grow.
 
 With `throttling_enabled = true` the throttle manager keeps a read and a write
-token bucket for each account, table name and first value. The first value is
-the value of the first attribute in the `Key` or `Item` of a GetItem, PutItem,
-UpdateItem or DeleteItem. That attribute comes first in name order, or in the
-request's order on a build with the MongoDB backend. So it can be the sort
-key, and on a PutItem it can be any attribute of the `Item`. The pair keeps
-the text of the value and drops its type, so `{"N": "5"}` and `{"S": "5"}`
-share a pair. A first value that is a map, a list, a set, a BOOL or a NULL
-keys its buckets on the empty string. An `S` of `""` keys them there too.
+token bucket for each account, table name and partition key value. The
+partition key value is the value of the table's partition key attribute in the
+`Key` or `Item` of a GetItem, PutItem, UpdateItem or DeleteItem. An `N` value
+is normalized, so `10`, `10.0` and `1E1` share a pair. An `S` or `B` value keys
+its pair by its text, so an `S` or `B` of `""` keys it on the empty string. A
+request takes no pair when its `Key` or `Item` leaves out a key attribute or
+gives one a type other than the declared type, or when its `Key` has another
+member. A request for a table that does not exist, or that names its table by
+ARN, takes no pair either.
 
-The table name is the `TableName` string as the request sends it. So a table
-ARN and the bare name of the same table key two pairs. The throttle manager
-adds a pair before dispatch, so a request that the engine then refuses still
-adds one. It never drops a bucket. Resident memory then grows with the number
-of accounts, table names and values those requests carry.
+The throttle manager adds a pair before dispatch, so a request that the engine
+then refuses for another reason still adds one. It never drops a pair, even
+when the table is deleted. Resident memory then grows with the number of
+accounts, tables and partition key values those requests carry. With the table
+name `orders` and a 10-character value, a pair took 229 bytes at 100,000 values
+and 349 bytes at a million, so 100,000 partition key values of one table hold
+about 23 MB, and a million about 350 MB. The figure for one pair moves with the
+map, which doubles its capacity as it grows. Each further character of the
+value adds one byte, as measured with a 36-character value, and each further
+character of the table name adds one byte, as the key holds a copy of the name.
+These figures are the bytes allocated, measured on a release build with a
+counting allocator on 8 December 2026. The process's resident size can be
+larger, by the allocator's own overhead.
 
 Every release through 1.0.0 kept one latency segment record per request that
 reaches dispatch in memory for 24 hours. The upgrade manual's
