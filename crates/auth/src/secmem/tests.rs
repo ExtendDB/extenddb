@@ -246,7 +246,9 @@ fn a_slot_count_that_overflows_is_refused_not_wrapped() {
     ] {
         assert_eq!(required_bytes(slots), None, "{slots} slots");
         let locked = Store::locked(slots).err().expect("locked store refused");
-        let unlocked = Store::unlocked(slots).err().expect("unlocked store refused");
+        let unlocked = Store::unlocked(slots)
+            .err()
+            .expect("unlocked store refused");
         for error in [locked, unlocked] {
             assert_eq!(error.call, "size", "{slots} slots");
             let text = error.to_string();

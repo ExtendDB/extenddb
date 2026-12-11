@@ -554,10 +554,7 @@ async fn full_store_child_process() {
     if !is_child(FULL_STORE_CHILD) {
         return;
     }
-    assert_eq!(
-        secmem::init_unlocked(4),
-        Ok(secmem::Protection::Unlocked)
-    );
+    assert_eq!(secmem::init_unlocked(4), Ok(secmem::Protection::Unlocked));
     let inner = Arc::new(CountingCredStore::new());
     inner.insert("AKIABOB", make_cred(SECRET, "bob"));
     // The cache reserves its two buffers; the test holds every other slot.
@@ -659,10 +656,7 @@ async fn one_thread_child_process() {
     if !is_child(ONE_THREAD_CHILD) {
         return;
     }
-    assert_eq!(
-        secmem::init_unlocked(1),
-        Ok(secmem::Protection::Unlocked)
-    );
+    assert_eq!(secmem::init_unlocked(1), Ok(secmem::Protection::Unlocked));
     let inner = CountingCredStore::new();
     inner.insert("AKIABOB", make_cred(SECRET, "bob"));
     let config = SwrCacheConfig {
