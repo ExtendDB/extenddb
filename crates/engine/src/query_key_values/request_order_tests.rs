@@ -545,3 +545,38 @@ fn repeated_attributes_to_get_name_is_reported_ahead_of_the_parameter_mix() {
         Some(duplicate)
     );
 }
+
+#[test]
+fn repeated_attributes_to_get_name_beside_other_parameters_keeps_the_mix_answer() {
+    // Not measured (issue #1852 measured only a KeyConditionExpression and
+    // AttributesToGet): beside another expression or legacy parameter the
+    // parameter mix answer stays first, as on main.
+    let mix_start = "Can not use both expression and non-expression parameters in the same request";
+    let message_of = |body: Value| message(validate_query_request_body(&body)).unwrap();
+    let base = json!({"TableName": "t", "AttributesToGet": ["a", "a"]});
+    let rows = [
+        json!({"KeyConditionExpression": "pk = :k", "ProjectionExpression": "b",
+               "ExpressionAttributeValues": {":k": {"S": "x"}}}),
+        json!({"KeyConditionExpression": "pk = :k", "FilterExpression": "b = :k",
+               "ExpressionAttributeValues": {":k": {"S": "x"}}}),
+        json!({"KeyConditionExpression": "pk = :k", "QueryFilter": {"b": {
+               "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}},
+               "ExpressionAttributeValues": {":k": {"S": "x"}}}),
+        json!({"KeyConditionExpression": "pk = :k",
+               "KeyConditions": {"pk": {"ComparisonOperator": "EQ",
+               "AttributeValueList": [{"S": "x"}]}},
+               "ExpressionAttributeValues": {":k": {"S": "x"}}}),
+        json!({"KeyConditions": {"pk": {"ComparisonOperator": "EQ",
+               "AttributeValueList": [{"S": "x"}]}}, "ProjectionExpression": "b"}),
+    ];
+    for (i, extra) in rows.iter().enumerate() {
+        let mut body = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        assert!(
+            message_of(body.clone()).starts_with(mix_start),
+            "row {i}: {body}"
+        );
+    }
+}

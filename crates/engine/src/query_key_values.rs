@@ -320,19 +320,37 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         }],
     )?;
 
-    // A repeated AttributesToGet name is reported ahead of the parameter mix
-    // (measured 2026-11-20, issue #1852: a KeyConditionExpression Query with
-    // AttributesToGet ["a", "a"] answers the duplicate text, not the mix).
-    // Its order against the Limit and ReturnConsumedCapacity checks above is
-    // not measured.
-    validate_attributes_to_get_repeat(body)?;
-    validate_no_parameter_mix(body)?;
+    // A KeyConditionExpression Query that repeats an AttributesToGet name
+    // answers the duplicate text, not the parameter mix (measured 2026-11-20,
+    // issue #1852). The same repeat beside any other expression parameter, or
+    // beside a legacy parameter other than AttributesToGet, is not measured,
+    // so those keep the mix answer first. The order of the repeat against the
+    // Limit and ReturnConsumedCapacity checks above is not measured.
+    if repeat_measured_ahead_of_mix(body) {
+        validate_attributes_to_get_repeat(body)?;
+        validate_no_parameter_mix(body)?;
+    } else {
+        validate_no_parameter_mix(body)?;
+        validate_attributes_to_get_repeat(body)?;
+    }
     validate_names(body)?;
 
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values)?;
     }
     validate_condition_value_numbers(body)
+}
+
+/// Whether the request is the one whose order was measured: a
+/// `KeyConditionExpression` with `AttributesToGet` and no other expression or
+/// legacy parameter that the mix check names.
+fn repeat_measured_ahead_of_mix(body: &Value) -> bool {
+    present(body, "KeyConditionExpression")
+        && !present(body, "ProjectionExpression")
+        && !present(body, "FilterExpression")
+        && !non_empty(body, "QueryFilter")
+        && !present(body, "ConditionalOperator")
+        && !non_empty(body, "KeyConditions")
 }
 
 /// The repeated `AttributesToGet` name check, on the raw body. An element

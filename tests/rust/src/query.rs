@@ -396,3 +396,29 @@ async fn query_key_condition_expression_attributes_to_get_distinct_names_still_m
         err_msg(&err)
     );
 }
+
+#[tokio::test]
+async fn query_attributes_to_get_repeated_name_beside_projection_expression_still_mixed() {
+    // The order of the repeat against this mix is not measured (issue #1852
+    // measured only a KeyConditionExpression with AttributesToGet), so the
+    // mix answer stays first, as before.
+    let c = client();
+    let t = tables().await;
+    let err = c
+        .query()
+        .table_name(&t.simple_key_string)
+        .key_condition_expression("#h = :hv")
+        .expression_attribute_names("#h", HASH_KEY_S)
+        .expression_attribute_values(":hv", s("x"))
+        .projection_expression("#h")
+        .attributes_to_get("a")
+        .attributes_to_get("a")
+        .send()
+        .await
+        .expect_err("AttributesToGet with a ProjectionExpression is refused");
+    assert!(
+        err_msg(&err).starts_with("Can not use both expression and non-expression parameters"),
+        "{}",
+        err_msg(&err)
+    );
+}
