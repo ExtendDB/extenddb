@@ -1155,7 +1155,8 @@ mod tests {
     use extenddb_core::types::{Projection, ProjectionType};
 
     /// Keeps each warn-level event as one line: the message, then the other
-    /// fields as ` name=value`.
+    /// fields as ` name=value`. The engine's log capture helper is not a
+    /// dependency of this crate, so the test carries this small subscriber.
     #[derive(Clone, Default)]
     struct Warnings(Arc<Mutex<Vec<String>>>);
 
