@@ -124,45 +124,26 @@ def _failing_check(table: str, key: str) -> dict:
 def _send_concurrently(client, items: list[dict], token: str) -> list[dict]:
     """Send `items` SENDS times at once with `token`; return each answer as
     {"capacity": ConsumedCapacity} or {"error": (code, message)}."""
-    return _concurrently(
-        lambda: client.transact_write_items(
+
+    def send():
+        return client.transact_write_items(
             TransactItems=items, ClientRequestToken=token, ReturnConsumedCapacity="TOTAL"
         )
-    )
+
+    return _together([send] * SENDS)
 
 
 def _execute_concurrently(client, statements: list[dict], token: str) -> list[dict]:
     """The same for an ExecuteTransaction of `statements`."""
-    return _concurrently(
-        lambda: client.execute_transaction(
+
+    def send():
+        return client.execute_transaction(
             TransactStatements=statements,
             ClientRequestToken=token,
             ReturnConsumedCapacity="TOTAL",
         )
-    )
 
-
-def _concurrently(send) -> list[dict]:
-    answers: list[dict] = []
-    lock = threading.Lock()
-    start = threading.Barrier(SENDS)
-
-    def one() -> None:
-        start.wait()
-        try:
-            resp = send()
-            answer = {"capacity": resp["ConsumedCapacity"]}
-        except ClientError as e:
-            answer = {"error": (e.response["Error"]["Code"], e.response["Error"].get("Message"))}
-        with lock:
-            answers.append(answer)
-
-    threads = [threading.Thread(target=one) for _ in range(SENDS)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    return answers
+    return _together([send] * SENDS)
 
 
 def _written(dynamodb_client, table: str, prefix: str) -> int:
@@ -331,8 +312,9 @@ def test_a_send_after_a_cancel_runs_as_a_new_request(client, dynamodb_client, ta
 
 
 def _together(sends) -> list[dict]:
-    """Run each callable in `sends` at once; return each answer as in
-    `_concurrently`, in the order of `sends`."""
+    """Run each callable in `sends` at once; return each answer, in the
+    order of `sends`, as {"capacity": ConsumedCapacity} or
+    {"error": (code, message)}."""
     answers: list[dict] = [{} for _ in sends]
     start = threading.Barrier(len(sends))
 
@@ -425,31 +407,23 @@ def test_sends_with_other_parameters_during_a_send_answer_mismatch(
     assert got["Item"]["c"] == {"N": "1"}
 
 
-def test_concurrent_sends_of_a_committing_transaction_apply_it_once(client, dynamodb_client, table):
+@pytest.mark.parametrize(
+    "one_round",
+    [
+        _concurrent_sends_of_a_committing_transaction_apply_it_once_round,
+        _concurrent_sends_of_a_cancelling_transaction_write_nothing_round,
+        _concurrent_execute_transactions_that_commit_apply_once_round,
+        _concurrent_execute_transactions_that_cancel_write_nothing_round,
+    ],
+    ids=["commit", "cancel", "execute-commit", "execute-cancel"],
+)
+def test_concurrent_sends_answer_in_progress_across_rounds(one_round, client, dynamodb_client, table):
+    """Each concurrent shape, ROUNDS times; each round checks its own
+    answers and items, and across the rounds at least one send answers
+    TransactionInProgressException."""
     answers = []
     for _ in range(ROUNDS):
-        answers += _concurrent_sends_of_a_committing_transaction_apply_it_once_round(client, dynamodb_client, table)
-    _assert_in_progress_seen(answers)
-
-
-def test_concurrent_sends_of_a_cancelling_transaction_write_nothing(client, dynamodb_client, table):
-    answers = []
-    for _ in range(ROUNDS):
-        answers += _concurrent_sends_of_a_cancelling_transaction_write_nothing_round(client, dynamodb_client, table)
-    _assert_in_progress_seen(answers)
-
-
-def test_concurrent_execute_transactions_that_commit_apply_once(client, dynamodb_client, table):
-    answers = []
-    for _ in range(ROUNDS):
-        answers += _concurrent_execute_transactions_that_commit_apply_once_round(client, dynamodb_client, table)
-    _assert_in_progress_seen(answers)
-
-
-def test_concurrent_execute_transactions_that_cancel_write_nothing(client, dynamodb_client, table):
-    answers = []
-    for _ in range(ROUNDS):
-        answers += _concurrent_execute_transactions_that_cancel_write_nothing_round(client, dynamodb_client, table)
+        answers += one_round(client, dynamodb_client, table)
     _assert_in_progress_seen(answers)
 
 
