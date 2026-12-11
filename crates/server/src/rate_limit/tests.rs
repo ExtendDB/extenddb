@@ -293,9 +293,10 @@ async fn a_store_error_is_internal_and_holds_no_reservation() {
 }
 
 #[tokio::test]
-async fn the_refusal_log_line_escapes_the_principal() {
+async fn the_refusal_log_line_does_not_hold_the_principal() {
     let store = MemoryStore::default();
-    let principal = "admin\nERROR forged line";
+    // A made-up secret sent in the name field, with a line feed.
+    let principal = "not-a-real-secret\nERROR forged line";
     fail_times(&store, principal, "198.51.100.85", 5).await;
 
     let (logs, _guard) = capture_logs();
@@ -307,10 +308,12 @@ async fn the_refusal_log_line_escapes_the_principal() {
     );
     let text = logs.text();
     assert!(
-        text.contains(r#"principal "admin\nERROR forged line" from 198.51.100.85"#),
+        text.contains("WARN") && text.contains("Login refused: a principal from 198.51.100.85"),
         "{text}"
     );
-    assert!(!text.contains("\nERROR forged line"), "{text}");
+    assert!(text.contains("5 failed attempts and 0 in flight"), "{text}");
+    assert!(!text.contains("not-a-real-secret"), "{text}");
+    assert!(!text.contains("forged line"), "{text}");
 }
 
 #[tokio::test]
