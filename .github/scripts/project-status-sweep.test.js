@@ -1036,9 +1036,9 @@ test('a script fault logs its name and stack frames, never its message', async (
 });
 
 // ---- A card GitHub does not return, whose own fields already leave it alone ----
-// Seen on the board: GitHub answers the read of a pull request that was closed and
-// then archived with an INTERNAL error at nodes.<i>.content. The answer keeps the
-// card's other fields and has `content: null`, as these fakes do.
+// GitHub can answer the read of a card with an INTERNAL error at nodes.<i>.content.
+// By the GraphQL spec the answer keeps the card's other fields and has
+// `content: null`, as these fakes do.
 const unreadContent = (it) => ({ ...it, content: null });
 
 test('a Done card whose issue or PR GitHub does not return is left alone, and the run is ok', async () => {
@@ -1122,10 +1122,10 @@ test('a dry run with a Done card GitHub does not return is ok and changes no Sta
   assert.match(gh.writes.find((w) => w.kind === 'heartbeat-update').title, /^Board sweep: DRY RUN, /);
 });
 
-test('journey: a closed and archived PR GitHub does not return, first in Review, then set to Done by a person', async () => {
+test('journey: a card GitHub does not return, first in a Status the sweep manages, then set to Done by a person', async () => {
   let status = 'Review';
   const runOnce = async () => {
-    const page = boardPage([hbItem, item(pr({ number: 5 }), 'Needs review'), unreadContent(item(pr({ number: 934 }), status))]);
+    const page = boardPage([hbItem, item(pr({ number: 5 }), 'Needs review'), unreadContent(item(pr({ number: 77 }), status))]);
     const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(2, 'content')]));
     const { result } = await run(gh);
     return { result, gh };
@@ -1141,7 +1141,7 @@ test('journey: a closed and archived PR GitHub does not return, first in Review,
     ({ result, gh } = await runOnce());
     assert.equal(result.outcome, 'ok', `run ${n}`);
     assert.equal(result.skipped['not returned by GitHub, status "Done" not managed'], 1, `run ${n}`);
-    assert.ok(!gh.writes.some((w) => w.item === 'ITEM_934'), `run ${n}`);
+    assert.ok(!gh.writes.some((w) => w.item === 'ITEM_77'), `run ${n}`);
     assert.match(gh.writes.find((w) => w.kind === 'heartbeat-update').title, /^Board sweep: OK, /, `run ${n}`);
   }
 });
