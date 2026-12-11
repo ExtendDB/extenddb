@@ -290,3 +290,57 @@ async fn test_a_large_delete_of_a_row_with_a_counter_version_removes_its_index_r
     )
     .await;
 }
+
+/// What the base row of the table's one key holds, read with CQL: `row` for
+/// a row marker or any regular cell, then each of the item's image, its
+/// version, a transaction's commit marks and an owner that is set, with its
+/// write time. A partition that keeps only its static
+/// `partition_max_delete_timestamp` holds no row. Empty when the row is gone.
+pub(crate) async fn base_row_cells(
+    engine: &CassandraEngine,
+    key_info: &TableKeyInfo,
+) -> Vec<String> {
+    let table = format!(
+        "{}.items_{}",
+        keyspace(key_info),
+        key_info.table_id.replace('-', "_")
+    );
+    let columns = [
+        "item_data",
+        "version",
+        "last_committed_txn_timestamp",
+        "created_to_prepare",
+        "prepared_txn_id",
+        "prepared_txn_timestamp",
+    ];
+    let sk = (key_info.key_schema.len() == 2).then_some("sk_n");
+    let mut select: Vec<String> = sk.iter().map(|sk| (*sk).to_owned()).collect();
+    select.extend(columns.iter().map(|c| format!("WRITETIME({c}) AS {c}_at")));
+    let rows = engine
+        .session_arc()
+        .query(format!("SELECT {} FROM {table}", select.join(", ")))
+        .await
+        .unwrap()
+        .response_body()
+        .unwrap()
+        .into_rows()
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    for row in rows {
+        if let Some(sk) = sk {
+            let clustering: Option<cdrs_tokio::types::decimal::Decimal> =
+                row.get_by_name(sk).ok().flatten();
+            if clustering.is_none() {
+                continue;
+            }
+        }
+        found.push("row".to_owned());
+        for column in columns {
+            let at: Option<i64> = row.get_by_name(&format!("{column}_at")).ok().flatten();
+            if let Some(at) = at {
+                found.push(format!("{column} at {at}"));
+            }
+        }
+    }
+    found
+}

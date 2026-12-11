@@ -17,7 +17,9 @@ use extenddb_storage_cassandra::data::write_batches::fault::{
 };
 
 use crate::helpers::setup_engine;
-use crate::large_item_fence_race::{key_of, keyspace, reached, set_n_two, within_deadline};
+use crate::large_item_fence_race::{
+    base_row_cells, key_of, keyspace, reached, set_n_two, within_deadline,
+};
 use crate::large_item_support::{
     Shape, create, future_expiry, query_index, s, sized_item, stream_capture,
 };
@@ -313,6 +315,13 @@ async fn a_transaction_after_a_delete_stopped_before_its_row_delete(name: &str, 
     assert!(stopped.is_err(), "the stopped delete answers with an error");
     assert_eq!(state(&engine, &key_info).await, (None, 0, 0), "deleted");
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // The first batch removed the row marker and every cell written before
+    // the hold, and the hold has expired, so no row is left.
+    assert_eq!(
+        base_row_cells(&engine, &key_info).await,
+        Vec::<String>::new(),
+        "the base row after the stopped delete's hold expired"
+    );
     engine
         .transact_write_items(&ops, None)
         .await
