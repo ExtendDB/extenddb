@@ -32,15 +32,15 @@
 use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement, ScalarAttributeType};
 use extenddb_core::validation::vector_item::{vector_components, vector_norm};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{
-    SortKeyValue, composite_pk_to_text, parse_sk, sk_column, sk_column_n,
-};
+use extenddb_storage::util::{SortKeyValue, sk_column, sk_column_n};
+
+use super::key_text::{composite_pk_to_text, parse_sk};
 use extenddb_storage::vector_lifecycle::{
     VectorApplyContext, VectorIndexMeta, item_is_indexable, item_partition, projected_payload,
 };
 use pgvector::Vector;
 
-use super::{all_sort_key_info, vector_table_name};
+use super::{all_sort_key_info, item_to_json, vector_table_name};
 use crate::catalog_json::from_catalog_json;
 
 /// Read the vector index metadata for a table from the catalog.
@@ -382,11 +382,7 @@ impl<'a> VectorInsertPlan<'a> {
             return Ok(());
         };
         let Some(components) = vector_components(value) else {
-            tracing::warn!(
-                index_id = %meta.index_id,
-                attribute = %meta.vector_attribute_name,
-                "stored vector attribute cannot be read as a vector; leaving the item unindexed"
-            );
+            warn_unreadable_vector(meta);
             return Ok(());
         };
         if components.len() != meta.dimensions {
@@ -405,8 +401,7 @@ impl<'a> VectorInsertPlan<'a> {
         // vector attribute are the shared payload rules, so a live-written row and a
         // backfilled one cannot differ in shape.
         let projected = projected_payload(item, base_key_schema, meta);
-        let item_json =
-            serde_json::to_value(&projected).map_err(|e| StorageError::Internal(e.to_string()))?;
+        let item_json = item_to_json(&projected)?;
 
         // A plain INSERT, deliberately, where the GSI sibling upserts. Two callers reach
         // it and only one deletes first: the live write path through
@@ -1141,9 +1136,89 @@ pub async fn rebuild_stuck_vector_indexes(
     Ok(rebuilt)
 }
 
+/// Warn that an item's value under the vector attribute is not a vector. The
+/// attribute name comes from CreateTable or UpdateTable and may hold control
+/// characters, so it is a Debug field, which escapes them.
+fn warn_unreadable_vector(meta: &VectorIndexMeta) {
+    tracing::warn!(
+        index_id = %meta.index_id,
+        attribute = ?meta.vector_attribute_name,
+        "stored vector attribute cannot be read as a vector; leaving the item unindexed"
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::REBUILD_CANDIDATES_SQL;
+    use std::sync::{Arc, Mutex};
+
+    use super::{REBUILD_CANDIDATES_SQL, VectorIndexMeta, warn_unreadable_vector};
+    use extenddb_core::types::{Projection, ProjectionType};
+
+    /// Keeps each warn-level event as one line: the message, then the other
+    /// fields as ` name=value`. The engine's log capture helper
+    /// (`Warnings::capture` in `test_context.rs`) is private to that crate, so
+    /// the test carries this small subscriber.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    struct Line<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Line<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            if field.name() == "message" {
+                self.0.insert_str(0, &format!("{value:?}"));
+            } else {
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut Line(&mut line));
+            self.0.lock().unwrap().push(line);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The attribute name holds LF, CR and ESC, which the warning must log
+    /// escaped and on one line.
+    #[test]
+    fn the_unreadable_vector_warning_logs_the_attribute_name_escaped() {
+        let warnings = Warnings::default();
+        let guard = tracing::subscriber::set_default(warnings.clone());
+        let meta = VectorIndexMeta {
+            index_id: "index-1".to_owned(),
+            dimensions: 3,
+            vector_attribute_name: "emb\n\r\u{1b}[31m".to_owned(),
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+            hash_attribute_name: None,
+            search_schema_attribute_names: Vec::new(),
+        };
+        warn_unreadable_vector(&meta);
+        drop(guard);
+        let logged = warnings.0.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains("attribute=\"emb\\n\\r\\u{1b}[31m\""),
+            "{logged:?}"
+        );
+        assert!(!logged[0].contains(['\n', '\r', '\u{1b}']), "{logged:?}");
+    }
 
     #[test]
     fn stale_recovery_candidates_exclude_deleting_parents() {

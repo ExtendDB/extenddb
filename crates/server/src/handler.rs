@@ -19,7 +19,9 @@ use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
 };
-use crate::response::{error_response, record_error_metrics, success_response};
+use crate::response::{
+    error_response, record_error_metrics, record_refused_request, success_response,
+};
 use crate::throttle_helpers::{
     classify_data_operation, extract_partition_value, table_description_to_throughput,
     update_throttle_buckets,
@@ -83,17 +85,44 @@ pub(crate) async fn handle_request(
         Err(e) => return error_response(&e, &request_id),
     };
 
-    // --- Pre-auth request checks ---
-    // Real DynamoDB validates the operation name, then the request format
-    // (empty body, invalid JSON), before checking authentication: an unknown
-    // operation returns UnknownOperationException even without auth headers,
-    // and a malformed request gets 400 regardless of auth state.
-    // `extenddb_engine::parse_request` makes both checks, in that order; the
-    // module doc of extenddb-engine's `src/pre_dispatch.rs` says which checks
-    // belong in the engine rather than here.
-    let request = match extenddb_engine::parse_request(&operation, &body) {
-        Ok(request) => request,
+    // --- Pre-auth operation validation ---
+    // Real DynamoDB validates the operation name before checking authentication.
+    // An unknown operation returns UnknownOperationException even without auth
+    // headers. `extenddb_engine::check_operation` is the first of the engine's
+    // two steps, and `admit` below is the second; the module doc of
+    // extenddb-engine's `src/pre_dispatch.rs` says which checks belong in the
+    // engine rather than here.
+    let known_operation = match extenddb_engine::check_operation(&operation) {
+        Ok(known_operation) => known_operation,
         Err(e) => return error_response(&e, &request_id),
+    };
+
+    // --- Pre-auth body validation ---
+    // The service checks the request's JSON syntax before authentication at
+    // every depth but refuses an over deep body only after it (measured
+    // 2026-11-19: unsigned, a 20000 wrapper PutItem is
+    // MissingAuthenticationTokenException, and the same body without its last
+    // byte SerializationException). Its check passes a body of zero bytes
+    // (measured 2026-11-20: unsigned, an empty DescribeTable body is
+    // MissingAuthenticationTokenException, and a body of one space is
+    // SerializationException). So an empty body is parsed, and refused, only
+    // after authentication. Any other body within serde_json's default depth
+    // is parsed here, as it always was. A deeper one only has its syntax
+    // checked, by a walk that does not recurse, until the caller is
+    // authenticated, so no unauthenticated request makes this thread recurse
+    // past that depth (see request_parse).
+    let depth = crate::request_parse::nesting_depth(&body);
+    let pre_auth_input = if body.is_empty() {
+        None
+    } else if depth <= crate::request_parse::UNAUTHENTICATED_PARSE_DEPTH {
+        match crate::request_parse::parse_request_value(&body, depth) {
+            Ok(v) => Some(v),
+            Err(e) => return error_response(&e, &request_id),
+        }
+    } else if let Err(e) = crate::request_parse::check_request_syntax(&body) {
+        return error_response(&e, &request_id);
+    } else {
+        None
     };
 
     // --- Auth segment ---
@@ -105,6 +134,16 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let auth_us = auth_start.elapsed().as_micros() as f64;
 
+    // An empty body, or one deeper than the pre-auth depth, is parsed now, on
+    // a thread whose stack `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
+    let input: Value = match pre_auth_input {
+        Some(v) => v,
+        None => match crate::request_parse::parse_request_value(&body, depth) {
+            Ok(v) => v,
+            Err(e) => return error_response(&e, &request_id),
+        },
+    };
+
     let account_id: Arc<str> = match &identity {
         extenddb_auth::AuthIdentity::User { account_id, .. }
         | extenddb_auth::AuthIdentity::RoleSession { account_id, .. } => {
@@ -113,10 +152,11 @@ pub(crate) async fn handle_request(
     };
 
     // Point-in-time recovery is not in this release: `admit` refuses a restore
-    // and an enable here, for every caller and before any table is read, where
-    // the service would authorize them first. The point-in-time refusal is the
-    // only one `admit` makes, so the log line names it.
-    let input: Value = match request.admit() {
+    // here, for every caller and before any table is read, where the service
+    // would authorize it first. An enable is admitted and refused by its
+    // handler once its table is found. The point-in-time refusal is the only
+    // one `admit` makes, so the log line names it.
+    let input: Value = match known_operation.with_body(input).admit() {
         Ok(input) => input,
         Err(e) => {
             tracing::warn!(
@@ -125,8 +165,7 @@ pub(crate) async fn handle_request(
                 principal = crate::authz_resource::cross_account::principal_arn(&identity),
                 "Point-in-time recovery refused"
             );
-            record_error_metrics(&state.metrics, &e, &account_id, None, &operation);
-            state.metrics.record_request_count(&account_id, &operation);
+            record_refused_request(&state.metrics, &e, &account_id, &operation);
             return error_response(&e, &request_id);
         }
     };
@@ -134,16 +173,18 @@ pub(crate) async fn handle_request(
     // A SearchVectors request is checked before it is authorized, as far as
     // the checks need no table: the body, IndexName, SearchVector, TopK, the
     // expression maps, the projection and the search condition. They run once
-    // the table name passes `check_table_name_chars`; a table name outside
-    // its pattern answers first, from `authorize_request`, and no length
-    // check applies to the table name here (#1462). The checked request goes
-    // to the engine at dispatch, so the checks run once. A failure is recorded
-    // in the request metrics as an engine error is: the error, the request
-    // count and the latency segments, the checks' time as the dispatch
-    // segment.
+    // the table name passes `check_table_name_chars`, or at once for a body
+    // that lacks a required member, which the service names before it refuses
+    // a name. Otherwise a table name outside its pattern answers first, from
+    // `authorize_request`, and no length check applies to the table name here
+    // (#1462). The checked request goes to the engine at dispatch, so the
+    // checks run once. A failure is recorded in the request metrics as an
+    // engine error is: the error, the request count and the latency segments,
+    // the checks' time as the dispatch segment.
     let mut checked_search = None;
     if operation == "SearchVectors"
-        && crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id).is_ok()
+        && (crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id).is_ok()
+            || extenddb_engine::search_vectors_lacks_required_member(&input))
     {
         let check_start = std::time::Instant::now();
         match extenddb_engine::check_search_vectors_request(
@@ -192,6 +233,14 @@ pub(crate) async fn handle_request(
 
     // --- Authz segment ---
     let authz_start = std::time::Instant::now();
+    // aws:SourceIp is the connection peer address; aws:UserAgent is the
+    // User-Agent header. Behind a proxy only the peer address is trusted,
+    // never an X-Forwarded-For header.
+    let source_ip = crate::authorization::condition_source_ip(&peer_addr);
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
     let authorized_key_info;
     let item_authorizer;
     {
@@ -204,14 +253,6 @@ pub(crate) async fn handle_request(
                 &request_id,
             );
         }
-        // aws:SourceIp is the connection peer address; aws:UserAgent is the
-        // User-Agent header. Behind a proxy only the peer address is trusted,
-        // never an X-Forwarded-For header.
-        let source_ip = crate::authorization::condition_source_ip(&peer_addr);
-        let user_agent = headers
-            .get("user-agent")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
         match authorize_request(
             &state,
             &identity,
@@ -224,17 +265,30 @@ pub(crate) async fn handle_request(
         .await
         {
             Ok(ki) => authorized_key_info = ki,
-            Err(e) => return error_response(&e, &request_id),
+            Err(e) => {
+                // A request refused here (a table name or ARN that breaks the
+                // rules, a batch outside its count limits, an IAM denial)
+                // records UserErrors and RequestCount, as a request the engine
+                // refuses does. A storage fault of the key info lookup records
+                // SystemErrors in place of UserErrors.
+                record_refused_request(&state.metrics, &e, &account_id, &operation);
+                return error_response(&e, &request_id);
+            }
         }
         // The engine authorizes each PartiQL statement through it.
-        item_authorizer =
-            crate::item_authz::for_request(&state, identity, &account_id, source_ip, user_agent);
+        item_authorizer = crate::item_authz::for_request(
+            &state,
+            identity.clone(),
+            &account_id,
+            source_ip.clone(),
+            user_agent.clone(),
+        );
     }
     #[allow(clippy::cast_precision_loss)]
     let authz_us = authz_start.elapsed().as_micros() as f64;
 
     // Dispatch
-    let ctx = OperationContext {
+    let mut ctx = OperationContext {
         storage: state.storage.clone(),
         backup: state.backup_runtime.clone(),
         limits: state.limits.clone(),
@@ -260,7 +314,15 @@ pub(crate) async fn handle_request(
     // --- Throttle segment ---
     let throttle_start = std::time::Instant::now();
     let (is_read_op, is_write_op) = classify_data_operation(&operation);
-    let partition_value = extract_partition_value(&input, &operation);
+    // The partition key's name comes from the key info authorization read.
+    let partition_value = extract_partition_value(
+        &input,
+        &operation,
+        table_name
+            .as_deref()
+            .and_then(|tn| ctx.authorized_key_info.get(tn))
+            .and_then(Option::as_ref),
+    );
     if let Some(ref tn) = table_name
         && (is_read_op || is_write_op)
     {
@@ -326,10 +388,34 @@ pub(crate) async fn handle_request(
 
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
-    let dispatch_result = match checked_search {
+    // An index read with key info older than the table runs once more (see
+    // `index_read_rerun`).
+    let rerun_input = crate::index_read_rerun::input(&operation, &input);
+    let mut dispatch_result = match checked_search {
         Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
         None => extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await,
     };
+    if let Some(input) = rerun_input
+        && crate::index_read_rerun::wanted(&dispatch_result, &ctx, table_name.as_deref())
+    {
+        dispatch_result = match authorize_request(
+            &state,
+            &identity,
+            &input,
+            &operation,
+            &ctx.account_id,
+            Some(source_ip.as_str()),
+            user_agent.as_deref(),
+        )
+        .await
+        {
+            Ok(ki) => {
+                ctx.authorized_key_info = ki;
+                extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await
+            }
+            Err(e) => Err(e),
+        };
+    }
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
     // P120c: Record storage query metrics for the request's dispatch phase.

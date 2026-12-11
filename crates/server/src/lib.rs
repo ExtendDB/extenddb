@@ -15,9 +15,11 @@ pub(crate) mod authz_resource;
 pub mod backup_store;
 pub mod console;
 pub mod dev_credentials;
+pub(crate) mod dev_host_guard;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
+mod index_read_rerun;
 mod item_authz;
 pub mod key_file;
 pub mod key_info_cache;
@@ -25,21 +27,33 @@ mod leading_keys;
 mod listener;
 pub mod management;
 mod metrics_endpoint;
+mod parameter_keys;
+#[cfg(unix)]
+pub mod pid_file;
 pub mod rate_limit;
 mod registration;
 mod repeated_headers;
 mod request_attributes;
 mod request_helpers;
+mod request_parse;
+mod request_syntax;
 mod request_tags;
 mod response;
+mod run_to_completion;
 mod serve;
 mod table_name_gate;
 mod throttle_helpers;
 mod workers;
 
+pub use dev_host_guard::{
+    dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
+    rule_line as dev_host_rule_line,
+};
+pub use request_parse::REQUEST_WORKER_STACK_SIZE;
+pub use run_to_completion::REQUEST_DRAIN_TIMEOUT;
 pub use serve::{
     BuildInfo, CatalogRefusal, JOB_DRAIN_TIMEOUT, LogTarget, RegistrationLost, ServeParams,
-    WORKER_STOP_TIMEOUT, catalog_refusal, log_to_syslog_raw, serve,
+    WORKER_STOP_TIMEOUT, catalog_refusal, check_request_timeout_secs, log_to_syslog_raw, serve,
 };
 
 use std::path::PathBuf;
@@ -87,6 +101,10 @@ pub struct AppState {
     /// is still verified). Only ever true in a `dev-mode` build bound to
     /// loopback; the bin's serve path enforces those preconditions.
     pub dev_mode: bool,
+    /// The names kept from `server.dev_allowed_hosts`, lowercased, for the
+    /// dev-mode host guard (`dev_host_guard`). Empty outside dev mode, where
+    /// the guard is not installed.
+    pub dev_allowed_hosts: std::sync::Arc<[String]>,
     /// Allowed directories for import file operations. Empty means imports
     /// are disabled (secure default).
     pub import_paths: Arc<[Arc<std::path::PathBuf>]>,
@@ -145,18 +163,30 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// It stops on SIGINT or SIGTERM, or when `state`'s admission asks for a
 /// stop after the serving registration was lost; both drain the listener
 /// the same way and remove the PID file.
+///
+/// Each request runs to its end on a task of its own, even when its client
+/// has gone. Once the listener stops, this waits up to
+/// `REQUEST_DRAIN_TIMEOUT` for the requests still running and returns
+/// whether they all ended.
+///
+/// The runtime this runs on must give its threads at least
+/// [`REQUEST_WORKER_STACK_SIZE`] of stack: an authenticated request body nested
+/// to the parser's ceiling recurses to that depth on the handling thread, and
+/// Tokio's default 2 MiB overflows there.
 pub async fn start_server(
     listener: tokio::net::TcpListener,
     state: AppState,
     pid_file: Option<PathBuf>,
     tls: Option<ServerTlsConfig>,
-) -> Result<(), anyhow::Error> {
+) -> Result<bool, anyhow::Error> {
     // SP-WIRE-007: DynamoDB request body limit is 16 MB.
     const DYNAMODB_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
     let tls_enabled = state.tls_enabled;
     let request_timeout = state.request_timeout;
     let catalog_store = state.catalog_store.clone();
+    let dev_mode = state.dev_mode;
+    let dev_allowed_hosts = state.dev_allowed_hosts.clone();
     let auth_cache_for_mgmt = state.auth_cache.clone();
     let auth_cache_for_console = state.auth_cache.clone();
     let metrics_for_console = state.metrics.clone();
@@ -173,21 +203,6 @@ pub async fn start_server(
     let config_entries = state.config_entries.clone();
     let admission = state.admission.clone();
     let shared = Arc::new(state);
-
-    // Security headers applied to all responses.
-    let security_layers = ServiceBuilder::new()
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::REFERRER_POLICY,
-            HeaderValue::from_static("strict-origin-when-cross-origin"),
-        ));
 
     let mut app = Router::new()
         .route("/", post(handler::handle_request))
@@ -230,7 +245,15 @@ pub async fn start_server(
         });
         let console_router = console::router().with_state(console_state);
         app = app
-            .nest("/console", console_router)
+            // The Content-Security-Policy layer goes on at the nest, so it
+            // covers every route the console router holds by then.
+            .nest(
+                "/console",
+                console_router.layer(SetResponseHeaderLayer::overriding(
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    console::html_policy,
+                )),
+            )
             // Redirect /console/ (trailing slash) to /console so the nested
             // root route matches. Browsers and users naturally add trailing slashes.
             .route(
@@ -239,12 +262,75 @@ pub async fn start_server(
             );
     }
 
+    let requests = run_to_completion::Requests::new(
+        run_to_completion::MAX_REQUESTS_IN_FLIGHT,
+        request_timeout,
+    );
+    let app = with_request_layers(
+        app,
+        admission.clone(),
+        requests.clone(),
+        request_timeout,
+        tls_enabled,
+        dev_mode,
+        dev_allowed_hosts,
+    );
+
+    let served =
+        listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await;
+    // The listener has stopped, so no request can start. Wait for the ones
+    // still running: the caller releases the serving registration only when
+    // they ended.
+    requests
+        .after_listener(served, run_to_completion::REQUEST_DRAIN_TIMEOUT)
+        .await
+}
+
+/// The layers in front of every route, inside out: run the request on a task
+/// of its own, refuse it while the serving registration is lost, in dev mode
+/// refuse a browser or admin request for a foreign host (`dev_host_guard`),
+/// refuse a repeated header, add the security headers, bound the body read,
+/// and add HSTS under TLS.
+pub(crate) fn with_request_layers(
+    app: Router,
+    admission: registration::Admission,
+    requests: run_to_completion::Requests,
+    request_timeout: Duration,
+    tls_enabled: bool,
+    dev_mode: bool,
+    dev_allowed_hosts: std::sync::Arc<[String]>,
+) -> Router {
+    // Security headers applied to all responses.
+    let security_layers = ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ));
+
+    // Every route runs on a task of its own, so a client that closes the
+    // connection does not stop a request part way through its writes.
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        requests,
+        run_to_completion::run_to_completion,
+    ));
     // While the serving registration is lost, every route answers
     // ServiceUnavailable before its handler runs.
     let app = app.layer(axum::middleware::from_fn_with_state(
-        admission.clone(),
+        admission,
         registration::refuse_while_unregistered,
     ));
+
+    // Dev-mode host guard. Added before the security headers so its 403s carry
+    // them; it still runs before every handler and before authentication.
+    let app = dev_host_guard::install(app, dev_mode, dev_allowed_hosts);
 
     // Refuse a repeated host or authorization header on every route, then
     // apply security headers to all routes (the refusal carries them too).
@@ -259,16 +345,14 @@ pub async fn start_server(
         .layer(RequestBodyTimeoutLayer::new(request_timeout));
 
     // Add HSTS header only when TLS is enabled.
-    let app = if tls_enabled {
+    if tls_enabled {
         app.layer(SetResponseHeaderLayer::overriding(
             axum::http::header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=63072000; includeSubDomains"),
         ))
     } else {
         app
-    };
-
-    listener::serve_app(listener, app, request_timeout, tls, pid_file, admission).await
+    }
 }
 
 /// GET /health — REQ-OBS-006.

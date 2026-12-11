@@ -487,7 +487,11 @@ async fn ensure_ttl_bucket_registration(
         cdrs_tokio::query_values!(table_id, generation_bytes, entry.bucket, entry.shard),
         "confirm restored TTL bucket registration",
     )
-    .await?;
+    .await
+    .and_then(|rows| {
+        crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(rows), Err)
+    })
+    .map_err(crate::cassandra_util::written)?;
     if visible.is_empty() {
         return Err(StorageError::Transient(
             "TTL bucket restoration is not yet visible at quorum".to_owned(),
@@ -531,7 +535,8 @@ pub(crate) async fn insert_ttl_entry(
         ),
         "ttl_reconcile_precheck",
     )
-    .await?;
+    .await
+    .map_err(crate::cassandra_util::written)?;
     if let Some(row) = existing.first() {
         let state: Option<String> = row.get_by_name("state").ok().flatten();
         if TtlWorkState::parse(state.as_deref())? == TtlWorkState::Pending {
@@ -1351,6 +1356,7 @@ mod tests {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         }
     }
 

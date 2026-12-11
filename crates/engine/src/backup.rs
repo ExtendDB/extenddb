@@ -22,9 +22,9 @@ use extenddb_core::backup_format::{BackupArn, check_store_prefix_table_name, is_
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BackupDescription, BillingMode, CreateTableInput, GlobalSecondaryIndexInfo,
-    LocalSecondaryIndexInfo, ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails,
-    SseDescription, StreamSpecification, TableDescription, TableStatus,
+    BackupDescription, BillingMode, GlobalSecondaryIndexInfo, LocalSecondaryIndexInfo,
+    ProvisionedThroughput, RestoreSummary, SourceTableFeatureDetails, SseDescription,
+    StreamSpecification, TableDescription, TableStatus,
 };
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::{
@@ -324,7 +324,7 @@ where
         + 'static,
 {
     let desc = match probe {
-        Ok(desc) if desc.table_status == TableStatus::Active => desc,
+        Ok(desc) if desc.table_status.serves() => desc,
         Ok(_) => {
             return Err(create_backup_storage_err_to_dynamo(
                 StorageError::TableNotActive(table_name.to_owned()),
@@ -1043,50 +1043,27 @@ pub(crate) async fn finish_backup_delete<S: BackupCatalog + ?Sized>(
 /// [`overrides`].
 const UNSUPPORTED_RESTORE_TABLE_OVERRIDE_FIELDS: [&str; 1] = ["VectorIndexOverride"];
 
-/// The rules that depend only on the request itself: a PROVISIONED override
-/// needs a throughput, and a throughput must be well formed. Checked before
-/// anything is read from storage.
+/// The rules that depend only on the request itself, checked before anything
+/// is read from storage: a PROVISIONED override needs a throughput, and each
+/// throughput member is at least 1, the service model's constraint (both
+/// with the service's texts, measured on DynamoDB on 13 and 14 Nov 2026).
+/// The throughput overrides are checked against the backup's billing mode
+/// when they are applied ([`overrides`]).
 fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), DynamoDbError> {
     if matches!(overrides.billing_mode, Some(BillingMode::Provisioned))
         && overrides.provisioned_throughput.is_none()
     {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: ProvisionedThroughputOverride must \
-             be specified when BillingModeOverride is PROVISIONED"
-                .to_owned(),
-        ));
+        return Err(overrides::throughput_required(None, overrides.billing_mode));
     }
 
-    if let Some(throughput) = &overrides.provisioned_throughput {
-        let input = CreateTableInput {
-            billing_mode: Some(BillingMode::Provisioned),
-            provisioned_throughput: Some(throughput.clone()),
-            ..Default::default()
-        };
-        extenddb_core::validation::validate_provisioned_throughput(&input)?;
-    }
-    Ok(())
-}
-
-/// The rule that needs the backup's own billing mode: a throughput override
-/// is only meaningful if the restored table is PROVISIONED.
-fn validate_override_for_source(
-    overrides: &RestoreTableOverrides,
-    source_billing_mode: &str,
-) -> Result<(), DynamoDbError> {
-    let effective = overrides
-        .billing_mode
-        .unwrap_or(if source_billing_mode == "PAY_PER_REQUEST" {
-            BillingMode::PayPerRequest
-        } else {
-            BillingMode::Provisioned
-        });
-    if overrides.provisioned_throughput.is_some() && effective == BillingMode::PayPerRequest {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: ProvisionedThroughputOverride can \
-             only be specified with BillingModeOverride PROVISIONED"
-                .to_owned(),
-        ));
+    if let Some(throughput) = &overrides.provisioned_throughput
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            throughput.read_capacity_units,
+            throughput.write_capacity_units,
+            "provisionedThroughputOverride",
+        )
+    {
+        return Err(e);
     }
     Ok(())
 }
@@ -1135,11 +1112,15 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
     })
 }
 
-/// The `SerializationException` the overrides' parse gives a top-level override
-/// member whose JSON kind is not the model's. The parse reads a
-/// `ProvisionedThroughputOverride` list of two integers and a
-/// `BillingModeOverride` object of one key with no error (#1106). Reads no
-/// storage.
+/// The `SerializationException` for a top-level override member whose JSON
+/// kind is not the model's. An index override's kind is a list whose entries
+/// are objects; a null entry is left to the later checks. An index override
+/// of another kind gets the text that names it, whatever its entries hold,
+/// and another member gets the text of the overrides' parse. The parse reads
+/// two members of another kind with no error (#1106): a
+/// `ProvisionedThroughputOverride` list of two integers, and a
+/// `BillingModeOverride` object whose one key is `PROVISIONED` or
+/// `PAY_PER_REQUEST` and whose value is null. Reads no storage.
 pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
     let wrong_kinds: serde_json::Map<String, Value> = body
         .as_object()
@@ -1147,7 +1128,11 @@ pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
         .flatten()
         .filter(|(member, value)| match member.as_str() {
             "BillingModeOverride" => !value.is_string(),
-            "GlobalSecondaryIndexOverride" | "LocalSecondaryIndexOverride" => !value.is_array(),
+            "GlobalSecondaryIndexOverride"
+            | "LocalSecondaryIndexOverride"
+            | "VectorIndexOverride" => !value
+                .as_array()
+                .is_some_and(|l| l.iter().all(|e| e.is_object() || e.is_null())),
             "ProvisionedThroughputOverride"
             | "OnDemandThroughputOverride"
             | "SSESpecificationOverride" => !value.is_object(),
@@ -1156,6 +1141,15 @@ pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
         .map(|(member, value)| (member.clone(), value.clone()))
         .collect();
     let wrong_kinds = Value::Object(wrong_kinds);
+    for member in [
+        "GlobalSecondaryIndexOverride",
+        "LocalSecondaryIndexOverride",
+        "VectorIndexOverride",
+    ] {
+        if wrong_kinds.get(member).is_some_and(|v| !v.is_null()) {
+            return Err(crate::serialization_exception(member.to_owned()));
+        }
+    }
     parse_restore_table_overrides(&wrong_kinds)?;
     overrides::IndexOverrides::parse(&wrong_kinds).map(drop)
 }
@@ -1268,10 +1262,10 @@ where
 /// checked by the job once its record exists, the design's 5.3 step 4); the
 /// steps below are the legacy path's: (6) refuse what no backend restores
 /// faithfully from an in-catalog backup (multi-part key, vector indexes);
-/// (7) check the throughput override against the backup's billing mode,
-/// build the target's `CreateTableInput`, and apply the index and on-demand
-/// throughput overrides to it, refusing what the service refuses
-/// ([`overrides`]); (8) validate that input as CreateTable does; (9) refuse
+/// (7) build the target's `CreateTableInput` and apply the overrides to it,
+/// checking the throughput overrides against the backup's billing mode and
+/// refusing what the service refuses ([`overrides`]); (8) validate that
+/// input as CreateTable does; (9) refuse
 /// while a maintenance command holds the catalog's claim
 /// ([`refuse_while_maintenance_held`]), then take the job permit, last among
 /// the checks (`LimitExceededException` for either; the permit when none is
@@ -1378,15 +1372,16 @@ where
     source.ensure_restorable().map_err(storage_err_to_dynamo)?;
 
     // 7.
-    validate_override_for_source(&overrides, &source.billing_mode)?;
     let mut input = source.restore_input(target_table_name, &overrides);
-    index_overrides.apply(&mut input, overrides.billing_mode)?;
+    index_overrides.apply(&mut input, &overrides)?;
 
     // 8. A stored definition the service would refuse at CreateTable is
     // refused here too (the service re-validates on restore): a backup row
-    // is data, and data can be wrong. Only CreateTable's rules apply, so a
-    // table CreateTable or UpdateTable accepted restores.
-    extenddb_core::validation::validate_create_table(&input, limits)?;
+    // is data, and data can be wrong. CreateTable's rules apply except the
+    // one that refuses a key schema naming an attribute twice (for the table
+    // and for a GSI): 1.0.0's CreateTable accepted three such GSI rows and an
+    // UpdateTable index `Create` accepted them, so such a table restores.
+    extenddb_core::validation::validate_recorded_table(&input, limits)?;
     let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
     // 9. The maintenance claim, then the permit last: every refusal above

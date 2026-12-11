@@ -20,6 +20,7 @@ from lifecycle_helpers import (
     PG_ADMIN_PASS,
     PG_ADMIN_USER,
     PG_CONN,
+    PG_USER,
     _drop_database,
     _fail_if_no_binary,
     _fail_if_no_pg,
@@ -28,6 +29,7 @@ from lifecycle_helpers import (
     _patch_config_port,
     _pg_args,
     _run_extenddb,
+    _set_run_dir,
     _wait_for_server,
 )
 
@@ -238,6 +240,7 @@ class TestCliLifecycle:
         # Serve (daemonizes)
         result = _run_extenddb("serve", config=cli_env["config_path"])
         assert result.returncode == 0
+        assert "has not answered /health" not in result.stderr, result.stderr
 
         # Wait for server to be healthy
         assert _wait_for_server(cli_env["port"]), "Server did not become healthy"
@@ -283,6 +286,155 @@ class TestCliLifecycle:
         """extenddb serve without init should fail."""
         result = _run_extenddb("serve", config=cli_env["config_path"], check=False)
         assert result.returncode != 0
+
+    def test_serve_fails_when_the_daemon_reaches_the_catalog_connection_limit(self, cli_env):
+        """serve exits 1 when the daemon exits before it answers /health, later than
+        the 3 s serve used to watch. Here the catalog database admits one session.
+        The catalog check of serve before the fork opens one at a time and passes.
+        The daemon holds its registration on one, and its next session waits for a
+        free one until its connect timeout of 10 s."""
+        import psycopg2
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        admin = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+        admin.autocommit = True
+        limit = 'ALTER DATABASE "{}" CONNECTION LIMIT {}'.format
+        try:
+            cur = admin.cursor()
+            cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = %s", (PG_USER,))
+            if cur.fetchone() == (True,):
+                pytest.skip("PostgreSQL applies no connection limit to a superuser")
+            cur.execute(limit(cli_env["db_name"], 1))
+            started = time.monotonic()
+            result = _run_extenddb("serve", config=cli_env["config_path"], check=False, timeout=180)
+            took = time.monotonic() - started
+        finally:
+            admin.cursor().execute(limit(cli_env["db_name"], -1))
+            admin.close()
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "exited during startup" in result.stderr, result.stderr
+        assert 3 < took < 60, f"the daemon failed after {took:.1f} s"
+
+    def test_serve_reports_a_daemon_still_starting_after_its_wait(self, cli_env):
+        """A daemon that has not answered /health 60 s after the fork is reported
+        started with a warning, and goes on: here its startup waits on a lock
+        that the test holds in its catalog."""
+        import psycopg2
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        holder = psycopg2.connect(PG_ADMIN_CONN + "/" + cli_env["db_name"])
+        try:
+            holder.cursor().execute("LOCK TABLE vector_indexes IN ACCESS EXCLUSIVE MODE")
+            started = time.monotonic()
+            result = _run_extenddb("serve", config=cli_env["config_path"], check=False, timeout=180)
+            took = time.monotonic() - started
+        finally:
+            holder.close()
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "has not answered /health within 60 seconds; it is still starting" in result.stderr, (
+            result.stderr
+        )
+        assert 60 <= took < 90, f"serve returned after {took:.1f} s"
+        assert _wait_for_server(cli_env["port"]), "the daemon did not finish starting"
+
+    def test_serve_checks_the_port_a_daemon_bound_with_port_0(self, cli_env):
+        """With --port 0 the system picks the daemon's port, and serve checks that
+        port: it reports the daemon started at once and names the port. The PID
+        file is named for that port, so status and stop find the daemon there."""
+        import re
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        result = _run_extenddb(
+            "serve", "--port", "0", config=cli_env["config_path"], check=False, timeout=180
+        )
+        # The banner names the bound port before the fork, so the daemon is
+        # stopped on that port also when a check below fails.
+        port = re.search(r"starting on 127\.0\.0\.1:(\d+)", result.stdout).group(1)
+        try:
+            started = re.search(r"server started \(pid (\d+), 127\.0\.0\.1:(\d+)\)", result.stdout)
+            assert result.returncode == 0 and started, result.stdout + result.stderr
+            pid = started.group(1)
+            assert "has not answered /health" not in result.stderr, result.stderr
+            assert started.group(2) == port != "0", result.stdout
+            status = _run_extenddb("status", "--port", port, config=cli_env["config_path"])
+            assert status.stdout == f"extenddb is running on port {port} (pid {pid})\n"
+        finally:
+            stop = _run_extenddb("stop", "--port", port, config=cli_env["config_path"], check=False)
+        assert (stop.returncode, stop.stdout) == (0, f"extenddb stopped (pid {pid})\n"), stop.stderr
+
+    def test_catalog_check_refuses_beside_a_daemon_configured_with_port_0(self, cli_env):
+        """With port = 0 in the configuration, the PID file is named for the
+        port the system picked. catalog-check reads the configuration's port, so
+        it looks at every PID file in the run directory and refuses to run
+        beside the daemon. The test gives the daemon a run directory of its
+        own, because the default one also holds the PID files of other
+        servers, such as the shared test server."""
+        import re
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], 0)
+        _set_run_dir(cli_env["config_path"], cli_env["run_dir"])
+        result = _run_extenddb("serve", config=cli_env["config_path"], check=False, timeout=180)
+        port = re.search(r"starting on 127\.0\.0\.1:(\d+)", result.stdout).group(1)
+        try:
+            started = re.search(r"server started \(pid (\d+), ", result.stdout)
+            assert result.returncode == 0 and started, result.stdout + result.stderr
+            check = _run_extenddb(
+                "catalog-check", "--fix", config=cli_env["config_path"], check=False
+            )
+            assert (check.returncode, check.stdout) == (1, ""), check.stdout + check.stderr
+            assert (
+                f"Server is running (PID {started.group(1)}). Stop it with `extenddb stop` "
+                "before running catalog-check." in check.stderr
+            ), check.stderr
+        finally:
+            _run_extenddb("stop", "--port", port, config=cli_env["config_path"], check=False)
+
+    def test_serve_reports_a_daemon_that_exits_at_startup_without_a_probe_timeout(
+        self, cli_env, tmp_path
+    ):
+        """serve drops its copy of the listening socket before it waits for the
+        daemon. A daemon that exits at startup, here on a TLS certificate that
+        does not parse, is reported failed without waiting out a /health probe
+        (3 s) on a socket that nothing serves."""
+        import re
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        bad_cert = tmp_path / "bad-cert.pem"
+        bad_cert.write_text("not a certificate\n")
+        config = open(cli_env["config_path"]).read()
+        config, n = re.subn(r"(?m)^cert_path = .*$", f'cert_path = "{bad_cert}"', config, count=1)
+        assert n == 1
+        open(cli_env["config_path"], "w").write(config)
+        started = time.monotonic()
+        result = _run_extenddb("serve", config=cli_env["config_path"], check=False)
+        took = time.monotonic() - started
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "exited during startup" in result.stderr, result.stderr
+        assert took < 2, f"serve reported the failed start after {took:.1f} s"
 
     def test_destroy_without_yes_fails(self, cli_env):
         """extenddb destroy without --yes should fail."""
@@ -394,6 +546,93 @@ class TestCliLifecycle:
 
         # Stop
         _run_extenddb("stop", config=cli_env["config_path"])
+
+    def test_daemon_resolves_relative_paths_from_its_start_directory(self, cli_env, tmp_path):
+        """serve without --foreground keeps the directory it was started in as
+        its working directory, so the relative run_dir, TLS files and import
+        and export roots of its config resolve there, as with --foreground,
+        and so do relative paths in requests. The fixture's teardown stops
+        the daemon."""
+        import platform
+        import re
+        import shutil
+
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        shutil.copytree(cli_env["tls_dir"], tmp_path / "tls")
+        config = (tmp_path / "extenddb.toml").read_text()
+        for pattern, line in (
+            (r"(?m)^cert_path = .*$", 'cert_path = "tls/cert.pem"'),
+            (r"(?m)^key_path = .*$", 'key_path = "tls/key.pem"'),
+            (r"(?m)^# run_dir = .*$", 'run_dir = "rel-run"'),
+        ):
+            config, n = re.subn(pattern, line, config, count=1)
+            assert n == 1, pattern
+        config += '\n[import]\npaths = ["rel-imports"]\n\n[export]\npaths = ["rel-exports"]\n'
+        (tmp_path / "extenddb.toml").write_text(config)
+
+        result = _run_extenddb("serve", config="extenddb.toml", cwd=tmp_path, check=False)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _wait_for_server(cli_env["port"]), "Server did not become healthy"
+        for root in ("rel-imports", "rel-exports"):
+            assert (tmp_path / root).is_dir(), root
+        pid_file = tmp_path / "rel-run" / f"extenddb-{cli_env['port']}.pid"
+        assert pid_file.is_file(), f"no PID file at {pid_file}"
+        if platform.system() == "Linux":
+            # A relative FilePath or FileSource.Path resolves against it.
+            cwd = os.readlink(f"/proc/{int(pid_file.read_text())}/cwd")
+            assert cwd == os.path.realpath(tmp_path), cwd
+
+    def test_daemon_runs_in_root_when_serve_cannot_enter_its_start_directory(
+        self, cli_env, tmp_path
+    ):
+        """When serve cannot enter the directory it was started in, it warns and
+        the daemon runs in / as before. Every path in this configuration is
+        absolute, so the daemon serves. The fixture's teardown stops it."""
+        import platform
+        import re
+        import subprocess
+
+        if os.geteuid() == 0:
+            pytest.skip("root can enter a directory of mode 000")
+        _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        config = open(cli_env["config_path"]).read()
+        config, n = re.subn(
+            r"(?m)^# run_dir = .*$", f'run_dir = "{cli_env["run_dir"]}"', config, count=1
+        )
+        assert n == 1
+        open(cli_env["config_path"], "w").write(config)
+        start_dir = tmp_path / "no-entry"
+        start_dir.mkdir()
+        try:
+            # The child takes the permissions of its start directory away
+            # after it enters it and before serve runs, as `chmod 000 .` in a
+            # shell would.
+            result = subprocess.run(
+                [cli_env["binary"], "serve", "--config", cli_env["config_path"]],
+                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                cwd=start_dir, preexec_fn=lambda: os.chmod(".", 0),
+            )
+        finally:
+            start_dir.chmod(0o755)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (
+            "WARNING: serve cannot enter the directory it was started in" in result.stderr
+        ), result.stderr
+        assert _wait_for_server(cli_env["port"]), "Server did not become healthy"
+        if platform.system() == "Linux":
+            pid_file = os.path.join(cli_env["run_dir"], f"extenddb-{cli_env['port']}.pid")
+            with open(pid_file) as f:
+                assert os.readlink(f"/proc/{int(f.read())}/cwd") == "/"
 
 
 class TestCliMultiInstance:

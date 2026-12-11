@@ -103,61 +103,275 @@ cargo build --release --locked --no-default-features --features sqlite,dev-mode 
 ```
 
 Flow (mirrors the container release: candidate first, promotion is a
-deliberate second step):
+deliberate second step, each a separately approved workflow run):
 
-1. Land the release state on `main`. Bump the workspace version and the 13
-   `=X.Y.Z` pins in the root `[workspace.dependencies]`, regenerate the four
-   license notices, and bump `npm/package.json` to match. Tag that commit
-   `vX.Y.Z` and push the tag. The tagged commit itself must carry the matching
-   `npm/package.json`. The launcher runs only a binary of its own release.
+1. Land the release state on `main`. With the release PR ("The release PR"
+   below), the PR carries every change this step lists except the upgrade
+   notes: a maintainer's PR assembles them, and it merges before the release
+   PR. Merging the release PR creates the tag `vX.Y.Z` on the merge commit
+   and a draft GitHub release. By hand: bump the workspace version and the 13
+   `=X.Y.Z` pins in the root `[workspace.dependencies]`, the version in
+   `.release-please-manifest.json`, the workspace entries of `Cargo.lock`
+   (`cargo update --workspace`) and the sample output in
+   `docs/install-from-source.md`, regenerate the four license notices, and
+   bump `npm/package.json` to match. A hand release that leaves the manifest
+   behind makes `prepare-release-pr` refuse every later release PR. Tag that
+   commit `vX.Y.Z` and push the tag. The tagged commit itself must carry the
+   matching `npm/package.json`. The launcher runs only a binary of its own
+   release.
    On a tag whose `package.json` lags the workspace version, the launcher
    tests would fail on every build leg. The publish gate refuses such a tag
    before any build. The container release uses the same tag. For a release
    that ships a catalog migration, the release commit also raises
    `RELEASED_THROUGH` to the last migration. That commit holds the checksum
    lines that the checksum test prints (CONTRIBUTING.md, "Adding a catalog
-   migration"). The gate jobs of the release workflows run
+   migration"); `devtools/freeze-migrations --release-version X.Y.Z` makes
+   both edits. The gate jobs of the release workflows run
    `devtools/check-released-through` on the tag and refuse it otherwise.
+   In a release by hand, run `devtools/upgrade-notes assemble X.Y.Z` after
+   the last PR of the release merges and before you bump the workspace
+   version (it refuses a version that is not above it), and commit its
+   changes in the release commit. The tag then carries the upgrade manual
+   with the release's entries (`docs/manuals/upgrade-notes/README.md`). A
+   note that merges later ships in the next release.
 2. Rehearse first. Before the tag is pushed, run `devtools/release-dry-run`
-   on the release commit: it runs the image workflows' gate and build steps
-   on a developer's machine for the host's architecture (`--crates` adds
-   the crates.io verify steps on the release's pinned toolchain), and a
-   failure there costs a new commit, not a new version. Then push the tag
-   and dispatch `npm-publish`, `release-dev-image` and `release-image` (once
-   per backend image) against it with `dry_run` checked. Each runs its
+   on the release commit (with the release PR, on its head commit before
+   merging it, since the merge creates the tag): it runs the image
+   workflows' gate and build steps on a developer's machine for the host's
+   architecture (`--crates` adds the crates.io verify steps on the
+   release's pinned toolchain), and a failure there costs a new commit, not
+   a new version. Then push the tag (or merge the release PR) and dispatch
+   `npm-publish`, `release-dev-image` and `release-image` (once per backend
+   image) against it with `dry_run` checked. Each runs its
    gates and its builds as for the release (the image workflows: both
    architectures, smoke tests, scans and SBOMs; the npm workflow: the five
    platform binaries, their smoke tests and the launcher suite) and
    publishes nothing. The `protect-release-tags` ruleset blocks any update
    or deletion of a `v*` tag, so a rehearsal failure that needs a code
-   change after the tag is pushed takes the next patch version.
+   change after the tag is pushed costs the version.
 3. A maintainer dispatches the container and npm publish workflows
    independently against the tag; the crates.io workflow runs last, after
    `promote-image`. Dispatch the `npm-publish` workflow from `main` with the
-   tag as input.
-   The gate validates shape, existence, ancestry against `main`, and the
-   version match. Five native runners build, smoke test, and run the full
-   launcher suite against their own binary. Only after all five pass does the
-   reviewer-gated `npm` environment release the token, and everything is
-   published with `--provenance` under the `candidate` dist-tag. Nothing
-   reaches `latest`.
-4. Verify the candidate from a clean machine:
-   `npm install @extenddb/dev@candidate` and run a smoke script in both storage
-   modes.
-5. Promote, one dist-tag move per package:
+   tag and `action: candidate`. The gate validates shape, existence,
+   ancestry against `main`, and the version match. Five native runners
+   build, smoke test, and run the full launcher suite against their own
+   binary. Only after all five pass does the reviewer-gated `npm`
+   environment release the OIDC credential, and everything is published
+   with provenance under the `candidate` dist-tag. Nothing reaches
+   `latest`. The run then installs the candidate back from the public
+   registry on all five platforms and requires both packages at `X.Y.Z`,
+   verified registry signatures and provenance attestations on both, the
+   binary reporting `X.Y.Z`, the launcher resolving its platform package on
+   its own, and the launcher suite passing in both storage modes
+   (`.github/workflows/npm-verify-matrix.yml`).
+4. Dispatch `npm-publish` again with the same tag and `action: promote`. The
+   gate additionally requires every package of the release to be on the
+   registry at `X.Y.Z` with a provenance attestation whose signed statement
+   names this repository, `npm-publish.yml` and `main`, and refuses to move
+   `latest` backwards; the five verify legs run again; then, after a second
+   reviewer approval, the run re-reads every `latest`, adds and removes a
+   transient tag on every package (a write, which proves the OIDC credential
+   and the dist-tag permission on each entry before `latest` moves), moves
+   `latest` to `X.Y.Z` on each platform package and the launcher with `npm
+   dist-tag add` over the same OIDC credential, and reads every tag back from
+   the registry. No maintainer login or token is involved. Re-running
+   `promote` for the version `latest` already holds exercises the whole path
+   and leaves every durable tag as it was.
 
-   ```
-   npm dist-tag add @extenddb/dev@X.Y.Z latest
-   npm dist-tag add @extenddb/linux-x64@X.Y.Z latest        # and the other four
-   ```
+Anyone with dispatch rights dispatches either step; a reviewer of the `npm`
+environment other than the dispatcher approves each run. The release does
+not depend on one maintainer's npm account. Admin bypass must be off for
+`npm`, as it is for `crates-io`, so an administrator's own dispatch also
+waits for another reviewer. Check it with the same command as for
+`crates-io`:
+
+```bash
+gh api repos/ExtendDB/extenddb/environments/npm \
+  --jq '{can_admins_bypass, rules: [.protection_rules[] | {type, prevent_self_review, reviewers: [.reviewers[]? | .reviewer.login // .reviewer.slug]}]}'
+```
+
+It prints `can_admins_bypass` false once the setting is off.
 
 One-time registry and repo setup, in order: create the npm org `extenddb`.
 The launcher ships as the scoped `@extenddb/dev` rather than an unscoped
 `extenddb`, because npm's package-name similarity filter refuses the latter
-against the long-established `extend` package. Then create a granular
-automation token scoped to the `@extenddb` scope with publish permission only,
-and create the GitHub environment `npm` with deployment branch rule `main`,
-required reviewers, and the token as `NPM_TOKEN`.
+against the long-established `extend` package. Publish each of the six
+packages once as a `0.0.0` placeholder under the `placeholder` dist-tag from a
+maintainer machine (npm needs the package to exist before a trusted publisher
+can be configured). Create the GitHub environment `npm` with deployment branch
+rule `main`, required reviewers and admin bypass off; it holds no secrets.
+Then on npmjs.com, for each of the six packages, add a trusted publisher for
+GitHub Actions (organization `ExtendDB`, repository `extenddb`, workflow
+`npm-publish.yml`, environment `npm`) with `npm publish` and "Allow npm
+dist-tag" both allowed; the promote step fails naming that setting if it is
+off.
+
+### The release PR
+
+`release.yml` keeps one PR, `chore(release): X.Y.Z`, open against `main`.
+On every push to `main`, release-please (`release-please-config.json`,
+`.release-please-manifest.json`) reads the conventional commit subjects since
+the last release tag and rebuilds the PR on the new `main`
+(`"always-update": true`).
+
+Every release from `main` is a minor release (`"versioning":
+"always-bump-minor"`), whatever the commit types: `docs/versioning.md` ships
+a change that makes ExtendDB answer a request as DynamoDB does in a minor
+release (or a patch release when it closes a security issue), and most
+fixes are such changes. A `!` or a `BREAKING
+CHANGE:` footer is listed in the changelog and does not make a major
+release. For a patch or a major release, merge a commit whose body has a
+`Release-As: X.Y.Z` footer; the next run proposes that version.
+`prepare-release-pr` accepts only the next minor version or a version that
+the message of a commit on `main` since the last release names in such a
+footer, so a footer that a `BEGIN_COMMIT_OVERRIDE` block gains after the
+merge is refused.
+
+A change that `docs/versioning.md` allows only in a major release, such as
+the removal of a deprecated item, needs a `Release-As: X+1.0.0` footer in
+the same PR or before the next release. A patch release from `main` carries
+everything merged since the last release, so ask for one only when every
+commit since then is a change that `docs/versioning.md` ("What a release can
+change") allows in a patch release: none adds an operation, a configuration
+key, a CLI flag, a breaking catalog migration or a backup format version,
+deprecates an item, raises the minimum Rust version, changes the behavior
+that the README lists for a beta backend, ends support for a database
+version, or changes how ExtendDB answers a DynamoDB request other than to
+fix a security issue. `devtools/freeze-migrations` refuses only the breaking
+migration; the release PR's reviewer checks the rest.
+
+A release needs at least one commit that the changelog shows: a `feat`,
+`fix`, `perf` or `revert` commit, a breaking change, or a commit with a
+`Release-As:` footer. Commits of the other types (`build`, `chore`, `ci`,
+`docs`, `refactor`, `style`, `test`) alone open no release PR. So a
+dependency update that fixes a security issue is titled `fix(deps): ...`,
+not `build(deps): ...`. To release with no such commit, merge a commit
+`chore: release X.Y.Z` with a `Release-As: X.Y.Z` footer; the changelog
+lists it under Chores. CONTRIBUTING.md says how release-please reads a PR
+description.
+
+The PR changes `CHANGELOG.md` and every line between
+`x-release-please-start-version` and `x-release-please-end` markers: the
+workspace version and the 13 pins in `Cargo.toml`, and two lines of sample
+output in `docs/install-from-source.md`. By JSON path it also changes
+the version and the five pins in `npm/package.json`. A version shortly
+after the word `extenddb` in `docs/`, `docker/` or `README.md` (sample
+output, an image tag) that is not between markers keeps the old version,
+and `doc_version_literals` fails on the release PR. A stale pin in
+`Cargo.toml` fails cargo. Nothing checks other versions. A new line that
+carries the version in one of these files needs markers. A new file that
+carries the version also needs an entry in `extra-files` in
+`release-please-config.json` (markers, or a JSON path for a JSON file). The
+checks on release-please's commit read their list of files from that config
+on `main`, so the entry is all they need.
+
+Two more jobs then finish the PR. The first, `prepare-release-pr`, refuses
+the PR's branch unless it is one release-please commit on top of `main` that
+changes only `CHANGELOG.md` and the version lines, and refuses a version
+other than the next minor version after the highest release tag on `main` or
+a higher version that a `Release-As:` footer on `main` since that tag names.
+Do not push to the branch: a commit pushed there stops the jobs until the
+next push to `main` rebuilds the branch. The job then makes `Cargo.lock`
+(`cargo update --workspace`; it fails if an entry other than the workspace
+crates changes), the four license notices, and the migration freeze
+(`devtools/freeze-migrations --release-version X.Y.Z`, CONTRIBUTING.md
+"Adding a catalog migration"). The second job, `push-release-pr`, refuses a
+change to any file that `.github/release-pr-files.txt` does not list, and
+checks the content again: in `Cargo.lock` only the workspace crates'
+versions may change, and in the migration files only the `RELEASED_THROUGH`
+line and `Released` entries added at the end of each table. It then commits
+the result to the PR's branch: push-release-pr's commit. Until that commit
+lands, the checks on release-please's own commit fail on the stale
+`Cargo.lock`; the checks that count are those on the head commit after it.
+The freeze refuses a breaking migration in a patch release; merge a commit
+with a `Release-As:` footer that names the next minor version, which
+overrides the older footer.
+
+A security fix ships in the next release from `main` with everything merged
+since the last one, and it is public on `main` before that release ships.
+
+The release PR does not write the upgrade manual
+(`docs/manuals/07-upgrade-manual.md`). Each PR that changes behavior adds a
+note file under `docs/manuals/upgrade-notes/`, not an entry in the manual
+(CONTRIBUTING.md). Before the release PR merges, a maintainer lands a normal
+PR that runs `devtools/upgrade-notes assemble X.Y.Z`, which moves the notes
+into the manual as `vX.Y.Z:` entries and deletes the note files; the PR also
+names the version by hand in "Current Status", "General Upgrade Procedure"
+and "Rollback Procedure". `assemble` writes the version into
+`docs/manuals/upgrade-notes-assembled.txt`. With no note file left,
+`devtools/upgrade-notes check` accepts the entries of that version above the
+workspace version until the release PR bumps it, and no other entry above
+it. Merge a note PR after the release PR, not between the two: the check
+then fails on `main`, and on the note PR's own run when that starts after
+the maintainer's PR merged. The release PR's reviewer checks that
+`docs/manuals/upgrade-notes/` holds only its README and that each
+`### vX.Y.Z:` entry above the last release names the PR's version. A
+`Release-As:` footer merged after the maintainer's PR changes the version,
+so a second PR redoes it by hand: it renames the `### vX.Y.Z:` entries, the
+version in the three sections and the version in
+`docs/manuals/upgrade-notes-assembled.txt`. `assemble` with the new version
+refuses, because the file names an unreleased version.
+
+The PR is reviewed and merged like any other. Its reviewer reads the
+changelog and the version: release-please takes a merged PR's commit message
+from a `BEGIN_COMMIT_OVERRIDE` block in that PR's description, which can be
+edited after the merge, so such a block can change the changelog and carry
+a `Release-As:` footer. Each push to `main` rebuilds the PR, and the jobs
+push to its branch again. The `main` ruleset's `require_last_push_approval`
+requires an approval of the most recent push, by someone other than the one
+who pushed it, and with that setting GitHub also dismisses an approval when
+the PR's merge base changes. So approve the PR after the last push to its
+branch, and merge it with no merge to `main` in between. Merging it creates
+the tag `vX.Y.Z` on the merge commit and a draft GitHub release whose body
+is the changelog section. If the tag already existed on another commit,
+release-please keeps it and the run fails; do not publish that tag or its
+draft release. Then publish as for a tag pushed by hand: the dry-run
+dispatches of step 2, steps 3 and 4, `promote-image` for the container
+images, and "Releasing to crates.io" below. Publish the draft release when
+the promotions are done, with `gh release edit vX.Y.Z --draft=false
+--latest`.
+
+A `v*` tag made by hand also stops releases. On a commit on `main`, at or
+above the release PR's version, it makes `prepare-release-pr` refuse every
+release PR. The `protect-release-tags` ruleset forbids deleting a tag, so only
+an admin can remove a stray one.
+
+One-time setup. The first two items apply as the changes of #1395 merge.
+The others switch the release PR on, in this order, once all of #1395 is
+merged; until then releases are made by hand, and maintainers push the
+tags as before.
+
+- Repository settings: allow squash merging only, and set its default
+  commit message to "Pull request title and description" (API:
+  `squash_merge_commit_title=PR_TITLE`, `squash_merge_commit_message=PR_BODY`),
+  so the subjects release-please reads are the titles the PR title check
+  validated and the footers it reads are in the PR descriptions. The `main`
+  ruleset's allowed merge methods and the merge queue's merge method become
+  `squash` only.
+- Required checks on `main`: the PR title check's `conventional` and, once
+  `release-pr.yml` exists, its `release-pr`, both from the GitHub Actions
+  app.
+- A GitHub App owned by the organization, installed on this repository only,
+  with read and write access to contents, pull requests and issues and no
+  other permission. A PR that the default `GITHUB_TOKEN` opens starts no
+  workflow, so the release PR would get no CI. With these permissions the
+  App can open, update and review PRs, push to any branch that no ruleset
+  protects, and create and edit tags and releases. It cannot push to `main`
+  or approve an environment.
+- A GitHub environment `release-please` with deployment branch rule
+  `branch: main`, no required reviewers, and the App's private key as the
+  secret `RELEASE_APP_PRIVATE_KEY`. Only the two jobs that mint the App's
+  token name this environment.
+- A new tag ruleset, `release-tag-creation`, on `refs/tags/v*` with the one
+  rule "Restrict creations" and the App as its only bypass actor. Today
+  anyone with write access can create a `v*` tag. A bypass actor bypasses
+  every rule of its ruleset, so the creation rule cannot go into
+  `protect-release-tags`, which keeps no bypass actors and still forbids
+  every update and deletion of a `v*` tag.
+- Last, the repository variable `RELEASE_APP_CLIENT_ID` with the App's client
+  id (the App's settings page, "Client ID"). Until it is set, every job of
+  `release.yml` is skipped, so `release.yml` can be on `main` before the
+  rest of the setup.
 
 ## Releasing to crates.io
 

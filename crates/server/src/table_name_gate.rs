@@ -22,7 +22,9 @@
 //!   pattern: ...`. When the name is also shorter than 3 or longer than 255
 //!   characters the message lists both clauses, the length first, joined by
 //!   `; ` under `2 validation errors detected:` (measured at `tableName`;
-//!   derived for the other locations). Locations: `tableName` for `TableName`,
+//!   at `tableCreationParameters.tableName` the service gave the two clauses
+//!   in either order, measured 2026-12-08; derived for the other locations).
+//!   Locations: `tableName` for `TableName`,
 //!   `targetTableName` and `sourceTableName` of RestoreTableToPointInTime (a
 //!   RestoreTableFromBackup `TargetTableName` is described below),
 //!   `tableCreationParameters.tableName`, `exclusiveStartTableName`,
@@ -55,13 +57,15 @@
 //!   answer of `extenddb_engine::check_restore_table_name`: `TableName must
 //!   be at least 3 characters long and at most 255 characters long` when its
 //!   length in UTF-16 code units is outside 3 to 255, and the clauses at
-//!   `targetTableName` otherwise. An override member of another JSON kind
-//!   that the overrides' parse refuses
-//!   (`extenddb_engine::check_restore_override_kinds`) and a `BackupArn` of
-//!   another account (the cross-account refusal) are answered before it
-//!   (measured 2026-11-20). The parse accepts a
-//!   `ProvisionedThroughputOverride` list of two integers and a
-//!   `BillingModeOverride` object of one key, which the service refuses
+//!   `targetTableName` otherwise. A top-level override member of another
+//!   JSON kind (`extenddb_engine::check_restore_override_kinds`) and a
+//!   `BackupArn` of another account (the cross-account refusal) are answered
+//!   before it (measured on 2026-11-20, 2026-11-21 and 2026-11-25, on
+//!   2026-12-03 for an account that exists, and on 2026-12-10 for
+//!   `VectorIndexOverride` and the entries of the index lists). The kind
+//!   check accepts a `ProvisionedThroughputOverride` list of two integers
+//!   and a `BillingModeOverride` object whose one key is `PROVISIONED` or
+//!   `PAY_PER_REQUEST` and whose value is null, which the service refuses
 //!   before the name (#1106).
 //! - A RestoreTableFromBackup `TargetTableName` or `BackupArn`, a
 //!   DescribeBackup or DeleteBackup `BackupArn` and a
@@ -73,8 +77,14 @@
 //!   refuses an UpdateContinuousBackups that enables recovery before this
 //!   check. A member of another JSON type written before it is answered
 //!   first by the service, which this check does not follow. The text is
-//!   the one the restore's other members of another JSON type get. The
-//!   service's texts and its member order are #1012.
+//!   `Start of structure or map found where not expected: ` and the
+//!   member's name, for example `TargetTableName`. The engine writes the
+//!   same form for a `GlobalSecondaryIndexOverride`,
+//!   `LocalSecondaryIndexOverride`, `OnDemandThroughputOverride` or
+//!   `SSESpecificationOverride` of another JSON type. A
+//!   `BillingModeOverride` or `ProvisionedThroughputOverride` of another
+//!   JSON type that its parse refuses gets the same prefix with the parse
+//!   error's text. The service's texts and its member order are #1012.
 //!
 //! The service reads `SourceTableName`, `TargetTableName` (both restores),
 //! `TableCreationParameters.TableName` (`ImportTable`),
@@ -120,7 +130,11 @@ pub(crate) fn check_table_name_chars(
             check_transact_items(input, &["Put", "Delete", "Update", "ConditionCheck"])
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
-            with_str(input, "ResourceArn", arn_gate::check_tag_resource_arn)
+            with_str(input, "ResourceArn", |arn| {
+                arn_gate::check_tag_resource_arn(arn, || {
+                    crate::request_tags::validate_request_tags(operation, input)
+                })
+            })
         }
         "DescribeStream" | "GetShardIterator" => {
             with_str(input, "StreamArn", arn_gate::check_stream_arn)
@@ -190,6 +204,7 @@ pub(crate) fn check_table_name_chars(
             // service refuses U+0000 in either (measured 2026-11-06).
             with_str(input, "ExclusiveStartStreamArn", arn_gate::check_stream_arn)
         }
+        _ if has_no_table_member(operation) => Ok(()),
         "Query" | "Scan" | "SearchVectors" => {
             check_name(input.get("TableName"), "tableName", operation, account_id)?;
             match input.get("IndexName").and_then(Value::as_str) {
@@ -224,6 +239,21 @@ fn with_str(
         Some(s) if !s.is_empty() => check(s),
         _ => Ok(()),
     }
+}
+
+/// True for an operation whose request has no member that holds a table name
+/// or ARN. The service ignores a `TableName` sent to one of them (measured
+/// 2026-11-21).
+pub(crate) fn has_no_table_member(operation: &str) -> bool {
+    matches!(
+        operation,
+        "DescribeLimits"
+            | "DescribeEndpoints"
+            | "GetRecords"
+            | "ExecuteStatement"
+            | "BatchExecuteStatement"
+            | "ExecuteTransaction"
+    )
 }
 
 fn pattern_clause() -> String {
@@ -604,6 +634,40 @@ mod tests {
         assert!(message("ListStreams", json!({})).is_none());
     }
 
+    #[test]
+    fn a_table_name_is_ignored_where_the_request_has_no_table_member() {
+        let own = "arn:aws:dynamodb:us-east-1:123456789012:table/";
+        let names = [
+            own.to_owned(),
+            format!("{own}a b"),
+            format!("{own}ab"),
+            "a*".to_owned(),
+            "ab".to_owned(),
+            "t\u{0}x".to_owned(),
+            format!("{own}t\u{0}x"),
+            "x".repeat(256),
+            "arn:aws:dynamodb:us-east-1:111122223333:table/abc".to_owned(),
+        ];
+        for op in [
+            "DescribeLimits",
+            "DescribeEndpoints",
+            "ExecuteStatement",
+            "BatchExecuteStatement",
+            "ExecuteTransaction",
+            "GetRecords",
+        ] {
+            for name in &names {
+                let input = json!({ "TableName": name });
+                assert_eq!(message(op, input.clone()), None, "{op} {name:?}");
+                assert_eq!(
+                    crate::authz_resource::cross_account::find(op, &input, "123456789012"),
+                    None,
+                    "{op} {name:?}"
+                );
+            }
+        }
+    }
+
     /// Measured 2026-11-07: 1, 2 and 256 characters get the sentence, alone
     /// and beside a bad `ExclusiveStartStreamArn`, in either member order; 3
     /// and 255 characters pass.
@@ -737,12 +801,14 @@ mod tests {
         }
     }
 
-    /// Measured on DynamoDB on 20, 21 and 25 Nov 2026: with a target name the
-    /// gate refuses, an override member of another JSON kind is answered first,
-    /// and a `BackupArn` of another account is passed on to the cross-account
-    /// refusal. Any other override fault keeps the name's answer. Each body has
-    /// the caller's `BackupArn` unless the row gives one. Only the type of a
-    /// `SerializationException` is checked (#1012).
+    /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and on 10 Dec 2026 for
+    /// `VectorIndexOverride` and the entries of the index lists:
+    /// with a target name the gate refuses, an override member of another JSON
+    /// kind is answered first, and a `BackupArn` of another account is passed
+    /// on to the cross-account refusal. Any other override fault keeps the
+    /// name's answer. Each body has the caller's `BackupArn` unless the row
+    /// gives one. Only the type of a `SerializationException` is checked
+    /// (#1012).
     #[test]
     fn a_refused_restore_target_name_is_answered_after_the_types_and_the_account() {
         let own =
@@ -752,6 +818,7 @@ mod tests {
         let pt = "ProvisionedThroughputOverride";
         let sse = "SSESpecificationOverride";
         let bm = "BillingModeOverride";
+        let vector = "VectorIndexOverride";
         let ser = "SerializationException";
         let len = "TableName must be at least 3 characters long and at most 255 characters long";
         let rows = [
@@ -760,12 +827,41 @@ mod tests {
             (json!({ "BackupArn": other }), "t\u{0}x", "passed"),
             (json!({ "BackupArn": other, gsi: [{}] }), "a*", "passed"),
             (json!({ "BackupArn": other, gsi: {} }), "a*", ser),
+            (json!({ "BackupArn": other, vector: 5 }), "a*", ser),
+            (json!({ "BackupArn": other, vector: {} }), "a*", ser),
+            (json!({ "BackupArn": other, gsi: [5] }), "a*", ser),
+            (
+                json!({ "BackupArn": other, "LocalSecondaryIndexOverride": [5] }),
+                "a*",
+                ser,
+            ),
+            (json!({ "BackupArn": other, vector: [5] }), "a*", ser),
+            (json!({ "BackupArn": other, gsi: [null] }), "a*", "passed"),
+            (
+                json!({ "BackupArn": other, "LocalSecondaryIndexOverride": [["li",
+                    [{ "AttributeName": "pk", "KeyType": "HASH" }],
+                    { "ProjectionType": "ALL" }]] }),
+                "a*",
+                ser,
+            ),
+            (
+                json!({ "BackupArn": other, gsi: [{ "IndexName": "gi",
+                    "KeySchema": [{ "AttributeName": "k", "KeyType": "FOO" }],
+                    "Projection": { "ProjectionType": "ALL" } }, 5] }),
+                "a*",
+                ser,
+            ),
             (json!({ gsi: {} }), "a*", ser),
             (json!({ gsi: {} }), "a b", ser),
             (json!({ "LocalSecondaryIndexOverride": {} }), "a*", ser),
             (json!({ sse: 5 }), "a*", ser),
             (json!({ pt: "x" }), "a*", ser),
             (json!({ "OnDemandThroughputOverride": 5 }), "a*", ser),
+            (json!({ vector: 5 }), "a*", ser),
+            (json!({ vector: {} }), "a*", ser),
+            (json!({ gsi: [5] }), "a*", ser),
+            (json!({ "LocalSecondaryIndexOverride": [5] }), "a*", ser),
+            (json!({ vector: [5] }), "a*", ser),
             (json!({ bm: 5 }), "a*", ser),
             (json!({ bm: "PAY", sse: 5 }), "a*", ser),
             (json!({ bm: "PAY" }), "a*", len),
@@ -791,7 +887,7 @@ mod tests {
             (json!({}), "a*", len),
             (
                 json!({ bm: null, gsi: null, "LocalSecondaryIndexOverride": null, pt: null,
-                    "OnDemandThroughputOverride": null, sse: null }),
+                    "OnDemandThroughputOverride": null, sse: null, vector: null }),
                 "a*",
                 len,
             ),

@@ -44,7 +44,7 @@ fuzz_target!(|data: &[u8]| {
     let Some(header) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return;
     };
-    let Ok(parsed) = parse_authorization(header) else {
+    let Ok(parsed) = parse_authorization(header, false) else {
         return;
     };
     // The cache derives one key per access key and scope date. The scope here

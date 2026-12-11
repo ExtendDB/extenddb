@@ -25,9 +25,7 @@ use crate::CassandraEngine;
 use crate::cassandra_util::{Stmt, get_column, query_optional};
 use crate::data::ddl::data_table_name;
 use crate::data::transaction_ledger::{LedgerOp, TransactionState};
-use crate::data::{
-    query_with_pk_sk_item_txnid_ts, query_with_pk_sk_txnid, query_with_txnid_ts_pk_sk, select_by_pk,
-};
+use crate::data::{query_with_pk_sk_item_txnid_ts, query_with_pk_sk_txnid, select_by_pk};
 
 /// What the transaction paths read from one base row.
 #[derive(Debug, Default)]
@@ -38,6 +36,9 @@ struct TransactionRow {
     created_to_prepare: bool,
     /// The row's `version` (`data::version`).
     version: Option<i64>,
+    /// The row's `item_data` as stored, which the PREPARE marker of a row
+    /// with a null `version` compares (`prepare_item`).
+    item_data: Option<String>,
 }
 
 /// Create a transaction conflict cancellation reason.
@@ -401,12 +402,12 @@ impl CassandraEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<(&str, &str, &str)>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         // T4.1: Request parsing and ledger creation
 
         // Validate: all operations in same account (same keyspace)
         if ops.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let first_account = transact_write_op_account_id(&ops[0]);
@@ -485,7 +486,32 @@ impl CassandraEngine {
                     txn_id,
                     started_at,
                 )
-                .await
+                .await?;
+                // The (old, new) image of each member: PREPARE's read for the
+                // old one, the request's item (Put) or the computed post-image
+                // (Update) for the new one.
+                ops.iter()
+                    .zip(&computed_items)
+                    .map(|(op, (post, pre))| {
+                        let parse = |json: &Option<String>| {
+                            json.as_deref()
+                                .map(serde_json::from_str::<Item>)
+                                .transpose()
+                                .map_err(|e| StorageError::Internal(e.to_string()))
+                        };
+                        let new = match op {
+                            TransactWriteOp::Put { item, .. } => Some((*item).clone()),
+                            TransactWriteOp::Update { .. } => parse(post)?,
+                            TransactWriteOp::Delete { .. }
+                            | TransactWriteOp::ConditionCheck { .. } => None,
+                        };
+                        let old = match op {
+                            TransactWriteOp::ConditionCheck { .. } => None,
+                            _ => parse(pre)?,
+                        };
+                        Ok((old, new))
+                    })
+                    .collect()
             }
             Err(reasons) => {
                 // T4.4: ROLLBACK phase
@@ -614,10 +640,11 @@ impl CassandraEngine {
                 .map_err(key_type_mismatch_cancel)?;
 
                 // Read existing item
-                let mut existing = self
+                let row = self
                     .fetch_item_for_transaction(key_info, item, None)
                     .await
                     .map_err(prepare_read_error_reason)?;
+                let existing = &row.item;
 
                 tracing::debug!(
                     "prepare Put: table={} pk_keys={:?} existing={}",
@@ -674,43 +701,19 @@ impl CassandraEngine {
                 // PREPARE acquisition order (see its doc comment): it removes the
                 // mutual-abort livelock that made repeated waits necessary in the
                 // first place, so a single wait-and-retry here resolves quickly.
-                let mut attempt = 0u32;
-                loop {
-                    attempt += 1;
-                    match self
-                        .prepare_item(key_info, item, txn_id, txn_timestamp, existing.is_none())
-                        .await
-                    {
-                        Ok(()) => break,
-                        Err(r) if r.code == "TransactionConflict" && attempt < 5 => {
-                            // Lost the INSERT IF NOT EXISTS race (new item), or
-                            // another transaction holds the prepare marker on an
-                            // existing row. Either way: wait for it to commit or
-                            // roll back, then re-evaluate our condition (if any).
-                            let committed = self.wait_for_commit_and_read(key_info, item).await?;
-                            match committed {
-                                Some(winner) => {
-                                    eval_condition(
-                                        *condition,
-                                        &winner,
-                                        maps,
-                                        *return_values_on_ccf,
-                                        Some(&winner),
-                                    )?;
-                                    // Condition passed against winner — overwrite.
-                                    existing = Some(winner);
-                                }
-                                None => {
-                                    // Winner rolled back; retry the insert.
-                                    existing = None;
-                                }
-                            }
-                        }
-                        // Retries exhausted: surface as a conflict, matching
-                        // DynamoDB's behaviour for persistent write contention.
-                        Err(r) => return Err(r),
-                    }
-                }
+                let existing = self
+                    .prepare_item_with_read_again(
+                        key_info,
+                        item,
+                        txn_id,
+                        txn_timestamp,
+                        true,
+                        row,
+                        *condition,
+                        maps,
+                        *return_values_on_ccf,
+                    )
+                    .await?;
                 Ok((None, Self::pre_commit_json(existing.as_ref())?))
             }
             TransactWriteOp::Delete {
@@ -730,10 +733,11 @@ impl CassandraEngine {
                 .map_err(key_type_mismatch_cancel)?;
 
                 // Read existing item
-                let existing = self
+                let row = self
                     .fetch_item_for_transaction(key_info, key, None)
                     .await
                     .map_err(prepare_read_error_reason)?;
+                let existing = &row.item;
 
                 // Evaluate condition
                 let empty = Item::new();
@@ -758,19 +762,19 @@ impl CassandraEngine {
                 // and in recovery (the generic created_to_prepare cleanup).
                 //
                 // Gated on `condition.is_some()`: an *unconditional* delete of a
-                // missing item is a no-op that must NOT plant a marker (DynamoDB
-                // lets two such deletes serialize without mutual cancellation —
-                // see test_deletes_of_missing_items_serialize). A delete of an
-                // item that already exists takes the plain UPDATE-IF marker on the
-                // real row below.
-                if condition.is_some() && existing.is_none() {
+                // missing item must NOT plant the INSERT marker (DynamoDB lets
+                // two such deletes serialize without mutual cancellation, see
+                // test_deletes_of_missing_items_serialize); it takes the
+                // UPDATE-IF marker below, as a delete of an item that already
+                // exists does on the real row.
+                let existing = if condition.is_some() && existing.is_none() {
                     self.check_partition_max_delete_timestamp(key_info, key, txn_timestamp)
                         .await?;
                     let mut attempt = 0u32;
                     loop {
                         attempt += 1;
                         match self
-                            .prepare_item(key_info, key, txn_id, txn_timestamp, true)
+                            .prepare_item(key_info, key, txn_id, txn_timestamp, true, None, None)
                             .await
                         {
                             Ok(()) => break,
@@ -782,7 +786,7 @@ impl CassandraEngine {
                                 // condition fails and this transaction cancels.
                                 let committed =
                                     self.wait_for_commit_and_read(key_info, key).await?;
-                                match committed {
+                                match committed.item {
                                     Some(winner) => {
                                         eval_condition(
                                             *condition,
@@ -804,13 +808,30 @@ impl CassandraEngine {
                             Err(r) => return Err(r),
                         }
                     }
+                    None
                 } else {
                     // Delete of an existing item (mark the real row), or an
-                    // unconditional delete of a missing item (UPDATE-IF is a no-op,
-                    // leaving no marker — the serialize-only guarantee).
-                    self.prepare_item(key_info, key, txn_id, txn_timestamp, false)
-                        .await?;
-                }
+                    // unconditional delete of a missing item (the UPDATE-IF
+                    // marker on the absent row, which the commit's DELETE
+                    // removes). When a single-item write or another
+                    // transaction changed the row since the read, the marker
+                    // fails, and the delete reads the row again and evaluates
+                    // its condition again, as the Put arm does. A delete whose
+                    // read again finds the key absent also takes the UPDATE-IF
+                    // marker on the absent row.
+                    self.prepare_item_with_read_again(
+                        key_info,
+                        key,
+                        txn_id,
+                        txn_timestamp,
+                        false,
+                        row,
+                        *condition,
+                        maps,
+                        *return_values_on_ccf,
+                    )
+                    .await?
+                };
                 Ok((None, Self::pre_commit_json(existing.as_ref())?))
             }
             TransactWriteOp::Update {
@@ -831,7 +852,12 @@ impl CassandraEngine {
                 .map_err(key_type_mismatch_cancel)?;
 
                 // Read existing item
-                let mut existing = self
+                let TransactionRow {
+                    item: mut existing,
+                    mut version,
+                    mut item_data,
+                    ..
+                } = self
                     .fetch_item_for_transaction(key_info, key, None)
                     .await
                     .map_err(prepare_read_error_reason)?;
@@ -867,15 +893,30 @@ impl CassandraEngine {
                 loop {
                     attempt += 1;
                     match self
-                        .prepare_item(key_info, key, txn_id, txn_timestamp, existing.is_none())
+                        .prepare_item(
+                            key_info,
+                            key,
+                            txn_id,
+                            txn_timestamp,
+                            existing.is_none(),
+                            version,
+                            item_data.as_deref(),
+                        )
                         .await
                     {
                         Ok(()) => break,
                         Err(r) if r.code == "TransactionConflict" && attempt < 5 => {
                             // Recompute over the winner's committed image (or
-                            // over the key alone if the winner rolled back),
-                            // through the same sequence as the first pass.
-                            existing = self.wait_for_commit_and_read(key_info, key).await?;
+                            // over the key alone if the winner rolled back or a
+                            // single-item delete removed the row), through the
+                            // same sequence as the first pass.
+                            let committed = self
+                                .fetch_item_for_transaction(key_info, key, None)
+                                .await
+                                .map_err(prepare_read_error_reason)?;
+                            existing = committed.item;
+                            version = committed.version;
+                            item_data = committed.item_data;
                             item = Self::compute_transact_update(
                                 key_info,
                                 key,
@@ -928,7 +969,8 @@ impl CassandraEngine {
                 let mut existing = self
                     .fetch_item_for_transaction(key_info, key, None)
                     .await
-                    .map_err(prepare_read_error_reason)?;
+                    .map_err(prepare_read_error_reason)?
+                    .item;
 
                 // Evaluate condition
                 let empty = Item::new();
@@ -959,7 +1001,7 @@ impl CassandraEngine {
                     loop {
                         attempt += 1;
                         match self
-                            .prepare_item(key_info, key, txn_id, txn_timestamp, true)
+                            .prepare_item(key_info, key, txn_id, txn_timestamp, true, None, None)
                             .await
                         {
                             Ok(()) => break,
@@ -969,7 +1011,7 @@ impl CassandraEngine {
                                 // the condition against the committed winner.
                                 let committed =
                                     self.wait_for_commit_and_read(key_info, key).await?;
-                                match committed {
+                                match committed.item {
                                     Some(winner) => {
                                         eval_condition(
                                             Some(condition),
@@ -1015,14 +1057,10 @@ impl CassandraEngine {
     /// The row's `item_data` alone would not do, because PREPARE plants a
     /// placeholder row for a key that was absent, carrying the request's own
     /// item for a Put and the bare key for an Update; `created_to_prepare` is
-    /// what tells that row from a pre-existing one. PREPARE's own read would
-    /// not do either: a single-item write that commits between PREPARE's read
-    /// and its marker LWT is accepted (the marker's `IF prepared_txn_id = null`
-    /// does not detect a write that left the column null), so PREPARE's image
-    /// is one write stale whenever that happens, and the record would claim a
-    /// transition that never took place. Reading at commit time costs one
-    /// round trip per streamed Put and Delete op; the Update arm reads the row
-    /// anyway.
+    /// what tells that row from a pre-existing one. The commit reads the row
+    /// again under its own fence for the version it advances and for
+    /// `created_to_prepare`. Reading at commit time costs one round trip per
+    /// streamed Put and Delete op; the Update arm reads the row anyway.
     async fn execute_commit_phase(
         &self,
         account_keyspace: &str,
@@ -1034,6 +1072,24 @@ impl CassandraEngine {
         // Update ledger state to 'committing'
         self.update_ledger_state(account_keyspace, txn_id, TransactionState::Committing)
             .await?;
+        // The recovery worker commits a transaction whose ledger row is
+        // COMMITTING, so a read that fails from here on has not kept the
+        // request from applying.
+        self.commit_members(account_keyspace, ops, prepared_items, txn_id, txn_timestamp)
+            .await
+            .map_err(crate::cassandra_util::written)
+    }
+
+    /// The COMMIT phase after the ledger row is COMMITTING.
+    async fn commit_members(
+        &self,
+        account_keyspace: &str,
+        ops: &[TransactWriteOp<'_>],
+        prepared_items: &[Option<String>],
+        txn_id: Uuid,
+        txn_timestamp: i64,
+    ) -> Result<(), StorageError> {
+        crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(()), Err)?;
 
         // Capture the pre-commit image of every item on a TTL-enabled table.
         // Reconciliation needs it to retire the expiration entry the item had
@@ -1100,6 +1156,13 @@ impl CassandraEngine {
     }
 
     /// Execute ROLLBACK phase: clean up prepared items.
+    ///
+    /// Every op is rolled back, even after the rollback of one fails, for
+    /// example on a database error, so that the ops after it do not keep this
+    /// transaction's markers. If an op failed, the ledger entry stays for the
+    /// recovery worker, whose statements apply only to a row that holds this
+    /// transaction's marker. The first error is returned, and the only caller
+    /// logs it and builds its answer from the reasons of PREPARE alone.
     async fn execute_rollback_phase(
         &self,
         account_keyspace: &str,
@@ -1112,13 +1175,15 @@ impl CassandraEngine {
 
         // TODO: Execute ROLLBACK operations for each item in parallel
         // For now, sequential execution
+        let mut first_error = None;
         for op in ops {
             if let Err(e) = self.rollback_single_operation(op, txn_id).await {
                 tracing::error!("execute_rollback_phase: rollback_single_operation failed: {e}");
-                // Continue rolling back other ops even if one fails, then return the error.
-                // For now, return immediately to preserve existing behaviour.
-                return Err(e);
+                first_error.get_or_insert(e);
             }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         // Delete transaction from ledger
@@ -1330,7 +1395,9 @@ impl CassandraEngine {
         }
     }
 
-    /// Fetch an item for transaction (reads `item_data` and `prepared_txn_id`).
+    /// Fetch an item for transaction, as a [`Stmt::Read`](crate::cassandra_util::Stmt::Read)
+    /// of [`fetch_row_for_transaction`](Self::fetch_row_for_transaction): its
+    /// `item_data` and the `version` PREPARE binds in its marker's fence.
     ///
     /// If `skip_txn_id` is `Some(id)`, rows prepared by that transaction are
     /// read directly (the caller owns that PREPARE and must not wait on itself).
@@ -1339,28 +1406,84 @@ impl CassandraEngine {
         key_info: &TableKeyInfo,
         key: &Item,
         skip_txn_id: Option<Uuid>,
-    ) -> Result<Option<Item>, StorageError> {
-        Ok(self
-            .fetch_row_for_transaction(
-                key_info,
-                key,
-                skip_txn_id,
-                crate::cassandra_util::Stmt::Read,
-            )
-            .await?
-            .item)
+    ) -> Result<TransactionRow, StorageError> {
+        self.fetch_row_for_transaction(
+            key_info,
+            key,
+            skip_txn_id,
+            crate::cassandra_util::Stmt::Read,
+        )
+        .await
+    }
+
+    /// Plant a Put or Delete member's PREPARE marker on `row`, the row its
+    /// read returned, and return the item of the row the marker holds. When
+    /// the marker fails with `TransactionConflict` (a writer won the INSERT
+    /// race, another transaction holds the row, or a single-item write
+    /// changed the row since the read), read the row again, waiting for a
+    /// transaction that holds it, evaluate the member's condition over what
+    /// the key holds now, and plant the marker again, five markers at most.
+    /// With `insert_when_absent` (a Put), an absent key takes the INSERT
+    /// marker; otherwise it takes the UPDATE-IF marker.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_item_with_read_again(
+        &self,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        txn_id: Uuid,
+        txn_timestamp: i64,
+        insert_when_absent: bool,
+        mut row: TransactionRow,
+        condition: Option<&extenddb_core::expression::Expr>,
+        maps: &ExpressionMaps,
+        return_values_on_ccf: ReturnValuesOnConditionCheckFailure,
+    ) -> Result<Option<Item>, CancellationReason> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self
+                .prepare_item(
+                    key_info,
+                    key,
+                    txn_id,
+                    txn_timestamp,
+                    insert_when_absent && row.item.is_none(),
+                    row.version,
+                    row.item_data.as_deref(),
+                )
+                .await
+            {
+                Ok(()) => return Ok(row.item),
+                Err(r) if r.code == "TransactionConflict" && attempt < 5 => {
+                    row = self
+                        .fetch_item_for_transaction(key_info, key, None)
+                        .await
+                        .map_err(prepare_read_error_reason)?;
+                    eval_condition(
+                        condition,
+                        row.item.as_ref().unwrap_or(&Item::new()),
+                        maps,
+                        return_values_on_ccf,
+                        row.item.as_ref(),
+                    )?;
+                }
+                // Retries exhausted: surface as a conflict, matching
+                // DynamoDB's behaviour for persistent write contention.
+                Err(r) => return Err(r),
+            }
+        }
     }
 
     /// Fetch a row for transaction: its `item_data`, whether PREPARE created
-    /// the row (from `created_to_prepare`), and its `version`, which COMMIT
-    /// needs to compute the version it stores and the write timestamp of the
-    /// index rows it produces (`data::version`).
+    /// the row (from `created_to_prepare`), and its `version`, which PREPARE
+    /// binds in the fence of its marker and COMMIT needs to compute the
+    /// version it stores and the write timestamp of the index rows it
+    /// produces (`data::version`).
     ///
     /// The flag is `false` when there is no row, when the row was not planted by
     /// a PREPARE, and when the row had to be read through
     /// `wait_for_commit_and_read`, which returns another transaction's committed
-    /// item and therefore a real old image. The version is `None` in that last
-    /// case too: the row belongs to the other transaction until it finishes.
+    /// item, and therefore a real old image, with the version that commit wrote.
     ///
     /// `read` is the kind of the read. COMMIT reads its own fenced row as a
     /// [`Stmt::SerialRead`](crate::cassandra_util::Stmt::SerialRead), at
@@ -1406,10 +1529,6 @@ impl CassandraEngine {
             return self
                 .wait_for_commit_and_read(key_info, key)
                 .await
-                .map(|item| TransactionRow {
-                    item,
-                    ..TransactionRow::default()
-                })
                 .map_err(|e| {
                     // Preserve a TransactionConflict code and message (e.g. "Transaction
                     // is ongoing for the item" from a wait timeout) instead of flattening
@@ -1440,14 +1559,16 @@ impl CassandraEngine {
 
         let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
         let item = item_data
+            .as_deref()
             .map(|item_data| {
-                serde_json::from_str(&item_data).map_err(|e| StorageError::Internal(e.to_string()))
+                serde_json::from_str(item_data).map_err(|e| StorageError::Internal(e.to_string()))
             })
             .transpose()?;
         Ok(TransactionRow {
             item,
             created_to_prepare,
             version,
+            item_data,
         })
     }
     /// Wait for a concurrently-prepared item to commit or roll back, then return
@@ -1455,17 +1576,19 @@ impl CassandraEngine {
     ///
     /// After losing an `INSERT IF NOT EXISTS` LWT race, the winning transaction
     /// may still be in PREPARE state. This method polls with a single SELECT of
-    /// `item_data, prepared_txn_id` until `prepared_txn_id` is NULL, then returns:
-    /// - `Ok(Some(item))` — winner committed; use as the re-read existing item.
-    /// - `Ok(None)` — winner rolled back and deleted the row; caller should retry
-    ///   the insert.
+    /// `item_data, version, prepared_txn_id` until `prepared_txn_id` is NULL,
+    /// then returns:
+    /// - a row with `Some(item)` and the version the commit wrote: the winner
+    ///   committed; use as the re-read existing item.
+    /// - a row with no item: the winner rolled back and deleted the row; the
+    ///   caller should retry the insert.
     ///
     /// Returns `Err` only on infrastructure failure.
     async fn wait_for_commit_and_read(
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
-    ) -> Result<Option<Item>, CancellationReason> {
+    ) -> Result<TransactionRow, CancellationReason> {
         const MAX_POLLS: u32 = 20;
         const POLL_SLEEP_MS: u64 = 50;
 
@@ -1481,7 +1604,7 @@ impl CassandraEngine {
                 &self.session,
                 &keyspace,
                 &table,
-                "item_data, prepared_txn_id, last_committed_txn_timestamp",
+                "item_data, version, prepared_txn_id, last_committed_txn_timestamp",
                 pk_text.as_str(),
                 sk.as_ref(),
                 sk_col.as_deref(),
@@ -1491,7 +1614,7 @@ impl CassandraEngine {
 
             let Some(row) = row else {
                 // Row gone — winner rolled back and deleted it.
-                return Ok(None);
+                return Ok(TransactionRow::default());
             };
 
             let prepared_txn_id: Option<uuid::Uuid> =
@@ -1514,7 +1637,12 @@ impl CassandraEngine {
                 .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
                 let item: Item = serde_json::from_str(&item_data)
                     .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
-                return Ok(Some(item));
+                return Ok(TransactionRow {
+                    item: Some(item),
+                    created_to_prepare: false,
+                    version: row.get_by_name("version").ok().flatten(),
+                    item_data: Some(item_data),
+                });
             }
 
             tokio::time::sleep(Duration::from_millis(POLL_SLEEP_MS)).await;
@@ -1583,8 +1711,18 @@ impl CassandraEngine {
 
     /// PREPARE an item: mark with transaction ID using LWT.
     ///
-    /// For existing items: UPDATE with IF `prepared_txn_id` = null
+    /// For existing items: UPDATE with IF `prepared_txn_id` = null AND
+    /// `version` = the version PREPARE's read returned (`version`). A
+    /// single-item write that commits between that read and this marker
+    /// moves `version` (`occ_write`, `delete_item`), and a delete leaves no
+    /// row, which no non-null version matches, so the marker then fails and
+    /// the caller re-reads; `IF prepared_txn_id = null` alone holds on both.
+    /// A row whose `version` is null, as a transaction stored it before rows
+    /// carried one, is fenced on `version = null AND item_data = ?` with the
+    /// `item_data` the read returned (`item_data`, null for no row), because
+    /// `version = null` alone also holds on a row a delete removed.
     /// For new items: INSERT with IF NOT EXISTS + `created_to_prepare=true`
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_item(
         &self,
         key_info: &TableKeyInfo,
@@ -1592,6 +1730,8 @@ impl CassandraEngine {
         txn_id: Uuid,
         txn_timestamp: i64,
         is_new_item: bool,
+        version: Option<i64>,
+        item_data: Option<&str>,
     ) -> Result<(), CancellationReason> {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let ddb_table = super::ddl::data_table_name(&key_info.table_id);
@@ -1599,6 +1739,15 @@ impl CassandraEngine {
             .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
 
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
+        let (fence, fence_arg) = match version {
+            Some(_) => ("version = ?", super::version::fence_value(version)),
+            None => (
+                "version = null AND item_data = ?",
+                cdrs_tokio::types::value::Value::from(item_data),
+            ),
+        };
+
+        crate::test_hooks::before_prepare_marker(&key_info.account_id).await;
 
         let result = if let Some((sk_name, sk_type)) = sk_info(&key_info.key_schema, &key_info.attribute_definitions) {
             let sk_value = key.get(sk_name).ok_or_else(|| {
@@ -1620,9 +1769,22 @@ impl CassandraEngine {
             } else {
                 let query = format!(
                     "UPDATE {keyspace}.{ddb_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
-                     WHERE pk = ? AND {sk_col} = ? IF prepared_txn_id = null"
+                     WHERE pk = ? AND {sk_col} = ? IF prepared_txn_id = null AND {fence}"
                 );
-                query_with_txnid_ts_pk_sk(&self.session, &query, txn_id_bytes, txn_timestamp, pk_text.as_str(), &sk).await
+                self.session
+                    .run(
+                        Stmt::Lwt,
+                        &query,
+                        cdrs_tokio::query_values!(
+                            txn_id_bytes,
+                            txn_timestamp,
+                            pk_text.as_str(),
+                            super::index::sk_to_value(&sk),
+                            fence_arg
+                        ),
+                    )
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))
             }
         } else if is_new_item {
             let item_text = serde_json::to_value(key)
@@ -1639,10 +1801,19 @@ impl CassandraEngine {
         } else {
             let query = format!(
                 "UPDATE {keyspace}.{ddb_table} SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
-                 WHERE pk = ? IF prepared_txn_id = null"
+                 WHERE pk = ? IF prepared_txn_id = null AND {fence}"
             );
             self.session
-                .run(Stmt::Lwt, &query, cdrs_tokio::query_values!(txn_id_bytes, txn_timestamp, pk_text.as_str()))
+                .run(
+                    Stmt::Lwt,
+                    &query,
+                    cdrs_tokio::query_values!(
+                        txn_id_bytes,
+                        txn_timestamp,
+                        pk_text.as_str(),
+                        fence_arg
+                    ),
+                )
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))
         }
@@ -1651,8 +1822,66 @@ impl CassandraEngine {
             CancellationReason::validation_error("Database error".to_owned())
         })?;
 
-        check_lwt_applied(&result, "prepare_item")?;
-        Ok(())
+        match check_lwt_applied(&result, "prepare_item") {
+            // The INSERT does not apply to a row that holds no item and no
+            // transaction, such as a row that holds only
+            // partition_max_delete_timestamp, which recovery of a Delete
+            // wrote on a key with no row before #1684 was fixed. The key
+            // holds no item, so PREPARE takes the row.
+            Err(r) if is_new_item && r.code == "TransactionConflict" => {
+                self.prepare_row_without_item(key_info, key, txn_id, txn_timestamp)
+                    .await
+            }
+            applied => applied,
+        }
+    }
+
+    /// PREPARE a new item on a row that holds no item and no transaction:
+    /// write what the `INSERT ... IF NOT EXISTS` of `prepare_item` writes,
+    /// `IF item_data = null AND prepared_txn_id = null`.
+    async fn prepare_row_without_item(
+        &self,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        txn_id: Uuid,
+        txn_timestamp: i64,
+    ) -> Result<(), CancellationReason> {
+        let to_reason = |e: StorageError| CancellationReason::validation_error(e.to_string());
+        let keyspace = self.account_keyspace(&key_info.account_id);
+        let table = data_table_name(&key_info.table_id);
+        let pk_text = composite_pk_to_text(key, &key_info.key_schema).map_err(to_reason)?;
+        let (sk, sk_col) = resolve_sk(key_info, key).map_err(to_reason)?;
+        let item_text = serde_json::to_value(key)
+            .map_err(|e| CancellationReason::validation_error(e.to_string()))?
+            .to_string();
+        let mut query = format!(
+            "UPDATE {keyspace}.{table} SET item_data = ?, prepared_txn_id = ?, \
+             prepared_txn_timestamp = ?, created_to_prepare = true WHERE pk = ?"
+        );
+        let mut values = vec![
+            cdrs_tokio::types::value::Value::from(item_text),
+            Bytes::new(txn_id.as_bytes().to_vec()).into(),
+            txn_timestamp.into(),
+            cdrs_tokio::types::value::Value::from(pk_text.as_str()),
+        ];
+        if let (Some(sk), Some(sk_col)) = (&sk, &sk_col) {
+            query.push_str(&format!(" AND {sk_col} = ?"));
+            values.push(super::index::sk_to_value(sk));
+        }
+        query.push_str(" IF item_data = null AND prepared_txn_id = null");
+        let result = self
+            .session
+            .run(
+                Stmt::Lwt,
+                &query,
+                cdrs_tokio::query::QueryValues::SimpleValues(values),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("prepare_item row without item: {e}");
+                CancellationReason::validation_error("Database error".to_owned())
+            })?;
+        check_lwt_applied(&result, "prepare_item row without item")
     }
 
     /// COMMIT a single operation: apply changes.
@@ -1708,18 +1937,21 @@ impl CassandraEngine {
                     next_version,
                 )
                 .await?;
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    Some(item),
-                );
+                let (stream_stmt, stream_unstored) = self
+                    .transact_stream_statement(
+                        key_info,
+                        stream.as_ref(),
+                        old_image.as_ref(),
+                        Some(item),
+                    )
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
                     Some(item),
                     &indexes,
                     stream_stmt,
+                    stream_unstored,
                     next_version,
                     sys_delay,
                 )
@@ -1769,18 +2001,21 @@ impl CassandraEngine {
                     next_version,
                 )
                 .await?;
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    Some(&final_item),
-                );
+                let (stream_stmt, stream_unstored) = self
+                    .transact_stream_statement(
+                        key_info,
+                        stream.as_ref(),
+                        old_image.as_ref(),
+                        Some(&final_item),
+                    )
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
                     Some(&final_item),
                     &indexes,
                     stream_stmt,
+                    stream_unstored,
                     next_version,
                     sys_delay,
                 )
@@ -1908,18 +2143,16 @@ impl CassandraEngine {
                 // builder then returns no statement and there are no index rows
                 // to remove, so a transacted delete of a missing item writes
                 // nothing more, as the single-item delete does.
-                let stream_stmt = self.transact_stream_statement(
-                    key_info,
-                    stream.as_ref(),
-                    old_image.as_ref(),
-                    None,
-                );
+                let (stream_stmt, stream_unstored) = self
+                    .transact_stream_statement(key_info, stream.as_ref(), old_image.as_ref(), None)
+                    .unzip();
                 self.commit_secondary_effects(
                     key_info,
                     old_image.as_ref(),
                     None,
                     &indexes,
                     stream_stmt,
+                    stream_unstored,
                     delete_stamp,
                     sys_delay,
                 )
@@ -2001,7 +2234,8 @@ impl CassandraEngine {
     /// marks a row that exists only because a PREPARE planted it, and rollback
     /// deletes such a row: `rollback_single_operation` and `recover_rollback_op`
     /// run `DELETE .. IF prepared_txn_id = ? AND created_to_prepare = true`
-    /// before they fall back to clearing `prepared_txn_id`. A committed row that
+    /// before they fall back to clearing the marker: `prepared_txn_id`, and in
+    /// `recover_rollback_op` also `prepared_txn_timestamp`. A committed row that
     /// kept the flag would match that DELETE when a later transaction that
     /// touched the key was cancelled, and the committed item would be lost.
     /// Clearing the flag here makes the DELETE skip the row.
@@ -2088,7 +2322,7 @@ impl CassandraEngine {
         stream: Option<&StreamCapture>,
         old_item: Option<&Item>,
         new_item: Option<&Item>,
-    ) -> Option<String> {
+    ) -> Option<(String, crate::stream_util::UnstoredSequence)> {
         let capture = stream?;
         crate::stream_util::stream_record_statement(
             &self.account_keyspace(&key_info.account_id),
@@ -2135,7 +2369,8 @@ impl CassandraEngine {
     /// `index_old_item` is the image the index sync removes rows for and
     /// `new_item` the image it writes rows for; a delete passes `None` as
     /// `new_item`, so the batch removes the old image's rows. The stream
-    /// record's own images are already baked into `stream_stmt`.
+    /// record's own images are already baked into `stream_stmt`, and
+    /// `stream_unstored` holds its number until the batches return.
     ///
     /// The index statements carry `stamp`, the version the commit stored (for
     /// a delete, the stamp above the deleted row's version), so its rows
@@ -2156,6 +2391,7 @@ impl CassandraEngine {
         new_item: Option<&Item>,
         indexes: &[super::index::IndexMeta],
         stream_stmt: Option<String>,
+        stream_unstored: Option<crate::stream_util::UnstoredSequence>,
         stamp: i64,
         sys_delay: &tokio::sync::OnceCell<u64>,
     ) -> Result<(), StorageError> {
@@ -2202,11 +2438,14 @@ impl CassandraEngine {
         let index_batch = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        for batch in secondary_effect_batches(index_batch, stream_stmt) {
-            self.session.run_batch(batch).await.map_err(|e| {
-                StorageError::Internal(format!("commit_secondary_effects batch: {e}"))
-            })?;
-        }
+        crate::stream_util::run_record_batches(
+            &self.session,
+            secondary_effect_batches(index_batch, stream_stmt),
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|e| StorageError::Internal(format!("commit_secondary_effects batch: {e}")))?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();
@@ -2218,6 +2457,7 @@ impl CassandraEngine {
     ///
     /// For items created during PREPARE (`created_to_prepare=true)`: DELETE the item
     /// For existing items: Clear `prepared_txn_id` to restore unprepared state
+    /// For a key with no item: release this transaction's marker row
     async fn rollback_single_operation(
         &self,
         op: &TransactWriteOp<'_>,
@@ -2227,10 +2467,10 @@ impl CassandraEngine {
         // marker (the item's own prepared_txn_id fencing handles conflicts), so
         // there is nothing to roll back for it. A ConditionCheck on an ABSENT item
         // plants a created_to_prepare marker (see prepare_single_operation) and
-        // DOES need cleanup here — the generic logic below handles both: it reads
-        // the row (skipping this txn's own PREPARE), returns immediately if there
-        // is no row whatsoever, and otherwise deletes a created_to_prepare row or
-        // clears prepared_txn_id on a pre-existing one.
+        // DOES need cleanup here. The generic logic below handles both: it reads
+        // the row, returns at once if another writer's marker is on it, releases
+        // this txn's marker when the key holds no item, and otherwise deletes a
+        // created_to_prepare row or clears prepared_txn_id on a pre-existing one.
         let key_info = match op {
             TransactWriteOp::Put { key_info, .. }
             | TransactWriteOp::Delete { key_info, .. }
@@ -2249,16 +2489,50 @@ impl CassandraEngine {
         let pk_text = composite_pk_to_text(key, &key_info.key_schema)?;
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
 
-        // We need to check if this item was created during PREPARE (created_to_prepare=true)
-        // or if it was an existing item. Fetch the item to check.
-        let existing = self
-            .fetch_item_for_transaction(key_info, key, Some(txn_id))
-            .await?;
-
-        // If item doesn't exist, it's already been cleaned up (idempotent)
-        if existing.is_none() {
+        // The statements below change the row only while it holds this
+        // transaction's marker. Every marker write needs a row with no marker
+        // or with the writer's own, and this transaction writes none after
+        // PREPARE, so a row that holds another marker has nothing to roll
+        // back: the read does not wait on it as PREPARE's read does.
+        //
+        // The read is at `LOCAL_SERIAL`, as COMMIT's read is: whether it finds
+        // an item decides between the DELETE of PREPARE's placeholder and the
+        // release below. A read at `LOCAL_QUORUM` does not see a PREPARE that
+        // Paxos accepted and did not commit, as when PREPARE's answer was
+        // lost. A read at `LOCAL_SERIAL` completes that proposal first.
+        let (sk, sk_col) = resolve_sk(key_info, key)?;
+        let read = Stmt::SerialRead;
+        let row = super::select_by_pk_at(
+            &self.session,
+            &keyspace,
+            &ddb_table,
+            "item_data, prepared_txn_id",
+            pk_text.as_str(),
+            sk.as_ref(),
+            sk_col.as_deref(),
+            read,
+        )
+        .await?
+        .filter(|_| !crate::test_hooks::rollback_read_missed(&key_info.account_id, &pk_text, read));
+        let marker: Option<Uuid> = row
+            .as_ref()
+            .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten());
+        if marker.is_some_and(|marker| marker != txn_id) {
             return Ok(());
         }
+        let existing: Option<String> =
+            row.and_then(|row| row.get_by_name("item_data").ok().flatten());
+
+        // No item: PREPARE's UPDATE-IF of an unconditional Delete, or a Delete
+        // whose read again finds the key absent, wrote the row. The row holds
+        // only the two marker columns, the row shape a TTL claim writes. Clear
+        // both if the marker is ours: clearing `prepared_txn_id` alone leaves
+        // the row, and a later `INSERT ... IF NOT EXISTS` on the key fails.
+        if existing.is_none() {
+            return self.release_ttl_claim(key_info, key, txn_id).await;
+        }
+
+        crate::test_hooks::rollback_write_failure(&key_info.account_id, &pk_text)?;
 
         // Try DELETE first (for items created during PREPARE with created_to_prepare=true).
         // If that fails, fall back to clearing prepared_txn_id (for pre-existing items).
@@ -2333,23 +2607,28 @@ impl CassandraEngine {
         let ops = entry.parse_ops()?;
         let state = TransactionState::from_str(&entry.state);
         let txn_timestamp = entry.started_at;
+        let mut first_error = None;
 
         match state {
             Some(TransactionState::Committing) => {
-                let mut committed: Vec<Option<i64>> = Vec::with_capacity(ops.len());
+                let mut committed = Vec::with_capacity(ops.len());
                 for op in &ops {
                     match self
                         .recover_commit_op(keyspace, op, txn_id, txn_timestamp)
                         .await
                     {
-                        Ok(stamp) => committed.push(stamp),
+                        Ok(stamp) => committed.push((op, stamp)),
                         Err(e) => {
                             tracing::error!("recover_transaction commit op {txn_id}: {e}");
-                            return Err(e);
+                            first_error.get_or_insert(e);
                         }
                     }
                 }
-                for (op, stamp) in ops.iter().zip(committed) {
+                // Each op that did not fail is synced in this pass, also when
+                // another op or another op's sync failed: a later pass finds
+                // the row of a Delete gone, gets no stamp for it and leaves its
+                // index rows.
+                for (op, stamp) in committed {
                     // The ledger persists the pre-commit image at PREPARE, so
                     // recovery retires the queue entry the item had before the
                     // transaction as well as registering the committed one —
@@ -2366,42 +2645,25 @@ impl CassandraEngine {
                     // still holds the ledger's image (`stamp` is its current
                     // version). A row a later writer has rewritten is left to
                     // that writer, whose index batch carries a higher stamp.
-                    match (op.op.as_str(), stamp) {
-                        ("PUT" | "UPDATE", stamp) => {
-                            self.reconcile_ttl_transition_by_table_id(
-                                &op.table_id,
-                                op.pre_commit_item_data.as_deref(),
-                                op.item_data.as_deref(),
-                            )
-                            .await?;
-                            if let Some(stamp) = stamp {
-                                self.recover_index_rows_by_table_id(
-                                    &op.table_id,
-                                    op.pre_commit_item_data.as_deref(),
-                                    op.item_data.as_deref(),
-                                    stamp,
-                                )
-                                .await?;
-                            }
+                    let new = match op.op.as_str() {
+                        "PUT" | "UPDATE" => op.item_data.as_deref(),
+                        "DELETE" => None,
+                        _ => continue,
+                    };
+                    let pre = op.pre_commit_item_data.as_deref();
+                    let ttl = self
+                        .reconcile_ttl_transition_by_table_id(&op.table_id, pre, new)
+                        .await;
+                    let index = match stamp {
+                        Some(stamp) => {
+                            self.recover_index_rows_by_table_id(&op.table_id, pre, new, stamp)
+                                .await
                         }
-                        ("DELETE", stamp) => {
-                            self.reconcile_ttl_transition_by_table_id(
-                                &op.table_id,
-                                op.pre_commit_item_data.as_deref(),
-                                None,
-                            )
-                            .await?;
-                            if let Some(stamp) = stamp {
-                                self.recover_index_rows_by_table_id(
-                                    &op.table_id,
-                                    op.pre_commit_item_data.as_deref(),
-                                    None,
-                                    stamp,
-                                )
-                                .await?;
-                            }
-                        }
-                        _ => {}
+                        None => Ok(()),
+                    };
+                    for e in [ttl, index].into_iter().filter_map(Result::err) {
+                        tracing::error!("recover_transaction sync op {txn_id}: {e}");
+                        first_error.get_or_insert(e);
                     }
                 }
             }
@@ -2410,10 +2672,13 @@ impl CassandraEngine {
                 for op in &ops {
                     if let Err(e) = self.recover_rollback_op(keyspace, op, txn_id).await {
                         tracing::error!("recover_transaction rollback op {txn_id}: {e}");
-                        return Err(e);
+                        first_error.get_or_insert(e);
                     }
                 }
             }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         self.delete_ledger_entry(keyspace, txn_id).await
@@ -2557,6 +2822,7 @@ impl CassandraEngine {
             new.as_ref(),
             &indexes,
             None,
+            None,
             stamp,
             &sys_delay,
         )
@@ -2566,7 +2832,8 @@ impl CassandraEngine {
     /// Commit a single operation during recovery.
     ///
     /// PUT/UPDATE: write `item_data`, clear `prepared_txn_id`, set `last_committed_txn_timestamp`.
-    /// DELETE: update `partition_max_delete_timestamp`, then delete the row.
+    /// DELETE: on a table with a sort key, update the static
+    /// `partition_max_delete_timestamp` first; then delete the row.
     /// CHECK: delete the `created_to_prepare` marker if PREPARE planted one for an
     /// absent item; no-op if the checked item already existed.
     /// UPDATE with no `item_data`: a removal-only update on an absent key, which
@@ -2724,43 +2991,51 @@ impl CassandraEngine {
                     self.read_version_by_pk(keyspace, &table, &op.pk, sk.as_ref())
                         .await?,
                 )?;
-                // Step 1: update partition_max_delete_timestamp
-                let update_null = format!(
-                    "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
-                     WHERE pk = ? IF partition_max_delete_timestamp = null",
-                );
-                let r1 = self
-                    .session
-                    .run(
-                        Stmt::Lwt,
-                        &update_null,
-                        cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str()),
-                    )
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))
-                    .map_err(|e| {
-                        tracing::error!("recover_commit_op delete max_ts null: {e}");
-                        e
-                    })?;
-
-                if check_lwt_applied(&r1, "recover_commit delete max_ts null").is_err() {
-                    let update_cmp = format!(
+                // Step 1: update partition_max_delete_timestamp. Without a sort
+                // key the column is on the item's row, so the row delete removes
+                // it, and on a key with no row this update would create one.
+                if sk.is_some() {
+                    let update_null = format!(
                         "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
-                         WHERE pk = ? IF partition_max_delete_timestamp < ?",
+                         WHERE pk = ? IF partition_max_delete_timestamp = null",
                     );
-                    let _ = self
+                    let r1 = self
                         .session
                         .run(
                             Stmt::Lwt,
-                            &update_cmp,
-                            cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str(), txn_timestamp),
+                            &update_null,
+                            cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str()),
                         )
                         .await
                         .map_err(|e| StorageError::Internal(e.to_string()))
                         .map_err(|e| {
-                            tracing::error!("recover_commit_op delete max_ts cmp: {e}");
+                            tracing::error!("recover_commit_op delete max_ts null: {e}");
                             e
                         })?;
+
+                    if check_lwt_applied(&r1, "recover_commit delete max_ts null").is_err() {
+                        let update_cmp = format!(
+                            "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
+                             WHERE pk = ? IF partition_max_delete_timestamp < ?",
+                        );
+                        let _ = self
+                            .session
+                            .run(
+                                Stmt::Lwt,
+                                &update_cmp,
+                                cdrs_tokio::query_values!(
+                                    txn_timestamp,
+                                    op.pk.as_str(),
+                                    txn_timestamp
+                                ),
+                            )
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))
+                            .map_err(|e| {
+                                tracing::error!("recover_commit_op delete max_ts cmp: {e}");
+                                e
+                            })?;
+                    }
                 }
 
                 // Step 2: delete the row
@@ -2804,7 +3079,8 @@ impl CassandraEngine {
     /// Rollback a single operation during recovery.
     ///
     /// Tries DELETE with `IF prepared_txn_id = ? AND created_to_prepare = true` first.
-    /// Falls back to clearing `prepared_txn_id` for pre-existing items.
+    /// Falls back to clearing both marker columns: a row with no `item_data` that
+    /// keeps `prepared_txn_timestamp` makes a later `INSERT ... IF NOT EXISTS` fail.
     /// CHECK: same as above — deletes a marker planted for an absent checked item,
     /// a no-op if the checked item already existed.
     async fn recover_rollback_op(
@@ -2816,7 +3092,8 @@ impl CassandraEngine {
         // CHECK falls through to the generic logic below: a created_to_prepare
         // marker (planted when the checked item was absent) is deleted; a
         // pre-existing checked item was never prepared, so neither the DELETE nor
-        // the prepared_txn_id-clear UPDATE below applies to it — both are no-ops.
+        // the UPDATE below that clears both marker columns applies to it, and
+        // both are no-ops.
         let table = data_table_name(&op.table_id);
         let txn_id_bytes = Bytes::new(txn_id.as_bytes().to_vec());
         let sk = ledger_sk(op)?;
@@ -2827,7 +3104,7 @@ impl CassandraEngine {
                  IF prepared_txn_id = ? AND created_to_prepare = true",
             );
             let uq = format!(
-                "UPDATE {keyspace}.{table} SET prepared_txn_id = null \
+                "UPDATE {keyspace}.{table} SET prepared_txn_id = null, prepared_txn_timestamp = null \
                  WHERE pk = ? AND {sk_col} = ? IF prepared_txn_id = ?",
             );
             let dr =
@@ -2844,7 +3121,7 @@ impl CassandraEngine {
                  IF prepared_txn_id = ? AND created_to_prepare = true",
             );
             let uq = format!(
-                "UPDATE {keyspace}.{table} SET prepared_txn_id = null \
+                "UPDATE {keyspace}.{table} SET prepared_txn_id = null, prepared_txn_timestamp = null \
                  WHERE pk = ? IF prepared_txn_id = ?",
             );
             let dr = self
@@ -2867,7 +3144,7 @@ impl CassandraEngine {
             return Ok(());
         }
 
-        // Item was pre-existing - clear the transaction marker
+        // Not a created_to_prepare row: clear the transaction marker
         let result = if let Some((sk_val, _sk_col)) = &sk {
             query_with_pk_sk_txnid(&self.session, &update_query, &op.pk, sk_val, txn_id_bytes).await
         } else {

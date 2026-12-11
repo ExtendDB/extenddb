@@ -34,20 +34,66 @@ pub(crate) const TTL_REQUEST_CLAIM_SECONDS: u32 = 120;
 /// drives recovery is lost.
 pub(crate) const TTL_WORK_CLAIM_SECONDS: u32 = 900;
 
-/// Bounded retries for acquiring a base-row claim. Contention is expected to
-/// be short-lived (a claim is held for the duration of one logged batch), so
-/// a few jittered attempts turn a client-visible conflict back into ordinary
-/// last-writer-wins.
-pub(crate) const TTL_CLAIM_MAX_RETRIES: u32 = 8;
+/// Bounded retries of a PutItem or DeleteItem that loses its OCC race or its
+/// base-row claim, so jittered attempts turn a client-visible conflict back
+/// into ordinary last-writer-wins. A put or update on a TTL table holds its
+/// claim for one logged batch and one Paxos release (#1541), so a hot item
+/// takes more attempts than one batch did (ADR-0020). The 20 sleeps add up
+/// to at most 3,836 ms.
+pub(crate) const TTL_CLAIM_MAX_RETRIES: u32 = 20;
 const TTL_CLAIM_BASE_DELAY_MS: u64 = 4;
 const TTL_CLAIM_EXP_CAP: u32 = 6;
+
+/// The window, in milliseconds, that the retry after zero-based attempt
+/// `attempt` sleeps below: 4 ms doubling to a cap of 256 ms.
+pub(crate) fn ttl_claim_window_ms(attempt: u32) -> u64 {
+    TTL_CLAIM_BASE_DELAY_MS * (1u64 << attempt.min(TTL_CLAIM_EXP_CAP))
+}
+
+/// Sleep a random time below `window_ms`.
+async fn sleep_below(window_ms: u64) {
+    let sleep_ms = rand::random::<u64>() % window_ms.max(1);
+    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+}
 
 /// Sleep for a jittered, exponentially widening window before retrying a
 /// contended claim.
 pub(crate) async fn ttl_claim_backoff(attempt: u32) {
-    let window_ms = TTL_CLAIM_BASE_DELAY_MS * (1u64 << attempt.min(TTL_CLAIM_EXP_CAP));
-    let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+    sleep_below(ttl_claim_window_ms(attempt)).await;
+}
+
+/// The claim of a put or update, from the moment its batch answers until its
+/// release answers ([`CassandraEngine::hold_ttl_claim`]).
+pub(crate) struct HeldTtlClaim<'a> {
+    engine: &'a CassandraEngine,
+    key_info: &'a TableKeyInfo,
+    key: &'a Item,
+    claim: Option<uuid::Uuid>,
+}
+
+impl HeldTtlClaim<'_> {
+    /// Release the claim through Paxos. A drop while the release is pending
+    /// releases it again, which does not apply once the first release did.
+    pub(crate) async fn release(mut self) {
+        if self.claim.is_some() {
+            crate::test_hooks::before_ttl_release(&self.key_info.account_id).await;
+        }
+        self.engine
+            .release_ttl_mutation_claim(self.key_info, self.key, self.claim)
+            .await;
+        self.claim = None;
+    }
+}
+
+impl Drop for HeldTtlClaim<'_> {
+    fn drop(&mut self) {
+        // Drop cannot await. With no runtime to spawn the release on, the
+        // claim expires.
+        if self.claim.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+            self.engine
+                .spawn_release_ttl_claim(self.key_info, self.key, self.claim.take());
+        }
+    }
 }
 
 /// The error a single-item write reports when another owner holds the base row.
@@ -112,7 +158,9 @@ impl CassandraEngine {
                 {
                     return Err(StorageError::TransactionConflict(message));
                 }
-                Err(StorageError::TransactionConflict(_)) => ttl_claim_backoff(attempt).await,
+                Err(StorageError::TransactionConflict(_)) => {
+                    super::update_item::occ_backoff(&key_info.account_id, attempt).await;
+                }
                 other => return other,
             }
         }
@@ -179,6 +227,29 @@ impl CassandraEngine {
                 table = %key_info.table_name,
                 "TTL claim release failed; the key is unwritable for up to {TTL_REQUEST_CLAIM_SECONDS}s: {error}"
             );
+        }
+    }
+
+    /// Hold the claim a put or update took on `key` from the moment its batch
+    /// answers until [`HeldTtlClaim::release`] answers. A request dropped at
+    /// the release, as when its client gives up, releases the claim with
+    /// [`Self::spawn_release_ttl_claim`], so the claim does not hold the key
+    /// until it expires. Make the guard only after the batch answers. A
+    /// request dropped while its batch is in flight may have sent the batch
+    /// already, and a release that reached Cassandra before it would let the
+    /// next writer claim the image that the batch replaces. That request
+    /// keeps the claim until the claim expires.
+    pub(crate) fn hold_ttl_claim<'a>(
+        &'a self,
+        key_info: &'a TableKeyInfo,
+        key: &'a Item,
+        claim: Option<uuid::Uuid>,
+    ) -> HeldTtlClaim<'a> {
+        HeldTtlClaim {
+            engine: self,
+            key_info,
+            key,
+            claim,
         }
     }
     /// The transaction and TTL paths both need to drive a delete with an
@@ -393,20 +464,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -514,7 +588,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
+                if let Err(error) = crate::stream_util::run_record_batches(
+                    &self.session,
+                    vec![built],
+                    stream_unstored,
+                    &key_info.account_id,
+                )
+                .await
+                {
                     self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                         .await;
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
@@ -679,20 +760,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -798,7 +882,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
+                if let Err(error) = crate::stream_util::run_record_batches(
+                    &self.session,
+                    vec![built],
+                    stream_unstored,
+                    &key_info.account_id,
+                )
+                .await
+                {
                     self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                         .await;
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
@@ -1157,6 +1248,7 @@ impl CassandraEngine {
                     cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
                 );
                 has_effects = true;
+                crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
             }
         }
 
@@ -1352,15 +1444,18 @@ impl CassandraEngine {
 
     /// Fire the exact conditional release off the request's latency path.
     ///
-    /// A successful batch already wrote `prepared_txn_id = null` at its pinned
+    /// A claimed delete's batch already wrote the row tombstone at its pinned
     /// timestamp, which releases the claim whenever the pinned clock is not
     /// behind the coordinator clock that stamped the claim cells. Clock
     /// synchronization bounds that skew but does not order two clocks at
     /// microsecond precision, so a trailing application clock could leave the
     /// claim cells in place and the key unwritable until the claim's TTL. This
     /// detached exact release closes that residue without putting a Paxos
-    /// round back on the request; if the in-batch nulls already won, the
-    /// condition simply does not match.
+    /// round back on the request; if the tombstone already won, the condition
+    /// simply does not match. A claimed put or update keeps its claim cells
+    /// out of its batch and releases through [`Self::release_ttl_mutation_claim`]
+    /// instead (#1541), and through this release only when the request is
+    /// dropped at that release ([`HeldTtlClaim`]).
     pub(crate) fn spawn_release_ttl_claim(
         &self,
         key_info: &TableKeyInfo,
@@ -1416,8 +1511,9 @@ impl CassandraEngine {
         };
         let session = self.session_arc();
         tokio::spawn(async move {
-            // Failure is benign: either the in-batch nulls already released, or
-            // the claim's own TTL bounds the residue.
+            // Failure is benign: either the claim is already released (by a
+            // delete's tombstone or by the request's own release), or the
+            // claim's own TTL bounds the residue.
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 crate::cassandra_util::query_lwt(&session, &query, values),
@@ -1436,6 +1532,7 @@ impl CassandraEngine {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let table = data_table_name(&key_info.table_id);
         let pk = composite_pk_to_text(key, &key_info.key_schema)?;
+        crate::test_hooks::rollback_write_failure(&key_info.account_id, &pk)?;
         let claim_bytes = cdrs_tokio::types::value::Bytes::new(claim.as_bytes().to_vec());
 
         if let Some((sk_name, sk_type)) =
@@ -1473,7 +1570,7 @@ impl CassandraEngine {
             )
             .await
         }
-        .map_err(|error| StorageError::Internal(format!("Release TTL claim: {error}")))?;
+        .map_err(|error| StorageError::Internal(format!("Release the row's marker: {error}")))?;
         Ok(())
     }
 
@@ -1503,7 +1600,7 @@ impl CassandraEngine {
             .await
             .map_err(|e| {
                 tracing::error!("update_partition_max_delete_timestamp (null): {e}");
-                StorageError::Internal("Database error".to_owned())
+                StorageError::Internal(format!("update_partition_max_delete_timestamp: {e}"))
             })?;
 
         // Check if LWT was applied
@@ -1535,7 +1632,7 @@ impl CassandraEngine {
                 .await
                 .map_err(|e| {
                     tracing::error!("update_partition_max_delete_timestamp (compare): {e}");
-                    StorageError::Internal("Database error".to_owned())
+                    StorageError::Internal(format!("update_partition_max_delete_timestamp: {e}"))
                 })?;
             // Don't check LWT result - if another delete set a higher timestamp, that's fine
         }
@@ -1657,28 +1754,35 @@ impl CassandraEngine {
             .await?;
         }
 
-        if let Some(cap) = stream
-            && let Some(stmt) = crate::stream_util::stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                old_item,
-                None,
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        {
+        let (stream_stmt, stream_unstored) = stream
+            .and_then(|cap| {
+                crate::stream_util::stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    old_item,
+                    None,
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
+        if let Some(stmt) = stream_stmt {
             batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
         }
 
         let built = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        self.session
-            .run_batch(built)
-            .await
-            .map_err(|e| StorageError::Internal(format!("delete secondary effects: {e}")))?;
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|e| StorageError::Internal(format!("delete secondary effects: {e}")))?;
 
         if !indexes.is_empty() {
             self.gsi_queue.notify_workers();

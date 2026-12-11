@@ -59,13 +59,29 @@ fn a_deep_write_condition_is_written_for_the_classic_parser() {
         .unwrap();
     let wrapped = format!("attribute_exists(#pk) AND ({text})");
     let limits = extenddb_core::limits::LimitsConfig::default();
-    assert!(crate::expression_helpers::parse_condition_expr(&wrapped, &limits).is_ok());
+    assert!(crate::expression_helpers::parse_condition_expr_with(&wrapped, &limits, true).is_ok());
     // An OR at the top is left for the caller to put in parentheses.
     let or = condition_of("UPDATE \"t\" SET q = 1 WHERE a = 1 OR NOT (b = 1 OR c = 2)");
     assert_eq!(
         ExprBuilder::default().condition(&or, &[]).unwrap(),
         "#n0 = :v0 OR NOT #n1 = :v1 AND NOT #n2 = :v2"
     );
+}
+
+/// The classic tokenizer refuses a name that starts with `_` written in an
+/// expression. A `PartiQL` statement keeps its answer: its names reach the
+/// classic parser as `#name` placeholders.
+#[test]
+fn a_partiql_name_that_starts_with_an_underscore_is_written_as_a_placeholder() {
+    let sql = "UPDATE \"t\" SET q = 1 WHERE _x = 1 AND a._b = 2";
+    let condition = match extenddb_core::partiql::parse(sql).unwrap() {
+        Statement::Update(update) => update.where_clause.unwrap(),
+        other => panic!("expected an UPDATE, got {other:?}"),
+    };
+    let text = ExprBuilder::default().condition(&condition, &[]).unwrap();
+    assert!(!text.contains('_'), "{text}");
+    let limits = extenddb_core::limits::LimitsConfig::default();
+    assert!(crate::expression_helpers::parse_condition_expr_with(&text, &limits, true).is_ok());
 }
 
 #[test]
@@ -198,6 +214,22 @@ fn a_write_key_equality_may_have_the_value_on_either_side() {
             write_key_answer(condition),
             Ok((key.clone(), residual)),
             "{condition}"
+        );
+    }
+}
+
+#[test]
+fn a_write_key_equal_to_itself_is_refused_before_the_key_rule() {
+    // The parse refuses a repeated first operand in a DELETE and in an
+    // UPDATE, so the key equality refusal is never reached.
+    for sql in [
+        "DELETE FROM \"t\" WHERE pk = pk",
+        "UPDATE \"t\" SET x = 1 WHERE pk = 'a' AND a = a",
+    ] {
+        let message = extenddb_core::partiql::parse(sql).unwrap_err().message;
+        assert!(
+            message.starts_with("The first operand must be distinct"),
+            "{sql}: {message}"
         );
     }
 }
