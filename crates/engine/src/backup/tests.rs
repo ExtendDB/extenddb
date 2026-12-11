@@ -7081,6 +7081,43 @@ async fn list_backups_limit_is_bounded() {
             format!("2 validation errors detected: {clause}; {enum_clause}")
         );
     }
+    // Every string outside the set joins the same way, and so do the other
+    // limits outside 1 to 100.
+    for (bad_type, limit, clause) in [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            2_147_483_647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: Member must have \
+             value less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": bad_type, "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "2 validation errors detected: {clause}; Value '{bad_type}' at 'backupType' \
+                 failed to satisfy constraint: Member must satisfy enum value set: \
+                 [ALL, AWS_BACKUP, USER, SYSTEM]"
+            ),
+            "BackupType {bad_type:?}, Limit {limit}"
+        );
+    }
     // A valid BackupType adds no clause.
     let msg = validation_message(
         list(&fake, json!({ "BackupType": "USER", "Limit": 0 }))
