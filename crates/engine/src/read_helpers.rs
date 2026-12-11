@@ -24,8 +24,8 @@ use crate::index_helpers::apply_index_projection;
 /// Refuse an `AttributesToGet` list that names an attribute twice.
 ///
 /// `GetItem`, `BatchGetItem`, `Query` and `Scan` answer a repeated name with
-/// `ValidationException` and this text (measured 2026-11-13, 14 and 20 and
-/// 2026-12-10, issue #1852). The name in the text is the name whose second
+/// `ValidationException` and this text (measured in Nov and
+/// Dec 2026, issue #1852 comment). The name in the text is the name whose second
 /// copy comes first in the list. Names are compared as exact strings, so
 /// an empty name repeated is refused with an empty name in the text; what
 /// DynamoDB answers for that list is not measured.

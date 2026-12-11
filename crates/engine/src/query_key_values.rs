@@ -321,8 +321,8 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     )?;
 
     // A KeyConditionExpression Query that repeats an AttributesToGet name
-    // answers the duplicate text, not the parameter mix (measured 2026-11-20,
-    // issue #1852). The same repeat beside any other expression parameter, or
+    // answers the duplicate text, not the parameter mix (measured in Nov
+    // 2026, issue #1852 comment). The same repeat beside any other expression parameter, or
     // beside a legacy parameter other than AttributesToGet, is not measured,
     // so those keep the mix answer first. The order of the repeat against the
     // Limit and ReturnConsumedCapacity checks above is not measured.

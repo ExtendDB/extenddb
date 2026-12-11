@@ -260,51 +260,54 @@ async fn batch_get_expression_attribute_names() {
 const DUPLICATE_ATTRIBUTE_TEXT: &str =
     "One or more parameter values were invalid: Duplicate value in attribute name: a";
 
+/// `KeysAndAttributes` for one table: its own key and the listed names.
+fn keys_with_attributes(table: &str, names: &[&str]) -> KeysAndAttributes {
+    let item = create_item(table);
+    let mut b = KeysAndAttributes::builder().keys(get_key(table, &item));
+    for name in names {
+        b = b.attributes_to_get(*name);
+    }
+    b.build().unwrap()
+}
+
 #[tokio::test]
 async fn batch_get_attributes_to_get_repeated_name_rejected() {
     let c = client();
     let t = tables().await;
-    let table = &t.simple_key_string;
-    let item = create_item(table);
-    let err = c
-        .batch_get_item()
-        .request_items(
-            table,
-            KeysAndAttributes::builder()
-                .keys(get_key(table, &item))
-                .attributes_to_get("a")
-                .attributes_to_get("a")
-                .build()
-                .unwrap(),
-        )
-        .send()
-        .await
-        .expect_err("a repeated AttributesToGet name must be refused");
-    assert_eq!(
-        err_code(&err),
-        Some("ValidationException"),
-        "{}",
-        err_msg(&err)
-    );
-    assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
+    // Two tables, each repeating a different name. The table that comes
+    // first in name order is reported, on every call.
+    let (first, second) = if t.comp_key_string_number < t.simple_key_string {
+        (&t.comp_key_string_number, &t.simple_key_string)
+    } else {
+        (&t.simple_key_string, &t.comp_key_string_number)
+    };
+    for _ in 0..10 {
+        let err = c
+            .batch_get_item()
+            .request_items(first, keys_with_attributes(first, &["a", "a"]))
+            .request_items(second, keys_with_attributes(second, &["b", "b"]))
+            .send()
+            .await
+            .expect_err("a repeated AttributesToGet name must be refused");
+        assert_eq!(
+            err_code(&err),
+            Some("ValidationException"),
+            "{}",
+            err_msg(&err)
+        );
+        assert_eq!(err_msg(&err), DUPLICATE_ATTRIBUTE_TEXT);
+    }
 }
 
 #[tokio::test]
 async fn batch_get_attributes_to_get_distinct_names_accepted() {
     let c = client();
     let t = tables().await;
-    let table = &t.simple_key_string;
-    let item = create_item(table);
+    let first = &t.simple_key_string;
+    let second = &t.comp_key_string_number;
     c.batch_get_item()
-        .request_items(
-            table,
-            KeysAndAttributes::builder()
-                .keys(get_key(table, &item))
-                .attributes_to_get("a")
-                .attributes_to_get("b")
-                .build()
-                .unwrap(),
-        )
+        .request_items(first, keys_with_attributes(first, &["a", "b"]))
+        .request_items(second, keys_with_attributes(second, &["a", "b"]))
         .send()
         .await
         .expect("distinct AttributesToGet names are served");

@@ -9,7 +9,9 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::Projection;
-use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
+use extenddb_core::types::{
+    BatchGetItemInput, BatchGetItemOutput, Item, KeysAndAttributes, item_size_bytes,
+};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 
 use crate::OperationContext;
@@ -65,6 +67,8 @@ pub async fn handle_batch_get_item(
         ));
     }
 
+    refuse_repeated_attribute_names(&input.request_items)?;
+
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
@@ -79,13 +83,6 @@ pub async fn handle_batch_get_item(
             true,
             &[],
         )?;
-
-        // A name that AttributesToGet lists twice is refused before any table
-        // is looked up (measured 2026-11-14, issue #1852). With repeats in
-        // several tables, which table is reported first is not measured.
-        if let Some(attrs) = &ka.attributes_to_get {
-            crate::read_helpers::refuse_repeated_attribute_name(attrs.iter().map(String::as_str))?;
-        }
 
         let (effective_proj_str, extra_proj_names) = if ka.projection_expression.is_some() {
             (ka.projection_expression.clone(), HashMap::new())
@@ -252,4 +249,102 @@ pub async fn handle_batch_get_item(
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
+}
+
+/// Refuse a table whose `AttributesToGet` names an attribute twice, before
+/// any table is looked up (measured in Nov 2026, issue #1852 comment).
+///
+/// Tables are visited in name order so that a request with repeats in
+/// several tables answers the same way each time. A table that repeats a
+/// name has its expression usage check run first, as in the per-table pass
+/// of the handler. Requests without a repeat are not touched. The order of
+/// this check against the other batch checks is not measured.
+fn refuse_repeated_attribute_names(
+    request_items: &HashMap<String, KeysAndAttributes>,
+) -> Result<(), DynamoDbError> {
+    let mut table_names: Vec<&String> = request_items.keys().collect();
+    table_names.sort();
+    for table_name in table_names {
+        let ka = &request_items[table_name];
+        let Some(attrs) = &ka.attributes_to_get else {
+            continue;
+        };
+        let names = || attrs.iter().map(String::as_str);
+        if crate::read_helpers::refuse_repeated_attribute_name(names()).is_err() {
+            extenddb_core::expression::validate_expression_param_usage(
+                ka.expression_attribute_names.as_ref(),
+                ka.projection_expression
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty()),
+                None,
+                true,
+                &[],
+            )?;
+            crate::read_helpers::refuse_repeated_attribute_name(names())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tables(spec: &[(&str, Value)]) -> HashMap<String, KeysAndAttributes> {
+        spec.iter()
+            .map(|(name, ka)| {
+                (
+                    (*name).to_owned(),
+                    serde_json::from_value(ka.clone()).expect("valid KeysAndAttributes"),
+                )
+            })
+            .collect()
+    }
+
+    fn answer(request_items: &HashMap<String, KeysAndAttributes>) -> String {
+        match refuse_repeated_attribute_names(request_items) {
+            Err(DynamoDbError::ValidationException(msg)) => msg,
+            other => panic!("expected a ValidationException, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeats_in_two_tables_answer_the_first_table_in_name_order_every_time() {
+        // Each call builds a new map, and each map has its own random hash
+        // seed, so a pass in map order would change its answer across runs.
+        for _ in 0..200 {
+            let items = tables(&[
+                ("tb", json!({"Keys": [], "AttributesToGet": ["b", "b"]})),
+                ("ta", json!({"Keys": [], "AttributesToGet": ["a", "a"]})),
+            ]);
+            assert!(answer(&items).ends_with("attribute name: a"));
+        }
+    }
+
+    #[test]
+    fn a_repeat_in_one_table_wins_over_a_usage_fault_in_another_table_every_time() {
+        for _ in 0..200 {
+            let items = tables(&[
+                (
+                    "ta",
+                    json!({"Keys": [], "ExpressionAttributeNames": {"#x": "x"}}),
+                ),
+                ("tb", json!({"Keys": [], "AttributesToGet": ["b", "b"]})),
+            ]);
+            assert!(answer(&items).ends_with("attribute name: b"));
+        }
+    }
+
+    #[test]
+    fn requests_without_a_repeat_pass() {
+        let items = tables(&[
+            ("ta", json!({"Keys": [], "AttributesToGet": ["a", "b"]})),
+            (
+                "tb",
+                json!({"Keys": [], "ExpressionAttributeNames": {"#x": "x"}}),
+            ),
+        ]);
+        assert!(refuse_repeated_attribute_names(&items).is_ok());
+    }
 }

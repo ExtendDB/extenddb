@@ -163,7 +163,7 @@ pub async fn handle_scan(
     )?;
 
     // A name that AttributesToGet lists twice is refused (measured
-    // 2026-11-20, issue #1852). Its order against the checks that follow is
+    // in Nov 2026, issue #1852 comment). Its order against the checks that follow is
     // not measured.
     if let Some(attrs) = &input.attributes_to_get {
         crate::read_helpers::refuse_repeated_attribute_name(attrs.iter().map(String::as_str))?;

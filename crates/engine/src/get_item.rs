@@ -73,9 +73,9 @@ pub async fn handle_get_item(
     }
 
     // A name that AttributesToGet lists twice is refused ahead of the table
-    // lookup (measured 2026-12-10, issue #1852). The name in the text is the
-    // one whose second copy comes first. The order of this check against the
-    // key checks and the table name checks is not measured.
+    // lookup (measured in 2026, issue #1852 comment). The name in the text
+    // is the one whose second copy comes first. The order of this check
+    // against the key checks and the table name checks is not measured.
     if let Some(attrs) = &input.attributes_to_get {
         crate::read_helpers::refuse_repeated_attribute_name(attrs.iter().map(String::as_str))?;
     }
