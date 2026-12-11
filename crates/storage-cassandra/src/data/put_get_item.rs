@@ -51,6 +51,8 @@ impl CassandraEngine {
                 )
                 .await
             {
+                // An answer the attempt marked final, a conflict included.
+                Ok(answer) => return answer,
                 Err(StorageError::TransactionConflict(message))
                     if attempt == TTL_CLAIM_MAX_RETRIES =>
                 {
@@ -67,7 +69,7 @@ impl CassandraEngine {
                 Err(StorageError::TransactionConflict(_)) => {
                     super::update_item::occ_backoff(&key_info.account_id, attempt).await;
                 }
-                other => return other,
+                Err(other) => return Err(other),
             }
         }
         unreachable!("loop returns on the final attempt")
@@ -174,6 +176,8 @@ impl CassandraEngine {
         Ok(())
     }
 
+    /// One attempt of `put_item_impl`. An `Err` answer is retried by the loop
+    /// when it is a `TransactionConflict`; an `Ok` answer is sent as it is.
     #[allow(clippy::too_many_arguments)]
     async fn put_item_impl_inner(
         &self,
@@ -184,7 +188,7 @@ impl CassandraEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
         sys_delay_read: &tokio::sync::OnceCell<u64>,
-    ) -> Result<Option<Item>, StorageError> {
+    ) -> Result<Result<Option<Item>, StorageError>, StorageError> {
         let data_keyspace = self.account_keyspace(&key_info.account_id);
         let catalog_keyspace = self.catalog_keyspace();
         let ddb_table = data_table_name(&key_info.table_id);
@@ -234,8 +238,11 @@ impl CassandraEngine {
 
         let key_not_exists_condition =
             is_attribute_not_exists_key(condition, &key_attr_names, maps);
+        // Its answer is final: the conditional insert either applied or found
+        // the key taken, and a key a transaction holds answers a conflict at
+        // once, as the service does.
         if key_not_exists_condition && ttl_config.is_none() {
-            return self
+            return Ok(self
                 .put_item_if_not_exists(
                     key_info,
                     item,
@@ -247,7 +254,7 @@ impl CassandraEngine {
                     &indexes,
                     sys_delay,
                 )
-                .await;
+                .await);
         }
 
         if let Some((sk_name, sk_type)) =
@@ -374,7 +381,7 @@ impl CassandraEngine {
                 ));
             }
 
-            Ok(if return_old { old_item_opt } else { None })
+            Ok(Ok(if return_old { old_item_opt } else { None }))
         } else {
             // PK-only table (no sort key)
 
@@ -483,7 +490,7 @@ impl CassandraEngine {
                 ));
             }
 
-            Ok(if return_old { old_item_opt } else { None })
+            Ok(Ok(if return_old { old_item_opt } else { None }))
         }
     }
 
@@ -580,8 +587,9 @@ impl CassandraEngine {
                 marker.is_some()
             });
             if held {
+                let reason = extenddb_core::types::CancellationReason::transaction_conflict();
                 return Err(StorageError::TransactionConflict(
-                    "Transaction is ongoing for the item".to_owned(),
+                    reason.message.unwrap_or_default(),
                 ));
             }
             let existing = row

@@ -23,6 +23,7 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{DataEngine, TableEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
+use extenddb_storage_cassandra::test_hooks;
 use extenddb_storage_cassandra::test_hooks::transact_prepared::{
     fail_commit_of_member, pause_after_first_commit, pause_after_prepare,
 };
@@ -294,11 +295,12 @@ async fn test_reads_of_held_keys_on_a_hash_only_table_answer_the_committed_image
 }
 
 /// A PutItem with `attribute_not_exists(id)` on a key a held PREPARE planted,
-/// and on a key a stopped rollback left planted, answers TransactionConflict
-/// "Transaction is ongoing for the item", as the service answers a PutItem on
-/// a key a transaction holds, and never the planted item as the
-/// ConditionalCheckFailed image. After a cancelled transaction whose rollback
-/// finished, it succeeds.
+/// on a stored key a held transaction updates, and on a key a stopped rollback
+/// left planted, answers TransactionConflict "Transaction is ongoing for the
+/// item" at once, with no retry sleep, as the service answers a PutItem on a
+/// key a transaction holds in the time of any other PutItem, and never the
+/// planted item as the ConditionalCheckFailed image. After a cancelled
+/// transaction whose rollback finished, it succeeds.
 #[tokio::test]
 async fn test_a_conditional_put_of_a_held_key_answers_a_conflict() {
     if crate::helpers::skip_without_cassandra() {
@@ -318,27 +320,52 @@ async fn test_a_conditional_put_of_a_held_key_answers_a_conflict() {
             None,
         )
     };
-    let conflict = |result: Result<Option<Item>, StorageError>, when: &str| match result {
-        Err(StorageError::TransactionConflict(message)) => {
-            assert_eq!(message, "Transaction is ongoing for the item", "{when}");
+    let account = table.account_id.clone();
+    let conflict = |sort: &'static str, when: &'static str| {
+        let put = put_if_absent(sort);
+        let account = &account;
+        async move {
+            test_hooks::record_update_item_sleeps(account);
+            let result = put.await;
+            let sleeps = test_hooks::take_update_item_sleeps(account);
+            match result {
+                Err(StorageError::TransactionConflict(message)) => {
+                    assert_eq!(message, "Transaction is ongoing for the item", "{when}");
+                }
+                other => panic!("{when}: the conditional PutItem answered {other:?}"),
+            }
+            assert_eq!(
+                sleeps,
+                Vec::<u64>::new(),
+                "{when}: the PutItem slept before it answered"
+            );
         }
-        other => panic!("{when}: the conditional PutItem answered {other:?}"),
     };
 
+    engine
+        .put_item(&table, item("p", "s", "stored"), false, None, &none, None)
+        .await
+        .expect("store s");
     let n = item("p", "n", "uncommitted");
-    let ops = vec![put(&table, &n, &none)];
+    let stored = key("p", "s");
+    let (actions, maps) = set_val("new");
+    let ops = vec![
+        put(&table, &n, &none),
+        update(&table, &stored, &actions, &maps),
+    ];
     let pause = pause_after_prepare(&table.account_id);
     let transaction = engine.transact_write_items(&ops, None);
     let held = async {
         pause.reached().await;
-        conflict(put_if_absent("n").await, "held");
+        conflict("n", "held new key").await;
+        conflict("s", "held stored key").await;
         pause.release();
     };
     let (result, ()) = tokio::join!(transaction, held);
     result.expect("the transaction commits once released");
 
-    plant_rows(&engine, &table, "h", &["a"], || async {
-        conflict(put_if_absent("a").await, "stopped rollback");
+    plant_rows(&engine, &table, "h", &["a"], || {
+        conflict("a", "stopped rollback")
     })
     .await;
 
