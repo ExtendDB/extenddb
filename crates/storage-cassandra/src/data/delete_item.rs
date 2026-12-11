@@ -464,20 +464,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -585,7 +588,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
+                if let Err(error) = crate::stream_util::run_record_batches(
+                    &self.session,
+                    vec![built],
+                    stream_unstored,
+                    &key_info.account_id,
+                )
+                .await
+                {
                     self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                         .await;
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
@@ -750,20 +760,23 @@ impl CassandraEngine {
                 return Err(error);
             }
 
-            let stream_stmt = old_item_opt.as_ref().and_then(|_| {
-                stream.and_then(|cap| {
-                    stream_record_statement(
-                        &data_keyspace,
-                        &key_info.table_id,
-                        key_info,
-                        old_item_opt.as_ref(),
-                        None,
-                        cap,
-                        &self.hlc,
-                        self.stream_retention_seconds,
-                    )
+            let (stream_stmt, stream_unstored) = old_item_opt
+                .as_ref()
+                .and_then(|_| {
+                    stream.and_then(|cap| {
+                        stream_record_statement(
+                            &data_keyspace,
+                            &key_info.table_id,
+                            key_info,
+                            old_item_opt.as_ref(),
+                            None,
+                            cap,
+                            &self.hlc,
+                            self.stream_retention_seconds,
+                        )
+                    })
                 })
-            });
+                .unzip();
 
             if indexes.is_empty()
                 && stream_stmt.is_none()
@@ -869,7 +882,14 @@ impl CassandraEngine {
                         return Err(StorageError::Internal(error.to_string()));
                     }
                 };
-                if let Err(error) = self.session.run_batch(built).await {
+                if let Err(error) = crate::stream_util::run_record_batches(
+                    &self.session,
+                    vec![built],
+                    stream_unstored,
+                    &key_info.account_id,
+                )
+                .await
+                {
                     self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                         .await;
                     return Err(StorageError::Internal(format!("Batch execution: {error}")));
@@ -1228,6 +1248,7 @@ impl CassandraEngine {
                     cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
                 );
                 has_effects = true;
+                crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
             }
         }
 
@@ -1511,6 +1532,7 @@ impl CassandraEngine {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let table = data_table_name(&key_info.table_id);
         let pk = composite_pk_to_text(key, &key_info.key_schema)?;
+        crate::test_hooks::rollback_write_failure(&key_info.account_id, &pk)?;
         let claim_bytes = cdrs_tokio::types::value::Bytes::new(claim.as_bytes().to_vec());
 
         if let Some((sk_name, sk_type)) =
@@ -1548,7 +1570,7 @@ impl CassandraEngine {
             )
             .await
         }
-        .map_err(|error| StorageError::Internal(format!("Release TTL claim: {error}")))?;
+        .map_err(|error| StorageError::Internal(format!("Release the row's marker: {error}")))?;
         Ok(())
     }
 
@@ -1732,28 +1754,35 @@ impl CassandraEngine {
             .await?;
         }
 
-        if let Some(cap) = stream
-            && let Some(stmt) = crate::stream_util::stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                old_item,
-                None,
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        {
+        let (stream_stmt, stream_unstored) = stream
+            .and_then(|cap| {
+                crate::stream_util::stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    old_item,
+                    None,
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
+        if let Some(stmt) = stream_stmt {
             batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
         }
 
         let built = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        self.session
-            .run_batch(built)
-            .await
-            .map_err(|e| StorageError::Internal(format!("delete secondary effects: {e}")))?;
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|e| StorageError::Internal(format!("delete secondary effects: {e}")))?;
 
         if !indexes.is_empty() {
             self.gsi_queue.notify_workers();

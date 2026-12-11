@@ -187,6 +187,9 @@ def _wait_for_restore(
     while True:
         table = client.describe_table(TableName=table_name)["Table"]
         status = table["TableStatus"]
+        # ItemCount and TableSizeBytes are 0 while CREATING and at ACTIVE
+        # (measured on DynamoDB, also from a source that reported 20 items).
+        assert (table["ItemCount"], table["TableSizeBytes"]) == (0, 0), status
         if status == "ACTIVE":
             assert "RestoreSummary" not in table, table.get("RestoreSummary")
             return seen_creating
@@ -377,6 +380,8 @@ def _round_trip(client, sort_kind: str | None, hash_kind: str = "S") -> None:
         resp = client.restore_table_from_backup(TargetTableName=restored, BackupArn=backup_arn)
         assert resp["TableDescription"]["TableName"] == restored
         assert resp["TableDescription"]["TableStatus"] == "CREATING"
+        desc = resp["TableDescription"]
+        assert (desc["ItemCount"], desc["TableSizeBytes"]) == (0, 0)
         # Omitted from this response by the service (measured on DynamoDB);
         # DescribeTable carries both.
         assert "DeletionProtectionEnabled" not in resp["TableDescription"]
@@ -1580,13 +1585,18 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         assert listed(TimeRangeLowerBound=at(between), Limit=1) == [second]
         assert listed(BackupType="USER", Limit=1) == both
 
-        if not _is_real_dynamodb():
-            # Not measured on the service: the enum refusal's text.
+        # The text, the echoed value and the order of the list are the ones
+        # measured on the service (issue #1727). `user` has the wrong case.
+        for bad in ("BAD", "user"):
             with pytest.raises(ClientError) as exc_info:
-                client.list_backups(TableName=source, BackupType="user")
+                client.list_backups(TableName=source, BackupType=bad)
             error = exc_info.value.response["Error"]
             assert error["Code"] == "ValidationException"
-            assert "'backupType'" in error["Message"]
+            assert error["Message"] == (
+                f"1 validation error detected: Value '{bad}' at 'backupType' failed "
+                "to satisfy constraint: Member must satisfy enum value set: "
+                "[ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
     finally:
         for arn in arns:
             _cleanup(client, arn)

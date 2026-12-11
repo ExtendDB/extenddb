@@ -1516,7 +1516,7 @@ async fn test_every_write_path_stamps_the_index_row_with_the_stored_version() {
 }
 
 /// The index's status, backfill heartbeat and id in the catalog.
-async fn index_state(
+pub(crate) async fn index_state(
     engine: &CassandraEngine,
     table_id: &str,
     index_name: &str,
@@ -1553,7 +1553,11 @@ async fn index_state(
 }
 
 /// The rows of an index's data table.
-async fn index_rows(engine: &CassandraEngine, account_keyspace: &str, index_id: &str) -> i64 {
+pub(crate) async fn index_rows(
+    engine: &CassandraEngine,
+    account_keyspace: &str,
+    index_id: &str,
+) -> i64 {
     try_index_rows(engine, account_keyspace, index_id)
         .await
         .expect("count the index rows")
@@ -1587,7 +1591,7 @@ async fn try_index_rows(
 
 /// The `UpdateTable` input that creates the GSI `StatusIndex`, keyed on
 /// `status`, on the table `table_name`.
-fn status_index_creation(table_name: &str) -> extenddb_core::types::UpdateTableInput {
+pub(crate) fn status_index_creation(table_name: &str) -> extenddb_core::types::UpdateTableInput {
     use extenddb_core::types::{CreateGsiAction, GlobalSecondaryIndexUpdate, UpdateTableInput};
 
     UpdateTableInput {
@@ -2383,11 +2387,13 @@ async fn test_the_gsi_worker_resolves_two_entries_for_one_item_in_version_order(
 ///
 /// The partition `m` holds 500 live rows, one page of the backfill, and
 /// 100,500 row tombstones after them in clustering order. The page read
-/// stops at its 500th live row. The token of `m`, which the backfill takes
-/// to start the next page, must not be read from the partition: a read of
-/// the whole partition scans every tombstone and fails with
-/// `READ_TOO_MANY_TOMBSTONES`, the backfill ends in error and the index
-/// stays `CREATING`.
+/// stops at its 500th live row. A read of the rest of `m`, or of the whole
+/// partition, scans every tombstone and fails with
+/// `READ_TOO_MANY_TOMBSTONES`. The backfill takes the refusal of its read of
+/// the rest of `m` as the end of `m` (#1642). It reads the token of `m`,
+/// which starts the next page, without a read of the partition. If the
+/// backfill failed on that refusal, or read the token from `m`, the index
+/// would stay `CREATING`.
 #[tokio::test]
 async fn a_backfill_page_ending_in_a_partition_of_tombstones_completes() {
     use extenddb_storage::TableEngine as _;
