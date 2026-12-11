@@ -1810,8 +1810,66 @@ impl CassandraEngine {
             CancellationReason::validation_error("Database error".to_owned())
         })?;
 
-        check_lwt_applied(&result, "prepare_item")?;
-        Ok(())
+        match check_lwt_applied(&result, "prepare_item") {
+            // The INSERT does not apply to a row that holds no item and no
+            // transaction, such as a row that holds only
+            // partition_max_delete_timestamp, which recovery of a Delete
+            // wrote on a key with no row before #1684 was fixed. The key
+            // holds no item, so PREPARE takes the row.
+            Err(r) if is_new_item && r.code == "TransactionConflict" => {
+                self.prepare_row_without_item(key_info, key, txn_id, txn_timestamp)
+                    .await
+            }
+            applied => applied,
+        }
+    }
+
+    /// PREPARE a new item on a row that holds no item and no transaction:
+    /// write what the `INSERT ... IF NOT EXISTS` of `prepare_item` writes,
+    /// `IF item_data = null AND prepared_txn_id = null`.
+    async fn prepare_row_without_item(
+        &self,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        txn_id: Uuid,
+        txn_timestamp: i64,
+    ) -> Result<(), CancellationReason> {
+        let to_reason = |e: StorageError| CancellationReason::validation_error(e.to_string());
+        let keyspace = self.account_keyspace(&key_info.account_id);
+        let table = data_table_name(&key_info.table_id);
+        let pk_text = composite_pk_to_text(key, &key_info.key_schema).map_err(to_reason)?;
+        let (sk, sk_col) = resolve_sk(key_info, key).map_err(to_reason)?;
+        let item_text = serde_json::to_value(key)
+            .map_err(|e| CancellationReason::validation_error(e.to_string()))?
+            .to_string();
+        let mut query = format!(
+            "UPDATE {keyspace}.{table} SET item_data = ?, prepared_txn_id = ?, \
+             prepared_txn_timestamp = ?, created_to_prepare = true WHERE pk = ?"
+        );
+        let mut values = vec![
+            cdrs_tokio::types::value::Value::from(item_text),
+            Bytes::new(txn_id.as_bytes().to_vec()).into(),
+            txn_timestamp.into(),
+            cdrs_tokio::types::value::Value::from(pk_text.as_str()),
+        ];
+        if let (Some(sk), Some(sk_col)) = (&sk, &sk_col) {
+            query.push_str(&format!(" AND {sk_col} = ?"));
+            values.push(super::index::sk_to_value(sk));
+        }
+        query.push_str(" IF item_data = null AND prepared_txn_id = null");
+        let result = self
+            .session
+            .run(
+                Stmt::Lwt,
+                &query,
+                cdrs_tokio::query::QueryValues::SimpleValues(values),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("prepare_item row without item: {e}");
+                CancellationReason::validation_error("Database error".to_owned())
+            })?;
+        check_lwt_applied(&result, "prepare_item row without item")
     }
 
     /// COMMIT a single operation: apply changes.
@@ -2537,24 +2595,29 @@ impl CassandraEngine {
         let ops = entry.parse_ops()?;
         let state = TransactionState::from_str(&entry.state);
         let txn_timestamp = entry.started_at;
+        let mut first_error = None;
 
         match state {
             Some(TransactionState::Committing) => {
                 let ops = self.ops_on_live_tables(ops).await?;
-                let mut committed: Vec<Option<i64>> = Vec::with_capacity(ops.len());
+                let mut committed = Vec::with_capacity(ops.len());
                 for op in &ops {
                     match self
                         .recover_commit_op(keyspace, op, txn_id, txn_timestamp)
                         .await
                     {
-                        Ok(stamp) => committed.push(stamp),
+                        Ok(stamp) => committed.push((op, stamp)),
                         Err(e) => {
                             tracing::error!("recover_transaction commit op {txn_id}: {e}");
-                            return Err(e);
+                            first_error.get_or_insert(e);
                         }
                     }
                 }
-                for (op, stamp) in ops.iter().zip(committed) {
+                // Each op that did not fail is synced in this pass, also when
+                // another op or another op's sync failed: a later pass finds
+                // the row of a Delete gone, gets no stamp for it and leaves its
+                // index rows.
+                for (op, stamp) in committed {
                     // The ledger persists the pre-commit image at PREPARE, so
                     // recovery retires the queue entry the item had before the
                     // transaction as well as registering the committed one —
@@ -2571,42 +2634,25 @@ impl CassandraEngine {
                     // still holds the ledger's image (`stamp` is its current
                     // version). A row a later writer has rewritten is left to
                     // that writer, whose index batch carries a higher stamp.
-                    match (op.op.as_str(), stamp) {
-                        ("PUT" | "UPDATE", stamp) => {
-                            self.reconcile_ttl_transition_by_table_id(
-                                &op.table_id,
-                                op.pre_commit_item_data.as_deref(),
-                                op.item_data.as_deref(),
-                            )
-                            .await?;
-                            if let Some(stamp) = stamp {
-                                self.recover_index_rows_by_table_id(
-                                    &op.table_id,
-                                    op.pre_commit_item_data.as_deref(),
-                                    op.item_data.as_deref(),
-                                    stamp,
-                                )
-                                .await?;
-                            }
+                    let new = match op.op.as_str() {
+                        "PUT" | "UPDATE" => op.item_data.as_deref(),
+                        "DELETE" => None,
+                        _ => continue,
+                    };
+                    let pre = op.pre_commit_item_data.as_deref();
+                    let ttl = self
+                        .reconcile_ttl_transition_by_table_id(&op.table_id, pre, new)
+                        .await;
+                    let index = match stamp {
+                        Some(stamp) => {
+                            self.recover_index_rows_by_table_id(&op.table_id, pre, new, stamp)
+                                .await
                         }
-                        ("DELETE", stamp) => {
-                            self.reconcile_ttl_transition_by_table_id(
-                                &op.table_id,
-                                op.pre_commit_item_data.as_deref(),
-                                None,
-                            )
-                            .await?;
-                            if let Some(stamp) = stamp {
-                                self.recover_index_rows_by_table_id(
-                                    &op.table_id,
-                                    op.pre_commit_item_data.as_deref(),
-                                    None,
-                                    stamp,
-                                )
-                                .await?;
-                            }
-                        }
-                        _ => {}
+                        None => Ok(()),
+                    };
+                    for e in [ttl, index].into_iter().filter_map(Result::err) {
+                        tracing::error!("recover_transaction sync op {txn_id}: {e}");
+                        first_error.get_or_insert(e);
                     }
                 }
             }
@@ -2616,10 +2662,13 @@ impl CassandraEngine {
                 for op in &ops {
                     if let Err(e) = self.recover_rollback_op(keyspace, op, txn_id).await {
                         tracing::error!("recover_transaction rollback op {txn_id}: {e}");
-                        return Err(e);
+                        first_error.get_or_insert(e);
                     }
                 }
             }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
 
         // The token the send held is marked committed or released before
@@ -2772,7 +2821,8 @@ impl CassandraEngine {
     /// Commit a single operation during recovery.
     ///
     /// PUT/UPDATE: write `item_data`, clear `prepared_txn_id`, set `last_committed_txn_timestamp`.
-    /// DELETE: update `partition_max_delete_timestamp`, then delete the row.
+    /// DELETE: on a table with a sort key, update the static
+    /// `partition_max_delete_timestamp` first; then delete the row.
     /// CHECK: delete the `created_to_prepare` marker if PREPARE planted one for an
     /// absent item; no-op if the checked item already existed.
     /// UPDATE with no `item_data`: a removal-only update on an absent key, which
@@ -2930,43 +2980,51 @@ impl CassandraEngine {
                     self.read_version_by_pk(keyspace, &table, &op.pk, sk.as_ref())
                         .await?,
                 )?;
-                // Step 1: update partition_max_delete_timestamp
-                let update_null = format!(
-                    "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
-                     WHERE pk = ? IF partition_max_delete_timestamp = null",
-                );
-                let r1 = self
-                    .session
-                    .run(
-                        Stmt::Lwt,
-                        &update_null,
-                        cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str()),
-                    )
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))
-                    .map_err(|e| {
-                        tracing::error!("recover_commit_op delete max_ts null: {e}");
-                        e
-                    })?;
-
-                if check_lwt_applied(&r1, "recover_commit delete max_ts null").is_err() {
-                    let update_cmp = format!(
+                // Step 1: update partition_max_delete_timestamp. Without a sort
+                // key the column is on the item's row, so the row delete removes
+                // it, and on a key with no row this update would create one.
+                if sk.is_some() {
+                    let update_null = format!(
                         "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
-                         WHERE pk = ? IF partition_max_delete_timestamp < ?",
+                         WHERE pk = ? IF partition_max_delete_timestamp = null",
                     );
-                    let _ = self
+                    let r1 = self
                         .session
                         .run(
                             Stmt::Lwt,
-                            &update_cmp,
-                            cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str(), txn_timestamp),
+                            &update_null,
+                            cdrs_tokio::query_values!(txn_timestamp, op.pk.as_str()),
                         )
                         .await
                         .map_err(|e| StorageError::Internal(e.to_string()))
                         .map_err(|e| {
-                            tracing::error!("recover_commit_op delete max_ts cmp: {e}");
+                            tracing::error!("recover_commit_op delete max_ts null: {e}");
                             e
                         })?;
+
+                    if check_lwt_applied(&r1, "recover_commit delete max_ts null").is_err() {
+                        let update_cmp = format!(
+                            "UPDATE {keyspace}.{table} SET partition_max_delete_timestamp = ? \
+                             WHERE pk = ? IF partition_max_delete_timestamp < ?",
+                        );
+                        let _ = self
+                            .session
+                            .run(
+                                Stmt::Lwt,
+                                &update_cmp,
+                                cdrs_tokio::query_values!(
+                                    txn_timestamp,
+                                    op.pk.as_str(),
+                                    txn_timestamp
+                                ),
+                            )
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))
+                            .map_err(|e| {
+                                tracing::error!("recover_commit_op delete max_ts cmp: {e}");
+                                e
+                            })?;
+                    }
                 }
 
                 // Step 2: delete the row

@@ -314,7 +314,15 @@ pub(crate) async fn handle_request(
     // --- Throttle segment ---
     let throttle_start = std::time::Instant::now();
     let (is_read_op, is_write_op) = classify_data_operation(&operation);
-    let partition_value = extract_partition_value(&input, &operation);
+    // The partition key's name comes from the key info authorization read.
+    let partition_value = extract_partition_value(
+        &input,
+        &operation,
+        table_name
+            .as_deref()
+            .and_then(|tn| ctx.authorized_key_info.get(tn))
+            .and_then(Option::as_ref),
+    );
     if let Some(ref tn) = table_name
         && (is_read_op || is_write_op)
     {
