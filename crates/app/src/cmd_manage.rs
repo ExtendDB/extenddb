@@ -24,9 +24,10 @@ const PASSWORD_FLAG_WARNING: &str = "Warning: --password is visible in process l
 /// and sends no request, and so makes no failed login. An empty `--password ''`
 /// is still used, so an admin that has an empty password can log in.
 fn choose_password(flag: Option<String>, env: Option<String>) -> anyhow::Result<String> {
-    flag.or(env.filter(|value| !value.is_empty())).ok_or_else(|| {
-        anyhow::anyhow!("No password provided. Use --password VALUE or set EXTENDDB_PASSWORD.")
-    })
+    flag.or(env.filter(|value| !value.is_empty()))
+        .ok_or_else(|| {
+            anyhow::anyhow!("No password provided. Use --password VALUE or set EXTENDDB_PASSWORD.")
+        })
 }
 
 /// The warning to print on stderr: `Some` when `--password` was given, `None`
