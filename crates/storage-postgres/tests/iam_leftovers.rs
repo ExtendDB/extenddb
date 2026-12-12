@@ -35,6 +35,11 @@ const SOURCE_IP: &str = "192.0.2.20";
 const OTHER_IP: &str = "192.0.2.21";
 const WINDOW_SECONDS: i64 = 15 * 60;
 
+/// A password made for this run, so no password is written in the file.
+fn fresh_password() -> String {
+    format!("pw-{}", uuid::Uuid::new_v4().simple())
+}
+
 async fn failures(store: &PostgresCatalogStore, principal: &str, source_ip: &str) -> i64 {
     store
         .count_principal_failures(principal, source_ip, WINDOW_SECONDS)
@@ -78,10 +83,13 @@ async fn login_name_with_u0000(store: &PostgresCatalogStore, db: &sqlx::PgPool) 
         .expect("count the failures of the address");
     assert_eq!(from_address, 5);
 
+    // A password made for this run, for names that do not exist.
+    let pw = fresh_password();
+
     // The lookups of a login name answer "no such principal", as for any
     // unknown name, and read nothing.
     assert_eq!(
-        store.verify_admin_password(nul, "pw").await.unwrap(),
+        store.verify_admin_password(nul, &pw).await.unwrap(),
         None,
         "an admin name with U+0000"
     );
@@ -99,14 +107,14 @@ async fn login_name_with_u0000(store: &PostgresCatalogStore, db: &sqlx::PgPool) 
     );
     assert!(
         !store
-            .verify_iam_user_password(nul, "someone", "pw")
+            .verify_iam_user_password(nul, "someone", &pw)
             .await
             .unwrap(),
         "an account id with U+0000"
     );
     assert!(
         !store
-            .verify_iam_user_password("123456789012", nul, "pw")
+            .verify_iam_user_password("123456789012", nul, &pw)
             .await
             .unwrap(),
         "a user name with U+0000"
@@ -116,7 +124,8 @@ async fn login_name_with_u0000(store: &PostgresCatalogStore, db: &sqlx::PgPool) 
 /// A real name with U+0000 added is refused with its own correct password.
 /// Dropping the character before the lookup would sign it in.
 async fn real_name_with_u0000_and_its_password(store: &PostgresCatalogStore) {
-    let hash = bcrypt::hash("made-up-pw", 4).expect("hash a made-up password");
+    let pw = fresh_password();
+    let hash = bcrypt::hash(&pw, 4).expect("hash a password made for this run");
     store
         .create_admin("real-admin", &hash)
         .await
@@ -131,21 +140,21 @@ async fn real_name_with_u0000_and_its_password(store: &PostgresCatalogStore) {
         .expect("create a user");
     assert_eq!(
         store
-            .verify_admin_password("real-admin", "made-up-pw")
+            .verify_admin_password("real-admin", &pw)
             .await
             .unwrap(),
         Some(true)
     );
     assert!(
         store
-            .verify_iam_user_password("210987654321", "real-user", "made-up-pw")
+            .verify_iam_user_password("210987654321", "real-user", &pw)
             .await
             .unwrap()
     );
     for name in ["real-admin\u{0}", "\u{0}real-admin", "real\u{0}-admin"] {
         assert_eq!(
             store
-                .verify_admin_password(name, "made-up-pw")
+                .verify_admin_password(name, &pw)
                 .await
                 .unwrap(),
             None,
@@ -153,18 +162,18 @@ async fn real_name_with_u0000_and_its_password(store: &PostgresCatalogStore) {
         );
         assert_eq!(store.get_admin_password_hash(name).await.unwrap(), None);
     }
-    for (account, user) in [
-        ("210987654321", "real-user\u{0}"),
-        ("210987654321", "real\u{0}-user"),
-        ("210987654321\u{0}", "real-user"),
-        ("\u{0}210987654321", "real-user"),
+    for (case, account, user) in [
+        ("U+0000 after the user name", "210987654321", "real-user\u{0}"),
+        ("U+0000 inside the user name", "210987654321", "real\u{0}-user"),
+        ("U+0000 after the account id", "210987654321\u{0}", "real-user"),
+        ("U+0000 before the account id", "\u{0}210987654321", "real-user"),
     ] {
         assert!(
             !store
-                .verify_iam_user_password(account, user, "made-up-pw")
+                .verify_iam_user_password(account, user, &pw)
                 .await
                 .unwrap(),
-            "user {account:?} {user:?} with its correct password"
+            "{case} with its correct password"
         );
         assert_eq!(
             store.get_user_password_hash(account, user).await.unwrap(),
