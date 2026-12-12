@@ -255,7 +255,7 @@ This will be validated via:
 cargo build --no-default-features --bin extenddb
 ```
 
-(Note: as of June 2026, `extenddb catalog-check` still has a direct PostgreSQL dependency.)
+(Note: `extenddb catalog-check` runs its checks through `DiagnosticsStore` and opens no database connection of its own.)
 
 ### Release model
 

@@ -13,6 +13,8 @@
 //! - `report`: what the check reports, for rows in every status, for a
 //!   catalog without the data database setting, and for changes that land
 //!   while it runs.
+//! - `catalog_rows`: the index rows without a table row and the tables
+//!   stuck in a transitional status that the check reports.
 //! - `fix`: what the drop drops and keeps, against an index added while it
 //!   waits (at both isolation levels), a relation another session holds or
 //!   dropped first.
@@ -23,6 +25,7 @@
 //! into a failure. Each test creates its own databases and drops them when
 //! its deployment is dropped, on a panic too.
 
+mod catalog_rows;
 mod fix;
 mod report;
 mod support;
