@@ -56,7 +56,9 @@ read replica routing in terms of the same flag.
 
 Option 2. `extenddb_storage::ReadOptions { consistent_read: bool }` is
 `#[non_exhaustive]` with `Default` and `const fn new`; `DataEngine::get_item`,
-`query` and `scan` take it by value as their last parameter.
+`query` and `scan` take it by value as their last parameter. The provided
+methods `query_rows` and `scan_rows`, which the engine's Query and Scan call,
+take it too, and their default bodies pass it to `query` and `scan`.
 `transact_get_items` is unchanged: the service has no consistency flag there
 and serves the read serializable.
 
@@ -92,9 +94,10 @@ routing change would have to do.
 ## Consequences
 
 - This is a breaking change to `DataEngine` for any backend outside the
-  workspace: three methods gain a required parameter. The migration is one
-  line per method (`opts: ReadOptions` as the last parameter; a backend with
-  one copy of the data ignores it). RFC-0002 records that the ExtendDB team
+  workspace: `get_item`, `query` and `scan` gain a required parameter, and so
+  do `query_rows` and `scan_rows` for a backend that overrides them. The
+  migration is one line per method (`opts: ReadOptions` as the last parameter;
+  a backend with one copy of the data ignores it). RFC-0002 records that the ExtendDB team
   maintains all backends today and that `Storage` trait changes land across
   all backends at once; the high availability design records that no
   out-of-tree implementation exists. This change lands across all four.

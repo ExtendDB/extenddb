@@ -133,14 +133,15 @@ inside the storage transaction to prevent TOCTOU races. Stream records are
 written atomically with data writes when `stream` is `Some`.
 
 `get_item`, `query` and `scan` take a `ReadOptions` value as their last
-parameter (ADR-0024). It carries `consistent_read`, always `false` for a read
+parameter (ADR-0024), and so do `query_rows` and `scan_rows`, whose default
+bodies pass it to `query` and `scan`. It carries `consistent_read`, always `false` for a read
 through a global secondary index, which the engine refuses to read strongly
 consistent before storage is called. The `ReadOptions` documentation in
 `crates/storage/src/lib.rs` lists the value the engine passes on each read.
 `TransactGetItems` has no flag because
 the service serves transactional reads serializable. The struct is `#[non_exhaustive]` and follows
 the `VectorSearch` parameter-struct precedent so later per-read options do not
-widen the three signatures again. The contract is what the read returns:
+widen the read signatures again. The contract is what the read returns:
 with `true` the read reflects every write acknowledged before it started; with
 `false` it may miss recently acknowledged writes. A backend that serves every
 read from the copy that took the write meets both by ignoring the value, which
