@@ -86,6 +86,7 @@ pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
 mod table_lifecycle;
+mod table_limits;
 mod tagging;
 mod transact_get_items;
 mod transact_write_helpers;

@@ -139,22 +139,22 @@ The defaults match the DynamoDB service quotas. Override them only to test edge 
 | `max_item_size_bytes` | `409600` | Maximum size of one item in bytes, attribute names and values included. |
 | `max_partition_key_size_bytes` | `2048` | Maximum size of a partition key value in bytes. |
 | `max_sort_key_size_bytes` | `1024` | Maximum size of a sort key value in bytes. |
-| `max_tables_per_account` | `2500` | Shown on the console settings page. Not enforced: CreateTable does not count the account's tables. |
+| `max_tables_per_account` | `2500` | Shown on the console settings page. CreateTable and ImportTable refuse a new table with LimitExceededException when the account already holds this many tables. RestoreTableFromBackup does not check it. |
 | `max_gsis_per_table` | `20` | Maximum number of global secondary indexes per table. |
 | `max_lsis_per_table` | `5` | Maximum number of local secondary indexes per table. |
 | `list_tables_max_per_page` | `100` | Largest Limit value ListTables accepts, and its page size when Limit is absent. |
 | `max_table_name_length` | `255` | Maximum length of a table name in characters. |
 | `min_table_name_length` | `3` | Minimum length of a table name in characters. |
-| `per_table_max_rcu` | `40000` | Value DescribeLimits reports as TableMaxReadCapacityUnits. CreateTable and UpdateTable do not enforce it. |
-| `per_table_max_wcu` | `40000` | Value DescribeLimits reports as TableMaxWriteCapacityUnits. CreateTable and UpdateTable do not enforce it. |
-| `per_account_max_rcu` | `80000` | Maximum aggregate read capacity units across the account, enforced when throttling is enabled and reported by DescribeLimits. |
-| `per_account_max_wcu` | `80000` | Maximum aggregate write capacity units across the account, enforced when throttling is enabled and reported by DescribeLimits. |
+| `per_table_max_rcu` | `40000` | Value DescribeLimits reports as TableMaxReadCapacityUnits. CreateTable, ImportTable and UpdateTable check it. RestoreTableFromBackup does not check it. |
+| `per_table_max_wcu` | `40000` | Value DescribeLimits reports as TableMaxWriteCapacityUnits. CreateTable, ImportTable and UpdateTable check it. RestoreTableFromBackup does not check it. |
+| `per_account_max_rcu` | `80000` | Maximum aggregate read capacity units across the account, enforced when throttling is enabled and reported by DescribeLimits. CreateTable, ImportTable and UpdateTable check it against the provisioned units of the account's tables. RestoreTableFromBackup does not check it. |
+| `per_account_max_wcu` | `80000` | Maximum aggregate write capacity units across the account, enforced when throttling is enabled and reported by DescribeLimits. CreateTable, ImportTable and UpdateTable check it against the provisioned units of the account's tables. RestoreTableFromBackup does not check it. |
 | `allow_multipart_table_keys` | `false` | Preview extension: allow multi-part (composite) keys on base tables. When false, base tables follow the DynamoDB rule of one HASH key and at most one RANGE key. Global secondary indexes allow multi-part keys regardless. |
 | `max_attribute_name_bytes` | `65535` | Maximum attribute name size in bytes. |
 | `max_expression_tokens` | `4096` | Maximum number of tokens in one expression (condition, update, projection or key condition). |
 | `max_expression_length_bytes` | `4096` | Maximum size of one expression string in bytes, measured on the text before #name and :value substitution. |
 | `max_expression_depth` | `150` | Maximum nesting depth of one expression. In a ConditionExpression or FilterExpression a parenthesized group, a NOT and a `size` operand each nest one level. AND and OR do not. In an UpdateExpression a parenthesized value and a function call each nest one level. |
-| `max_policy_document_bytes` | `6144` | Accepted but not read. The policy document size limit is fixed at 6,144 bytes, measured before JSON parsing. |
+| `max_policy_document_bytes` | `6144` | Maximum size of a policy document in bytes, measured before JSON parsing. The management API, the console and AssumeRole refuse a new policy above it. The server loads a stored policy with the same limit. A stored policy above it does not load, and requests of its principal get AccessDeniedException. |
 | `max_import_file_bytes` | `10737418240` | Maximum import file size in bytes (10 GB). The top-level `max_import_bytes` key replaces this value when set. |
 | `max_import_item_count` | `10000000` | Maximum number of items in one import. |
 | `max_export_item_count` | `10000000` | Maximum number of items in one export. |

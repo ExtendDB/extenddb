@@ -46,6 +46,7 @@ async fn console_over(
         docs_store: None,
         auth_cache: f.auth_cache.clone(),
         metrics: Arc::new(MetricsCollector::new()),
+        max_policy_document_bytes: extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
         secure_cookies: false,
     });
     let (token, csrf) = state

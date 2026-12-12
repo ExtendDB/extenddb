@@ -294,3 +294,110 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
     let body = serde_json::json!({"TableName": "t", "StreamSpecification": null});
     crate::require_stream_enabled_member(&body).expect("an absent member");
 }
+
+/// A table that is not ACTIVE, and an index `Create` naming an index the
+/// table holds, get the backend's answers ahead of the provisioned-capacity
+/// maxima. On 2026-11-27 the service answered `ResourceInUseException` on
+/// CREATING, DELETING and UPDATING tables. An UPDATING table is inside the
+/// window of an earlier change. There the backend refuses a capacity change
+/// with the sentence that the service gave (measured 2026-11-13 to
+/// 2026-11-17), and an index `Create` gets the service's index sentence
+/// (measured 2026-11-17 and 2026-12-07 while the table's throughput was
+/// updating). Beside a table `ProvisionedThroughput` or `BillingMode`, an
+/// index `Create` keeps the IOPS sentence. The service's answer to that
+/// request is not measured.
+#[test]
+fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() {
+    use extenddb_core::types::{
+        BillingMode, GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription,
+        TableStatus,
+    };
+    let projection = || Projection {
+        projection_type: ProjectionType::All,
+        non_key_attributes: None,
+    };
+    let existing = |status| TableDescription {
+        table_status: status,
+        global_secondary_indexes: Some(vec![GsiDescription {
+            index_name: "g".to_owned(),
+            key_schema: Vec::new(),
+            projection: projection(),
+            index_status: "ACTIVE".to_owned(),
+            provisioned_throughput: None,
+            index_size_bytes: 0,
+            item_count: 0,
+            index_arn: String::new(),
+            warm_throughput: None,
+            warm_throughput_record: None,
+        }]),
+        local_secondary_indexes: Some(vec![LsiDescription {
+            index_name: "l".to_owned(),
+            key_schema: Vec::new(),
+            projection: projection(),
+            index_size_bytes: 0,
+            item_count: 0,
+            index_arn: String::new(),
+        }]),
+        ..TableDescription::default()
+    };
+    let creating = |name: &str| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [{ "Create": {
+                "IndexName": name,
+                "KeySchema": [{ "AttributeName": "x", "KeyType": "HASH" }],
+                "Projection": { "ProjectionType": "ALL" },
+                "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
+            }}],
+        }))
+        .unwrap()
+    };
+    let raising: UpdateTableInput = serde_json::from_value(serde_json::json!({
+        "TableName": "t",
+        "ProvisionedThroughput": { "ReadCapacityUnits": 20, "WriteCapacityUnits": 20 },
+    }))
+    .unwrap();
+    let mut raising_and_creating = creating("new");
+    raising_and_creating.provisioned_throughput = raising.provisioned_throughput.clone();
+    let mut on_demand_and_creating = creating("new");
+    on_demand_and_creating.billing_mode = Some(BillingMode::PayPerRequest);
+    let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
+    let being_deleted = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Table is being deleted: t",
+    ));
+    let iops = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Table IOPS are currently being \
+         updated. Table: t",
+    ));
+    let taken = |message| Some(("ValidationException", message));
+    let index_in_use = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Can't create or delete indexes \
+         while table IOPS are being updated. Table: t",
+    ));
+    for (status, input, want) in [
+        (TableStatus::Creating, creating("new"), in_use),
+        (TableStatus::Deleting, creating("new"), being_deleted),
+        (TableStatus::Updating, raising, iops),
+        (TableStatus::Updating, creating("new"), index_in_use),
+        (TableStatus::Updating, raising_and_creating, iops),
+        (TableStatus::Updating, on_demand_and_creating, iops),
+        (
+            TableStatus::Active,
+            creating("g"),
+            taken("One or more parameter values were invalid: Index already exists: g"),
+        ),
+        (
+            TableStatus::Active,
+            creating("l"),
+            taken("One or more parameter values were invalid: Index already exists: l"),
+        ),
+        (TableStatus::Active, creating("new"), None),
+    ] {
+        let got = refuse_ahead_of_the_maxima(&input, &existing(status)).err();
+        let got = got.as_ref().map(|e| (e.error_type(), e.message()));
+        assert_eq!(got, want, "{status:?} {input:?}");
+    }
+}
