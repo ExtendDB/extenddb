@@ -12,6 +12,7 @@ use mongodb::bson::{Bson, Document, doc};
 use mongodb::options::IndexOptions;
 
 use extenddb_core::types::{Item, Tag, TimeToLiveDescription, TimeToLiveStatus};
+use extenddb_core::validation::number::validate_and_normalize_number;
 use extenddb_storage::MetadataEngine;
 use extenddb_storage::TtlTableInfo;
 use extenddb_storage::error::StorageError;
@@ -58,6 +59,15 @@ fn literal_ttl_epoch_expression(ttl_attribute: &str) -> Document {
             "onNull": Bson::Null,
         }
     }
+}
+
+/// The TTL epoch in the stored text of a number, when the number is an
+/// integer. The native `ADD` pipeline writes the `Decimal128` text of its sum,
+/// which can end in `.0`, so the text is normalized before it is read. That
+/// pipeline refuses an attribute name with a dot, so the dotted-name query
+/// never meets such text.
+fn stored_ttl_epoch(n: &str) -> Option<i64> {
+    validate_and_normalize_number(n).ok()?.parse().ok()
 }
 
 /// Return the candidate filter and sort for the TTL sweep.
@@ -529,7 +539,7 @@ impl MetadataEngine for MongoEngine {
                 if let Ok(item_data) = doc.get_document("item_data")
                     && let Ok(ttl_obj) = item_data.get_document(&ttl_attribute)
                     && let Ok(n_str) = ttl_obj.get_str("N")
-                    && let Ok(ttl_val) = n_str.parse::<i64>()
+                    && let Some(ttl_val) = stored_ttl_epoch(n_str)
                     && ttl_val >= 1
                     && ttl_val <= now_epoch
                 {
@@ -722,3 +732,7 @@ mod tests {
         assert_eq!(sort, doc! { "_id": 1 });
     }
 }
+
+#[cfg(test)]
+#[path = "metadata_engine_ttl_tests.rs"]
+mod ttl_tests;
