@@ -213,6 +213,8 @@ mod stream;
 mod stream_at_timestamp;
 #[cfg(test)]
 mod stream_cleanup_tests;
+#[cfg(test)]
+mod stream_deleted_tests;
 mod stream_lifecycle;
 #[cfg(test)]
 mod stream_tests;

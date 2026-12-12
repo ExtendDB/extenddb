@@ -86,6 +86,8 @@ mod settings_store;
 mod snapshot_engine;
 #[path = "direct/stream_at_timestamp.rs"]
 mod stream_at_timestamp;
+#[path = "direct/stream_deleted_table.rs"]
+mod stream_deleted_table;
 #[path = "direct/stream_disable.rs"]
 mod stream_disable;
 #[path = "direct/stream_endings.rs"]

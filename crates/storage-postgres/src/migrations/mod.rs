@@ -377,6 +377,15 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 ),
             ],
         },
+        MigrationId::DeletedTableStreams => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations",
+                "0014_deleted_table_streams.sql"
+            )],
+        },
     }
 }
 
@@ -406,7 +415,8 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::AccountMetrics
         | MigrationId::AttributeNameEscape
         | MigrationId::UniqueAccessKeyIds
-        | MigrationId::EscapeControlChars => RunsIn::Transaction,
+        | MigrationId::EscapeControlChars
+        | MigrationId::DeletedTableStreams => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }

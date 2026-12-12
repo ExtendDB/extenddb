@@ -663,6 +663,11 @@ impl SqliteEngine {
                 "Failed to create data tables for '{}', cleaning up catalog: {e}",
                 input.table_name
             );
+            // The shards no longer cascade from the table row.
+            let _ = sqlx::query("DELETE FROM stream_shards WHERE table_id = ?")
+                .bind(&table_id)
+                .execute(&self.pool)
+                .await;
             let _ = sqlx::query("DELETE FROM tables WHERE account_id = ? AND table_name = ?")
                 .bind(account_id)
                 .bind(&input.table_name)

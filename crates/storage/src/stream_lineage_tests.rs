@@ -628,3 +628,26 @@ fn an_enable_closes_the_open_shards_of_every_earlier_stream() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_deleted_row_of_a_live_table_is_listed_once() {
+    let shards = stream_rows(NEW, StreamViewType::NewAndOldImages, None);
+    let live = table(
+        Some(NEW),
+        Some(spec(true, Some(StreamViewType::NewAndOldImages))),
+    );
+    let deleted = deleted_table_row(
+        "t482".to_owned(),
+        TID.to_owned(),
+        NEW.to_owned(),
+        Some(StreamViewType::NewAndOldImages),
+    );
+    let tables = vec![live, deleted];
+    let arn = |t: &str, l: &str| format!("{t}/{l}");
+    let (all, _) = list_streams(&tables, &shards, None, 100, None, arn).unwrap();
+    assert_eq!(all.len(), 1);
+    let mut candidates: Vec<(TableStreamRow, ())> = tables.into_iter().map(|t| (t, ())).collect();
+    without_shadowed_deleted(&mut candidates, |(t, _)| t);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].0.table_status, "ACTIVE");
+}

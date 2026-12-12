@@ -5,7 +5,10 @@
 
 use extenddb_core::types::StreamSummary;
 
-use super::{ShardRow, TableStreamRow, invalid_exclusive_start_stream_arn, table_streams};
+use super::{
+    ShardRow, TableStreamRow, invalid_exclusive_start_stream_arn, table_streams,
+    without_shadowed_deleted,
+};
 use crate::error::StorageError;
 
 /// Build a `ListStreams` page from the account's tables and their shards.
@@ -37,9 +40,13 @@ pub fn list_streams(
             start_label,
         )));
     }
-    let mut listed: Vec<(String, String)> = tables
+    let mut rows: Vec<&TableStreamRow> = tables
         .iter()
         .filter(|t| table_name.is_none_or(|n| t.table_name == n))
+        .collect();
+    without_shadowed_deleted(&mut rows, |t| t);
+    let mut listed: Vec<(String, String)> = rows
+        .into_iter()
         .flat_map(|t| {
             table_streams(t, shards)
                 .into_iter()

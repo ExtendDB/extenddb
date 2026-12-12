@@ -568,6 +568,10 @@ pub use labelled::{has_labelled_shard, labelled_shard_id_pattern, labelled_shard
 mod list;
 pub use list::list_streams;
 
+#[path = "stream_lineage_deleted.rs"]
+mod deleted;
+pub use deleted::{deleted_table_row, table_with_stream, without_shadowed_deleted};
+
 #[cfg(test)]
 #[path = "stream_lineage_tests.rs"]
 mod tests;

@@ -117,7 +117,9 @@ impl SqliteEngine {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
-            // CASCADE removes indexes, stream shards/records.
+            // CASCADE removes indexes. The stream's shards and records stay
+            // for the retention window.
+            Self::keep_deleted_table_stream(&mut tx, &table_id).await?;
             sqlx::query("DELETE FROM tables WHERE table_id = ?")
                 .bind(&table_id)
                 .execute(&mut *tx)

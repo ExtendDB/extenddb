@@ -1,0 +1,53 @@
+{
+  "columns": {
+    "deleted_table_streams.account_id": {
+      "kind": "partition_key",
+      "position": 0,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "deleted_table_streams.deleted_at": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "timestamp"
+    },
+    "deleted_table_streams.key_schema": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "deleted_table_streams.stream_label": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "deleted_table_streams.stream_specification": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "deleted_table_streams.table_id": {
+      "kind": "clustering",
+      "position": 1,
+      "clustering_order": "asc",
+      "type": "text"
+    },
+    "deleted_table_streams.table_name": {
+      "kind": "clustering",
+      "position": 0,
+      "clustering_order": "asc",
+      "type": "text"
+    }
+  },
+  "indexes": {
+    "deleted_table_streams_table_id_idx": {
+      "table": "deleted_table_streams",
+      "kind": "COMPOSITES",
+      "target": "table_id"
+    }
+  }
+}

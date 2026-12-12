@@ -310,7 +310,9 @@ def _as_released_catalog(sqlite_path: str) -> None:
     and the check after migration 1 refuses a `table_restores` carrying its
     twelve job columns and a `tables` or `indexes` carrying warm_throughput.
     The `account_metrics` table migration 10 creates is removed too; migration
-    1 creates the `metrics` table it replaced again.
+    1 creates the `metrics` table it replaced again. Migration 14's
+    `deleted_table_streams` is removed and `stream_shards` gets back the key to
+    `tables` the baseline gave it.
     The runner then applies every migration, the condition-key rewrite
     included, as it does on a released catalog."""
     conn = sqlite3.connect(sqlite_path)
@@ -326,6 +328,26 @@ def _as_released_catalog(sqlite_path: str) -> None:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN warm_throughput")
         # Migration 10 replaces metrics with account_metrics.
         conn.execute("DROP TABLE IF EXISTS account_metrics")
+        # Migration 14 adds deleted_table_streams and rebuilds stream_shards
+        # without its key to tables. The rebuild here renames the new table
+        # into place, as migration 14 does, so stream_records keeps naming
+        # stream_shards.
+        conn.execute("DROP TABLE IF EXISTS deleted_table_streams")
+        conn.execute(
+            "CREATE TABLE stream_shards_0001 ("
+            " shard_id TEXT PRIMARY KEY,"
+            " table_id TEXT NOT NULL REFERENCES tables(table_id) ON DELETE CASCADE,"
+            " parent_shard_id TEXT,"
+            " starting_sequence_number TEXT NOT NULL,"
+            " ending_sequence_number TEXT,"
+            " created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))"
+        )
+        conn.execute("INSERT INTO stream_shards_0001 SELECT * FROM stream_shards")
+        conn.execute("DROP TABLE stream_shards")
+        conn.execute("ALTER TABLE stream_shards_0001 RENAME TO stream_shards")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stream_shards_table ON stream_shards (table_id)"
+        )
         conn.execute("DELETE FROM extenddb_migrations")
         conn.execute(
             "UPDATE settings SET value = '0.0.3' WHERE key = 'catalog_version'"

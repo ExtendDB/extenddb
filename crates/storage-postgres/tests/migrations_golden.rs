@@ -487,7 +487,7 @@ async fn migration_13_escapes_the_strings_an_earlier_release_stored() {
     assert_eq!(s.status().await.label(), "Behind");
     catalog.close().await;
     data.close().await;
-    s.migrate_through(MigrationId::EscapeControlChars).await;
+    s.migrate_through(MigrationId::LATEST).await;
     assert_eq!(s.status().await, CatalogStatus::Current { version: LATEST });
 
     let catalog = s.catalog().await;
@@ -583,7 +583,7 @@ async fn migration_13_applies_over_a_long_key_holding_u0001() {
     catalog.close().await;
     data.close().await;
 
-    s.migrate_through(MigrationId::EscapeControlChars).await;
+    s.migrate_through(MigrationId::LATEST).await;
     assert_eq!(s.status().await, CatalogStatus::Current { version: LATEST });
     let catalog = s.catalog().await;
     let data = s.data().await;

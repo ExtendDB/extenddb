@@ -377,6 +377,35 @@ impl ManagementStore for MongoCatalogStore {
                 ));
             }
 
+            // The streams the account's deleted tables kept, each one's
+            // shards and records before its document, so a delete stopped
+            // part way finds the document again.
+            let db_error = |e: &dyn std::fmt::Display| {
+                tracing::error!("delete_account deleted table streams: {e}");
+                OpError::Internal("Database error".to_owned())
+            };
+            let deleted = self
+                .catalog_db()
+                .collection::<Document>(crate::stream_deleted::DELETED_TABLE_STREAMS);
+            let docs: Vec<Document> = deleted
+                .find(doc! { "account_id": &account_id })
+                .projection(doc! { "_id": 1 })
+                .await
+                .map_err(|e| db_error(&e))?
+                .try_collect()
+                .await
+                .map_err(|e| db_error(&e))?;
+            for d in docs {
+                let table_id = d.get_str("_id").map_err(|e| db_error(&e))?;
+                crate::stream_engine::cleanup_stream_state_for_table(self.data_db(), table_id)
+                    .await
+                    .map_err(|e| db_error(&e))?;
+                deleted
+                    .delete_one(doc! { "_id": table_id })
+                    .await
+                    .map_err(|e| db_error(&e))?;
+            }
+
             // The account's users, groups, roles and everything they own go
             // first, as the foreign keys to `accounts` remove them on SQLite
             // and PostgreSQL. Left behind, a user could still sign in, and an

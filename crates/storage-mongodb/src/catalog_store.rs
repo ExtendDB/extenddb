@@ -13,6 +13,9 @@ use mongodb::bson::doc;
 pub struct MongoCatalogStore {
     client: mongodb::Client,
     catalog_db: mongodb::Database,
+    /// The data database, where account deletion removes the streams of the
+    /// account's deleted tables.
+    data_db: mongodb::Database,
     /// The key holder that encrypts the stored secrets, shared with the
     /// credential store; `None` for a store opened without a key, which
     /// writes no credential.
@@ -23,9 +26,11 @@ impl MongoCatalogStore {
     #[must_use]
     pub fn new(client: mongodb::Client) -> Self {
         let catalog_db = client.database("extenddb_catalog");
+        let data_db = client.database("extenddb_data");
         Self {
             client,
             catalog_db,
+            data_db,
             keys: None,
         }
     }
@@ -42,9 +47,11 @@ impl MongoCatalogStore {
     /// options and name (the migration runner's).
     #[must_use]
     pub(crate) fn on_database(client: mongodb::Client, catalog_db: mongodb::Database) -> Self {
+        let data_db = client.database("extenddb_data");
         Self {
             client,
             catalog_db,
+            data_db,
             keys: None,
         }
     }
@@ -61,6 +68,19 @@ impl MongoCatalogStore {
     /// Get a reference to the catalog database.
     pub(crate) fn catalog_db(&self) -> &mongodb::Database {
         &self.catalog_db
+    }
+
+    /// Point the store at the data database `data_db`, for tests that work
+    /// in scratch databases.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn with_data_database_for_tests(mut self, data_db: mongodb::Database) -> Self {
+        self.data_db = data_db;
+        self
+    }
+
+    pub(crate) fn data_db(&self) -> &mongodb::Database {
+        &self.data_db
     }
 }
 

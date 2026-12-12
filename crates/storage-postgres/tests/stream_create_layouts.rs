@@ -1,9 +1,9 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! CreateTable with a stream on both layouts: the shared one (catalog and
-//! data tables in one database, `stream_shards` keeping its foreign key to
-//! `tables`) and the two-database one `extenddb init` creates.
+//! CreateTable and DeleteTable with a stream on both layouts: the shared one
+//! (catalog and data tables in one database) and the two-database one
+//! `extenddb init` creates.
 //!
 //! The window tests hold the data DDL with an event trigger that waits on an
 //! advisory lock the test owns, so the window stays open while the test reads.
@@ -16,6 +16,7 @@ mod fixture;
 
 use std::time::Duration;
 
+use extenddb_core::types::DeleteTableInput;
 use fixture::*;
 
 /// Hold every CREATE TABLE on the data database until the returned lock is
@@ -203,6 +204,34 @@ async fn refused_data_ddl_leaves_no_stream_rows(s: Scratch) {
     s.cleanup().await;
 }
 
+/// DeleteTable keeps the stream: its shards stay, closed, with the record
+/// written before the delete.
+async fn delete_keeps_the_stream(s: Scratch) {
+    let created = s
+        .engine
+        .create_table(ACCOUNT, table_input("t653k", true))
+        .await
+        .expect("create with a stream");
+    let arn = created.latest_stream_arn.expect("stream arn");
+    activate(&s, "t653k").await;
+    put(&s, "t653k", "k0", StreamViewType::NewAndOldImages).await;
+    s.engine
+        .delete_table(
+            ACCOUNT,
+            DeleteTableInput {
+                table_name: "t653k".to_owned(),
+            },
+        )
+        .await
+        .expect("delete");
+    let stream = describe_stream(&s, &arn).await;
+    assert!(matches!(stream.stream_status, StreamStatus::Disabled));
+    assert_eq!(stream.shards.len(), 4);
+    assert!(open_shard_ids(&s, &created.table_id).await.is_empty());
+    assert_eq!(record_count(&s).await, 1);
+    s.cleanup().await;
+}
+
 macro_rules! on_both_layouts {
     ($name:ident, $body:ident) => {
         mod $name {
@@ -229,21 +258,14 @@ macro_rules! on_both_layouts {
     };
 }
 
-/// One database for catalog and data tables, `stream_shards` keeping its
-/// foreign key to `tables`.
+/// One database for catalog and data tables. Migration 14 drops the foreign
+/// key from `stream_shards` to `tables`, so a deleted table keeps its stream.
 async fn shared_layout() -> Scratch {
-    let s = scratch().await;
-    sqlx::query(
-        "ALTER TABLE stream_shards ADD CONSTRAINT stream_shards_table_id_fkey \
-         FOREIGN KEY (table_id) REFERENCES tables(table_id) ON DELETE CASCADE",
-    )
-    .execute(&s.db)
-    .await
-    .expect("restore the shared layout's foreign key");
-    s
+    scratch().await
 }
 
 on_both_layouts!(create, create_inserts_four_shards);
 on_both_layouts!(refused_ddl, refused_data_ddl_leaves_no_stream_rows);
 on_both_layouts!(describe_stream, describe_stream_in_the_window);
 on_both_layouts!(disable, disable_in_the_window);
+on_both_layouts!(delete, delete_keeps_the_stream);
