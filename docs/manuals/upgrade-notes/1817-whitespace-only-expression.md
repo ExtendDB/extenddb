@@ -1,0 +1,5 @@
+### A whitespace-only expression is a syntax error
+
+**What changed:** Issue #1817. An expression member that holds only whitespace now answers `Invalid <Member>: Syntax error; token: "<EOF>", near: " "` for an expression of one space. ExtendDB answered the parser's own text for a filter, key condition, condition or update expression. It served a `ProjectionExpression` of whitespace and returned an empty item for each hit. PutItem, UpdateItem and DeleteItem carry the `1 validation error detected: ` prefix on the condition and update messages, as before.
+
+**Who is affected:** Clients that send a whitespace-only expression and read the error text or expect the request to succeed (a whitespace-only `ProjectionExpression` on Query, Scan, GetItem, BatchGetItem, TransactGetItems and SearchVectors). A whitespace-only `ProjectionExpression` now answers ahead of other faults in the same request, such as unused `ExpressionAttributeNames`, a wrong `Select` or a wrong key, in the order ExtendDB already uses for any other projection syntax error. No catalog migration or configuration change is required.
