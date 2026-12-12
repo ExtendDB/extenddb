@@ -1456,7 +1456,10 @@ caller's account in two steps: first the ARN rebuilt in the server's current
 region, then, if that names no backup and the caller wrote a different ARN, the
 ARN as written. So the ARN `ListBackups` reports for a pre-change backup keeps
 working; the same backup's ARN rewritten with the new region does not (it is
-`BackupNotFoundException`). `ListBackups` pages past such a backup: an
+`BackupNotFoundException`). Since #1880 (see that release's entry), an ARN in
+another region is looked up as written only, so the ARN `ListBackups` reports
+still works and another region's spelling of a backup names nothing.
+`ListBackups` pages past such a backup: an
 `ExclusiveStartBackupArn` in another region is accepted when it is the stored
 ARN of a listed backup, which is what `LastEvaluatedBackupArn` hands out, and
 refused with `ValidationException` "does not match the region" otherwise (including
@@ -1473,8 +1476,12 @@ or `dev.local` no backup ARN can be formed: `CreateBackup` is refused with
 issued under such a region keeps an ARN that is `ValidationException` "Invalid
 Request: BackupArn is not valid" on `DescribeBackup`, `DeleteBackup`, and
 `RestoreTableFromBackup`, and `ListBackups` refuses a cursor that is such an ARN
-(a listing of backups created under a valid region pages). The server starts
-with such a region and logs a warning naming the consequence at startup.
+(a listing of backups created under a valid region pages). While
+`server.region` keeps that value, such a backup is still reached through the
+same ARN with a region in `[a-z0-9-]` (such as `us-east-1`), which the server
+looks up in `server.region` first; restore it that way before changing
+`server.region`, since afterwards no request reaches it. The server
+starts with such a region and logs a warning naming the consequence at startup.
 
 ### v0.1.6: IAM bare operators on multivalued condition keys are no-ops
 

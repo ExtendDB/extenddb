@@ -67,14 +67,12 @@ use crate::{OperationContext, serialize_output};
 /// therefore tell "my backup does not exist" (`BackupNotFoundException`, from
 /// the backend) from "that ARN belongs to another account".
 ///
-/// The service trims a trailing newline and resolves an ARN naming another
-/// region of the caller's account (measured on DynamoDB). The backends look
-/// up the exact string they stored, which carries the `server.region` in
-/// force when the backup was created, so the engine tries the ARN rebuilt in
-/// this deployment's region first and, when that is not found and the caller
-/// wrote a different ARN, the ARN as written (trimmed); see
-/// [`resolve_backup`]. A backup created under an earlier `server.region`
-/// therefore stays reachable by the ARN `ListBackups` reports for it.
+/// The service trims a trailing newline (measured on DynamoDB). An ARN whose
+/// region is not the server's is looked up as written only, never in the
+/// server's region ([`other_region`]), so a backup created under an earlier
+/// `server.region` stays reachable by the ARN `ListBackups` reports for it.
+/// Under a `server.region` outside `[a-z0-9-]`, which no request can name,
+/// every ARN is looked up as on main.
 ///
 /// Backends additionally filter on `account_id`, so a mismatch can never
 /// resolve even if this check were bypassed.
@@ -99,13 +97,16 @@ fn backup_arn_field(
             "Access is denied".to_owned(),
         ));
     }
-    Ok(BackupArnSpellings::new(&parts, region))
+    Ok(BackupArnSpellings::requested(&parts, region))
 }
 
 /// The spellings of one `BackupArn` the engine looks a backup up under:
-/// the ARN this deployment issues for the backup the caller named
-/// ([`canonical_backup_arn`]) and, when it differs, the ARN as the caller
-/// wrote it, trimmed. The strings are what the legacy reader is addressed
+/// `canonical`, the first spelling read, and `as_written`, a second one when
+/// there is one. For the operator commands ([`Self::new`]) the first is the
+/// ARN this deployment issues for the backup the caller named
+/// ([`canonical_backup_arn`]) and the second, when it differs, the ARN as
+/// the caller wrote it, trimmed. For a request ([`Self::requested`]) an ARN
+/// in another region has the ARN as written as its only spelling. The strings are what the legacy reader is addressed
 /// by, built as main built them; each is also parsed once, here, into the
 /// [`BackupArn`] the catalog index is addressed by. `BackupArn` applies two
 /// store-prefix rules `check_backup_arn` does not (a table name over 255
@@ -139,7 +140,8 @@ impl BackupArnSpellings {
         }
     }
 
-    /// The ARN this deployment issues for the backup named.
+    /// The first spelling read: the ARN this deployment issues for the
+    /// backup named, or for a request in another region the ARN as written.
     fn canonical(&self) -> &str {
         &self.canonical
     }
@@ -201,9 +203,9 @@ fn backup_in_another_store(arn: &str) -> DynamoDbError {
     ))
 }
 
-/// Look a backup up by `lookup`, first under the canonical ARN, then, if that
-/// is not found and the caller wrote a different ARN, under the ARN as
-/// written. Returns the ARN that resolved with the lookup's answer; every
+/// Look a backup up by `lookup`, first under the first spelling
+/// ([`BackupArnSpellings::canonical`]), then, if that is not found and there
+/// is a second, under the second. Returns the ARN that resolved with the lookup's answer; every
 /// other error, and not-found under both, is the lookup's own. One rule for
 /// `DescribeBackup`, `DeleteBackup`, and `RestoreTableFromBackup`, so the
 /// three agree on which stored backup a request names.
@@ -521,7 +523,9 @@ pub(crate) async fn handle_describe_backup(
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     let backup_arn = backup_arn_field(&body, &ctx.account_id, &ctx.region)?;
-    let desc = describe_backup(&*ctx.storage, &ctx.account_id, &ctx.region, &backup_arn).await?;
+    let desc = describe_backup(&*ctx.storage, &ctx.account_id, &ctx.region, &backup_arn)
+        .await
+        .map_err(|e| other_region::not_found_as_sent(&body, &ctx.region, e))?;
     serialize_output(&json!({ "BackupDescription": desc }))
 }
 
@@ -714,7 +718,8 @@ pub(crate) async fn handle_delete_backup(
         &ctx.region,
         &backup_arn,
     )
-    .await?;
+    .await
+    .map_err(|e| other_region::not_found_as_sent(&body, &ctx.region, e))?;
     serialize_output(&json!({ "BackupDescription": desc }))
 }
 
@@ -1239,7 +1244,8 @@ where
 /// CREATING row is `BackupInUseException`, a DELETING, DELETED or FAILED row
 /// `BackupNotFoundException`), else the legacy reader's restore source, a
 /// missing backup being `BackupNotFoundException` whatever the target
-/// name's state; (5) check the target name under the account through
+/// name's state, except for a `BackupArn` in another region with an
+/// `SSESpecificationOverride` ([`other_region::missing_backup`]); (5) check the target name under the account through
 /// `describe_table` ([`check_restore_target_name`]: a table of that name is
 /// `TableAlreadyExistsException`, a CREATING restore target
 /// `TableInUseException` naming its source backup), after the backup is
@@ -1274,7 +1280,7 @@ where
 /// `TableAlreadyExistsException`, a name being restored into
 /// `TableInUseException` (the backend checks the name again, fenced, under
 /// the registration), a backup being restored from `BackupInUseException`.
-async fn restore_table_from_backup<S>(
+async fn restore_named<S>(
     storage: &Arc<S>,
     runtime: &BackupRuntime,
     account_id: &str,
@@ -1335,7 +1341,17 @@ where
                     .await
                     .map_err(storage_err_to_dynamo)?;
                 if held.is_none() {
-                    return Err(storage_err_to_dynamo(e));
+                    let missing = storage_err_to_dynamo(e);
+                    return Err(other_region::missing_backup(
+                        &**storage,
+                        account_id,
+                        target_table_name,
+                        body,
+                        region,
+                        &overrides,
+                        missing,
+                    )
+                    .await);
                 }
             }
             Err(e) => return Err(storage_err_to_dynamo(e)),
@@ -1426,6 +1442,32 @@ where
 
     let response = restore_response(desc, &RestoreSource::from(&source), on_demand)?;
     Ok((target_table_name.to_owned(), response))
+}
+
+/// [`restore_named`], with a `BackupNotFoundException` for a `BackupArn` in
+/// another region naming the ARN as sent ([`other_region::not_found_as_sent`]).
+async fn restore_table_from_backup<S>(
+    storage: &Arc<S>,
+    runtime: &BackupRuntime,
+    account_id: &str,
+    region: &str,
+    limits: &LimitsConfig,
+    body: &Value,
+) -> Result<(String, Value), DynamoDbError>
+where
+    S: BackupCatalog
+        + LegacyBackupReader
+        + TableEngine
+        + DataEngine
+        + RestoreEngine
+        + ?Sized
+        + Send
+        + Sync
+        + 'static,
+{
+    restore_named(storage, runtime, account_id, region, limits, body)
+        .await
+        .map_err(|e| other_region::not_found_as_sent(body, region, e))
 }
 
 /// Steps 4 and 5 of a restore for a backup the catalog index has a row
@@ -1659,6 +1701,7 @@ fn restore_storage_err_to_dynamo(e: StorageError) -> DynamoDbError {
 mod job;
 pub mod maintenance;
 pub mod migrate_legacy;
+mod other_region;
 mod overrides;
 pub mod reconciler;
 mod restore;

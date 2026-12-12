@@ -2505,8 +2505,13 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
     characters, a slash in the region) or "Invalid Backup ARN" (an id suffix
     of the wrong length or not hex, a wildcard), on DescribeBackup,
     DeleteBackup, RestoreTableFromBackup and as ExclusiveStartBackupArn; a
-    trailing newline is trimmed and an ARN naming another region of the
-    caller's account resolves (all measured on DynamoDB).
+    trailing newline is trimmed. The backup's ARN with its region rewritten
+    names nothing: DescribeBackup, DeleteBackup (which keeps the backup) and
+    RestoreTableFromBackup with an SSESpecificationOverride answer
+    BackupNotFoundException "Backup not found: <the ARN as sent>", a trailing
+    newline included, and RestoreTableFromBackup with one into a table that
+    exists answers TableAlreadyExistsException (all measured on DynamoDB,
+    2026-12-11).
     Which text goes with which input was not captured; the pairing here is
     ExtendDB's and is checked on ExtendDB only.
     """
@@ -2522,12 +2527,34 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
         in_other_region = ":".join(
             backup_arn.split(":")[:3] + [other_region] + backup_arn.split(":")[4:]
         )
-        for resolving in (backup_arn + "\n", in_other_region, in_other_region + "\n"):
-            resp = _signed("DescribeBackup", {"BackupArn": resolving})
-            assert resp.status_code == 200, (resolving, resp.text)
-            desc = resp.json()["BackupDescription"]
-            assert desc["BackupDetails"]["BackupArn"] == backup_arn, resolving
-            assert desc["BackupDetails"]["BackupStatus"] == "AVAILABLE"
+        resp = _signed("DescribeBackup", {"BackupArn": backup_arn + "\n"})
+        assert resp.status_code == 200, resp.text
+        desc = resp.json()["BackupDescription"]
+        assert desc["BackupDetails"]["BackupArn"] == backup_arn
+        assert desc["BackupDetails"]["BackupStatus"] == "AVAILABLE"
+        for sent in (in_other_region, in_other_region + "\n"):
+            restore = {"BackupArn": sent, "TargetTableName": f"{source}-x"}
+            for operation, body in (
+                ("DescribeBackup", {"BackupArn": sent}),
+                ("DeleteBackup", {"BackupArn": sent}),
+                ("RestoreTableFromBackup", {**restore, "SSESpecificationOverride": {"Enabled": True}}),
+                ("RestoreTableFromBackup", {**restore, "SSESpecificationOverride": {}}),
+            ):
+                resp = _signed(operation, body)
+                assert resp.status_code == 400, (operation, body, resp.text)
+                assert _error(resp) == ("BackupNotFoundException", f"Backup not found: {sent}"), (
+                    operation,
+                    body,
+                    resp.text,
+                )
+            resp = _signed(
+                "RestoreTableFromBackup",
+                {**restore, "TargetTableName": source, "SSESpecificationOverride": {}},
+            )
+            assert resp.status_code == 400, resp.text
+            assert _error(resp) == ("TableAlreadyExistsException", f"Table already exists: {source}"), resp.text
+            details = client.describe_backup(BackupArn=backup_arn)["BackupDescription"]["BackupDetails"]
+            assert details["BackupStatus"] == "AVAILABLE", ("kept after DeleteBackup", sent, details)
 
         not_valid = "Invalid Request: BackupArn is not valid"
         invalid_id = "Invalid Backup ARN"
@@ -2567,6 +2594,52 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
             client.describe_table(TableName=f"{source}-x")
     finally:
         _cleanup(client, backup_arn, source)
+
+
+def test_a_restore_from_another_region_answers_for_its_target(dynamodb_client):
+    """A RestoreTableFromBackup with an SSESpecificationOverride by a
+    BackupArn in another region that names no backup answers for the target
+    name: into the CREATING restore target of the same table and backup id,
+    TableInUseException "Table: <target> is already being restored from
+    backup: <the ARN as written>" (a trailing newline dropped); into that
+    target by a missing id, BackupNotFoundException naming the ARN as sent;
+    into an ACTIVE table, TableAlreadyExistsException (all measured on
+    DynamoDB, 2026-12-11, twice each). The CREATING rows count only when the
+    target is still CREATING after the probes (20,000 items keep a restore
+    running for longer than two requests); otherwise the test is skipped."""
+    client = dynamodb_client
+    run = uuid.uuid4().hex[:10]
+    source, target = f"restore-rgntgt-{run}", f"restore-rgntgt-{run}-rt"
+    backup_arn = None
+    try:
+        _simple_source(client, source)
+        _load(source, 20000)
+        backup_arn = _create_backup(client, source)
+        fields = backup_arn.split(":")
+        elsewhere = ":".join(fields[:3] + ["us-west-2" if fields[3] != "us-west-2" else "eu-west-3"] + fields[4:])
+        missing = elsewhere[:-8] + ("0" * 8 if not elsewhere.endswith("0" * 8) else "1" * 8)
+        sse = {"SSESpecificationOverride": {}}
+
+        resp = _signed("RestoreTableFromBackup", {"BackupArn": missing, "TargetTableName": source, **sse})
+        assert _error(resp) == ("TableAlreadyExistsException", f"Table already exists: {source}"), resp.text
+
+        client.restore_table_from_backup(TargetTableName=target, BackupArn=backup_arn)
+        shapes = (
+            ({"BackupArn": elsewhere + "\n"}, (
+                "TableInUseException",
+                f"Table: {target} is already being restored from backup: {elsewhere}",
+            )),
+            ({"BackupArn": missing}, ("BackupNotFoundException", f"Backup not found: {missing}")),
+        )
+        answers = [_signed("RestoreTableFromBackup", {**body, "TargetTableName": target, **sse}) for body, _ in shapes]
+        still = client.describe_table(TableName=target)["Table"]["TableStatus"]
+        if still != "CREATING":
+            pytest.skip(f"the restore target was {still} before the probes ended")
+        for (body, expected), resp in zip(shapes, answers):
+            assert resp.status_code == 400, (body, resp.text)
+            assert _error(resp) == expected, (body, resp.text)
+    finally:
+        _cleanup(client, backup_arn, target, source)
 
 
 def test_list_backups_cursor_and_time_range_are_checked(dynamodb_client):

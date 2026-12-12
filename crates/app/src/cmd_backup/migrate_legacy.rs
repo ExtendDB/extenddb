@@ -20,9 +20,8 @@
 //! backup left CREATING (a dead create), as `purge`'s do, printing it and
 //! logging the removal under `extenddb::audit`.
 //!
-//! `<arn>` names one backup, as written or rebuilt in this server's region
-//! (the spellings DescribeBackup resolves); it is checked as a backup ARN
-//! before anything is opened (exit 2). `--all` takes every in-catalog
+//! `<arn>` names one backup, as written or rebuilt in this server's region;
+//! it is checked as a backup ARN before anything is opened (exit 2). `--all` takes every in-catalog
 //! backup that is not DELETED, of every account, in creation order, and
 //! goes on past a backup it refuses; then every DELETED one, whose copy a
 //! stopped run left it deletes and whose in-catalog record it removes once

@@ -282,9 +282,9 @@ pub fn parse_backup_arn(arn: &str) -> Option<BackupArnParts<'_>> {
 /// `table/<name>/backup/<id>`, a control or non-ASCII character, more than
 /// [`MAX_BACKUP_ARN_LEN`] bytes, or an id that is not a backup id
 /// ([`is_backup_id`]). The region and partition are checked for shape only:
-/// an ARN in another region of the caller's account resolves on the service,
-/// so the engine substitutes its own region rather than refuse it, and the
-/// engine decides which partitions it serves.
+/// the engine decides which partitions it serves, and looks an ARN in another
+/// region up as written (the service answers `BackupNotFoundException` for
+/// another region's spelling of a backup, not a validation error).
 ///
 /// The field split is [`crate::arn::fields`], shared with authorization.
 ///

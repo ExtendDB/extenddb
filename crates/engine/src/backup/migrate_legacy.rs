@@ -10,8 +10,9 @@
 //! DELETED from [`LegacyBackupReader::list_all`], in creation order, and
 //! then every DELETED one from [`LegacyBackupReader::list_deleted`];
 //! `<arn>` takes the in-catalog backup whose ARN is `<arn>` as written or
-//! rebuilt in this server's region, the spellings DescribeBackup resolves,
-//! through [`LegacyBackupReader::holder_status`]. Each backup that is not
+//! rebuilt in this server's region (the operator may write either; a request
+//! reads only the first for an ARN in another region), through
+//! [`LegacyBackupReader::holder_status`]. Each backup that is not
 //! DELETED goes through these steps in this order, and every refusal
 //! before the first put reads nothing more and writes nothing:
 //!

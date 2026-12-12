@@ -40,8 +40,10 @@
 //! the ARN (the manifest keeps the spelling it carries) and logged: the row
 //! then carries the ARN this server issues, as the rows of the backups it
 //! made do, so ListBackups names this server's region and DescribeBackup,
-//! RestoreTableFromBackup and DeleteBackup find the backup under either
-//! spelling, as they do for a backup this server made; the readers that
+//! RestoreTableFromBackup and DeleteBackup find the backup under that ARN,
+//! as they do for a backup this server made (the manifest's spelling, in
+//! another region, names nothing to a request, as on the service); the
+//! readers that
 //! compare a manifest's ARN with the row's accept a difference in the
 //! region alone (`BackupArn::names_same_backup`). Before the insert the row
 //! is read under each spelling of the ARN (this server's region and the
@@ -788,7 +790,7 @@ async fn adopt_prefix<S: BackupCatalog + LegacyBackupReader + ?Sized>(
     match &foreign {
         Some(note) => tracing::warn!(
             "backup sync: adopted {} (account {account_id}), {note}; requests find it under \
-             either spelling of its ARN",
+             this ARN, the one ListBackups reports",
             row.backup_arn
         ),
         None => tracing::info!(
@@ -802,9 +804,9 @@ async fn adopt_prefix<S: BackupCatalog + LegacyBackupReader + ?Sized>(
     })
 }
 
-/// The row under `arn` rebuilt in `region` (the spelling every request tries
-/// first) or under `arn` as the manifest writes it, in that order, with the
-/// spelling it was found under.
+/// The row under `arn` rebuilt in `region` (the spelling a request in this
+/// region reads) or under `arn` as the manifest writes it, in that order,
+/// with the spelling it was found under.
 async fn row_under_a_spelling<S: BackupCatalog + ?Sized>(
     storage: &S,
     arn: &BackupArn,
@@ -823,9 +825,9 @@ async fn row_under_a_spelling<S: BackupCatalog + ?Sized>(
         .map(|row| (arn.clone(), row)))
 }
 
-/// The in-catalog backup that holds `arn` under the spelling every request
-/// tries first (the ARN rebuilt in `region`) or as the manifest writes it,
-/// in DescribeBackup's order, in any status
+/// The in-catalog backup that holds `arn` under the ARN rebuilt in `region`
+/// (the spelling a request in this region reads) or as the manifest writes
+/// it, in that order, in any status
 /// ([`LegacyBackupReader::holder_status`]): its ARN as stored and its
 /// status.
 async fn in_catalog_holder<S: LegacyBackupReader + ?Sized>(

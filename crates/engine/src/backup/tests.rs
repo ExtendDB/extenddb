@@ -4490,20 +4490,15 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
     assert!(fake.restores().is_empty());
 }
 
-/// Measured on DynamoDB: the service trims a trailing newline and resolves an ARN
-/// naming another region of the caller's account. The engine hands the
-/// backend the ARN it issued: trimmed, in its own region.
+/// Measured on DynamoDB: the service trims a trailing newline, and does not
+/// look a backup up under another region's spelling of its ARN. The engine
+/// hands the backend the ARN it issued, trimmed, for the server's region,
+/// and the ARN as written, trimmed, for another region; neither finds the
+/// server's backup under the other's spelling.
 #[tokio::test]
-async fn whitespace_is_trimmed_and_another_region_resolves() {
+async fn whitespace_is_trimmed_and_another_region_is_looked_up_as_written() {
     let ours = arn(ACCOUNT);
-    for candidate in [
-        format!("{ours}\n"),
-        format!("  {ours}\t\r\n"),
-        format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc"),
-        format!(
-            "arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc\n"
-        ),
-    ] {
+    for candidate in [format!("{ours}\n"), format!("  {ours}\t\r\n")] {
         assert_eq!(
             arn_field(&json!({ "BackupArn": candidate })).unwrap(),
             ours,
@@ -4514,6 +4509,42 @@ async fn whitespace_is_trimmed_and_another_region_resolves() {
             .await
             .unwrap_or_else(|e| panic!("{candidate:?}: {e:?}"));
         assert_eq!(fake.restores()[0].backup_arn, ours, "{candidate:?}");
+    }
+    let elsewhere =
+        format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc");
+    for candidate in [elsewhere.clone(), format!("{elsewhere}\n")] {
+        assert_eq!(
+            arn_field(&json!({ "BackupArn": candidate })).unwrap(),
+            elsewhere,
+            "{candidate:?}"
+        );
+        assert_eq!(own(&candidate).as_written, None, "one spelling only");
+        let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
+        let sse = json!({ "BackupArn": candidate, "SSESpecificationOverride": {} });
+        let err = restore(&fake, restore_body(sse)).await.unwrap_err();
+        assert!(
+            matches!(err, DynamoDbError::BackupNotFoundException(_)),
+            "{candidate:?}: {err:?}"
+        );
+        assert_eq!(fake.source_reads(), 1, "as written only: {candidate:?}");
+        assert!(fake.restores().is_empty());
+        for not_found in [
+            describe_backup(&*fake, ACCOUNT, REGION, &own(&candidate))
+                .await
+                .unwrap_err(),
+            delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &own(&candidate))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(not_found, DynamoDbError::BackupNotFoundException(_)),
+                "{candidate:?}: {not_found:?}"
+            );
+        }
+        assert!(
+            fake.sources.lock().unwrap().contains_key(&ours),
+            "the server's backup is kept: {candidate:?}"
+        );
     }
     // Another region of another account is still that account's.
     let foreign =
@@ -4533,21 +4564,23 @@ async fn whitespace_is_trimmed_and_another_region_resolves() {
 
 /// A backup created under an earlier `server.region` is stored with that
 /// region in its ARN, which `ListBackups` reports as is. `DescribeBackup`,
-/// `DeleteBackup`, and `RestoreTableFromBackup` look the ARN up rebuilt in
-/// the server's region first and, when that is not found, as written: the
-/// stored backup stays reachable by the ARN the server reports for it, and
-/// the engine acts on whichever spelling resolved.
+/// `DeleteBackup`, and `RestoreTableFromBackup` look an ARN in another region
+/// up as written and nowhere else: the stored backup stays reachable by the
+/// ARN the server reports for it, and the server's own spelling of the same
+/// backup names nothing. The restores carry an `SSESpecificationOverride`,
+/// which the service asks of a restore by an ARN in another region.
 #[tokio::test]
 async fn a_backup_stored_under_another_region_resolves_as_written() {
     let stored =
         format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc");
     let ours = arn(ACCOUNT);
     let spellings = own(&stored);
-    assert_eq!(spellings.canonical(), ours);
-    assert_eq!(spellings.as_written.as_deref(), Some(stored.as_str()));
+    assert_eq!(spellings.canonical(), stored);
+    assert_eq!(spellings.as_written, None);
     // The server's own spelling has no second spelling to try.
     assert_eq!(own(&ours).as_written, None);
     assert_eq!(own(&format!(" {ours}\n")).as_written, None, "trimmed first");
+    let sse = |arn: &str| restore_body(json!({ "BackupArn": arn, "SSESpecificationOverride": {} }));
 
     let stored_source = || {
         let mut src = source(Some(definition("PROVISIONED")));
@@ -4563,7 +4596,7 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
         fake
     };
 
-    // DescribeBackup: canonical not found, as written found.
+    // DescribeBackup: found as written, in one read.
     let fake = with_stored();
     let desc = describe_backup(&*fake, ACCOUNT, REGION, &spellings)
         .await
@@ -4574,18 +4607,20 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
         "source read under the stored ARN"
     );
     assert_eq!(fake.source_reads(), 1);
+    // The server's spelling of it names nothing.
+    assert!(matches!(
+        describe_backup(&*fake, ACCOUNT, REGION, &own(&ours))
+            .await
+            .unwrap_err(),
+        DynamoDbError::BackupNotFoundException(_)
+    ));
 
-    // RestoreTableFromBackup: registered against the stored spelling.
+    // RestoreTableFromBackup: registered against the stored spelling after
+    // one read.
     let fake = with_stored();
-    restore(&fake, restore_body(json!({ "BackupArn": stored })))
-        .await
-        .unwrap();
+    restore(&fake, sse(&stored)).await.unwrap();
     assert_eq!(fake.restores()[0].backup_arn, stored);
-    assert_eq!(
-        fake.source_reads(),
-        2,
-        "canonical (not found), then as written"
-    );
+    assert_eq!(fake.source_reads(), 1, "as written only");
 
     // DeleteBackup: the full description, and the stored row is gone.
     let fake = with_stored();
@@ -4597,8 +4632,8 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
     assert!(fake.descriptions.lock().unwrap().is_empty());
     assert!(fake.sources.lock().unwrap().is_empty());
 
-    // The canonical spelling wins when both exist: the backend is asked for
-    // it alone (one read), and the stored other-region row is untouched.
+    // When both exist, each ARN names its own backup: the request in
+    // another region acts on the stored one and leaves the server's.
     let fake = with_stored();
     fake.sources
         .lock()
@@ -4608,31 +4643,26 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
         ours.clone(),
         backup_description("AVAILABLE", "PAY_PER_REQUEST"),
     );
-    restore(&fake, restore_body(json!({ "BackupArn": stored })))
-        .await
-        .unwrap();
-    assert_eq!(fake.restores()[0].backup_arn, ours);
+    restore(&fake, sse(&stored)).await.unwrap();
+    assert_eq!(fake.restores()[0].backup_arn, stored);
     assert_eq!(fake.source_reads(), 1);
     let deleted = delete_backup(&*fake, &runtime(), ACCOUNT, REGION, &spellings)
         .await
         .unwrap();
     assert_eq!(deleted.backup_details.backup_status, "DELETED");
-    assert!(fake.descriptions.lock().unwrap().contains_key(&stored));
-    assert!(!fake.descriptions.lock().unwrap().contains_key(&ours));
+    assert!(!fake.descriptions.lock().unwrap().contains_key(&stored));
+    assert!(fake.descriptions.lock().unwrap().contains_key(&ours));
 
-    // Neither spelling: BackupNotFoundException from the backend, after both
-    // were tried; the server's own spelling is tried once.
+    // Neither: BackupNotFoundException from the backend after one read.
     let fake = Arc::new(Fake::default());
-    for (body, reads) in [(stored.clone(), 2), (ours.clone(), 1)] {
+    for body in [stored.clone(), ours.clone()] {
         let before = fake.source_reads();
-        let err = restore(&fake, restore_body(json!({ "BackupArn": body })))
-            .await
-            .unwrap_err();
+        let err = restore(&fake, sse(&body)).await.unwrap_err();
         assert!(
             matches!(err, DynamoDbError::BackupNotFoundException(_)),
             "{err:?}"
         );
-        assert_eq!(fake.source_reads() - before, reads);
+        assert_eq!(fake.source_reads() - before, 1);
         assert!(matches!(
             describe_backup(&*fake, ACCOUNT, REGION, &own(&body))
                 .await
@@ -4647,20 +4677,296 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
         ));
     }
 
-    // An error other than not-found on the canonical spelling is not a
-    // reason to try the other one.
+    // Another error of the lookup propagates.
     let fake = with_stored();
     *fake.source_error.lock().unwrap() =
         Some(StorageError::Connection("connection refused".to_owned()));
-    let err = restore(&fake, restore_body(json!({ "BackupArn": stored })))
-        .await
-        .unwrap_err();
+    let err = restore(&fake, sse(&stored)).await.unwrap_err();
     assert!(
         matches!(err, DynamoDbError::InternalServerError(_)),
         "{err:?}"
     );
     assert_eq!(fake.source_reads(), 1);
     assert!(fake.restores().is_empty());
+}
+
+/// Under a `server.region` outside `[a-z0-9-]` (such as `LOCAL`) a request
+/// cannot name the server's region, which `check_backup_arn` refuses, so a
+/// backup an earlier release created under it is stored under an ARN no
+/// request can send. There every `BackupArn` keeps main's lookup, rebuilt in
+/// `server.region` and then as written: another region's spelling
+/// describes, restores and deletes the stored backup, a restore of a
+/// missing backup with an `SSESpecificationOverride` is
+/// `BackupNotFoundException` whatever the target, and that error keeps the
+/// backend's text. The stored ARN itself is refused as not valid.
+#[tokio::test]
+async fn a_backup_under_a_server_region_outside_the_alphabet_keeps_mains_lookup() {
+    const LOCAL: &str = "LOCAL";
+    let id = "01791976431438-73d8d5bc";
+    let stored = format!("arn:aws:dynamodb:{LOCAL}:{ACCOUNT}:table/Music/backup/{id}");
+    let spelled = arn(ACCOUNT);
+    let spellings = |arn: &str| backup_arn_field(&json!({ "BackupArn": arn }), ACCOUNT, LOCAL);
+    assert_eq!(spellings(&spelled).unwrap().canonical(), stored);
+    let sse = |arn: &str| restore_body(json!({ "BackupArn": arn, "SSESpecificationOverride": {} }));
+    let restore_local = |fake: Arc<Fake>, body: Value| async move {
+        restore_table_from_backup(&fake, &runtime(), ACCOUNT, LOCAL, &limits(), &body)
+            .await
+            .map(|(_, v)| v)
+    };
+    let with_stored = || {
+        let mut src = source(Some(definition("PROVISIONED")));
+        src.backup_arn.clone_from(&stored);
+        let fake = Fake::with_source(src);
+        fake.descriptions.lock().unwrap().insert(
+            stored.clone(),
+            backup_description("AVAILABLE", "PROVISIONED"),
+        );
+        fake
+    };
+
+    // DescribeBackup by another region's spelling: the stored backup.
+    let fake = with_stored();
+    let desc = describe_backup(&*fake, ACCOUNT, LOCAL, &spellings(&spelled).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(desc.backup_details.backup_status, "AVAILABLE");
+
+    // RestoreTableFromBackup, with and without the override: restored from
+    // the stored backup.
+    for body in [sse(&spelled), restore_body(json!({ "BackupArn": spelled }))] {
+        let fake = with_stored();
+        restore_local(Arc::clone(&fake), body).await.unwrap();
+        assert_eq!(fake.restores()[0].backup_arn, stored);
+    }
+
+    // DeleteBackup: the stored backup is deleted.
+    let fake = with_stored();
+    let deleted = delete_backup(
+        &*fake,
+        &runtime(),
+        ACCOUNT,
+        LOCAL,
+        &spellings(&spelled).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted.backup_details.backup_status, "DELETED");
+    assert!(fake.descriptions.lock().unwrap().is_empty());
+
+    // A missing backup, with the override, into an ACTIVE table of the
+    // target name: BackupNotFoundException with the backend's text, as on
+    // main, not the target's answer.
+    let fake = Arc::new(Fake::default());
+    fake.tables
+        .lock()
+        .unwrap()
+        .insert("MusicRestored".to_owned(), active_table("MusicRestored"));
+    let body = sse(&format!("{spelled}\n"));
+    let err = restore_local(Arc::clone(&fake), body.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DynamoDbError::BackupNotFoundException(_)),
+        "{err:?}"
+    );
+    let backend = DynamoDbError::BackupNotFoundException("Backup not found: x".to_owned());
+    assert!(matches!(
+        other_region::not_found_as_sent(&body, LOCAL, backend),
+        DynamoDbError::BackupNotFoundException(m) if m == "Backup not found: x"
+    ));
+
+    // The stored ARN is refused, as on main.
+    assert_eq!(
+        validation_message(spellings(&stored).unwrap_err()),
+        "Invalid Request: BackupArn is not valid"
+    );
+}
+
+/// A restore target, `CREATING` as the restore of `source` leaves it.
+fn restore_target(name: &str, source: &str) -> TableDescription {
+    TableDescription {
+        table_name: name.to_owned(),
+        table_status: TableStatus::Creating,
+        restore_summary: Some(RestoreSummary {
+            source_backup_arn: Some(source.to_owned()),
+            source_table_arn: None,
+            restore_date_time: 0.0,
+            restore_in_progress: true,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A restore by a `BackupArn` in another region reads the backup first. When
+/// nothing is stored under the ARN as written and the request has an
+/// `SSESpecificationOverride`, the target decides the answer (measured on
+/// DynamoDB, each twice): an `ACTIVE` table is `TableAlreadyExistsException`,
+/// the `CREATING` restore target of the same table and backup id is
+/// `TableInUseException` naming the ARN as written, trimmed, and another backup's
+/// `CREATING` restore target or no table leaves `BackupNotFoundException`.
+/// Without the override, and in the server's region, a missing backup is
+/// `BackupNotFoundException` whatever the target, as on main.
+#[tokio::test]
+async fn a_restore_from_another_region_that_finds_nothing_answers_for_its_target() {
+    let id = "01791976431438-73d8d5bc";
+    let elsewhere = format!("arn:aws:dynamodb:us-west-2:{ACCOUNT}:table/Music/backup/{id}");
+    let other_id =
+        format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/01791976431439-00000000");
+    let with_target = |target: Option<TableDescription>| {
+        let fake = Arc::new(Fake::default());
+        if let Some(t) = target {
+            fake.tables
+                .lock()
+                .unwrap()
+                .insert("MusicRestored".to_owned(), t);
+        }
+        fake
+    };
+    let sse = |arn: &str| restore_body(json!({ "BackupArn": arn, "SSESpecificationOverride": {} }));
+    let not_found = |err: &DynamoDbError, arn: &str| matches!(err, DynamoDbError::BackupNotFoundException(m) if *m == format!("Backup not found: {arn}"));
+
+    // ACTIVE target, override: TableAlreadyExists, after one lookup.
+    let fake = with_target(Some(active_table("MusicRestored")));
+    match restore(&fake, sse(&elsewhere)).await.unwrap_err() {
+        DynamoDbError::TableAlreadyExistsException(m) => {
+            assert_eq!(m, "Table already exists: MusicRestored");
+        }
+        other => panic!("expected TableAlreadyExistsException, got {other:?}"),
+    }
+    assert_eq!(fake.source_reads(), 1, "the backup is read first");
+    // Without the override: BackupNotFound.
+    let err = restore(&fake, restore_body(json!({ "BackupArn": elsewhere })))
+        .await
+        .unwrap_err();
+    assert!(not_found(&err, &elsewhere), "{err:?}");
+    // The server's region with the override: BackupNotFound, as on main.
+    let ours_missing = restore(&fake, sse(&arn(ACCOUNT))).await.unwrap_err();
+    assert!(not_found(&ours_missing, &arn(ACCOUNT)), "{ours_missing:?}");
+
+    // The CREATING restore target of the same table and id, in the server's
+    // region: TableInUse naming the ARN as written, trimmed.
+    let fake = with_target(Some(restore_target("MusicRestored", &arn(ACCOUNT))));
+    let sent = format!("{elsewhere}\n");
+    match restore(&fake, sse(&sent)).await.unwrap_err() {
+        DynamoDbError::TableInUseException(m) => assert_eq!(
+            m,
+            format!("Table: MusicRestored is already being restored from backup: {elsewhere}")
+        ),
+        other => panic!("expected TableInUseException, got {other:?}"),
+    }
+    // Another backup's CREATING restore target, or no table: BackupNotFound.
+    for target in [Some(restore_target("MusicRestored", &other_id)), None] {
+        let fake = with_target(target);
+        let err = restore(&fake, sse(&elsewhere)).await.unwrap_err();
+        assert!(not_found(&err, &elsewhere), "{err:?}");
+        assert!(fake.restores().is_empty());
+    }
+}
+
+/// A backup created under an earlier `server.region`, restored by the ARN
+/// `ListBackups` reports for it (another region than the server's) into a
+/// table that exists: the row is read first, so each status keeps main's
+/// answer: `AVAILABLE` is `TableAlreadyExistsException` (the name check after
+/// the row), `CREATING` is `BackupInUseException`, and `DELETING`,
+/// `DELETED` and `FAILED` are `BackupNotFoundException` naming the ARN.
+#[tokio::test]
+async fn an_earlier_region_row_keeps_its_answers_into_a_table_that_exists() {
+    let earlier =
+        format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc");
+    for (status, expected) in [
+        (BackupStatus::Available, "TableAlreadyExists"),
+        (BackupStatus::Creating, "BackupInUse"),
+        (BackupStatus::Deleting, "BackupNotFound"),
+        (BackupStatus::Deleted, "BackupNotFound"),
+        (BackupStatus::Failed, "BackupNotFound"),
+    ] {
+        for target in [
+            active_table("MusicRestored"),
+            restore_target("MusicRestored", &arn(ACCOUNT)),
+        ] {
+            let creating = target.table_status == TableStatus::Creating;
+            let fake = fake_with_rows(&[(earlier.clone(), status)]);
+            fake.tables
+                .lock()
+                .unwrap()
+                .insert("MusicRestored".to_owned(), target);
+            let body =
+                restore_body(json!({ "BackupArn": earlier, "SSESpecificationOverride": {} }));
+            let err = restore_on(&fake, &runtime_with_store(), &body)
+                .await
+                .unwrap_err();
+            let ok = match (expected, creating) {
+                ("TableAlreadyExists", false) => {
+                    matches!(err, DynamoDbError::TableAlreadyExistsException(_))
+                }
+                ("TableAlreadyExists", true) => {
+                    matches!(err, DynamoDbError::TableInUseException(_))
+                }
+                ("BackupInUse", _) => matches!(err, DynamoDbError::BackupInUseException(_)),
+                _ => {
+                    matches!(&err, DynamoDbError::BackupNotFoundException(m) if m.ends_with(&earlier))
+                }
+            };
+            assert!(ok, "{status} into a creating={creating} target: {err:?}");
+        }
+    }
+}
+
+/// `BackupNotFoundException` for a `BackupArn` in another region names the
+/// ARN as sent, a trailing newline or CRLF included (measured on DynamoDB for
+/// DescribeBackup, DeleteBackup and RestoreTableFromBackup); the server's
+/// region and every other error keep their text.
+#[tokio::test]
+async fn backup_not_found_in_another_region_names_the_arn_as_sent() {
+    let elsewhere =
+        format!("arn:aws:dynamodb:us-west-2:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc");
+    let not_found = || DynamoDbError::BackupNotFoundException("Backup not found: x".to_owned());
+    for sent in [
+        format!("{elsewhere}\n"),
+        format!("{elsewhere}\r\n"),
+        elsewhere.clone(),
+    ] {
+        let body = json!({ "BackupArn": sent });
+        match other_region::not_found_as_sent(&body, REGION, not_found()) {
+            DynamoDbError::BackupNotFoundException(m) => {
+                assert_eq!(m, format!("Backup not found: {sent}"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let in_use = DynamoDbError::BackupInUseException("in use".to_owned());
+        assert!(matches!(
+            other_region::not_found_as_sent(&body, REGION, in_use),
+            DynamoDbError::BackupInUseException(m) if m == "in use"
+        ));
+    }
+    // The server's region keeps the trimmed text, the text main gives (the
+    // service keeps the newline there too; not this change's).
+    let ours = json!({ "BackupArn": format!("{}\n", arn(ACCOUNT)) });
+    assert!(matches!(
+        other_region::not_found_as_sent(&ours, REGION, not_found()),
+        DynamoDbError::BackupNotFoundException(m) if m == "Backup not found: x"
+    ));
+
+    // Through the restore handler's path.
+    let fake = Arc::new(Fake::default());
+    let sent = format!("{elsewhere}\n");
+    let err = restore_table_from_backup_detached(
+        Arc::clone(&fake),
+        Arc::new(runtime()),
+        Arc::from(ACCOUNT),
+        Arc::from(REGION),
+        Arc::new(LimitsConfig::default()),
+        restore_body(json!({ "BackupArn": sent, "SSESpecificationOverride": {} })),
+        |_, _| async {},
+    )
+    .await
+    .unwrap_err();
+    match err {
+        DynamoDbError::BackupNotFoundException(m) => {
+            assert_eq!(m, format!("Backup not found: {sent}"));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// An ARN in another partition names nothing here: `ValidationException`
@@ -7651,10 +7957,11 @@ fn own_for(arn: &str, account: &str) -> BackupArnSpellings {
     backup_arn_field(&json!({ "BackupArn": arn }), account, REGION).unwrap()
 }
 
-/// A row stored under another region resolves under the ARN as written,
-/// after the canonical spelling found nothing, as a legacy backup does.
+/// A row stored under another region resolves under the ARN as written, the
+/// one spelling a request in another region is read under, as a legacy
+/// backup does.
 #[tokio::test]
-async fn describe_backup_tries_the_row_under_the_arn_as_written() {
+async fn describe_backup_reads_the_row_of_another_region_as_written_only() {
     let stored =
         format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc");
     let fake = Fake::default();
@@ -7668,8 +7975,8 @@ async fn describe_backup_tries_the_row_under_the_arn_as_written() {
     assert_eq!(desc.backup_details.backup_arn, stored);
     assert_eq!(
         fake.row_reads.lock().unwrap().as_slice(),
-        [arn(ACCOUNT), stored.clone()],
-        "canonical first, then as written"
+        std::slice::from_ref(&stored),
+        "as written only"
     );
 }
 
@@ -21345,8 +21652,8 @@ async fn sync_adopts_a_verified_prefix_with_the_row_a_create_writes() {
 /// A manifest whose ARN names another region than the server's is adopted
 /// under the server's region's spelling of the ARN, and the report (and the
 /// log) says so, naming the manifest's region; the manifest keeps the
-/// spelling it carries. DescribeBackup finds the row under either spelling
-/// and answers the server's, ListBackups lists it in the server's region,
+/// spelling it carries. DescribeBackup finds the row under the server's
+/// spelling (not the manifest's, which names another region), ListBackups lists it in the server's region,
 /// and the dead-owner probe and the restore's manifest check accept the
 /// manifest's spelling. With no region known, the row carries the
 /// manifest's spelling and no region is compared.
@@ -21385,15 +21692,21 @@ async fn sync_adopts_a_backup_of_another_region_under_this_servers_region() {
         fake.insert_attempts.lock().unwrap()[0].backup_arn,
         canonical
     );
-    // Both spellings resolve to the row, which reads as the server's.
-    for spelling in [&canonical, &other] {
-        let (resolved, row) = read_catalog_row(&*fake, &own(spelling))
+    // A request finds the row under the server's spelling, which
+    // ListBackups lists; the manifest's spelling, in another region, names
+    // nothing, as on the service.
+    let (resolved, row) = read_catalog_row(&*fake, &own(&canonical))
+        .await
+        .unwrap()
+        .expect("found under the server's spelling");
+    assert_eq!(resolved.to_arn_string(), canonical);
+    assert_eq!(row.backup_arn, canonical);
+    assert!(
+        read_catalog_row(&*fake, &own(&other))
             .await
             .unwrap()
-            .expect("found under either spelling");
-        assert_eq!(resolved.to_arn_string(), canonical, "{spelling}");
-        assert_eq!(row.backup_arn, canonical, "{spelling}");
-    }
+            .is_none()
+    );
     // The readers that compare a manifest's ARN with the row's.
     let manifest = stored_manifest(&mem, &other);
     let row_arn = BackupArn::parse(&canonical).unwrap();
