@@ -6,7 +6,11 @@
 //! The service reads a WHERE clause as an OR of disjuncts. It splits at every
 //! OR with a condition on a key attribute on either side, and at every IN on a
 //! key attribute (one disjunct per value), and AND distributes over the split.
-//! It then takes the disjuncts in order (measured 2026-11-02):
+//! A condition that tests another attribute, with a key attribute after it
+//! (`a = sk`, `a IN [sk]`), is not on a key attribute and splits no OR
+//! (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)` is refused for
+//! sk in the filter, not as overlapping). The service then takes the
+//! disjuncts in order (measured 2026-11-02):
 //!
 //! * A disjunct reads by key when it holds one distinct equality of the
 //!   partition key with a literal or parameter and no other predicate on the
@@ -15,10 +19,13 @@
 //!   values) and nothing else. A value on the left is the mirrored
 //!   comparison: `1 < sk` is `sk > 1`.
 //! * Any other predicate on a key attribute (`<>`, `NOT` over one condition,
-//!   a function of it, a second value, an IN with a path in its list) makes
-//!   the disjunct a scan, and the first disjunct that is a scan makes the
-//!   whole statement one: nothing after it is examined.
-//! * A key attribute compared with another path (`sk = a`), a path into a key
+//!   a function of it, a second value, an IN with a path in its list, a
+//!   comparison with another attribute that would be no key condition with a
+//!   value in its place: `pk < a`, `sk <> a`, `begins_with(pk, a)`, measured
+//!   2026-12-12) makes the disjunct a scan, and the first disjunct that is a
+//!   scan makes the whole statement one: nothing after it is examined.
+//! * The other comparisons of a key with a path (`sk = a`), a key compared
+//!   with a function of an attribute (`sk <> size(a)`), a path into a key
 //!   attribute (`sk.x`), and a NOT over an AND or an OR that names a key
 //!   attribute, are not predicates on the key: they stay in the disjunct's
 //!   filter, which a keyed read refuses.
@@ -51,7 +58,7 @@ mod roles;
 mod split;
 
 use ranges::{Bound, Interval, interval};
-use roles::{Role, is_key_condition, role};
+use roles::{Role, first_role, is_key_condition, role};
 use split::{Split, key_read, split};
 
 /// The key attribute names of the target (table or index).
@@ -343,7 +350,7 @@ pub const OVERLAP_MESSAGE: &str =
 #[must_use]
 pub fn filter_key_refusal(filter: &[&WhereExpr], keys: KeyNames<'_>) -> Option<String> {
     filter.iter().find_map(|term| match role(term, keys) {
-        Role::KeyAndPath(key) => Some(format!(
+        Role::KeyAndPath(key) | Role::PathAndKey(key) => Some(format!(
             "Filter Expression can only contain non-primary key attributes: Primary key \
              attribute: {key}"
         )),
@@ -413,24 +420,12 @@ fn scalar_message(key: &str) -> String {
 }
 
 /// The key attribute of the first condition of a WHERE, in statement order,
-/// that reads a path into a key attribute. The walk goes through AND and OR
-/// only, with its own stack, and asks each other condition its role.
+/// that reads a path into a key attribute (see [`first_role`]).
 fn first_path_into_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
-    let mut pending = vec![expr];
-    while let Some(expr) = pending.pop() {
-        match expr {
-            WhereExpr::And(a, b) | WhereExpr::Or(a, b) => {
-                pending.push(b);
-                pending.push(a);
-            }
-            condition => {
-                if let Role::IntoKey(key) = role(condition, keys) {
-                    return Some(key);
-                }
-            }
-        }
-    }
-    None
+    first_role(expr, keys, |role| match role {
+        Role::IntoKey(key) => Some(key),
+        _ => None,
+    })
 }
 
 /// The order in which two disjuncts read by key are read: by partition

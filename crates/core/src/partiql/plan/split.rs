@@ -92,7 +92,11 @@ impl<'a> Tally<'a> {
             }
             Role::Sort(condition) => tally.sorts = Held::One(condition),
             Role::OnKey => tally.clash = true,
-            Role::Compared(_) | Role::KeyAndPath(_) | Role::IntoKey(_) | Role::Filter => {}
+            Role::Compared(_)
+            | Role::KeyAndPath(_)
+            | Role::PathAndKey(_)
+            | Role::IntoKey(_)
+            | Role::Filter => {}
         }
         tally
     }
@@ -318,7 +322,7 @@ pub(super) fn key_read<'a>(
                 None => sort = Some(condition),
             },
             Role::OnKey => return None,
-            Role::KeyAndPath(_) | Role::IntoKey(_) | Role::Filter => {
+            Role::KeyAndPath(_) | Role::PathAndKey(_) | Role::IntoKey(_) | Role::Filter => {
                 filter.extend(conjunct.term);
             }
         }

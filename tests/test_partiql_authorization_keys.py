@@ -5,7 +5,8 @@
 the second measurement.
 
 Every expected answer here was measured against live DynamoDB and IAM on
-2026-11-03, with the principals of test_partiql_authorization.py.
+2026-11-03, with the principals of test_partiql_authorization.py, except in
+the tests whose comments say that they are not measured.
 
 Measured model:
   - An EXISTS member of ExecuteTransaction is authorized as a read:
@@ -34,6 +35,8 @@ Prerequisites:
 
 from __future__ import annotations
 
+import pytest
+
 from partiql_authz_helpers import (  # noqa: F401 (the fixtures are used by name)
     AX,
     BX,
@@ -43,6 +46,7 @@ from partiql_authz_helpers import (  # noqa: F401 (the fixtures are used by name
     auth_env,
     batch,
     cancelled,
+    keys_of,
     mgmt,
     region,
     select,
@@ -94,6 +98,40 @@ class TestPartiqlAuthorizationKeys(PartiqlAuthzCase):
         c, _ = self._with(PARTIQL, {"StringEquals": {
             "dynamodb:EnclosingOperation": "ExecuteTransaction"}})
         assert transaction(c, [exists_ax, update_bx])["Responses"] == []
+
+    @pytest.mark.parametrize("residual", ["pk < a", "sk <> a", "sk <> 'z'"])
+    def test_an_exists_member_that_reads_as_a_scan_keeps_its_leading_keys(self, r, residual):
+        # Not measured on DynamoDB. These rows run against a local server
+        # only, as every test here does: they need an IAM policy on the local
+        # identity. The EXISTS pins b/x, and its other conditions make its
+        # WHERE a scan; the LeadingKeys fence refuses it as it refuses the
+        # EXISTS of b/x with `a = '1'` above.
+        exists_bx = f"EXISTS(SELECT * FROM \"{r.c}\" WHERE {BX} AND {residual})"
+        update_ax = f"UPDATE \"{r.c}\" SET q = 1 WHERE {AX}"
+        c, me = self._fenced("ForAllValues:StringEquals", ["a"])
+        self._cancelled_by(cancelled(c, [exists_bx, update_ax]),
+                           [("PartiQLSelect", r.c), None], me)
+
+    # -- an ExecuteStatement SELECT that reads as a scan ----------------------------
+
+    def test_a_select_that_reads_as_a_scan_carries_no_leading_keys(self, r):
+        # Not measured on DynamoDB: the IAM answer for a PartiQL scan whose
+        # WHERE gives the partition key by equality. These rows run against a
+        # local server only, as every test here does. `sk <> a` makes the
+        # WHERE a scan, which carries no dynamodb:LeadingKeys, so the fence on
+        # partition a lets it read b/x.
+        c, _ = self._fenced("ForAllValues:StringEquals", ["a"])
+        items = c.execute_statement(Statement=select(r.c, f"{BX} AND sk <> a"))["Items"]
+        assert keys_of(items) == ["b/x"]
+
+    def test_a_select_that_reads_as_a_scan_carries_full_table_scan(self, r):
+        # Not measured on DynamoDB, as the test above. The scan carries
+        # dynamodb:FullTableScan true, so the Deny on it refuses the read.
+        c, me = self._client(
+            self._allow(PARTIQL, {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["a"]}}),
+            self._deny(["dynamodb:PartiQLSelect"], {"Bool": {"dynamodb:FullTableScan": "true"}}))
+        self._denied(statement_error(c, select(r.c, f"{BX} AND sk <> a")),
+                     me, "PartiQLSelect", self._arn(r.c), explicit=True)
 
     # -- dynamodb:ReturnValues -----------------------------------------------------
 

@@ -89,6 +89,15 @@ fn a_disjunct_reads_by_key_with_one_partition_equality() {
         "x = 1",
         "NOT (pk = 1 AND sk = 1)",
         "pk = a",
+        // The partition key compared with another attribute by an operator
+        // other than `=` is a predicate on the key.
+        "pk = 'a' AND pk < a",
+        "pk = 'a' AND pk <> a",
+        "pk = 'a' AND pk < sk",
+        "pk = 'a' AND pk >= a.b",
+        "pk = 'a' AND pk BETWEEN a AND 'z'",
+        "pk = 'a' AND pk BETWEEN 'a' AND b",
+        "pk = 'a' AND begins_with(pk, a)",
     ] {
         assert_eq!(reading(condition, KEYS), (vec![], false), "{condition}");
     }
@@ -108,6 +117,17 @@ fn the_sort_key_holds_one_key_condition_or_nothing() {
         // A key compared with a path, or a path into a key, is a filter.
         ("pk = 'a' AND sk = 1 AND sk = a", "a sk Eq 1 +1"),
         ("pk = 'a' AND sk.x = 1", "a +1"),
+        // So is a key compared with a path by an operator of a key condition
+        // or with a function, and another attribute compared with a key.
+        ("pk = 'a' AND sk > a", "a +1"),
+        ("pk = 'a' AND sk > pk", "a +1"),
+        ("pk = 'a' AND sk BETWEEN 'a' AND a", "a +1"),
+        ("pk = 'a' AND begins_with(sk, a)", "a +1"),
+        ("pk = 'a' AND sk <> size(a)", "a +1"),
+        ("pk = 'a' AND pk < size(a)", "a +1"),
+        ("pk = 'a' AND pk BETWEEN a AND size(b)", "a +1"),
+        ("pk = 'a' AND a <> sk", "a +1"),
+        ("pk = 'a' AND a > pk", "a +1"),
     ] {
         assert_eq!(
             reading(condition, KEYS),
@@ -133,6 +153,11 @@ fn the_sort_key_holds_one_key_condition_or_nothing() {
         "pk = 'a' AND sk IN [a]",
         "pk = 'a' AND sk IN ['x', a]",
         "pk = 'a' AND pk IN [a]",
+        // So is the sort key compared with another attribute by `<>`.
+        "pk = 'a' AND sk <> a",
+        "pk = 'a' AND sk <> pk",
+        "pk = 'a' AND sk <> a.b",
+        "pk = 'a' AND sk <> a[0]",
     ] {
         assert_eq!(reading(condition, KEYS), (vec![], false), "{condition}");
     }
@@ -338,6 +363,25 @@ fn disjuncts_are_read_in_order_until_the_first_scan() {
             vec!["a sk Eq x +0"],
             false,
         ),
+        // A key attribute after another attribute does not split an OR; a key
+        // attribute compared with an attribute or a function does.
+        ("pk = 'a' AND (b = c OR a = sk)", vec!["a +1"], true),
+        ("pk = 'a' AND (a = sk OR b = c)", vec!["a +1"], true),
+        (
+            "pk = 'a' AND (b = c OR (b = 1 AND a = sk))",
+            vec!["a +1"],
+            true,
+        ),
+        ("pk = 'a' AND (b = c OR sk = a)", vec!["a +1", "a +1"], true),
+        (
+            "pk = 'a' AND (b = c OR size(a) = sk)",
+            vec!["a +1", "a +1"],
+            true,
+        ),
+        ("pk = 'a' AND (b = c OR sk <> a)", vec!["a +1"], false),
+        ("pk = 'a' AND (b = c OR pk < a)", vec!["a +1"], false),
+        // An OR that also tests a key attribute under a NOT is a scan.
+        ("pk = 'a' AND (NOT sk = 'x' OR a = sk)", vec![], false),
         // An OR with no key attribute on either side is one condition.
         ("pk = 'a' AND (x = 1 OR y = 2)", vec!["a +1"], true),
     ] {
@@ -387,6 +431,22 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         ("pk = 'a' AND a = 'x' AND sk = a", path("sk")),
         ("pk = 'a' AND sk = pk", path("sk")),
         ("pk = 'a' AND pk = a", path("pk")),
+        ("pk = 'a' AND sk <> size(a)", path("sk")),
+        ("pk = 'a' AND pk BETWEEN a AND size(b)", path("pk")),
+        // A key attribute after another attribute, alone or in an OR kept
+        // whole; naming both keys, the OR names the sort key.
+        ("pk = 'a' AND a <> sk", path("sk")),
+        ("pk = 'a' AND a > pk", path("pk")),
+        ("pk = 'a' AND (b = c OR a = sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR a = pk)", path("pk")),
+        ("pk = 'a' AND (a = pk OR a = sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR (b = 1 AND a = sk))", path("sk")),
+        // Such an OR that reads a path into a key gets the refusal of the path.
+        ("pk = 'a' AND (sk.x = 1 OR a = sk)", scalar("sk")),
+        ("pk = 'a' AND (b = c OR a.b = sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR begins_with(a, sk))", path("sk")),
+        ("pk = 'a' AND (b = c OR a BETWEEN sk AND 'z')", path("sk")),
+        ("pk = 'a' AND (b = c OR a IN [sk])", path("sk")),
         ("pk = 'a' AND sk.x = 1", scalar("sk")),
         ("pk = 'a' AND sk[0] = 1", scalar("sk")),
         ("pk = 'a' AND a = 1", None),
