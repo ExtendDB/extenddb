@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The TTL sweep's windows of the index on a live MongoDB replica set: the
-//! resume key, the wrap, the head window and the count of sweeps per cycle.
+//! resume key, the wrap, the head window, and the end of a cycle at its
+//! recorded text, at the end of the index and at its cap of sweeps.
 
 use std::collections::BTreeSet;
 
@@ -225,7 +226,7 @@ async fn the_sweep_reads_the_head_of_the_index_every_time() {
     engine.data_db.drop().await.expect("drop data");
 }
 
-/// TTL writes ahead of the resume key push the end of the index back every
+/// TTL writes after the recorded text push the end of the index back every
 /// sweep, so the cycle ends at the text it recorded when it started
 /// instead: an expired item behind the key and past the head window is found
 /// after the cycle.
@@ -373,9 +374,9 @@ async fn the_cycle_ends_at_the_text_recorded_when_it_starts() {
     engine.data_db.drop().await.expect("drop data");
 }
 
-/// TTL writes that land between the resume key and an expired item, fewer
-/// than one window per sweep, push the item back but do not keep the key
-/// from reaching it within two cycles.
+/// TTL writes that land between the resume key and an expired item, up to
+/// half a window a sweep, push the item back but do not keep the key from
+/// reaching it within two cycles.
 #[tokio::test]
 async fn the_sweep_reaches_an_item_behind_writes_between_the_key_and_it() {
     let Some(uri) = uri() else {
@@ -385,7 +386,7 @@ async fn the_sweep_reaches_an_item_behind_writes_between_the_key_and_it() {
         );
         return;
     };
-    for per_sweep in [1_u64, 5, 9] {
+    for per_sweep in [1_u64, 3, 5] {
         let engine = engine(&uri).await;
         let key_info = create_table(&engine).await;
         engine
@@ -471,4 +472,71 @@ async fn deleting_the_table_forgets_the_resume_key() {
 
     engine.catalog_db.drop().await.expect("drop catalog");
     engine.data_db.drop().await.expect("drop data");
+}
+
+/// TTL writes between the resume key and the recorded text, one window a
+/// sweep or more, keep the key from the recorded text; the cycle ends at its
+/// cap of sweeps instead, and an expired item behind the key and past the
+/// head window is found by the next cycle.
+#[tokio::test]
+async fn the_cycle_ends_at_its_cap_while_writes_land_before_its_recorded_text() {
+    let Some(uri) = uri() else {
+        eprintln!(
+            "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
+             to test against."
+        );
+        return;
+    };
+    for per_sweep in [10_u64, 11, 20] {
+        let engine = engine(&uri).await;
+        let key_info = create_table(&engine).await;
+        engine
+            .create_ttl_index(ACCOUNT, TABLE, "ttl")
+            .await
+            .expect("TTL index");
+        // Six texts the sweep keeps fill the head window.
+        for i in 0..6 {
+            let n = format!("-{}", i + 1);
+            store_raw(&engine, &key_info, &format!("negative-{i}"), "ttl", &n).await;
+        }
+        for i in 0..200 {
+            let n = format!("18{i:08}");
+            store_raw(&engine, &key_info, &format!("future-{i:03}"), "ttl", &n).await;
+        }
+        assert!(sweep(&engine, &key_info).await.is_empty());
+        store_raw(&engine, &key_info, "expired", "ttl", "1700000000").await;
+        // 206 keys when the cycle started: a cap of 2 * 21 + 1 sweeps.
+        let bound = 2 * 21 + 2;
+        let mut written = 0_u64;
+        let mut sweeps = 0;
+        let found = loop {
+            // Texts between 1800000198 and the recorded 1800000199.
+            for _ in 0..per_sweep {
+                let n = format!("1800000198{written:06}");
+                store_raw(
+                    &engine,
+                    &key_info,
+                    &format!("between-{written:05}"),
+                    "ttl",
+                    &n,
+                )
+                .await;
+                written += 1;
+            }
+            sweeps += 1;
+            let found = sweep(&engine, &key_info).await;
+            if !found.is_empty() || sweeps == bound {
+                break found;
+            }
+        };
+        let want: BTreeSet<String> = ["expired".to_owned()].into();
+        assert_eq!(
+            found,
+            want,
+            "{per_sweep} writes a sweep, {sweeps} sweeps, resume key {:?}",
+            resume_key(&engine, &key_info)
+        );
+        engine.catalog_db.drop().await.expect("drop catalog");
+        engine.data_db.drop().await.expect("drop data");
+    }
 }

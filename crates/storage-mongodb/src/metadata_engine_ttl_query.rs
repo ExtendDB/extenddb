@@ -136,28 +136,33 @@ pub(super) struct SweepWindows {
 /// documents that share the resume window's last text, so a sweep of a
 /// table where nothing expires stays bounded.
 ///
-/// A cycle of the resume key starts from the start of the index and records
-/// the index's last text. It ends when a window reaches that text or the end
-/// of the index, and the next sweep starts a new cycle. TTL writes that sort
-/// after the recorded text do not lengthen the cycle. Each sweep moves the
-/// key one window, less the TTL writes that land between the key and the
-/// recorded text; a sweep whose resume window fills the batch keeps the key
-/// and adds a sweep to the cycle. So an expired item in the index when a
-/// cycle starts is reached by the end of that cycle or the next, about 200
-/// sweeps per million items, as long as fewer TTL writes than one window
-/// land ahead of it per sweep and the process does not restart: a restart
-/// starts a new cycle. The head window may reach it sooner.
+/// A cycle of the resume key starts from the start of the index, records the
+/// index's last text and counts its keys from the index alone. It ends when
+/// a window reaches the recorded text, at the end of the index, or after
+/// `2 * ceil(keys / 10,000) + 1` sweeps, whichever comes first, and the next
+/// sweep starts a new cycle. TTL writes that sort after the recorded text do
+/// not lengthen the cycle. Each sweep moves the key one window, less the
+/// `W` TTL writes that land between the key and the recorded text, so a
+/// cycle of `n` keys takes about `n / (10,000 - W)` sweeps, and the cap ends
+/// it when `W` nears a window; a sweep whose resume window fills the batch
+/// keeps the key and still counts against the cap. An expired item in the
+/// index when a cycle starts, with no more than half a window of writes a
+/// sweep between the key and it, is reached by the end of that cycle or the
+/// next, as long as the process does not restart: a restart starts a new
+/// cycle. The head window may reach it sooner.
 pub(super) const SWEEP_WINDOWS: SweepWindows = SweepWindows {
     resume: 10_000,
     head: 1_000,
 };
 
 /// Where a table's sweep resumes: after the stored TTL text `after`, until a
-/// window reaches `last`, the index's last text when the cycle started.
+/// window reaches `last`, the index's last text when the cycle started, or
+/// for `sweeps_left` more sweeps.
 #[derive(Clone)]
 struct Cycle {
     after: String,
     last: String,
+    sweeps_left: u64,
 }
 
 /// Each table's cycle, by collection namespace. It lives in memory only:
@@ -208,9 +213,22 @@ pub(super) async fn find_expired(
     // A new cycle records the index's last text, so TTL writes that sort
     // after it cannot hold the key off the start forever.
     let cycle = RESUME_AFTER.lock().expect("resume map").get(&key).cloned();
-    let (after, last) = match cycle {
-        Some(cycle) => (Some(cycle.after), Some(cycle.last)),
-        None => (None, index_text(coll, &ttl_field, None, 0, -1).await?),
+    let (after, last, sweeps_left) = match cycle {
+        Some(cycle) => (
+            Some(cycle.after),
+            Some(cycle.last),
+            cycle.sweeps_left.saturating_sub(1),
+        ),
+        None => {
+            let last = index_text(coll, &ttl_field, None, 0, -1).await?;
+            // Counted from the index, which a restart after an unclean
+            // shutdown leaves exact, unlike the collection's stored count.
+            let keys = coll
+                .count_documents(doc! { &ttl_field: { "$exists": true } })
+                .await
+                .map_err(internal)?;
+            (None, last, 2 * keys.div_ceil(windows.resume.max(1)))
+        }
     };
 
     // The window after the resume key, its last text included, so the
@@ -228,8 +246,8 @@ pub(super) async fn find_expired(
         .await?;
     // A window read to its end moves the key to its last text; a window
     // that filled the batch keeps the key, so the rest of it is read next
-    // sweep. The cycle ends once a window reaches the recorded last text or
-    // the end of the index.
+    // sweep. The cycle ends once a window reaches the recorded last text,
+    // at the end of the index, or when its sweeps run out.
     let next = if found.items.len() < limit {
         end
     } else {
@@ -238,7 +256,14 @@ pub(super) async fn find_expired(
     {
         let mut map = RESUME_AFTER.lock().expect("resume map");
         match (next, last) {
-            (Some(after), Some(last)) if after < last => map.insert(key, Cycle { after, last }),
+            (Some(after), Some(last)) if after < last && sweeps_left > 0 => map.insert(
+                key,
+                Cycle {
+                    after,
+                    last,
+                    sweeps_left,
+                },
+            ),
             _ => map.remove(&key),
         };
     }
