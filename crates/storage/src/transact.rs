@@ -18,11 +18,18 @@ use crate::StreamCapture;
 pub struct IdempotencyKey<'a> {
     /// Account that owns the token. Scopes the dedup keyspace.
     pub account_id: &'a str,
-    /// The client-supplied `ClientRequestToken`.
+    /// The client-supplied `ClientRequestToken`, each `\` doubled and each
+    /// U+0000 written `\0`, so it holds no U+0000.
     pub token: &'a str,
     /// Collision-resistant fingerprint of the request payload.
     pub fingerprint: &'a str,
 }
+
+/// The images one `TransactWriteItems` member left behind, as `(old, new)`:
+/// the item before the member ran and the item after. A `ConditionCheck`, and
+/// a member that wrote nothing, report `(None, None)`. The engine rates the
+/// index writes of each member from these.
+pub type TransactWriteImages = Vec<(Option<Item>, Option<Item>)>;
 
 /// A single get operation within a transactional read.
 pub struct TransactGetOp<'a> {

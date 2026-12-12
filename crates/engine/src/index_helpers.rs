@@ -8,6 +8,7 @@ use extenddb_core::types::{
     DescribeTableInput, IndexInfo, IndexStatus, Item, KeySchemaElement, ProjectionType,
     TableKeyInfo, VectorIndexDescription,
 };
+use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
 
@@ -69,10 +70,10 @@ pub fn apply_index_projection(
 
 /// `Select=ALL_ATTRIBUTES` against a GSI whose projection is not `ALL`.
 ///
-/// A Query without an `ExclusiveStartKey` checks this early. With one, the
-/// start key checks come first (measured 2026-10-23: an outside start key on
-/// a KEYS_ONLY GSI with `Select=ALL_ATTRIBUTES` answers the start key
-/// sentence), so the handler calls this again after them.
+/// Query checks this after all of its key condition, Select, empty key
+/// value, `QueryFilter` key and start key checks: the service reports each
+/// of those first (measured 2026-10-23 for an outside start key, which
+/// answers the start key sentence, and 2026-11-12 for the others).
 ///
 /// # Errors
 ///
@@ -127,6 +128,61 @@ pub fn classify_vector_index_read(
     }
 }
 
+/// The answer for a GSI or LSI name that storage reported missing (`err`) on
+/// the table `key_info` describes.
+///
+/// The key info can be older than the table: read before a `DeleteTable`
+/// that then removed the index rows, or kept by the key-info cache after the
+/// control plane removed the table, since that removal does not reach the
+/// cache. A `CreateTable` of the same name gives a new table id, so key info
+/// read before it names the old id. The catalog is therefore asked for the
+/// table again. A table it no longer has, or has under another id, is
+/// answered as a read on a missing table (`ResourceNotFoundException`) and its
+/// cache entry is dropped; the table it still has keeps `err`. The extra read
+/// runs only for an index name that does not resolve.
+pub async fn unresolved_index_error(
+    ctx: &OperationContext,
+    key_info: &TableKeyInfo,
+    err: StorageError,
+) -> StorageError {
+    match ctx
+        .storage
+        .table_key_info(&ctx.account_id, &key_info.table_name)
+        .await
+    {
+        Ok(current) if current.table_id == key_info.table_id => err,
+        Ok(_) | Err(StorageError::TableNotFound(_)) => {
+            ctx.auth_cache
+                .invalidate_table_key_info(&ctx.account_id, &key_info.table_name)
+                .await;
+            StorageError::TableNotFound(key_info.table_name.clone())
+        }
+        // A failed read is a fault, not a reason to refuse the index name.
+        Err(
+            e @ (StorageError::Internal(_)
+            | StorageError::Transient(_)
+            | StorageError::Connection(_)),
+        ) => e,
+        Err(_) => err,
+    }
+}
+
+/// `result` of a Query or Scan data read, with an `IndexNotFound` (the
+/// backend resolved the index again by the table id and missed) answered by
+/// [`unresolved_index_error`].
+pub async fn index_read_result<T>(
+    ctx: &OperationContext,
+    key_info: &TableKeyInfo,
+    result: Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    match result {
+        Err(err @ StorageError::IndexNotFound(_)) => {
+            Err(unresolved_index_error(ctx, key_info, err).await)
+        }
+        other => other,
+    }
+}
+
 /// Resolve an index name that `index_info_by_table_id` reported missing
 /// against the table's vector index metadata.
 ///
@@ -160,6 +216,11 @@ pub async fn classify_unresolved_index_read(
         )
         .await
         .map_err(crate::create_table::storage_err_to_dynamo)?;
+    // A table created again under the name has another id; the caller then
+    // answers for the table the key info named.
+    if table.table_id != key_info.table_id {
+        return Ok(VectorIndexReadRefusal::NotFound);
+    }
     Ok(classify_vector_index_read(
         table
             .vector_indexes

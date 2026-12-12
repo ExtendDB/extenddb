@@ -30,10 +30,11 @@
 //! refusal answers reaches a client only when the token is cancelled while
 //! the listener still serves, which is a registration loss (the restartable
 //! worker set stopping calls `BackupRuntime::cancel_jobs`); on SIGTERM the
-//! listener's 5 s connection drain closes the connection before
-//! `drain_then_release` cancels the token (the maintainer measured a
-//! `CreateBackup` waiting in the open: its connection closed 8.2 s after it
-//! was sent), so there the refusal's effect is the row not written.
+//! listener's 5 s connection drain closes the connection, and the server
+//! waits up to 30 s for the requests still running, before
+//! `drain_then_release` cancels the token. An open that returns within that
+//! wait writes the row, whose job the job drain then stops; one still waiting
+//! at the end of it writes no row.
 //!
 //! The job: the fence once more, right before the first put (a root
 //! adopted between the request's read and the job's first write gets no

@@ -17,6 +17,111 @@ use std::sync::Arc;
 /// Keyspaces queued for async drop between tests.
 static PENDING_DROPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// The result of the migration run `run` for a test's setup, run again
+/// while it stops on a request that got no answer within its bound, up to
+/// three runs (#1600). The runner bounds each request it sends: a schema
+/// statement, which waits behind every other schema change on its node
+/// (`LOCKED_DDL_TIMEOUT`), a code body's store call, and the wait for
+/// schema agreement after a schema statement. With the tests of a binary
+/// running at once, one can take longer than its bound, and the runner then
+/// stops on it; a deployment runs it again. A run applies only what an
+/// earlier run did not commit.
+pub async fn rerun_migration<F, Fut>(
+    mut run: F,
+) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                extenddb_storage::migrations::RunReport,
+                extenddb_storage::migrations::MigrationError,
+            >,
+        >,
+{
+    use extenddb_storage::migrations::MigrationError;
+    fn no_answer(error: &MigrationError) -> bool {
+        match error {
+            MigrationError::Stopped { error, .. } => no_answer(error),
+            MigrationError::Store(text) => {
+                text.contains("no answer within") || text.contains("did not answer within")
+            }
+            _ => false,
+        }
+    }
+    let mut attempt = 1;
+    loop {
+        match run().await {
+            Err(error) if attempt < 3 && no_answer(&error) => attempt += 1,
+            other => return other,
+        }
+    }
+}
+
+/// `migrate_catalog_keyspace` of `<prefix>_catalog` for a test's setup,
+/// through [`rerun_migration`].
+pub async fn migrate_catalog(
+    session: Arc<CassandraSession>,
+    prefix: &str,
+    timeout: std::time::Duration,
+) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
+    rerun_migration(|| {
+        extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+            session.clone(),
+            prefix,
+            "test",
+            timeout,
+        )
+    })
+    .await
+}
+
+/// `migrate_account` of the account keyspace `keyspace` for a test's setup,
+/// through [`rerun_migration`].
+pub async fn migrate_account(
+    session: Arc<CassandraSession>,
+    prefix: &str,
+    keyspace: &str,
+) -> Result<extenddb_storage::migrations::RunReport, extenddb_storage::migrations::MigrationError> {
+    rerun_migration(|| {
+        extenddb_storage_cassandra::migrations::migrate_account(
+            session.clone(),
+            prefix,
+            keyspace,
+            "test",
+        )
+    })
+    .await
+}
+
+/// The answer to `statement`, sent again while Cassandra answers it with a
+/// read or a write timeout, up to five sends. For a setup statement on a
+/// loaded node. Only for statements that give the same result when they
+/// run twice.
+pub async fn retry_timeouts<T, F, Fut>(mut statement: F) -> Result<T, cdrs_tokio::error::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, cdrs_tokio::error::Error>>,
+{
+    use cdrs_tokio::frame::message_error::ErrorType;
+    let mut send = 1;
+    loop {
+        match statement().await {
+            Err(cdrs_tokio::error::Error::Server { body, .. })
+                if send < 5
+                    && matches!(
+                        body.ty,
+                        ErrorType::ReadTimeout(_) | ErrorType::WriteTimeout(_)
+                    ) =>
+            {
+                eprintln!("send {send} timed out ({}); sending it again", body.message);
+                tokio::time::sleep(std::time::Duration::from_millis(200 * send)).await;
+                send += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 pub fn queue_keyspace_drop(keyspace: String) {
     if let Ok(mut q) = PENDING_DROPS.lock() {
         q.push(keyspace);
@@ -53,6 +158,16 @@ pub fn test_contact_point() -> String {
         .unwrap_or_else(|_| "127.0.0.1:9042".to_string())
 }
 
+/// The replication factor of the catalog and account keyspaces the tests
+/// create: `EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR`, else 1.
+pub fn test_replication_factor() -> u32 {
+    std::env::var("EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR").map_or(1, |rf| {
+        rf.parse::<std::num::NonZeroU32>()
+            .expect("EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR is a positive integer")
+            .get()
+    })
+}
+
 /// Returns a standard test configuration for Cassandra.
 pub fn test_config() -> CassandraStorageConfig {
     let mut config = CassandraStorageConfig {
@@ -61,7 +176,7 @@ pub fn test_config() -> CassandraStorageConfig {
         password: Some("cassandra".to_string()),
         keyspace_prefix: "extenddb_ttl_test".to_string(),
         datacenter: "datacenter1".to_string(),
-        replication_factor: 1,
+        replication_factor: test_replication_factor(),
         max_connections: 5,
         cached_connection_string: None,
         instance_id: None,
@@ -94,10 +209,9 @@ pub async fn ensure_test_account(
     }
     ensure_keyspace_rf(engine, catalog_keyspace).await?;
     // Always run the migrations: the runner applies only what is missing.
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+    migrate_catalog(
         engine.session_arc(),
         "extenddb_ttl_test",
-        "test",
         std::time::Duration::from_secs(120),
     )
     .await
@@ -110,14 +224,9 @@ pub async fn ensure_test_account(
         ensure_keyspace_rf(engine, &account_keyspace).await?;
     }
     // Always run the migrations: the runner applies only what is missing.
-    extenddb_storage_cassandra::migrations::migrate_account(
-        engine.session_arc(),
-        "extenddb_ttl_test",
-        &account_keyspace,
-        "test",
-    )
-    .await
-    .map_err(|e| format!("Failed to run migrations: {e}"))?;
+    migrate_account(engine.session_arc(), "extenddb_ttl_test", &account_keyspace)
+        .await
+        .map_err(|e| format!("Failed to run migrations: {e}"))?;
 
     let query = format!(
         "INSERT INTO {}.accounts (account_id, account_name, created_at) VALUES (?, ?, toTimestamp(now())) IF NOT EXISTS",
@@ -290,6 +399,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -374,6 +484,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -469,6 +580,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -567,6 +679,7 @@ impl TestTable {
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         };
 
         Self {
@@ -600,16 +713,22 @@ pub async fn test_account_id(
     Ok(account_id.to_string())
 }
 
-/// Ensures a keyspace has RF=1 for single-node testing.
+/// Sets a keyspace to [`test_replication_factor`] replicas in datacenter1.
 pub async fn ensure_keyspace_rf(
     engine: &extenddb_storage_cassandra::CassandraEngine,
     keyspace: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cql = format!(
-        "ALTER KEYSPACE {} WITH replication = {{'class': 'NetworkTopologyStrategy', 'datacenter1': 1}}",
-        keyspace
+        "ALTER KEYSPACE {} WITH replication = {{'class': 'NetworkTopologyStrategy', 'datacenter1': {}}}",
+        keyspace,
+        test_replication_factor()
     );
-    engine.session_arc().query(cql).await?;
+    // On more than one node, the node that runs a statement may not have
+    // the keyspace that another node just created or altered yet.
+    let session = engine.session_arc();
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session).await?;
+    session.query(cql).await?;
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session).await?;
     Ok(())
 }
 
@@ -630,10 +749,9 @@ pub async fn setup_engine() -> CassandraEngine {
         .await
         .unwrap();
     // Always run the migrations: the runner applies only what is missing.
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+    migrate_catalog(
         engine.session_arc(),
         &config.keyspace_prefix,
-        "test",
         std::time::Duration::from_secs(120),
     )
     .await
@@ -684,10 +802,9 @@ pub async fn isolated_engine(tag: &str) -> IsolatedEngine {
     let catalog_ks = engine.catalog_keyspace();
     engine.create_keyspace(&catalog_ks).await.unwrap();
     ensure_keyspace_rf(&engine, &catalog_ks).await.unwrap();
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace(
+    migrate_catalog(
         engine.session_arc(),
         &config.keyspace_prefix,
-        "test",
         std::time::Duration::from_secs(120),
     )
     .await
@@ -807,11 +924,10 @@ pub async fn isolated_account(
     isolated.keyspaces.lock().unwrap().push(keyspace.clone());
     engine.create_keyspace(&keyspace).await.unwrap();
     ensure_keyspace_rf(engine, &keyspace).await.unwrap();
-    extenddb_storage_cassandra::migrations::migrate_account(
+    migrate_account(
         engine.session_arc(),
         &isolated.config.keyspace_prefix,
         &keyspace,
-        "test",
     )
     .await
     .unwrap();
@@ -850,6 +966,7 @@ pub async fn isolated_account(
             local_secondary_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             stream_specification: None,
+            creation_date_time: 0.0,
         },
     }
 }
@@ -1039,4 +1156,211 @@ pub fn skip_without_cassandra() -> bool {
         );
     }
     !reachable
+}
+
+/// The key of an item of a test table: `id`, and `sort` on a table with a
+/// sort key.
+pub fn key(
+    id: &str,
+    sort: Option<extenddb_core::types::AttributeValue>,
+) -> extenddb_core::types::Item {
+    let mut key = std::collections::BTreeMap::from([(
+        "id".to_string(),
+        extenddb_core::types::AttributeValue::S(id.to_string()),
+    )]);
+    if let Some(sort) = sort {
+        key.insert("sort".to_string(), sort);
+    }
+    key
+}
+
+/// Puts the item with the key `key` and one more attribute, `v = "x"`.
+pub async fn put(engine: &CassandraEngine, table: &TestTable, key: extenddb_core::types::Item) {
+    use extenddb_storage::DataEngine;
+
+    let mut item = key;
+    item.insert(
+        "v".to_string(),
+        extenddb_core::types::AttributeValue::S("x".to_string()),
+    );
+    engine
+        .put_item(
+            &table.key_info,
+            item,
+            false,
+            None,
+            &Default::default(),
+            None,
+        )
+        .await
+        .expect("put_item");
+}
+
+/// The CQL name of `table`'s data table: `<keyspace>.items_<table id>`.
+pub fn data_table(engine: &CassandraEngine, table: &TestTable) -> String {
+    format!(
+        "{}.items_{}",
+        engine.account_keyspace(&table.key_info.account_id),
+        table.key_info.table_id.replace('-', "_")
+    )
+}
+
+/// The column that holds `table`'s sort key: `sk_s`, `sk_n` or `sk_b`.
+fn sort_key_column(table: &TestTable) -> &'static str {
+    let (_, sk_type) = extenddb_storage::util::sk_info(
+        &table.key_info.key_schema,
+        &table.key_info.attribute_definitions,
+    )
+    .expect("a table with a sort key");
+    extenddb_storage::util::sk_column(sk_type)
+}
+
+/// Writes with CQL the row a TTL claim on the absent key `pk` (and `sk`, on
+/// a table with a sort key) leaves: `prepared_txn_id` and
+/// `prepared_txn_timestamp` set, and no `item_data`.
+pub async fn claim_row(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    pk: &str,
+    sk: Option<cdrs_tokio::types::value::Value>,
+) {
+    prepare_row(engine, table, pk, sk, uuid::Uuid::new_v4()).await;
+}
+
+/// Writes with CQL the marker PREPARE leaves on the row of `pk` (and `sk`, on
+/// a table with a sort key) for transaction `txn_id`, and checks that the
+/// write applied: `IF prepared_txn_id = null`.
+pub async fn prepare_row(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    pk: &str,
+    sk: Option<cdrs_tokio::types::value::Value>,
+    txn_id: uuid::Uuid,
+) {
+    let set = format!(
+        "UPDATE {} SET prepared_txn_id = ?, prepared_txn_timestamp = 1 WHERE pk = ?",
+        data_table(engine, table)
+    );
+    let (cql, values) = match sk {
+        Some(sk) => (
+            format!(
+                "{set} AND {} = ? IF prepared_txn_id = null",
+                sort_key_column(table)
+            ),
+            cdrs_tokio::query_values!(txn_id, pk, sk),
+        ),
+        None => (
+            format!("{set} IF prepared_txn_id = null"),
+            cdrs_tokio::query_values!(txn_id, pk),
+        ),
+    };
+    let applied = extenddb_storage_cassandra::cassandra_util::apply_lwt::<
+        extenddb_storage::error::StorageError,
+    >(&engine.session_arc(), &cql, values, "prepare row")
+    .await
+    .expect("prepare row");
+    assert!(applied, "the marker of {txn_id} applied to {pk}");
+}
+
+/// Writes with CQL partition `pk` as DeleteItem leaves it on a table with a
+/// sort key once its items are gone: the static delete timestamp, and a
+/// deleted row for each sort key in `deleted`. On a table without a sort key
+/// and with no `deleted`, it writes the row that recovery of a Delete wrote on
+/// a key with no row before #1684 was fixed: only the delete timestamp.
+pub async fn emptied_partition(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    pk: &str,
+    deleted: &[cdrs_tokio::types::value::Value],
+) {
+    use cdrs_tokio::types::value::Value;
+
+    let t = data_table(engine, table);
+    let mut cql = format!(
+        "BEGIN UNLOGGED BATCH UPDATE {t} SET partition_max_delete_timestamp = 1 WHERE pk = ?; "
+    );
+    let mut values = vec![Value::from(pk)];
+    for sk in deleted {
+        let col = sort_key_column(table);
+        cql.push_str(&format!("DELETE FROM {t} WHERE pk = ? AND {col} = ?; "));
+        values.extend([Value::from(pk), sk.clone()]);
+    }
+    cql.push_str("APPLY BATCH");
+    let session = engine.session_arc();
+    retry_timeouts(|| {
+        session.query_with_values(
+            cql.clone(),
+            cdrs_tokio::query::QueryValues::SimpleValues(values.clone()),
+        )
+    })
+    .await
+    .expect("emptied partition");
+}
+
+/// `column` of `system_views.<view>` for `table`'s data table: one of
+/// Cassandra's read metrics of that table, such as the `count` of
+/// `local_scan_latency` or the `max` of `tombstones_per_read`. `None` before
+/// the table's first read.
+pub async fn data_table_metric<T>(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    view: &str,
+    column: &str,
+) -> Option<T>
+where
+    cdrs_tokio::types::rows::Row: cdrs_tokio::types::IntoRustByName<T>,
+{
+    use cdrs_tokio::types::IntoRustByName;
+
+    let keyspace = engine.account_keyspace(&table.key_info.account_id);
+    let name = format!("items_{}", table.key_info.table_id.replace('-', "_"));
+    let rows = engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "SELECT {column} FROM system_views.{view} \
+                 WHERE keyspace_name = ? AND table_name = ?"
+            ),
+            cdrs_tokio::query_values!(keyspace.as_str(), name.as_str()),
+        )
+        .await
+        .expect(view)
+        .response_body()
+        .expect(view)
+        .into_rows()
+        .unwrap_or_default();
+    rows.first()
+        .and_then(|row| IntoRustByName::<T>::get_by_name(row, column).expect(column))
+}
+
+/// Pages a Scan of `table` (or of one `(segment, total segments)` of it)
+/// with `limit` to the end, and returns the items in the order read.
+pub async fn scan_all(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    limit: Option<i64>,
+    segment: Option<(i64, i64)>,
+) -> Vec<extenddb_core::types::Item> {
+    use extenddb_storage::DataEngine;
+
+    let (mut all, mut start) = (Vec::new(), None);
+    for _ in 0..3000 {
+        let (items, last_key) = engine
+            .scan(
+                &table.key_info,
+                limit,
+                start.as_ref(),
+                segment.map(|(s, _)| s),
+                segment.map(|(_, t)| t),
+                None,
+            )
+            .await
+            .expect("scan");
+        all.extend(items);
+        match last_key {
+            Some(k) => start = Some(k),
+            None => return all,
+        }
+    }
+    panic!("more than 3000 pages");
 }

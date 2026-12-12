@@ -7,34 +7,55 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
-    ShardIteratorType,
+    ShardIteratorType, StreamDescription,
 };
 use extenddb_storage::error::StorageError;
+use extenddb_storage::util::stream_label_creation_date_time;
 use serde_json::Value;
 
 use crate::OperationContext;
 use crate::serialize_output;
 use crate::streams_iterator_params as iterator_params;
 
+/// Largest `Limit` `DescribeStream` accepts. The API Reference gives the
+/// range 1 to 100 ("The upper limit is 100", minimum value 1,
+/// <https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_streams_DescribeStream.html>);
+/// the service's refusals are quoted in `streams/describe_limit_tests.rs`.
+const DESCRIBE_STREAM_LIMIT_MAX: i64 = 100;
+
 /// Handle `DescribeStream`.
 ///
 /// # Errors
 ///
 /// Returns [`DynamoDbError::ResourceNotFoundException`] if the stream does not exist.
-/// Returns [`DynamoDbError::ValidationException`] on invalid input.
+/// Returns [`DynamoDbError::ValidationException`] on invalid input, including
+/// a `Limit` below 1 or above 100.
 pub async fn handle_describe_stream(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     let input: DescribeStreamInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
+    // The service names every failed member constraint in one message before
+    // it looks the stream up, and refuses a Limit above 100 only once it has
+    // found the stream (measured in us-east-1; the answers are quoted in
+    // streams/describe_limit_tests.rs).
+    let mut clauses = Vec::new();
     if let Some(start) = &input.exclusive_start_shard_id
         && start.chars().count() < SHARD_ID_MIN_LEN
     {
-        return Err(DynamoDbError::ValidationException(constraint(
+        clauses.push(clause(
             "exclusiveStartShardId",
             "have length greater than or equal to 28",
-        )));
+        ));
+    }
+    if input.limit.is_some_and(|limit| limit < 1) {
+        clauses.push(clause("limit", "have value greater than or equal to 1"));
+    }
+    if !clauses.is_empty() {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::validation_errors_detected(&clauses),
+        ));
     }
 
     let desc = ctx
@@ -42,11 +63,28 @@ pub async fn handle_describe_stream(
         .describe_stream(&ctx.account_id, &input)
         .await
         .map_err(storage_to_dynamo)?;
+    if input
+        .limit
+        .is_some_and(|limit| limit > DESCRIBE_STREAM_LIMIT_MAX)
+    {
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: Limit cannot be greater than \
+             the maximum: {DESCRIBE_STREAM_LIMIT_MAX}"
+        )));
+    }
 
     let output = DescribeStreamOutput {
-        stream_description: desc,
+        stream_description: with_creation_request_date_time(desc),
     };
     serialize_output(&output)
+}
+
+/// The service returns `CreationRequestDateTime` on every stream, enabled or
+/// disabled. The label is the creation instant to the millisecond, so it is
+/// derived here for every backend rather than stored by each.
+fn with_creation_request_date_time(mut desc: StreamDescription) -> StreamDescription {
+    desc.creation_request_date_time = stream_label_creation_date_time(&desc.stream_label);
+    desc
 }
 
 /// Handle `ListStreams`.
@@ -125,7 +163,8 @@ pub async fn handle_get_shard_iterator(
     let at_timestamp_ms = iterator_params::validate_iterator_parameters(&input)?;
 
     // Validate the stream and shard exist before issuing an iterator.
-    ctx.storage
+    let ending = ctx
+        .storage
         .validate_shard(&ctx.account_id, &input.stream_arn, &input.shard_id)
         .await
         .map_err(|e| shard_lookup_error(shard_len, e))?;
@@ -145,7 +184,7 @@ pub async fn handle_get_shard_iterator(
         }
         ShardIteratorType::AtSequenceNumber => {
             let raw = input.sequence_number.as_deref().unwrap_or_default();
-            iterator_params::at_sequence_to_after(raw, width)?
+            resolve_at_sequence(ctx.storage.as_ref(), &input.shard_id, raw, width, ending).await?
         }
         ShardIteratorType::AfterSequenceNumber => input.sequence_number.clone().unwrap_or_default(),
         ShardIteratorType::AtTimestamp => {
@@ -242,6 +281,32 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
     ))
 }
 
+/// Position for AT_SEQUENCE_NUMBER `raw`. On a closed shard (`ending` is
+/// `Some`) the number is capped at the shard's last record. MongoDB closes a
+/// shard without a transaction, so a write that raced the close can hold a
+/// record past the stored ending, and the cap is the latest stored number. On
+/// the other backends that number is at or below the ending. The number is
+/// parsed before the storage read, so a malformed number is refused as on an
+/// open shard.
+pub(crate) async fn resolve_at_sequence(
+    storage: &dyn extenddb_storage::StreamEngine,
+    shard_id: &str,
+    raw: &str,
+    width: usize,
+    ending: Option<String>,
+) -> Result<String, DynamoDbError> {
+    iterator_params::parse_sequence_number(raw)?;
+    let last = match ending {
+        Some(_) => storage
+            .latest_sequence_number(shard_id)
+            .await
+            .map_err(storage_to_dynamo)?
+            .or(ending),
+        None => None,
+    };
+    iterator_params::at_sequence_to_after(raw, width, last.as_deref())
+}
+
 /// The AFTER position for an `AT_TIMESTAMP` request: at the first record
 /// created at or after `at_ms`, or after the newest record when none
 /// qualifies (the service's tip-plus-one resolution).
@@ -264,7 +329,7 @@ pub(crate) async fn resolve_at_timestamp(
         .await
         .map_err(storage_to_dynamo)?;
     match first {
-        Some(first) => iterator_params::at_sequence_to_after(&first, width),
+        Some(first) => iterator_params::at_sequence_to_after(&first, width, None),
         None => Ok(tip.unwrap_or_default()),
     }
 }
@@ -307,12 +372,12 @@ fn clause(member: &str, rule: &str) -> String {
     format!("Value at '{member}' failed to satisfy constraint: Member must {rule}")
 }
 
-/// The message `DynamoDB` returns for an expired shard iterator (measured live,
-/// `live-r2/iter-live.json`: an iterator 990 seconds old returns
-/// `ExpiredIteratorException` with exactly this text). Shared so the
-/// authorization layer answers a pre-upgrade iterator with the same text the
-/// engine uses when a current iterator ages out, so both match the service.
-pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = "Shard iterator has expired";
+/// The message for an expired shard iterator: an alias of
+/// [`extenddb_core::error::EXPIRED_ITERATOR_MESSAGE`], kept under this name
+/// for code that already uses it. The core constant's doc gives the
+/// measurement. The authorization layer answers a pre-upgrade iterator with
+/// this text, and the engine uses it when a current iterator ages out.
+pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = extenddb_core::error::EXPIRED_ITERATOR_MESSAGE;
 
 /// A decoded shard iterator token.
 ///
@@ -554,3 +619,6 @@ fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
 #[cfg(test)]
 #[path = "streams_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "partiql"))]
+mod describe_limit_tests;

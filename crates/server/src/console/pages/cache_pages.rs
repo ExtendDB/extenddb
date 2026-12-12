@@ -46,7 +46,7 @@ pub async fn cache_page(State(state): State<Arc<ConsoleState>>, headers: HeaderM
 <h1>Cache</h1>
 <div class="card">
 <h2>Manual invalidation</h2>
-<p style="font-size:0.85rem;color:#666">
+<p class="con-note">
 Drops cached entries on this instance. Complements the automatic write-through
 hooks; reach for this when off-instance changes have not yet expired or when a
 test needs a deterministic flush.
@@ -80,7 +80,7 @@ test needs a deterministic flush.
 </div>
 
 <div class="sel" data-scopes="group_members">
-<label for="user_names">user_names <span style="color:#999;font-size:0.85rem">(comma-separated)</span></label>
+<label for="user_names">user_names <span class="con-muted-sm">(comma-separated)</span></label>
 <input id="user_names" name="user_names" type="text" autocomplete="off" placeholder="alice, bob, charlie">
 </div>
 
@@ -100,34 +100,15 @@ test needs a deterministic flush.
 </div>
 
 <div class="sel" data-scopes="all">
-<label for="confirm">Confirmation <span style="color:#999;font-size:0.85rem">(type "{ALL_CONFIRMATION_TOKEN}")</span></label>
+<label for="confirm">Confirmation <span class="con-muted-sm">(type "{ALL_CONFIRMATION_TOKEN}")</span></label>
 <input id="confirm" name="confirm" type="text" autocomplete="off">
 </div>
 
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Invalidate</button>
 <a href="/console" class="btn">Cancel</a>
 </div>
 </form>
-<script>
-// Progressive disclosure: hide selector fields that don't apply to the
-// chosen scope. Submitted values for hidden fields are ignored by the
-// server (the shared `apply` helper validates per-scope), so this is
-// purely UX. The page works without JS — every field is visible.
-(function() {{
-  var sel = document.getElementById('scope');
-  var rows = document.querySelectorAll('.sel');
-  function apply() {{
-    var s = sel.value;
-    rows.forEach(function(row) {{
-      var scopes = row.getAttribute('data-scopes').split(' ');
-      row.style.display = scopes.indexOf(s) >= 0 ? '' : 'none';
-    }});
-  }}
-  sel.addEventListener('change', apply);
-  apply();
-}})();
-</script>
 </div>"#
     );
 
@@ -277,7 +258,7 @@ fn render_success(
 <p>Scope: <code>{scope}</code></p>
 <p>Subcaches touched:</p>
 <ul>{invalidated_html}</ul>
-<p style="margin-top:1rem"><a class="btn" href="/console/cache">Back</a></p>
+<p class="con-mt-1"><a class="btn" href="/console/cache">Back</a></p>
 </div>"#,
         scope = resp.scope.as_str(),
     );
@@ -301,7 +282,7 @@ fn render_error(session: &super::SessionData, msg: &str) -> Response {
         r#"{crumbs}
 <h1>Cache</h1>
 {alert}
-<p style="margin-top:1rem"><a class="btn" href="/console/cache">Back</a></p>"#,
+<p class="con-mt-1"><a class="btn" href="/console/cache">Back</a></p>"#,
         alert = html::alert_error(msg),
     );
     Html(html::layout_csrf(

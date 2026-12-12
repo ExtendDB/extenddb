@@ -21,7 +21,8 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::BackupSummary;
-use extenddb_core::validation::table_name_length::table_name_bounds;
+pub(crate) use extenddb_core::validation::table_name_length::table_name_bounds;
+use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::TimeBounds;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{BackupCatalog, LegacyBackupReader};
@@ -85,55 +86,6 @@ pub(crate) fn required_str<'a>(
              failed to satisfy constraint: Member must not be null"
         ))
     })
-}
-
-/// The service model's constraints on `BackupName` and `TableName` (botocore
-/// 1.33.13: length 3 to 255, pattern `[a-zA-Z0-9_.-]+`), with the service's
-/// texts: one constraint failed is `1 validation error detected: Value '<v>'
-/// at '<path>' failed to satisfy constraint: <c>`; both failed join under
-/// `2 validation errors detected:` with `; ` between (measured on DynamoDB;
-/// the order of the two clauses was not captured, so length
-/// comes first, as `CreateTable`'s table-name check reports it). The value is
-/// echoed as sent, as the service does, so a long name makes a long message.
-///
-/// Length is counted in characters, as the model's `min`/`max` are, so a
-/// name of two-byte characters is measured as the service measures it.
-/// `BackupName` takes the model's 3 to 255; a `TableName` member takes the
-/// deployment's `LimitsConfig` bounds ([`table_name_bounds`]), as
-/// `CreateTable` does, so a table the deployment could create can be backed
-/// up and listed.
-pub(crate) fn validate_name_member(
-    value: &str,
-    path: &str,
-    (min, max): (usize, usize),
-) -> Result<(), DynamoDbError> {
-    let mut failed = Vec::new();
-    let length = value.chars().count();
-    let too_short = format!("Member must have length greater than or equal to {min}");
-    let too_long = format!("Member must have length less than or equal to {max}");
-    if length < min {
-        failed.push(too_short.as_str());
-    } else if length > max {
-        failed.push(too_long.as_str());
-    }
-    if !value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
-    {
-        failed.push("Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+");
-    }
-    match failed.len() {
-        0 => Ok(()),
-        n => Err(DynamoDbError::ValidationException(format!(
-            "{n} validation error{} detected: {}",
-            if n == 1 { "" } else { "s" },
-            failed
-                .iter()
-                .map(|c| format!("Value '{value}' at '{path}' failed to satisfy constraint: {c}"))
-                .collect::<Vec<_>>()
-                .join("; ")
-        ))),
-    }
 }
 
 /// The `TableName` of `CreateBackup` and `ListBackups`, which the service
@@ -237,18 +189,28 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
                     "Start of structure or map found where not expected: Limit".to_owned(),
                 )
             })?;
-            if limit < 1 {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value '{limit}' at 'limit' failed to satisfy \
-                     constraint: Member must have value greater than or equal to 1"
-                )));
-            }
-            if limit > LIST_BACKUPS_MAX_LIMIT {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value '{limit}' at 'limit' failed to satisfy \
-                     constraint: Member must have value less than or equal to \
-                     {LIST_BACKUPS_MAX_LIMIT}"
-                )));
+            let clause = if limit < 1 {
+                Some(format!(
+                    "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
+                     have value greater than or equal to 1"
+                ))
+            } else if limit > LIST_BACKUPS_MAX_LIMIT {
+                Some(format!(
+                    "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
+                     have value less than or equal to {LIST_BACKUPS_MAX_LIMIT}"
+                ))
+            } else {
+                None
+            };
+            if let Some(clause) = clause {
+                // The service lists the `limit` clause and then the
+                // `backupType` one (measured with `BAD` beside `Limit` 0 and
+                // 101, issue #1843). No other member's clause is joined here.
+                let mut clauses = vec![clause];
+                clauses.extend(crate::enum_clauses(body, &[backup_type_field()]));
+                return Err(DynamoDbError::ValidationException(
+                    extenddb_core::error::validation_errors_detected(&clauses),
+                ));
             }
             limit
         }
@@ -404,7 +366,19 @@ impl ListBackupsCursor {
 }
 
 /// `BackupTypeFilter` members (`ListBackupsInput.BackupType`).
-const BACKUP_TYPE_FILTERS: [&str; 4] = ["USER", "SYSTEM", "AWS_BACKUP", "ALL"];
+///
+/// The order is the one DynamoDB lists in the `backupType` refusal text; the
+/// refusal joins the values in this order.
+const BACKUP_TYPE_FILTERS: [&str; 4] = ["ALL", "AWS_BACKUP", "USER", "SYSTEM"];
+
+/// The enum check of `ListBackupsInput.BackupType`.
+fn backup_type_field() -> crate::EnumField<'static> {
+    crate::EnumField {
+        json_name: "BackupType",
+        valid: &BACKUP_TYPE_FILTERS,
+        clause: crate::EnumClause::Named("backupType"),
+    }
+}
 
 /// The `ListBackups` members that narrow the listing, applied before paging
 /// so the cursor and `Limit` count only backups that pass.
@@ -433,14 +407,7 @@ impl ListBackupsFilter {
             // The service model's default.
             None | Some(Value::Null) => Some("USER".to_owned()),
             Some(Value::String(s)) => {
-                crate::validate_enum_fields(
-                    body,
-                    &[crate::EnumField {
-                        json_name: "BackupType",
-                        valid: &BACKUP_TYPE_FILTERS,
-                        clause: crate::EnumClause::Named("backupType"),
-                    }],
-                )?;
+                crate::validate_enum_fields(body, &[backup_type_field()])?;
                 (s != "ALL").then(|| s.clone())
             }
             Some(_) => {
@@ -578,10 +545,13 @@ pub(crate) fn storage_err_to_dynamo(e: StorageError) -> DynamoDbError {
     }
 }
 
-mod pitr;
+// The restore in `crate::backup` reads its `TargetTableName` with
+// `pitr::table_name_member` and `pitr::check_restore_table_name`.
+pub(crate) mod pitr;
 
+pub use pitr::check_restore_table_name;
 pub use pitr::refuse_before_authorization as refuse_point_in_time_recovery;
 pub(crate) use pitr::{
-    handle_describe_continuous_backups, handle_restore_table_to_point_in_time,
-    handle_update_continuous_backups,
+    check_table_name_length, handle_describe_continuous_backups,
+    handle_restore_table_to_point_in_time, handle_update_continuous_backups,
 };
