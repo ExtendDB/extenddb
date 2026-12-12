@@ -214,6 +214,8 @@ To add a name to the generated certificate, such as a service DNS name, pass `--
 ./target/release/extenddb serve --foreground
 ```
 
+When the supervisor fixes the command line, set `foreground = true` under `[server]` in `extenddb.toml`, or `EXTENDDB__SERVER__FOREGROUND=1` in the environment, instead of the flag. The flag turns foreground mode on whatever the file and the environment say; without the flag, the environment wins over the file. The flag has no negative form, so `EXTENDDB__SERVER__FOREGROUND=0` is the only way to turn off a `foreground = true` from the file. A `systemd` unit with `Type=forking` needs the key unset, or `EXTENDDB__SERVER__FOREGROUND=0` in its environment.
+
 For a container `HEALTHCHECK`, `extenddb healthcheck` probes `/health` and exits 0 when `/health` answers 2xx (also when it reports `degraded`) and 1 when not. It needs no shell or `curl`, and it accepts the self-signed certificate. `/health` is a liveness check: it does not query the storage backend after startup. When the backend is unreachable at startup, the server stops. `serve --foreground` exits 1 with the error. A background `serve` reports the failure only when it comes within about 3 seconds of the start; after that it has already printed that it started, and the error goes to syslog.
 
 The first line below checks health, the second reads the metrics (curl prompts for the admin password), and the third follows the background server's log on Linux:

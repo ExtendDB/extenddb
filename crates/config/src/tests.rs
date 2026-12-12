@@ -227,3 +227,70 @@ fn collect_vars_keeps_extenddb_variables_and_refuses_them_when_not_utf8() {
         assert_eq!(settings, expected, "{row}");
     }
 }
+
+/// `server.foreground` as `load` reads it: the file's `[server]` table, then
+/// `EXTENDDB__SERVER__FOREGROUND` over it.
+fn foreground_from(file: &str, var: Option<&str>) -> Result<bool, String> {
+    let vars: Vec<_> = var
+        .map(|v| ("EXTENDDB__SERVER__FOREGROUND", v))
+        .into_iter()
+        .collect();
+    config_from(file, &vars)
+        .get::<ServerConfig>("server")
+        .map(|server| server.foreground)
+        .map_err(|e| e.to_string())
+}
+
+/// Issue #138: foreground mode is off unless the file or the environment
+/// turns it on, and the environment wins over the file.
+#[test]
+fn server_foreground_is_read_from_the_file_and_the_environment() {
+    assert!(!ServerConfig::default().foreground);
+    assert_eq!(foreground_from("[server]\n", None), Ok(false), "default");
+    assert_eq!(
+        foreground_from("[server]\nforeground = true\n", None),
+        Ok(true),
+        "file"
+    );
+    assert_eq!(
+        foreground_from("[server]\nforeground = false\n", None),
+        Ok(false),
+        "file off"
+    );
+    for value in ["1", "true", "TRUE", "yes", "On"] {
+        assert_eq!(
+            foreground_from("[server]\n", Some(value)),
+            Ok(true),
+            "environment {value:?}"
+        );
+    }
+    for value in ["0", "false", "no", "OFF"] {
+        assert_eq!(
+            foreground_from("[server]\nforeground = true\n", Some(value)),
+            Ok(false),
+            "environment {value:?} over the file"
+        );
+    }
+    assert_eq!(
+        foreground_from("[server]\nforeground = false\n", Some("1")),
+        Ok(true),
+        "environment over the file"
+    );
+}
+
+/// A value that is not a boolean is refused.
+#[test]
+fn server_foreground_refuses_a_value_that_is_not_a_boolean() {
+    for (file, var) in [
+        ("[server]\n", Some("maybe")),
+        ("[server]\n", Some("")),
+        ("[server]\n", Some("2")),
+        ("[server]\nforeground = \"maybe\"\n", None),
+    ] {
+        let err = foreground_from(file, var).expect_err("not a boolean");
+        assert!(
+            err.contains("expected a boolean"),
+            "{file:?} {var:?}: {err}"
+        );
+    }
+}
