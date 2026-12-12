@@ -804,6 +804,11 @@ impl MongoEngine {
         // Drop the data collection
         self.drop_collection_if_exists(&data_collection_name(table_id))
             .await?;
+        crate::metadata_engine::forget_ttl_cycle(
+            &self
+                .data_db
+                .collection::<Document>(&data_collection_name(table_id)),
+        );
 
         // The table is already DELETING, so data-plane readers are rejected;
         // unlike individual index deletion, physical cleanup can safely occur
