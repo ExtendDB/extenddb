@@ -128,6 +128,17 @@ pub(crate) async fn handle_request(
         return error_response(&e, &request_id);
     }
 
+    // A request signed in the Authorization header that also carries the
+    // X-Amz-Algorithm query parameter is refused here, after the checks above
+    // and before the header is verified (measured 2026-12-12, see
+    // extenddb_auth::sigv4::presigned_query).
+    if let Err(e) = extenddb_auth::sigv4::presigned_query::refuse_header_with_presigned_query(
+        uri.query(),
+        &headers,
+    ) {
+        return error_response(&e, &request_id);
+    }
+
     // --- Auth segment ---
     let auth_start = std::time::Instant::now();
     let identity = match state.auth.authenticate(&headers, &body).await {

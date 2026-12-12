@@ -200,7 +200,7 @@ fn the_check_covers_a_body_nested_to_exactly_the_unauthenticated_depth() {
 }
 
 /// An authentication provider that accepts every caller.
-struct AnyCaller;
+pub(crate) struct AnyCaller;
 
 #[async_trait::async_trait]
 impl extenddb_auth::AuthProvider for AnyCaller {
