@@ -505,3 +505,42 @@ fn legacy_condition_values_get_the_number_check() {
         assert_eq!(message(got).as_deref(), row[2].as_str(), "{}", row[0]);
     }
 }
+
+/// A `QueryFilter` value nested past the limit is refused by the request-time
+/// checks, which run ahead of the IAM decision: after its own numbers, ahead
+/// of the next value and ahead of a `KeyConditions` number (measured
+/// 2026-12-10, also with a caller no policy allows).
+#[test]
+fn a_query_filter_value_nested_past_the_limit_is_refused_ahead_of_authorization() {
+    let nesting = "Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit";
+    let deep = (0..33).fold(json!({"S": "leaf"}), |v, _| json!({"M": {"n": v}}));
+    let served = (0..32).fold(json!({"S": "leaf"}), |v, _| json!({"M": {"n": v}}));
+    let query = |key: Value, values: Vec<Value>| {
+        json!({
+            "TableName": "t",
+            "KeyConditions": {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [key]}},
+            "QueryFilter": {"a": {"ComparisonOperator": "IN", "AttributeValueList": values}},
+        })
+    };
+    let bob = json!({"N": "bob"});
+    let p0 = json!({"S": "p0"});
+    for (body, want) in [
+        (query(p0.clone(), vec![deep.clone()]), Some(nesting)),
+        (query(p0.clone(), vec![served]), None),
+        (
+            query(p0.clone(), vec![deep.clone(), bob.clone()]),
+            Some(nesting),
+        ),
+        (
+            query(p0, vec![bob.clone(), deep.clone()]),
+            Some(NUMERIC_BOB),
+        ),
+        (query(bob, vec![deep]), Some(nesting)),
+    ] {
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            want,
+            "{body}"
+        );
+    }
+}
