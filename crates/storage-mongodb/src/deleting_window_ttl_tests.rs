@@ -118,6 +118,65 @@ async fn update_ttl_during_the_window_is_served() {
     f.finish().await;
 }
 
+/// A disable applies only while TTL is on for the attribute it names. A second
+/// disable, and a disable naming another attribute than the one in force, get
+/// `ConditionFailed` on an `ACTIVE` table and leave the stored state alone. A
+/// table in another status than `ACTIVE` or `DELETING` gets `TableNotActive`
+/// for an enable and for a disable.
+#[tokio::test]
+async fn a_refused_ttl_write_is_a_lost_race_only_on_an_active_table() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    f.open_window().await;
+    f.set_status("ACTIVE").await;
+
+    f.engine
+        .update_ttl(ACCOUNT, TABLE, "b", true)
+        .await
+        .expect("enable on b");
+    let stale = f.engine.update_ttl(ACCOUNT, TABLE, "a", false).await;
+    assert!(
+        matches!(stale, Err(StorageError::ConditionFailed(_))),
+        "a disable naming a: {stale:?}"
+    );
+    let desc = f
+        .engine
+        .describe_ttl(ACCOUNT, TABLE)
+        .await
+        .expect("describe");
+    assert_eq!(desc.time_to_live_status, TimeToLiveStatus::Enabled);
+    assert_eq!(desc.attribute_name.as_deref(), Some("b"));
+
+    f.engine
+        .update_ttl(ACCOUNT, TABLE, "b", false)
+        .await
+        .expect("a disable naming the attribute in force applies");
+    let second = f.engine.update_ttl(ACCOUNT, TABLE, "b", false).await;
+    assert!(
+        matches!(second, Err(StorageError::ConditionFailed(_))),
+        "a second disable: {second:?}"
+    );
+    let desc = f
+        .engine
+        .describe_ttl(ACCOUNT, TABLE)
+        .await
+        .expect("describe");
+    assert_eq!(desc.time_to_live_status, TimeToLiveStatus::Disabled);
+
+    f.set_status("UPDATING").await;
+    for enabled in [true, false] {
+        let r = f.engine.update_ttl(ACCOUNT, TABLE, "b", enabled).await;
+        assert!(
+            matches!(&r, Err(StorageError::TableNotActive(name)) if name == TABLE),
+            "enable {enabled} on an UPDATING table: {r:?}"
+        );
+    }
+
+    f.set_status("DELETING").await;
+    f.finish().await;
+}
+
 /// A TTL index build answers `TableNotActive` for a `DELETING` document before
 /// `create_index`, so a build that reaches the document after the delete call
 /// dropped the data collection creates no collection. MongoDB would otherwise

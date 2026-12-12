@@ -133,7 +133,7 @@ inside the storage transaction to prevent TOCTOU races. Stream records are
 written atomically with data writes when `stream` is `Some`.
 
 **MetadataEngine** (TTL, tags, table statistics):
-- `describe_ttl`, `update_ttl` (a disable writes only while TTL is on for the named attribute, otherwise it returns `ConditionFailed` on an `ACTIVE` or `DELETING` table and the caller reads the state again; an enable has no condition, except on Cassandra where it is a conditional write on the generation)
+- `describe_ttl`, `update_ttl` (a disable writes only while TTL is on for the named attribute, otherwise it returns `ConditionFailed` on an `ACTIVE` or `DELETING` table and the caller reads the state again; an enable has no condition, except on Cassandra where it is a conditional write that applies only while TTL is off and no disable is draining)
 - `tag_resource`, `untag_resource`, `list_tags`
 - `refresh_table_size`: updates cached table size and item count
 - `create_ttl_index`, `find_expired_items_indexed`: TTL cleanup support

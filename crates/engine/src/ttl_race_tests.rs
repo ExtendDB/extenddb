@@ -1,18 +1,20 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Two `UpdateTimeToLive` requests polled together on one task, against the
-//! SQLite backend in process. Both read the TTL state before either writes,
-//! so each passes the state check; the write must still apply only once.
-
-use std::sync::Arc;
+//! `UpdateTimeToLive` against the SQLite backend in process.
+//!
+//! The first two tests poll two requests together on one task. Both read the
+//! TTL state before either writes, so each passes the state check. A disable
+//! applies only once. An enable has no condition, so both enables succeed.
+//!
+//! The last two tests send their requests one after the other and check the
+//! answer to a request that names another attribute than the one in force.
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::limits::LimitsConfig;
 use extenddb_storage::server_components::ServerComponentsOptions;
 use serde_json::{Value, json};
 
-use crate::{AuthorizedKeyInfo, BackupRuntime, OperationContext, dispatch};
+use crate::{OperationContext, dispatch};
 
 const TABLE: &str = "ttl-race";
 const SERVER: &str = "127.0.0.1:8000";
@@ -39,19 +41,7 @@ async fn context() -> OperationContext {
         .await
         .expect("the default account is read")
         .expect("the catalog has a default account");
-    let ctx = OperationContext {
-        storage: components.engine,
-        backup: Arc::new(BackupRuntime::new(1)),
-        limits: Arc::new(LimitsConfig::default()),
-        region: Arc::from("us-east-1"),
-        account_id: Arc::from(account_id),
-        import_paths: Arc::from(Vec::new()),
-        export_paths: Arc::from(Vec::new()),
-        authorized_key_info: AuthorizedKeyInfo::new(),
-        auth_cache: extenddb_auth::AuthCacheRegistry::default(),
-        table_key_info_lookup: None,
-        item_authorizer: None,
-    };
+    let ctx = crate::test_context::context_on(components.engine, &account_id);
     call(
         &ctx,
         "CreateTable",

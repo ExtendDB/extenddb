@@ -114,8 +114,8 @@ jobs:
         env:
           EXTENDDB_TEST_CASSANDRA: required
       - name: TTL update state test
-        # update_ttl on an ACTIVE or DELETING table whose TTL state changed
-        # returns ConditionFailed, and on any other status TableNotActive
+        # update_ttl on an ACTIVE table whose TTL state changed returns
+        # ConditionFailed, and on a CREATING table TableNotActive
         # (crates/storage-cassandra/tests/ttl_update_state.rs).
         if: ${{ !cancelled() }}
         run: cargo test -p extenddb-storage-cassandra --test ttl_update_state

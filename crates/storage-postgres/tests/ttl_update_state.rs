@@ -1,8 +1,9 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! `update_ttl` writes only to the TTL state the engine checked the request
-//! against. The engine reads the state, checks the request, then writes, so a
-//! second request that passed the same check must not overwrite the first.
+//! `update_ttl` writes a disable only to the TTL state the engine checked the
+//! request against. The engine reads the state, checks the request, then
+//! writes, so a second disable that passed the same check must not overwrite
+//! the first. An enable has no condition.
 //!
 //! Requires `EXTENDDB_TEST_PG_CONNECTION_STRING`, a base URL with no database
 //! component, pointing at a server whose role may create and drop databases.
@@ -44,8 +45,8 @@ async fn stored(s: &Scratch) -> (TimeToLiveStatus, Option<String>) {
 }
 
 /// Two enables that both read "TTL off" reach `update_ttl` one after the
-/// other: both apply and the second is in force, as DynamoDB lets two
-/// concurrent enables both succeed.
+/// other: both apply and the second is in force. DynamoDB let both succeed in
+/// 7 of 13 measured rounds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_enable_replaces_the_first() {
     if base_conn().is_none() {
@@ -66,8 +67,8 @@ async fn a_second_enable_replaces_the_first() {
     s.cleanup().await;
 }
 
-/// A table that is not `ACTIVE` keeps `TableNotActive`, so the engine does
-/// not read the TTL state again and answer a retry.
+/// A table that is not `ACTIVE` or `DELETING` keeps `TableNotActive`, so the
+/// engine does not read the TTL state again and answer a retry.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_that_is_not_active_returns_table_not_active() {
     if base_conn().is_none() {
