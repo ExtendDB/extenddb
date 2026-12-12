@@ -699,7 +699,7 @@ jobs:
           # which grants nothing anywhere; it exists so SigV4 has a key to verify.
           AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
           AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-        run: python3 -m pytest tests/test_dev_mode_authorization.py tests/test_dev_mode_clock_skew.py -v
+        run: python3 -m pytest tests/test_dev_mode_authorization.py tests/test_dev_mode_clock_skew.py tests/test_dev_mode_admin_bootstrap.py -v
 
       - name: Run dev-mode clock skew tests with the check off
         env:

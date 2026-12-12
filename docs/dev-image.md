@@ -274,6 +274,16 @@ docker run -d --name extenddb -p 127.0.0.1:18080:18080 -v extenddb:/var/lib/exte
   extenddb/extenddb-dev
 ```
 
+The first start on an empty volume writes the admin that
+`EXTENDDB_ADMIN_USER` and `EXTENDDB_ADMIN_PASSWORD` name, or `admin` with a
+generated password that the log shows once. A later start on the same volume
+writes no other admin and refuses neither variable, whatever they hold. It
+logs a warning when `EXTENDDB_ADMIN_USER` names an admin the database does not
+hold (naming the admins it holds), when `EXTENDDB_ADMIN_PASSWORD` is set and not empty, and
+when a value fails the checks a first start applies. Changing either variable
+does not rename an admin or change a password: use `extenddb manage`
+(`create-admin`, `change-admin-password`, `delete-admin`) for that.
+
 **In-memory.** Everything lives in process memory and vanishes when the
 container stops, useful for test suites that want a pristine database per run:
 
