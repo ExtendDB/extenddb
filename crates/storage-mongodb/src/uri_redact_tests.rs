@@ -366,10 +366,13 @@ async fn the_write_concern_refusal_quotes_no_hidden_value() {
         Ok(()) => panic!("the guard accepted {uri}"),
         Err(e) => hide_secrets_in_error(e, uri).to_string(),
     };
-    assert!(!message.contains("Wx9VbKp3"), "{message}");
+    assert!(
+        !message.contains("Wx9VbKp3"),
+        "the refusal quoted the hidden value"
+    );
     assert!(
         message.contains("(found w=***@127.0.0.1:27099/)"),
-        "{message}"
+        "the refusal does not show the hidden w tag"
     );
 }
 
@@ -539,9 +542,9 @@ async fn the_driver_message_quotes_no_hidden_value() {
         let message = driver_message(&uri).await;
         assert!(
             !message.contains(TOKEN) && !message.contains(&TOKEN.to_lowercase()),
-            "row {row}: {message}"
+            "row {row}: the driver message holds the token"
         );
-        assert!(message.contains(names), "row {row}: {message}");
+        assert!(message.contains(names), "row {row}: the driver message does not name the options");
     }
 }
 
@@ -574,7 +577,7 @@ async fn a_hidden_value_of_four_characters_is_replaced_in_place() {
     .await;
     assert!(
         message.contains("'***' is not a valid read preference"),
-        "{message}"
+        "the value is not replaced in place"
     );
 }
 
@@ -598,7 +601,7 @@ async fn a_hidden_value_is_replaced_in_any_ascii_case() {
     let message = driver_message("mongodb://u:KIND@h/?retryWrites=yes").await;
     assert!(
         message.contains("***: An invalid argument was provided: connection string `retrywrites` option must be a boolean"),
-        "{message}"
+        "the value is not replaced in an upper-case option name"
     );
 }
 
@@ -608,7 +611,7 @@ async fn a_short_password_inside_the_driver_words_keeps_the_message() {
     let message = driver_message("mongodb://u:on@h/?retryWrites=yes").await;
     assert!(
         message.contains("connection string `retrywrites` option must be a boolean"),
-        "{message}"
+        "the driver words were not kept"
     );
 }
 
@@ -617,7 +620,10 @@ async fn a_short_password_inside_the_driver_words_keeps_the_message() {
 #[tokio::test]
 async fn a_message_with_no_hidden_value_is_unchanged() {
     let message = driver_message("mongodb://h:notaport/?replicaSet=rs0").await;
-    assert!(message.contains("notaport"), "{message}");
+    assert!(
+        message.contains("notaport"),
+        "the driver message lost the port text"
+    );
     assert_eq!(
         hide_secrets_in(
             "connect to MongoDB: server selection timeout",
