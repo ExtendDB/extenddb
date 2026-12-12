@@ -944,8 +944,14 @@ mod tests {
         }
         for start in [
             format!("arn:aws:dynamodb:::table/ {}/stream/x", " ".repeat(1000)),
-            format!("arn:aws:dynamodb:::table/a\u{0}b{}/stream/x", "c".repeat(1000)),
-            format!("arn:aws:dynamodb:::table/t{}/stream/\u{0}", "c".repeat(1000)),
+            format!(
+                "arn:aws:dynamodb:::table/a\u{0}b{}/stream/x",
+                "c".repeat(1000)
+            ),
+            format!(
+                "arn:aws:dynamodb:::table/t{}/stream/\u{0}",
+                "c".repeat(1000)
+            ),
         ] {
             assert!(start.chars().count() > 1024, "{start:?}");
             assert!(
@@ -955,7 +961,8 @@ mod tests {
         }
         // 1024 characters are still checked; a gate that counted bytes would
         // pass this value (two bytes per character) and refuse the next one.
-        let multibyte = |n: usize| format!("arn:aws:dynamodb:::table/ {}/stream/x", "\u{e9}".repeat(n));
+        let multibyte =
+            |n: usize| format!("arn:aws:dynamodb:::table/ {}/stream/x", "\u{e9}".repeat(n));
         let at_1024 = multibyte(1024 - 35);
         assert_eq!(at_1024.chars().count(), 1024);
         assert_eq!(
@@ -967,8 +974,17 @@ mod tests {
         assert!(message("ListStreams", json!({ "ExclusiveStartStreamArn": at_1025 })).is_none());
         // 36 characters but 37 bytes: left to the engine only if characters are counted.
         let short_multibyte = multibyte(1);
-        assert_eq!((short_multibyte.chars().count(), short_multibyte.len()), (36, 37));
-        assert!(message("ListStreams", json!({ "ExclusiveStartStreamArn": short_multibyte })).is_none());
+        assert_eq!(
+            (short_multibyte.chars().count(), short_multibyte.len()),
+            (36, 37)
+        );
+        assert!(
+            message(
+                "ListStreams",
+                json!({ "ExclusiveStartStreamArn": short_multibyte })
+            )
+            .is_none()
+        );
         let at_37 = "arn:aws:dynamodb:::table/ /stream/xyz".to_owned();
         assert_eq!(at_37.chars().count(), 37);
         assert_eq!(
