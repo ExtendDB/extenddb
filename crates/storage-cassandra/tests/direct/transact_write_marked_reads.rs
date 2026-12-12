@@ -16,6 +16,7 @@ use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::TableKeyInfo;
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::test_hooks::transact_prepared::{
     pause_after_first_commit, pause_before_ledger_read,
@@ -66,7 +67,7 @@ async fn test_a_read_whose_transaction_finished_before_its_ledger_read_answers_t
         commit.reached().await;
         let ledger = pause_before_ledger_read(&table.account_id);
         let n_key = key("p", "n");
-        let read = engine.get_item(&table, &n_key);
+        let read = engine.get_item(&table, &n_key, ReadOptions::default());
         let driver = async {
             ledger.reached().await;
             commit.release();
@@ -318,6 +319,7 @@ async fn test_a_read_whose_row_a_finished_transaction_removed_keeps_its_key() {
             Some(1),
             Some(&after_a),
             None,
+            ReadOptions::default(),
         );
         let driver = async {
             ledger.reached().await;
@@ -349,7 +351,16 @@ async fn test_a_read_whose_row_a_finished_transaction_removed_keeps_its_key() {
     let last = last.expect("the page ends with a LastEvaluatedKey");
     assert_eq!(sort(&last), sort(&key("p", "d")));
     let (next, _) = engine
-        .query_rows(&table, &condition, &maps, true, Some(1), Some(&last), None)
+        .query_rows(
+            &table,
+            &condition,
+            &maps,
+            true,
+            Some(1),
+            Some(&last),
+            None,
+            ReadOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(next, vec![ReadRow::Item(item("p", "z", "committed"))]);

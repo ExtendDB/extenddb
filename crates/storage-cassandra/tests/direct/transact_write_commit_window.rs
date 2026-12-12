@@ -21,7 +21,7 @@ use extenddb_core::types::{
     ReturnValuesOnConditionCheckFailure, ScalarAttributeType, TableKeyInfo,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine, TableEngine, TransactWriteOp};
+use extenddb_storage::{DataEngine, ReadOptions, TableEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::test_hooks;
 use extenddb_storage_cassandra::test_hooks::transact_prepared::{
@@ -216,7 +216,10 @@ async fn hash_reads(
             .map(|i| format!("{:?}", i.get("val")))
             .collect()
     };
-    let get = engine.get_item(table, &wanted).await.unwrap();
+    let get = engine
+        .get_item(table, &wanted, ReadOptions::default())
+        .await
+        .unwrap();
     let condition = KeyCondition {
         pk_path: vec![PathElement::Attribute("id".to_owned())],
         pk_value: Expr::Placeholder(":pk".to_owned()),
@@ -226,11 +229,20 @@ async fn hash_reads(
     };
     let maps = ExpressionMaps::new(HashMap::new(), HashMap::from([(":pk".to_owned(), s(id))]));
     let (query, _) = engine
-        .query(table, &condition, &maps, true, None, None, None)
+        .query(
+            table,
+            &condition,
+            &maps,
+            true,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .unwrap();
     let (scan, _) = engine
-        .scan(table, None, None, None, None, None)
+        .scan(table, None, None, None, None, None, ReadOptions::default())
         .await
         .unwrap();
     vec![

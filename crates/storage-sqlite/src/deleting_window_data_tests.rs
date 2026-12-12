@@ -26,7 +26,7 @@ use extenddb_core::types::{
     AttributeValue, DeleteTableInput, Item, ReturnValuesOnConditionCheckFailure, TableKeyInfo,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine, TableEngine, TransactGetOp, TransactWriteOp};
+use extenddb_storage::{DataEngine, ReadOptions, TableEngine, TransactGetOp, TransactWriteOp};
 use serde_json::json;
 
 use crate::SqliteEngine;
@@ -139,23 +139,40 @@ async fn data_plane_is_served_during_the_window() {
         .await
         .expect("PutItem during the window");
     let got = engine
-        .get_item(&key_info, &item("pre"))
+        .get_item(&key_info, &item("pre"), ReadOptions::default())
         .await
         .expect("GetItem of the pre-existing item");
     assert_eq!(got, Some(item("pre")));
     let got = engine
-        .get_item(&key_info, &item("w1"))
+        .get_item(&key_info, &item("w1"), ReadOptions::default())
         .await
         .expect("GetItem of the window write");
     assert_eq!(got, Some(item("w1")));
     let (condition, maps) = query_pk("pre");
     let (rows, _) = engine
-        .query(&key_info, &condition, &maps, true, None, None, None)
+        .query(
+            &key_info,
+            &condition,
+            &maps,
+            true,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .expect("Query during the window");
     assert_eq!(rows, vec![item("pre")]);
     let (rows, _) = engine
-        .scan(&key_info, Some(1), None, None, None, None)
+        .scan(
+            &key_info,
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .expect("Scan during the window");
     assert_eq!(rows.len(), 1);
@@ -191,7 +208,7 @@ async fn a_request_after_the_data_drop_is_table_not_found() {
         "expected TableNotFound(\"t\"), got {err:?}"
     );
     let err = engine
-        .get_item(&key_info, &item("pre"))
+        .get_item(&key_info, &item("pre"), ReadOptions::default())
         .await
         .expect_err("GetItem after the data drop");
     assert!(
@@ -200,11 +217,28 @@ async fn a_request_after_the_data_drop_is_table_not_found() {
     );
     let (condition, query_maps) = query_pk("pre");
     let query = engine
-        .query(&key_info, &condition, &query_maps, true, None, None, None)
+        .query(
+            &key_info,
+            &condition,
+            &query_maps,
+            true,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .map(|_| ());
     let scan = engine
-        .scan(&key_info, None, None, None, None, None)
+        .scan(
+            &key_info,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .map(|_| ());
     for (what, result) in [("Query", query), ("Scan", scan)] {

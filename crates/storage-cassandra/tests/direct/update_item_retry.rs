@@ -20,7 +20,7 @@ use extenddb_core::types::{
     ScalarAttributeType,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine as _, MetadataEngine as _};
+use extenddb_storage::{DataEngine as _, MetadataEngine as _, ReadOptions};
 use extenddb_storage_cassandra::test_hooks;
 
 /// The windows of the 40 sleeps of a call that loses all 41 attempts.
@@ -220,7 +220,7 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
     let held = engine
-        .get_item(key_info, &key())
+        .get_item(key_info, &key(), ReadOptions::default())
         .await
         .expect("get_item")
         .expect("the item");
@@ -321,7 +321,10 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable() {
                 }
             };
             if !update {
-                let stored = engine.get_item(key_info, &key).await.expect("get_item");
+                let stored = engine
+                    .get_item(key_info, &key, ReadOptions::default())
+                    .await
+                    .expect("get_item");
                 assert_eq!(
                     stored,
                     Some(item_at(&key, round)),
@@ -335,7 +338,10 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable() {
             );
             let mut writable = None;
             for _ in 0..20 {
-                let stored = engine.get_item(key_info, &key).await.expect("get_item");
+                let stored = engine
+                    .get_item(key_info, &key, ReadOptions::default())
+                    .await
+                    .expect("get_item");
                 match engine
                     .acquire_ttl_mutation_claim(key_info, &key, stored.as_ref())
                     .await

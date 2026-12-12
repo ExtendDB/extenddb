@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, CreateTableInput, Item, StreamViewType, TableKeyInfo};
-use extenddb_storage::{DataEngine, StreamCapture, StreamEngine};
+use extenddb_storage::{DataEngine, ReadOptions, StreamCapture, StreamEngine};
 use serde_json::json;
 
 use crate::store::SqliteEngine;
@@ -213,7 +213,11 @@ async fn a_write_during_the_cleanup_waits_for_one_batch_not_the_whole_delete() {
         "every expired record is deleted and every unexpired record remains"
     );
     let written = engine
-        .get_item(&key_info, &item("written-during-cleanup"))
+        .get_item(
+            &key_info,
+            &item("written-during-cleanup"),
+            ReadOptions::default(),
+        )
         .await
         .expect("get");
     assert!(written.is_some(), "the PutItem's item is stored");

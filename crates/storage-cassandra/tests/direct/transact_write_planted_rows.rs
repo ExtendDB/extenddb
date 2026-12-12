@@ -18,7 +18,7 @@ use extenddb_core::types::{
     KeySchemaElement, KeyType, Projection, ProjectionType, ScalarAttributeType, TableKeyInfo,
     UpdateTableInput,
 };
-use extenddb_storage::{DataEngine, ReadRow, TableEngine};
+use extenddb_storage::{DataEngine, ReadOptions, ReadRow, TableEngine};
 use extenddb_storage_cassandra::CassandraEngine;
 
 use crate::helpers::{setup_engine, test_config};
@@ -125,6 +125,7 @@ async fn test_a_storage_read_with_a_limit_reports_held_keys() {
                     Some(limit),
                     start.as_ref(),
                     None,
+                    ReadOptions::default(),
                 )
                 .await
         }
@@ -133,7 +134,15 @@ async fn test_a_storage_read_with_a_limit_reports_held_keys() {
         let (engine, table) = (&engine, &table);
         move |start: Option<Item>| async move {
             engine
-                .scan_rows(table, Some(limit), start.as_ref(), None, None, None)
+                .scan_rows(
+                    table,
+                    Some(limit),
+                    start.as_ref(),
+                    None,
+                    None,
+                    None,
+                    ReadOptions::default(),
+                )
                 .await
         }
     };
@@ -187,6 +196,7 @@ async fn test_a_storage_read_with_a_limit_reports_held_keys() {
             Some(2),
             Some(&crate::transact_write_uncommitted_reads::key("p", "a")),
             None,
+            ReadOptions::default(),
         ),
     )
     .await
@@ -336,7 +346,16 @@ async fn test_a_gsi_backfill_does_not_index_a_planted_row() {
     };
     let (condition, maps) = on("l-b");
     let (indexed, _) = engine
-        .query(&table, &condition, &maps, true, None, None, Some("late"))
+        .query(
+            &table,
+            &condition,
+            &maps,
+            true,
+            None,
+            None,
+            Some("late"),
+            ReadOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -346,7 +365,16 @@ async fn test_a_gsi_backfill_does_not_index_a_planted_row() {
     );
     let (condition, maps) = on("l-a");
     let (planted, _) = engine
-        .query(&table, &condition, &maps, true, None, None, Some("late"))
+        .query(
+            &table,
+            &condition,
+            &maps,
+            true,
+            None,
+            None,
+            Some("late"),
+            ReadOptions::default(),
+        )
         .await
         .unwrap();
     assert!(
@@ -355,7 +383,16 @@ async fn test_a_gsi_backfill_does_not_index_a_planted_row() {
     );
     let (condition, maps) = on("l-m");
     let (flagged, _) = engine
-        .query(&table, &condition, &maps, true, None, None, Some("late"))
+        .query(
+            &table,
+            &condition,
+            &maps,
+            true,
+            None,
+            None,
+            Some("late"),
+            ReadOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(

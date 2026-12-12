@@ -357,6 +357,10 @@ pub(super) async fn export_table(
         |exclusive_start_key: Option<Item>| {
             let (storage, key_info) = (&ctx.storage, &key_info);
             async move {
+                // An export reflects every write acknowledged before the
+                // export time, so its pages are read consistent; a backend
+                // that serves eventually consistent reads from a replica must
+                // not serve these from it.
                 storage
                     .scan(
                         key_info,
@@ -365,6 +369,7 @@ pub(super) async fn export_table(
                         None,
                         None,
                         None,
+                        extenddb_storage::ReadOptions::new(true),
                     )
                     .await
                     .map_err(storage_err_to_dynamo)

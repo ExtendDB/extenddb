@@ -24,7 +24,7 @@ use extenddb_core::types::{
     ProjectionType, ScalarAttributeType, TableKeyInfo, TableStatus,
 };
 use extenddb_storage::{
-    DataEngine, JobPermit, LegacyBackupReader, RestoreTableOverrides, TableEngine,
+    DataEngine, JobPermit, LegacyBackupReader, ReadOptions, RestoreTableOverrides, TableEngine,
 };
 use extenddb_storage_cassandra::CassandraEngine;
 
@@ -59,7 +59,15 @@ async fn scan_all(engine: &CassandraEngine, key_info: &TableKeyInfo) -> BTreeMap
     let mut start: Option<Item> = None;
     loop {
         let (items, next) = engine
-            .scan(key_info, None, start.as_ref(), None, None, None)
+            .scan(
+                key_info,
+                None,
+                start.as_ref(),
+                None,
+                None,
+                None,
+                ReadOptions::default(),
+            )
             .await
             .expect("scan");
         for it in items {

@@ -12,7 +12,7 @@ use extenddb_core::expression::{Expr, ExpressionMaps, KeyCondition, PathElement}
 use extenddb_core::types::{AttributeValue, Item, TableKeyInfo};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::management_store::SettingsStore;
-use extenddb_storage::{CancellationToken, DataEngine, TableEngine};
+use extenddb_storage::{CancellationToken, DataEngine, ReadOptions, TableEngine};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::migrations::wait_for_schema_agreement;
 use extenddb_storage_cassandra::workers::{
@@ -345,7 +345,16 @@ async fn query_gsi(
         extra_sk_conditions: vec![],
     };
     let (items, _) = engine
-        .query(key_info, &key, &values, true, None, None, Some("g"))
+        .query(
+            key_info,
+            &key,
+            &values,
+            true,
+            None,
+            None,
+            Some("g"),
+            ReadOptions::default(),
+        )
         .await?;
     Ok(items.len())
 }

@@ -23,6 +23,7 @@ use extenddb_core::expression::{
 };
 use extenddb_core::types::{AttributeValue, Item};
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 use extenddb_storage_cassandra::CassandraEngine;
 use futures::StreamExt;
 
@@ -101,6 +102,7 @@ async fn query_where(
             limit,
             start,
             None,
+            ReadOptions::default(),
         )
         .await
         .expect("query");

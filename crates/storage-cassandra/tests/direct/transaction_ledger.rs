@@ -8,6 +8,7 @@ use std::sync::Arc;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, Item};
 use extenddb_storage::DataEngine as _;
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::data::transaction_ledger::TransactionState;
 use uuid::Uuid;
@@ -549,7 +550,10 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             ));
         }
 
-        let item = engine.get_item(&table.key_info, &key).await.unwrap();
+        let item = engine
+            .get_item(&table.key_info, &key, ReadOptions::default())
+            .await
+            .unwrap();
         let v = item.as_ref().and_then(|item| item.get("v"));
         if v != recovered.map(|r| AttributeValue::S(r.to_owned())).as_ref() {
             failures.push(format!("{case}: v is {v:?}, not {recovered:?}"));
@@ -891,7 +895,10 @@ async fn test_committing_recovery_repairs_the_index_rows_of_a_row_it_commits() {
     );
     let mut key = Item::new();
     key.insert("id".to_string(), AttributeValue::S("own".to_string()));
-    let got = engine.get_item(&table.key_info, &key).await.unwrap();
+    let got = engine
+        .get_item(&table.key_info, &key, ReadOptions::default())
+        .await
+        .unwrap();
     assert_eq!(
         got.and_then(|i| i.get("gpk").cloned()),
         Some(AttributeValue::S("K2".to_string()))
@@ -1029,7 +1036,10 @@ async fn test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was() {
             if held == DeletedKey::Item {
                 crate::helpers::put(&engine, &table, key.clone()).await;
             }
-            let before = engine.get_item(&table.key_info, &key).await.unwrap();
+            let before = engine
+                .get_item(&table.key_info, &key, ReadOptions::default())
+                .await
+                .unwrap();
 
             // The marker PREPARE of a Delete writes. On a key with no item,
             // it is a row with the two marker columns and no item_data.
@@ -1063,7 +1073,10 @@ async fn test_preparing_recovery_leaves_the_key_of_a_delete_as_it_was() {
                 .unwrap();
             engine.recover_transaction(&keyspace, txn_id).await.unwrap();
 
-            let after = engine.get_item(&table.key_info, &key).await.unwrap();
+            let after = engine
+                .get_item(&table.key_info, &key, ReadOptions::default())
+                .await
+                .unwrap();
             assert_eq!(after, before, "{case}");
             if held == DeletedKey::OtherMarker {
                 let left =
@@ -1156,7 +1169,11 @@ async fn test_one_of_many_conditional_puts_of_a_key_succeeds() {
         }
         eprintln!("row {row:?}: {counts:?}");
         let stored = engine
-            .get_item(&table.key_info, &key_for("contended"))
+            .get_item(
+                &table.key_info,
+                &key_for("contended"),
+                ReadOptions::default(),
+            )
             .await
             .unwrap();
         let unexpected = counts.keys().any(|answer| {

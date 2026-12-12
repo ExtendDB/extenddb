@@ -127,8 +127,9 @@ impl DataEngine for DataReadMiss {
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
+        opts: ReadOptions,
     ) -> BoxFuture<'_, Result<Option<Item>, StorageError>> {
-        self.inner.get_item(key_info, key)
+        self.inner.get_item(key_info, key, opts)
     }
     fn delete_item(
         &self,
@@ -166,6 +167,7 @@ impl DataEngine for DataReadMiss {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
         index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         if self.missed() {
             return Box::pin(async { Err(StorageError::IndexNotFound(String::new())) });
@@ -178,6 +180,7 @@ impl DataEngine for DataReadMiss {
             limit,
             exclusive_start_key,
             index_name,
+            opts,
         )
     }
     fn scan(
@@ -188,6 +191,7 @@ impl DataEngine for DataReadMiss {
         segment: Option<i64>,
         total_segments: Option<i64>,
         index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         if self.missed() {
             return Box::pin(async { Err(StorageError::IndexNotFound(String::new())) });
@@ -199,6 +203,7 @@ impl DataEngine for DataReadMiss {
             segment,
             total_segments,
             index_name,
+            opts,
         )
     }
     fn scan_key_in_segment(
