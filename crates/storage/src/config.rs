@@ -125,7 +125,9 @@ impl Clone for Box<dyn StorageConfig> {
 /// `ValidationException` naming `server.region`; backups taken before the
 /// upgrade under such a region keep their stored ARN, which `DescribeBackup`,
 /// `DeleteBackup` and `RestoreTableFromBackup` refuse as "Invalid Request:
-/// BackupArn is not valid" as before. The server starts anyway (the setting
+/// BackupArn is not valid" as before, and which the same ARN with a region in
+/// `[a-z0-9-]` still reaches (the engine looks it up in `server.region`
+/// first). The server starts anyway (the setting
 /// is pre-existing and the data plane does not depend on it); the operator
 /// is told at startup.
 #[must_use]
@@ -145,7 +147,9 @@ pub fn server_region_warning(region: &str) -> Option<StartupWarning> {
              under this region before the upgrade keep an ARN that DescribeBackup, \
              DeleteBackup, and RestoreTableFromBackup refuse with ValidationException \
              \"Invalid Request: BackupArn is not valid\"; ListBackups refuses a cursor that is \
-             such an ARN (a listing of backups created under a valid region pages)."
+             such an ARN (a listing of backups created under a valid region pages). \
+             Those backups are still reached through the same ARN with a region in \
+             [a-z0-9-] (for example us-east-1), which is looked up in server.region first."
                 .to_owned(),
             "Set server.region to a value in [a-z0-9-] (for example us-east-1). Backups \
              already created keep the old region in their stored ARN; see the upgrade \

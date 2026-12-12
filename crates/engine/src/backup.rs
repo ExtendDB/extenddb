@@ -71,6 +71,8 @@ use crate::{OperationContext, serialize_output};
 /// region is not the server's is looked up as written only, never in the
 /// server's region ([`other_region`]), so a backup created under an earlier
 /// `server.region` stays reachable by the ARN `ListBackups` reports for it.
+/// Under a `server.region` outside `[a-z0-9-]`, which no request can name,
+/// every ARN is looked up as on main.
 ///
 /// Backends additionally filter on `account_id`, so a mismatch can never
 /// resolve even if this check were bypassed.

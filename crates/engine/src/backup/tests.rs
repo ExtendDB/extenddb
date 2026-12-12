@@ -4690,6 +4690,98 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
     assert!(fake.restores().is_empty());
 }
 
+/// Under a `server.region` outside `[a-z0-9-]` (such as `LOCAL`) a request
+/// cannot name the server's region, which `check_backup_arn` refuses, so a
+/// backup an earlier release created under it is stored under an ARN no
+/// request can send. There every `BackupArn` keeps main's lookup, rebuilt in
+/// `server.region` and then as written: another region's spelling
+/// describes, restores and deletes the stored backup, a restore of a
+/// missing backup with an `SSESpecificationOverride` is
+/// `BackupNotFoundException` whatever the target, and that error keeps the
+/// backend's text. The stored ARN itself is refused as not valid.
+#[tokio::test]
+async fn a_backup_under_a_server_region_outside_the_alphabet_keeps_mains_lookup() {
+    const LOCAL: &str = "LOCAL";
+    let id = "01791976431438-73d8d5bc";
+    let stored = format!("arn:aws:dynamodb:{LOCAL}:{ACCOUNT}:table/Music/backup/{id}");
+    let spelled = arn(ACCOUNT);
+    let spellings = |arn: &str| backup_arn_field(&json!({ "BackupArn": arn }), ACCOUNT, LOCAL);
+    assert_eq!(spellings(&spelled).unwrap().canonical(), stored);
+    let sse = |arn: &str| restore_body(json!({ "BackupArn": arn, "SSESpecificationOverride": {} }));
+    let restore_local = |fake: Arc<Fake>, body: Value| async move {
+        restore_table_from_backup(&fake, &runtime(), ACCOUNT, LOCAL, &limits(), &body)
+            .await
+            .map(|(_, v)| v)
+    };
+    let with_stored = || {
+        let mut src = source(Some(definition("PROVISIONED")));
+        src.backup_arn.clone_from(&stored);
+        let fake = Fake::with_source(src);
+        fake.descriptions.lock().unwrap().insert(
+            stored.clone(),
+            backup_description("AVAILABLE", "PROVISIONED"),
+        );
+        fake
+    };
+
+    // DescribeBackup by another region's spelling: the stored backup.
+    let fake = with_stored();
+    let desc = describe_backup(&*fake, ACCOUNT, LOCAL, &spellings(&spelled).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(desc.backup_details.backup_status, "AVAILABLE");
+
+    // RestoreTableFromBackup, with and without the override: restored from
+    // the stored backup.
+    for body in [sse(&spelled), restore_body(json!({ "BackupArn": spelled }))] {
+        let fake = with_stored();
+        restore_local(Arc::clone(&fake), body).await.unwrap();
+        assert_eq!(fake.restores()[0].backup_arn, stored);
+    }
+
+    // DeleteBackup: the stored backup is deleted.
+    let fake = with_stored();
+    let deleted = delete_backup(
+        &*fake,
+        &runtime(),
+        ACCOUNT,
+        LOCAL,
+        &spellings(&spelled).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted.backup_details.backup_status, "DELETED");
+    assert!(fake.descriptions.lock().unwrap().is_empty());
+
+    // A missing backup, with the override, into an ACTIVE table of the
+    // target name: BackupNotFoundException with the backend's text, as on
+    // main, not the target's answer.
+    let fake = Arc::new(Fake::default());
+    fake.tables
+        .lock()
+        .unwrap()
+        .insert("MusicRestored".to_owned(), active_table("MusicRestored"));
+    let body = sse(&format!("{spelled}\n"));
+    let err = restore_local(Arc::clone(&fake), body.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DynamoDbError::BackupNotFoundException(_)),
+        "{err:?}"
+    );
+    let backend = DynamoDbError::BackupNotFoundException("Backup not found: x".to_owned());
+    assert!(matches!(
+        other_region::not_found_as_sent(&body, LOCAL, backend),
+        DynamoDbError::BackupNotFoundException(m) if m == "Backup not found: x"
+    ));
+
+    // The stored ARN is refused, as on main.
+    assert_eq!(
+        validation_message(spellings(&stored).unwrap_err()),
+        "Invalid Request: BackupArn is not valid"
+    );
+}
+
 /// A restore target, `CREATING` as the restore of `source` leaves it.
 fn restore_target(name: &str, source: &str) -> TableDescription {
     TableDescription {

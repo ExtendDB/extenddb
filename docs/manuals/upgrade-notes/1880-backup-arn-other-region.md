@@ -19,10 +19,11 @@ the server's: rebuild the ARN with `server.region`, or use the ARN that
 `server.region` after taking backups: those backups keep the ARN `ListBackups`
 reports, which still describes, deletes and restores them; a backup that
 `backup sync` adopted from another region's manifest is reached by the ARN in
-this server's region that `ListBackups` reports, not by the manifest's. An
-in-catalog backup that an earlier release created under a `server.region`
-outside `[a-z0-9-]` (such as `LOCAL`) was reachable through another region's
-spelling, which 1.1.0 rebuilt in the server's region; its own ARN is refused
-as not valid, so no request reaches it now: keep its data by restoring it with
-1.1.0 before the upgrade. No catalog migration or configuration change is
+this server's region that `ListBackups` reports, not by the manifest's.
+Deployments whose `server.region` is outside `[a-z0-9-]` (such as `LOCAL`)
+are not affected: no request can name that region, so every `BackupArn`
+there is still looked up in `server.region` first and then as written, and a
+backup created under that region stays reachable through the same ARN with a
+region in `[a-z0-9-]` (such as `us-east-1`); its own ARN is refused as not
+valid, as before. No catalog migration or configuration change is
 required.

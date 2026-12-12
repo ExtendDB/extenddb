@@ -38,6 +38,10 @@ fn a_region_the_backup_arn_parser_refuses_is_warned_about_with_the_consequence()
         );
         assert!(!text.contains("first page"), "{region:?}: {text}");
         assert!(
+            text.contains("still reached through the same ARN with a region in"),
+            "{region:?}: {text}"
+        );
+        assert!(
             text.contains("CreateBackup answers ValidationException naming server.region"),
             "{region:?}: {text}"
         );

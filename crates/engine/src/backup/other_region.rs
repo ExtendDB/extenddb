@@ -22,6 +22,14 @@
 //! with main's answers in every state of its row; the ARN rewritten in
 //! another region names nothing.
 //!
+//! A `server.region` outside `[a-z0-9-]` (such as `LOCAL`) has no other
+//! region: a request cannot name it (`check_backup_arn` refuses that region
+//! in a `BackupArn`), so the backups an earlier release created under it are
+//! stored under an ARN no request can send. On such a server every
+//! `BackupArn` keeps main's lookup, rebuilt in `server.region` and then as
+//! written ([`BackupArnSpellings::new`]), and none of this module's other
+//! answers apply.
+//!
 //! A restore by an ARN in another region that names no stored backup, with
 //! an `SSESpecificationOverride`, answers for the target name as the service
 //! does (measured on DynamoDB on 2026-12-11, each twice): an `ACTIVE` table
@@ -32,7 +40,7 @@
 //! (none, or another backup's `CREATING` restore target) leaves
 //! `BackupNotFoundException` ([`missing_backup`]).
 
-use extenddb_core::backup_format::BackupArn;
+use extenddb_core::backup_format::{BackupArn, is_region};
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{DescribeTableInput, TableStatus};
 use extenddb_storage::error::StorageError;
@@ -46,9 +54,10 @@ use crate::backup_requests::check_backup_arn;
 impl BackupArnSpellings {
     /// The spellings a request's `BackupArn` is looked up under: the ARN
     /// this deployment issues for the backup named when the ARN's region is
-    /// the server's, and only the ARN as written (trimmed) when it is not.
+    /// the server's or the server's region is outside `[a-z0-9-]`, and only
+    /// the ARN as written (trimmed) when it is another region.
     pub(super) fn requested(parts: &BackupArnParts<'_>, region: &str) -> Self {
-        if parts.region == region {
+        if !is_other_region(parts.region, region) {
             return Self::new(parts, region);
         }
         Self {
@@ -60,12 +69,19 @@ impl BackupArnSpellings {
     }
 }
 
+/// Whether `arn_region`, the region of a `BackupArn` a request sent, is
+/// another region than `server_region`. A `server_region` outside
+/// `[a-z0-9-]` has none, as the module documentation says.
+fn is_other_region(arn_region: &str, server_region: &str) -> bool {
+    is_region(server_region) && arn_region != server_region
+}
+
 /// The request's `BackupArn` as sent (untrimmed) when it is a backup ARN
-/// whose region is not `region`.
+/// in another region than `region` ([`is_other_region`]).
 pub(super) fn in_other_region<'a>(body: &'a Value, region: &str) -> Option<&'a str> {
     let sent = body.get("BackupArn")?.as_str()?;
     let parts = check_backup_arn(sent).ok()?;
-    (parts.region != region).then_some(sent)
+    is_other_region(parts.region, region).then_some(sent)
 }
 
 /// A `BackupNotFoundException` for a `BackupArn` in another region names the

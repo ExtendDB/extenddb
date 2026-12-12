@@ -89,9 +89,11 @@
 # `ValidationException` naming `server.region`, since no backup ARN can be
 # formed; a backup taken earlier under such a region keeps an ARN that
 # `DescribeBackup`, `DeleteBackup` and `RestoreTableFromBackup` refuse as not
-# valid. A backup ARN of the caller's account in another region is looked up
-# as written only, never in the server's region, so a backup created under
-# an earlier region keeps the ARN `ListBackups` reports for it. See the
+# valid, and which the same ARN with a region in [a-z0-9-] still reaches. A
+# backup ARN of the caller's account in another region is looked up as
+# written only, never in the server's region (unless the server's region is
+# outside [a-z0-9-]), so a backup created under an earlier region keeps the
+# ARN `ListBackups` reports for it. See the
 # [upgrade manual](./manuals/07-upgrade-manual.md) before changing it on a
 # deployment that has backups.
 # region = "us-east-1"
