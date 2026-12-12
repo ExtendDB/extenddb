@@ -6,6 +6,9 @@
 use extenddb_storage::error::StorageError;
 use extenddb_storage::operations::{ConnectionParts, OperationsEngine};
 
+#[path = "uri_redact.rs"]
+pub(crate) mod uri_redact;
+
 /// `MongoDB` operations engine for extenddb CLI commands.
 pub struct MongoOperationsEngine;
 
@@ -58,25 +61,7 @@ impl OperationsEngine for MongoOperationsEngine {
     }
 
     fn redact_connection_string(&self, s: &str) -> String {
-        // Redact password from mongodb[+srv]://user:password@host[:port]/...
-        let Some(scheme_end) = s.find("://") else {
-            return s.to_owned();
-        };
-        let after_scheme = scheme_end + 3;
-        // Only consider `@` before the first `?`.
-        let query_start = s[after_scheme..]
-            .find('?')
-            .map_or(s.len(), |q| after_scheme + q);
-        let Some(at) = s[after_scheme..query_start].rfind('@') else {
-            return s.to_owned();
-        };
-        let at_idx = after_scheme + at;
-        let userinfo = &s[after_scheme..at_idx];
-        let Some(colon) = userinfo.find(':') else {
-            return s.to_owned();
-        };
-        let user = &userinfo[..colon];
-        format!("{}{user}:***{}", &s[..after_scheme], &s[at_idx..])
+        uri_redact::redact(s)
     }
 
     fn validate_identifier(&self, name: &str, label: &str) -> Result<(), StorageError> {

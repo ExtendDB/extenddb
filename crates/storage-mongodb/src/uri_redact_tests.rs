@@ -1,0 +1,326 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{MESSAGE_NOT_SHOWN, hide_secrets_in, redact};
+
+const TOKEN: &str = "TokZq7Wx9Vb";
+
+#[test]
+fn each_secret_option_value_is_hidden() {
+    let keys = [
+        "authMechanismProperties",
+        "tlsCertificateKeyFilePassword",
+        "proxyUsername",
+        "proxyPassword",
+    ];
+    let rows = keys
+        .into_iter()
+        .flat_map(|key| [key.to_owned(), key.to_uppercase()]);
+    for (row, key) in rows.enumerate() {
+        let value = if key.eq_ignore_ascii_case("authMechanismProperties") {
+            format!("AWS_SESSION_TOKEN:{TOKEN}")
+        } else {
+            TOKEN.to_owned()
+        };
+        let uri = format!("mongodb://127.0.0.1:27017/?replicaSet=rs0&{key}={value}");
+        let shown = redact(&uri);
+        assert_eq!(
+            shown,
+            format!("mongodb://127.0.0.1:27017/?replicaSet=rs0&{key}=***"),
+            "row {row}"
+        );
+        assert!(!shown.contains(TOKEN), "row {row}");
+    }
+}
+
+#[test]
+fn an_entry_in_the_wrong_form_is_hidden() {
+    let shown = redact(&format!(
+        "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN={TOKEN}&tls=true"
+    ));
+    assert_eq!(shown, "mongodb://h/?authMechanismProperties=***");
+}
+
+/// An unencoded `&` in a hidden value would start a pair of its own, so
+/// everything after the first hidden value is hidden, shown options too.
+#[test]
+fn a_hidden_value_hides_the_rest_of_the_string() {
+    for (row, rest) in [
+        format!("AWS_SESSION_TOKEN:Tok&{TOKEN}"),
+        format!("AWS_SESSION_TOKEN:Tok&{TOKEN}=x"),
+        format!("AWS_SESSION_TOKEN:Tok&replicaSet={TOKEN}"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let shown = redact(&format!(
+            "mongodb://h/?directConnection=true&authMechanismProperties={rest}"
+        ));
+        assert_eq!(
+            shown, "mongodb://h/?directConnection=true&authMechanismProperties=***",
+            "row {row}"
+        );
+    }
+}
+
+/// An unknown key may be a secret itself: a base64 token pasted without
+/// its key reads as a key when its padding holds `=`.
+#[test]
+fn an_unknown_option_or_a_pair_with_no_equals_sign_is_hidden_whole() {
+    assert_eq!(
+        redact(&format!(
+            "mongodb://h/?tls=true&authMechanismProperty={TOKEN}&w=majority"
+        )),
+        "mongodb://h/?tls=true&***"
+    );
+    assert_eq!(
+        redact(&format!("mongodb://h/?directConnection=true&{TOKEN}pad==")),
+        "mongodb://h/?directConnection=true&***"
+    );
+    assert_eq!(
+        redact(&format!("mongodb://h/?{TOKEN}=1")),
+        "mongodb://h/?***"
+    );
+    assert_eq!(
+        redact(&format!("mongodb://h/?tls=true&{TOKEN}&w=majority")),
+        "mongodb://h/?tls=true&***"
+    );
+    assert_eq!(redact(&format!("mongodb://h/?{TOKEN}")), "mongodb://h/?***");
+}
+
+#[test]
+fn shown_options_are_kept_as_written() {
+    for uri in [
+        "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true",
+        "mongodb://h/db?ReadPreference=primary&W=majority&wtimeoutMS=2500&appName=x:y@z",
+        "mongodb://h/?tls=true&tlsCAFile=/etc/ca.pem&authSource=admin&authMechanism=SCRAM-SHA-256",
+        "mongodb://h/?",
+        "mongodb://h",
+    ] {
+        assert_eq!(redact(uri), uri);
+    }
+}
+
+#[test]
+fn several_hosts_keep_every_host() {
+    assert_eq!(
+        redact(&format!(
+            "mongodb://alice:{TOKEN}@h1:27017,h2:27018,h3/db?replicaSet=rs0&\
+             authMechanismProperties=AWS_SESSION_TOKEN:{TOKEN}"
+        )),
+        "mongodb://alice:***@h1:27017,h2:27018,h3/db?replicaSet=rs0&authMechanismProperties=***"
+    );
+    assert_eq!(
+        redact(&format!(
+            "mongodb+srv://cluster.example.com/?authMechanismProperties=AWS_SESSION_TOKEN:{TOKEN}"
+        )),
+        "mongodb+srv://cluster.example.com/?authMechanismProperties=***"
+    );
+}
+
+/// The user information is read as before: the password is hidden whole,
+/// a user with no password and an `@` or `:` in the options are kept.
+#[test]
+fn the_user_information_is_read_as_before() {
+    for (uri, shown) in [
+        (
+            "mongodb://alice:p@ss:w/rd@host:27017/db?replicaSet=rs0",
+            "mongodb://alice:***@host:27017/db?replicaSet=rs0",
+        ),
+        (
+            "mongodb://alice:secret@host/?appName=x:y@z",
+            "mongodb://alice:***@host/?appName=x:y@z",
+        ),
+        ("mongodb://alice@host:27017/", "mongodb://alice@host:27017/"),
+        (
+            "mongodb://127.0.0.1/?appName=x:y@z",
+            "mongodb://127.0.0.1/?appName=x:y@z",
+        ),
+        ("mongodb://:secret@host/", "mongodb://:***@host/"),
+        ("not a uri", "not a uri"),
+    ] {
+        assert_eq!(redact(uri), shown, "{uri}");
+    }
+}
+
+/// The driver's own messages for the strings above, as `verify` and the
+/// other commands print them.
+async fn driver_message(uri: &str) -> String {
+    match crate::client_options_with_pool_size(uri, None).await {
+        Ok(_) => panic!("the driver read {uri}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn the_driver_message_quotes_no_hidden_value() {
+    for (row, (uri, names)) in [
+        (
+            format!("mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN={TOKEN}"),
+            "authMechanismProperties must be a colon-separated key-value pair, got ***",
+        ),
+        (
+            format!(
+                "mongodb://h/?authMechanismProperties=SERVICE_NAME:svc1,AWS_SESSION_TOKEN%3D{TOKEN}&tls=true"
+            ),
+            "got ***",
+        ),
+        (
+            format!("mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&{TOKEN}"),
+            "not a 'key=value' pair: ***",
+        ),
+        (
+            format!("mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&{TOKEN}=x"),
+            "*** is an invalid option",
+        ),
+        (
+            format!("mongodb://h/?tls=true&{TOKEN}"),
+            "not a 'key=value' pair: ***",
+        ),
+        (
+            format!("mongodb://h/?directConnection=true&{TOKEN}pad=="),
+            "*** is an invalid option",
+        ),
+        (
+            format!(
+                "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&readPreference={TOKEN}"
+            ),
+            "'***' is not a valid read preference",
+        ),
+        (
+            format!(
+                "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&\
+                 serverMonitoringMode={TOKEN}%22{TOKEN}"
+            ),
+            "\"***\" is not a valid server monitoring mode",
+        ),
+        // The password a prefix of a longer hidden value: the longer one is
+        // replaced first, so no part of it is left.
+        (
+            format!("mongodb://u:TokZ@h/?authMechanismProperties=AWS_SESSION_TOKEN={TOKEN}"),
+            "key-value pair, got ***,",
+        ),
+        (
+            format!(
+                "mongodb://h/?authMechanism=SCRAM-SHA-256&\
+                 authMechanismProperties=CANONICALIZE_HOST_NAME:{TOKEN}"
+            ),
+            "Invalid CANONICALIZE_HOST_NAME value: ***.",
+        ),
+        (
+            format!(
+                "mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:{TOKEN}"
+            ),
+            "unsupported environment for MONGODB-OIDC authentication: ***",
+        ),
+        (
+            format!("mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties={TOKEN}:x"),
+            "'***' is not a valid property for MONGODB-OIDC authentication",
+        ),
+        // The whole value is replaced before its entries.
+        (
+            format!(
+                "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&\
+                 readPreferenceTags=dc:ny,{TOKEN}"
+            ),
+            "'***' is not a valid read preference tag",
+        ),
+        // The driver prints the number it parsed, without leading zeros.
+        (
+            "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&\
+             readPreference=secondary&maxStalenessSeconds=-000987654321"
+                .to_owned(),
+            "-1 or positive, instead got ***,",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let message = driver_message(&uri).await;
+        assert!(
+            !message.contains(TOKEN) && !message.contains(&TOKEN.to_lowercase()),
+            "row {row}: {message}"
+        );
+        assert!(message.contains(names), "row {row}: {message}");
+    }
+}
+
+/// A short hidden value the driver quotes, in any case, removes the
+/// message, which is then shown in no part.
+#[tokio::test]
+async fn a_message_that_quotes_a_short_hidden_value_is_not_shown() {
+    for uri in [
+        "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&ab",
+        "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:xy&readPreference=AB",
+        "mongodb://h/?authMechanism=SCRAM-SHA-256&authMechanismProperties=CANONICALIZE_HOST_NAME:ab",
+        "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:xy&readPreference=Q7w",
+        "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:xy&readPreference=secondary&\
+         maxStalenessSeconds=-0042",
+    ] {
+        assert_eq!(
+            driver_message(uri).await,
+            format!("Connection error: {MESSAGE_NOT_SHOWN}"),
+            "{uri}"
+        );
+    }
+}
+
+/// A hidden value of 4 characters is replaced in place.
+#[tokio::test]
+async fn a_hidden_value_of_four_characters_is_replaced_in_place() {
+    let message = driver_message(
+        "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:xy&readPreference=Q7wx",
+    )
+    .await;
+    assert!(
+        message.contains("'***' is not a valid read preference"),
+        "{message}"
+    );
+}
+
+/// A key the driver lowercases to a secret key with Unicode case folding
+/// (a Kelvin sign for `K`) is read as that key.
+#[test]
+fn a_key_is_lowercased_as_the_driver_lowercases_it() {
+    assert_eq!(
+        redact(&format!(
+            "mongodb://h/?tls=true&tlsCertificate\u{212A}eyFilePassword={TOKEN}"
+        )),
+        "mongodb://h/?tls=true&tlsCertificate\u{212A}eyFilePassword=***"
+    );
+}
+
+/// A short password inside the driver's own words keeps the message.
+#[tokio::test]
+async fn a_short_password_inside_the_driver_words_keeps_the_message() {
+    let message = driver_message("mongodb://u:on@h/?retryWrites=yes").await;
+    assert!(
+        message.contains("connection string `retrywrites` option must be a boolean"),
+        "{message}"
+    );
+}
+
+/// A message about a string with nothing hidden is shown as the driver
+/// wrote it.
+#[tokio::test]
+async fn a_message_with_no_hidden_value_is_unchanged() {
+    let message = driver_message("mongodb://h:notaport/?replicaSet=rs0").await;
+    assert!(message.contains("notaport"), "{message}");
+    assert_eq!(
+        hide_secrets_in(
+            "connect to MongoDB: server selection timeout",
+            "mongodb://alice@h/?replicaSet=rs0"
+        ),
+        "connect to MongoDB: server selection timeout"
+    );
+}
+
+/// The password is hidden in a message as in the shown string.
+#[test]
+fn the_password_is_hidden_in_a_message() {
+    let uri = format!("mongodb://alice:{TOKEN}%21@h/?replicaSet=rs0");
+    assert_eq!(
+        hide_secrets_in(&format!("failed for {TOKEN}! and {TOKEN}%21"), &uri),
+        "failed for *** and ***"
+    );
+}
