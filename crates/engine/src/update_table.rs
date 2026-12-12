@@ -21,7 +21,8 @@ use crate::serialize_output;
 /// Returns `ValidationException` if no fields are specified, or if switching to
 /// `PROVISIONED` without providing throughput values.
 /// Returns `ResourceNotFoundException` if the table does not exist.
-/// Returns `ResourceInUseException` if the table is not ACTIVE.
+/// Returns `ResourceInUseException` if the table is not ACTIVE, or if the
+/// request changes its capacity while it is `UPDATING`.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_table(
     body: Value,
@@ -106,32 +107,12 @@ pub async fn handle_update_table(
         ));
     }
 
-    // Validate: enabling streams requires a view type.
-    if let Some(spec) = &input.stream_specification
-        && spec.stream_enabled
-        && spec.stream_view_type.is_none()
-    {
-        return Err(DynamoDbError::ValidationException(
-            "StreamViewType must be specified when StreamEnabled is true".to_owned(),
-        ));
-    }
-    // A disable carries no view type (measured 2026-10-24 on a never-streamed
-    // table and on an enabled one alike; checked before the no-stream rule).
-    if let Some(spec) = &input.stream_specification
-        && !spec.stream_enabled
-        && spec.stream_view_type.is_some()
-    {
-        return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: If stream is being disabled, then UpdateViewType must not be specified".to_owned(),
-        ));
-    }
-
     // Switching to PROVISIONED requires explicit throughput values.
     if matches!(input.billing_mode, Some(BillingMode::Provisioned))
         && input.provisioned_throughput.is_none()
     {
         return Err(DynamoDbError::ValidationException(
-            "One or more parameter values were invalid: ProvisionedThroughput must be specified when changing BillingMode to PROVISIONED".to_owned(),
+            "One or more parameter values were invalid: ProvisionedThroughput must be specified when BillingMode is PROVISIONED".to_owned(),
         ));
     }
 
@@ -144,30 +125,57 @@ pub async fn handle_update_table(
         ));
     }
 
-    // Validate throughput values (must be > 0).
+    // Validate throughput values (must be >= 1).
     if let Some(ref tp) = input.provisioned_throughput
-        && (tp.read_capacity_units < 1 || tp.write_capacity_units < 1)
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            tp.read_capacity_units,
+            tp.write_capacity_units,
+            "provisionedThroughput",
+        )
     {
-        return Err(DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must each be at least 1".to_owned(),
-            ));
+        return Err(e);
     }
     if let Some(tp) = &input.provisioned_throughput {
         extenddb_core::validation::provisioned_limits::check_table_capacity_bounds(tp)?;
+    }
+
+    // The index rules answer before the stream rules and the table
+    // WarmThroughput rule below, and after the billing mode and throughput
+    // rules above (measured 2026-12-09: a 9-element index Create, an undefined
+    // index key, two actions in one element and a repeated index name each
+    // answered first beside StreamEnabled without a view type; a 9-element
+    // Create answered first beside a stream disable with a view type and
+    // beside WarmThroughput with BillingMode; PROVISIONED without throughput,
+    // PAY_PER_REQUEST with throughput and a table throughput of 0 each
+    // answered before the stream rule and the index length).
+    crate::gsi_updates::validate_gsi_updates(&input)?;
+
+    validate_stream_specification(&input)?;
+    // A disable carries no view type (measured 2026-10-24 on a never-streamed
+    // table and on an enabled one alike; checked before the no-stream rule).
+    if let Some(spec) = &input.stream_specification
+        && !spec.stream_enabled
+        && spec.stream_view_type.is_some()
+    {
+        return Err(DynamoDbError::ValidationException(
+            "One or more parameter values were invalid: If stream is being disabled, then UpdateViewType must not be specified".to_owned(),
+        ));
     }
 
     // A table-level WarmThroughput stands alone in its request, with the
     // measured per-companion sentences (measured 2026-10-23). Checked before
     // the value rules, as the service does: it fired on requests whose values
     // were otherwise valid. GlobalSecondaryIndexUpdates is accepted beside it.
+    // The index rules and the view type check above come first: the service
+    // answers their sentences beside WarmThroughput, with or without
+    // DeletionProtectionEnabled or BillingMode (measured 2026-11-25).
     extenddb_core::validation::validate_warm_throughput_is_only_operation(&input)?;
-
-    crate::gsi_updates::validate_gsi_updates(&input)?;
 
     // A stream change is refused beside some other changes, and nothing
     // applies (measured 2026-10-24 and 2026-11-11). TableClass gets its
     // only-operation sentence before the table is read, as the service answers
-    // for a missing table. Billing or throughput (the IOPS sentence), an index
+    // for a missing table, and after the view type check above (measured
+    // 2026-12-07). Billing or throughput (the IOPS sentence), an index
     // Create or Delete (the index sentence), and an index WarmThroughput or
     // DeletionProtection (their only-operation sentences) are refused by
     // `stream_change_companion`, after the index checks above and the stream
@@ -305,6 +313,26 @@ pub async fn handle_update_table(
     serialize_output(&output)
 }
 
+/// Enabling a stream requires a view type. The sentence is the service's
+/// ([`extenddb_storage::stream_lineage::STREAM_VIEW_TYPE_REQUIRED`]). The
+/// service reports a defective index Create and a missing
+/// ProvisionedThroughput before this, and this before the warm throughput
+/// rule and the table lookup (measured 2026-10-25 and 2026-11-25), so the call
+/// sits after the billing and index rules and before the warm rule and the
+/// backend call, where it also precedes the already-enabled refusal. The
+/// `CreateTable` form has its own sentence.
+fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoDbError> {
+    if let Some(spec) = &input.stream_specification
+        && spec.stream_enabled
+        && spec.stream_view_type.is_none()
+    {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_storage::stream_lineage::STREAM_VIEW_TYPE_REQUIRED.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The sentence the service refuses a stream change with when the same
 /// `UpdateTable` also changes the table's billing or throughput, creates or
 /// deletes an index, sets an index's `WarmThroughput`, or changes deletion
@@ -344,22 +372,58 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
     None
 }
 
-/// The two refusals of the backend that the service also answers ahead of
-/// the provisioned-capacity maxima: a table that is not `ACTIVE` (measured
-/// 2026-11-27 on CREATING, DELETING and UPDATING tables), and an index
-/// `Create` naming an index the table holds. The backend makes both checks
-/// again when it applies the change.
+/// The refusals that the service answers ahead of the provisioned-capacity
+/// maxima, with the backend's texts. One is `ResourceInUseException` on a
+/// table that is not `ACTIVE` (measured 2026-11-27 on CREATING, DELETING and
+/// UPDATING tables). The other is an index `Create` naming an index the table
+/// holds. The backend makes its own checks again when it applies the change.
+///
+/// - A CREATING table gets `TableNotActive` and a DELETING table gets
+///   `TableBeingDeleted`, the backend's answers to those stored statuses.
+/// - An UPDATING table is inside the window of an earlier change, and storage
+///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
+///   or `BillingMode` beside it gets the text that the service gave it while
+///   the table's throughput was updating (#1091, measured 2026-11-17, and
+///   2026-12-07 at 1/1 and at 80001 units). Every other request that sets a
+///   provisioned throughput gets `capacity_change_in_window`, the backend's
+///   answer to a capacity change in the window, whose text the service gave
+///   there (measured 2026-11-13 to 2026-11-17), where the backend refuses
+///   only a change of the billing mode or the units. The service's text over
+///   a maximum is not measured, and neither is its text for an index `Create`
+///   beside a table capacity member or after a change other than a throughput
+///   change.
 fn refuse_ahead_of_the_maxima(
     input: &UpdateTableInput,
     existing: &extenddb_core::types::TableDescription,
 ) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::TableStatus;
     use extenddb_storage::error::StorageError;
     let table = &input.table_name;
-    if existing.table_status != extenddb_core::types::TableStatus::Active {
-        return Err(update_table_err_to_dynamo(
-            StorageError::TableNotActive(table.clone()),
-            table,
-        ));
+    let creates = || {
+        input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .filter_map(|u| u.create.as_ref())
+    };
+    let refusal = match existing.table_status {
+        TableStatus::Active => None,
+        TableStatus::Updating
+            if input.provisioned_throughput.is_none()
+                && input.billing_mode.is_none()
+                && creates().next().is_some() =>
+        {
+            Some(StorageError::IndexesInUse(format!(
+                "Attempt to change a resource which is still in use: Can't create or delete \
+                 indexes while table IOPS are being updated. Table: {table}"
+            )))
+        }
+        TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
+        TableStatus::Creating => Some(StorageError::TableNotActive(table.clone())),
+        TableStatus::Deleting => Some(StorageError::TableBeingDeleted(table.clone())),
+    };
+    if let Some(refusal) = refusal {
+        return Err(update_table_err_to_dynamo(refusal, table));
     }
     let held = |name: &str| {
         let gsis = existing.global_secondary_indexes.iter().flatten();
@@ -368,12 +432,7 @@ fn refuse_ahead_of_the_maxima(
             .chain(lsis.map(|l| &l.index_name))
             .any(|n| n == name)
     };
-    let taken = input
-        .global_secondary_index_updates
-        .iter()
-        .flatten()
-        .filter_map(|u| u.create.as_ref())
-        .find(|c| held(&c.index_name));
+    let taken = creates().find(|c| held(&c.index_name));
     match taken {
         Some(create) => Err(update_table_err_to_dynamo(
             StorageError::IndexAlreadyExists(create.index_name.clone()),
@@ -437,6 +496,9 @@ fn update_table_err_to_dynamo(
         StorageError::TableNotActive(name) => {
             DynamoDbError::ResourceInUseException(format!("Table {name} is not in ACTIVE state"))
         }
+        // The service words a DELETING table differently from the other
+        // non-ACTIVE statuses (measured 2026-10-24).
+        StorageError::TableBeingDeleted(name) => crate::create_table::table_being_deleted(&name),
         StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: Index already exists: {name}"
         )),
@@ -465,3 +527,7 @@ fn update_table_err_to_dynamo(
 #[cfg(test)]
 #[path = "update_table_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "update_table_status_tests.rs"]
+mod status_tests;

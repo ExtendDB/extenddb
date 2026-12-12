@@ -6,6 +6,33 @@
 use super::*;
 use extenddb_storage::error::StorageError;
 
+/// Enabling a stream without a view type is refused with the service's
+/// sentence; a view type, or a disable, passes this check.
+#[test]
+fn enabling_a_stream_without_a_view_type_is_refused() {
+    let input = |spec: Value| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "StreamSpecification": spec,
+        }))
+        .unwrap()
+    };
+    match validate_stream_specification(&input(serde_json::json!({ "StreamEnabled": true })))
+        .unwrap_err()
+    {
+        DynamoDbError::ValidationException(m) => assert_eq!(
+            m,
+            "One or more parameter values were invalid: If stream is being enabled then UpdateViewType is required"
+        ),
+        other => panic!("{other:?}"),
+    }
+    validate_stream_specification(&input(serde_json::json!({
+        "StreamEnabled": true, "StreamViewType": "NEW_IMAGE"
+    })))
+    .unwrap();
+    validate_stream_specification(&input(serde_json::json!({ "StreamEnabled": false }))).unwrap();
+}
+
 /// Measured 2026-10-24: a stream change beside a billing or throughput
 /// change, beside an index create, or beside a deletion protection change is
 /// refused with its own sentence; alone it is not. Measured 2026-11-11:
@@ -209,6 +236,27 @@ fn an_internal_failure_is_still_an_internal_server_error() {
     assert!(matches!(err, DynamoDbError::InternalServerError(_)));
 }
 
+/// UpdateTable on a DELETING table: the measured sentence (2026-10-24),
+/// byte for byte, and the other non-ACTIVE statuses keep theirs.
+#[test]
+fn a_deleting_table_has_its_own_sentence() {
+    let err = update_table_err_to_dynamo(StorageError::TableBeingDeleted("t".to_owned()), "t");
+    match err {
+        DynamoDbError::ResourceInUseException(msg) => assert_eq!(
+            msg,
+            "Attempt to change a resource which is still in use: Table is being deleted: t"
+        ),
+        other => panic!("expected ResourceInUseException, got {other:?}"),
+    }
+    let err = update_table_err_to_dynamo(StorageError::TableNotActive("t".to_owned()), "t");
+    match err {
+        DynamoDbError::ResourceInUseException(msg) => {
+            assert_eq!(msg, "Table t is not in ACTIVE state");
+        }
+        other => panic!("expected ResourceInUseException, got {other:?}"),
+    }
+}
+
 /// Measured 2026-10-24: a `StreamSpecification` object without `StreamEnabled`
 /// gets the null-member sentence. A member that is not an object (a string, a
 /// number, an array) is not that case: it is left to deserialisation, which
@@ -249,11 +297,20 @@ fn a_stream_specification_that_is_not_an_object_is_a_serialization_error() {
 
 /// A table that is not ACTIVE, and an index `Create` naming an index the
 /// table holds, get the backend's answers ahead of the provisioned-capacity
-/// maxima. The table states were measured on 2026-11-27.
+/// maxima. On 2026-11-27 the service answered `ResourceInUseException` on
+/// CREATING, DELETING and UPDATING tables. An UPDATING table is inside the
+/// window of an earlier change. There the backend refuses a capacity change
+/// with the sentence that the service gave (measured 2026-11-13 to
+/// 2026-11-17), and an index `Create` gets the service's index sentence
+/// (measured 2026-11-17 and 2026-12-07 while the table's throughput was
+/// updating). Beside a table `ProvisionedThroughput` or `BillingMode`, an
+/// index `Create` keeps the IOPS sentence. The service's answer to that
+/// request is not measured.
 #[test]
 fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() {
     use extenddb_core::types::{
-        GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription, TableStatus,
+        BillingMode, GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription,
+        TableStatus,
     };
     let projection = || Projection {
         projection_type: ProjectionType::All,
@@ -295,26 +352,52 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         }))
         .unwrap()
     };
+    let raising: UpdateTableInput = serde_json::from_value(serde_json::json!({
+        "TableName": "t",
+        "ProvisionedThroughput": { "ReadCapacityUnits": 20, "WriteCapacityUnits": 20 },
+    }))
+    .unwrap();
+    let mut raising_and_creating = creating("new");
+    raising_and_creating.provisioned_throughput = raising.provisioned_throughput.clone();
+    let mut on_demand_and_creating = creating("new");
+    on_demand_and_creating.billing_mode = Some(BillingMode::PayPerRequest);
     let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
+    let being_deleted = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Table is being deleted: t",
+    ));
+    let iops = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Table IOPS are currently being \
+         updated. Table: t",
+    ));
     let taken = |message| Some(("ValidationException", message));
-    for (status, name, want) in [
-        (TableStatus::Creating, "new", in_use),
-        (TableStatus::Deleting, "new", in_use),
-        (TableStatus::Updating, "new", in_use),
+    let index_in_use = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Can't create or delete indexes \
+         while table IOPS are being updated. Table: t",
+    ));
+    for (status, input, want) in [
+        (TableStatus::Creating, creating("new"), in_use),
+        (TableStatus::Deleting, creating("new"), being_deleted),
+        (TableStatus::Updating, raising, iops),
+        (TableStatus::Updating, creating("new"), index_in_use),
+        (TableStatus::Updating, raising_and_creating, iops),
+        (TableStatus::Updating, on_demand_and_creating, iops),
         (
             TableStatus::Active,
-            "g",
+            creating("g"),
             taken("One or more parameter values were invalid: Index already exists: g"),
         ),
         (
             TableStatus::Active,
-            "l",
+            creating("l"),
             taken("One or more parameter values were invalid: Index already exists: l"),
         ),
-        (TableStatus::Active, "new", None),
+        (TableStatus::Active, creating("new"), None),
     ] {
-        let got = refuse_ahead_of_the_maxima(&creating(name), &existing(status)).err();
+        let got = refuse_ahead_of_the_maxima(&input, &existing(status)).err();
         let got = got.as_ref().map(|e| (e.error_type(), e.message()));
-        assert_eq!(got, want, "{status:?} {name}");
+        assert_eq!(got, want, "{status:?} {input:?}");
     }
 }

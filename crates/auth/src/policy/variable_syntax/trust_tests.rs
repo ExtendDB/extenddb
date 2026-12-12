@@ -5,7 +5,9 @@
 //! expectations follow live IAM measurements on `UpdateAssumeRolePolicy` and
 //! `CreateRole` taken on 2026-11-09, two samples each.
 
-use super::tests::{ARN, MALFORMED, TERMINATED, UNTERMINATED, UNTERMINATED_QUOTED, all_invalid};
+use super::tests::{
+    ARN, BAD_VALUE_ORDER, MALFORMED, TERMINATED, UNTERMINATED, UNTERMINATED_QUOTED, all_invalid,
+};
 use super::*;
 use serde_json::json;
 
@@ -77,6 +79,32 @@ fn trust_2008_and_unversioned_refuse_only_arn_values() {
             let doc = trust(version, "ArnLike", "aws:PrincipalArn", &format!("{ARN}{v}"));
             assert_eq!(trust_arn_value_error(&doc), None, "{version:?} {v}");
         }
+    }
+}
+
+#[test]
+fn trust_reports_the_first_bad_value_in_name_order() {
+    for (condition, key, value) in BAD_VALUE_ORDER {
+        let doc = |version: &str| -> Value {
+            serde_json::from_str(&format!(
+                r#"{{"Version":"{version}","Statement":[{{"Effect":"Allow",
+                "Principal":{{"AWS":"arn:aws:iam::123456789012:root"}},
+                "Action":"sts:AssumeRole","Condition":{condition}}}]}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            trust_variable_error(&doc("2012-10-17")),
+            Some(format!(
+                "{TRUST_INVALID_VARIABLES} (condition on {key} holds {value:?})"
+            )),
+            "{condition}"
+        );
+        assert_eq!(
+            trust_arn_value_error(&doc("2008-10-17")),
+            Some(trust_arn_message(value)),
+            "{condition}"
+        );
     }
 }
 

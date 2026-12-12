@@ -37,7 +37,7 @@ use crate::helpers::{TestAccount, TestTable, setup_engine, unique_test_account};
 
 type Item = BTreeMap<String, AttributeValue>;
 
-fn item(id: &str, sort: Option<&str>, value: &str) -> Item {
+pub(crate) fn item(id: &str, sort: Option<&str>, value: &str) -> Item {
     let mut item = BTreeMap::new();
     item.insert("id".to_owned(), AttributeValue::S(id.to_owned()));
     if let Some(sort) = sort {
@@ -47,7 +47,7 @@ fn item(id: &str, sort: Option<&str>, value: &str) -> Item {
     item
 }
 
-fn key(id: &str, sort: Option<&str>) -> Item {
+pub(crate) fn key(id: &str, sort: Option<&str>) -> Item {
     let mut key = BTreeMap::new();
     key.insert("id".to_owned(), AttributeValue::S(id.to_owned()));
     if let Some(sort) = sort {
@@ -56,21 +56,21 @@ fn key(id: &str, sort: Option<&str>) -> Item {
     key
 }
 
-fn ks(name: &str, key_type: KeyType) -> KeySchemaElement {
+pub(crate) fn ks(name: &str, key_type: KeyType) -> KeySchemaElement {
     KeySchemaElement {
         attribute_name: name.to_owned(),
         key_type,
     }
 }
 
-fn attr(name: &str, attribute_type: ScalarAttributeType) -> AttributeDefinition {
+pub(crate) fn attr(name: &str, attribute_type: ScalarAttributeType) -> AttributeDefinition {
     AttributeDefinition {
         attribute_name: name.to_owned(),
         attribute_type,
     }
 }
 
-async fn activate_tables(engine: &CassandraEngine) {
+pub(crate) async fn activate_tables(engine: &CassandraEngine) {
     tokio::time::sleep(Duration::from_millis(350)).await;
     engine
         .process_control_plane_transitions()
@@ -79,7 +79,7 @@ async fn activate_tables(engine: &CassandraEngine) {
 }
 
 /// Create `input` in `account_id`, activate it, and return its key info.
-async fn create_active_table(
+pub(crate) async fn create_active_table(
     engine: &CassandraEngine,
     account_id: &str,
     input: CreateTableInput,
@@ -98,7 +98,11 @@ async fn create_active_table(
 
 /// Make every GSI of a table synchronous, so the source's indexes are
 /// complete without the GSI propagation workers (not running in these tests).
-async fn make_gsis_synchronous(engine: &CassandraEngine, table_id: &str, names: &[&str]) {
+pub(crate) async fn make_gsis_synchronous(
+    engine: &CassandraEngine,
+    table_id: &str,
+    names: &[&str],
+) {
     let query = format!(
         "UPDATE {}.indexes SET propagation_delay_ms = 0 WHERE table_id = ? AND index_name = ?",
         engine.catalog_keyspace()
@@ -112,7 +116,7 @@ async fn make_gsis_synchronous(engine: &CassandraEngine, table_id: &str, names: 
     }
 }
 
-async fn put_all(engine: &CassandraEngine, key_info: &TableKeyInfo, items: Vec<Item>) {
+pub(crate) async fn put_all(engine: &CassandraEngine, key_info: &TableKeyInfo, items: Vec<Item>) {
     let mut writes = futures::stream::iter(items)
         .map(|item| engine.put_item(key_info, item, false, None, &Default::default(), None))
         .buffer_unordered(32);
@@ -121,7 +125,11 @@ async fn put_all(engine: &CassandraEngine, key_info: &TableKeyInfo, items: Vec<I
     }
 }
 
-async fn describe(engine: &CassandraEngine, account_id: &str, name: &str) -> TableDescription {
+pub(crate) async fn describe(
+    engine: &CassandraEngine,
+    account_id: &str,
+    name: &str,
+) -> TableDescription {
     engine
         .describe_table(
             account_id,
@@ -141,7 +149,7 @@ fn flip_last_hex(arn: &str) -> String {
 }
 
 /// Restore `backup_arn` into `target` the way the engine does.
-async fn restore(
+pub(crate) async fn restore(
     engine: &CassandraEngine,
     account_id: &str,
     backup_arn: &str,
@@ -166,7 +174,7 @@ async fn restore(
 }
 
 /// Poll until `name` is ACTIVE; panic after `timeout`.
-async fn wait_active(
+pub(crate) async fn wait_active(
     engine: &CassandraEngine,
     account_id: &str,
     name: &str,
@@ -187,7 +195,7 @@ async fn wait_active(
     }
 }
 
-async fn scan_count(engine: &CassandraEngine, key_info: &TableKeyInfo) -> usize {
+pub(crate) async fn scan_count(engine: &CassandraEngine, key_info: &TableKeyInfo) -> usize {
     let mut count = 0;
     let mut start: Option<Item> = None;
     loop {
@@ -204,7 +212,7 @@ async fn scan_count(engine: &CassandraEngine, key_info: &TableKeyInfo) -> usize 
 }
 
 /// Every item a Query on `index` for `pk_attr = value` returns, all pages.
-async fn query_index(
+pub(crate) async fn query_index(
     engine: &CassandraEngine,
     key_info: &TableKeyInfo,
     index: &str,
@@ -460,12 +468,19 @@ async fn test_restore_uses_immutable_snapshot_with_sort_key() {
 
     let target_description =
         wait_active(&engine, &account_id, target, Duration::from_secs(60)).await;
-    assert_eq!(target_description.item_count, 2);
+    assert_eq!(
+        (
+            target_description.item_count,
+            target_description.table_size_bytes
+        ),
+        (0, 0)
+    );
 
     let restored_key_info = engine
         .table_key_info(&account_id, target)
         .await
         .expect("restored table key info");
+    assert_eq!(scan_count(&engine, &restored_key_info).await, 2);
     let restored_one = engine
         .get_item(&restored_key_info, &key("partition", Some("one")))
         .await
@@ -736,7 +751,7 @@ async fn test_restore_reproduces_gsi_and_lsi_contents() {
     );
 
     let active = wait_active(&engine, &account_id, target, Duration::from_secs(120)).await;
-    assert_eq!(active.item_count, ITEMS);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let restored = engine
         .table_key_info(&account_id, target)
         .await
@@ -845,7 +860,12 @@ async fn test_restore_applies_billing_overrides() {
     );
     assert_eq!(target.provisioned_throughput.read_capacity_units, 7);
     assert_eq!(target.provisioned_throughput.write_capacity_units, 9);
-    assert_eq!(target.item_count, 5);
+    assert_eq!((target.item_count, target.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "ToProvisioned")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 5);
 
     // PROVISIONED 3/4 source -> PAY_PER_REQUEST.
     let provisioned = create_active_table(
@@ -910,7 +930,12 @@ async fn test_restore_applies_billing_overrides() {
         Some(BillingMode::PayPerRequest)
     );
     assert_eq!(target.provisioned_throughput.read_capacity_units, 0);
-    assert_eq!(target.item_count, 3);
+    assert_eq!((target.item_count, target.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "ToOnDemand")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 3);
 
     // Without an override the source's own billing is kept.
     restore(
@@ -943,7 +968,7 @@ async fn test_restore_returns_creating_and_survives_the_request() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    const ITEMS: usize = 1_500;
+    const ITEMS: usize = 10_000;
     let observer = setup_engine().await;
     let (account, _source, backup_arn) =
         backed_up_plain_table(&observer, "DetachedSource", ITEMS).await;
@@ -979,9 +1004,7 @@ async fn test_restore_returns_creating_and_survives_the_request() {
         Duration::from_secs(180),
     )
     .await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let key_info = observer
         .table_key_info(&account_id, "DetachedTarget")
         .await
@@ -999,7 +1022,7 @@ async fn test_dropped_restore_request_still_reaches_active() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    const ITEMS: usize = 1_500;
+    const ITEMS: usize = 10_000;
     let engine = setup_engine().await;
     let (account, _source, backup_arn) =
         backed_up_plain_table(&engine, "DroppedSource", ITEMS).await;
@@ -1056,9 +1079,7 @@ async fn test_dropped_restore_request_still_reaches_active() {
         Duration::from_secs(180),
     )
     .await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let key_info = engine
         .table_key_info(&account_id, "DroppedTarget")
         .await
@@ -1074,7 +1095,7 @@ async fn test_backup_and_target_are_held_while_restoring() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    const ITEMS: usize = 1_500;
+    const ITEMS: usize = 10_000;
     let engine = setup_engine().await;
     let (account, source, backup_arn) = backed_up_plain_table(&engine, "HeldSource", ITEMS).await;
     let account_id = account.account_id.clone();
@@ -1146,9 +1167,12 @@ async fn test_backup_and_target_are_held_while_restoring() {
     assert!(summary.restore_in_progress);
 
     let active = wait_active(&engine, &account_id, "HeldTarget", Duration::from_secs(180)).await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "HeldTarget")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, ITEMS);
     assert!(
         !active
             .restore_summary
@@ -1480,7 +1504,12 @@ async fn test_backup_without_definition_restores_as_legacy() {
         Duration::from_secs(60),
     )
     .await;
-    assert_eq!(active.item_count, 70);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "LegacyTarget")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 70);
     assert!(
         active.global_secondary_indexes.is_none(),
         "legacy restores keys only"
@@ -1504,7 +1533,7 @@ async fn test_abandoned_restore_is_removed_only_when_its_heartbeat_is_stale() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
-    const ITEMS: usize = 1_500;
+    const ITEMS: usize = 10_000;
     let engine = setup_engine().await;
     let (account, _source, backup_arn) =
         backed_up_plain_table(&engine, "AbandonedSource", ITEMS).await;
@@ -1681,13 +1710,15 @@ async fn isolated_engine(
     } else {
         MigrationId::LATEST
     };
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through(
-        session.clone(),
-        &config.keyspace_prefix,
-        "test",
-        std::time::Duration::from_secs(120),
-        through,
-    )
+    crate::helpers::rerun_migration(|| {
+        extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through(
+            session.clone(),
+            &config.keyspace_prefix,
+            "test",
+            std::time::Duration::from_secs(120),
+            through,
+        )
+    })
     .await
     .unwrap();
     if !before_migration_6 {
@@ -4954,6 +4985,59 @@ async fn test_a_target_claimed_to_deleting_stops_the_restore_copy_at_its_next_he
         .delete(&account_id, &backup_arn)
         .await
         .expect("the backup is free once the target is gone");
+}
+
+#[cfg(feature = "test-hooks")]
+/// The copy checks its claim before each item it writes, not only when it
+/// reads a payload bucket. Here the claim is lost after the copy has read
+/// its first bucket (and the bucket it reads ahead) with the claim still
+/// held, and before it writes any item: no item reaches the target. Without
+/// the check before each item, the copy writes the two buckets it read.
+#[tokio::test]
+async fn test_a_claim_lost_after_a_bucket_read_stops_the_restore_copy_before_its_items() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    const ITEMS: usize = 200;
+    let engine = setup_engine().await;
+    let (account, _source, backup_arn) = backed_up_plain_table(&engine, "IcSource", ITEMS).await;
+    let account_id = account.account_id.clone();
+    extenddb_storage_cassandra::test_hooks::set_heartbeat_interval(
+        &account_id,
+        Duration::from_millis(100),
+    );
+    let read =
+        extenddb_storage_cassandra::test_hooks::pause_after_legacy_restore_bucket_read(&backup_arn);
+    let target = restore(
+        &engine,
+        &account_id,
+        &backup_arn,
+        "IcTarget",
+        &RestoreTableOverrides::default(),
+    )
+    .await
+    .expect("restore");
+    read.reached().await;
+    // FAILED under the record's own generation: the next beat is not
+    // applied, and the copy's claim is lost.
+    apply(
+        &engine,
+        &format!(
+            "UPDATE {}.tables SET restore_status = 'FAILED', \
+             restore_completed_at = toTimestamp(now()) \
+             WHERE account_id = ? AND table_name = ? IF table_id = ? AND restore_status = 'RUNNING'",
+            engine.catalog_keyspace()
+        ),
+        cdrs_tokio::query_values!(account_id.as_str(), "IcTarget", target.table_id.as_str()),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    read.release();
+    assert_eq!(
+        settled_item_count(&engine, &account_id, &target.table_id).await,
+        0,
+        "items written after the claim was lost"
+    );
 }
 
 #[cfg(feature = "test-hooks")]
@@ -9212,14 +9296,15 @@ async fn index_rows(
         .expect("c")
 }
 
-/// Per item of the composite fixture (keyed by its `sk`), the base row's
-/// `version` when `index_name` is `None`, otherwise the write timestamp of
-/// the item's row in that secondary index (`WRITETIME(item_data)`).
-#[cfg(feature = "test-hooks")]
-async fn stamps_by_sk(
+/// Per item, keyed by the value of its attribute `attr` (an S or N that is
+/// unique per item and projected into the index), the base row's `version`
+/// when `index_name` is `None`, otherwise the write timestamp of the item's
+/// row in that secondary index (`WRITETIME(item_data)`).
+async fn stamps_by_attr(
     engine: &CassandraEngine,
     account_id: &str,
     table_id: &str,
+    attr: &str,
     index_name: Option<&str>,
 ) -> BTreeMap<String, i64> {
     use cdrs_tokio::types::IntoRustByName;
@@ -9266,34 +9351,35 @@ async fn stamps_by_sk(
         .map(|row| {
             let json: String = row.get_r_by_name("item_data").expect("item_data");
             let image: Item = serde_json::from_str(&json).expect("an item image");
-            let Some(AttributeValue::N(sk)) = image.get("sk") else {
-                panic!("no sk in {image:?}");
+            let Some(AttributeValue::N(value) | AttributeValue::S(value)) = image.get(attr) else {
+                panic!("no {attr} in {image:?}");
             };
             let stamp: i64 = row.get_r_by_name("stamp").expect("a stamp");
-            (sk.clone(), stamp)
+            (value.clone(), stamp)
         })
         .collect()
 }
 
-/// Every GSI and LSI row of the composite target carries its base row's
+/// Every row of the secondary indexes `index_names` carries its base row's
 /// `version` as its write timestamp, the stamp the write path gives the
 /// index rows of each version it stores (ADR-0027); returns the base
-/// versions.
-#[cfg(feature = "test-hooks")]
-async fn assert_index_rows_carry_the_base_versions(
+/// versions, keyed by `attr` as [`stamps_by_attr`] keys them.
+pub(crate) async fn assert_index_rows_carry_the_base_versions(
     engine: &CassandraEngine,
     account_id: &str,
     table_id: &str,
+    attr: &str,
+    index_names: &[&str],
 ) -> BTreeMap<String, i64> {
-    let versions = stamps_by_sk(engine, account_id, table_id, None).await;
-    for index_name in ["gix", "lix"] {
-        let stamps = stamps_by_sk(engine, account_id, table_id, Some(index_name)).await;
+    let versions = stamps_by_attr(engine, account_id, table_id, attr, None).await;
+    for &index_name in index_names {
+        let stamps = stamps_by_attr(engine, account_id, table_id, attr, Some(index_name)).await;
         assert!(!stamps.is_empty(), "{index_name} has rows");
-        for (sk, stamp) in &stamps {
+        for (item, stamp) in &stamps {
             assert_eq!(
                 Some(stamp),
-                versions.get(sk),
-                "the {index_name} row of item {sk} carries its base row's version"
+                versions.get(item),
+                "the {index_name} row of item {item} carries its base row's version"
             );
         }
     }
@@ -9886,8 +9972,14 @@ async fn test_bulk_load_crosses_a_batch_boundary_and_a_reapply_changes_nothing()
         index_rows(&engine, &account_id, &key.table_id, "lix").await,
         lsi_rows
     );
-    let loaded =
-        assert_index_rows_carry_the_base_versions(&engine, &account_id, &key.table_id).await;
+    let loaded = assert_index_rows_carry_the_base_versions(
+        &engine,
+        &account_id,
+        &key.table_id,
+        "sk",
+        &["gix", "lix"],
+    )
+    .await;
     assert_eq!(loaded.len(), 12);
 
     // The last batch re-applied (a resume whose progress write was lost):
@@ -9919,8 +10011,14 @@ async fn test_bulk_load_crosses_a_batch_boundary_and_a_reapply_changes_nothing()
     );
     // The re-applied items' base rows moved to a later version and their
     // index rows with them; the others kept both.
-    let reapplied_versions =
-        assert_index_rows_carry_the_base_versions(&engine, &account_id, &key.table_id).await;
+    let reapplied_versions = assert_index_rows_carry_the_base_versions(
+        &engine,
+        &account_id,
+        &key.table_id,
+        "sk",
+        &["gix", "lix"],
+    )
+    .await;
     for (sk, version) in &reapplied_versions {
         if sk.parse::<usize>().expect("an integer sk") >= 8 {
             assert!(version > &loaded[sk], "item {sk} was written again");
@@ -9957,7 +10055,14 @@ async fn test_bulk_load_crosses_a_batch_boundary_and_a_reapply_changes_nothing()
         (gsi_rows, lsi_rows),
         "a re-applied file keeps every index row"
     );
-    assert_index_rows_carry_the_base_versions(&engine, &account_id, &key.table_id).await;
+    assert_index_rows_carry_the_base_versions(
+        &engine,
+        &account_id,
+        &key.table_id,
+        "sk",
+        &["gix", "lix"],
+    )
+    .await;
 }
 
 /// An unordered backup carrying one key in two data files applies both items
@@ -10315,19 +10420,6 @@ async fn base_rows(engine: &CassandraEngine, account_id: &str, table_id: &str) -
         .expect("c")
 }
 
-/// Microseconds since the epoch on this host's clock, the domain of the
-/// restore's write timestamps.
-#[cfg(feature = "test-hooks")]
-fn micros_now() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_micros(),
-    )
-    .expect("fits")
-}
-
 /// The batch fence (the module doc of `restore_engine`): a writer paused
 /// between a batch's claim check and the batch's writes, taken over, whose
 /// successor re-applies the batch, flips the target ACTIVE and deletes two
@@ -10399,7 +10491,6 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     // timestamps, finishes, and two items are deleted through the ACTIVE
     // table.
     tokio::time::sleep(Duration::from_millis(1_300)).await;
-    let successor_from = micros_now();
     let successor = engine
         .claim_restore_dead(&key, Duration::from_secs(1), Some("successor:/s"))
         .await
@@ -10456,6 +10547,7 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     // The stalled writer lands its batch now. Its progress write then finds
     // the record no longer its own (the lost claim); its writes carry the
     // timestamp read before its check, so they change nothing.
+    let successor_versions = live_versions_by_sk(&engine, &account_id, &key.table_id).await;
     pause.release();
     let out = stalled.await.expect("the owner's task");
     assert!(
@@ -10488,16 +10580,13 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
     }
     let versions = live_versions_by_sk(&engine, &account_id, &key.table_id).await;
     assert_eq!(versions.keys().collect::<Vec<_>>(), ["1", "3"]);
-    for (sk, version) in &versions {
-        assert!(
-            *version >= successor_from,
-            "item {sk} carries the successor's version ({version}), not the stalled writer's \
-             (before {successor_from})"
-        );
-    }
+    assert_eq!(
+        versions, successor_versions,
+        "items 1 and 3 carry the successor's versions, not the stalled writer's"
+    );
     // The surviving LSI row (item 3's) carries its base row's version.
     assert_eq!(
-        stamps_by_sk(&engine, &account_id, &key.table_id, Some("lix")).await,
+        stamps_by_attr(&engine, &account_id, &key.table_id, "sk", Some("lix")).await,
         BTreeMap::from([("3".to_owned(), versions["3"])])
     );
 }
@@ -10535,6 +10624,190 @@ async fn live_versions_by_sk(
             Some((sk.clone(), version))
         })
         .collect()
+}
+
+/// #1529: a restore loses none of the writes made through the ACTIVE target
+/// afterwards, whichever of this host's clock and the coordinator's leads.
+/// Each row is the target, this host's clock lead over the node's that the
+/// test hook sets (a trail when negative), and whether TTL is on for the
+/// writes. With TTL off the UpdateItem and DeleteItem calls are lightweight
+/// transactions, which the coordinator stamps from its own clock; with TTL
+/// on they are TTL-claimed writes, which write the base row at a reading of
+/// this host's clock (`update_item`, `delete_item`). A stamp of this host's
+/// reading alone fails the first row, and a stamp of the coordinator's
+/// reading alone fails the second.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_writes_after_a_restore_are_kept_whichever_clock_leads() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
+    for (target, lead_seconds, ttl) in [("Ahead", 60, false), ("Behind", -60, true)] {
+        restore_then_write(&engine, &account.account_id, target, lead_seconds, ttl).await;
+    }
+}
+
+/// One row of the test above: restores 12 composite items into `target`
+/// with the clock lead set, turns TTL on when `ttl` is set, then makes two
+/// UpdateItem and two DeleteItem calls through the ACTIVE target and checks
+/// each item, the GSI Query for the new key and the row counts of the base
+/// table and both indexes.
+#[cfg(feature = "test-hooks")]
+async fn restore_then_write(
+    engine: &CassandraEngine,
+    account_id: &str,
+    target: &str,
+    lead_seconds: i64,
+    ttl: bool,
+) {
+    use extenddb_core::expression::UpdateAction;
+    use extenddb_storage::MetadataEngine as _;
+    extenddb_storage_cassandra::test_hooks::set_restore_clock_lead(
+        account_id,
+        chrono::Duration::seconds(lead_seconds),
+    );
+    let store = unique_store();
+    let row = available_index_backup(engine, account_id, "Music", target, &store).await;
+    let (desc, claim) = engine
+        .claim_restore(
+            account_id,
+            composite_target_input(target),
+            &manifest_registration(&row, Some("owner:/s")),
+        )
+        .await
+        .expect("register");
+    let key = RestoreTargetKey {
+        account_id: account_id.to_owned(),
+        table_name: desc.table_name.clone(),
+        table_id: desc.table_id.clone(),
+    };
+    let file = BulkLoadFile {
+        file_index: 0,
+        start_at: 0,
+        reapplying: false,
+    };
+    let items = futures::stream::iter((0..12).map(composite_item).map(Ok)).boxed();
+    assert_eq!(
+        engine
+            .bulk_load(&key, &*claim, file, items)
+            .await
+            .expect("load"),
+        12
+    );
+    assert_eq!(
+        engine
+            .finish_restore(&key, &*claim, 12, 1_024)
+            .await
+            .expect("finish"),
+        Finished::Active
+    );
+    let key_info = engine
+        .table_key_info(account_id, target)
+        .await
+        .expect("the ACTIVE target's key info");
+    make_gsis_synchronous(engine, &key.table_id, &["gix"]).await;
+    if ttl {
+        // TTL needs every GSI synchronous (above).
+        engine
+            .update_ttl(account_id, target, "expires_at", true)
+            .await
+            .expect("turn TTL on");
+    }
+
+    // Every item written carries the LSI's key `l`. `Some(g)` is an
+    // UpdateItem that sets the GSI's key (item 0 moves its GSI row, item 3
+    // gains one), `None` a DeleteItem (item 6 has a GSI and an LSI row, item 9
+    // an LSI row).
+    let writes = [(0, Some("gNEW")), (3, Some("gNEW")), (6, None), (9, None)];
+    let key_of = |i: usize| -> Item {
+        composite_item(i)
+            .into_iter()
+            .filter(|(k, _)| k == "id" || k == "sk")
+            .collect()
+    };
+    let set_g = [UpdateAction::Set {
+        path: vec![PathElement::Attribute("g".to_owned())],
+        value: Expr::Placeholder(":g".to_owned()),
+    }];
+    let mut maps = ExpressionMaps::default();
+    maps.values
+        .insert(":g".to_owned(), AttributeValue::S("gNEW".to_owned()));
+    for (i, g) in writes {
+        if g.is_some() {
+            engine
+                .update_item(
+                    &key_info,
+                    &key_of(i),
+                    &set_g,
+                    false,
+                    false,
+                    None,
+                    &maps,
+                    None,
+                )
+                .await
+                .expect("update through the ACTIVE table");
+        } else {
+            engine
+                .delete_item(
+                    &key_info,
+                    &key_of(i),
+                    false,
+                    None,
+                    &ExpressionMaps::default(),
+                    None,
+                )
+                .await
+                .expect("delete through the ACTIVE table");
+        }
+    }
+
+    for (i, g) in writes {
+        let expected = g.map(|g| {
+            let mut image = composite_item(i);
+            image.insert("g".to_owned(), AttributeValue::S(g.to_owned()));
+            image
+        });
+        assert_eq!(
+            engine.get_item(&key_info, &key_of(i)).await.expect("get"),
+            expected,
+            "{target}: item {i} carries the write made after the restore"
+        );
+    }
+    let mut under_new_key: Vec<String> = query_index(
+        engine,
+        &key_info,
+        "gix",
+        "g",
+        AttributeValue::S("gNEW".to_owned()),
+    )
+    .await
+    .iter()
+    .map(|image| match image.get("sk") {
+        Some(AttributeValue::N(sk)) => sk.clone(),
+        other => panic!("a gix row without its sk: {other:?}"),
+    })
+    .collect();
+    under_new_key.sort();
+    assert_eq!(under_new_key, ["0", "3"], "{target}");
+    assert_eq!(
+        base_rows(engine, account_id, &key.table_id).await,
+        10,
+        "{target}"
+    );
+    // Items 0, 2, 3, 4, 8 and 10 carry `g`; items 0 and 3 carry `l`.
+    assert_eq!(
+        index_rows(engine, account_id, &key.table_id, "gix").await,
+        6,
+        "{target}"
+    );
+    assert_eq!(
+        index_rows(engine, account_id, &key.table_id, "lix").await,
+        2,
+        "{target}"
+    );
 }
 
 /// A first batch whose writes landed and whose progress was never recorded
@@ -10640,7 +10913,14 @@ async fn test_a_first_batch_applied_without_progress_resumes_to_the_exact_count(
         (record.file_index, record.items_applied),
         (Some(0), Some(7))
     );
-    assert_index_rows_carry_the_base_versions(&engine, &account_id, &key.table_id).await;
+    assert_index_rows_carry_the_base_versions(
+        &engine,
+        &account_id,
+        &key.table_id,
+        "sk",
+        &["gix", "lix"],
+    )
+    .await;
 }
 
 /// `restore_target_ready` reads the index tables as well as the data table:
@@ -10704,6 +10984,9 @@ async fn test_restore_target_ready_requires_every_index_table() {
         ))
         .await
         .expect("drop the GSI's table");
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(engine.session())
+        .await
+        .expect("wait for schema agreement");
     assert!(
         !engine.restore_target_ready(&key).await.expect("ready"),
         "a target missing its GSI table is not ready"

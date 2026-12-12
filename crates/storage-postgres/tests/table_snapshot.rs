@@ -338,7 +338,7 @@ async fn snapshot_is_consistent_under_concurrent_writes(shared: bool) {
                 .expect("pump");
         },
         |table| async move {
-            sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = $1")
+            sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = $1")
                 .bind(table)
                 .execute(&catalog)
                 .await
@@ -521,6 +521,51 @@ async fn legacy_collation_table_streams_unordered_and_complete(shared: bool) {
     );
 }
 on_both_layouts!(legacy_collation_table_streams_unordered_and_complete);
+
+/// An item with U+0000 in an attribute name and U+0001 in a value is stored
+/// through the escape (`data::item_to_json`), and the stream yields it as it
+/// was written, not in its stored form.
+#[tokio::test]
+async fn an_item_with_control_characters_streams_as_written() {
+    use extenddb_core::expression::ExpressionMaps;
+    use extenddb_core::types::{AttributeValue, Item};
+    use extenddb_storage::DataEngine;
+    use futures::StreamExt;
+    if base_conn().is_none() {
+        eprintln!("SKIP an_item_with_control_characters_streams_as_written: no PostgreSQL");
+        return;
+    }
+    let s = scratch().await;
+    create_active(&s, plain_input("control")).await;
+    let item: Item = [
+        ("pk".to_owned(), AttributeValue::S("p".to_owned())),
+        (
+            "a\u{0}b".to_owned(),
+            AttributeValue::S("v\u{1}w".to_owned()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let ki = key_info(&s, "control").await;
+    s.engine
+        .put_item(
+            &ki,
+            item.clone(),
+            false,
+            None,
+            &ExpressionMaps::default(),
+            None,
+        )
+        .await
+        .expect("put");
+    let snapshot = s
+        .engine
+        .open_table_snapshot(ACCOUNT, "control")
+        .await
+        .expect("open");
+    let streamed: Vec<Item> = snapshot.items.map(|r| r.expect("item")).collect().await;
+    assert_eq!(streamed, vec![item]);
+}
 
 /// The snapshot bound is half the pool, with a separate data database or one
 /// shared pool: five snapshots holding their data connections on a
@@ -1073,7 +1118,7 @@ async fn snapshot_marker_and_key_order(shared: bool) {
     drop(snapshot);
 
     // A table that is not ACTIVE is refused before any data read.
-    sqlx::query("UPDATE tables SET table_status = 'UPDATING' WHERE table_name = 'ordered'")
+    sqlx::query("UPDATE tables SET table_status = 'CREATING' WHERE table_name = 'ordered'")
         .execute(&s.catalog)
         .await
         .expect("flip status");
@@ -1866,8 +1911,8 @@ async fn an_open_held_with_deletes_queued_completes(shared: bool) {
                 returned += 1;
             }
             Err(extenddb_storage::error::StorageError::TableNotFound(_)) if shared => {}
-            Err(extenddb_storage::error::StorageError::IndexesInUse(m))
-                if !shared && m.ends_with("Table is being deleted: queued") => {}
+            Err(extenddb_storage::error::StorageError::TableBeingDeleted(name))
+                if !shared && name == "queued" => {}
             Err(e) => panic!("a queued DeleteTable failed: {e}"),
         }
     }
@@ -2545,9 +2590,11 @@ async fn an_open_needs_one_connection_per_pool(shared: bool) {
         match result {
             // A delete that finds the table DELETING is refused, as on the
             // service.
-            Ok(_) | Err(extenddb_storage::error::StorageError::TableNotFound(_)) => {}
-            Err(extenddb_storage::error::StorageError::IndexesInUse(m))
-                if m.contains("Table is being deleted") => {}
+            Ok(_)
+            | Err(
+                extenddb_storage::error::StorageError::TableNotFound(_)
+                | extenddb_storage::error::StorageError::TableBeingDeleted(_),
+            ) => {}
             Err(e) => panic!("a queued DeleteTable failed: {e}"),
         }
     }
@@ -4081,8 +4128,9 @@ on_both_layouts!(create_table_is_not_held_up_by_deferred_drops);
 
 /// `DeleteTable` of a table that is already `DELETING` (a retried or
 /// duplicated request while a reader holds it) is refused with the service's
-/// `ResourceInUseException` message (measured 2026-11-30), and changes
-/// nothing: the row and its scheduled removal stay as they were.
+/// `ResourceInUseException` message (measured 2026-10-25, 2026-10-30 and
+/// 2026-11-30), and changes nothing: the row and its scheduled removal stay
+/// as they were.
 async fn delete_table_of_a_deleting_table_is_refused(shared: bool) {
     let s = scratch_with(shared).await;
     create_active(&s, snapshot_conformance::table_input("twice")).await;
@@ -4109,8 +4157,7 @@ async fn delete_table_of_a_deleting_table_is_refused(shared: bool) {
         .await
         .expect_err("DeleteTable of a DELETING table is refused");
     assert!(
-        matches!(&err, extenddb_storage::error::StorageError::IndexesInUse(m) if m == "Attempt to change a resource \
-             which is still in use: Table is being deleted: twice"),
+        matches!(&err, extenddb_storage::error::StorageError::TableBeingDeleted(name) if name == "twice"),
         "{err:?}"
     );
     assert_eq!(

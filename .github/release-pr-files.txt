@@ -1,0 +1,17 @@
+# The files that push-release-pr (.github/workflows/release.yml) may change
+# on the release PR, one path per line. push-release-pr reads this list from
+# the commit it applies its patch to, before the patch applies, so a patch
+# cannot add to it. Its next step checks the content of each file; a file
+# added here needs a content check there too, or push-release-pr refuses it.
+# release-pr.yml checks the release PR's second commit against this list
+# too, read from release-please's commit.
+Cargo.lock
+SOFTWARE-LICENSE-NOTICES.html
+SOFTWARE-LICENSE-NOTICES-MONGODB.html
+SOFTWARE-LICENSE-NOTICES-CASSANDRA.html
+SOFTWARE-LICENSE-NOTICES-DEV.html
+crates/storage/src/migrations/registry.rs
+crates/storage-sqlite/src/migrations/mod.rs
+crates/storage-postgres/src/migrations/mod.rs
+crates/storage-mongodb/src/migrations/mod.rs
+crates/storage-cassandra/src/migrations/mod.rs

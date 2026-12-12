@@ -9,9 +9,16 @@
 //! statement has been read. The service's order is (measured 2026-11-02):
 //!
 //! 1. a syntax error anywhere in the statement;
-//! 2. a refusal of the statement's target, found before the WHERE condition
+//! 2. in ExecuteStatement and BatchExecuteStatement, an `EXISTS(SELECT ...)`
+//!    statement, ahead of every refusal below and of the checks made once
+//!    the statement parses (measured 2026-11-13 and 2026-11-14). The parse
+//!    reads on past the refusal of an `attribute_exists` operand that is not
+//!    a path in such a statement, since a syntax error after it comes first
+//!    (measured 2026-11-18). Another refusal the parse stops at, such as
+//!    `a IN 1`, still comes first here, where the service answers the
+//!    EXISTS text or a later syntax error (measured 2026-11-18, #1111);
+//! 3. a refusal of the statement's target, found before the WHERE condition
 //!    (an alias on the table, a FROM path);
-//! 3. in ExecuteStatement, an `EXISTS(SELECT ...)` statement;
 //! 4. for a request, a table name outside the name rule;
 //! 5. an alias in the select list, and an UPDATE whose target is an index;
 //! 6. a LIMIT clause;
@@ -23,18 +30,20 @@
 //!
 //! Measured: an alias on the table before a FROM path refusal and before the
 //! name rule, and an empty FROM path component and a path of three
-//! components before the name rule; EXISTS in ExecuteStatement before the
-//! name rule and `+`; the name rule before an alias in the select list, an
-//! UPDATE of an index, a LIMIT clause, `+`, a number that breaks an item
-//! number rule with 301 operators, 301 operators and an IN list of 101
-//! members; LIMIT before a number, a missing parameter, `+`, 301 operators
-//! and an IN list of 101 members in the condition; the walk before the IN
-//! limit and the count; the count before a SET value, a SET parameter, a
-//! unary plus, an IS test and a parameter inside a list in a SET clause, in
-//! both UPDATE forms; the walk of the condition before a SET clause written
-//! before it. Not measured: an alias on the table against EXISTS, an
-//! INSERT's value against the name rule, and a DELETE of an index against
-//! the name rule (it keeps its place in 2).
+//! components before the name rule; EXISTS before the name rule and `+`,
+//! and before an alias on the table and a FROM path refusal (2026-11-13 and
+//! 2026-11-14); a syntax error after an alias or after an `attribute_exists`
+//! operand that is not a path before EXISTS (2026-11-18); the name rule
+//! before an alias in the select list, an UPDATE of an index, a LIMIT
+//! clause, `+`, a number that breaks an item number rule with 301
+//! operators, 301 operators and an IN list of 101 members; LIMIT before a
+//! number, a missing parameter, `+`, 301 operators and an IN list of 101
+//! members in the condition; the walk before the IN limit and the count;
+//! the count before a SET value, a SET parameter, a unary plus, an IS test
+//! and a parameter inside a list in a SET clause, in both UPDATE forms; the
+//! walk of the condition before a SET clause written before it. Not
+//! measured: an INSERT's value against the name rule, and a DELETE of an
+//! index against the name rule (it keeps its place in 3).
 //!
 //! In the SET clause, a sign before a value that is not a number comes after
 //! the number literals of the clause that break an item number rule, in
@@ -116,6 +125,17 @@ pub(super) struct Findings {
     /// breaks an item number rule. The engine reports that number once the
     /// statement parses.
     value_rule_number: bool,
+    /// The first refusal of a repeated first operand in the WHERE condition.
+    /// It is reported once every other check made while the statement is
+    /// parsed has passed, and ahead of the table lookup and of the engine's
+    /// checks (a DELETE keyed `pk = pk`, a missing index and a batch SELECT
+    /// give this refusal; a number overflow, a missing parameter and a
+    /// projection refusal keep their own; measured 2026-12-07).
+    pub(super) distinct_operand: Option<String>,
+    /// Set once a predicate holds an operand an ordering operator refuses
+    /// before any repeat is found: the service reports that refusal, so no
+    /// repeat is kept after it (see `Parser::refuse_repeated_first_operand`).
+    pub(super) ordering_fault_first: bool,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,
 }
@@ -315,6 +335,9 @@ impl Parser {
         // refusal stopped the parse in.
         let reached = match &result {
             Err(e) if e.is_syntax() => return result,
+            Ok(Statement::Exists(_)) if self.refuse_exists => {
+                return Err(ParseError::new(EXISTS_OUTSIDE_TRANSACTION));
+            }
             Err(_) => self.part(),
             Ok(_) => Part::AfterWhere,
         };
@@ -324,11 +347,8 @@ impl Parser {
             Err(_) if stopped_at_in => call.is_none(),
             _ => true,
         };
-        let exists = (self.refuse_exists && matches!(&result, Ok(Statement::Exists(_))))
-            .then(|| EXISTS_OUTSIDE_TRANSACTION.to_owned());
         let mut refusal = found
             .before_where
-            .or(exists)
             .or_else(|| self.table_name_refusal())
             .or(found.after_name_rule)
             .or(found.clause);
@@ -349,6 +369,15 @@ impl Parser {
         }
         if reached >= Part::AfterWhere {
             refusal = refusal.or(found.after_where);
+        }
+        // A repeated first operand comes last of the checks made at parse
+        // time, in every statement that parses and has a WHERE condition. A
+        // refusal that stops the parse (a call with a wrong argument, as in
+        // `a = @a AND attribute_exists(1)`) comes first here; the service
+        // reports the repeat for those (measured 2026-12-08), which is not
+        // changed.
+        if result.is_ok() && condition {
+            refusal = refusal.or(found.distinct_operand);
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {

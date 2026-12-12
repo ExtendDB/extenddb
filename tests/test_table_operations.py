@@ -187,9 +187,10 @@ class TestDeleteTable:
         self, create_and_cleanup_table, dynamodb_client, unique_table_name
     ):
         """DeleteTable of a table that is already DELETING is refused with
-        ResourceInUseException, as the service refuses it (measured 2026-11-30;
-        the API reference says no error is returned), and leaves the table as
-        it was.
+        ResourceInUseException, as the service refuses it (measured 2026-10-25
+        and 2026-10-30, empty tables and tables of 300 items, 0 to 3 s into
+        the window, and 2026-11-30; the API reference says no error is
+        returned), and leaves the table as it was.
 
         On ExtendDB the DELETING state is written into the catalog directly: on
         PostgreSQL a reader or writer holding the table leaves it there, and on
@@ -610,6 +611,14 @@ class TestUpdateTable:
                 ProvisionedThroughput={"ReadCapacityUnits": 0, "WriteCapacityUnits": 5},
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+        # The message names the member, path and value, as DynamoDB does. The
+        # text is backend-independent (it comes from extenddb-core), so this
+        # end-to-end assertion covers every backend the suite runs against.
+        assert exc_info.value.response["Error"]["Message"] == (
+            "1 validation error detected: Value '0' at "
+            "'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1"
+        )
 
     def test_update_table_remove_nonexistent_gsi(
         self, create_and_cleanup_table, dynamodb_client, unique_table_name

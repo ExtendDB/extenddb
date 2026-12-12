@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The called half of the keyless signing selftest. keyless-signing-selftest
-# calls this file through workflow_call, as release-publish.yml will call the
+# calls this file through workflow_call, as release-publish.yml calls the
 # release workflows, and the job here signs a throwaway image with the real
 # .github/actions/sign-image action. It proves four things about a
 # signature made in a called workflow, which the published `cosign verify`
@@ -19,6 +19,11 @@
 # Any public repository can call a workflow stored in a public repository,
 # and a run started that way signs under this file's name. The job therefore
 # refuses to run outside ExtendDB/extenddb before it does anything else.
+#
+# It builds and pushes its own image rather than taking the caller's digest:
+# the caller's job signs its image too, and a second signature on the same
+# digest would let the caller's identity verify it, so the check that the
+# caller's identity does not verify would have nothing to refuse.
 #
 # Like the caller, it uses only GHCR through the run's GITHUB_TOKEN.
 

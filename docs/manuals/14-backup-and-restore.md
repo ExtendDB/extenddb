@@ -120,7 +120,29 @@ than sorting it", naming the columns. Such a backup restores as the "unordered b
 against 9.5 s for 1M items on PostgreSQL. On MongoDB the table becomes
 `ACTIVE` at the next cycle of the backend's backfill worker after the restore's load ends, and the worker
 runs every 5 s, so a MongoDB restore takes the load's time plus up to 5 s: 3.9 to 8.9 s at 100k items over
-five runs, and at 1M items 33.8 s in one run, which another run may exceed by up to one cycle. The Cassandra rows restore a
+five runs, and at 1M items 33.8 s in one run, which another run may exceed by up to one cycle. A table with
+secondary indexes stays `CREATING` while that worker fills them from the loaded items. The worker fills at
+most two indexes at once, over every restore the server runs, so one restore's GSI and LSI fill side by
+side and two restores share the two slots. At 100k items with one GSI, and with a GSI and an LSI, the
+restore took 22.0 to 23.9 s over four runs on a 192-core host at a 1-minute load of 4 to 5, of which the
+load took 10.0 to 11.0 s by the catalog's record of its end; the rest is the worker's wait for its next
+cycle and the index fill. The
+worker reads each index's base documents in batches of up to 500 documents and 16 MiB as stored (the
+encoded BSON documents), holds a batch in that form, decodes one document at a time, and writes the
+batch's index rows, about as large, in one insert; with the driver's buffers a full batch of 97 items of
+3,000 small maps allocated 95 MB, 5.7 times 16 MiB. The server's resident memory rises further, because
+the allocator keeps freed memory.
+Its peak during the fill of a GSI and an LSI holding every item (projection `ALL`), two runs each: 427 and
+478 MiB for 300 items of 3,000 small maps (167 KB each), 525 and 544 MiB for 2,000 items of 350 KB
+strings, and 44 and 49 MiB for 500 items of 100 small fields. The worker flips a restored table `ACTIVE`
+only at the end of its cycle, after every index job of that cycle, the restore jobs first and then any live
+`UpdateTable` index backfill one after another, so a restore whose indexes are full waits for every
+later job of the same cycle, the time of two live backfills summed: with a 30,000-item and a 5,000-item
+restore and an `UpdateTable` GSI on a 20,000-item table in one cycle, the 5,000-item table went `ACTIVE`
+0 to 110 s after its indexes were full over four runs, while
+the live GSI filled (37.1 to 113.5 s from its request, against 38.1 to 51.9 s alone). On a server
+limited to two CPUs, GetItem on another table answered in 4.0 and 4.2 ms at the 99th percentile during the
+fill, against 1.6 ms before it. The Cassandra rows restore a
 SQLite backup copied into the Cassandra deployment's store, since Cassandra's own backups are in-catalog. The
 vector rows' data files carry about 2.5 KB of line text per item, 9.5 times the plain rows' 265 bytes (the
 plain rows' pad is one repeated character, so their files compress far better: 90 to 176 times smaller than
@@ -186,9 +208,9 @@ size for the default-allocator figures, which these measurements do not bound. T
 ## Configuration
 
 The `[backup]` section's keys (the job bound, the heartbeat and reconciler intervals, `spool_path`) and the
-`[backup.store]` section are documented in the admin guide's [`[backup]`](05-admin-guide.md#backup) and
-[`[backup.store]`](05-admin-guide.md#backupstore) sections. The store's keys, defaults and refusals are the
-backup store crate's, `crates/backup-store/src/config.rs`.
+`[backup.store]` section are documented in the [`[backup]`](../configuration.md#backup) and
+[`[backup.store]`](../configuration.md#backupstore) sections of the Configuration page. The store's keys,
+defaults and refusals are the backup store crate's, `crates/backup-store/src/config.rs`.
 
 A filesystem store:
 
@@ -235,7 +257,7 @@ root certificates parsed!". An S3-compatible server takes `endpoint`, and an `ht
 `force_path_style = true`
 and a loopback host unless `allow_insecure_endpoint = true`. The S3-compatible material (the request checksums
 some servers reject, TLS trust, conditional writes) is in
-[`crates/backup-store/README.md`](../../crates/backup-store/README.md).
+[`crates/backup-store/README.md`](https://github.com/ExtendDB/extenddb/blob/main/crates/backup-store/README.md).
 
 Defaults: on file-backed SQLite an absent section is a filesystem store at `backups/` beside the database
 file. On PostgreSQL, MongoDB, Cassandra and an in-memory SQLite database there is no default, and without a
@@ -274,8 +296,9 @@ the same copy rules before `backup sync` (the backups that the other directory's
 catalog's copy are in neither the restored catalog nor the kept directory, and the sync adopts only what the
 kept directory holds), and point every instance at the kept directory before the next backup. With an
 `extenddb-store.json` copied from one directory to the other nothing detects the split, and a restart can
-delete the only copy of a backup (the admin guide's [`[backup.store]`](05-admin-guide.md#backupstore)
-section). Point every instance at the shared root before the first backup, and never copy
+delete the only copy of a backup (the admin guide's
+[backup store section](05-admin-guide.md#backup-store-and-the-extenddb-backup-commands)). Point every
+instance at the shared root before the first backup, and never copy
 `extenddb-store.json` between roots.
 
 `extenddb destroy` removes the databases and leaves the store: the store is the copy that survives it.
@@ -341,7 +364,7 @@ and FUSE mounts refuse `link(2)`, and the server then reports the store as havin
 ### An S3 bucket
 
 The least-privilege IAM policy for the server's role, its actions and the resources each applies to, is in
-[`crates/backup-store/README.md`](../../crates/backup-store/README.md) (the IAM item of its Behavior section).
+[`crates/backup-store/README.md`](https://github.com/ExtendDB/extenddb/blob/main/crates/backup-store/README.md) (the IAM item of its Behavior section).
 The store's check probes each grant the policy lists and names a missing one. On an SSE-KMS bucket it does not
 probe `kms:Decrypt`, which an upload's parts (`UploadPart`) and a restore's download (`GetObject`) use, so a
 role without it passes the check and fails at the first job that needs it. Run the restore drill after any
@@ -460,8 +483,8 @@ the request to Amazon DynamoDB, with whatever credentials the host's profile hol
    `DeleteTable` on it is refused. Note the elapsed time.
 4. Compare: `aws dynamodb scan --table-name orders-drill --select COUNT` (follow `LastEvaluatedKey`) against
    the backup's `SourceTableDetails.ItemCount` from `describe-backup`, and read a few known keys with `get-item`.
-   `DescribeTable` reports `ItemCount` 0 until the statistics pass next runs, as the service does, so count
-   with a scan.
+   `DescribeTable` reports `ItemCount` 0 at `ACTIVE`, as the service does, until the table size refresh
+   rewrites it (every 300 s, PostgreSQL and SQLite only), so count with a scan.
 5. Delete the drill table: `aws dynamodb delete-table --table-name orders-drill --endpoint-url https://<host>:18443`.
 
 A drill on the same server proves the backup. To prove the off-host copy, run it on a separate deployment:
@@ -1163,8 +1186,8 @@ is created or with the target removed:
 - Into MongoDB, an `N` sort-key value of more than 34 significant digits fails the restore (the sort-key
   column is Decimal128); other numbers keep their 38 digits.
 
-`DescribeTable` on a restored table reports `ItemCount` and `TableSizeBytes` 0 until the statistics pass
-rewrites them. The differences document's [Backup and Restore](../differences-from-dynamodb.md#backup-and-restore)
+`DescribeTable` on a restored table reports `ItemCount` and `TableSizeBytes` 0 until the table size
+refresh rewrites them (every 300 s, PostgreSQL and SQLite only). The differences document's [Backup and Restore](../differences-from-dynamodb.md#backup-and-restore)
 section has each of these rows in full, with the multi-part-key preview and the restore's error texts.
 
 ## Moving data to and from Amazon DynamoDB
