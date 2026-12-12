@@ -1040,6 +1040,35 @@ impl MongoEngine {
             }
         }
 
+        // An index Delete naming no index of the table, or a Create naming
+        // one, is refused before the first write, in the order of the index
+        // loop below. This backend has no transaction around UpdateTable, so
+        // a refusal in that loop would leave the table changes written before
+        // it in place. The loop's own refusals remain for an index created or
+        // deleted between this read and its write.
+        if let Some(updates) = &input.global_secondary_index_updates {
+            let table_id = table_doc
+                .get_str("table_id")
+                .map_err(|_| StorageError::Internal("missing table_id".to_owned()))?;
+            for update in updates {
+                let (name, deletes) = match (&update.create, &update.delete) {
+                    (Some(create), _) => (&create.index_name, false),
+                    (None, Some(delete)) => (&delete.index_name, true),
+                    (None, None) => continue,
+                };
+                let exists = match self.index_info_by_table_id_impl(table_id, name).await {
+                    Ok(_) => true,
+                    Err(StorageError::IndexNotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                match (deletes, exists) {
+                    (true, false) => return Err(StorageError::IndexNotFound(name.clone())),
+                    (false, true) => return Err(StorageError::IndexAlreadyExists(name.clone())),
+                    _ => {}
+                }
+            }
+        }
+
         // Build update document
         let mut update_doc = Document::new();
 
