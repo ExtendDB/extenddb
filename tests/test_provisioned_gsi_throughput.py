@@ -7,7 +7,7 @@ DynamoDB refuses it with ``ValidationException`` ``One or more parameter
 values were invalid: ProvisionedThroughput is not specified for index:
 <name>``, naming the first such index in request order, whether
 ``BillingMode`` is ``PROVISIONED`` or absent. Every row was measured twice in
-us-east-1 on 2026-12-09.
+us-east-1 on 2026-12-09, except the ``REPEAT_ORDER`` rows.
 
 The ``FIRST`` rows pair the missing throughput with a fault the service
 reports after it: a fault of the same index (key schema, undefined key,
@@ -17,6 +17,11 @@ fault the service reports first: a throughput below 1, a tag key prefixed
 ``aws:``, an index name, the table's undefined key, a fault of a local
 secondary index, and a fault of a GSI listed before the one without
 throughput.
+
+The ``REPEAT_ORDER`` rows pair a key schema that names an attribute twice
+with a GSI without throughput: the repeat in a GSI listed before it, in a GSI
+listed after it, and in a local secondary index. They were measured twice each
+in us-east-1 on 2026-12-10.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 import raw_signed_request
-from conftest import refused_create
+from conftest import REPEATED_NAME, refused_create
 
 PT = {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
 INVALID = "One or more parameter values were invalid: "
@@ -418,8 +423,6 @@ def test_checks_the_service_makes_before_the_gsi_throughput(
     else:
         assert expected in message, message
 
-
-REPEATED_NAME = "The KeySchema contains multiple key attributes with the same name"
 
 # A key schema that names an attribute twice, against a GSI without throughput.
 # The order was measured on DynamoDB in us-east-1 on 2026-12-10, twice each.

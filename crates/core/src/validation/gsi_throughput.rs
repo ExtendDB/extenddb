@@ -27,9 +27,12 @@
 //!   before this one.
 //! - After the faults of the local secondary indexes, in this order: their
 //!   key schema, their count, a table without a range key, an undefined key,
-//!   and their projection.
+//!   and their projection. A key attribute named twice in an LSI also answers
+//!   first (measured on 2026-12-10); its place among these is not measured.
 //! - After the faults of each GSI listed before it, index by index: its key
-//!   schema shape, an undefined key, and its projection.
+//!   schema shape, an undefined key, and its projection. A key attribute named
+//!   twice in such a GSI also answers first (measured on 2026-12-10); its
+//!   place among these is not measured.
 //! - Before the faults of the index it names: its key schema shape, a key
 //!   attribute with no definition, a key attribute named twice, and its
 //!   projection.
@@ -215,16 +218,20 @@ mod tests {
         .unwrap();
     }
 
+    fn repeated(name: &str) -> Value {
+        json!([
+            { "AttributeName": name, "KeyType": "HASH" },
+            { "AttributeName": name, "KeyType": "HASH" },
+        ])
+    }
+
     #[test]
     fn the_index_s_own_faults_come_after() {
         let range_only = json!([{ "AttributeName": "g", "KeyType": "RANGE" }]);
         for (what, keys) in [
             ("range only", range_only),
             ("undefined", hash("q")),
-            (
-                "repeated",
-                json!([{ "AttributeName": "g", "KeyType": "HASH" }, { "AttributeName": "g", "KeyType": "HASH" }]),
-            ),
+            ("repeated", repeated("g")),
         ] {
             let body = table(json!([
                 gsi("gsi1", keys, false),
@@ -234,49 +241,50 @@ mod tests {
         }
     }
 
-    fn repeated(name: &str) -> Value {
-        json!([
-            { "AttributeName": name, "KeyType": "HASH" },
-            { "AttributeName": name, "KeyType": "HASH" },
-        ])
-    }
-
-    // Measured on DynamoDB in us-east-1 on 2026-12-10, twice each. The index
+    // Measured on DynamoDB in us-east-1 on 2026-12-10, twice each. An index
     // that names an attribute twice answers its own sentence when it comes
-    // before the GSI without throughput. When the
-    // GSI without throughput comes first and the repeat is in `gsi2`, the
-    // throughput sentence answers (`the_index_s_own_faults_come_after`
-    // covers the repeat in the GSI without throughput itself).
+    // before the GSI without throughput, and so does an LSI that does. When
+    // the GSI without throughput comes first and the repeat is in `gsi2`, the
+    // throughput sentence answers (`the_index_s_own_faults_come_after` covers
+    // the repeat in the GSI without throughput itself).
     #[test]
-    fn a_repeat_in_an_earlier_gsi_is_answered_before_a_missing_throughput() {
-        let body = table(json!([
-            gsi("gsi1", repeated("g"), true),
-            gsi("gsi2", hash("h"), false)
-        ]));
-        assert_eq!(message(body), DUPLICATE_KEY_ATTRIBUTE);
-        let later = table(json!([
-            gsi("gsi1", hash("g"), false),
-            gsi("gsi2", repeated("h"), true)
-        ]));
-        assert_eq!(message(later), format!("{MISSING}gsi1"));
-    }
-
-    // Measured on DynamoDB in us-east-1 on 2026-12-10, twice: an
-    // LSI `[pk HASH, pk HASH]` beside a GSI without throughput gets the
-    // repeated-name sentence.
-    #[test]
-    fn a_repeat_in_an_lsi_is_answered_before_a_missing_gsi_throughput() {
-        let mut body = table(json!([gsi("gsi1", hash("g"), false)]));
-        body["KeySchema"] = json!([
+    fn a_repeated_name_is_answered_by_its_place_in_the_order() {
+        let mut lsi = table(json!([gsi("gsi1", hash("g"), false)]));
+        lsi["KeySchema"] = json!([
             { "AttributeName": "pk", "KeyType": "HASH" },
             { "AttributeName": "h", "KeyType": "RANGE" },
         ]);
-        body["LocalSecondaryIndexes"] = json!([{
+        lsi["LocalSecondaryIndexes"] = json!([{
             "IndexName": "lsi1",
             "KeySchema": repeated("pk"),
             "Projection": { "ProjectionType": "KEYS_ONLY" },
         }]);
-        assert_eq!(message(body), DUPLICATE_KEY_ATTRIBUTE);
+        let rows = [
+            (
+                "a repeat in an earlier GSI",
+                table(json!([
+                    gsi("gsi1", repeated("g"), true),
+                    gsi("gsi2", hash("h"), false)
+                ])),
+                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+            ),
+            (
+                "a repeat in a later GSI",
+                table(json!([
+                    gsi("gsi1", hash("g"), false),
+                    gsi("gsi2", repeated("h"), true)
+                ])),
+                format!("{MISSING}gsi1"),
+            ),
+            (
+                "a repeat in an LSI",
+                lsi,
+                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+            ),
+        ];
+        for (what, body, expected) in rows {
+            assert_eq!(message(body), expected, "{what}");
+        }
     }
 
     #[test]

@@ -3,7 +3,9 @@
 
 //! The key schema rules of an `UpdateTable` index `Create`, through
 //! [`crate::gsi_updates::validate_gsi_updates`]. Every expected sentence was
-//! measured against Amazon DynamoDB on 2026-12-09 (see the module docs).
+//! measured against Amazon DynamoDB on 2026-12-09, except the rows of
+//! `the_repeated_name_rule_and_the_length_rule_answer_in_request_order`, which
+//! were measured on 2026-12-10 (see the module docs).
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -146,32 +148,33 @@ fn the_repeated_name_rule_and_the_length_rule_answer_in_request_order() {
     defined.push("g".to_owned());
     let repeat = || create("g1x", keys(["g".to_owned(), "g".to_owned()]));
     let long = || create("g2x", keys(nine.clone()));
-
-    let r = request(json!([repeat(), long()]), Some(defs(defined.clone())));
-    let m = message(validate_gsi_updates(&r));
-    assert!(
-        m.contains("multiple key attributes with the same name"),
-        "a repeating Create before a 9-element one: {m}"
-    );
-
-    let r = request(json!([long(), repeat()]), Some(defs(defined.clone())));
-    assert_eq!(
-        message(validate_gsi_updates(&r)),
-        too_long(&nine),
-        "a 9-element Create before a repeating one"
-    );
-
     let mut twice = nine.clone();
     twice[1] = twice[0].clone();
-    let r = request(
-        json!([create("gix", keys(twice.clone()))]),
-        Some(defs(nine.clone())),
-    );
-    assert_eq!(
-        message(validate_gsi_updates(&r)),
-        too_long(&twice),
-        "one 9-element Create that names a0000000 twice"
-    );
+
+    let rows = [
+        (
+            "a repeating Create before a 9-element one",
+            vec![repeat(), long()],
+            defined.clone(),
+            extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+        ),
+        (
+            "a 9-element Create before a repeating one",
+            vec![long(), repeat()],
+            defined.clone(),
+            too_long(&nine),
+        ),
+        (
+            "one 9-element Create that names a0000000 twice",
+            vec![create("gix", keys(twice.clone()))],
+            nine.clone(),
+            too_long(&twice),
+        ),
+    ];
+    for (what, updates, definitions, expected) in rows {
+        let r = request(Value::Array(updates), Some(defs(definitions)));
+        assert_eq!(message(validate_gsi_updates(&r)), expected, "{what}");
+    }
 }
 
 /// The definition check costs one probe per key element: 2,000 `Create`

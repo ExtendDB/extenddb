@@ -126,15 +126,16 @@ pub(crate) fn validate_create_key_schema(
             "Invalid KeySchema: Some index key attribute have no definition".to_owned(),
         ));
     }
-    // A repeated name answers after the count check above, so a repeat with
-    // too few definitions gets the count sentence, and before the definitions
-    // are read. An absent member and a key schema over the length limit answer
-    // first. Measured on DynamoDB in us-east-1 on 2026-12-10, twice each, on
-    // a table name that does not exist: a `Create` of `[g HASH, g HASH]`
-    // before a 9-element `Create` answers the repeated-name sentence. With the
-    // 9-element `Create` first, and with one 9-element `Create` that names
-    // `a0000000` twice, the service answers the length sentence, as this
-    // function does.
+    // A repeated name answers after the count check above and before the
+    // check that each key attribute is defined, so a repeat with too few
+    // definitions gets the count sentence. An absent `AttributeDefinitions`
+    // answers first. Both orders were measured on 2026-12-08. A key schema
+    // over the length limit also answers first. Measured on DynamoDB in
+    // us-east-1 on 2026-12-10, twice each, on a table name that does not
+    // exist: a `Create` of `[g HASH, g HASH]` before a 9-element `Create`
+    // answers the repeated-name sentence. With the 9-element `Create` first,
+    // and with one 9-element `Create` that names `a0000000` twice, the service
+    // answers the length sentence, as this function does.
     extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
     let names = defined.names();
     if create
