@@ -63,6 +63,7 @@ use crate::types::{BillingMode, CreateTableInput, KeySchemaElement};
 pub(super) fn validate_gsi_throughput_specified<'a>(
     input: &'a CreateTableInput,
     limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     if input.billing_mode.unwrap_or(BillingMode::Provisioned) != BillingMode::Provisioned {
         return Ok(());
@@ -90,7 +91,7 @@ pub(super) fn validate_gsi_throughput_specified<'a>(
     let names = |keys: &'a [KeySchemaElement]| keys.iter().map(|k| k.attribute_name.as_str());
     validate_keys_defined(names(&input.key_schema), &input.attribute_definitions)?;
 
-    validate_lsi_key_schemas(input)?;
+    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
     let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
@@ -105,7 +106,11 @@ pub(super) fn validate_gsi_throughput_specified<'a>(
     // Each GSI listed before it, in turn: its key schema shape, its key
     // definitions, its projection.
     for gsi in &gsis[..position] {
-        validate_gsi_key_schema_list(std::slice::from_ref(gsi))?;
+        validate_gsi_key_schema_list(
+            input,
+            std::slice::from_ref(gsi),
+            refuse_repeated_key_attribute,
+        )?;
         validate_keys_defined(names(&gsi.key_schema), &input.attribute_definitions)?;
         check_projection(&gsi.projection)?;
     }

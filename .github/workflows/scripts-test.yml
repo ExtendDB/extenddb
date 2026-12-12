@@ -8,6 +8,7 @@ on:
       - '.github/scripts/**'
       - 'devtools/**'
       - 'docs/manuals/07-upgrade-manual.md'
+      - 'docs/manuals/upgrade-notes-assembled.txt'
       - 'docs/manuals/upgrade-notes/**'
       - '.github/workflows/scripts-test.yml'
   push:
@@ -16,6 +17,7 @@ on:
       - '.github/scripts/**'
       - 'devtools/**'
       - 'docs/manuals/07-upgrade-manual.md'
+      - 'docs/manuals/upgrade-notes-assembled.txt'
       - 'docs/manuals/upgrade-notes/**'
       - '.github/workflows/scripts-test.yml'
 

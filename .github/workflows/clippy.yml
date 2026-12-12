@@ -40,3 +40,7 @@ jobs:
       # `devtools/backup-kill-points.sh` runs by hand on a build with the
       # feature; no other job builds it.
       - run: cargo clippy --all-targets --features extenddb-engine/backup-test-hooks -- -D warnings
+      # The engine with its default features off (no PartiQL, no SearchVectors
+      # inequality filters): an item that only those features' code uses fails
+      # this lint unless it is gated or allowed for them.
+      - run: cargo clippy -p extenddb-engine --no-default-features --all-targets -- -D warnings

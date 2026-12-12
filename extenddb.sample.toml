@@ -163,6 +163,24 @@
 # `EXTENDDB__SERVER__DEV_ALLOWED_HOSTS`. No default.
 # dev_allowed_hosts = "app.test,api.test"
 
+# Run `extenddb serve` in the foreground, as `serve --foreground` (alias
+# `--no-daemon`) does: the process does not daemonize, logs go to stderr
+# instead of syslog, and no PID file is written unless `serve` is given
+# `--write-pid-file`. Use it under Docker, Kubernetes, systemd `Type=simple`
+# or another supervisor when the command line is fixed. The flag turns
+# foreground mode on whatever this key says; without the flag, this key
+# decides. Environment override: `EXTENDDB__SERVER__FOREGROUND`, which wins
+# over this key. It takes `true`, `1`, `yes` or `on` to turn the mode on and
+# `false`, `0`, `no` or `off` to turn it off, in any letter case; an empty or
+# other value stops `serve` at startup. The flag has no negative form, so
+# `EXTENDDB__SERVER__FOREGROUND=0` is the only way to turn off a `true` set
+# here. A systemd unit with `Type=forking` (as in the deployment guide) needs
+# this key unset or `false`, or `Environment=EXTENDDB__SERVER__FOREGROUND=0`
+# in the unit: a server that does not fork never completes a forking start,
+# so systemd times the start out and stops it. On a platform without daemon
+# mode (Windows), `serve` refuses to start unless the flag or this key is set.
+# foreground = false
+
 [server.tls]
 # Transport Layer Security (TLS) is mandatory. `extenddb init` generates a
 # self-signed certificate; replace it with one signed by a certificate

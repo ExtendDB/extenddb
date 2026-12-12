@@ -128,6 +128,11 @@ mod tests {
                 cassandra_util::ddl::<StorageError>(&session, &cql, "set up")
                     .await
                     .expect("set up the keyspace");
+                // On more than one node, the next statement may reach a node
+                // that has not applied this one yet.
+                extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session)
+                    .await
+                    .expect("wait for schema agreement");
             }
             Self { session, keyspace }
         }

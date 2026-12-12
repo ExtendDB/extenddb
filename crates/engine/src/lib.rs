@@ -20,8 +20,9 @@ pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
-    check_configured_store, check_configured_store_read_only, maintenance, migrate_legacy,
-    read_identity_bounded, reconciler, store_identity, store_maintenance, sync,
+    check_configured_store, check_configured_store_read_only, check_restore_override_kinds,
+    maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
+    store_maintenance, sync,
 };
 mod backup_requests;
 pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
@@ -50,6 +51,8 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+#[cfg(test)]
+mod index_read_stale_key_info_tests;
 mod int32_member;
 mod item_authorizer;
 mod java_hash_order;
@@ -114,7 +117,7 @@ pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
-    handle_search_vectors,
+    handle_search_vectors, search_vectors_lacks_required_member,
 };
 #[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
 pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
@@ -330,8 +333,20 @@ pub(crate) fn validate_enum_fields(
     body: &serde_json::Value,
     fields: &[EnumField<'_>],
 ) -> Result<(), DynamoDbError> {
-    let Some(obj) = body.as_object() else {
+    let errors = enum_clauses(body, fields);
+    if errors.is_empty() {
         return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        extenddb_core::error::validation_errors_detected(&errors),
+    ))
+}
+
+/// The violation clauses of [`validate_enum_fields`], in the order of
+/// `fields`, for a caller that joins them with the clauses of other members.
+pub(crate) fn enum_clauses(body: &serde_json::Value, fields: &[EnumField<'_>]) -> Vec<String> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
     };
     let mut errors: Vec<String> = Vec::new();
     for field in fields {
@@ -349,12 +364,7 @@ pub(crate) fn validate_enum_fields(
             });
         }
     }
-    if errors.is_empty() {
-        return Ok(());
-    }
-    Err(DynamoDbError::ValidationException(
-        extenddb_core::error::validation_errors_detected(&errors),
-    ))
+    errors
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept

@@ -184,9 +184,6 @@ pub(crate) async fn handle_update_item_with(
         &ctx.limits,
     )
     .map_err(single_item_write_prefix)?;
-    // The storage layer sizes a desugared legacy update against the item limit
-    // the way the service sizes `AttributeUpdates`, not an expression.
-    maps.legacy_attribute_updates = input.attribute_updates.is_some();
     maps.finished_item_sizing = finished_item_sizing;
 
     // No UpdateExpression and no AttributeUpdates: no-op upsert.

@@ -570,6 +570,79 @@ mod tests {
     }
 
     #[test]
+    fn a_key_schema_naming_one_attribute_twice_is_refused_before_the_definitions_are_read() {
+        // Rows of #1509, measured in us-east-1 on 2026-11-25.
+        let key =
+            |name: &str, key_type: &str| json!({ "AttributeName": name, "KeyType": key_type });
+        let rows = [
+            (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "y"]),
+            (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "x"]),
+            (
+                vec![key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")],
+                vec!["pk", "a", "b"],
+            ),
+            (
+                vec![key("g", "HASH"), key("h", "HASH"), key("g", "RANGE")],
+                vec!["x", "y", "z"],
+            ),
+        ];
+        for (keys, definitions) in rows {
+            let mut c = create("gix");
+            c["Create"]["KeySchema"] = json!(keys);
+            let defined: Vec<Value> = definitions
+                .iter()
+                .map(|n| json!({ "AttributeName": n, "AttributeType": "S" }))
+                .collect();
+            let request: UpdateTableInput = serde_json::from_value(json!({
+                "TableName": "t",
+                "AttributeDefinitions": defined,
+                "GlobalSecondaryIndexUpdates": [c],
+            }))
+            .unwrap();
+            assert_eq!(
+                message(validate_gsi_updates(&request)),
+                extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE,
+                "{keys:?} {definitions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_name_with_too_few_definitions_gets_the_count_sentence() {
+        // Rows measured by a reviewer on 2026-12-08: `[g HASH, g HASH]` with
+        // `g` defined, with `[]`, and with no `AttributeDefinitions` at all.
+        let mut c = create("gix");
+        c["Create"]["KeySchema"] = json!([
+            { "AttributeName": "g", "KeyType": "HASH" },
+            { "AttributeName": "g", "KeyType": "HASH" },
+        ]);
+        for defined in [
+            json!([{ "AttributeName": "g", "AttributeType": "S" }]),
+            json!([]),
+        ] {
+            let request: UpdateTableInput = serde_json::from_value(json!({
+                "TableName": "t",
+                "AttributeDefinitions": defined,
+                "GlobalSecondaryIndexUpdates": [c.clone()],
+            }))
+            .unwrap();
+            assert_eq!(
+                message(validate_gsi_updates(&request)),
+                extenddb_core::validation::TOO_FEW_DEFINITIONS
+            );
+        }
+        let request: UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [c],
+        }))
+        .unwrap();
+        assert_eq!(
+            message(validate_gsi_updates(&request)),
+            "One or more parameter values were invalid: AttributeDefinitions is not specified for index: gix"
+        );
+    }
+
+    #[test]
     fn an_index_name_is_refused_at_its_member_path() {
         // One clause per failed constraint, the length first. DynamoDB's
         // answers were measured 2026-10-24 (the U+0000 rows), 2026-11-14
