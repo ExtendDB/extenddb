@@ -606,6 +606,39 @@ fn set_list_index_beyond_bounds_appends() {
     assert_eq!(list[3], AttributeValue::S("appended".into()));
 }
 
+/// The SET clauses that write indexes past the end of one list append their
+/// values in index order, whatever the clause order. `l` is `[a, b, c, d, e]`
+/// before each update (measured 2026-12-12, us-east-1, `UpdateItem`, each
+/// request twice).
+#[test]
+fn set_indexes_past_the_end_append_in_index_order() {
+    let s = |v: &str| AttributeValue::S(v.to_owned());
+    let list =
+        |letters: &str| AttributeValue::L(letters.chars().map(|c| s(&c.to_string())).collect());
+    let values = HashMap::from([
+        ("x".to_owned(), s("X")),
+        ("y".to_owned(), s("Y")),
+        ("z".to_owned(), s("Z")),
+    ]);
+    for (expression, expected) in [
+        ("SET l[99] = :x, l[98] = :y", "abcdeYX"),
+        ("SET l[30] = :x, l[10] = :y, l[20] = :z", "abcdeYZX"),
+        ("SET l[7] = :x, l[5] = :y", "abcdeYX"),
+        ("SET l[99] = :x, l[98] = :y REMOVE l[0]", "bcdeYX"),
+        ("SET l[6] = :x, l[0] = :y, l[5] = :z", "YbcdeZX"),
+        ("SET l[98] = :x, l[99] = :y", "abcdeXY"),
+        ("SET l[9] = :x, l[0] = :y", "YbcdeX"),
+    ] {
+        let mut item = BTreeMap::from([("l".to_owned(), list("abcde"))]);
+        apply(expression, &mut item, HashMap::new(), values.clone()).unwrap();
+        assert_eq!(
+            item,
+            BTreeMap::from([("l".to_owned(), list(expected))]),
+            "`{expression}`"
+        );
+    }
+}
+
 #[test]
 fn set_list_index_within_bounds_replaces() {
     let mut item = BTreeMap::new();
