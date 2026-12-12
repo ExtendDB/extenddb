@@ -1,23 +1,34 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `extenddb catalog-check` — integrity check for catalog and data databases.
+//! `extenddb catalog-check`: integrity check for the catalog and data databases.
 //!
-//! Detects orphaned data/GSI tables, missing data tables, and catalog
-//! inconsistencies. Refuses to run while the server is up (PID file check).
+//! Detects data relations no catalog row names, catalog rows whose data
+//! relations are gone, and catalog inconsistencies. Refuses to run while the
+//! server is up (PID file check).
 //!
-//! This command uses raw `sqlx` queries intentionally. It is a diagnostic
-//! tool that runs outside the server process and needs direct database
-//! access to cross-reference catalog metadata against physical `PostgreSQL`
-//! tables. Routing through the storage abstraction would defeat the purpose
-//! of an independent integrity check.
-
-use std::collections::HashSet;
+//! The data relations are named by the storage backend from catalog ids, so
+//! checks 1 and 2 run through the backend's `DiagnosticsStore`, which
+//! computes the expected names with the same functions the engine uses to
+//! create them. Checks 3 and 4 read the catalog with raw `sqlx` queries, as
+//! the command always has; they need direct access to cross-reference catalog
+//! rows against each other.
+//!
+//! Only a PostgreSQL catalog answers those queries, so the command opens a
+//! PostgreSQL connection on PostgreSQL only. Another backend's connection
+//! string is not a PostgreSQL URL, and it can hold that backend's password.
+//! On another backend checks 3 and 4 do not run, checks 1 and 2 run if its
+//! `DiagnosticsStore` implements them, and the command prints each check
+//! that did not run with the reason.
 
 use clap::Args;
 use sqlx::postgres::PgPoolOptions;
 
 use extenddb_config as config;
+use extenddb_storage::diagnostics::{DiagError, OrphanDrop, StorageRelationCheck};
+
+/// Why checks 3 and 4 do not run on a backend other than PostgreSQL.
+const POSTGRES_ONLY: &str = "this check runs on PostgreSQL only";
 
 #[derive(Args)]
 pub struct CatalogCheckArgs {
@@ -30,11 +41,11 @@ pub struct CatalogCheckArgs {
     fix: bool,
 }
 
-// Linear sequence of 4 independent checks — splitting into helpers would scatter
-// the logic without improving readability, and each helper would need the same
-// pool/fix parameters threaded through.
+// A linear sequence of 4 independent checks. Splitting it into helpers would
+// scatter the logic without improving readability, and each helper would need
+// the same pool and fix parameters threaded through.
 #[allow(clippy::too_many_lines)]
-pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
+pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
     if !std::path::Path::new(&args.config).exists() {
         anyhow::bail!(
             "Config file '{}' not found. Run 'extenddb init' to set up a deployment, \
@@ -46,164 +57,226 @@ pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
     let port = app_config.server.port;
     let run_dir = config::expand_tilde(&app_config.server.run_dir);
 
-    // Refuse to run while server is up.
-    let pid_path = extenddb_config::pid_file_path(&run_dir, port);
-    if let Ok(contents) = std::fs::read_to_string(&pid_path)
-        && let Ok(pid) = contents.trim().parse::<i32>()
-        && crate::util::is_process_alive(pid)
-    {
-        anyhow::bail!(
-            "Server is running (PID {pid}). Stop it with `extenddb stop` before \
-                     running catalog-check."
-        );
+    // Refuse to run while server is up. A server configured with port 0
+    // names its PID file for the port the system gave it, so then every PID
+    // file in the run directory counts.
+    let pid_paths: Vec<std::path::PathBuf> = if port == 0 {
+        std::fs::read_dir(&run_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("extenddb-") && name.ends_with(".pid"))
+            })
+            .collect()
+    } else {
+        vec![extenddb_config::pid_file_path(&run_dir, port)]
+    };
+    for pid_path in pid_paths {
+        if let Ok(contents) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = contents.trim().parse::<i32>()
+            && crate::util::is_process_alive(pid)
+        {
+            anyhow::bail!(
+                "Server is running (PID {pid}). Stop it with `extenddb stop` before \
+                 running catalog-check."
+            );
+        }
     }
 
     println!("=== extenddb catalog-check ===");
     let mut errors = 0u32;
+    let mut not_run = 0u32;
 
-    // Connect to catalog.
-    let catalog_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(app_config.storage.connection_config())
-        .await
-        .map_err(|e| anyhow::anyhow!("Cannot connect to catalog: {e}"))?;
-    println!("Connected to catalog.");
-
-    // Connect to data database.
-    let data_conn: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM settings WHERE key = 'data_database_connection_string'")
-            .fetch_optional(&catalog_pool)
-            .await?;
-    let Some((data_conn_str,)) = data_conn else {
-        anyhow::bail!("No data database connection string in settings. Run `extenddb init`.");
+    // Connect to catalog, on PostgreSQL only (see the module comment).
+    let catalog_pool = if crate::util::is_postgres() {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(app_config.storage.connection_config())
+            .await
+            .map_err(|e| anyhow::anyhow!("Cannot connect to catalog: {e}"))?;
+        println!("Connected to catalog.");
+        Some(pool)
+    } else {
+        None
     };
-    let data_conn_str = data_connection_text(&catalog_pool, &app_config, data_conn_str).await?;
-    let data_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&data_conn_str)
-        .await
-        .map_err(|e| anyhow::anyhow!("Cannot connect to data database: {e}"))?;
-    println!("Connected to data database.");
+
+    // The key that opens the data database connection string row of a
+    // catalog with a key ring: the KEK of `[auth.encryption] key_file`, read
+    // after the locked key store is set up, as `verify` reads it (RFC-0000
+    // sections 7 and 12). Without `key_file`, the catalog key, which opens no
+    // such row.
+    let key_source = crate::util::status_key_source(&app_config, true)?;
+
+    // On another backend, the catalog status as `verify` reads it, before
+    // the diagnostics store opens: the read writes nothing, so a catalog
+    // that no `init` created is refused and not created.
+    if catalog_pool.is_none()
+        && let Some(migrations) = extenddb_storage::migrations::installed()
+    {
+        use extenddb_storage::migrations::{CatalogStatus, MigrationError, Target, advice};
+        let location = app_config.storage.connection_config();
+        let target = Target {
+            key_source: key_source.clone(),
+            ..Target::at(location)
+        };
+        let refusal = match migrations.status(&target).await {
+            Ok(status @ CatalogStatus::Uninitialized) => Some(MigrationError::Status(status)),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(e) = refusal {
+            let shown = config::redact_password(location);
+            let advice = advice::AdviceFor::new(
+                release,
+                shown,
+                Some(migrations),
+                &target,
+                Some(&args.config),
+            );
+            anyhow::bail!("{}", advice::error_message(&e, &advice.advice()));
+        }
+        println!("Connected to catalog.");
+    }
+
+    // The backend's own view of its data relations. It connects to the data
+    // database the catalog names, and refuses a catalog that names none, as
+    // this command always has.
+    let diag_store = extenddb_storage::diagnostics_store::create_diagnostics_store(
+        app_config.storage.connection_config(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("Cannot open the storage backend's diagnostics: {e}"))?;
+    // A store that does not implement the comparison gives the reason that
+    // checks 1 and 2 print.
+    let compared = diag_store.check_storage_relations(&key_source).await;
+    let (relations, relations_not_run) = match compared {
+        Ok(relations) => {
+            println!("Compared data relations with the catalog.");
+            (relations, None)
+        }
+        Err(DiagError::Unsupported(reason)) => (StorageRelationCheck::default(), Some(reason)),
+        Err(DiagError::NotConfigured(msg)) => anyhow::bail!("{msg}"),
+        Err(e) => anyhow::bail!("Cannot compare data relations with the catalog: {e}"),
+    };
     println!();
 
-    // Build expected set from catalog: base tables and GSI tables.
-    // Include CREATING tables — they have data tables even before transitioning
-    // to ACTIVE. Excluding them would flag their data tables as orphaned.
-    let catalog_tables: Vec<(String, String)> = sqlx::query_as(
-        "SELECT account_id, table_name FROM tables \
-         WHERE table_status IN ('ACTIVE', 'CREATING')",
-    )
-    .fetch_all(&catalog_pool)
-    .await?;
-
-    let catalog_indexes: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT t.account_id, t.table_name, i.index_name \
-         FROM indexes i JOIN tables t ON i.table_id = t.table_id \
-         WHERE t.table_status IN ('ACTIVE', 'CREATING')",
-    )
-    .fetch_all(&catalog_pool)
-    .await?;
-
-    let mut expected: HashSet<String> = HashSet::new();
-    for (acct, name) in &catalog_tables {
-        expected.insert(format!("_ddb_{acct}_{name}"));
-    }
-    for (acct, name, idx) in &catalog_indexes {
-        expected.insert(format!("_ddb_{acct}_{name}__gsi__{idx}"));
-    }
-
-    // Get actual tables in data database (only _ddb_ prefixed).
-    let actual_tables: Vec<(String,)> = sqlx::query_as(
-        "SELECT tablename FROM pg_tables \
-         WHERE schemaname = 'public' AND tablename LIKE '_ddb_%'",
-    )
-    .fetch_all(&data_pool)
-    .await?;
-
-    let actual: HashSet<String> = actual_tables.into_iter().map(|(n,)| n).collect();
-
-    // Check 1: Orphaned data tables (in data DB but not in catalog).
+    // Check 1: Orphaned data tables (in data DB but no catalog row names them).
     println!("--- Checking for orphaned data tables...");
-    let orphaned: Vec<&String> = actual.difference(&expected).collect();
-    if orphaned.is_empty() {
+    if let Some(reason) = &relations_not_run {
+        println!("  NOT RUN: {reason}");
+        not_run += 1;
+    } else if relations.orphaned.is_empty() {
         println!("  OK: No orphaned tables.");
     } else {
-        println!("  FOUND: {} orphaned table(s):", orphaned.len());
-        for name in &orphaned {
+        println!("  FOUND: {} orphaned table(s):", relations.orphaned.len());
+        for name in &relations.orphaned {
             println!("    - {name}");
         }
-        errors += u32::try_from(orphaned.len()).unwrap_or(u32::MAX);
+        errors += u32::try_from(relations.orphaned.len()).unwrap_or(u32::MAX);
 
         if args.fix {
             println!("  Cleaning up orphaned tables...");
-            for name in &orphaned {
-                // Table names are from pg_tables (trusted), but quote anyway.
-                let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-                let ddl = format!("DROP TABLE IF EXISTS {quoted}");
-                match sqlx::query(&ddl).execute(&data_pool).await {
-                    Ok(_) => println!("    Dropped: {name}"),
-                    Err(e) => println!("    FAILED to drop {name}: {e}"),
+            // The backend waits for the index changes in flight, checks each
+            // relation against the catalog again, and drops each one that no
+            // row names with a short lock wait of its own.
+            match diag_store
+                .drop_orphaned_relations(&key_source, relations.orphaned.clone())
+                .await
+            {
+                Ok(outcomes) => {
+                    for (name, outcome) in &outcomes {
+                        match outcome {
+                            OrphanDrop::Dropped => println!("    Dropped: {name}"),
+                            OrphanDrop::AlreadyGone => println!(
+                                "    Already gone: {name} (another session dropped it first)"
+                            ),
+                            OrphanDrop::Kept(reason) => println!("    Kept: {name} ({reason})"),
+                            OrphanDrop::Failed(e) => println!("    FAILED to drop {name}: {e}"),
+                        }
+                    }
                 }
+                Err(e) => println!("  FAILED to clean up orphaned tables: {e}"),
             }
         }
     }
 
-    // Check 2: Missing data tables (in catalog but not in data DB).
+    // Check 2: Missing data tables (a catalog row names them, data DB lacks them).
     println!("--- Checking for missing data tables...");
-    let missing: Vec<&String> = expected.difference(&actual).collect();
-    if missing.is_empty() {
+    if let Some(reason) = &relations_not_run {
+        println!("  NOT RUN: {reason}");
+        not_run += 1;
+    } else if relations.missing.is_empty() {
         println!("  OK: All catalog tables have backing data tables.");
     } else {
-        println!("  FOUND: {} missing data table(s):", missing.len());
-        for name in &missing {
-            println!("    - {name}");
+        println!(
+            "  FOUND: {} missing data table(s):",
+            relations.missing.len()
+        );
+        for entry in &relations.missing {
+            println!("    - {} ({})", entry.relation, entry.owner);
         }
-        errors += u32::try_from(missing.len()).unwrap_or(u32::MAX);
+        errors += u32::try_from(relations.missing.len()).unwrap_or(u32::MAX);
     }
 
     // Check 3: Indexes without parent table in catalog.
     println!("--- Checking for orphaned index catalog entries...");
-    let orphaned_indexes: Vec<(String,)> = sqlx::query_as(
-        "SELECT i.index_name FROM indexes i \
-         LEFT JOIN tables t ON i.table_id = t.table_id \
-         WHERE t.table_id IS NULL",
-    )
-    .fetch_all(&catalog_pool)
-    .await?;
-    if orphaned_indexes.is_empty() {
-        println!("  OK: No orphaned index catalog entries.");
-    } else {
-        println!(
-            "  FOUND: {} orphaned index catalog entries:",
-            orphaned_indexes.len()
-        );
-        for (name,) in &orphaned_indexes {
-            println!("    - {name}");
+    if let Some(catalog_pool) = &catalog_pool {
+        let orphaned_indexes: Vec<(String,)> = sqlx::query_as(
+            "SELECT i.index_name FROM indexes i \
+             LEFT JOIN tables t ON i.table_id = t.table_id \
+             WHERE t.table_id IS NULL",
+        )
+        .fetch_all(catalog_pool)
+        .await?;
+        if orphaned_indexes.is_empty() {
+            println!("  OK: No orphaned index catalog entries.");
+        } else {
+            println!(
+                "  FOUND: {} orphaned index catalog entries:",
+                orphaned_indexes.len()
+            );
+            for (name,) in &orphaned_indexes {
+                println!("    - {name}");
+            }
+            errors += u32::try_from(orphaned_indexes.len()).unwrap_or(u32::MAX);
         }
-        errors += u32::try_from(orphaned_indexes.len()).unwrap_or(u32::MAX);
+    } else {
+        println!("  NOT RUN: {POSTGRES_ONLY}");
+        not_run += 1;
     }
 
     // Check 4: Tables stuck in transitional states.
     println!("--- Checking for stuck transitions...");
-    let stuck: Vec<(String, String)> = sqlx::query_as(
-        "SELECT table_name, table_status FROM tables \
-         WHERE table_status IN ('CREATING', 'DELETING') \
-         AND status_transition_at < NOW() - INTERVAL '10 minutes'",
-    )
-    .fetch_all(&catalog_pool)
-    .await?;
-    if stuck.is_empty() {
-        println!("  OK: No stuck transitions.");
-    } else {
-        println!("  FOUND: {} stuck table(s):", stuck.len());
-        for (name, status) in &stuck {
-            println!("    - {name} ({status})");
+    if let Some(catalog_pool) = &catalog_pool {
+        let stuck: Vec<(String, String)> = sqlx::query_as(
+            "SELECT table_name, table_status FROM tables \
+             WHERE table_status IN ('CREATING', 'DELETING') \
+             AND status_transition_at < NOW() - INTERVAL '10 minutes'",
+        )
+        .fetch_all(catalog_pool)
+        .await?;
+        if stuck.is_empty() {
+            println!("  OK: No stuck transitions.");
+        } else {
+            println!("  FOUND: {} stuck table(s):", stuck.len());
+            for (name, status) in &stuck {
+                println!("    - {name} ({status})");
+            }
+            errors += u32::try_from(stuck.len()).unwrap_or(u32::MAX);
         }
-        errors += u32::try_from(stuck.len()).unwrap_or(u32::MAX);
+    } else {
+        println!("  NOT RUN: {POSTGRES_ONLY}");
+        not_run += 1;
     }
 
     println!();
-    if errors == 0 {
+    if errors == 0 && not_run > 0 {
+        println!("=== 0 issue(s) found; {not_run} check(s) did not run ===");
+    } else if errors == 0 {
         println!("=== HEALTHY: All catalog checks passed ===");
     } else {
         println!("=== {errors} issue(s) found ===");
@@ -214,49 +287,4 @@ pub async fn run(args: CatalogCheckArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-/// The data database connection string that the row `stored` holds: the
-/// row as it is in a catalog without a key ring; with a ring, the row
-/// decrypted under a DEK of the ring, which the KEK of `[auth.encryption]
-/// key_file` opens (RFC-0000 section 12). A row that no DEK opens is
-/// refused, plaintext included, as every reader but `switch` refuses it.
-async fn data_connection_text(
-    catalog: &sqlx::PgPool,
-    app_config: &config::AppConfig,
-    stored: String,
-) -> anyhow::Result<zeroize::Zeroizing<String>> {
-    use extenddb_storage::key_ring::{KEY_RING_SETTING, open_ring};
-    use extenddb_storage::secret_keys::CATALOG_ID_SETTING;
-    use extenddb_storage::server_components::KeySource;
-
-    let setting = async |key: &str| -> anyhow::Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = $1")
-            .bind(key)
-            .fetch_optional(catalog)
-            .await?;
-        Ok(row.map(|(value,)| value))
-    };
-    let Some(ring) = setting(KEY_RING_SETTING).await? else {
-        return Ok(zeroize::Zeroizing::new(stored));
-    };
-    let KeySource::Kek(kek) = extenddb_server::key_file::key_source(&app_config.auth.encryption)
-        .map_err(anyhow::Error::msg)?
-    else {
-        anyhow::bail!(
-            "The catalog has a key ring, so its data database connection string is encrypted. \
-             Set [auth.encryption] key_file to the KEK file that the ring names"
-        );
-    };
-    let catalog_id = setting(CATALOG_ID_SETTING).await?;
-    let open = open_ring(&ring, catalog_id.as_deref(), &kek).map_err(|e| anyhow::anyhow!("{e}"))?;
-    open.deks
-        .iter()
-        .find_map(|dek| dek.decrypt_setting(&stored).ok())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No DEK of the key ring opens the data_database_connection_string row. Run \
-                 `extenddb encryption-key status`"
-            )
-        })
 }

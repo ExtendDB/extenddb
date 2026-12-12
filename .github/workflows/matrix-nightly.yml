@@ -480,3 +480,84 @@ jobs:
           name: kill-point-logs-cassandra
           path: kill-point-logs
           if-no-files-found: ignore
+
+  # The Cassandra direct and TTL integration tests on three nodes, with the
+  # catalog and account keyspaces of the tests at replication factor (RF) 3
+  # (#1152). On one node or at RF 1, every consistency level reads and
+  # writes the one replica, so a statement at the wrong level still passes.
+  # At RF 3, a read at ONE can miss a write that the other replicas
+  # acknowledged. The catalog migration tests already run on two nodes in
+  # integration-cassandra.yml. This job is not a required check.
+  cassandra-rf3:
+    runs-on: extenddb_ubuntu-2404_4-core
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Start a three-node cluster
+        id: cluster
+        # As cassandra-two-nodes starts two, with 1 GB of heap per node on
+        # the 16 GB runner. PasswordAuthenticator is set in cassandra.yaml
+        # before the first start of each node, as cassandra-storage runs
+        # these tests with it.
+        run: |
+          docker network create cassandra-rf3
+          docker run --rm --entrypoint cat cassandra:4.1 /etc/cassandra/cassandra.yaml |
+            sed 's/^authenticator: .*/authenticator: PasswordAuthenticator/' > "$RUNNER_TEMP/cassandra.yaml"
+          for node in 1 2 3; do
+            seeds=()
+            if [ "$node" != 1 ]; then
+              seeds=(-e CASSANDRA_SEEDS=cassandra-rf3-1)
+            fi
+            docker create --name "cassandra-rf3-$node" --network cassandra-rf3 \
+              -p "127.0.0.1:$((9041 + node)):9042" "${seeds[@]}" \
+              -e CASSANDRA_CLUSTER_NAME=extenddb-ci \
+              -e HEAP_NEWSIZE=128M -e MAX_HEAP_SIZE=1024M cassandra:4.1
+            docker cp "$RUNNER_TEMP/cassandra.yaml" "cassandra-rf3-$node:/etc/cassandra/cassandra.yaml"
+            docker start "cassandra-rf3-$node"
+            for i in $(seq 1 120); do
+              if docker exec "cassandra-rf3-$node" cqlsh -u cassandra -p cassandra \
+                  -e 'SELECT release_version FROM system.local' >/dev/null 2>&1; then
+                echo "cassandra-rf3-$node ready after ${i} tries"
+                break
+              fi
+              if [ "$i" = 120 ]; then
+                echo "cassandra-rf3-$node did not become ready" >&2; exit 1
+              fi
+              sleep 2
+            done
+          done
+          for i in $(seq 1 60); do
+            if [ "$(docker exec cassandra-rf3-1 nodetool status | grep -c '^UN')" = 3 ]; then
+              docker exec cassandra-rf3-1 nodetool status
+              exit 0
+            fi
+            sleep 2
+          done
+          docker exec cassandra-rf3-1 nodetool status
+          echo "the three nodes did not join" >&2; exit 1
+      - name: Direct storage-trait integration tests at RF 3
+        run: cargo test -p extenddb-storage-cassandra --features test-hooks --test direct_integration
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
+          EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR: 3
+      - name: TTL integration tests at RF 3
+        # Also after the direct tests fail, but not without the cluster.
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: cargo test -p extenddb-storage-cassandra --test ttl_integration -- --test-threads=1
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
+          EXTENDDB_TEST_CASSANDRA_REPLICATION_FACTOR: 3
+      # The containers carry fixed names and publish 9042 to 9044, so a
+      # runner that is not ephemeral needs them gone before its next run.
+      - name: Remove the three nodes
+        if: always()
+        run: |
+          docker rm -f -v cassandra-rf3-1 cassandra-rf3-2 cassandra-rf3-3 || true
+          docker network rm cassandra-rf3 || true

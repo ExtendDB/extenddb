@@ -53,10 +53,10 @@ concurrency:
 
 jobs:
   notices-current:
-    # Dedicated ExtendDB runner group (Ubuntu 24.04, 4 vCPU / 16 GB, capped at
-    # 20 concurrent). ubuntu-latest is an Amazon-wide shared pool where our jobs
-    # waited 10-90 minutes to start (2026-09-29/30); see integration.yml.
-    runs-on: extenddb_ubuntu-2404_4-core
+    # Pull requests run on ubuntu-24.04 and every other event on the ExtendDB
+    # runner group. PR_RUNNER changes the label of pull requests from branches
+    # of this repository. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
