@@ -1,0 +1,225 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+
+use super::*;
+use crate::expression::{parse_condition, parse_projection, parse_update, tokenize};
+use crate::types::{IndexInfo, IndexType, KeyType, Projection, ProjectionType};
+
+fn schema(names: &[&str]) -> Vec<KeySchemaElement> {
+    names
+        .iter()
+        .zip([KeyType::Hash, KeyType::Range])
+        .map(|(name, key_type)| KeySchemaElement {
+            attribute_name: (*name).to_owned(),
+            key_type,
+        })
+        .collect()
+}
+
+fn index(name: &str, index_type: IndexType, keys: &[&str]) -> IndexInfo {
+    IndexInfo {
+        index_name: name.to_owned(),
+        index_id: name.to_owned(),
+        index_type,
+        key_schema: schema(keys),
+        projection: Projection {
+            projection_type: ProjectionType::All,
+            non_key_attributes: None,
+        },
+    }
+}
+
+/// The tables measured on 2026-12-12: `t1` with the indexes `lsi1` (sort key
+/// `lsi1sk`), `lsi2` (`lsi2sk`), `gsi1` (`lsi1sk`) and `gsi2` (`lsi1sk`,
+/// `lsi2sk`); `t3` with `a-lsi` (sort key `la`), `z-gsi` (`gz`) and `b-gsi`
+/// (`gb`), the global ones created in that order.
+fn table(name: &str) -> TableKeyInfo {
+    use IndexType::{Gsi, Lsi};
+    let (gsis, lsis) = match name {
+        "t1" => (
+            vec![
+                index("gsi1", Gsi, &["lsi1sk"]),
+                index("gsi2", Gsi, &["lsi1sk", "lsi2sk"]),
+            ],
+            vec![
+                index("lsi1", Lsi, &["pk", "lsi1sk"]),
+                index("lsi2", Lsi, &["pk", "lsi2sk"]),
+            ],
+        ),
+        _ => (
+            vec![index("z-gsi", Gsi, &["gz"]), index("b-gsi", Gsi, &["gb"])],
+            vec![index("a-lsi", Lsi, &["pk", "la"])],
+        ),
+    };
+    TableKeyInfo {
+        key_schema: schema(&["pk", "sk"]),
+        base_key_schema: schema(&["pk", "sk"]),
+        global_secondary_indexes: gsis,
+        local_secondary_indexes: lsis,
+        ..TableKeyInfo::default()
+    }
+}
+
+fn maps() -> ExpressionMaps {
+    ExpressionMaps::new(
+        HashMap::from([("alias".to_owned(), "pk".to_owned())]),
+        HashMap::new(),
+    )
+}
+
+/// The message of a refusal, `None` for no refusal.
+fn message(outcome: Result<(), DynamoDbError>) -> Option<String> {
+    match outcome {
+        Ok(()) => None,
+        Err(DynamoDbError::ValidationException(message)) => Some(message),
+        Err(other) => panic!("not a ValidationException: {other:?}"),
+    }
+}
+
+fn refusal(key: Option<&str>) -> Option<String> {
+    key.map(|key| format!("{CONDITION_KEY_REFUSAL}{key}"))
+}
+
+/// A condition or an update of the table, and the key that the refusal
+/// names, by the rule measured on `DynamoDB` on 2026-12-12. `None` stands for
+/// no such refusal: `DynamoDB` serves the request, or refuses it with another
+/// text.
+const WRITE_ROWS: &[(&str, &str, Option<&str>)] = &[
+    ("t1", "attribute_exists(pk.leaf)", Some("pk")),
+    ("t1", "lsi2sk.leaf = :v", Some("lsi2sk")),
+    ("t1", "sk[0] = :v", Some("sk")),
+    ("t1", "#alias.leaf = :v", Some("pk")),
+    ("t1", "note = pk.leaf", Some("pk")),
+    ("t1", "size(sk.leaf) > :n", Some("sk")),
+    (
+        "t1",
+        "attribute_exists(lsi2sk.leaf) AND attribute_exists(pk.leaf)",
+        Some("pk"),
+    ),
+    (
+        "t1",
+        "attribute_exists(sk.leaf) AND attribute_exists(pk.leaf)",
+        Some("sk"),
+    ),
+    (
+        "t1",
+        "attribute_exists(pk.leaf) AND attribute_exists(sk.leaf)",
+        Some("pk"),
+    ),
+    (
+        "t1",
+        "attribute_exists(lsi2sk.leaf) AND attribute_exists(lsi1sk.leaf)",
+        Some("lsi1sk"),
+    ),
+    ("t1", "attribute_exists(note.leaf) AND pk = :v", None),
+    (
+        "t3",
+        "attribute_exists(gz.leaf) AND attribute_exists(la.leaf)",
+        Some("la"),
+    ),
+    (
+        "t3",
+        "attribute_exists(gz.leaf) AND attribute_exists(gb.leaf)",
+        Some("gb"),
+    ),
+    ("t1", "SET lsi1sk.leaf = :v", Some("lsi1sk")),
+    ("t1", "SET lsi1sk[0] = :v", Some("lsi1sk")),
+    ("t1", "REMOVE lsi1sk.leaf", Some("lsi1sk")),
+    ("t1", "SET note = lsi1sk.leaf", Some("lsi1sk")),
+    ("t1", "SET lsi1sk.leaf = :v, note = pk.leaf", Some("pk")),
+    (
+        "t1",
+        "SET lsi2sk.leaf = :v, lsi1sk.leaf = :v",
+        Some("lsi1sk"),
+    ),
+    ("t3", "SET gz.leaf = :v, la.leaf = :v", Some("la")),
+    ("t1", "SET note.leaf = :v", None),
+];
+
+#[test]
+fn write_paths_into_keys_are_refused_with_the_key_the_service_names() {
+    for (name, text, key) in WRITE_ROWS {
+        let tokens = tokenize(text).unwrap();
+        let paths = if text.starts_with("SET") || text.starts_with("REMOVE") {
+            update_paths(&parse_update(&tokens).unwrap())
+                .into_iter()
+                .map(<[PathElement]>::to_vec)
+                .collect::<Vec<_>>()
+        } else {
+            expression_paths(&parse_condition(&tokens).unwrap())
+                .into_iter()
+                .map(<[PathElement]>::to_vec)
+                .collect()
+        };
+        let outcome =
+            refuse_write_path_into_key(paths.iter().map(Vec::as_slice), &maps(), &table(name));
+        assert_eq!(message(outcome), refusal(*key), "{name}: {text}");
+    }
+}
+
+/// A projection (no `=`) or a filter of a read of `t1`, through the index
+/// named (`-` for the table), with `skip_read_keys` (a Query's filter), and
+/// the key that the refusal names, by the rule measured on `DynamoDB` on
+/// 2026-12-12. `None` stands for no such refusal: `DynamoDB` serves the
+/// request, or refuses it with another text.
+const READ_ROWS: &[(&str, bool, &str, Option<&str>)] = &[
+    ("-", false, "pk.leaf", Some("pk")),
+    ("-", false, "pk[0]", Some("pk")),
+    ("-", false, "#alias.leaf", Some("pk")),
+    ("-", false, "sk.leaf, pk.leaf", Some("sk")),
+    ("-", false, "lsi1sk.leaf, lsi2sk[1].leaf", None),
+    ("-", false, "pk.leaf = :v AND sk.leaf = :v", Some("pk")),
+    ("-", false, "sk.leaf = :v AND pk.leaf = :v", Some("sk")),
+    ("-", false, "lsi1sk.leaf = :v", None),
+    ("gsi1", false, "lsi1sk.leaf", Some("lsi1sk")),
+    ("gsi1", false, "pk.leaf", Some("pk")),
+    ("gsi1", false, "lsi2sk.leaf", None),
+    (
+        "gsi1",
+        false,
+        "lsi1sk.leaf = :v AND pk.leaf = :v",
+        Some("lsi1sk"),
+    ),
+    ("lsi1", false, "lsi2sk.leaf = :v", None),
+    ("gsi1", true, "pk.leaf = :v", Some("pk")),
+    ("gsi1", true, "sk.leaf = :v", Some("sk")),
+    ("lsi1", true, "sk.leaf = :v", Some("sk")),
+    ("gsi1", true, "lsi1sk.leaf = :v", None),
+    ("-", true, "sk.leaf = :v", None),
+];
+
+#[test]
+fn read_paths_into_keys_are_refused_with_the_key_the_service_names() {
+    for (index_name, skip_read_keys, text, key) in READ_ROWS {
+        let mut key_info = table("t1");
+        if let Some(index) = key_info
+            .global_secondary_indexes
+            .iter()
+            .chain(&key_info.local_secondary_indexes)
+            .find(|index| index.index_name == *index_name)
+        {
+            key_info.key_schema = index.key_schema.clone();
+        }
+        let tokens = tokenize(text).unwrap();
+        let paths: Vec<Vec<PathElement>> = if text.contains('=') {
+            expression_paths(&parse_condition(&tokens).unwrap())
+                .into_iter()
+                .map(<[PathElement]>::to_vec)
+                .collect()
+        } else {
+            parse_projection(&tokens).unwrap()
+        };
+        let roots = deep_path_roots(paths.iter().map(Vec::as_slice), &maps()).unwrap();
+        assert_eq!(
+            message(refuse_read_path_into_key(
+                &roots,
+                &key_info,
+                *skip_read_keys
+            )),
+            refusal(*key),
+            "{index_name} {skip_read_keys}: {text}"
+        );
+    }
+}

@@ -8,6 +8,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::{expression_paths, refuse_write_path_into_key};
 use extenddb_core::types::{PutItemInput, PutItemOutput, ReturnValues, item_size_bytes};
 
 use crate::OperationContext;
@@ -206,6 +207,20 @@ pub async fn handle_put_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+
+    // A condition path into a key attribute comes after the item's index key
+    // checks, which the storage layer runs (measured 2026-12-12).
+    if let Some(ref condition) = condition
+        && let Err(refusal) =
+            refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)
+    {
+        extenddb_core::validation::validate_index_keys(
+            &input.item,
+            &extenddb_core::validation::index_key_refs(&key_info),
+            &key_info.attribute_definitions,
+        )?;
+        return Err(refusal);
+    }
 
     // The nesting-depth limit applies to every ExpressionAttributeValue on the
     // single-item write paths, condition-only placeholders included: measured

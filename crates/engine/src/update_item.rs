@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::expression::{
+    ExpressionMaps, PathElement, UpdateAction, expression_paths, refuse_write_path_into_key,
+    update_paths,
+};
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
     item_size_bytes,
@@ -262,23 +265,20 @@ pub(crate) async fn handle_update_item_with(
     // when the condition would fail or another action could not be applied.
     // A value computed from the existing item is checked by the storage layer
     // on the written item instead.
-    {
-        let idx_refs: Vec<extenddb_core::validation::IndexKeyRef<'_>> = key_info
-            .global_secondary_indexes
-            .iter()
-            .chain(key_info.local_secondary_indexes.iter())
-            .map(|idx| extenddb_core::validation::IndexKeyRef {
-                index_name: &idx.index_name,
-                key_schema: &idx.key_schema,
-            })
-            .collect();
-        extenddb_core::validation::validate_index_key_literal_operands(
-            &actions,
-            &idx_refs,
-            &key_info.attribute_definitions,
-            &maps,
-        )?;
+    extenddb_core::validation::validate_index_key_literal_operands(
+        &actions,
+        &extenddb_core::validation::index_key_refs(&key_info),
+        &key_info.attribute_definitions,
+        &maps,
+    )?;
+
+    // A path into a key attribute in the condition, then in the update
+    // (measured 2026-12-12: `SET note = pk.leaf` with the condition
+    // `lsi1sk.leaf = :v` names lsi1sk).
+    if let Some(ref condition) = condition {
+        refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
     }
+    refuse_write_path_into_key(update_paths(&actions), &maps, &key_info)?;
 
     let return_old = matches!(
         input.return_values,

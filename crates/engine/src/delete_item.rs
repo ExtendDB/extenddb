@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::{expression_paths, refuse_write_path_into_key};
 use extenddb_core::types::{DeleteItemInput, DeleteItemOutput, ReturnValues, item_size_bytes};
 
 use crate::OperationContext;
@@ -161,6 +162,11 @@ pub async fn handle_delete_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // A condition path into a key attribute comes after the key checks
+    // (measured 2026-12-12).
+    if let Some(ref condition) = condition {
+        refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
+    }
 
     let return_old = input.return_values == ReturnValues::AllOld;
 

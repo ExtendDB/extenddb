@@ -369,8 +369,7 @@ pub const SCALAR_KEY_REFUSAL: &str = "Key attributes must be scalars; list rando
 /// The refusal of a path into a key attribute among the conditions a write
 /// checks against its item, before the key's name (see
 /// [`condition_key_path`]).
-pub const CONDITION_KEY_REFUSAL: &str = "Key attributes must be scalars; list random access '[]' and map lookup '.' are \
-     not allowed: Key: ";
+pub use crate::expression::CONDITION_KEY_REFUSAL;
 
 /// The key attribute of a condition of a write's WHERE that tests a path
 /// into it against values alone: a comparison with a value on either side,

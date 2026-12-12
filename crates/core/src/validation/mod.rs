@@ -40,8 +40,8 @@ use crate::limits::LimitsConfig;
 use crate::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, DeleteItemInput,
     GetItemInput, Item, KeySchemaElement, KeyType, MAX_VECTOR_INDEXES_PER_TABLE, PutItemInput,
-    ReturnValues, ScalarAttributeType, Select, UpdateItemInput, VECTOR_INDEX_COUNT_LIMIT_CREATE,
-    VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
+    ReturnValues, ScalarAttributeType, Select, TableKeyInfo, UpdateItemInput,
+    VECTOR_INDEX_COUNT_LIMIT_CREATE, VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
 };
 
 /// Validate a table name per Virtual `DynamoDB` rules.
@@ -1936,6 +1936,20 @@ pub struct IndexKeyRef<'a> {
     pub key_schema: &'a [KeySchemaElement],
 }
 
+/// The secondary indexes `key_info` carries, global ones first.
+#[must_use]
+pub fn index_key_refs(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
+    key_info
+        .global_secondary_indexes
+        .iter()
+        .chain(&key_info.local_secondary_indexes)
+        .map(|idx| IndexKeyRef {
+            index_name: &idx.index_name,
+            key_schema: &idx.key_schema,
+        })
+        .collect()
+}
+
 /// The `DynamoDB` type tag for an `AttributeValue`, used in `Actual: <tag>`
 /// error text (e.g. `N`, `L`, `BOOL`).
 fn attribute_value_type_tag(v: &AttributeValue) -> &'static str {
@@ -2111,7 +2125,7 @@ pub fn validate_index_keys(
 
 /// Indexes sorted by name, so the alphabetically-first index that uses a
 /// violating attribute is the one reported.
-fn ordered_indexes<'b, 'a>(indexes: &'b [IndexKeyRef<'a>]) -> Vec<&'b IndexKeyRef<'a>> {
+pub(crate) fn ordered_indexes<'b, 'a>(indexes: &'b [IndexKeyRef<'a>]) -> Vec<&'b IndexKeyRef<'a>> {
     let mut ordered: Vec<&IndexKeyRef<'_>> = indexes.iter().collect();
     ordered.sort_by(|a, b| a.index_name.cmp(b.index_name));
     ordered
