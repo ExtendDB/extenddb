@@ -350,37 +350,35 @@ async fn a_holder_in_another_database_is_no_holder_here() {
     drop_schema(pool, &schema).await;
 }
 
-/// A send of another request reads no committed row while the first send
-/// holds the token; the first send then commits, and a third send of the
-/// other request takes the token only to read the committed row. The
-/// paused send, which finds that third send holding the token with a lock
-/// of its own request, answers IdempotentMismatch from the committed row,
-/// not TransactionInProgress.
-#[tokio::test]
-async fn a_send_after_the_commit_answers_from_the_row_not_from_a_later_holder() {
-    let Some((pool, schema)) = scratch("later").await else {
-        return;
-    };
+/// The answer of a send of `paused_fp` that read no committed row while a
+/// first send of `first_fp` held the token, after the first send committed
+/// and a later send of `later_fp` took the token only to read the committed
+/// row: its own request lock, then the token lock.
+async fn answer_after_the_commit_with_a_later_holder(
+    tag: &str,
+    first_fp: &'static str,
+    paused_fp: &'static str,
+    later_fp: &'static str,
+) -> Option<Result<(), StorageError>> {
+    let (pool, schema) = scratch(tag).await?;
     let token = format!("tok-{schema}");
     let mut first = pool.begin().await.expect("begin the first send");
-    check_idempotency_token_in_tx(&mut first, ACCOUNT, &token, FP_A)
+    check_idempotency_token_in_tx(&mut first, ACCOUNT, &token, first_fp)
         .await
         .expect("the first send takes the token");
     let pause = test_pause::arm(&token);
     let paused = {
         let (pool, token) = (pool.clone(), token.clone());
-        tokio::spawn(async move { send(&pool, ACCOUNT, &token, FP_B, Duration::ZERO).await })
+        tokio::spawn(async move { send(&pool, ACCOUNT, &token, paused_fp, Duration::ZERO).await })
     };
     tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
         .await
         .expect("the send reached its pause");
     first.commit().await.expect("commit the first send");
-    // A send of the other request that took the token after the commit:
-    // its own request lock, then the token lock.
-    let (request_b, token_key) = token_lock_keys(ACCOUNT, &token, FP_B);
+    let (request_key, token_key) = token_lock_keys(ACCOUNT, &token, later_fp);
     let mut later = pool.begin().await.expect("begin the later send");
     for (key, lock) in [
-        (&request_b, "pg_advisory_xact_lock_shared"),
+        (&request_key, "pg_advisory_xact_lock_shared"),
         (&token_key, "pg_advisory_xact_lock"),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -394,10 +392,69 @@ async fn a_send_after_the_commit_answers_from_the_row_not_from_a_later_holder() 
     }
     pause.release.notify_one();
     let answer = paused.await.expect("join");
+    later.rollback().await.expect("rollback the later send");
+    drop_schema(pool, &schema).await;
+    Some(answer)
+}
+
+/// A send of another request that finds such a later holder of its own
+/// request answers IdempotentMismatch from the committed row, not
+/// TransactionInProgress.
+#[tokio::test]
+async fn a_send_after_the_commit_answers_from_the_row_not_from_a_later_holder() {
+    let Some(answer) = answer_after_the_commit_with_a_later_holder("later", FP_A, FP_B, FP_B).await
+    else {
+        return;
+    };
     assert!(
         matches!(answer, Err(StorageError::IdempotentMismatch)),
         "{answer:?}"
     );
-    later.rollback().await.expect("rollback the later send");
+}
+
+/// A send of the committed request that finds a later holder of the same
+/// request replays from the committed row.
+#[tokio::test]
+async fn a_send_of_the_committed_request_after_the_commit_replays() {
+    let Some(answer) = answer_after_the_commit_with_a_later_holder("same", FP_B, FP_B, FP_B).await
+    else {
+        return;
+    };
+    assert!(
+        matches!(answer, Err(StorageError::IdempotentReplay)),
+        "{answer:?}"
+    );
+}
+
+/// A replay and a mismatch of a committed token answer from the row and
+/// take no advisory lock.
+#[tokio::test]
+async fn a_committed_token_answers_without_an_advisory_lock() {
+    let Some((pool, schema)) = scratch("nolock").await else {
+        return;
+    };
+    let token = format!("tok-{schema}");
+    let mut first = pool.begin().await.expect("begin the first send");
+    check_idempotency_token_in_tx(&mut first, ACCOUNT, &token, FP_A)
+        .await
+        .expect("the first send takes the token");
+    first.commit().await.expect("commit the first send");
+    for (fingerprint, expected) in [(FP_A, "replay"), (FP_B, "mismatch")] {
+        let mut tx = pool.begin().await.expect("begin");
+        let answer = check_idempotency_token_in_tx(&mut tx, ACCOUNT, &token, fingerprint).await;
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read pg_locks");
+        tx.rollback().await.expect("rollback");
+        let answered = match expected {
+            "replay" => matches!(answer, Err(StorageError::IdempotentReplay)),
+            _ => matches!(answer, Err(StorageError::IdempotentMismatch)),
+        };
+        assert!(answered, "{expected}: {answer:?}");
+        assert_eq!(held, 0, "{expected}: advisory locks held {held}");
+    }
     drop_schema(pool, &schema).await;
 }
