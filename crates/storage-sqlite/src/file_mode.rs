@@ -11,18 +11,19 @@
 //! each sidecar with the mode of the database file. [`prepare`] creates the
 //! database file with mode 0600 when the connection would create it (or
 //! narrows an existing one, and any sidecar left beside it, to 0600) before
-//! the connection can create a sidecar from it. The bootstrapper and catalog
-//! pools on a file database are opened through [`connect`], which calls
-//! `prepare` before the pool's first connection. The engine pool (`store.rs`)
-//! connects with its own connection options and calls `prepare` before that
-//! connect; its connect creates a missing file only when `prepare` creates
-//! it. The migration runner opens its own connection, which creates a missing
-//! database whatever the location asks. When it opens the database for
-//! writing, it first creates the file with [`create_owner_only`], through a
-//! dangling symlink too, and calls `prepare`, so that connection never
-//! creates the database. Its read-only connection for the catalog status
-//! changes no mode. `init` creates the database file with `create_owner_only`
-//! as well.
+//! the connection can create a sidecar from it. The bootstrapper pool and the
+//! catalog pool opened for writing, on a file database, are opened through
+//! [`connect`], which calls `prepare` before the pool's first connection. The
+//! read-only catalog pool of the diagnostics store changes no mode. The
+//! engine pool (`store.rs`) connects with its own connection options and
+//! calls `prepare` before that connect; its connect creates a missing file
+//! only when `prepare` creates it. The migration runner opens its own
+//! connection, which creates a missing database whatever the location asks.
+//! When it opens the database for writing, it first creates the file with
+//! [`create_owner_only`], through a dangling symlink too, and calls
+//! `prepare`, so that connection never creates the database. Its read-only
+//! connection for the catalog status changes no mode. `init` creates the
+//! database file with `create_owner_only` as well.
 //!
 //! Only a regular file with a permission bit outside 0600 is changed, and it is
 //! set to 0600. Anything else at one of those names is left alone: a symlink at

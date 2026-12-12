@@ -407,8 +407,8 @@ async fn the_engine_pool_alone_creates_owner_only_files() {
     drop(engine);
 }
 
-/// The catalog pool, which `settings`, `verify` and the management and
-/// diagnostics stores open, here through the settings store factory. Only the
+/// The catalog pool opened for writing, which `settings`, `verify` and the
+/// management store open, here through the settings store factory. Only the
 /// database file exists when the factory returns: the pool's connection has
 /// run its PRAGMAs but no transaction, and SQLite opens the `-wal` and `-shm`
 /// files at the first transaction.

@@ -8,8 +8,9 @@ and separators plus ``_ . : / = + - @``, up to 128 UTF-16 code units for a key
 and 256 for a value. It refuses a key prefixed with ``aws:`` in any case, and,
 in a later check, a key that reads ``aws:`` once U+017F is read as ``s``. Every
 expected response in this file was measured against DynamoDB in us-east-1 on
-2026-10-24, 2026-11-20 or 2026-11-23. ``test_tag_check_order.py`` holds the
-order of these checks against the ARN checks and the table definition.
+2026-10-24, 2026-11-20, 2026-11-23 or 2026-12-08. ``test_tag_check_order.py``
+holds the order of these checks against the ARN checks and the table
+definition.
 
 The requests go through ``dynamodb_client_no_validation`` because botocore
 enforces the model's own 1-to-128 and 0-to-256 length bounds on the client, and
@@ -31,6 +32,7 @@ from conftest import scoped_table, wait_for_active
 # Characters outside the tag grammar. Measured one at a time in a key and in a
 # value: every one is a ValidationException.
 REJECTED_CHARACTERS = [
+    "\x00",
     "!",
     "#",
     "$",
@@ -356,7 +358,7 @@ class TestAcceptedGrammar:
 class TestUntagKeyCharacters:
     """UntagResource applies the same key rules as TagResource."""
 
-    @pytest.mark.parametrize("char", ["!", "#", "\t", "\U0001f600", "\u093e", "\u0870"])
+    @pytest.mark.parametrize("char", ["\x00", "!", "#", "\t", "\U0001f600", "\u093e", "\u0870"])
     def test_untag_rejects_key_character(
         self, dynamodb_client_no_validation, tag_table, char
     ):

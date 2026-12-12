@@ -94,6 +94,13 @@ impl PausingProxy {
         self.paused.send_replace(true);
     }
 
+    /// Close the proxy's port: the connections opened before go on passing
+    /// bytes, and a new connection is refused, as by a server that admits no
+    /// more clients.
+    pub fn refuse_new_connections(&self) {
+        self.accepting.abort();
+    }
+
     pub fn resume(&self) {
         self.paused.send_replace(false);
     }

@@ -135,8 +135,12 @@ impl PreparedOp {
         match self {
             Self::Put { item, .. } => item_size_bytes(item),
             // TODO(fidelity): DynamoDB charges WCU based on old item size for deletes
-            // and max(old, new) for updates. Old item size is not available at this point
-            // in the transact flow. Using key size as a lower bound.
+            // and max(old, new) for updates. The handler calls this after the write,
+            // when it already holds the images the storage call returned, but this
+            // method does not receive them, so the old item is not available here.
+            // The handler could rate these members from the images once the numbers
+            // are measured for a transaction on an item over 1 KB. Until then the key
+            // size is a lower bound.
             Self::Delete { key, .. } | Self::Update { key, .. } => item_size_bytes(key),
             Self::ConditionCheck { .. } => 0,
         }
@@ -388,7 +392,8 @@ pub(crate) fn stored_value_nesting_reasons(
 
 /// Check the nesting of every `ExpressionAttributeValues` value of one item,
 /// used or not, as the service does at the start of that item's validation
-/// (see `validate_expression_value_nesting_depth` for the threshold). The
+/// when the item has a `ConditionExpression` or an `UpdateExpression` (see
+/// `validate_expression_value_nesting_depth` for the threshold). The
 /// message names the offending placeholder; keys are visited in sorted order
 /// so the one reported is deterministic when several values are too deep.
 pub(crate) fn validate_value_map_nesting(
