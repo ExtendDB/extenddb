@@ -200,6 +200,7 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
 ///
 /// On invalid characters, produces: `"Invalid {expr_type}: Syntax error; token: "{tok}", near: "{near}"`
 /// On empty input, produces: `"Invalid {expr_type}: The expression can not be empty;"`
+/// On input of whitespace only, produces the syntax error of [`end_of_expression_error`].
 pub fn tokenize_for(
     input: &str,
     max_tokens: usize,
@@ -341,7 +342,23 @@ pub fn tokenize_for(
             prev_start = Some(tok_start);
         }
     }
+    if tokens.is_empty() {
+        return Err(DynamoDbError::ValidationException(format!(
+            "Invalid {kind}: {}",
+            end_of_expression_error(input)
+        )));
+    }
     Ok(tokens)
+}
+
+/// The syntax error for an expression that holds only whitespace. Amazon
+/// `DynamoDB` reads the end of the expression where it expects the first
+/// token, and reports the text as the `near` window (measured 2026-12-09 for
+/// `" "` on every expression member). An empty expression has its own
+/// message, which [`tokenize_for`] gives before this one is reached.
+#[must_use]
+pub fn end_of_expression_error(input: &str) -> String {
+    format!("Syntax error; token: \"<EOF>\", near: \"{input}\"")
 }
 
 fn push_token(

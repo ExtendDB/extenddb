@@ -53,7 +53,7 @@ pub use search_condition::{
     validate_search_condition_expression,
 };
 pub use semantics::{validate_condition_semantics, validate_update_semantics};
-pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
+pub use tokenizer::{Token, end_of_expression_error, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
     ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
