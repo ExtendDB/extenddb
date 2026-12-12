@@ -1,0 +1,5 @@
+### A developer-mode server refuses browser and admin requests for a host it does not know
+
+**What changed** (#635). In developer mode, a browser request gets 403 when its host is not an IP address, `localhost` or a `.localhost` name, and `server.dev_allowed_hosts` does not list it. A browser request is one with an `Origin` or `Sec-Fetch-Site` header. A request to `/management` or `/metrics` gets 403 under the same condition, with or without those headers. 1.1.0 served these requests on any host. SDK and CLI clients send neither header, so the DynamoDB API serves them on any host as before.
+
+**Who is affected.** A browser, a management client or a metrics poller that reaches a developer-mode server by another name. The name can come from a development proxy that forwards the browser's `Host`, a hosts-file alias or a Compose service name. One example is `extenddb manage --endpoint http://extenddb-dev:18080` in another container. List each such name in `server.dev_allowed_hosts`, or use the container's IP address. `docs/dev-image.md` covers each case. Production builds are not affected. No catalog migration is required.

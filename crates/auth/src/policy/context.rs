@@ -182,11 +182,13 @@ pub struct RequestParams {
     /// matches as it does in IAM. `true` for `SearchVectors`, which sets no
     /// value for the key on the service.
     pub attributes_absent_on_service: bool,
-    /// The Select parameter value (for `dynamodb:Select`).
+    /// The `dynamodb:Select` value, or `None` to leave the key absent. The
+    /// server sets the request's `Select` parameter, or the value the
+    /// operation uses when the request leaves it out.
     pub select: Option<String>,
-    /// The `ReturnValues` parameter value (for `dynamodb:ReturnValues`).
+    /// The `dynamodb:ReturnValues` value, set as `select` is.
     pub return_values: Option<String>,
-    /// The `ReturnConsumedCapacity` parameter value.
+    /// The `dynamodb:ReturnConsumedCapacity` value, set as `select` is.
     pub return_consumed_capacity: Option<String>,
     /// The enclosing operation for batch/transact sub-operations.
     pub enclosing_operation: Option<String>,
