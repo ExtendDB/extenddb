@@ -33,6 +33,9 @@
 #
 # Shape, and why (mirrors .github/workflows/release-image.yml):
 #
+#   approval  Runs first, always. For a run that a person dispatches, a
+#             second person approves it in release-approval (the job below).
+#
 #   gate      Runs once. Cheap checks that need no build: the dispatch input is
 #             validated as a strict `vX.Y.Z` tag, resolved to a full commit
 #             SHA, that SHA must be contained in origin/main, and the version
@@ -64,7 +67,7 @@
 #             and uploads the binary as an artifact. These jobs hold NO
 #             registry credentials.
 #
-#   publish   Runs once, after all five platforms pass, in the `npm` protected
+#   publish   Runs once, after all five platforms pass, in the `npm`
 #             environment. No job that executes a freshly built binary holds
 #             a credential: `build` and `verify` run binaries and have no
 #             id-token; `publish` and `promote` mint the OIDC credential and
@@ -87,8 +90,7 @@
 #             earlier.
 #
 #   promote   Runs once, after all five verify legs pass, in the `npm`
-#             protected environment, so it waits for a second reviewer
-#             approval. Re-reads every `latest` seconds before writing (the
+#             environment. Re-reads every `latest` seconds before writing (the
 #             gate's read is minutes old by then), proves the dist-tag write
 #             on every package with a transient tag, then moves `latest` to
 #             X.Y.Z on each platform package and then the launcher, reads
@@ -102,7 +104,11 @@
 # protected main. Dispatching from main runs the current definition against an
 # existing, validated tag.
 #
-# Another workflow can call this one (workflow_call) with the same inputs:
+# Another workflow can call this one (workflow_call) with the same inputs.
+# release-publish.yml runs it twice for a release: with action candidate,
+# then, when the release moves `latest`, with action promote. Its packages
+# are attested by release-publish.yml, the workflow that started the run,
+# so the promote gate accepts that file as well as this one.
 # release-rehearsal.yml runs it with action candidate and dry_run on the
 # release PR's head commit, which has no tag yet, by passing the commit
 # input. The gate accepts a commit only with dry_run and action candidate,
@@ -117,11 +123,9 @@
 # One-time setup (Settings -> Environments -> npm):
 #   Deployment branches: Selected, rule `branch: main`. A dispatch from any
 #     other ref cannot read the token at all.
-#   Required reviewers: the candidate publish and the promotion must each be
-#     approved before they run.
-#   Admin bypass: turn off "Allow administrators to bypass configured
-#     protection rules", as on `crates-io`, so an administrator's own
-#     dispatch also waits for another reviewer.
+#   Required reviewers: none. A dispatched run waits for the approval job's
+#     release-approval environment instead, once, before the gate
+#     (packaging/README.md, "Approvals").
 #   Secrets: none. Authentication is npm trusted publishing (OIDC), so there
 #     is no token to store, leak, or rotate. The environment gate is still
 #     load-bearing: npm matches the environment name as part of the trust
@@ -138,7 +142,11 @@
 #                         naming that setting; needs npm CLI 11.21.0 or later
 #                         in the 11 line, or 12.2.0 or later)
 # Every field is matched exactly, the workflow filename included, so renaming
-# this file breaks publishing until the six entries are updated.
+# this file breaks publishing until the six entries are updated. When
+# release-publish.yml calls this workflow, npm matches the calling file
+# instead, so each package also has an entry with workflow filename
+# release-publish.yml, environment npm, and the allowed actions `npm publish`
+# and `npm dist-tag`.
 #
 # npm requires a package to exist before a trusted publisher can be configured,
 # so all six were first published as 0.0.0 placeholders under the `placeholder`
@@ -167,9 +175,14 @@ on:
       commit:
         description: 'With candidate and dry_run only: rehearse this commit (full SHA) before it is tagged. It must be on main or be the head of the release PR. The tag is the one it will get.'
         default: ''
-  # release-rehearsal.yml calls this workflow with the same inputs.
+  # release-publish.yml and release-rehearsal.yml call this workflow with
+  # the same inputs.
   workflow_call:
     inputs:
+      called:
+        description: 'Set by release-publish.yml and release-rehearsal.yml. A dispatch cannot set it, so a dispatched run always takes the approval job.'
+        type: boolean
+        default: false
       tag:
         type: string
         required: true
@@ -195,7 +208,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that release-publish or release-
+  # rehearsal calls, and a dry run, need none. The job always runs, in
+  # release-auto (no protection rules) when no approval is needed, because a
+  # skipped job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (!inputs.called && !inputs.dry_run) && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: ./.github/actions/second-person-approval
+
   gate:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -327,10 +366,12 @@ jobs:
               # A provenance attestation exists only for a publish from CI
               # with provenance; its signed SLSA statement names the
               # repository, workflow file and ref that ran the publish.
-              # Require all three to be this one on main, so a version
-              # published by any other route (a maintainer machine, another
-              # repository's workflow, another branch) is not promoted by
-              # this path.
+              # Require the repository and ref to be this one on main, and
+              # the file to be this one or release-publish.yml, which calls
+              # this one and so names itself in the attestation of what it
+              # publishes. A version published by any other route (a
+              # maintainer machine, another repository's workflow, another
+              # branch) is not promoted by this path.
               ATT_URL=$(jq -r --arg v "$VERSION" '.versions[$v].dist.attestations.url // empty' <<<"$DOC")
               [[ -n "$ATT_URL" ]] \
                 || { echo "::error::@extenddb/${pkg}@${VERSION} carries no provenance attestation"; exit 1; }
@@ -338,8 +379,9 @@ jobs:
                 | jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload' \
                 | base64 -d \
                 | jq -c '.predicate.buildDefinition.externalParameters.workflow | {repository, path, ref}')
+              EXPECTED_CALLED='{"repository":"https://github.com/ExtendDB/extenddb","path":".github/workflows/release-publish.yml","ref":"refs/heads/main"}'
               EXPECTED='{"repository":"https://github.com/ExtendDB/extenddb","path":".github/workflows/npm-publish.yml","ref":"refs/heads/main"}'
-              [[ "$WORKFLOW" == "$EXPECTED" ]] \
+              [[ "$WORKFLOW" == "$EXPECTED" || "$WORKFLOW" == "$EXPECTED_CALLED" ]] \
                 || { echo "::error::@extenddb/${pkg}@${VERSION} was attested by ${WORKFLOW}, not by this workflow"; exit 1; }
               # Forwards only. `latest` already at this version is allowed
               # (idempotent re-run); `latest` ahead of it is refused, because
@@ -437,9 +479,9 @@ jobs:
     needs: [gate, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The protected environment requires reviewer approval, and its name is
-    # part of the npm trusted-publisher match, so it gates credential minting
-    # rather than merely gating a stored secret.
+    # The environment's name is part of the npm trusted-publisher match, and
+    # it admits only main, so it gates credential minting rather than merely
+    # gating a stored secret.
     environment: npm
     permissions:
       contents: read
@@ -451,12 +493,16 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
 
+      # No package-manager cache in a job that holds a publish credential,
+      # as npm's trusted publishing example sets it.
       - name: Set up node against the public registry
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
 
       # Trusted publishing needs npm >= 11.5.1 for the OIDC exchange, and the
       # Node 22 image bundles npm 10. Without this the publish falls back to
@@ -473,14 +519,61 @@ jobs:
         with:
           path: artifacts/
           # Only this workflow's binaries: a caller's run can hold other
-          # workflows' artifacts, such as the image tarballs.
+          # workflows' artifacts, such as the image tarballs. Each lands in
+          # artifacts/bin-<platform>/.
           pattern: bin-*
+
+      # "Re-run failed jobs" after a partial publish runs both loops below
+      # from the start. A version that is already on npm with the same
+      # tarball is skipped, and one with another tarball fails the job.
+      # npm pack makes the same tarball that npm publish uploads, with fixed
+      # file times, so the two integrity values compare. A new run builds
+      # the binaries again, so its tarballs need not match.
+      - name: Write the publish helper
+        run: |
+          cat > "$RUNNER_TEMP/publish-once.sh" <<'EOF'
+          # publish_once DIR NAME: publish DIR as NAME@VERSION under the
+          # candidate dist-tag, unless npm already has NAME@VERSION.
+          publish_once() {
+            local dir=$1 name=$2 packed want got i
+            packed=$(npm pack --dry-run --json "$dir")
+            [[ "$(jq -r '.[0].id' <<< "$packed")" == "${name}@${VERSION}" ]] \
+              || { echo "::error::${dir} packs as $(jq -r '.[0].id' <<< "$packed"), not ${name}@${VERSION}"; return 1; }
+            want=$(jq -r '.[0].integrity' <<< "$packed")
+            # E404 means npm has no such version. Any other failed read is
+            # retried.
+            for i in 1 2 3 4 5 6; do
+              if got=$(npm view --json "${name}@${VERSION}" dist.integrity); then
+                got=$(jq -r . <<< "$got")
+                [[ -n "$got" ]] || { echo "::error::npm has ${name}@${VERSION} without dist.integrity"; return 1; }
+                break
+              fi
+              if [[ "$(jq -r '.error.code? // empty' <<< "$got" 2>/dev/null)" == E404 ]]; then
+                got=""
+                break
+              fi
+              [[ $i == 6 ]] && { echo "::error::could not read ${name}@${VERSION} from npm"; return 1; }
+              echo "Reading ${name}@${VERSION} from npm failed; retrying in 20 seconds"
+              sleep 20
+            done
+            if [[ -z "$got" ]]; then
+              echo "Publishing ${name}@${VERSION} (candidate)"
+              npm publish --provenance --access public --tag candidate "$dir"
+            elif [[ "$got" == "$want" ]]; then
+              echo "::notice::${name}@${VERSION} is already on npm with the same contents; not published again"
+            else
+              echo "::error::${name}@${VERSION} is already on npm with other contents (npm has ${got}, this run packs ${want})"
+              return 1
+            fi
+          }
+          EOF
 
       - name: Publish the five platform packages (candidate dist-tag)
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
+          source "$RUNNER_TEMP/publish-once.sh"
 
           # The platform list is derived from the launcher's
           # optionalDependencies, the single source of truth, so the publish
@@ -508,8 +601,7 @@ jobs:
             jq --arg v "$VERSION" '.version = $v' "${dir}/package.json" > "${dir}/package.json.tmp"
             mv "${dir}/package.json.tmp" "${dir}/package.json"
 
-            echo "Publishing @extenddb/${pkg}@${VERSION} (candidate)"
-            npm publish --provenance --access public --tag candidate "${dir}"
+            publish_once "${dir}" "@extenddb/${pkg}"
           done
 
       - name: Publish the launcher package (candidate dist-tag)
@@ -517,6 +609,7 @@ jobs:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
+          source "$RUNNER_TEMP/publish-once.sh"
           cp LICENSE NOTICE packaging/npm/
           cd packaging/npm
 
@@ -529,8 +622,7 @@ jobs:
           ' package.json > package.json.tmp
           mv package.json.tmp package.json
 
-          echo "Publishing @extenddb/dev@${VERSION} (candidate)"
-          npm publish --provenance --access public --tag candidate
+          publish_once . @extenddb/dev
 
   verify:
     # Runs for both actions. After `publish` for a candidate (so a candidate
@@ -563,11 +655,10 @@ jobs:
           && needs.gate.result == 'success' && needs.verify.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Second approval of the run: the same protected environment that gates
-    # the candidate publish, and the same trusted-publisher match (workflow
-    # filename plus environment name), so no new trust relationship is
-    # created for promotion; the existing six entries only need "Allow npm
-    # dist-tag" ticked.
+    # The same environment as the candidate publish, and the same
+    # trusted-publisher match (workflow filename plus environment name), so
+    # no new trust relationship is created for promotion; the six entries
+    # only need "Allow npm dist-tag" ticked.
     environment: npm
     permissions:
       contents: read
@@ -578,11 +669,13 @@ jobs:
       VERSION: ${{ needs.gate.outputs.version }}
       PLATFORMS: ${{ needs.gate.outputs.platforms }}
     steps:
+      # No package-manager cache in a job that holds a publish credential.
       - name: Set up node against the public registry
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
 
       # dist-tag over trusted publishing needs npm 11.21.0 or later in the 11
       # line, or 12.2.0 or later (12.0 and 12.1 lack it); the Node 22 image
@@ -635,6 +728,10 @@ jobs:
           # entry lacks the permission this fails here, before `latest` has
           # moved on any package.
           PROBE="promote-probe-${GITHUB_RUN_ID}"
+          # npm matches the trusted publisher of the workflow that started
+          # the run: this file, or release-publish.yml when it calls this one.
+          WORKFLOW_FILE=${GITHUB_WORKFLOW_REF%@*}
+          WORKFLOW_FILE=${WORKFLOW_FILE##*/}
           # A failed read-back or rm must not leave the probe tag on the
           # registry: a new dispatch has another run id and would never
           # remove it. A package whose tags cannot be read counts as
@@ -657,7 +754,7 @@ jobs:
             npm dist-tag add "@extenddb/${pkg}@${VERSION}" "$PROBE" --loglevel=verbose >probe.log 2>&1 || STATUS=$?
             cat probe.log
             grep -q 'oidc Successfully retrieved and set token' probe.log \
-              || { echo "::error::@extenddb/${pkg}: the OIDC exchange did not succeed (check the trusted publisher entry: workflow npm-publish.yml, environment npm)"; exit 1; }
+              || { echo "::error::@extenddb/${pkg}: the OIDC exchange did not succeed (check the trusted publisher entry: workflow ${WORKFLOW_FILE}, environment npm)"; exit 1; }
             [[ "$STATUS" -eq 0 ]] \
               || { echo "::error::@extenddb/${pkg}: npm dist-tag add failed after the OIDC exchange (npm's error is above; on E401 or E403, enable \"Allow npm dist-tag\" on this entry)"; exit 1; }
             READ=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r --arg t "$PROBE" '.[$t] // empty' || echo unavailable)

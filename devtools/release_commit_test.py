@@ -12,6 +12,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -29,11 +30,19 @@ BRANCH = rc.RELEASE_BRANCH
 
 
 def run(*argv):
+    """The exit code, stdout and stderr, with the `::error::` prefix of a refusal checked and removed."""
     err = io.StringIO()
     out = io.StringIO()
     with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
         code = rc.main(["release-commit", *argv])
-    return code, out.getvalue(), err.getvalue()
+    err = err.getvalue()
+    if code == 1:
+        assert err.startswith("::error::"), f"a refusal must start with ::error::, got {err!r}"
+        assert err.count("::error::") == 1, f"one ::error:: line only, got {err!r}"
+        err = err[len("::error::"):]
+    else:
+        assert "::error::" not in err, err
+    return code, out.getvalue(), err
 
 
 class ScratchOrigin(unittest.TestCase):
@@ -352,6 +361,26 @@ class QueueEntryTest(ScratchOrigin):
         for head in ("", self.main[:12], self.main.upper(), "HEAD"):
             with self.subTest(head=head):
                 self.assertEqual(self.check(head), (1, "", "the merge group event has no head_sha\n"))
+
+
+class CallSiteTest(ScratchOrigin):
+    """The script as the action and release-pr.yml run it: `python3 -I`, a process of its own."""
+
+    def script(self, *argv):
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *argv], capture_output=True, text=True, check=False)
+
+    def test_writes_only_the_outputs_on_success_and_exits_1_with_one_error_line_on_a_refusal(self):
+        self.git("tag", "v1.1.0", self.main)
+        self.git("push", "-q", "origin", "v1.1.0")
+        ok = self.script("resolve", "v1.1.0", "", "false")
+        self.assertEqual((ok.returncode, ok.stdout, ok.stderr), (0, f"sha={self.main}\nversion=1.1.0\n", ""))
+        refused = self.script("resolve", "v1.2.0", self.main, "false")
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertEqual(refused.stderr, "::error::the commit input is accepted only with dry_run\n")
+        entry = self.script("check-queue-entry", "x", "true")
+        self.assertEqual((entry.returncode, entry.stdout, entry.stderr),
+                         (1, "", "::error::the merge group event has no head_sha\n"))
+        self.assertEqual(self.script("resolve").returncode, 2)
 
 
 class UsageTest(unittest.TestCase):

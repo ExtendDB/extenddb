@@ -25,7 +25,9 @@ on REF since that tag. A footer that a merged PR's BEGIN_COMMIT_OVERRIDE
 block gains after the merge is in no commit message, so it does not count.
 
 release.yml uses this script for the version of the release PR and the
-highest release before it.
+highest release before it, and release-publish.yml for the tag it publishes
+and the highest release, which decides whether `latest` moves. So the two
+agree on which tags are releases.
 """
 
 import re

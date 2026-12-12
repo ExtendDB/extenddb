@@ -5,16 +5,18 @@
 # (`X.Y.Z` and `latest`) on Docker Hub, by digest, with no rebuild.
 #
 # This replaces the runbook's manual `docker buildx imagetools create` step
-# with a two-person action: the operator who verified the candidate dispatches
-# with the digest they verified, and a DIFFERENT maintainer approves the
-# `dockerhub` environment gate (prevent-self-review). The registry credential
-# never leaves the protected environment, so promotion no longer depends on
-# any individual holding the token locally.
+# with a two-person action when a person runs it: the operator who verified
+# the candidate dispatches with the digest they verified, and a DIFFERENT
+# maintainer approves the approval job (release-approval, prevent-self-review).
+# When release-publish.yml calls it, release-publish's own approval rule
+# applies, and its verify job takes the place of the operator. The registry
+# credential never leaves the protected environment, so promotion no longer
+# depends on any individual holding the token locally.
 #
 # The release flow this slots into:
 #
 #   1. release-image     builds + smoke tests + pushes the candidate
-#                        (reviewer-gated; candidate tags only)
+#                        (candidate tags only)
 #   2. manual test       ANYONE pulls the public candidate tag, runs both
 #                        arches, records the index digest (no credentials
 #                        needed; candidates are public)
@@ -22,6 +24,10 @@
 #      ECR mirror
 #   4. signing           per runbook
 #   5. promote-image     THIS workflow: verified digest -> `X.Y.Z` + `latest`
+#
+# release-publish.yml runs this flow in one run, with a verify job in
+# place of the manual test (packaging/README.md, "Publishing with
+# release-publish.yml").
 #
 # The digest input is the contract with step 2: this job refuses to promote
 # anything but the digest the tester verified, even if the candidate tag has
@@ -36,15 +42,14 @@
 # hotfix that must not become `latest`.
 
 # Two-wave promotion, one dispatch:
-#   wave 1 (approval 1, dockerhub environment): gates, then Docker Hub — the
-#     canonical registry — promotes and verifies alone, as the canary.
-#   wave 2 (approval 2, ghcr environment): GHCR and ECR promote together,
-#     only after the canary verified. GHCR writes are thereby gated by the
-#     ghcr environment's own reviewers (not bypassed via dockerhub's), and
-#     the ECR role's OIDC trust includes this environment.
+#   wave 1 (dockerhub environment): gates, then Docker Hub, the canonical
+#     registry, promotes and verifies alone, as the canary.
+#   wave 2 (ghcr environment): GHCR and ECR promote together, only after the
+#     canary verified. The ECR role's OIDC trust includes this environment.
 # All legs run the promote-registry composite action — one implementation of
 # signature-first, no-overwrite, and forward-only latest (judged against
-# each destination's own tags). The image is an allowlisted choice input.
+# each destination's own tags). The image is an allowlisted choice input
+# when dispatched and a string checked by the same allowlist when called.
 
 name: promote-image
 
@@ -75,6 +80,33 @@ on:
           - extenddb-mongodb
           - extenddb-cassandra
         default: extenddb-postgres
+  # release-publish.yml calls this workflow with the digest that
+  # release-image returned and its verify job checked. The image is a string
+  # here (workflow_call has no choice type); the gate's allowlist enforces
+  # it. Any public repository can call a public reusable workflow, so the
+  # promote job's first step, before any other step, refuses to run outside
+  # ExtendDB/extenddb.
+  workflow_call:
+    inputs:
+      called:
+        description: 'Set by release-publish.yml. A dispatch cannot set it, so a dispatched run always takes the approval job.'
+        type: boolean
+        default: false
+      version:
+        type: string
+        required: true
+      candidate_tag:
+        type: string
+        required: true
+      expected_digest:
+        type: string
+        required: true
+      move_latest:
+        type: boolean
+        required: true
+      image:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -85,17 +117,44 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # inputs.image is a closed choice list; no free text reaches these paths.
+  # inputs.image is a closed choice list when dispatched. Called, it is a
+  # string, and the gate's allowlist runs before any step that uses these
+  # paths; promote-mirrors needs promote.
   IMAGE_REPO: docker.io/extenddb/${{ inputs.image }}
   GHCR_REPO: ghcr.io/extenddb/${{ inputs.image }}
   ECR_REPO: public.ecr.aws/extenddb/${{ inputs.image }}
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that release-publish calls needs
+  # none. The job always runs, in release-auto (no protection rules) when no
+  # approval is needed, because a skipped job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (!inputs.called) && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ !inputs.called }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ !inputs.called }}
+        uses: ./.github/actions/second-person-approval
+
   promote:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Required reviewers + prevent-self-review + main-only branch rule: the
-    # dispatcher cannot approve their own promotion.
+    # Main-only branch rule. A dispatched run got here through the approval
+    # job, which the dispatcher cannot approve.
     environment: dockerhub
     outputs:
       version: ${{ steps.results.outputs.version }}
@@ -105,6 +164,15 @@ jobs:
       contents: read
       id-token: write   # OIDC: read the Docker Hub credential from Secrets Manager
     steps:
+      - name: Gate - the run is in ExtendDB/extenddb
+        # A call from another repository runs this file there, with that
+        # repository's checkout. Every later job needs this one.
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != "ExtendDB/extenddb" ]]; then
+            echo "::error::this workflow publishes ExtendDB only, not from ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+
       - name: Check out main (ancestry and version gates need history)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -298,9 +366,8 @@ jobs:
         run: skopeo logout docker.io || true
 
   # Wave 2: mirrors promote together, only after the canonical registry
-  # verified. Runs under the ghcr environment so GHCR writes are approved by
-  # that environment's own reviewers; the ECR role's OIDC trust includes
-  # this environment (equally protected: same reviewers, main-only).
+  # verified. Runs in the ghcr environment (main only); the ECR role's OIDC
+  # trust includes this environment.
   promote-mirrors:
     needs: promote
     runs-on: ubuntu-latest

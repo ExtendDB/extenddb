@@ -283,9 +283,6 @@ jobs:
         # that nothing queued ahead of it is in the commit the tag goes on.
         run: |
           set -euo pipefail
-          if ! OUT=$(python3 -I devtools/release-commit check-queue-entry "$HEAD_SHA" "$AUTOMATION" 2>&1); then
-            echo "::error::${OUT%%$'\n'*}"
-            printf '%s\n' "$OUT" | tail -n +2
-            exit 1
-          fi
-          echo "$OUT"
+          # The script writes its own ::error:: line, and set -e ends the
+          # step on its exit code.
+          python3 -I devtools/release-commit check-queue-entry "$HEAD_SHA" "$AUTOMATION"

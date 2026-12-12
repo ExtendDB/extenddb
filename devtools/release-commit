@@ -30,8 +30,10 @@ tree must be the tree of the release PR branch's head: that tree was
 rehearsed and checked on the PR, so nothing queued ahead of it is in the
 commit the tag goes on.
 
-Exit 0 on success; 1 with the reason on stderr, its first line one sentence,
-and detail such as git's own message on the lines after it.
+Exit 0 on success. Otherwise exit 1 and write the reason to stderr as one
+`::error::` line, which the runner shows as an annotation, with detail such as
+git's own message on the lines after it. So a call site is a plain command
+under `set -e`, and has no branch of its own that could lose the verdict.
 """
 
 import json
@@ -175,10 +177,10 @@ def main(argv):
     try:
         lines = function(*arguments)
     except Refused as reason:
-        print(reason, file=sys.stderr)
+        print(f"::error::{reason}", file=sys.stderr)
         return 1
     except Exception as error:  # noqa: BLE001 - one line for the ::error:: annotation
-        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+        print(f"::error::{type(error).__name__}: {error}", file=sys.stderr)
         return 1
     print("\n".join(lines))
     return 0
