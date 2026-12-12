@@ -1638,7 +1638,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: missing field `IndexName`"
         }
       ]
@@ -2059,7 +2059,7 @@
       ]
     },
     {
-      "name": "Enabling point-in-time recovery on a missing table is refused before the lookup",
+      "name": "Enabling point-in-time recovery on a missing table is TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "Nope",
@@ -2067,11 +2067,119 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: Nope"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays 0.5 reads it as 0",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 0.5
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '0' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value greater than or equal to 1"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups disabling with RecoveryPeriodInDays 36.5 reads it as 36",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false,
+          "RecoveryPeriodInDays": 36.5
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '36' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value less than or equal to 35"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays 1e20 saturates to the 32-bit maximum",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 1e+20
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '2147483647' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value less than or equal to 35"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups disabling with RecoveryPeriodInDays 7 is refused",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false,
+          "RecoveryPeriodInDays": 7
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery."
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays as a string is SerializationException",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "a",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": "7"
+        }
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "STRING_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "Enabling point-in-time recovery with RecoveryPeriodInDays 1 on a missing table is TableNotFoundException",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Nope",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 1
+        }
+      },
+      "error": "TableNotFoundException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Table not found: Nope"
         }
       ]
     },
@@ -2296,7 +2404,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2308,7 +2416,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2320,7 +2428,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2332,7 +2440,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2344,7 +2452,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2356,7 +2464,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2368,7 +2476,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2570,7 +2678,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: key must be a string at line 1 column 3"
         }
       ]
@@ -2611,7 +2719,7 @@
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str"
@@ -2620,7 +2728,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -2874,25 +2982,17 @@
       }
     },
     {
-      "name": "DescribeStream with a Limit above 2^32 returns all four shards and no LastEvaluatedShardId",
+      "name": "DescribeStream with a Limit above 2^32 is refused as a Limit above 100, not read as a Limit of 1",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "${strmArn}",
         "Limit": 4294967297
       },
-      "error": null,
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/StreamDescription/Shards/3/ShardId",
-          "present": true
-        },
-        {
-          "path": "/StreamDescription/Shards/4",
-          "absent": true
-        },
-        {
-          "path": "/StreamDescription/LastEvaluatedShardId",
-          "absent": true
+          "path": "/message",
+          "equals": "One or more parameter values were invalid: Limit cannot be greater than the maximum: 100"
         }
       ]
     },
@@ -3873,7 +3973,7 @@
       ]
     },
     {
-      "name": "table names: UpdateContinuousBackups enabling recovery with a TableName outside the pattern answers the refusal",
+      "name": "table names: UpdateContinuousBackups enabling recovery with a TableName outside the pattern answers the pattern constraint",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "bad name!",
@@ -3881,11 +3981,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "1 validation error detected: Value 'bad name!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -4389,7 +4489,7 @@
       ]
     },
     {
-      "name": "table ARNs: UpdateContinuousBackups enabling recovery with a TableName that is not a table ARN answers the refusal",
+      "name": "table ARNs: UpdateContinuousBackups enabling recovery with a TableName that is not a table ARN answers TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "arn:bogus",
@@ -4397,11 +4497,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: arn:bogus"
         }
       ]
     },
@@ -4667,7 +4767,7 @@
       ]
     },
     {
-      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "GetShardIterator",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str",
@@ -4678,12 +4778,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
@@ -4692,7 +4792,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -4858,7 +4958,7 @@
       ]
     },
     {
-      "name": "accounts: UpdateContinuousBackups enabling recovery on a table in another account by ARN answers the refusal",
+      "name": "accounts: UpdateContinuousBackups enabling recovery on a table in another account by ARN answers TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/Products",
@@ -4866,11 +4966,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: arn:aws:dynamodb:us-east-1:111111111111:table/Products"
         }
       ]
     },
@@ -5098,7 +5198,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "missing field `ShardIterator`"
         }
       ]
@@ -5112,7 +5212,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: integer `5`, expected a string"
         }
       ]
@@ -5126,7 +5226,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: null, expected a string"
         }
       ]
@@ -5138,7 +5238,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid length 0, expected struct GetRecordsInput with 2 elements"
         }
       ]
@@ -5153,7 +5253,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: string \"5\", expected i64"
         }
       ]
@@ -5195,7 +5295,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: missing field `Key`"
         }
       ]
@@ -6003,7 +6103,7 @@
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
         "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy1lYXN0LTE6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0="
@@ -6012,12 +6112,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Strm"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
         "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8fG5vdC1hbi1hcm4="
@@ -6026,7 +6126,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: not-an-arn"
+          "equals": "Invalid StreamArn"
         }
       ]
     },

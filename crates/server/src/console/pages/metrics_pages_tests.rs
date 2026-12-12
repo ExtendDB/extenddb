@@ -222,6 +222,13 @@ async fn admin_gets_the_metrics_page() {
     assert!(body.contains(&script_tag), "{body}");
     // The raw metrics table names each row's account.
     assert!(body.contains("<th>Metric</th><th>Account</th><th>Table</th>"));
+    // The page styles itself with classes of the stylesheet only.
+    assert_eq!(
+        crate::console::style_tests::inline_styles(&body),
+        Vec::<String>::new(),
+        "{body}"
+    );
+    assert!(body.contains(r#"class="window-link con-win-link con-win-link-on""#));
 }
 
 #[test]

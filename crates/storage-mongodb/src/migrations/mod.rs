@@ -326,16 +326,32 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
                 m0012_unique_access_key_ids::SOURCE,
             )],
         },
+        MigrationId::EscapeControlChars => Migration::NotApplicable(
+            "string values already held U+0000, and a document's field names are escaped only \
+             when one holds U+0000, which no earlier release could store, so every document an \
+             earlier release wrote reads back as written",
+        ),
     }
 }
 
 /// The deployment the runner works on: the connection string the server
 /// uses, and the two databases.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MongoTarget {
     pub connection_string: String,
     pub catalog: String,
     pub data: String,
+}
+
+/// The connection string may carry `user:pass@`, so `Debug` does not print it.
+impl std::fmt::Debug for MongoTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongoTarget")
+            .field("connection_string", &"<connection string>")
+            .field("catalog", &self.catalog)
+            .field("data", &self.data)
+            .finish()
+    }
 }
 
 impl MongoTarget {

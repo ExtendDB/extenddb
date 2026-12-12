@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 
 use bson::{Document, doc};
 use extenddb_storage::hooks::ServingRegistrar;
-use extenddb_storage::migrations::{CatalogStatus, MigrationError, MigrationId, Runner};
-use extenddb_storage_mongodb::migrations::{
-    MigrationLock, MongoMigrations, ServingRegistration, Timing, lock, migrate_holding,
-    register_and_check, register_and_check_as,
+use extenddb_storage::migrations::{
+    CatalogMigrations, CatalogStatus, MigrationError, MigrationId, Runner, Target,
 };
+use extenddb_storage_mongodb::migrations::{
+    MigrationLock, MongoCatalogMigrations, MongoMigrations, ServingRegistration, Timing, lock,
+    migrate_holding, register_and_check, register_and_check_as,
+};
+use migrations_support::proxy::PausingProxy;
 use migrations_support::{Deployment, fixture, server};
 
 /// A lease of 4 s renewed every 1 s, acted on for 2.4 s after a renewal, and
@@ -53,7 +56,7 @@ async fn two_migrators_started_together_apply_once_and_the_other_finds_nothing()
     applied.sort_unstable();
     assert_eq!(
         applied,
-        [0, 13],
+        [0, 14],
         "one applies every step and the other finds nothing"
     );
     assert_eq!(
@@ -441,5 +444,42 @@ async fn a_dropped_registration_deletes_its_document() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    d.drop_databases().await;
+}
+
+/// The commands' release deletes the lock document through the lock's own
+/// client, so it deletes it while MongoDB admits no new client: here a
+/// proxy whose port closes once the lock is taken, while the connections it
+/// passes stay up. A release left to `Drop`, which connects a client of its
+/// own, leaves the document to its lease, and the next migration or server
+/// waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_release_deletes_the_lock_through_the_locks_own_client() {
+    let Some(uri) = server() else { return };
+    let d = Deployment::new(&uri, "release_own").await;
+    fixture::load(&d, &fixture::read("0.1.12")).await;
+    let proxy = PausingProxy::in_front_of(&uri).await;
+    let migrations = MongoCatalogMigrations::with_databases(&d.target.catalog, &d.target.data);
+    let held = migrations
+        .lock(&Target::at(proxy.uri()), Duration::from_secs(10))
+        .await
+        .expect("lock");
+    proxy.refuse_new_connections();
+    // The abort takes effect when the runtime next polls the accept task.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    migrations.release(held).await;
+    let left = d
+        .catalog()
+        .collection::<Document>("settings")
+        .find_one(doc! { "_id": "migration_lock" })
+        .await
+        .expect("read the lock document");
+    assert_eq!(
+        left,
+        None,
+        "the release left the lock document, after {:?}",
+        started.elapsed()
+    );
     d.drop_databases().await;
 }

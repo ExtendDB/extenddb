@@ -11,9 +11,12 @@
 //!
 //! - DescribeContinuousBackups: the `TableName` member and its constraints,
 //!   then the table.
-//! - UpdateContinuousBackups: the `TableName` member and its constraints,
-//!   then `PointInTimeRecoverySpecification` and its
-//!   `PointInTimeRecoveryEnabled`, then the table, then the enable request.
+//! - UpdateContinuousBackups: the type of `RecoveryPeriodInDays`, then the
+//!   `TableName` member and its constraints, then
+//!   `PointInTimeRecoverySpecification`, then its `RecoveryPeriodInDays`
+//!   range and `PointInTimeRecoveryEnabled` (one message when both fail),
+//!   then a `RecoveryPeriodInDays` on a disable, then the table, then the
+//!   enable request.
 //! - RestoreTableToPointInTime: the source member (`SourceTableName` or
 //!   `SourceTableArn`) and `TargetTableName`, then the source ARN's kind or
 //!   the `SourceTableName` constraints, then the source table, then the time
@@ -26,13 +29,18 @@
 //! resolves, CREATING and DELETING included.
 //!
 //! Point-in-time recovery is not in this release, so the server refuses a
-//! restore and an enable before it authorizes them
-//! ([`refuse_before_authorization`]). Every caller gets the same refusal,
-//! with or without permissions, and the refusal reads no table, so it tells a
-//! caller nothing about which tables exist. The service authorizes first; the
-//! handlers below keep its order for the time when recovery is implemented.
+//! restore before it authorizes it ([`refuse_before_authorization`]). Every
+//! caller gets the same refusal, with or without permissions, and the refusal
+//! reads no table, so it tells a caller nothing about which tables exist. The
+//! service authorizes a restore first; the restore handler below keeps its
+//! order for the time when recovery is implemented. An enable is authorized
+//! as a disable is, and is refused only once its table is found: a table that
+//! does not exist is `TableNotFoundException` on an enable too (measured on
+//! DynamoDB in us-east-1 on 9 Dec 2026, two samples each, by name and by
+//! table ARN, with and without `RecoveryPeriodInDays`). The service's order
+//! of authorization against these checks was not measured.
 
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, validation_errors_detected};
 use extenddb_core::types::{
     ContinuousBackupsDescription, DescribeTableInput, PointInTimeRecoveryDescription,
 };
@@ -45,13 +53,20 @@ use crate::{OperationContext, serialize_output};
 /// The service's text for a request without the table name member it routes
 /// on: `TableName` on the two continuous-backups operations, and
 /// `SourceTableName` (or `SourceTableArn`) or `TargetTableName` on the
-/// restore.
+/// restores.
 const TABLE_NAME_REQUIRED: &str =
     "The parameter 'TableName' is required but was not present in the request";
 
 /// The one message every point-in-time recovery refusal carries.
 const PITR_UNSUPPORTED_MESSAGE: &str =
     "Point-in-time recovery is not supported by this storage backend";
+
+/// The service's text for a disable that gives `RecoveryPeriodInDays`.
+const PERIOD_ON_DISABLE: &str =
+    "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery.";
+
+/// The model's bounds on `RecoveryPeriodInDays`.
+const RECOVERY_PERIOD_DAYS: (i32, i32) = (1, 35);
 
 /// The service's text for a restore that names its source both ways.
 const SOURCE_NAMED_TWICE: &str =
@@ -69,7 +84,10 @@ const TWO_RESTORE_TIMES: &str = "Invalid Request: Both RestoreDateTime and \
      specify either RestoreDateTime time or UseLatestRestorableTime";
 
 /// The member's string value, or the service's missing-table-name refusal.
-fn table_name_member<'a>(body: &'a Value, member: &str) -> Result<&'a str, DynamoDbError> {
+pub(crate) fn table_name_member<'a>(
+    body: &'a Value,
+    member: &str,
+) -> Result<&'a str, DynamoDbError> {
     body.get(member)
         .and_then(Value::as_str)
         .ok_or_else(|| DynamoDbError::ValidationException(TABLE_NAME_REQUIRED.to_owned()))
@@ -87,21 +105,42 @@ fn check_table_name(name: &str, bounds: (usize, usize)) -> Result<(), DynamoDbEr
     super::validate_name_member(name, "tableName", bounds)
 }
 
-/// `SourceTableName` on the restore, checked before the source table is
-/// looked up. A length outside the bounds is the service's "TableName must
-/// be at least <min> characters long and at most <max> characters long"
-/// (measured with an empty name, where the bounds are the model's 3 and
-/// 255; here they are the deployment's), and a name that fails the pattern
-/// is the model's constraint text at `sourceTableName` (measured with a
-/// table ARN as the name).
-fn check_source_table_name(name: &str, (min, max): (usize, usize)) -> Result<(), DynamoDbError> {
-    let length = name.chars().count();
+/// A restore's `SourceTableName` or `TargetTableName`, or an `ImportTable`'s
+/// `TableCreationParameters.TableName`, at the member path `path`, checked
+/// before any table is looked up. A length outside the
+/// bounds is the service's "TableName must be at least <min> characters
+/// long and at most <max> characters long" (the model's 3 and 255 on the
+/// service, the deployment's bounds here). That length counts UTF-16 code
+/// units. A name within the bounds is then checked against the model's
+/// constraints at `path`, which count characters (measured on DynamoDB in
+/// us-east-1 on 20 Nov 2026 for the restore's members, and on 8 Dec 2026 for
+/// the import's).
+///
+/// # Errors
+///
+/// `ValidationException` for a name of a bad length or outside the pattern.
+pub fn check_restore_table_name(
+    name: &str,
+    path: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
+    check_table_name_length(name, (min, max))?;
+    super::validate_name_member(name, path, (min, max))
+}
+
+/// The length half of [`check_restore_table_name`], which `ImportTable` also
+/// runs before authorization on `TableCreationParameters.TableName`.
+pub(crate) fn check_table_name_length(
+    name: &str,
+    (min, max): (usize, usize),
+) -> Result<(), DynamoDbError> {
+    let length = name.encode_utf16().count();
     if length < min || length > max {
         return Err(DynamoDbError::ValidationException(format!(
             "TableName must be at least {min} characters long and at most {max} characters long"
         )));
     }
-    super::validate_name_member(name, "sourceTableName", (min, max))
+    Ok(())
 }
 
 /// The service's refusal for a missing member, by its model path.
@@ -132,18 +171,14 @@ fn pitr_restore_unavailable_error() -> DynamoDbError {
 }
 
 /// The refusal of a point-in-time recovery request, given before the request
-/// is authorized: every `RestoreTableToPointInTime`, and an
-/// `UpdateContinuousBackups` that enables recovery. `None` for every other
-/// request, which is then authorized and handled as before; a disable and a
-/// request whose `PointInTimeRecoverySpecification` is malformed included.
-/// It reads only the request body.
+/// is authorized: every `RestoreTableToPointInTime`. `None` for every other
+/// request, which is then authorized and handled as before;
+/// `UpdateContinuousBackups` included, whose enable is refused by its handler
+/// once the table is found. It reads only the operation name.
 #[must_use]
-pub fn refuse_before_authorization(operation: &str, body: &Value) -> Option<DynamoDbError> {
+pub fn refuse_before_authorization(operation: &str) -> Option<DynamoDbError> {
     match operation {
         "RestoreTableToPointInTime" => Some(pitr_restore_unavailable_error()),
-        "UpdateContinuousBackups" if matches!(point_in_time_recovery_enabled(body), Ok(true)) => {
-            Some(pitr_unsupported_error())
-        }
         _ => None,
     }
 }
@@ -196,29 +231,89 @@ async fn require_table_exists(
     }
 }
 
+/// `PointInTimeRecoverySpecification.RecoveryPeriodInDays`, read as the
+/// service reads an int32 member ([`crate::int32_member::read`]): a number
+/// is truncated toward zero and saturated to the int32 range (measured: 0.5,
+/// -0 and -0.5 read as 0, 36.5 as 36, 1e20 and 2147483648 as 2147483647,
+/// -2147483649 as -2147483648), absent and null are `None`, and a member of
+/// another JSON type is the service's `SerializationException`. Here it runs
+/// in the handler, after authorization and the `TableName` name and ARN
+/// checks, and before the handler's other checks (the service's answer
+/// measured on DynamoDB in us-east-1 on 9 Dec 2026, two samples each, on a
+/// missing table, on one that exists, and with a bad or missing `TableName`
+/// or flag). A list gets no message.
+fn recovery_period(body: &Value) -> Result<Option<i32>, DynamoDbError> {
+    crate::int32_member::read(
+        body.get("PointInTimeRecoverySpecification")
+            .and_then(|spec| spec.get("RecoveryPeriodInDays")),
+    )
+}
+
 /// `PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled`, which the
-/// model requires: a request without the specification, or with one that
-/// does not hold the flag, is refused with the service's text for the
-/// missing member. The JSON strings `"true"` and `"false"` are taken as the
-/// booleans (the service answers 200 for `"false"`, measured); any other
-/// value that is not a boolean is refused as a missing flag.
-fn point_in_time_recovery_enabled(body: &Value) -> Result<bool, DynamoDbError> {
+/// model requires, checked with the specification's `RecoveryPeriodInDays`.
+///
+/// A request without the specification is refused with the service's text
+/// for the missing member. Within it, a `RecoveryPeriodInDays` outside the
+/// model's 1 to 35, `period` as [`recovery_period`] reads it and named by
+/// that value, and a missing flag are each a constraint failure, the period's
+/// first, reported together when both fail (measured). The JSON
+/// strings `"true"` and `"false"` are taken as the booleans (the service
+/// answers 200 for `"false"`, measured); any other value that is not a
+/// boolean is refused as a missing flag. A null `RecoveryPeriodInDays` is
+/// absent (measured). Then a disable that gives a numeric
+/// `RecoveryPeriodInDays` is refused with the service's text, before the
+/// table is looked up (measured on a table that does not exist).
+fn point_in_time_recovery_enabled(
+    body: &Value,
+    period: Option<i32>,
+) -> Result<bool, DynamoDbError> {
     let spec = body
         .get("PointInTimeRecoverySpecification")
         .filter(|v| !v.is_null())
         .ok_or_else(|| member_null("pointInTimeRecoverySpecification"))?;
-    match spec.get("PointInTimeRecoveryEnabled") {
-        Some(Value::Bool(flag)) => Ok(*flag),
-        Some(Value::String(s)) if s == "true" => Ok(true),
-        Some(Value::String(s)) if s == "false" => Ok(false),
-        _ => Err(member_null(
-            "pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled",
+    let mut faults = Vec::new();
+    if let Some(days) = period {
+        let (min, max) = RECOVERY_PERIOD_DAYS;
+        let bound = if days < min {
+            Some(format!("greater than or equal to {min}"))
+        } else if days > max {
+            Some(format!("less than or equal to {max}"))
+        } else {
+            None
+        };
+        if let Some(bound) = bound {
+            faults.push(format!(
+                "Value '{days}' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' \
+                 failed to satisfy constraint: Member must have value {bound}"
+            ));
+        }
+    }
+    let flag = match spec.get("PointInTimeRecoveryEnabled") {
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(Value::String(s)) if s == "true" => Some(true),
+        Some(Value::String(s)) if s == "false" => Some(false),
+        _ => {
+            faults.push(
+                "Value null at 'pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled' \
+                 failed to satisfy constraint: Member must not be null"
+                    .to_owned(),
+            );
+            None
+        }
+    };
+    match (flag, faults.as_slice()) {
+        (Some(false), []) if period.is_some() => Err(DynamoDbError::ValidationException(
+            PERIOD_ON_DISABLE.to_owned(),
+        )),
+        (Some(flag), []) => Ok(flag),
+        (_, faults) => Err(DynamoDbError::ValidationException(
+            validation_errors_detected(faults),
         )),
     }
 }
 
 /// The restore's source table name, from `SourceTableName`, checked against
-/// `bounds` ([`check_source_table_name`]), or from `SourceTableArn`, which
+/// `bounds` ([`check_restore_table_name`]), or from `SourceTableArn`, which
 /// must name a table: an index, stream or backup ARN is refused with the
 /// service's text. Exactly one of the two members may be given.
 fn restore_source_table_name(
@@ -229,7 +324,7 @@ fn restore_source_table_name(
     let arn = body.get("SourceTableArn").and_then(Value::as_str);
     match (name, arn) {
         (Some(name), None) => {
-            check_source_table_name(name, bounds)?;
+            check_restore_table_name(name, "sourceTableName", bounds)?;
             Ok(name.to_owned())
         }
         (None, Some(arn)) => crate::import_export::extract_table_name_from_arn(arn),
@@ -279,19 +374,21 @@ pub(crate) async fn handle_describe_continuous_backups(
 
 /// Handle `UpdateContinuousBackups`.
 ///
-/// Enabling point-in-time recovery is refused with
+/// Enabling point-in-time recovery on a table that exists is refused with
 /// `ContinuousBackupsUnavailableException`, because no storage backend
 /// implements it and reporting it as enabled would promise a restore that can
 /// never happen. Disabling it returns the description
 /// `DescribeContinuousBackups` reports. The specification is checked before
-/// the table, as the service checks it.
+/// the table, and the table before the refusal, as measured on the service for
+/// an authorized caller.
 pub(crate) async fn handle_update_continuous_backups(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let period = recovery_period(&body)?;
     let table_name = table_name_member(&body, "TableName")?;
     check_table_name(table_name, super::table_name_bounds(&ctx.limits))?;
-    let pitr_enabled = point_in_time_recovery_enabled(&body)?;
+    let pitr_enabled = point_in_time_recovery_enabled(&body, period)?;
     require_table_exists(ctx, table_name).await?;
     if pitr_enabled {
         return Err(pitr_unsupported_error());

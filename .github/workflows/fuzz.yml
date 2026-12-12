@@ -44,9 +44,9 @@ jobs:
     # A fork inherits the schedule but not the runner group below, so the job
     # runs only in repositories that the ExtendDB organization owns.
     if: github.repository_owner == 'ExtendDB'
-    # Dedicated ExtendDB runner group (Ubuntu 24.04, 4 vCPU / 16 GB, capped at
-    # 20 concurrent).
-    runs-on: extenddb_ubuntu-2404_4-core
+    # Pull requests run on ubuntu-24.04, and the schedule and manual runs on
+    # the ExtendDB runner group. See integration.yml.
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false

@@ -172,6 +172,10 @@ mod create_table;
 mod credential_store;
 mod data;
 mod delete_table;
+#[cfg(test)]
+mod deleting_window_data_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dev_bootstrap_tests;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
@@ -186,6 +190,11 @@ mod password_hash_store;
 mod restore_engine;
 #[cfg(test)]
 mod restore_job_tests;
+#[cfg(test)]
+#[path = "../../config/src/sample_toml_support.rs"]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
 #[cfg(test)]
 mod scan_segment_tests;
 mod schema;
@@ -202,6 +211,8 @@ mod sqlite_util;
 mod store;
 mod stream;
 mod stream_at_timestamp;
+#[cfg(test)]
+mod stream_cleanup_tests;
 mod stream_lifecycle;
 #[cfg(test)]
 mod stream_tests;
