@@ -19,9 +19,11 @@ use extenddb_core::types::{
     KeyType, ScalarAttributeType, TableKeyInfo,
 };
 use extenddb_storage::{DataEngine, MetadataEngine, TableEngine};
+use futures::TryStreamExt;
 use mongodb::bson::{Document, doc};
 
 use super::stored_ttl_epoch;
+
 use crate::MongoEngine;
 use crate::data::{data_collection_name, item_to_document, pk_filter};
 
@@ -240,10 +242,10 @@ async fn a_ttl_number_stored_with_a_zero_fraction_is_expired() {
     let want: BTreeSet<String> = ["add", "ttl-dot0", "ttl-int"].map(str::to_owned).into();
     assert_eq!(expired(&engine, "ttl", 100).await, want, "ordinary name");
 
-    // The dotted name's candidates come in `_id` order with a fetch of twice
-    // the limit, and its query refuses any text with a fraction. Numbers
-    // with a fraction beyond the 34 digits a Decimal128 holds, ahead of an
-    // expired item, stay out of that fetch and do not hide it.
+    // The dotted name's candidates come in `_id` order, and its query
+    // refuses any text with a fraction. Numbers with a fraction beyond the
+    // 34 digits a Decimal128 holds, ahead of an expired item, are not
+    // candidates and do not hide it.
     for pk in ["a-1", "a-2", "a-3"] {
         let n = "1700000000.0000000000000000000000000001";
         store_raw(&engine, &key_info, pk, "t.tl", n).await;
@@ -268,3 +270,137 @@ fn a_stored_ttl_epoch_is_read_after_normalizing() {
     assert_eq!(stored_ttl_epoch("99999999999999999999"), None);
     assert_eq!(stored_ttl_epoch("not a number"), None);
 }
+
+/// Store 250 items whose TTL text `n` sorts ahead of `expired_n` and is not
+/// an expiry time the sweep takes, then the item `expired` at `expired_n`,
+/// under the ordinary name `ttl` and under the dotted name `t.tl`. The sweep
+/// of each name finds the expired item at a limit of 100. The dotted half
+/// guards against a regression: the dotted query already refused these
+/// shapes before this sweep read past them.
+async fn expired_item_is_found_behind(n: &str, expired_n: &str) {
+    let Some(uri) = uri() else {
+        eprintln!(
+            "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
+             to test against."
+        );
+        return;
+    };
+    let engine = engine(&uri).await;
+    let key_info = create_table(&engine).await;
+    engine
+        .create_ttl_index(ACCOUNT, TABLE, "ttl")
+        .await
+        .expect("TTL index");
+    for i in 0..250 {
+        store_raw(&engine, &key_info, &format!("ahead-{i:03}"), "ttl", n).await;
+        store_raw(&engine, &key_info, &format!("d-ahead-{i:03}"), "t.tl", n).await;
+    }
+    store_raw(&engine, &key_info, "expired", "ttl", expired_n).await;
+    store_raw(&engine, &key_info, "d-expired", "t.tl", expired_n).await;
+
+    let want: BTreeSet<String> = ["expired".to_owned()].into();
+    assert_eq!(
+        expired(&engine, "ttl", 100).await,
+        want,
+        "ordinary name, {n}"
+    );
+    let want: BTreeSet<String> = ["d-expired".to_owned()].into();
+    assert_eq!(
+        expired(&engine, "t.tl", 100).await,
+        want,
+        "dotted name, {n}"
+    );
+
+    engine.catalog_db.drop().await.expect("drop catalog");
+    engine.data_db.drop().await.expect("drop data");
+}
+
+/// The issue's table: a fraction more than five years past sorts ahead of
+/// `1700000000` as text and is not an integer epoch.
+#[tokio::test]
+async fn an_expired_item_behind_250_fractional_values_is_found() {
+    expired_item_is_found_behind("1000000000.5", "1700000000").await;
+}
+
+/// An 11-digit future epoch that starts with `10` sorts ahead of a current
+/// epoch as text.
+#[tokio::test]
+async fn an_expired_item_behind_250_future_11_digit_values_is_found() {
+    expired_item_is_found_behind("10000000000", "1700000000").await;
+}
+
+/// A negative number sorts ahead of every positive one as text.
+#[tokio::test]
+async fn an_expired_item_behind_250_negative_values_is_found() {
+    expired_item_is_found_behind("-1700000000", "1700000000").await;
+}
+
+/// A fraction past the 34 digits a `Decimal128` holds converts to an
+/// integral value in range, so the MongoDB filter keeps it and the re-check
+/// refuses it. The sweep reads past it to the expired item.
+#[tokio::test]
+async fn an_expired_item_behind_250_values_past_34_digits_is_found() {
+    expired_item_is_found_behind("1700000000.0000000000000000000000000001", "1700000001").await;
+}
+
+/// The MongoDB filter itself, not the Rust re-check, refuses a value below
+/// 1, past now, or with a fraction, and keeps an integral value in range: for
+/// the ordinary name the `.0` text as well, and for the dotted name, whose
+/// conversion to `long` refuses any fraction, the integer only.
+#[tokio::test]
+async fn the_candidate_filter_refuses_each_shape_in_mongodb() {
+    let Some(uri) = uri() else {
+        eprintln!(
+            "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
+             to test against."
+        );
+        return;
+    };
+    let engine = engine(&uri).await;
+    let key_info = create_table(&engine).await;
+    let shapes = [
+        ("frac", "1000000000.5"),
+        ("future11", "10000000000"),
+        ("negative", "-1700000000"),
+        ("zero", "0"),
+        ("int", "1700000000"),
+        ("dot0", "1700000000.0"),
+    ];
+    for (pk, n) in shapes {
+        store_raw(&engine, &key_info, pk, "ttl", n).await;
+        store_raw(&engine, &key_info, &format!("d-{pk}"), "t.tl", n).await;
+    }
+    let coll = engine
+        .data_db
+        .collection::<Document>(&data_collection_name(&key_info.table_id));
+    for (attribute, want) in [("ttl", &["int", "dot0"][..]), ("t.tl", &["d-int"][..])] {
+        let (filter, _) = super::ttl_candidate_query(attribute, 1_800_000_000);
+        let docs: Vec<Document> = coll
+            .find(filter)
+            .await
+            .expect("find")
+            .try_collect()
+            .await
+            .expect("collect");
+        let got: BTreeSet<String> = docs.iter().map(pk_of).collect();
+        let want: BTreeSet<String> = want.iter().map(|pk| (*pk).to_owned()).collect();
+        assert_eq!(
+            got, want,
+            "candidates the MongoDB filter returns, {attribute}"
+        );
+    }
+    engine.catalog_db.drop().await.expect("drop catalog");
+    engine.data_db.drop().await.expect("drop data");
+}
+
+fn pk_of(document: &Document) -> String {
+    document
+        .get_document("item_data")
+        .and_then(|i| i.get_document("pk"))
+        .and_then(|p| p.get_str("S"))
+        .expect("pk")
+        .to_owned()
+}
+
+#[path = "metadata_engine_ttl_window_tests.rs"]
+mod window_tests;
