@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{MESSAGE_NOT_SHOWN, hide_secrets_in, redact};
+use super::{MESSAGE_NOT_SHOWN, embedded_option, hide_secrets_in, redact};
 
 const TOKEN: &str = "TokZq7Wx9Vb";
 
@@ -141,6 +141,8 @@ fn the_user_information_is_read_as_before() {
         // Nothing tells which part of a string with no scheme is secret.
         ("not a uri", "***"),
         ("u:Zq7Wx9VbKp3@127.0.0.1:27099/", "***"),
+        // A `://` later in the string is not a scheme.
+        ("u:Zq7Wx9VbKp3@127.0.0.1:27099/?x=mongodb://", "***"),
     ] {
         assert_eq!(redact(uri), shown, "{uri}");
     }
@@ -157,6 +159,12 @@ fn a_password_with_an_unencoded_question_mark_is_hidden() {
         ),
         (
             "mongodb://u:Zq7?Wx9V=Kp3@127.0.0.1:27099/?replicaSet=rs0",
+            "mongodb://u:***?***",
+        ),
+        // With no `/` before the `?`, a shown option after it may be the rest
+        // of the password.
+        (
+            "mongodb://u:Zq7?appName=Wx9VbKp3@127.0.0.1:27099/",
             "mongodb://u:***?***",
         ),
         // An `@` in a shown option is not a password.
@@ -194,6 +202,77 @@ fn a_shown_value_that_holds_another_option_is_hidden() {
         ),
     ] {
         assert_eq!(redact(&uri), shown, "{uri}");
+    }
+}
+
+/// A shown option whose decoded value holds a `;` or `&` with an `=` after
+/// it holds another option, and the string is refused before the driver
+/// reads it. Values the driver and the server accept are not refused.
+#[test]
+fn a_shown_value_that_holds_another_option_is_refused() {
+    for (uri, key) in [
+        (
+            format!("mongodb://h/?replicaSet=rs0;authMechanismProperties=KEY:{TOKEN}"),
+            Some("replicaSet"),
+        ),
+        (
+            format!("mongodb://h/?replicaSet=rs0%26authMechanismProperties=KEY:{TOKEN}"),
+            Some("replicaSet"),
+        ),
+        (
+            format!("mongodb://h/?tls=true&tlsCAFile=/a;authMechanismProperties=KEY:{TOKEN}"),
+            Some("tlsCAFile"),
+        ),
+        (
+            format!("mongodb://h/?tls=true&appName=x%3BauthMechanismProperties%3DKEY:{TOKEN}"),
+            Some("appName"),
+        ),
+        (
+            "mongodb://h/?replicaSet=rs0&readPreference=secondary&readPreferenceTags=dc:ny,rack:1"
+                .to_owned(),
+            None,
+        ),
+        (
+            "mongodb://h/?tls=true&tlsCAFile=/etc/ssl/ca%20bundle.pem".to_owned(),
+            None,
+        ),
+        ("mongodb://h/?replicaSet=rs;0".to_owned(), None),
+        ("mongodb://h/?appName=a=b".to_owned(), None),
+        (
+            "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:ab%26cd==".to_owned(),
+            None,
+        ),
+    ] {
+        assert_eq!(embedded_option(&uri), key, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn the_refusal_names_the_option_and_no_value() {
+    for (uri, key) in [
+        (
+            format!(
+                "mongodb://127.0.0.1:27099/?replicaSet=rs0;authMechanismProperties=KEY:{TOKEN}"
+            ),
+            "replicaSet",
+        ),
+        (
+            format!("mongodb://h/?replicaSet=rs0%26authMechanismProperties=KEY:{TOKEN}"),
+            "replicaSet",
+        ),
+        (
+            format!("mongodb://h/?tlsCAFile=/a;authMechanismProperties=KEY:{TOKEN}"),
+            "tlsCAFile",
+        ),
+    ] {
+        let message = driver_message(&uri).await;
+        assert!(!message.contains(TOKEN), "{message}");
+        assert!(
+            message.contains(&format!(
+                "the MongoDB connection string option `{key}` holds a `;` or `&` followed by `=`"
+            )),
+            "{message}"
+        );
     }
 }
 
@@ -285,11 +364,11 @@ async fn the_driver_message_quotes_no_hidden_value() {
         ),
         (
             format!("mongodb://h/?readPreference=primary;authMechanismProperties=KEY:{TOKEN}"),
-            "'***' is not a valid read preference",
+            "option `readPreference` holds a `;` or `&` followed by `=`",
         ),
         (
             format!("mongodb://h/?directConnection=true;authMechanismProperties=KEY:{TOKEN}"),
-            "connection string `directconnection` option must be a boolean",
+            "option `directConnection` holds a `;` or `&` followed by `=`",
         ),
         // The driver prints the number it parsed, without leading zeros.
         (
@@ -323,6 +402,7 @@ async fn a_message_that_quotes_a_short_hidden_value_is_not_shown() {
         "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:xy&readPreference=secondary&\
          maxStalenessSeconds=-0042",
         "mongodb://u:Zq7?Wx9VbKp3@127.0.0.1:27099/",
+        "mongodb://u:Zq7?appName=Wx9VbKp3@127.0.0.1:27099/",
     ] {
         assert_eq!(
             driver_message(uri).await,

@@ -507,6 +507,8 @@ async fn client_options_with_pool_size(
     connection_string: &str,
     max_pool_size: Option<u32>,
 ) -> Result<mongodb::options::ClientOptions, StorageError> {
+    // Before the driver reads it: see `refuse_embedded_option`.
+    operations::uri_redact::refuse_embedded_option(connection_string)?;
     // The driver's message for a string it cannot read may quote an option
     // value, so the values the shown string hides are hidden here too.
     let mut options = mongodb::options::ClientOptions::parse(connection_string)

@@ -21,6 +21,8 @@
 //!   its key, or a pair with no `=`) is hidden whole. Either hides the rest
 //!   of the string, since an unencoded value may hold `&`.
 
+use extenddb_storage::error::StorageError;
+
 /// What replaces a hidden password or option value.
 pub(crate) const HIDDEN: &str = "***";
 
@@ -125,7 +127,16 @@ struct Parts<'a> {
 }
 
 fn split(s: &str) -> Option<Parts<'_>> {
-    let scheme_end = s.find("://")? + 3;
+    // The scheme starts the string: a letter, then letters, digits, `+`,
+    // `-` or `.`, as the driver's `mongodb` and `mongodb+srv` are.
+    let scheme = &s[..s.find("://")?];
+    let mut chars = scheme.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let scheme_end = scheme.len() + 3;
     let rest = &s[scheme_end..];
     let (pre, query) = match rest.split_once('?') {
         Some((pre, query)) => (pre, Some(query)),
@@ -143,7 +154,13 @@ fn split(s: &str) -> Option<Parts<'_>> {
         None => (None, None, pre),
     };
     let stray_colon = match query {
-        Some(query) if user.is_none() && query.contains('@') && !starts_with_shown(query) => {
+        // A real string has a `/` before its `?` when its first option is a
+        // shown one; without the `/`, the `?` may stand inside the password.
+        Some(query)
+            if user.is_none()
+                && query.contains('@')
+                && (!starts_with_shown(query) || !hosts.contains('/')) =>
+        {
             hosts.find(':')
         }
         _ => None,
@@ -197,6 +214,38 @@ fn hidden_from(query: &str) -> Option<(usize, bool)> {
     None
 }
 
+/// The key of the first shown option whose decoded value holds a `;` or an
+/// `&` with an `=` after it: the value then reads as holding another option,
+/// which the driver keeps inside this one and prints in later errors (a
+/// replica set name in a server selection error, a file name in a TLS
+/// error), where no candidate stands. `None` when there is none.
+pub(crate) fn embedded_option(s: &str) -> Option<&str> {
+    let query = split(s)?.query?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        if !SHOWN_OPTIONS.contains(&key.to_lowercase().as_str()) {
+            return None;
+        }
+        let decoded = percent_decode(value);
+        let at = decoded.find([';', '&'])?;
+        decoded[at..].contains('=').then_some(key)
+    })
+}
+
+/// Refuse a string with an [`embedded_option`], naming the option and no
+/// value: the driver would keep the other option inside the shown value and
+/// print it whole in later errors.
+pub(crate) fn refuse_embedded_option(s: &str) -> Result<(), StorageError> {
+    match embedded_option(s) {
+        Some(key) => Err(StorageError::Connection(format!(
+            "the MongoDB connection string option `{key}` holds a `;` or `&` followed by `=` in \
+             its value, which reads as another option; the value is not shown. Write each \
+             option as its own `&`-separated pair, or remove the `;` or `&` from the value"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// `s` with its password and every option value that may hold a secret
 /// replaced by [`HIDDEN`]. A string with no `://` is not shown at all, as
 /// nothing tells which part of it is secret.
@@ -224,7 +273,14 @@ pub(crate) fn redact(s: &str) -> String {
     }
     if let Some(query) = parts.query {
         out.push('?');
-        match hidden_from(query) {
+        // After a password with an unencoded `?`, the query starts with the
+        // rest of that password.
+        let hidden = if parts.stray_colon.is_some() {
+            Some((0, false))
+        } else {
+            hidden_from(query)
+        };
+        match hidden {
             Some((at, _)) => {
                 out.push_str(&query[..at]);
                 out.push_str(HIDDEN);
