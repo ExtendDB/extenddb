@@ -358,3 +358,61 @@ class TestRateLimiting:
         resp = self.mgmt.create_user(self.account_id, self.user_name, "ValidPass123!")
         assert resp.status_code == 201, resp.text
         self._assert_signs_in("from the same address once the account and user are created again")
+
+    # A login name is the caller's text and can hold U+0000, which PostgreSQL
+    # `text` refuses. The login answers as for any other unknown name and the
+    # failures are counted (#2064).
+
+    def _nul_names(self) -> list[str]:
+        return [
+            f"nobody-{uuid.uuid4().hex[:8]}\x00x",
+            f"{self.account_id}/{self.user_name}\x00",
+            f"{self.account_id}\x00/{self.user_name}",
+        ]
+
+    def test_a_name_with_u0000_is_counted_on_the_management_api(self):
+        for name in self._nul_names():
+            session = _session_from_fresh_loopback_address(self.endpoint)
+            try:
+                for i in range(_LOCKOUT_THRESHOLD):
+                    resp = self._get_as(session, "/management/accounts", name, "wrongpassword")
+                    assert resp.status_code == 401, (
+                        f"Expected 401 on attempt {i + 1}, got {resp.status_code}: {resp.text}"
+                    )
+                resp = self._get_as(session, "/management/accounts", name, "wrongpassword")
+                assert resp.status_code == 429, (
+                    f"Expected 429 after {_LOCKOUT_THRESHOLD} failures, "
+                    f"got {resp.status_code}: {resp.text}"
+                )
+                assert "too many" in resp.text.lower(), resp.text
+            finally:
+                session.close()
+
+    def test_a_name_with_u0000_is_counted_on_the_console_login(self):
+        for name in self._nul_names():
+            session = _session_from_fresh_loopback_address(self.endpoint)
+            try:
+                for i in range(_LOCKOUT_THRESHOLD):
+                    resp = self._console_login(session, name, "wrongpassword")
+                    assert resp.status_code == 200, (
+                        f"Expected the login form on attempt {i + 1}, got {resp.status_code}"
+                    )
+                    assert "Invalid credentials" in resp.text, resp.text
+                resp = self._console_login(session, name, "wrongpassword")
+                assert resp.status_code == 429, (
+                    f"Expected 429 after {_LOCKOUT_THRESHOLD} failures, got {resp.status_code}"
+                )
+                assert "too many" in resp.text.lower(), resp.text
+            finally:
+                session.close()
+
+    def test_a_name_with_u0000_does_not_refuse_the_name_without_it(self):
+        name = self._nul_names()[1]
+        for _ in range(_LOCKOUT_THRESHOLD):
+            assert self._get_as(
+                self.address_a, "/management/accounts", name, "wrongpassword"
+            ).status_code == 401
+        resp = self._management_request_with_password("ValidPass123!")
+        assert resp.status_code == 200, (
+            f"Expected 200 for the user without U+0000, got {resp.status_code}: {resp.text}"
+        )

@@ -468,6 +468,20 @@ struct DbMetricsRow {
 
 // ── RateLimitStore ─────────────────────────────────────────────────────
 
+/// The text a login name is stored and counted under in `login_attempts`.
+///
+/// A login name is the caller's text, and a caller can send U+0000, which
+/// PostgreSQL `text` refuses (`invalid byte sequence for encoding "UTF8":
+/// 0x00`). The name goes through the escape the catalog documents use
+/// (`extenddb_storage::util::escape_control`: U+0000 as U+0001 U+0001, U+0001
+/// as U+0001 U+0002), so every name can be bound, two names never share a
+/// stored form, and a name without either character is stored as itself.
+/// That keeps the rows of a real sign-in name (`account_id/user_name`) where
+/// the cleanup of a deleted user or account looks for them.
+fn stored_principal(principal: &str) -> String {
+    extenddb_storage::util::escape_control(principal).into_owned()
+}
+
 impl extenddb_storage::management_store::RateLimitStore for PostgresCatalogStore {
     fn count_principal_failures(
         &self,
@@ -475,7 +489,7 @@ impl extenddb_storage::management_store::RateLimitStore for PostgresCatalogStore
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal = stored_principal(principal);
         let source_ip = source_ip.to_owned();
         Box::pin(async move {
             let row: (i64,) = sqlx::query_as(
@@ -521,7 +535,7 @@ impl extenddb_storage::management_store::RateLimitStore for PostgresCatalogStore
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal = stored_principal(principal);
         let source_ip = source_ip.map(std::borrow::ToOwned::to_owned);
         Box::pin(async move {
             let result = sqlx::query(

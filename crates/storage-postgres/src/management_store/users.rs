@@ -228,18 +228,25 @@ impl PostgresCatalogStore {
         user_name: &str,
         password: &str,
     ) -> OpResult<bool> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT password_hash FROM iam_users \
-             WHERE account_id = $1 AND user_name = $2 AND password_hash IS NOT NULL",
-        )
-        .bind(account_id)
-        .bind(user_name)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(|e| {
-            tracing::error!("verify_iam_user_password: {e}");
-            OpError::Internal("Database error".to_owned())
-        })?;
+        // PostgreSQL refuses U+0000 as a bound value, and no user can hold
+        // it, so a name with it names no user and gets the fixed-hash check
+        // below, as an unknown user does.
+        let row: Option<(String,)> = if account_id.contains('\0') || user_name.contains('\0') {
+            None
+        } else {
+            sqlx::query_as(
+                "SELECT password_hash FROM iam_users \
+                 WHERE account_id = $1 AND user_name = $2 AND password_hash IS NOT NULL",
+            )
+            .bind(account_id)
+            .bind(user_name)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(|e| {
+                tracing::error!("verify_iam_user_password: {e}");
+                OpError::Internal("Database error".to_owned())
+            })?
+        };
 
         // `None` when the user is absent or has no console password, which
         // still runs one bcrypt check (see `verify_stored_password`), as a
