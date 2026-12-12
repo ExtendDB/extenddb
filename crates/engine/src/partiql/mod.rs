@@ -319,14 +319,15 @@ pub(crate) fn parse_parameters(
 ///
 /// # Errors
 ///
-/// The `SerializationException`, worded as the attribute value
-/// deserializer's refusals are (see `crate::deserialize_error`).
+/// The `SerializationException`, carrying the text `check_parameter_types`
+/// gives, which is final (the service's, or the classic prefix and the
+/// deserializer's words for a fault not measured).
 pub(crate) fn check_request_parameter_types<'a>(
     lists: impl IntoIterator<Item = Option<&'a Value>>,
 ) -> Result<(), DynamoDbError> {
     for list in lists {
         if let Some(Value::Array(parameters)) = list {
-            check_parameter_types(parameters).map_err(crate::serialization_exception)?;
+            check_parameter_types(parameters).map_err(DynamoDbError::SerializationException)?;
         }
     }
     Ok(())
@@ -575,10 +576,9 @@ mod tests {
             { "Statement": "z", "Parameters": [{"S": "a"}, {"SS": [1]}] },
         ]});
         match check_request_parameter_types(member_parameters(body.get("Statements"))) {
-            Err(DynamoDbError::SerializationException(message)) => assert_eq!(
-                message,
-                "Start of structure or map found where not expected: SS member must be a string"
-            ),
+            Err(DynamoDbError::SerializationException(message)) => {
+                assert_eq!(message, "NUMBER_VALUE cannot be converted to String");
+            }
             other => panic!("expected a SerializationException, got {other:?}"),
         }
         let body = serde_json::json!({ "Parameters": [{"SS": []}, {"X": 1}, {"S": null}] });
