@@ -4,6 +4,7 @@ mod gsi_throughput;
 mod key_attribute_names;
 mod key_size;
 pub mod number;
+pub mod provisioned_limits;
 pub mod restorable_item;
 pub mod tag;
 pub mod vector_item;
