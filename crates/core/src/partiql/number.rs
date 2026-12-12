@@ -30,6 +30,7 @@
 //! the signs (see [`is_zero_decimal`]).
 
 use crate::types::AttributeValue;
+use crate::validation::number::{is_long_zero, normalize_number};
 
 use super::ast::Operand;
 use super::lexer::{Token, TokenKind};
@@ -172,7 +173,29 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
     let decimal = read_decimal(text).ok_or(NumberProblem::Unconvertible)?;
     let significant = decimal.digits.trim_start_matches('0');
     if significant.is_empty() {
-        // Zero, whatever its scale.
+        // A zero of 19 or more characters is accepted at any scale (see
+        // [`is_zero_past_the_scale`]), and so is one without an exponent. One
+        // with an exponent is range checked on its exponent less its fraction
+        // digits, as the service does in PartiQL and in `PutItem`: `0E126` is
+        // an overflow, `0E-131` and `0.0E-130` an underflow, `0E125` and
+        // `0E-130` are zero. It counts as one digit, as the item check does.
+        if is_zero_past_the_scale(text) || !text.contains(['e', 'E']) {
+            return Ok(());
+        }
+        // Measured 2026-12-07: `0E2147483646`, `0E2147483647` and
+        // `0.0E2147483647` are a `Number underflow`, where `0E126` is an
+        // overflow. The exponent of the normalized form, the magnitude plus
+        // one, wraps in 32 bits there, as the nonzero rule below does.
+        if 2 - i64::from(decimal.scale) > i64::from(i32::MAX) {
+            return Err(NumberProblem::Underflow);
+        }
+        let magnitude = 1 - i64::from(decimal.scale);
+        if magnitude > MAX_MAGNITUDE {
+            return Err(NumberProblem::Overflow);
+        }
+        if magnitude < MIN_MAGNITUDE {
+            return Err(NumberProblem::Underflow);
+        }
         return Ok(());
     }
     if significant.trim_end_matches('0').len() > MAX_SIGNIFICANT_DIGITS {
@@ -193,6 +216,45 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
         return Err(NumberProblem::Underflow);
     }
     Ok(())
+}
+
+/// Whether `text` is a zero written with 19 or more characters, at any
+/// exponent that converts (see [`is_long_zero`]), such as a Java `BigDecimal`
+/// zero of scale 200 written out. PartiQL reads it as `0`: the service answers
+/// a PartiQL `INSERT` of it, and a `SELECT`, `UPDATE` or `DELETE` that holds
+/// it, as it answers `0` (measured 2026-12-07, us-east-1, a literal and a
+/// parameter: `0.` and 131 or 140 zeros, `00000000000000E-131`,
+/// `0.000000000000E-119`). A zero of 18 characters or fewer with an exponent
+/// (`0E126`, `0E-131`) is range checked by [`check_number`], as the service
+/// does in PartiQL and in `PutItem`. An exponent that does not fit in 32 bits
+/// is left to [`check_number`]: its answer for a long zero was not measured.
+pub(crate) fn is_zero_past_the_scale(text: &str) -> bool {
+    is_long_zero(text) && read_decimal(text).is_some()
+}
+
+/// The value a number set member reads as in PartiQL, for the check of a
+/// repeated member: `0` for a zero past the scale (see
+/// [`is_zero_past_the_scale`]), the normalized text otherwise, and the text
+/// as written when it is not a number (another check refuses that).
+pub(crate) fn member_value(text: &str) -> String {
+    if is_zero_past_the_scale(text) {
+        "0".to_owned()
+    } else {
+        normalize_number(text).unwrap_or_else(|_| text.to_owned())
+    }
+}
+
+/// The text of a number literal as the statement carries on: a zero past the
+/// scale is `0.0`, which keeps it a decimal zero for the negative zero check
+/// and is inside the item number range. The text as written comes back
+/// beside it when it was replaced, for the message of a number set that
+/// lists its members as written.
+pub(crate) fn literal_text(text: String) -> (String, Option<String>) {
+    if is_zero_past_the_scale(&text) {
+        ("0.0".to_owned(), Some(text))
+    } else {
+        (text, None)
+    }
 }
 
 /// Whether `text`, a number with an optional sign, is a zero written with a

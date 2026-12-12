@@ -43,10 +43,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::ast::{Operand, SetAction, SetMembersAction, Statement, UpdateStatement, WhereExpr};
 use super::lexer::{Token, TokenKind, lex};
-use super::number::literal_number_refusal;
+use super::number::{literal_number_refusal, member_value};
 use super::parser::written_number_sets;
 use crate::types::AttributeValue;
-use crate::validation::number::validate_and_normalize_number;
 
 /// The refusal of a bag literal with no members (measured 2026-11-06 in an
 /// INSERT value, a SET value and a condition, at the top of the value and
@@ -253,9 +252,11 @@ fn number(text: &str, path: &str) -> Result<(), String> {
 /// list and in a call's argument).
 fn number_set(members: &BTreeSet<String>, path: &str, sets: Written) -> Result<(), String> {
     let mut values = HashSet::with_capacity(members.len());
-    let repeated = members.iter().any(|text| {
-        !values.insert(validate_and_normalize_number(text).unwrap_or_else(|_| text.clone()))
-    });
+    // A zero past the scale is `0` in PartiQL; the parser leaves one as
+    // written when its set holds two zeros, so it is listed as written.
+    let repeated = members
+        .iter()
+        .any(|text| !values.insert(member_value(text)));
     if !repeated {
         return Ok(());
     }

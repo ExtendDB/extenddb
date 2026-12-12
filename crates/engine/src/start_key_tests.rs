@@ -492,3 +492,66 @@ fn table_scan_start_key_faults_answer_as_dynamodb_does() {
         assert_eq!(message(result).as_deref(), expected, "{key:?}");
     }
 }
+
+// --- A start key number the service cannot store (#1526) ---
+
+/// A table with a string partition key and a number sort key.
+fn number_sort_key_table() -> TableKeyInfo {
+    let definition = |name: &str, attribute_type| AttributeDefinition {
+        attribute_name: name.to_owned(),
+        attribute_type,
+    };
+    TableKeyInfo {
+        key_schema: schema("pk", Some("sk")),
+        attribute_definitions: vec![
+            definition("pk", ScalarAttributeType::S),
+            definition("sk", ScalarAttributeType::N),
+        ],
+        ..TableKeyInfo::default()
+    }
+}
+
+/// A zero out of range keeps its spelling in the request, and on PostgreSQL a
+/// spelling such as `0E-99999` cannot be bound as a `NUMERIC` (a 500 where
+/// the service answers `Number underflow`). A Scan and a Query refuse it, and
+/// refuse it ahead of the key schema.
+#[test]
+fn a_start_key_number_out_of_range_is_refused_by_scan_and_query() {
+    let table = number_sort_key_table();
+    for (value, text) in [
+        ("0E-99999", "Number underflow"),
+        ("1E-99999", "Number underflow"),
+        ("0E126", "Number overflow"),
+        ("1E126", "Number overflow"),
+        ("00000000000000E-131", "Number underflow"),
+    ] {
+        let key = start_key(&[("pk", s("a")), ("sk", n(value))]);
+        for result in [
+            validate_scan_exclusive_start_key(&key, &table, None),
+            validate_query_exclusive_start_key(&key, &table, None),
+        ] {
+            match result {
+                Err(DynamoDbError::ValidationException(m)) => {
+                    assert!(m.contains(text), "{value}: {m}");
+                }
+                other => panic!("{value}: expected a refusal, got {other:?}"),
+            }
+        }
+        // The number is refused ahead of the key schema.
+        let wrong_name = start_key(&[("pk", s("a")), ("x", n(value))]);
+        assert!(matches!(
+            validate_scan_exclusive_start_key(&wrong_name, &table, None),
+            Err(DynamoDbError::ValidationException(m)) if m.contains(text)
+        ));
+    }
+}
+
+#[test]
+fn a_start_key_number_in_range_is_accepted_by_scan_and_query() {
+    let table = number_sort_key_table();
+    for value in ["0", "0E125", "0E-130", "1E125", "-1.5E-130", "12345"] {
+        let key = start_key(&[("pk", s("a")), ("sk", n(value))]);
+        assert!(validate_scan_exclusive_start_key(&key, &table, None).is_ok());
+        assert!(validate_query_exclusive_start_key(&key, &table, None).is_ok());
+    }
+}

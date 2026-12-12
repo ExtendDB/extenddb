@@ -54,7 +54,7 @@ pub async fn handle_batch_write_item(
     if let Some(text) = padding_refusal(&body["RequestItems"]) {
         return Err(crate::serialization_exception(text));
     }
-    let input: BatchWriteItemInput =
+    let mut input: BatchWriteItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // Validate the table and request counts: RequestItems not empty, at most
@@ -101,6 +101,8 @@ pub async fn handle_batch_write_item(
     // An attribute name over the size limit comes first: for one item holding
     // both, the service answered either fault (measured 2026-11-11).
     extenddb_core::validation::number::operations::batch_write_item(&input)?;
+    // A zero of 19 or more characters passed that check and is stored as `0`.
+    extenddb_core::validation::number::operations::batch_write_item_long_zeros(&mut input);
 
     // Read every table's key info before anything is written. A lookup that
     // failed is reported where `check_batch` reaches its table, so the first

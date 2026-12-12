@@ -45,14 +45,15 @@
 //! reported can differ from the service's, which walks the request's order
 //! (measured 2026-11-02).
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::number::{check_number, parameter_message};
+use super::number::{check_number, is_zero_past_the_scale, member_value, parameter_message};
 use crate::types::{AttributeValue, decode_padded_base64};
 use crate::validation::MAX_ITEM_NESTING_DEPTH;
 pub use crate::validation::number::NUMBER_SET_DUPLICATES;
-use crate::validation::number::has_equal_numbers;
 
 /// The service's nesting-depth message, the same for parameters as for items.
 pub const NESTING_MESSAGE: &str = "Nesting Levels have exceeded supported limits: \
@@ -164,7 +165,8 @@ fn typed_members(members: &Map<String, Value>) -> impl Iterator<Item = (&str, &V
 }
 
 /// `value` as the attribute value model reads it: without the members it
-/// ignores, at every level. Its parameters passed [`check_parameter_types`]
+/// ignores, at every level, and with a zero past the scale (see
+/// [`is_zero_past_the_scale`]) read as `0`. Its parameters passed [`check_parameter_types`]
 /// and [`check_parameter_values`], so the result deserializes.
 #[must_use]
 pub fn modelled_value(value: &Value) -> Value {
@@ -182,11 +184,37 @@ pub fn modelled_value(value: &Value) -> Value {
             Value::Array(items) if tag == "L" => {
                 Value::Array(items.iter().map(modelled_value).collect())
             }
+            Value::String(text) if tag == "N" && is_zero_past_the_scale(text) => {
+                Value::String("0".to_owned())
+            }
+            Value::Array(members) if tag == "NS" => Value::Array(
+                members
+                    .iter()
+                    .map(|member| match member {
+                        Value::String(text) if is_zero_past_the_scale(text) => {
+                            Value::String("0".to_owned())
+                        }
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
             other => other.clone(),
         };
         (tag.to_owned(), payload)
     });
     Value::Object(modelled.collect())
+}
+
+/// Whether two members of a number set parameter have one value. A zero past
+/// the scale is `0` (see [`is_zero_past_the_scale`]), so `["0",
+/// "00000000000000E-131"]` repeats a member where the item operations refuse
+/// the long zero as out of range. A member that is not a string is skipped.
+fn has_equal_parameter_numbers(items: &[Value]) -> bool {
+    let mut values = HashSet::with_capacity(items.len());
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|text| !values.insert(member_value(text)))
 }
 
 /// Check a statement's parameters (wire attribute values) in order, the
@@ -246,7 +274,7 @@ fn check_value(value: &Value, depth: usize) -> Result<(), String> {
                     _ => return Err(NULL_NUMBER_SET_MEMBER.to_owned()),
                 }
             }
-            if has_equal_numbers(items) {
+            if has_equal_parameter_numbers(items) {
                 return Err(NUMBER_SET_DUPLICATES.to_owned());
             }
             content_refusal(tag, payload)?;
@@ -297,7 +325,7 @@ fn check_text(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::partiql::number::UNDERFLOW_MESSAGE;
+    use crate::partiql::number::{OVERFLOW_MESSAGE, UNDERFLOW_MESSAGE};
 
     fn doc(json: &str) -> Vec<Value> {
         match serde_json::from_str::<Value>(json).unwrap() {
@@ -368,6 +396,43 @@ mod tests {
         assert_eq!(
             check_parameter_values(&doc(&format!("[{list}]"))),
             Err(NESTING_MESSAGE.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_zero_past_the_scale_is_read_as_zero() {
+        let zero = format!("0.{}", "0".repeat(131));
+        let params = doc(&format!(
+            "[{{\"N\":\"{zero}\"}},{{\"L\":[{{\"N\":\"-{zero}\"}}]}},{{\"NS\":[\"{zero}\",\"1\"]}},{{\"N\":\"0E-131\"}}]"
+        ));
+        assert_eq!(
+            check_parameter_values(&params),
+            Err(UNDERFLOW_MESSAGE.to_owned())
+        );
+        let read: Vec<Value> = params.iter().take(3).map(modelled_value).collect();
+        assert_eq!(read[0], serde_json::json!({"N": "0"}));
+        assert_eq!(read[1], serde_json::json!({"L": [{"N": "0"}]}));
+        assert_eq!(read[2], serde_json::json!({"NS": ["0", "1"]}));
+        assert_eq!(
+            modelled_value(&params[3]),
+            serde_json::json!({"N": "0E-131"})
+        );
+    }
+
+    #[test]
+    fn a_zero_of_19_characters_passes_and_one_of_18_does_not() {
+        let ok = doc(r#"[{"N":"00000000000000E-131"},{"NS":["0.0000000000000E140"]}]"#);
+        assert_eq!(check_parameter_values(&ok), Ok(()));
+        let read: Vec<Value> = ok.iter().map(modelled_value).collect();
+        assert_eq!(read[0], serde_json::json!({"N": "0"}));
+        assert_eq!(read[1], serde_json::json!({"NS": ["0"]}));
+        assert_eq!(
+            check_parameter_values(&doc(r#"[{"N":"0000000000000E-131"}]"#)),
+            Err(UNDERFLOW_MESSAGE.to_owned())
+        );
+        assert_eq!(
+            check_parameter_values(&doc(r#"[{"N":"0.000000000000E140"}]"#)),
+            Err(OVERFLOW_MESSAGE.to_owned())
         );
     }
 
@@ -657,5 +722,39 @@ mod tests {
         );
         assert_eq!(check_parameter_types(&params), Ok(()));
         assert_eq!(check_parameter_values(&params), Ok(()));
+    }
+
+    // A zero past the scale is `0` in a PartiQL parameter, so a number set
+    // that holds it beside a zero repeats a member, with the service's short
+    // text (measured 2026-12-08: `["0", "00000000000000E-131"]` and `0.` with
+    // 131 zeros answer `Input collection contains duplicates`). A zero of 18
+    // characters is out of range instead.
+    #[test]
+    fn a_number_set_of_a_zero_past_the_scale_and_a_zero_is_a_duplicate() {
+        let long = "00000000000000E-131";
+        let point = format!("0.{}", "0".repeat(131));
+        for members in [
+            vec!["0", long],
+            vec![long, "0"],
+            vec!["0", point.as_str()],
+            vec![long, point.as_str()],
+        ] {
+            let params = doc(&format!(
+                "[{{\"NS\":{}}}]",
+                serde_json::to_string(&members).unwrap()
+            ));
+            assert_eq!(
+                check_parameter_values(&params),
+                Err(NUMBER_SET_DUPLICATES.to_owned()),
+                "{members:?}"
+            );
+        }
+        for members in [vec!["0", "1"], vec![long, "1"], vec!["0E125", "1"]] {
+            let params = doc(&format!(
+                "[{{\"NS\":{}}}]",
+                serde_json::to_string(&members).unwrap()
+            ));
+            assert_eq!(check_parameter_values(&params), Ok(()), "{members:?}");
+        }
     }
 }

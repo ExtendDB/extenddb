@@ -183,9 +183,9 @@ fn evaluate_arithmetic(
 /// and at most 38 digits, which keeps a sum to a few hundred digits.
 ///
 /// The decimal is parsed from the normalized text, not from `n`. The number
-/// check accepts a zero whose exponent fits in 32 bits without a range check
-/// and normalizes it to `0`; parsed as written, `1 + 0E-999999999` would
-/// scale `1` by 10^999999999.
+/// check normalizes a zero inside the range to `0`; parsed as written,
+/// `1 + 0E-130` would scale `1` by 10^130. A zero outside the range is
+/// refused like any other number outside it.
 ///
 /// # Errors
 ///
@@ -208,6 +208,10 @@ fn arithmetic_operand(n: &str) -> Result<bigdecimal::BigDecimal, DynamoDbError> 
     normalized.parse().map_err(|_| not_a_number())
 }
 
+/// The most fraction digits a zero result may have (the smallest exponent of a
+/// number is -130).
+const MAX_ZERO_FRACTION_DIGITS: i64 = 130;
+
 /// The result of `+`, `-` or a number `ADD`, spelled as the service stores
 /// it: `2.25 - 0.25` is `2` and `1.5 - 1.5` is `0` (measured 2026-11-03,
 /// us-east-1, `UpdateItem` and `TransactWriteItems`, each twice).
@@ -215,20 +219,29 @@ fn arithmetic_operand(n: &str) -> Result<bigdecimal::BigDecimal, DynamoDbError> 
 /// A result outside the range or with more than 38 digits is a
 /// `Number overflow`, a result below the range included: the service answers
 /// `Number overflow` for `1.1E-130 - 1E-130` and for `1E125 + 1` (measured
-/// the same way).
+/// the same way). A zero result is refused as well when it has more than 130
+/// fraction digits: `1.5E-130 - 1.5E-130` is a `Number overflow` and
+/// `1E-130 - 1E-130` is `0` (measured 2026-12-07, us-east-1). `BigDecimal`
+/// prints every zero as `0`, so the scale is read from the result itself.
 ///
 /// # Errors
 ///
 /// Returns `ValidationException` with the overflow message.
 fn arithmetic_result(result: &bigdecimal::BigDecimal) -> Result<AttributeValue, DynamoDbError> {
+    let overflow = || {
+        DynamoDbError::ValidationException(
+            "Number overflow. Attempting to store a number with magnitude larger than supported range"
+                .to_owned(),
+        )
+    };
+    if bigdecimal::Zero::is_zero(result)
+        && result.fractional_digit_count() > MAX_ZERO_FRACTION_DIGITS
+    {
+        return Err(overflow());
+    }
     crate::validation::number::validate_and_normalize_number(&result.to_string())
         .map(AttributeValue::N)
-        .map_err(|_| {
-            DynamoDbError::ValidationException(
-                "Number overflow. Attempting to store a number with magnitude larger than supported range"
-                    .to_owned(),
-            )
-        })
+        .map_err(|_| overflow())
 }
 
 /// Evaluate SET functions: `if_not_exists(path, value)`.
