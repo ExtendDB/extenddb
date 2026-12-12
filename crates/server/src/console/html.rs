@@ -74,17 +74,17 @@ pub fn layout_full_with_url(
     };
     let footer = match (version_info, listen_url) {
         (Some(v), Some(_)) => format!(
-            r#"<footer style="max-width:960px;margin:2rem auto 1rem;padding:0 1rem;text-align:center;font-size:0.75rem;color:#999">{}<br>{tls_line}<br><a href="/console/docs" style="color:#999">Documentation</a></footer>"#,
+            r#"<footer class="con-page-footer">{}<br>{tls_line}<br><a href="/console/docs" class="con-muted">Documentation</a></footer>"#,
             escape(v),
         ),
         (Some(v), None) => format!(
-            r#"<footer style="max-width:960px;margin:2rem auto 1rem;padding:0 1rem;text-align:center;font-size:0.75rem;color:#999">{}<br><a href="/console/docs" style="color:#999">Documentation</a></footer>"#,
+            r#"<footer class="con-page-footer">{}<br><a href="/console/docs" class="con-muted">Documentation</a></footer>"#,
             escape(v),
         ),
         (None, Some(_)) => format!(
-            r#"<footer style="max-width:960px;margin:2rem auto 1rem;padding:0 1rem;text-align:center;font-size:0.75rem;color:#999">{tls_line}<br><a href="/console/docs" style="color:#999">Documentation</a></footer>"#,
+            r#"<footer class="con-page-footer">{tls_line}<br><a href="/console/docs" class="con-muted">Documentation</a></footer>"#,
         ),
-        (None, None) => r#"<footer style="max-width:960px;margin:2rem auto 1rem;padding:0 1rem;text-align:center;font-size:0.75rem;color:#999"><a href="/console/docs" style="color:#999">Documentation</a></footer>"#.to_owned(),
+        (None, None) => r#"<footer class="con-page-footer"><a href="/console/docs" class="con-muted">Documentation</a></footer>"#.to_owned(),
     };
     format!(
         r#"<!DOCTYPE html>
@@ -94,39 +94,7 @@ pub fn layout_full_with_url(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {csrf_meta}
 <title>{title} — extenddb Console</title>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#1a1a1a;background:#f5f5f5}}
-nav{{background:#1a1a2e;color:#fff;padding:0.75rem 1.5rem;display:flex;align-items:center;gap:1.5rem}}
-nav a{{color:#a0c4ff;text-decoration:none}}
-nav a:hover{{text-decoration:underline}}
-nav .brand{{font-weight:700;font-size:1.1rem;color:#fff}}
-nav .spacer{{flex:1}}
-main{{max-width:960px;margin:1.5rem auto;padding:0 1rem}}
-h1{{font-size:1.5rem;margin-bottom:1rem}}
-h2{{font-size:1.2rem;margin:1.5rem 0 0.5rem}}
-table{{width:100%;border-collapse:collapse;background:#fff;border-radius:4px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.1)}}
-th,td{{padding:0.5rem 0.75rem;text-align:left;border-bottom:1px solid #eee}}
-th{{background:#f0f0f0;font-weight:600;font-size:0.85rem;text-transform:uppercase;letter-spacing:0.03em}}
-a{{color:#2563eb}}
-.btn{{display:inline-block;padding:0.4rem 0.8rem;border:none;border-radius:4px;cursor:pointer;font-size:0.9rem;text-decoration:none}}
-.btn-primary{{background:#2563eb;color:#fff}}
-.btn-danger{{background:#dc2626;color:#fff}}
-.btn-sm{{padding:0.25rem 0.5rem;font-size:0.8rem}}
-form.inline{{display:inline}}
-input,textarea,select{{padding:0.4rem;border:1px solid #ccc;border-radius:4px;font-size:0.9rem}}
-textarea{{font-family:monospace;width:100%;min-height:120px}}
-label{{display:block;margin:0.5rem 0 0.2rem;font-weight:500;font-size:0.9rem}}
-.card{{background:#fff;padding:1rem;border-radius:4px;box-shadow:0 1px 3px rgba(0,0,0,0.1);margin-bottom:1rem}}
-.card-warning{{background:#fff8e1;border-left:4px solid #f9a825}}
-.alert{{padding:0.75rem;border-radius:4px;margin-bottom:1rem}}
-.alert-success{{background:#d1fae5;color:#065f46}}
-.alert-error{{background:#fee2e2;color:#991b1b}}
-.alert-info{{background:#dbeafe;color:#1e40af}}
-.breadcrumb{{font-size:0.85rem;margin-bottom:1rem;color:#666}}
-.breadcrumb a{{color:#2563eb}}
-.secret-box{{background:#fef3c7;border:1px solid #f59e0b;padding:0.75rem;border-radius:4px;font-family:monospace;word-break:break-all;margin:0.5rem 0}}
-</style>
+<link rel="stylesheet" href="/console/assets/console.css">
 </head>
 <body>
 {nav}

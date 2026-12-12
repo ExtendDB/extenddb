@@ -1224,30 +1224,49 @@ pub async fn claim_row(
     pk: &str,
     sk: Option<cdrs_tokio::types::value::Value>,
 ) {
+    prepare_row(engine, table, pk, sk, uuid::Uuid::new_v4()).await;
+}
+
+/// Writes with CQL the marker PREPARE leaves on the row of `pk` (and `sk`, on
+/// a table with a sort key) for transaction `txn_id`, and checks that the
+/// write applied: `IF prepared_txn_id = null`.
+pub async fn prepare_row(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    pk: &str,
+    sk: Option<cdrs_tokio::types::value::Value>,
+    txn_id: uuid::Uuid,
+) {
     let set = format!(
-        "UPDATE {} SET prepared_txn_id = uuid(), prepared_txn_timestamp = 1 WHERE pk = ?",
+        "UPDATE {} SET prepared_txn_id = ?, prepared_txn_timestamp = 1 WHERE pk = ?",
         data_table(engine, table)
     );
-    let session = engine.session_arc();
-    match sk {
-        Some(sk) => {
-            let cql = format!("{set} AND {} = ?", sort_key_column(table));
-            session
-                .query_with_values(cql, cdrs_tokio::query_values!(pk, sk))
-                .await
-        }
-        None => {
-            session
-                .query_with_values(set, cdrs_tokio::query_values!(pk))
-                .await
-        }
-    }
-    .expect("claim row");
+    let (cql, values) = match sk {
+        Some(sk) => (
+            format!(
+                "{set} AND {} = ? IF prepared_txn_id = null",
+                sort_key_column(table)
+            ),
+            cdrs_tokio::query_values!(txn_id, pk, sk),
+        ),
+        None => (
+            format!("{set} IF prepared_txn_id = null"),
+            cdrs_tokio::query_values!(txn_id, pk),
+        ),
+    };
+    let applied = extenddb_storage_cassandra::cassandra_util::apply_lwt::<
+        extenddb_storage::error::StorageError,
+    >(&engine.session_arc(), &cql, values, "prepare row")
+    .await
+    .expect("prepare row");
+    assert!(applied, "the marker of {txn_id} applied to {pk}");
 }
 
 /// Writes with CQL partition `pk` as DeleteItem leaves it on a table with a
 /// sort key once its items are gone: the static delete timestamp, and a
-/// deleted row for each sort key in `deleted`.
+/// deleted row for each sort key in `deleted`. On a table without a sort key
+/// and with no `deleted`, it writes the row that recovery of a Delete wrote on
+/// a key with no row before #1684 was fixed: only the delete timestamp.
 pub async fn emptied_partition(
     engine: &CassandraEngine,
     table: &TestTable,
@@ -1256,12 +1275,13 @@ pub async fn emptied_partition(
 ) {
     use cdrs_tokio::types::value::Value;
 
-    let (t, col) = (data_table(engine, table), sort_key_column(table));
+    let t = data_table(engine, table);
     let mut cql = format!(
         "BEGIN UNLOGGED BATCH UPDATE {t} SET partition_max_delete_timestamp = 1 WHERE pk = ?; "
     );
     let mut values = vec![Value::from(pk)];
     for sk in deleted {
+        let col = sort_key_column(table);
         cql.push_str(&format!("DELETE FROM {t} WHERE pk = ? AND {col} = ?; "));
         values.extend([Value::from(pk), sk.clone()]);
     }

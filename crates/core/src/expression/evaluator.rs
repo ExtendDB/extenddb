@@ -199,7 +199,9 @@ fn comparison_number<'a>(
 ///   An `N` that is not a number the service can store compares as a value of
 ///   another type: only `<>` is true, so `a <> b` agrees with `NOT (a = b)`.
 /// - B: lexicographic byte comparison
-/// - BOOL, NULL, L, M, SS, NS, BS: only equality
+/// - BOOL, NULL, L, M, SS, NS, BS: only `=` and `<>`. An ordering operator
+///   (`<`, `<=`, `>`, `>=`, and so `BETWEEN`) never matches, also for two
+///   equal values.
 fn compare_values(
     left: &AttributeValue,
     right: &AttributeValue,
@@ -224,8 +226,8 @@ fn compare_values(
             apply_op(ordering.unwrap_or_else(|| ld.as_ref().cmp(rd.as_ref())), op)
         }
         (AttributeValue::B(l), AttributeValue::B(r)) => apply_op(l.cmp(r), op),
-        // For non-orderable types, only equality is meaningful
-        (l, r) if l == r => matches!(op, CompareOp::Eq | CompareOp::Le | CompareOp::Ge),
+        // A type with no order answers only `=` and `<>`.
+        (l, r) if l == r => matches!(op, CompareOp::Eq),
         _ => matches!(op, CompareOp::Ne),
     }
 }
@@ -496,3 +498,7 @@ fn contains_check(container: &AttributeValue, operand: &AttributeValue) -> bool 
 #[cfg(test)]
 #[path = "evaluator_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "evaluator_unordered_tests.rs"]
+mod unordered_tests;

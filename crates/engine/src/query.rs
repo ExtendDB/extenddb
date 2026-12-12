@@ -420,7 +420,7 @@ pub async fn handle_query(
         input.exclusive_start_key.as_ref(),
         &post,
         |cursor, count| {
-            let read = ctx.storage.query(
+            let read = ctx.storage.query_rows(
                 &query_key_info,
                 &key_condition,
                 &combined_maps,

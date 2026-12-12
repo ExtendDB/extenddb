@@ -83,7 +83,7 @@ fn design_08_sample_config_loads() {
     assert_eq!(config.server.tls.cert_path, "/etc/extenddb/tls/cert.pem");
     assert_eq!(
         config.storage.connection_config(),
-        "postgresql://localhost:5432/extenddb_catalog"
+        "postgresql://extenddb@localhost:5432/extenddb_catalog"
     );
     assert_eq!(config.logging.format, "json");
 }

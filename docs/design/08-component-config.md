@@ -106,7 +106,7 @@ key_path = "/etc/extenddb/tls/key.pem"
 backend = "postgres"     # must match this binary's backend: postgres, sqlite, mongodb or cassandra
 
 [storage.postgres]
-connection_string = "postgresql://localhost:5432/extenddb_catalog"  # Set credentials via env var in production
+connection_string = "postgresql://extenddb@localhost:5432/extenddb_catalog"  # Set credentials via env var in production
 pool_size = 20
 # catalog_pool_size = 20   # management pool, defaults to pool_size; minimum 10
 
