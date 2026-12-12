@@ -91,6 +91,8 @@ mod transact_get_items;
 mod transact_write_helpers;
 mod transact_write_items;
 mod ttl;
+#[cfg(test)]
+mod ttl_race_tests;
 mod update_item;
 mod update_table;
 mod vector_gate;

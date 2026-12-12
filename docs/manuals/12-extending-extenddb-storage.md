@@ -110,7 +110,7 @@ TTL, tags, and table statistics:
 | Method | Purpose |
 |--------|---------|
 | `describe_ttl` | Get TTL configuration for a table |
-| `update_ttl` | Enable/disable TTL on a table attribute |
+| `update_ttl` | Enable/disable TTL on a table attribute. A disable applies only while TTL is on for `attribute_name`; when the table is `ACTIVE` or `DELETING` and the state differs, return `StorageError::ConditionFailed`, and the engine reads the state again and answers the request as if it had arrived second. An enable has no condition. Two enables that both pass the first read both succeed, and the last write is in force. DynamoDB let both succeed in 7 of 13 measured rounds |
 | `find_expired_items` | Find items with expired TTL attribute (for background deletion) |
 | `tag_resource` | Add/overwrite tags on a resource ARN |
 | `untag_resource` | Remove tags by key |

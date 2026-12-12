@@ -158,6 +158,11 @@ impl MetadataEngine for SqliteEngine {
             // D1: every writer holds the engine write lock.
             let _writer = self.write_lock.lock().await;
             let ttl_val: Option<&str> = if enabled { Some(&attribute_name) } else { None };
+            // A disable applies only while TTL is on for the attribute the
+            // engine read. An enable has no condition. Two enables that both
+            // pass the first read both succeed, and the last write is in
+            // force. DynamoDB let both succeed in 7 of 13 measured rounds.
+            let expected: Option<&str> = if enabled { None } else { Some(&attribute_name) };
             // DELETING is admitted beside ACTIVE: the service runs
             // UpdateTimeToLive's ordinary rules during the window and the write
             // lands on the catalog row the delete then removes (measured
@@ -165,11 +170,14 @@ impl MetadataEngine for SqliteEngine {
             let result = sqlx::query(
                 "UPDATE tables SET ttl_attribute = ?, ttl_index_ready = 0 \
                  WHERE account_id = ? AND table_name = ? \
-                 AND table_status IN ('ACTIVE', 'DELETING')",
+                 AND table_status IN ('ACTIVE', 'DELETING') \
+                 AND (? OR ttl_attribute IS ?)",
             )
             .bind(ttl_val)
             .bind(&account_id)
             .bind(&table_name)
+            .bind(enabled)
+            .bind(expected)
             .execute(&self.pool)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -184,6 +192,9 @@ impl MetadataEngine for SqliteEngine {
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
                 return match exists {
                     None => Err(StorageError::TableNotFound(table_name)),
+                    Some((status,)) if status == "ACTIVE" || status == "DELETING" => {
+                        Err(StorageError::ConditionFailed(None))
+                    }
                     Some(_) => Err(StorageError::TableNotActive(table_name)),
                 };
             }

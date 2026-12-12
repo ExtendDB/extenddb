@@ -186,27 +186,36 @@ class TestUpdateTimeToLiveOnAnotherAttribute:
     attribute is refused in the enable and in the disable form, the message
     carries the stored name, and the comparison is case-sensitive (measured
     on DynamoDB 2026-11-21 in us-east-1).
+
+    The rows with ``settle`` False send the request right after the enable,
+    without waiting for ENABLING to end. PostgreSQL and Cassandra report
+    ENABLING there until the backfill of the empty table lands, so the row
+    checks the answer they give while they report ENABLING. SQLite and MongoDB
+    report ENABLED at once.
     """
 
     @pytest.mark.parametrize(
-        "enabled, attribute, message",
+        "enabled, attribute, message, settle",
         [
-            (True, "expires", OTHER_ATTRIBUTE),
-            (False, "other", OTHER_ATTRIBUTE),
-            (True, "TTL", OTHER_ATTRIBUTE),
-            (False, "TTL", OTHER_ATTRIBUTE),
-            (True, "ttl", "TimeToLive is already enabled"),
+            (True, "expires", OTHER_ATTRIBUTE, True),
+            (False, "other", OTHER_ATTRIBUTE, True),
+            (True, "TTL", OTHER_ATTRIBUTE, True),
+            (False, "TTL", OTHER_ATTRIBUTE, True),
+            (True, "ttl", "TimeToLive is already enabled", True),
+            (True, "expires", OTHER_ATTRIBUTE, False),
+            (True, "ttl", "TimeToLive is already enabled", False),
         ],
     )
     def test_update_while_enabled_on_ttl_is_refused(
-        self, dynamodb_client, ttl_table, enabled, attribute, message
+        self, dynamodb_client, ttl_table, enabled, attribute, message, settle
     ):
         dynamodb_client.update_time_to_live(
             TableName=ttl_table,
             TimeToLiveSpecification={"Enabled": True, "AttributeName": "ttl"},
         )
-        wait_until_not_enabling(dynamodb_client, ttl_table)
-        row = f"Enabled={enabled} AttributeName={attribute!r}"
+        if settle:
+            wait_until_not_enabling(dynamodb_client, ttl_table)
+        row = f"Enabled={enabled} AttributeName={attribute!r} settle={settle}"
         with pytest.raises(ClientError) as exc:
             dynamodb_client.update_time_to_live(
                 TableName=ttl_table,
@@ -217,10 +226,10 @@ class TestUpdateTimeToLiveOnAnotherAttribute:
         assert response["Error"]["Code"] == "ValidationException", (row, response)
         assert response["Error"]["Message"] == message, (row, response)
         desc = dynamodb_client.describe_time_to_live(TableName=ttl_table)
-        assert desc["TimeToLiveDescription"] == {
-            "TimeToLiveStatus": "ENABLED",
-            "AttributeName": "ttl",
-        }, (row, desc)
+        description = desc["TimeToLiveDescription"]
+        assert description["AttributeName"] == "ttl", (row, desc)
+        expected = ("ENABLED",) if settle else ("ENABLED", "ENABLING")
+        assert description["TimeToLiveStatus"] in expected, (row, desc)
 
 
 class TestDescribeTimeToLive:
