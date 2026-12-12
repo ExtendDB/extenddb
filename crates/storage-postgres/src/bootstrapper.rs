@@ -83,8 +83,20 @@ impl PostgresBootstrapper {
     /// - Database names with special chars
     ///
     /// `PostgreSQL`'s libpq automatically decodes percent-encoded values per RFC 3986.
+    ///
+    /// An IPv6 literal such as `[::1]` is written as it is: the brackets are
+    /// URL syntax, and an encoded `%5B%3A%3A1%5D` is a name no resolver finds.
+    /// An address without brackets (`::1`, from `--pg-host` or a `host` query
+    /// parameter) is put in brackets, for the same reason.
     fn app_connection_url(&self, database: &str) -> String {
-        let host_encoded = urlencoding::encode(&self.config.host);
+        let host = &self.config.host;
+        let host_encoded = if is_ipv6_literal(host) {
+            std::borrow::Cow::Borrowed(host.as_str())
+        } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            std::borrow::Cow::Owned(format!("[{host}]"))
+        } else {
+            urlencoding::encode(host)
+        };
         let user_encoded = urlencoding::encode(&self.config.app_user);
         let pass_encoded = urlencoding::encode(&self.config.app_password);
         let db_encoded = urlencoding::encode(database);
@@ -504,6 +516,11 @@ impl PostgresBootstrapper {
 
             let parts = crate::config::parse_connection_string(conn_str)
                 .map_err(|e| StorageError::Internal(format!("Invalid connection string: {e}")))?;
+            // `init` and `destroy` build their connections from the parts, and
+            // `init` writes the string back: a query option the parts cannot
+            // carry (`sslmode`, `sslrootcert`, ...) would be dropped unseen.
+            crate::config::refuse_uncarried_options(conn_str)
+                .map_err(|e| StorageError::Internal(format!("Invalid connection string: {e}")))?;
 
             // Check for conflicts between CLI args and config values
             check_conflict(pg_host.as_ref(), &parts.host, "--pg-host")?;
@@ -636,8 +653,96 @@ fn admin_connect_error(config: &BootstrapConfig, e: &sqlx::Error) -> String {
     )
 }
 
+/// `host` is an IPv6 address in brackets, as the URL parser hands it over.
+fn is_ipv6_literal(host: &str) -> bool {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
 #[cfg(test)]
 mod tests {
+    /// The URL `init` writes for an IPv6 host reads back to the same host,
+    /// port, user, password and database, and so does one for a socket path.
+    #[test]
+    fn the_app_connection_url_reads_back_for_an_ipv6_host_and_a_socket() {
+        for host in [
+            "[::1]",
+            "[2001:db8::7]",
+            "/var/run/postgresql",
+            "db.example",
+        ] {
+            let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+                host: host.to_owned(),
+                port: 5433,
+                admin_user: "postgres".to_owned(),
+                admin_password: None,
+                app_user: "app user".to_owned(),
+                app_password: "p@ss:w/rd?#x".to_owned(),
+                catalog_db: "cat".to_owned(),
+                data_db: "data".to_owned(),
+            });
+            let url = bootstrapper.app_connection_url("cat");
+            let parts = crate::config::parse_connection_string(&url).expect("must read back");
+            assert_eq!(parts.host, host, "{url}");
+            assert_eq!(parts.port, 5433, "{url}");
+            assert_eq!(parts.user, "app user", "{url}");
+            assert_eq!(parts.password, "p@ss:w/rd?#x", "{url}");
+            assert_eq!(parts.database, "cat", "{url}");
+            let theirs: sqlx::postgres::PgConnectOptions = url.parse().expect("sqlx reads it");
+            assert_eq!(theirs.get_port(), 5433, "{url}");
+        }
+        assert!(!super::is_ipv6_literal("[not-an-address]"));
+        assert!(!super::is_ipv6_literal("::1"));
+    }
+
+    /// An IPv6 address without brackets is written in brackets, so the URL
+    /// reads back to the same address.
+    #[test]
+    fn the_app_connection_url_brackets_an_ipv6_address_given_without_brackets() {
+        // The URL parser writes an address in its short form.
+        for (host, shown) in [
+            ("::1", "[::1]"),
+            ("2001:db8::7", "[2001:db8::7]"),
+            ("0:0:0:0:0:0:0:1", "[::1]"),
+        ] {
+            let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+                host: host.to_owned(),
+                port: 5433,
+                admin_user: "postgres".to_owned(),
+                admin_password: None,
+                app_user: "app".to_owned(),
+                app_password: "Zq7made-up".to_owned(),
+                catalog_db: "cat".to_owned(),
+                data_db: "data".to_owned(),
+            });
+            let url = bootstrapper.app_connection_url("cat");
+            assert!(url.contains(&format!("@[{host}]:5433/")), "{url}");
+            let parts = crate::config::parse_connection_string(&url).expect("must read back");
+            assert_eq!(parts.host, shown, "{url}");
+            assert_eq!(parts.port, 5433, "{url}");
+            let theirs: sqlx::postgres::PgConnectOptions = url.parse().expect("sqlx reads it");
+            assert_eq!(theirs.get_port(), 5433, "{url}");
+        }
+        // Control: a name that only looks like an address is still encoded.
+        let bootstrapper = PostgresBootstrapper::new(BootstrapConfig {
+            host: "::1.example".to_owned(),
+            port: 5433,
+            admin_user: "postgres".to_owned(),
+            admin_password: None,
+            app_user: "app".to_owned(),
+            app_password: "Zq7made-up".to_owned(),
+            catalog_db: "cat".to_owned(),
+            data_db: "data".to_owned(),
+        });
+        assert!(
+            bootstrapper
+                .app_connection_url("cat")
+                .contains("%3A%3A1.example"),
+            "a non-address host must stay encoded"
+        );
+    }
+
     /// sqlx logs a statement it ran slowly with its text, and the admin
     /// connection runs `CREATE USER ... WITH PASSWORD '...'`.
     #[test]

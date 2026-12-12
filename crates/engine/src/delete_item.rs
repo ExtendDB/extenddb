@@ -69,10 +69,7 @@ pub async fn handle_delete_item(
     // Validate expressions/`Expected` before the existence check,
     // so a missing table returns ValidationException, not ResourceNotFoundException.
     // Key validation stays after existence (it needs the table's key schema).
-    let has_condition = input
-        .condition_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_condition = input.condition_expression.is_some();
     let has_expected = input.expected.as_ref().is_some_and(|m| !m.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
     extenddb_core::validation::validate_no_expression_param_mixing(

@@ -47,7 +47,21 @@ pub(super) struct SearchVectorsInput {
     #[serde(rename = "ExpressionAttributeValues")]
     pub(super) expression_attribute_values: Option<HashMap<String, AttributeValue>>,
     #[serde(rename = "ReturnConsumedCapacity", default)]
-    pub(super) return_consumed_capacity: ReturnConsumedCapacity,
+    pub(super) return_consumed_capacity: Option<String>,
+}
+
+/// Read the body. serde reads the members in key order (as written with
+/// `serde_json/preserve_order`), so the first wrong-typed member answers, or
+/// else the first missing member in declaration order. A missing member
+/// answers only after every member was read without a type error.
+/// `ReturnConsumedCapacity` is read as text and checked in [`check`], right
+/// after the `TopK` lower bound. A `null` reads as a left-out member. The
+/// review of #1842 measured the service answering the enum error after the
+/// type errors, the `IndexName` length, a `SearchVector` of `[]` or over 4096
+/// elements and a `TopK` below 1, and before a `TopK` above 100, the
+/// `SearchVector` element types and the expression checks.
+fn read(body: &Value) -> Result<SearchVectorsInput, serde_json::Error> {
+    SearchVectorsInput::deserialize(body)
 }
 
 /// A `SearchVectors` request whose checks that need no table passed.
@@ -55,6 +69,7 @@ pub(super) struct Checked {
     pub(super) input: SearchVectorsInput,
     pub(super) query_vector: Vec<f32>,
     pub(super) parsed: condition::Parsed,
+    pub(super) return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 /// Check a `SearchVectors` request as far as the checks need no table.
@@ -68,7 +83,7 @@ pub(super) async fn check(
     account_id: &str,
     limits: &LimitsConfig,
 ) -> Result<Checked, DynamoDbError> {
-    let input = SearchVectorsInput::deserialize(body).map_err(read_error)?;
+    let input = read(body).map_err(read_error)?;
 
     crate::vector_gate::ensure_search_supported(storage.as_vector_search())?;
 
@@ -84,11 +99,10 @@ pub(super) async fn check(
         )));
     }
 
-    // SearchVector length and element types.
-    let query_vector = parse_search_vector(&input.search_vector)?;
+    // SearchVector length.
+    check_search_vector_length(&input.search_vector)?;
 
-    // TopK bounds. The lower bound reports the standard constraint message; the
-    // upper bound reports the documented range message.
+    // TopK lower bound, with the standard constraint message.
     if input.top_k < 1 {
         return Err(DynamoDbError::ValidationException(
             "1 validation error detected: Value at 'TopK' failed to satisfy constraint: \
@@ -96,6 +110,16 @@ pub(super) async fn check(
                 .to_owned(),
         ));
     }
+
+    // ReturnConsumedCapacity, right after the TopK lower bound: the service
+    // answers its enum error after these checks and before the ones below.
+    let return_consumed_capacity = match input.return_consumed_capacity.as_deref() {
+        None => ReturnConsumedCapacity::default(),
+        Some(value) => ReturnConsumedCapacity::deserialize(Value::String(value.to_owned()))
+            .map_err(read_error)?,
+    };
+
+    // TopK upper bound, with the documented range message.
     if input.top_k > MAX_TOP_K {
         return Err(DynamoDbError::ValidationException(format!(
             "Provided TopK value '{}' is out of valid range. \
@@ -103,6 +127,9 @@ pub(super) async fn check(
             input.top_k
         )));
     }
+
+    // SearchVector element types.
+    let query_vector = parse_search_vector_elements(&input.search_vector)?;
 
     crate::search_vectors_params::check(
         input.expression_attribute_names.as_ref(),
@@ -127,7 +154,23 @@ pub(super) async fn check(
         input,
         query_vector,
         parsed,
+        return_consumed_capacity,
     })
+}
+
+/// Whether the body lacks a required member. The server calls this ahead of
+/// the table name gate, because the service names the missing member before
+/// it refuses the table or index name. It looks at the keys only, so it does
+/// not read the body.
+pub(super) fn lacks_required_member(body: &Value) -> bool {
+    body.as_object()
+        .is_some_and(|members| REQUIRED.iter().any(|member| !members.contains_key(*member)))
+}
+
+fn is_missing_member(msg: &str) -> bool {
+    REQUIRED
+        .iter()
+        .any(|member| msg == format!("missing field `{member}`"))
 }
 
 /// The members that `SearchVectorsInput` requires, in the order it declares
@@ -144,20 +187,14 @@ const REQUIRED: [&str; 4] = ["IndexName", "SearchVector", "TableName", "TopK"];
 /// other read failure keeps [`crate::deserialize_error`]'s answer.
 fn read_error(e: serde_json::Error) -> DynamoDbError {
     let msg = e.to_string();
-    if REQUIRED
-        .iter()
-        .any(|member| msg == format!("missing field `{member}`"))
-    {
+    if is_missing_member(&msg) {
         return DynamoDbError::ValidationException(msg);
     }
     crate::deserialize_error(e)
 }
 
-/// Validate a `SearchVector` and convert it into `f32`.
-///
-/// Checks the length bounds (1..=`MAX_SEARCH_VECTOR_LENGTH`) and that every
-/// element is a finite number before converting.
-pub(super) fn parse_search_vector(values: &[AttributeValue]) -> Result<Vec<f32>, DynamoDbError> {
+/// Check the length bounds of a `SearchVector` (1..=`MAX_SEARCH_VECTOR_LENGTH`).
+pub(super) fn check_search_vector_length(values: &[AttributeValue]) -> Result<(), DynamoDbError> {
     if values.is_empty() {
         return Err(DynamoDbError::ValidationException(
             "1 validation error detected: Value at 'SearchVector' failed to satisfy constraint: \
@@ -171,6 +208,15 @@ pub(super) fn parse_search_vector(values: &[AttributeValue]) -> Result<Vec<f32>,
              Member must have length less than or equal to {MAX_SEARCH_VECTOR_LENGTH}"
         )));
     }
+    Ok(())
+}
+
+/// Convert a `SearchVector` into `f32`. Every element must be a finite
+/// number. The length is checked by [`check_search_vector_length`], which
+/// runs ahead of this.
+pub(super) fn parse_search_vector_elements(
+    values: &[AttributeValue],
+) -> Result<Vec<f32>, DynamoDbError> {
     let mut out = Vec::with_capacity(values.len());
     for v in values {
         match v {

@@ -27,7 +27,7 @@ use crate::java_hash_order::print_order;
 /// value an `L` or `M` holds (measured 2026-11-19: `{"S": null}` beside a
 /// `Limit` of 0 answers `Value '0' at 'limit'`, as `{"X": "1"}` does). A value
 /// of another JSON type is a shape fault instead.
-pub(super) fn unreadable(value: &Value) -> bool {
+pub(crate) fn unreadable(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Object(map) => {

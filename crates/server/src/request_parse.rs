@@ -20,16 +20,32 @@
 //! an over deep body only after it (measured 2026-11-19, us-east-1: unsigned, a
 //! 20000 wrapper PutItem is a `MissingAuthenticationTokenException`, and the
 //! same body without its last byte a `SerializationException`). The handler
-//! follows that order. It parses a body within [`UNAUTHENTICATED_PARSE_DEPTH`]
-//! before authentication unless it is empty. For a deeper body it runs only
-//! [`check_request_syntax`], which does not recurse, and parses the body after
-//! the caller is authenticated, so no request recurses past `serde_json`'s
-//! default depth on an unauthenticated connection.
+//! follows that order. Before authentication it builds no tree. It reads a
+//! body within [`UNAUTHENTICATED_PARSE_DEPTH`] with [`check_request_value`],
+//! unless the body is empty, and a deeper body with [`check_request_syntax`],
+//! which does not recurse. It builds the tree with [`parse_request_value`]
+//! once the caller is authenticated. So an unauthenticated request builds no
+//! tree. Besides the body, which the caller holds, it holds at most about six
+//! copies of it, however many raw values are nested in each other. The retry
+//! on a body whose numbers [`rewrite_numbers`] rewrites copies the body
+//! ([`read_json`]), a string with escapes fills the parser's scratch buffer
+//! up to the length of the string, and the text of a raw value key is copied
+//! out of that buffer. The retry's copy and the scratch buffer each grow by
+//! doubling, so each can hold up to twice its length. That text is read after
+//! the text that holds it has been read and dropped, so a raw value inside a
+//! raw value adds no copy for each level (#1416). The texts wait in a list
+//! until then, so a body with many raw values holds all of their texts at
+//! once. None recurses past `serde_json`'s default depth.
+
+use std::cell::RefCell;
 
 use serde::Deserialize;
+use serde::de::DeserializeSeed;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+
+use crate::request_syntax::number_byte;
 
 /// Largest structural nesting (`{`/`[` openers on one path) the request parser
 /// accepts; `serde_json`'s own default is 128.
@@ -63,12 +79,13 @@ use extenddb_core::error::DynamoDbError;
 /// recursive work, so the stack is bounded whatever the depth.
 const MAX_REQUEST_JSON_DEPTH: usize = 5200;
 
-/// Deepest structural nesting the handler parses before the caller is
-/// authenticated: the 127 levels `serde_json`'s default recursion limit of 128
-/// accepts (it refuses the 128th), which the server parsed on a default 2 MiB
-/// worker stack before the limit was lifted. A deeper body only goes through
-/// [`check_request_syntax`] until authentication succeeds, so an
-/// unauthenticated request can never make the handler recurse past this depth.
+/// Deepest structural nesting the handler reads with [`check_request_value`]
+/// before the caller is authenticated: the 127 levels `serde_json`'s default
+/// recursion limit of 128 accepts (it refuses the 128th), which the server
+/// parsed on a default 2 MiB worker stack before the limit was lifted. A deeper
+/// body only goes through [`check_request_syntax`] until authentication
+/// succeeds, so an unauthenticated request can never make the handler recurse
+/// past this depth.
 pub(crate) const UNAUTHENTICATED_PARSE_DEPTH: usize = 127;
 
 /// Stack each thread that handles requests needs, in bytes.
@@ -141,15 +158,16 @@ pub(crate) fn nesting_depth(body: &[u8]) -> usize {
 
 /// Parse a request body whose [`nesting_depth`] is `depth` into a JSON
 /// [`Value`], matching `serde_json::from_slice` for everything within the depth
-/// ceiling except a number written with leading zeros (see [`read_json`]), and
-/// refusing a body nested past the ceiling.
+/// ceiling except a number [`rewrite_numbers`] rewrites (leading zeros, a lone
+/// `-`, digits that end in a `.`), and refusing a body nested past the
+/// ceiling.
 pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
     }
     // The depth ceiling above keeps the disabled recursion limit from letting a
-    // deep body overflow the stack. It bounds the body without leading zeros
-    // too, whose nesting is the same.
+    // deep body overflow the stack. It bounds the body with its numbers
+    // rewritten too, whose nesting is the same.
     read_json(body, |body| {
         let mut de = serde_json::Deserializer::from_slice(body);
         de.disable_recursion_limit();
@@ -159,43 +177,288 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
     })
 }
 
-/// Run `read` on `body`. When it fails and a number in `body` is written with
-/// leading zeros, run it again on the body without them, since the service
-/// reads such a number as the decimal number it spells and `serde_json`
-/// refuses it (measured 2026-11-21, us-east-1: `00`, `-01`, `-010` and
-/// `01000001` are read as 0, -1, -10 and 1000001, and `00.5` and `0001` are
-/// accepted). A body that `read` accepts takes one pass, as before.
+/// The check the handler makes of a request body before it authenticates the
+/// caller, for a body whose [`nesting_depth`] is `depth`. An empty body passes
+/// (the service checks it after authentication). A body within
+/// [`UNAUTHENTICATED_PARSE_DEPTH`] is read by [`check_request_value`], a deeper
+/// one by [`check_request_syntax`]. Neither builds a tree.
+pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
+    if body.is_empty() {
+        Ok(())
+    } else if depth <= UNAUTHENTICATED_PARSE_DEPTH {
+        check_request_value(body, depth)
+    } else {
+        check_request_syntax(body)
+    }
+}
+
+/// Read a request body whose [`nesting_depth`] is `depth` as
+/// [`parse_request_value`] does, and build nothing. It accepts and refuses the
+/// same bodies as `parse_request_value`, with the same refusal: a body nested
+/// past the ceiling, the retry of a body whose numbers [`rewrite_numbers`] rewrites and an object
+/// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
+/// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
+/// builds no tree. Besides the body, which the caller holds, it holds at most
+/// about six copies of it, however many raw values are nested in each other:
+/// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
+/// body, a string with escapes fills the scratch buffer up to its length, and
+/// the text of a raw value key is copied out of that buffer. The retry's copy
+/// and the scratch buffer each grow by doubling, so each can hold up to twice
+/// its length. That text is read after the text that holds it has been read
+/// and dropped, and the texts wait in a list until then, so a body with many
+/// raw values holds all of their texts at once. A 16 MiB array of
+/// numbers builds a tree of about 300 MB in [`parse_request_value`] (release
+/// build, #1416).
+///
+/// It drives the same deserializer through `deserialize_any`, as
+/// `Value::deserialize` does, so every syntax fault, string check and number
+/// range check is the parser's own. The one rule of `Value::deserialize`
+/// that is not the parser's is the raw value key, which `Skip` repeats. A test
+/// compares the two over mutated bodies; it is not a proof that no other body
+/// differs.
+pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
+    if depth > MAX_REQUEST_JSON_DEPTH {
+        return Err(serialization_refusal());
+    }
+    read_json(body, |body| {
+        let texts = RefCell::new(Vec::new());
+        let mut de = serde_json::Deserializer::from_slice(body);
+        de.disable_recursion_limit();
+        Skip(&texts).deserialize(&mut de)?;
+        de.end()?;
+        // `de` is dropped here, with its scratch buffer. Each raw text found
+        // is read after the text that holds it has been read and dropped, so
+        // nesting raw values adds no copy of the body per level.
+        drop(de);
+        loop {
+            let Some(text) = texts.borrow_mut().pop() else {
+                return Ok(());
+            };
+            let mut de = serde_json::Deserializer::from_str(&text);
+            Skip(&texts).deserialize(&mut de)?;
+            de.end()?;
+        }
+    })
+}
+
+/// The raw value texts found while a JSON text is read, each still to be read
+/// as a JSON text of its own.
+type RawTexts = RefCell<Vec<String>>;
+
+/// A JSON value read and dropped, element by element. The text of a raw value
+/// is not read here: it goes to the list for the caller to read.
+struct Skip<'a>(&'a RawTexts);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Skip<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(SkipVisitor(self.0))
+    }
+}
+
+struct SkipVisitor<'a>(&'a RawTexts);
+
+impl<'de> serde::de::Visitor<'de> for SkipVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Skip(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        // `Value::deserialize` classifies the first key of an object, and
+        // this does the same: see [`RAW_VALUE_KEY`].
+        match map.next_key_seed(FirstKey)? {
+            None => {}
+            Some(KeyClass::RawValue) => {
+                let text = map.next_value_seed(RawText)?;
+                self.0.borrow_mut().push(text);
+            }
+            Some(KeyClass::Member) => {
+                map.next_value_seed(Skip(self.0))?;
+                while map.next_key_seed(Skip(self.0))?.is_some() {
+                    map.next_value_seed(Skip(self.0))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The key `serde_json` reserves for a raw value. `serde_json`'s `raw_value`
+/// feature is on in this crate (the `Cargo.toml` names it), and with it
+/// `Value::deserialize` reads an object whose first key is this one as the
+/// JSON text its string value holds: `{"$serde_json::private::RawValue":"[1]"}`
+/// is the array `[1]`, and a value that is not a string, or a string that is
+/// not one JSON value, is a fault. [`check_request_value`] has to read the key
+/// the same way, or it would accept a body the parse refuses. The text is read
+/// with a fresh deserializer, as `serde_json` does, so it has `serde_json`'s
+/// default recursion limit. The server reads such a body this way after
+/// authentication too; this module does not change that.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// What the first key of an object is.
+enum KeyClass {
+    RawValue,
+    Member,
+}
+
+/// Reads the first key of an object as `serde_json`'s `Value` does.
+struct FirstKey;
+
+impl<'de> serde::de::DeserializeSeed<'de> for FirstKey {
+    type Value = KeyClass;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<KeyClass, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for FirstKey {
+    type Value = KeyClass;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string key")
+    }
+
+    fn visit_str<E>(self, key: &str) -> Result<KeyClass, E> {
+        Ok(if key == RAW_VALUE_KEY {
+            KeyClass::RawValue
+        } else {
+            KeyClass::Member
+        })
+    }
+}
+
+/// The string value of a raw value key, as `serde_json` reads it: a string,
+/// and nothing else.
+struct RawText;
+
+impl<'de> serde::de::DeserializeSeed<'de> for RawText {
+    type Value = String;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for RawText {
+    type Value = String;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("raw value")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<String, E> {
+        Ok(text.to_owned())
+    }
+}
+
+/// Run `read` on `body`. When it fails and [`rewrite_numbers`] rewrites a
+/// number in `body` (leading zeros, a lone `-`, digits that end in a `.`), run
+/// it again on the rewritten body. A body that `read` accepts takes one pass,
+/// as before.
 fn read_json<T>(
     body: &[u8],
     read: impl Fn(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, DynamoDbError> {
     read(body)
-        .or_else(|e| without_leading_zeros(body).map_or(Err(e), |body| read(&body)))
+        .or_else(|e| rewrite_numbers(body).map_or(Err(e), |body| read(&body)))
         .map_err(|_| serialization_refusal())
 }
 
-/// `body` with the leading zeros of each number outside a string removed, or
-/// `None` when no number has one. The `-` stays, and so does one `0` before a
-/// `.`, an exponent or the end of the number. Only `0` bytes outside strings
-/// are removed, so the bytes of every string and the structural nesting are
-/// unchanged. The pass never recurses.
-fn without_leading_zeros(body: &[u8]) -> Option<Vec<u8>> {
+/// What the bytes of a number read so far spell, for [`rewrite_numbers`].
+#[derive(Clone, Copy)]
+enum Token {
+    /// Nothing: the byte before is not part of a number.
+    Outside,
+    /// The number's `-` alone.
+    Minus,
+    /// An optional `-` and the digits of the integer part.
+    Digits,
+    /// Any other run of number bytes.
+    Other,
+}
+
+/// `body` with each number outside a string in one of the three forms below
+/// written as the JSON number the service reads, or `None` when `body` has
+/// none. The service reads a number written with
+/// leading zeros as the decimal number its digits spell (measured 2026-11-21,
+/// us-east-1: `00`, `-01`, `-010` and `01000001` are read as 0, -1, -10 and
+/// 1000001, and `00.5` and `0001` are accepted), a `-` on its own as 0, and
+/// digits that end in a `.` as the digits (measured 2026-11-21: a Scan `Limit`
+/// of `-`, `1.`, `0.` and `-1.` is read as 0, 1, 0 and -1, and a
+/// `TotalSegments` of `1000001.` as 1000001). The pass removes those zeros and
+/// that `.`, and writes `0` for that `-`. Every other number stays as sent,
+/// so `-.`, `1e`, `1.e`, `1e5.`, `1-`, `1.5.5` and `-.5` are still refused.
+/// Only bytes outside strings change, so the bytes of every string and the
+/// structural nesting are unchanged. The pass never recurses.
+fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut strings = StringScan::default();
-    // Whether the next byte starts a number's integer part: the byte before
-    // it is not part of a number, or is the number's `-` or a removed zero.
-    let mut at_start = true;
+    let mut token = Token::Outside;
     for (i, &b) in body.iter().enumerate() {
         let outside = strings.outside(b);
-        if outside && at_start && b == b'0' && body.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        let next = body.get(i + 1).copied();
+        let last = !next.is_some_and(number_byte);
+        // The byte written for `b`, or `None` when `b` is removed.
+        let write = match (token, b) {
+            _ if !outside => Some(b),
+            (Token::Outside | Token::Minus, b'0') if next.is_some_and(|n| n.is_ascii_digit()) => {
+                None
+            }
+            (Token::Outside, b'-') if last => Some(b'0'),
+            (Token::Digits, b'.') if last => None,
+            _ => Some(b),
+        };
+        if write != Some(b) {
             out.get_or_insert_with(|| body[..i].to_vec());
-            continue;
         }
+        // A removed zero leaves the number before its digits; a removed `.`
+        // ends it, since no number byte follows.
+        let Some(write) = write else { continue };
         if let Some(out) = out.as_mut() {
-            out.push(b);
+            out.push(write);
         }
-        let number = outside && crate::request_syntax::number_byte(b);
-        at_start = !number || (at_start && b == b'-');
+        token = match (token, b) {
+            _ if !outside || !number_byte(b) => Token::Outside,
+            (Token::Outside, b'-') => Token::Minus,
+            (Token::Outside | Token::Minus | Token::Digits, b'0'..=b'9') => Token::Digits,
+            _ => Token::Other,
+        };
     }
     out
 }
@@ -397,9 +660,9 @@ mod tests {
 
     #[test]
     fn the_unauthenticated_depth_is_serde_json_default() {
-        // The handler parses a body within this depth before authentication, as
-        // the server did with the deserializer's default limit on a default
-        // stack; a deeper one only has its syntax checked until authentication.
+        // The handler reads a body within this depth with the deserializer's
+        // default limit on a default stack, as the server did when it parsed
+        // it; a deeper one only has its syntax checked until authentication.
         // Checked against serde_json itself: with its default limit, a body at
         // this depth parses and a body one level deeper is the recursion error.
         let nested = |levels: usize| [b"[".repeat(levels), b"]".repeat(levels)].concat();
@@ -444,23 +707,25 @@ mod tests {
         // Rows: a body that parses, a fault the parse meets, a fault within
         // the ceiling that only the check meets before authentication, a
         // fault past the ceiling, bodies with numbers written with leading
-        // zeros, seven faults in the leaf of a 200 wrapper body, and four in
-        // the leaf at 63 and at 20000 wrappers, each with the body that
-        // spells the value the server reads, or `None` when it refuses the
-        // body. The service sends no message field for a signed body with a
-        // syntax fault (measured 2026-11-19 and 2026-11-20, us-east-1) and
-        // refuses each leaf fault before authentication (measured in
-        // us-east-1: the control byte and the unknown escape in a string on
-        // 2026-11-20, unsigned, badly signed and signed; the `\u` before the
-        // closing quote, SOH before a value, `tru`, the missing colon and the
-        // missing comma on 2026-11-24, unsigned and badly signed; a number
-        // that starts with `+` or `.`, and `/` and `h`, the bytes on either
-        // side of the range the service takes after `\u`, on 2026-11-25,
-        // unsigned and badly signed). It reads a number written with leading
-        // zeros as the decimal number it spells (measured 2026-11-21,
-        // us-east-1), so such a body is read at every depth, with the bytes of
-        // its strings as sent. The parse and the check give each row the same
-        // answer. The parse recurses, so the rows run on a worker-sized stack.
+        // zeros, a trailing `.` or a `-` on its own, seven faults in the leaf
+        // of a 200 wrapper body, and four in the leaf at 63 and at 20000
+        // wrappers, each with the body that spells the value the server
+        // reads, or `None` when it refuses the body. The service sends no
+        // message field for a signed body with a syntax fault (measured
+        // 2026-11-19 and 2026-11-20, us-east-1) and refuses each leaf fault
+        // before authentication (measured in us-east-1: the control byte and
+        // the unknown escape in a string on 2026-11-20, unsigned, badly
+        // signed and signed; the `\u` before the closing quote, SOH before a
+        // value, `tru`, the missing colon and the missing comma on 2026-11-24,
+        // unsigned and badly signed; a number that starts with `+` or `.`,
+        // and `/` and `h`, the bytes on either side of the range the service
+        // takes after `\u`, on 2026-11-25, unsigned and badly signed). It
+        // reads a number written with leading zeros as the decimal number it
+        // spells, a `-` on its own as 0 and digits that end in a `.` as the
+        // digits (measured 2026-11-21, us-east-1), so such a body is read at
+        // every depth, with the bytes of its strings as sent. The parse and
+        // the check give each row the same answer. The parse recurses, so the
+        // rows run on a worker-sized stack.
         let nested = |leaf: &[u8]| {
             let levels = UNAUTHENTICATED_PARSE_DEPTH + 1000;
             [b"[".repeat(levels), leaf.to_vec(), b"]".repeat(levels)].concat()
@@ -485,6 +750,17 @@ mod tests {
             ),
             (nested(b"01"), Some(nested(b"1"))),
             (br#"{"x": 01,}"#.to_vec(), None),
+            (
+                br#"{"x": 1., "a": [0., -1., 1000001., -, 01., -0., 1.0], "m": {"y": -}}"#.to_vec(),
+                Some(
+                    br#"{"x": 1, "a": [0, -1, 1000001, 0, 1, -0.0, 1.0], "m": {"y": 0}}"#.to_vec(),
+                ),
+            ),
+            (
+                br#"{"k.": "1.", "N": "-", "x": [1., 1.5, 1e5, 1E+5, -1, 0]}"#.to_vec(),
+                Some(br#"{"k.": "1.", "N": "-", "x": [1, 1.5, 1e5, 1E+5, -1, 0]}"#.to_vec()),
+            ),
+            (nested(b"-"), Some(nested(b"0"))),
             (deep_body_with_leaf(200, br#"{"S":"le\u"}"#), None),
             (deep_body_with_leaf(200, b"{\"S\":\x01\"leaf\"}"), None),
             (deep_body_with_leaf(200, br#"{"S":tru}"#), None),
@@ -501,6 +777,20 @@ mod tests {
             (deep_body_with_leaf(63, br#"{"S":"le\u000haf"}"#), None),
             (deep_body_with_leaf(20000, br#"{"S":"le\u000haf"}"#), None),
         ];
+        // Numbers the service refuses in an integer member with "Bad number
+        // format" and skips outside its model, the fractions `-.5` and `1.e7`
+        // it reads (#720), and `+1`, `.5` and `0x10`, which it refuses with no
+        // message (measured 2026-11-21 and 2026-11-22, us-east-1): each stays
+        // as sent, so the parse refuses the body. The check before
+        // authentication is not run on these rows: it reads a number as `-`
+        // or a digit and then any run of number bytes, as the service does
+        // with `1e` and `-` (the pass test below), so it passes every row
+        // that starts that way.
+        let refused = [
+            "-.", "1e", "1E", "1e+", "1.e", "1.5e", "1e5.", "--1", "1-", "1.5.5", "1+1", "-e",
+            "-.5", "1.e7", "+1", ".5", "0x10",
+        ]
+        .map(|number| format!(r#"{{"x": {number}}}"#).into_bytes());
         std::thread::Builder::new()
             .stack_size(REQUEST_WORKER_STACK_SIZE)
             .spawn(move || {
@@ -509,7 +799,11 @@ mod tests {
                     if let (Ok(value), Some(spelled)) = (&parsed, reads_as) {
                         assert_eq!(*value, parse(spelled).unwrap(), "row {row}");
                     }
-                    for answer in [parsed.map(drop), check_request_syntax(body)] {
+                    for answer in [
+                        parsed.map(drop),
+                        check_request_syntax(body),
+                        check_request_value(body, nesting_depth(body)),
+                    ] {
                         match answer {
                             Ok(()) => assert!(reads_as.is_some(), "row {row} must be refused"),
                             Err(DynamoDbError::SerializationException(m)) => {
@@ -517,6 +811,12 @@ mod tests {
                             }
                             Err(e) => panic!("row {row}: {e:?}"),
                         }
+                    }
+                }
+                for (row, body) in refused.iter().enumerate() {
+                    match parse(body) {
+                        Err(DynamoDbError::SerializationException(m)) if m.is_empty() => {}
+                        answer => panic!("refused row {row}: {answer:?}"),
                     }
                 }
             })

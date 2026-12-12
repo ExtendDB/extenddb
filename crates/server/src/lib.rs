@@ -19,6 +19,7 @@ pub(crate) mod dev_host_guard;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
+mod index_read_rerun;
 mod item_authz;
 pub mod key_file;
 pub mod key_info_cache;
@@ -35,6 +36,10 @@ mod repeated_headers;
 mod request_attributes;
 mod request_helpers;
 mod request_parse;
+#[cfg(test)]
+mod request_parse_equivalence_tests;
+#[cfg(test)]
+mod request_parse_memory_tests;
 mod request_syntax;
 mod request_tags;
 mod response;
