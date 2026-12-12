@@ -149,55 +149,108 @@ fn limit_zero_and_a_bad_return_consumed_capacity_come_ahead_of_a_bad_name() {
     );
 }
 
-#[test]
-fn the_call_ahead_of_the_iam_decision_leaves_a_bad_name_and_what_follows_to_the_handler() {
-    use extenddb_core::limits::LimitsConfig;
+/// The call ahead of the IAM decision, with the default limits.
+fn before_iam(body: &Value) -> Option<String> {
+    message(super::validate_query_request_body(
+        body,
+        &extenddb_core::limits::LimitsConfig::default(),
+    ))
+}
 
-    let limits = LimitsConfig::default();
-    let before_iam = |body: &Value| message(super::validate_query_request_body(body, &limits));
-    let kce = json!({
-        "TableName": "t",
-        "KeyConditionExpression": "pk = :k",
-        "ExpressionAttributeValues": {":k": {"S": "x"}},
-    });
-    let mut repeat = kce.clone();
-    repeat["AttributesToGet"] = json!(["a", "a"]);
-    let mut empty_name = kce.clone();
-    empty_name["AttributesToGet"] = json!([""]);
-    // The mix that follows the name is not answered here, and neither is the
-    // name: both wait for the handler.
-    assert_eq!(before_iam(&repeat), None);
-    assert_eq!(before_iam(&empty_name), None);
-    assert!(message(validate_query_request_body(&repeat)).is_some());
-    // A good list keeps the mix refusal ahead of the IAM decision, as on main.
-    let mut good = kce;
-    good["AttributesToGet"] = json!(["a", "b"]);
-    assert!(
-        before_iam(&good)
-            .unwrap_or_default()
-            .starts_with("Can not use both expression and non-expression parameters")
+const DUPLICATE: &str =
+    "One or more parameter values were invalid: Duplicate value in attribute name: a";
+
+#[test]
+fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the_name() {
+    // Each body is refused ahead of the IAM decision without the bad list
+    // (main's answer). With the list the answer is the name, in the measured
+    // order: the name ahead of the mix and of the checks after it.
+    let k = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
+    let bad_number = json!({"b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}});
+    let kce = json!({"KeyConditionExpression": "pk = :k",
+                     "ExpressionAttributeValues": {":k": {"S": "x"}}});
+    let rows = [
+        ("parameter mix", {
+            let mut b = kce.clone();
+            b["ProjectionExpression"] = json!("b");
+            b
+        }),
+        ("KeyConditions number", json!({"KeyConditions": {"pk": {
+            "ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}})),
+        ("ExpressionAttributeValues number beside the mix", {
+            let mut b = kce.clone();
+            b["ProjectionExpression"] = json!("b");
+            b["ExpressionAttributeValues"][":n"] = json!({"N": "abc"});
+            b
+        }),
+        ("ExpressionAttributeValues number", {
+            let mut b = kce.clone();
+            b["ExpressionAttributeValues"][":n"] = json!({"N": "abc"});
+            b
+        }),
+        ("ExpressionAttributeNames key", {
+            let mut b = json!({"KeyConditions": k});
+            b["ExpressionAttributeNames"] = json!({"x": "a"});
+            b
+        }),
+        ("QueryFilter number", json!({"KeyConditions": k, "QueryFilter": bad_number})),
+    ];
+    for (label, mut body) in rows {
+        body["TableName"] = json!("t");
+        let main = before_iam(&body);
+        assert!(main.is_some(), "main refuses this body: {label}");
+        body["AttributesToGet"] = json!(["a", "a"]);
+        assert_eq!(before_iam(&body).as_deref(), Some(DUPLICATE), "{label}");
+        body["AttributesToGet"] = json!(["a", "", "a"]);
+        assert_eq!(
+            before_iam(&body).as_deref(),
+            Some("Empty attribute name"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_body_whose_only_fault_is_the_name_is_left_to_the_handler() {
+    let k = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
+    let legacy = json!({"TableName": "t", "KeyConditions": k, "AttributesToGet": ["a", "a"]});
+    // Nothing before the IAM decision; the handler's call answers the name.
+    assert_eq!(before_iam(&legacy), None);
+    assert_eq!(
+        message(validate_query_request_body(&legacy)).as_deref(),
+        Some(DUPLICATE)
     );
+    let mut empty_name = legacy.clone();
+    empty_name["AttributesToGet"] = json!([""]);
+    assert_eq!(before_iam(&empty_name), None);
+    // A good list passes both.
+    let mut good = legacy.clone();
+    good["AttributesToGet"] = json!(["a", "b"]);
+    assert_eq!(before_iam(&good), None);
     // `Limit` 0 comes before the name in the call ahead of the IAM decision.
-    let mut limit = repeat;
+    let mut limit = legacy;
     limit["Limit"] = json!(0);
     assert_eq!(before_iam(&limit).as_deref(), Some(LIMIT_BELOW_ONE));
 }
 
 #[test]
-fn a_list_long_enough_to_exceed_the_expression_size_is_left_to_that_check() {
-    // 5001 names with a repeat: the walk does not answer, so the mix refusal
-    // answers, as on main.
-    let mut names: Vec<String> = (0..5000).map(|i| format!("n{i}")).collect();
-    names.push("n0".to_owned());
-    let body = json!({
-        "TableName": "t",
-        "KeyConditionExpression": "pk = :k",
-        "ExpressionAttributeValues": {":k": {"S": "x"}},
-        "AttributesToGet": names,
-    });
-    assert!(
-        message(validate_query_request_body(&body))
-            .unwrap_or_default()
-            .starts_with("Can not use both expression and non-expression parameters")
-    );
+fn a_repeat_in_a_list_of_468_or_more_names_is_reported_ahead_of_the_mix() {
+    // DynamoDB answered the duplicate for 468, 2001 and 5001 names (measured
+    // in us-east-1, 2026-12-11 and 2026-12-12). The walk does not stop at the
+    // length of the placeholder text.
+    for count in [468_usize, 2001, 5000] {
+        let mut names: Vec<String> = (0..count).map(|i| format!("n{i}")).collect();
+        names.push("n0".to_owned());
+        let body = json!({
+            "TableName": "t",
+            "KeyConditionExpression": "pk = :k",
+            "ExpressionAttributeValues": {":k": {"S": "x"}},
+            "AttributesToGet": names,
+        });
+        assert_eq!(
+            message(validate_query_request_body(&body)).as_deref(),
+            Some("One or more parameter values were invalid: Duplicate value in attribute name: n0"),
+            "{count} names"
+        );
+    }
 }

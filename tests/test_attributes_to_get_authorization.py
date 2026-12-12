@@ -5,11 +5,13 @@
 
 The name checks of GetItem, BatchGetItem and Scan run after the IAM decision,
 so a denied caller gets AccessDeniedException. A Query runs its request-time
-checks ahead of the IAM decision; the name check is not among them, so a
-Query with a repeated name gets AccessDeniedException as well, while a body
-fault ahead of the name (Limit 0) and the mix of a good list keep their
-ValidationException for every caller. DynamoDB's order of a bad name against
-the IAM decision is not on record.
+checks ahead of the IAM decision. A body that main refused there (the
+parameter mix, a number DynamoDB cannot read, an invalid
+ExpressionAttributeNames key) stays refused there, and a bad name beside it is
+the answer, as DynamoDB answers the name ahead of those checks. A body whose
+only fault is the name is left to the handler, so a denied caller keeps
+AccessDeniedException for it. DynamoDB's order of a name that is the only
+fault against the IAM decision is not on record.
 
 ExtendDB only: the denied caller is a user created through the management API.
 """
@@ -30,6 +32,8 @@ from management_helpers import ManagementClient
 V = {":v": {"S": "a"}}
 LIMIT = "Value at 'Limit' failed to satisfy constraint"
 MIX = "Can not use both expression and non-expression parameters"
+DUPLICATE = "One or more parameter values were invalid: Duplicate value in attribute name: a"
+HASH_EQ = {"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}}
 
 
 @pytest.fixture(scope="module")
@@ -87,18 +91,78 @@ def test_a_repeated_name_from_a_denied_caller_is_access_denied(denied_client, ta
     name = table if exists else f"extenddb-missing-{uuid.uuid4().hex[:12]}"
     names = ["a", "a"]
     key = {"pk": {"S": "x"}}
-    query = {"TableName": name, "KeyConditionExpression": "pk = :v", "ExpressionAttributeValues": V}
     calls = {
         "get": lambda: denied_client.get_item(TableName=name, Key=key, AttributesToGet=names),
         "batch": lambda: denied_client.batch_get_item(
             RequestItems={name: {"Keys": [key], "AttributesToGet": names}}),
         "scan": lambda: denied_client.scan(TableName=name, AttributesToGet=names),
-        "query": lambda: denied_client.query(**query, AttributesToGet=names),
-        "query-with-projection": lambda: denied_client.query(
-            **query, AttributesToGet=names, ProjectionExpression="b"),
+        # A body whose only fault is the name: main passed it ahead of the
+        # IAM decision, so the denied caller is refused as on main.
+        "query": lambda: denied_client.query(
+            TableName=name, KeyConditions=HASH_EQ, AttributesToGet=names),
     }
     for label, call in calls.items():
         assert _answer(call)[0] == "AccessDeniedException", label
+
+
+def _query_bodies(table: str) -> dict:
+    """Query bodies that main refuses ahead of the IAM decision, without the name."""
+    kce = {"TableName": table, "KeyConditionExpression": "pk = :v", "ExpressionAttributeValues": V}
+    bad_number = {"b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}
+    return {
+        "mix": {**kce, "ProjectionExpression": "b"},
+        "key-conditions-number": {"TableName": table, "KeyConditions": {"pk": {
+            "ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}},
+        "values-number-beside-the-mix": {
+            **kce, "ProjectionExpression": "b",
+            "ExpressionAttributeValues": {**V, ":n": {"N": "abc"}}},
+        "invalid-names-key": {
+            "TableName": table, "KeyConditions": HASH_EQ,
+            "ExpressionAttributeNames": {"x": "a"}},
+        "query-filter-number": {
+            "TableName": table, "KeyConditions": HASH_EQ, "QueryFilter": bad_number},
+    }
+
+
+def test_a_query_main_refused_before_the_iam_decision_is_still_refused_with_the_name(
+        denied_client, table):
+    for label, body in _query_bodies(table).items():
+        # Without the list: the ValidationException main gives every caller.
+        code, message = _answer(lambda: denied_client.query(**body))
+        assert code == "ValidationException", f"{label}: {code} {message}"
+        # With it: the name, still a ValidationException for the denied caller.
+        code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=["a", "a"]))
+        assert (code, message) == ("ValidationException", DUPLICATE), f"{label}: {message}"
+        code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=[""]))
+        assert (code, message) == ("ValidationException", "Empty attribute name"), label
+
+
+def test_a_query_select_beside_a_name_gets_the_select_answer_before_iam(denied_client, table):
+    # refuse_duplicate_key_condition runs check_request ahead of the IAM
+    # decision for an invalid Select. The name is not the answer there: main
+    # gave the Select text, and the order of the name against Select is not
+    # on record.
+    body = {"TableName": table, "KeyConditions": HASH_EQ, "Select": "bad"}
+    code, plain = _answer(lambda: denied_client.query(**body))
+    assert code == "ValidationException" and "'select'" in plain, plain
+    for names in (["a", "a"], [""], ["a", "b"]):
+        code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=names))
+        assert (code, message) == ("ValidationException", plain), f"{names}: {message}"
+    # With a good list and a valid Select nothing refuses ahead of the IAM
+    # decision, and a repeated name alone stays AccessDeniedException.
+    code, _ = _answer(lambda: denied_client.query(
+        TableName=table, KeyConditions=HASH_EQ, AttributesToGet=["a", "a"]))
+    assert code == "AccessDeniedException"
+
+
+def test_a_query_duplicate_key_condition_beside_a_name_is_refused_with_the_name(
+        denied_client, table):
+    # The key condition expression beside AttributesToGet is the parameter
+    # mix, which main refused ahead of the IAM decision.
+    body = {"TableName": table, "KeyConditionExpression": "pk = :v AND pk = :v",
+            "ExpressionAttributeValues": V}
+    code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=["a", "a"]))
+    assert (code, message) == ("ValidationException", DUPLICATE), message
 
 
 def test_a_query_fault_ahead_of_the_name_stays_a_validation_exception(denied_client, table):

@@ -120,14 +120,15 @@ const SELECT: &[&str] = &[
 /// whose `dynamodb:LeadingKeys` fence cannot bind a number that does not parse
 /// gets the request's `ValidationException` rather than
 /// `AccessDeniedException`. That call goes through this function too, so it
-/// answers the shape fault first as well. It stops without an answer at a bad
-/// `AttributesToGet` name, leaving the name and the checks after it (the
-/// parameter mix for one) to `handle_query`, which runs
-/// [`validate_query_request_body_and_names`] after the IAM decision. A
-/// principal with no policy therefore gets `AccessDeniedException` for a
-/// request with such a name, where main answered the mix ahead of the IAM
-/// decision; the order of a bad name against the IAM decision is not on
-/// record. It comes after the server's
+/// answers the shape fault first as well. A bad
+/// `AttributesToGet` name is answered here only when a check after it (the
+/// parameter mix, the `ExpressionAttributeNames` map or a number) would refuse
+/// the body; the name is then the answer, ahead of those checks. A body whose
+/// only fault is the name is left to `handle_query`, which runs
+/// [`validate_query_request_body_and_names`] after the IAM decision, so a
+/// principal the policy denies gets `AccessDeniedException` for it, as on
+/// main. The order of a name that is the only fault against the IAM decision
+/// is not on record. It comes after the server's
 /// cross-account refusal, so a `Query` that names a table ARN in another
 /// account answers `AccessDeniedException` without these checks, where the
 /// service makes them first for a body it can read (measured 2026-11-12: with
@@ -165,11 +166,13 @@ pub fn validate_query_request_body_and_names(
 enum NameFault {
     /// Refuse the request with the name's text.
     Refuse,
-    /// Stop without an answer, so the checks after the name (the parameter
-    /// mix and the rest) wait for the handler. The call ahead of the IAM
-    /// decision does this: DynamoDB's order of the name against the IAM
-    /// decision is not on record, so a principal with no policy keeps
-    /// `AccessDeniedException` for a request that has a bad name, as on main.
+    /// Refuse the name only when a check after it refuses the body, and
+    /// answer `Ok` otherwise, leaving a body whose only fault is the name to
+    /// the handler. The call ahead of the IAM decision does this: a body main
+    /// refused ahead of the IAM decision stays refused there, and DynamoDB's
+    /// order of a name that is the only fault against the IAM decision is not
+    /// on record, so a denied principal keeps `AccessDeniedException` for it,
+    /// as on main.
     Defer,
 }
 
@@ -370,14 +373,28 @@ fn query_request_checks(
     // DynamoDB answers the name for a `KeyConditionExpression` or `KeyConditions`
     // Query beside a `ProjectionExpression`, `FilterExpression`, `QueryFilter`,
     // `ConditionalOperator` or, for `KeyConditionExpression`, `KeyConditions`
-    // (Dec 2026, issue #1852 and the review of #2056). An unreadable value or a
-    // null name, checked above, still answers the mix first.
+    // (measured in us-east-1, Dec 2026, issue #1852 and the review of #2056).
+    // An unreadable value or a null name, checked above, still answers the mix
+    // first.
     if let Err(fault) = crate::attributes_to_get::check_raw(body, limits) {
         return match names {
             NameFault::Refuse => Err(fault),
-            NameFault::Defer => Ok(()),
+            // Ahead of the IAM decision the name is refused only when the
+            // checks after it would refuse the body, as main did for the
+            // mix, a bad number or a bad `ExpressionAttributeNames` key. The
+            // name is then the answer, in the measured order. A body whose
+            // only fault is the name is left to the handler.
+            NameFault::Defer => checks_after_the_name(body, values).map_err(|_| fault),
         };
     }
+    checks_after_the_name(body, values)
+}
+
+/// The `Query` checks that follow the `AttributesToGet` name walk.
+fn checks_after_the_name(
+    body: &Value,
+    values: Option<&Map<String, Value>>,
+) -> Result<(), DynamoDbError> {
     validate_no_parameter_mix(body)?;
     validate_names(body)?;
 

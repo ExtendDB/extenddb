@@ -33,9 +33,16 @@ use crate::{DispatchMetrics, DispatchResult};
 ///
 /// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
 pub async fn handle_batch_get_item(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // An empty ExpressionAttributeNames map in a table with a bad
+    // AttributesToGet name waits for the name check below.
+    if let Some(tables) = body.get_mut("RequestItems").and_then(Value::as_object_mut) {
+        for table in tables.values_mut() {
+            crate::attributes_to_get::defer_empty_names_map(table, &ctx.limits);
+        }
+    }
     let input: BatchGetItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -68,7 +75,7 @@ pub async fn handle_batch_get_item(
         ));
     }
 
-    refuse_bad_attributes_to_get_names(&input.request_items, &ctx.limits)?;
+    refuse_repeated_attribute_names(&input.request_items, &ctx.limits)?;
 
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
@@ -256,23 +263,16 @@ fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
 /// or repeated name (see [`crate::attributes_to_get`]), before any table is
 /// looked up.
 ///
-/// This runs after the table and key counts and the request-wide
-/// `ProjectionExpression` mix, and ahead of every table's
-/// `ExpressionAttributeNames` usage check, also one in the same table
-/// (DynamoDB, Dec 2026). With faults in several tables, DynamoDB reports one
-/// of them at random from call to call (splits from 5 of 12 to 10 of 12). This
-/// pass reports the first table in name order, which is one of its answers.
-///
-/// A request in which some table lists a key twice is not walked: its
-/// duplicate keys refusal answers first, as on main. No answer of DynamoDB is
-/// on record for that order.
-fn refuse_bad_attributes_to_get_names(
+/// This runs after the request-wide `ProjectionExpression` mix and ahead of
+/// every table's `ExpressionAttributeNames` usage check, also one in the same
+/// table (measured in Dec 2026). With faults in several tables, the service
+/// reports one of them at random from call to call (measured in Dec 2026:
+/// splits from 5 of 12 to 10 of 12). This pass reports the first table in
+/// name order, which is always one of the service's answers.
+fn refuse_repeated_attribute_names(
     request_items: &HashMap<String, KeysAndAttributes>,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    if request_items.values().any(lists_a_key_twice) {
-        return Ok(());
-    }
     let mut table_names: Vec<&String> = request_items.keys().collect();
     table_names.sort();
     for table_name in table_names {
@@ -281,15 +281,6 @@ fn refuse_bad_attributes_to_get_names(
         }
     }
     Ok(())
-}
-
-/// Whether `table` lists the same key twice.
-fn lists_a_key_twice(table: &KeysAndAttributes) -> bool {
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(table.keys.len());
-    table
-        .keys
-        .iter()
-        .any(|key| !seen.insert(serialize_key_for_dedup(key)))
 }
 
 #[cfg(test)]
@@ -309,7 +300,7 @@ mod tests {
     }
 
     fn check(request_items: &HashMap<String, KeysAndAttributes>) -> Result<(), DynamoDbError> {
-        refuse_bad_attributes_to_get_names(request_items, &LimitsConfig::default())
+        refuse_repeated_attribute_names(request_items, &LimitsConfig::default())
     }
 
     fn answer(request_items: &HashMap<String, KeysAndAttributes>) -> String {
@@ -333,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn faults_in_two_tables_report_the_first_table_in_name_order() {
+    fn a_bad_name_in_one_table_reports_the_first_table_in_name_order() {
         for _ in 0..200 {
             let items = tables(&[
                 ("tb", json!({"Keys": [], "AttributesToGet": ["b", "b"]})),
@@ -346,36 +337,13 @@ mod tests {
     #[test]
     fn a_repeat_is_reported_ahead_of_a_usage_fault_in_the_same_table() {
         // ExpressionAttributeNames with no ProjectionExpression beside the
-        // repeat: DynamoDB answers the duplicate (Dec 2026).
+        // repeat: the service answers the duplicate (measured in Dec 2026).
         let items = tables(&[(
             "ta",
             json!({"Keys": [], "ExpressionAttributeNames": {"#x": "x"},
                    "AttributesToGet": ["a", "a"]}),
         )]);
         assert!(answer(&items).ends_with("Duplicate value in attribute name: a"));
-    }
-
-    #[test]
-    fn a_table_with_a_key_listed_twice_leaves_the_names_to_the_duplicate_keys_refusal() {
-        let key = json!({"pk": {"S": "x"}});
-        // Both in one table, and the key repeated in another table.
-        for items in [
-            tables(&[(
-                "ta",
-                json!({"Keys": [key.clone(), key.clone()], "AttributesToGet": ["a", "a"]}),
-            )]),
-            tables(&[
-                ("ta", json!({"Keys": [], "AttributesToGet": ["a", "a"]})),
-                ("tb", json!({"Keys": [key.clone(), key.clone()]})),
-            ]),
-        ] {
-            assert!(check(&items).is_ok());
-        }
-        let distinct = tables(&[(
-            "ta",
-            json!({"Keys": [key, json!({"pk": {"S": "y"}})], "AttributesToGet": ["a", "a"]}),
-        )]);
-        assert!(check(&distinct).is_err());
     }
 
     #[test]

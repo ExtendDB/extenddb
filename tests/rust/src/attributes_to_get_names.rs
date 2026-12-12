@@ -4,9 +4,9 @@
 //! The `AttributesToGet` name checks of `GetItem`, `BatchGetItem`, `Query`
 //! and `Scan` (issues #1852 and #1928): an empty, oversized or repeated name
 //! is refused, ahead of the checks DynamoDB answers after it and behind the
-//! ones it answers before it. Where no answer of DynamoDB is on record for
-//! an order, the row pins the answer this server gave before the name check
-//! existed.
+//! ones it answers before it. The orders were measured against DynamoDB in
+//! us-east-1 on 2026-12-11 and 2026-12-12 (raw signed requests, each sent at
+//! least twice).
 
 use std::collections::HashMap;
 
@@ -29,8 +29,8 @@ const TOO_LARGE_TEXT: &str = "Attribute name is too large, must be less than 655
 const EMPTY_MAP_TEXT: &str = "ExpressionAttributeNames must not be empty";
 const MIX_TEXT: &str =
     "Can not use both expression and non-expression parameters in the same request";
-const EXPRESSION_SIZE_TEXT: &str =
-    "Invalid ProjectionExpression: Expression size has exceeded the maximum allowed size;";
+const DUPLICATE_LONG_TEXT: &str =
+    "One or more parameter values were invalid: Duplicate value in attribute name: n0";
 const DUPLICATE_KEYS_TEXT: &str = "Provided list of item keys contains duplicates";
 
 /// The message `refused` returns for a `ValidationException` with `text`.
@@ -89,9 +89,14 @@ fn list_order_rows() -> Vec<(String, Vec<String>, &'static str)> {
     ]
 }
 
-/// A list of 5001 names, the first repeated at the end.
-fn long_list_with_a_repeat() -> Vec<String> {
-    let mut names: Vec<String> = (0..5000).map(|i| format!("n{i}")).collect();
+/// The lengths of a list with a repeat for which DynamoDB answered the
+/// duplicate (us-east-1, 2026-12-11 and 2026-12-12). The placeholder text the
+/// handlers build from 468 names is over 4096 bytes.
+const LONG_LIST_LENGTHS: [usize; 3] = [468, 2001, 5001];
+
+/// A list of `count` names, the first repeated at the end.
+fn long_list_with_a_repeat(count: usize) -> Vec<String> {
+    let mut names: Vec<String> = (0..count - 1).map(|i| format!("n{i}")).collect();
     names.push("n0".to_owned());
     names
 }
@@ -184,15 +189,15 @@ async fn get_item_key_number_check_comes_ahead_of_the_name_check() {
             get_item_answer(table, &["a", "a"], bad_key).await,
             NUMERIC,
         ),
-        // No answer of DynamoDB is on record for an empty map against the key
-        // number, so the map keeps the place it had.
+        // DynamoDB answers the key number ahead of an empty map beside a
+        // bad list (us-east-1, 2026-12-12).
         (
             "repeat beside an empty ExpressionAttributeNames".to_owned(),
             get_item_answer(table, &["a", "a"], |r| {
                 bad_key(r.set_expression_attribute_names(Some(HashMap::new())))
             })
             .await,
-            EMPTY_MAP_TEXT,
+            NUMERIC,
         ),
     ];
     check_exact_rows(rows);
@@ -223,11 +228,15 @@ async fn get_item_first_bad_name_in_list_order_is_reported() {
 }
 
 #[tokio::test]
-async fn get_item_a_list_over_the_expression_size_keeps_the_size_refusal() {
+async fn get_item_a_repeat_in_a_long_list_is_reported() {
     let t = tables().await;
-    let names = long_list_with_a_repeat();
-    let got = get_item_answer(&t.simple_key_string, &names_of(&names), |r| r).await;
-    check_rows(vec![("5001 names".to_owned(), got, EXPRESSION_SIZE_TEXT)]);
+    let mut rows = Vec::new();
+    for count in LONG_LIST_LENGTHS {
+        let names = long_list_with_a_repeat(count);
+        let got = get_item_answer(&t.simple_key_string, &names_of(&names), |r| r).await;
+        rows.push((format!("{count} names"), got, DUPLICATE_LONG_TEXT));
+    }
+    check_exact_rows(rows);
 }
 
 // ========== BATCHGETITEM ==========
@@ -373,44 +382,6 @@ async fn batch_get_item_checks_that_keep_their_place_ahead_of_a_repeated_name() 
             .await,
             "1 validation error detected: Value at 'RequestItems.",
         ),
-        // No answer of DynamoDB is on record for these orders, so they keep
-        // the place they had.
-        (
-            "the same key twice in the table of the repeat".to_owned(),
-            batch_answer(vec![(
-                table,
-                batch_table(dup, |b| {
-                    b.set_keys(Some(vec![keys(1).remove(0), keys(1).remove(0)]))
-                }),
-            )])
-            .await,
-            DUPLICATE_KEYS_TEXT,
-        ),
-        (
-            "the same key twice in another table".to_owned(),
-            batch_answer(vec![
-                (table, batch_table(dup, |b| b)),
-                (
-                    other,
-                    batch_table(&[], |b| {
-                        b.set_keys(Some(vec![keys(1).remove(0), keys(1).remove(0)]))
-                    }),
-                ),
-            ])
-            .await,
-            DUPLICATE_KEYS_TEXT,
-        ),
-        (
-            "an empty ExpressionAttributeNames in the table of the repeat".to_owned(),
-            batch_answer(vec![(
-                table,
-                batch_table(dup, |b| {
-                    b.set_expression_attribute_names(Some(HashMap::new()))
-                }),
-            )])
-            .await,
-            EMPTY_MAP_TEXT,
-        ),
         (
             "an empty ExpressionAttributeNames beside a good list".to_owned(),
             batch_answer(vec![(
@@ -427,6 +398,64 @@ async fn batch_get_item_checks_that_keep_their_place_ahead_of_a_repeated_name() 
 }
 
 #[tokio::test]
+async fn batch_get_item_a_repeated_name_is_reported_ahead_of_a_key_listed_twice_and_an_empty_map() {
+    // DynamoDB answered the duplicate name, twice out of two for each shape
+    // (us-east-1, 2026-12-11 and 2026-12-12).
+    let t = tables().await;
+    let table = t.simple_key_string.as_str();
+    let dup = &["a", "a"];
+    let key = || HashMap::from([(HASH_KEY_S.to_owned(), s("k0"))]);
+    let rows = vec![
+        (
+            "the same key twice in the table of the repeat".to_owned(),
+            batch_answer(vec![(
+                table,
+                batch_table(dup, |b| b.set_keys(Some(vec![key(), key()]))),
+            )])
+            .await,
+        ),
+        (
+            "an empty ExpressionAttributeNames in the table of the repeat".to_owned(),
+            batch_answer(vec![(
+                table,
+                batch_table(dup, |b| {
+                    b.set_expression_attribute_names(Some(HashMap::new()))
+                }),
+            )])
+            .await,
+        ),
+    ];
+    check_exact_rows(
+        rows.into_iter()
+            .map(|(label, got)| (label, got, DUPLICATE_ATTRIBUTE_TEXT))
+            .collect(),
+    );
+}
+
+#[tokio::test]
+async fn batch_get_item_a_key_listed_twice_in_another_table_answers_either_fault() {
+    // With the key listed twice in another table, DynamoDB answers the
+    // duplicate keys or the duplicate name, one or the other from call to
+    // call (us-east-1, 2026-12-12), so this row accepts both.
+    let t = tables().await;
+    let table = t.simple_key_string.as_str();
+    let other = t.comp_key_string_number.as_str();
+    let key = || HashMap::from([(HASH_KEY_S.to_owned(), s("k0"))]);
+    let got = batch_answer(vec![
+        (table, batch_table(&["a", "a"], |b| b)),
+        (
+            other,
+            batch_table(&[], |b| b.set_keys(Some(vec![key(), key()]))),
+        ),
+    ])
+    .await;
+    assert!(
+        got == refusal(DUPLICATE_ATTRIBUTE_TEXT) || got.starts_with(&refusal(DUPLICATE_KEYS_TEXT)),
+        "{got}"
+    );
+}
+
+#[tokio::test]
 async fn batch_get_item_first_bad_name_in_list_order_is_reported() {
     let t = tables().await;
     let table = t.simple_key_string.as_str();
@@ -439,15 +468,19 @@ async fn batch_get_item_first_bad_name_in_list_order_is_reported() {
 }
 
 #[tokio::test]
-async fn batch_get_item_a_list_over_the_expression_size_keeps_the_size_refusal() {
+async fn batch_get_item_a_repeat_in_a_long_list_is_reported() {
     let t = tables().await;
-    let names = long_list_with_a_repeat();
-    let got = batch_answer(vec![(
-        t.simple_key_string.as_str(),
-        batch_table(&names_of(&names), |b| b),
-    )])
-    .await;
-    check_rows(vec![("5001 names".to_owned(), got, EXPRESSION_SIZE_TEXT)]);
+    let mut rows = Vec::new();
+    for count in LONG_LIST_LENGTHS {
+        let names = long_list_with_a_repeat(count);
+        let got = batch_answer(vec![(
+            t.simple_key_string.as_str(),
+            batch_table(&names_of(&names), |b| b),
+        )])
+        .await;
+        rows.push((format!("{count} names"), got, DUPLICATE_LONG_TEXT));
+    }
+    check_exact_rows(rows);
 }
 
 // ========== QUERY ==========
@@ -557,11 +590,15 @@ async fn query_first_bad_name_in_list_order_is_reported() {
 }
 
 #[tokio::test]
-async fn query_a_list_over_the_expression_size_keeps_the_mix_refusal() {
+async fn query_a_repeat_in_a_long_list_is_reported_ahead_of_the_mix() {
     let t = tables().await;
-    let names = long_list_with_a_repeat();
-    let got = query_answer(&t.simple_key_string, &names_of(&names), |r| r).await;
-    check_rows(vec![("5001 names".to_owned(), got, MIX_TEXT)]);
+    let mut rows = Vec::new();
+    for count in LONG_LIST_LENGTHS {
+        let names = long_list_with_a_repeat(count);
+        let got = query_answer(&t.simple_key_string, &names_of(&names), |r| r).await;
+        rows.push((format!("{count} names"), got, DUPLICATE_LONG_TEXT));
+    }
+    check_exact_rows(rows);
 }
 
 // ========== SCAN ==========
@@ -641,7 +678,7 @@ async fn scan_repeated_name_is_reported_ahead_of_other_parameter_checks() {
 }
 
 #[tokio::test]
-async fn scan_mixes_with_a_filter_keep_the_mix_refusal_ahead_of_a_repeated_name() {
+async fn scan_mixes_with_a_filter_report_the_repeated_name_ahead_of_the_mix() {
     let t = tables().await;
     let table = &t.simple_key_string;
     let dup = &["a", "a"];
@@ -693,9 +730,11 @@ async fn scan_mixes_with_a_filter_keep_the_mix_refusal_ahead_of_a_repeated_name(
             .await,
         ),
     ];
-    check_rows(
+    // DynamoDB answered the duplicate for each of these (us-east-1,
+    // 2026-12-11 and 2026-12-12).
+    check_exact_rows(
         rows.into_iter()
-            .map(|(label, got)| (label, got, MIX_TEXT))
+            .map(|(label, got)| (label, got, DUPLICATE_ATTRIBUTE_TEXT))
             .collect(),
     );
 }
@@ -716,7 +755,8 @@ async fn scan_range_checks_come_ahead_of_a_repeated_name() {
             scan_answer(table, dup, |r| r.segment(0).total_segments(0)).await,
             "The parameter TotalSegments should be greater than or equal to 1",
         ),
-        // The other range checks keep the place they had.
+        // The other range checks are answered ahead of the name as well, as
+        // they were before the name check existed.
         (
             "TotalSegments over 1000000".to_owned(),
             scan_answer(table, dup, |r| r.segment(0).total_segments(1_000_001)).await,
@@ -740,7 +780,7 @@ async fn scan_range_checks_come_ahead_of_a_repeated_name() {
 }
 
 #[tokio::test]
-async fn scan_invalid_enums_come_ahead_of_a_repeated_name_as_on_main() {
+async fn scan_a_bad_return_consumed_capacity_comes_ahead_of_a_repeated_name() {
     let t = tables().await;
     let table = &t.simple_key_string;
     let dup = &["a", "a"];
@@ -754,8 +794,8 @@ async fn scan_invalid_enums_come_ahead_of_a_repeated_name_as_on_main() {
         )),
         "{rcc}"
     );
-    // Both enums invalid beside a repeat: no answer of DynamoDB is on record,
-    // so the two-error answer of a request without the repeat stays.
+    // Both enums invalid beside a repeat: DynamoDB answers the one
+    // returnConsumedCapacity error (us-east-1, 2026-12-11 and 2026-12-12).
     let both = scan_answer(table, dup, |r| {
         r.select(Select::from("bad"))
             .return_consumed_capacity(ReturnConsumedCapacity::from("bad"))
@@ -763,14 +803,14 @@ async fn scan_invalid_enums_come_ahead_of_a_repeated_name_as_on_main() {
     .await;
     assert!(
         both.starts_with(&refusal(
-            "2 validation errors detected: Value 'bad' at 'select'"
-        )) && both.contains("'returnConsumedCapacity'"),
+            "1 validation error detected: Value 'bad' at 'returnConsumedCapacity'"
+        )) && !both.contains("'select'"),
         "{both}"
     );
 }
 
 #[tokio::test]
-async fn scan_empty_names_map_keeps_its_refusal_ahead_of_a_range_check_and_beside_a_good_list() {
+async fn scan_empty_names_map_beside_a_good_list_keeps_its_refusal_and_gives_way_to_a_range_check() {
     let t = tables().await;
     let table = &t.simple_key_string;
     let rows = vec![
@@ -782,8 +822,11 @@ async fn scan_empty_names_map_keeps_its_refusal_ahead_of_a_range_check_and_besid
             .await,
             EMPTY_MAP_TEXT,
         ),
-        // No answer of DynamoDB is on record for the empty map against Limit
-        // 0, so the map keeps the place it had.
+    ];
+    check_exact_rows(rows);
+    // DynamoDB answers the range text ahead of an empty map beside a bad list
+    // (us-east-1, 2026-12-11 and 2026-12-12).
+    let rows = vec![
         (
             "repeat and Limit 0".to_owned(),
             scan_answer(table, &["a", "a"], |r| {
@@ -791,10 +834,20 @@ async fn scan_empty_names_map_keeps_its_refusal_ahead_of_a_range_check_and_besid
                     .limit(0)
             })
             .await,
-            EMPTY_MAP_TEXT,
+            "1 validation error detected: Value at 'Limit' failed to satisfy constraint",
+        ),
+        (
+            "repeat and TotalSegments 0".to_owned(),
+            scan_answer(table, &["a", "a"], |r| {
+                r.set_expression_attribute_names(Some(HashMap::new()))
+                    .segment(0)
+                    .total_segments(0)
+            })
+            .await,
+            "The parameter TotalSegments should be greater than or equal to 1",
         ),
     ];
-    check_exact_rows(rows);
+    check_rows(rows);
 }
 
 #[tokio::test]
@@ -824,9 +877,13 @@ async fn scan_first_bad_name_in_list_order_is_reported() {
 }
 
 #[tokio::test]
-async fn scan_a_list_over_the_expression_size_keeps_the_size_refusal() {
+async fn scan_a_repeat_in_a_long_list_is_reported() {
     let t = tables().await;
-    let names = long_list_with_a_repeat();
-    let got = scan_answer(&t.simple_key_string, &names_of(&names), |r| r).await;
-    check_rows(vec![("5001 names".to_owned(), got, EXPRESSION_SIZE_TEXT)]);
+    let mut rows = Vec::new();
+    for count in LONG_LIST_LENGTHS {
+        let names = long_list_with_a_repeat(count);
+        let got = scan_answer(&t.simple_key_string, &names_of(&names), |r| r).await;
+        rows.push((format!("{count} names"), got, DUPLICATE_LONG_TEXT));
+    }
+    check_exact_rows(rows);
 }

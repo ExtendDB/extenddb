@@ -34,27 +34,23 @@ pub async fn handle_get_item(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    // An empty ExpressionAttributeNames map waits for the name check below,
-    // as DynamoDB answers the name first (Dec 2026). A refusal ahead of the
-    // name check keeps the map's refusal in front of it, as on main.
-    let names = crate::attributes_to_get::check_raw(&body, &ctx.limits);
-    let dropped_map = crate::attributes_to_get::defer_empty_names_map(&mut body, names.is_err());
+    // An empty ExpressionAttributeNames map waits for the name check below.
+    crate::attributes_to_get::defer_empty_names_map(&mut body, &ctx.limits);
     let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks
     // (measured 2026-10-27).
-    extenddb_core::validation::number::operations::get_item(&input).map_err(|error| {
-        crate::attributes_to_get::refusal_ahead_of::<GetItemInput>(dropped_map.as_ref(), error)
-    })?;
+    extenddb_core::validation::number::operations::get_item(&input)?;
 
     // An empty, oversized or repeated AttributesToGet name is refused after
     // the key number check and ahead of the ExpressionAttributeNames usage
-    // check, the ProjectionExpression mix and, for a repeated name, the table
-    // lookup (DynamoDB, Dec 2026; the table lookup row is in issue #1852).
-    // The walk is `attributes_to_get::check_names`. No answer of DynamoDB is
-    // on record for an empty or oversized name beside a missing table.
-    names?;
+    // check, the ProjectionExpression mix and the table lookup (measured in
+    // Dec 2026; the table lookup row is in issue #1852). See
+    // `attributes_to_get`.
+    if let Some(attrs) = &input.attributes_to_get {
+        crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
+    }
 
     // Validate the projection (and EAN usage) before the existence
     // check, so a missing table returns ValidationException, not

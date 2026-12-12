@@ -37,11 +37,24 @@ pub(super) struct CheckedRequest {
 
 /// Read a `Query` body and refuse its faults that come before the table is
 /// read, in the order the service reports them.
+///
+/// `refuse_names` says whether a bad `AttributesToGet` name whose body has no
+/// other fault is refused here: `handle_query` passes `true`, after the IAM
+/// decision. The call ahead of the IAM decision (see
+/// [`refuse_duplicate_key_condition`]) passes `false`: a bad name is then
+/// answered only where a check after it refuses the body, as in
+/// `validate_query_request_body`, and a denied principal gets the answer main
+/// gave for the rest.
 pub(super) fn check_request(
     mut body: Value,
     limits: &LimitsConfig,
+    refuse_names: bool,
 ) -> Result<CheckedRequest, DynamoDbError> {
-    crate::query_key_values::validate_query_request_body_and_names(&body, limits)?;
+    if refuse_names {
+        crate::query_key_values::validate_query_request_body_and_names(&body, limits)?;
+    } else {
+        crate::query_key_values::validate_query_request_body(&body, limits)?;
+    }
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for
@@ -282,7 +295,11 @@ fn key_condition_refs(
 ///
 /// # Errors
 ///
-/// The error [`check_request`] returns for the body.
+/// The error [`check_request`] returns for the body, except that a bad
+/// `AttributesToGet` name is not refused here unless a check after it refuses
+/// the body (see `validate_query_request_body`). A body with a bad name and an
+/// invalid `Select` gets the `Select` text ahead of the IAM decision, as on
+/// main; the order of the name against that check is not on record.
 pub fn refuse_duplicate_key_condition(
     body: &Value,
     names: &HashMap<String, String>,
@@ -300,7 +317,7 @@ pub fn refuse_duplicate_key_condition(
             .is_ok_and(|tokens| has_duplicate_key_condition(&tokens, names))
         });
     if duplicate || crate::query_key_values::validate_query_select(body).is_err() {
-        check_request(body.clone(), limits)?;
+        check_request(body.clone(), limits, false)?;
     }
     Ok(())
 }
@@ -411,5 +428,37 @@ mod tests {
                 "{label}: {got:?}"
             );
         }
+    }
+
+    /// A bad `AttributesToGet` name beside an invalid `Select` or a key
+    /// condition in the body: ahead of the IAM decision the body gets main's
+    /// answer, not the name text, unless a check after the name refuses it
+    /// (the order of the name against `Select` is not on record).
+    #[test]
+    fn a_bad_name_is_not_the_answer_ahead_of_authorization_unless_a_later_check_refuses() {
+        let legacy = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
+        let select = |names: Value| {
+            let body = json!({"TableName": "t", "KeyConditions": legacy, "Select": "BOGUS",
+                              "AttributesToGet": names});
+            refuse_duplicate_key_condition(&body, &HashMap::new(), &LimitsConfig::default())
+        };
+        for names in [json!(["a", "a"]), json!([""]), json!(["a", "b"])] {
+            let got = select(names.clone());
+            assert!(
+                matches!(&got, Err(DynamoDbError::ValidationException(msg))
+                    if msg.contains("at 'select'")),
+                "{names}: {got:?}"
+            );
+        }
+        // A mix is refused with the name, ahead of the mix.
+        let mix = json!({"TableName": "t", "KeyConditionExpression": "pk = :own AND pk = :b",
+                         "ExpressionAttributeValues": {":own": {"S": "x"}, ":b": {"S": "y"}},
+                         "AttributesToGet": ["a", "a"]});
+        let got = refuse_duplicate_key_condition(&mix, &HashMap::new(), &LimitsConfig::default());
+        assert!(
+            matches!(&got, Err(DynamoDbError::ValidationException(msg))
+                if msg.ends_with("Duplicate value in attribute name: a")),
+            "{got:?}"
+        );
     }
 }
