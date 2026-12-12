@@ -228,7 +228,7 @@ async fn the_driver_message_quotes_no_hidden_value() {
         // The driver prints the number it parsed, without leading zeros.
         (
             "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&\
-             readPreference=secondary&maxStalenessSeconds=-000987654321"
+             readPreference=secondary&maxStalenessSeconds=-000987654321" // account-ids: not an account ID
                 .to_owned(),
             "-1 or positive, instead got ***,",
         ),
