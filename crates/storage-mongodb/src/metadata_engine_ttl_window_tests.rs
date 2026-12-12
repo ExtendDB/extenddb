@@ -6,8 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use extenddb_core::types::{AttributeValue, TableKeyInfo};
-use extenddb_storage::MetadataEngine;
+use extenddb_core::types::{AttributeValue, DeleteTableInput, TableKeyInfo};
+use extenddb_storage::{MetadataEngine, TableEngine};
 use mongodb::bson::{Document, doc};
 
 use super::super::ttl_query::{SweepWindows, find_expired, resume_after};
@@ -126,12 +126,19 @@ async fn the_sweep_wraps_to_the_start_after_the_end_of_the_index() {
         .create_ttl_index(ACCOUNT, TABLE, "ttl")
         .await
         .expect("TTL index");
-    // 20 future values ahead of a current epoch and 20 after it.
+    // 20 future values ahead of a current epoch and 25 after it, so the
+    // last window of a cycle runs past the end of the index; and 200 items
+    // without the TTL attribute, which are not in the index.
     for i in 0..20 {
         let ahead = format!("1{i:010}");
         store_raw(&engine, &key_info, &format!("ahead-{i:02}"), "ttl", &ahead).await;
+    }
+    for i in 0..25 {
         let after = format!("18{i:09}");
         store_raw(&engine, &key_info, &format!("after-{i:02}"), "ttl", &after).await;
+    }
+    for i in 0..200 {
+        store_raw(&engine, &key_info, &format!("other-{i:03}"), "other", "1").await;
     }
     // Sweep until the resume key is past every current epoch.
     let mut sweeps = 0;
@@ -219,10 +226,11 @@ async fn the_sweep_reads_the_head_of_the_index_every_time() {
 }
 
 /// TTL writes ahead of the resume key push the end of the index back every
-/// sweep, so the cycle ends by its count of sweeps instead: an expired item
-/// behind the key and past the head window is found after the cycle.
+/// sweep, so the cycle ends at the text it recorded when it started
+/// instead: an expired item behind the key and past the head window is found
+/// after the cycle.
 #[tokio::test]
-async fn the_sweep_wraps_by_its_count_of_sweeps_while_writes_land_ahead() {
+async fn the_sweep_wraps_at_its_recorded_text_while_writes_land_ahead() {
     let Some(uri) = uri() else {
         eprintln!(
             "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
@@ -317,6 +325,148 @@ async fn dropping_the_ttl_index_forgets_the_resume_key() {
         .drop_ttl_index(ACCOUNT, TABLE, "ttl")
         .await
         .expect("drop TTL index");
+    assert_eq!(resume_key(&engine, &key_info), None);
+
+    engine.catalog_db.drop().await.expect("drop catalog");
+    engine.data_db.drop().await.expect("drop data");
+}
+
+/// A cycle records the index's last text when it starts and ends once a
+/// window reaches it, however many items the table holds and however many
+/// TTL writes sort after that text.
+#[tokio::test]
+async fn the_cycle_ends_at_the_text_recorded_when_it_starts() {
+    let Some(uri) = uri() else {
+        eprintln!(
+            "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
+             to test against."
+        );
+        return;
+    };
+    let engine = engine(&uri).await;
+    let key_info = create_table(&engine).await;
+    engine
+        .create_ttl_index(ACCOUNT, TABLE, "ttl")
+        .await
+        .expect("TTL index");
+    for i in 0..25 {
+        let n = format!("18{i:09}");
+        store_raw(&engine, &key_info, &format!("first-{i:02}"), "ttl", &n).await;
+    }
+    assert!(sweep(&engine, &key_info).await.is_empty());
+    for i in 0..30 {
+        let n = format!("19{i:09}");
+        store_raw(&engine, &key_info, &format!("later-{i:02}"), "ttl", &n).await;
+    }
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        assert!(sweep(&engine, &key_info).await.is_empty());
+        keys.push(resume_key(&engine, &key_info));
+    }
+    assert_eq!(
+        keys,
+        [Some("18000000019".to_owned()), None],
+        "the third window reaches 18000000024, the last text when the cycle started"
+    );
+
+    engine.catalog_db.drop().await.expect("drop catalog");
+    engine.data_db.drop().await.expect("drop data");
+}
+
+/// TTL writes that land between the resume key and an expired item, fewer
+/// than one window per sweep, push the item back but do not keep the key
+/// from reaching it within two cycles.
+#[tokio::test]
+async fn the_sweep_reaches_an_item_behind_writes_between_the_key_and_it() {
+    let Some(uri) = uri() else {
+        eprintln!(
+            "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
+             to test against."
+        );
+        return;
+    };
+    for per_sweep in [1_u64, 5, 9] {
+        let engine = engine(&uri).await;
+        let key_info = create_table(&engine).await;
+        engine
+            .create_ttl_index(ACCOUNT, TABLE, "ttl")
+            .await
+            .expect("TTL index");
+        for i in 0..200 {
+            let n = format!("18{i:08}");
+            store_raw(&engine, &key_info, &format!("future-{i:03}"), "ttl", &n).await;
+        }
+        // Last in text order.
+        store_raw(&engine, &key_info, "expired", "ttl", "999999999").await;
+        // Two cycles, each of 201 keys at 10 - per_sweep keys a sweep.
+        let bound = 2 * (201_u64.div_ceil(10 - per_sweep) + 1);
+        let mut written = 0_u64;
+        let mut sweeps = 0;
+        let found = loop {
+            for _ in 0..per_sweep {
+                let n = format!("19{written:08}");
+                store_raw(
+                    &engine,
+                    &key_info,
+                    &format!("between-{written:04}"),
+                    "ttl",
+                    &n,
+                )
+                .await;
+                written += 1;
+            }
+            sweeps += 1;
+            let found = sweep(&engine, &key_info).await;
+            if !found.is_empty() || sweeps == bound {
+                break found;
+            }
+        };
+        let want: BTreeSet<String> = ["expired".to_owned()].into();
+        assert_eq!(
+            found,
+            want,
+            "{per_sweep} writes a sweep, {sweeps} sweeps, resume key {:?}",
+            resume_key(&engine, &key_info)
+        );
+        engine.catalog_db.drop().await.expect("drop catalog");
+        engine.data_db.drop().await.expect("drop data");
+    }
+}
+
+/// Deleting the table forgets its resume key.
+#[tokio::test]
+async fn deleting_the_table_forgets_the_resume_key() {
+    let Some(uri) = uri() else {
+        eprintln!(
+            "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
+             to test against."
+        );
+        return;
+    };
+    let engine = engine(&uri).await;
+    let key_info = create_table(&engine).await;
+    engine
+        .create_ttl_index(ACCOUNT, TABLE, "ttl")
+        .await
+        .expect("TTL index");
+    for i in 0..20 {
+        let n = format!("18{i:09}");
+        store_raw(&engine, &key_info, &format!("after-{i:02}"), "ttl", &n).await;
+    }
+    assert!(sweep(&engine, &key_info).await.is_empty());
+    assert_eq!(
+        resume_key(&engine, &key_info).as_deref(),
+        Some("18000000009")
+    );
+    engine
+        .delete_table(
+            ACCOUNT,
+            DeleteTableInput {
+                table_name: TABLE.to_owned(),
+            },
+        )
+        .await
+        .expect("delete table");
     assert_eq!(resume_key(&engine, &key_info), None);
 
     engine.catalog_db.drop().await.expect("drop catalog");

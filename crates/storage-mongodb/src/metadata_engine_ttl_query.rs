@@ -134,24 +134,30 @@ pub(super) struct SweepWindows {
 
 /// The worker's windows. A sweep reads at most 10,999 documents plus the
 /// documents that share the resume window's last text, so a sweep of a
-/// table where nothing expires stays bounded. A cycle of the resume key
-/// ends at the end of the index or after `ceil(n / 10,000) + 1` sweeps,
-/// with `n` the table's estimated document count when the cycle starts,
-/// whichever comes first; the next sweep starts from the start of the
-/// index. An expired item anywhere in the table is reached within two
-/// cycles, as long as the process does not restart: a restart starts a
-/// new cycle.
+/// table where nothing expires stays bounded.
+///
+/// A cycle of the resume key starts from the start of the index and records
+/// the index's last text. It ends when a window reaches that text or the end
+/// of the index, and the next sweep starts a new cycle. TTL writes that sort
+/// after the recorded text do not lengthen the cycle. Each sweep moves the
+/// key one window, less the TTL writes that land between the key and the
+/// recorded text; a sweep whose resume window fills the batch keeps the key
+/// and adds a sweep to the cycle. So an expired item in the index when a
+/// cycle starts is reached by the end of that cycle or the next, about 200
+/// sweeps per million items, as long as fewer TTL writes than one window
+/// land ahead of it per sweep and the process does not restart: a restart
+/// starts a new cycle. The head window may reach it sooner.
 pub(super) const SWEEP_WINDOWS: SweepWindows = SweepWindows {
     resume: 10_000,
     head: 1_000,
 };
 
-/// Where a table's sweep resumes: after the stored TTL text `after`, for
-/// `sweeps_left` more sweeps of the cycle.
+/// Where a table's sweep resumes: after the stored TTL text `after`, until a
+/// window reaches `last`, the index's last text when the cycle started.
 #[derive(Clone)]
 struct Cycle {
     after: String,
-    sweeps_left: u64,
+    last: String,
 }
 
 /// Each table's cycle, by collection namespace. It lives in memory only:
@@ -199,25 +205,17 @@ pub(super) async fn find_expired(
     }
     let ttl_field = format!("item_data.{ttl_attribute}.N");
     let key = coll.namespace().to_string();
-    // A cycle that has used its sweeps starts again from the start, so TTL
-    // writes ahead of the resume key cannot hold it off the start forever.
-    let cycle = RESUME_AFTER
-        .lock()
-        .expect("resume map")
-        .get(&key)
-        .cloned()
-        .filter(|cycle| cycle.sweeps_left > 0);
-    let (after, sweeps_left) = match cycle {
-        Some(cycle) => (Some(cycle.after), cycle.sweeps_left - 1),
-        None => {
-            let n = coll.estimated_document_count().await.map_err(internal)?;
-            (None, n.div_ceil(windows.resume.max(1)))
-        }
+    // A new cycle records the index's last text, so TTL writes that sort
+    // after it cannot hold the key off the start forever.
+    let cycle = RESUME_AFTER.lock().expect("resume map").get(&key).cloned();
+    let (after, last) = match cycle {
+        Some(cycle) => (Some(cycle.after), Some(cycle.last)),
+        None => (None, index_text(coll, &ttl_field, None, 0, -1).await?),
     };
 
     // The window after the resume key, its last text included, so the
     // next window starts past every document that holds that text.
-    let end = window_end(coll, &ttl_field, after.as_deref(), windows.resume).await?;
+    let end = index_text(coll, &ttl_field, after.as_deref(), windows.resume, 1).await?;
     let mut window = filter.clone();
     bound(
         &mut window,
@@ -228,9 +226,10 @@ pub(super) async fn find_expired(
     found
         .read(coll, window, sort.clone(), ttl_attribute, now_epoch, limit)
         .await?;
-    // A window read to its end moves the key to its last text, or ends the
-    // cycle at the end of the index; a window that filled the batch keeps
-    // the key, so the rest of it is read next sweep.
+    // A window read to its end moves the key to its last text; a window
+    // that filled the batch keeps the key, so the rest of it is read next
+    // sweep. The cycle ends once a window reaches the recorded last text or
+    // the end of the index.
     let next = if found.items.len() < limit {
         end
     } else {
@@ -238,8 +237,8 @@ pub(super) async fn find_expired(
     };
     {
         let mut map = RESUME_AFTER.lock().expect("resume map");
-        match next {
-            Some(after) if sweeps_left > 0 => map.insert(key, Cycle { after, sweeps_left }),
+        match (next, last) {
+            (Some(after), Some(last)) if after < last => map.insert(key, Cycle { after, last }),
             _ => map.remove(&key),
         };
     }
@@ -247,7 +246,7 @@ pub(super) async fn find_expired(
     // The head of the index, where expired epochs sort ahead of future ones,
     // unless the window above started there.
     if after.is_some() && found.items.len() < limit {
-        let end = window_end(coll, &ttl_field, None, windows.head).await?;
+        let end = index_text(coll, &ttl_field, None, windows.head, 1).await?;
         let mut head = filter;
         bound(&mut head, &ttl_field, end.as_deref().map(|e| ("$lt", e)));
         found
@@ -266,13 +265,15 @@ fn bound(filter: &mut Document, ttl_field: &str, bound: Option<(&str, &str)>) {
     }
 }
 
-/// The stored text of the `keys`-th index entry after `after`, read from the
-/// index alone; `None` when fewer entries remain.
-async fn window_end(
+/// The stored text of the `keys`-th index entry after `after` in the order
+/// `direction` (1 ascending, -1 descending; `keys` 0 reads the first), read
+/// from the index alone; `None` when fewer entries remain.
+async fn index_text(
     coll: &Collection<Document>,
     ttl_field: &str,
     after: Option<&str>,
     keys: u64,
+    direction: i32,
 ) -> Result<Option<String>, StorageError> {
     let mut condition = doc! { "$exists": true, "$ne": Bson::Null };
     if let Some(after) = after {
@@ -281,7 +282,7 @@ async fn window_end(
     let last = coll
         .find_one(doc! { ttl_field: condition })
         .projection(doc! { ttl_field: 1, "_id": 0 })
-        .sort(doc! { ttl_field: 1 })
+        .sort(doc! { ttl_field: direction })
         .skip(keys.saturating_sub(1))
         .await
         .map_err(internal)?;
