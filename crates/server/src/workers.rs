@@ -274,17 +274,31 @@ pub(crate) async fn metrics_flush_worker(
     }
 }
 
-/// Background worker that deletes old login attempt records.
+/// How often the login attempt cleanup worker sweeps.
+const LOGIN_ATTEMPT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Age in seconds past which a login attempt record is deleted: the rate
+/// limiter's window, plus a minute for clock differences between servers that
+/// share a catalog (the MongoDB and Cassandra stores stamp a record with the
+/// server's clock). The limiter reads no record older than its window.
+const LOGIN_ATTEMPT_MAX_AGE_SECONDS: i64 = crate::rate_limit::WINDOW_SECONDS + 60;
+
+/// Background worker that deletes login attempt records once the rate limiter
+/// no longer reads them.
+///
+/// It sweeps when it starts, so records an earlier release kept for 24 hours
+/// are deleted when the server starts, and then once a minute.
 pub(crate) async fn login_attempt_cleanup_worker(
     store: Arc<dyn RateLimitStore>,
     token: CancellationToken,
 ) {
-    const CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
-    // Keep records for 24 hours for audit purposes.
-    const MAX_AGE_SECONDS: i64 = 86400;
-
-    while tick(&token, CLEANUP_INTERVAL).await {
-        store.cleanup_old_attempts(MAX_AGE_SECONDS).await;
+    loop {
+        store
+            .cleanup_old_attempts(LOGIN_ATTEMPT_MAX_AGE_SECONDS)
+            .await;
+        if !tick(&token, LOGIN_ATTEMPT_CLEANUP_INTERVAL).await {
+            break;
+        }
     }
 }
 
@@ -337,10 +351,17 @@ mod tests {
         }
     }
 
-    /// Counts cleanup sweeps so a test can assert the worker did not run one.
+    /// Records the age each cleanup sweep was asked for, so a test can assert
+    /// how often the worker swept and what it deleted.
     #[derive(Default)]
     struct CountingRateLimitStore {
-        sweeps: Mutex<usize>,
+        sweeps: Mutex<Vec<i64>>,
+    }
+
+    impl CountingRateLimitStore {
+        fn sweeps(&self) -> Vec<i64> {
+            self.sweeps.lock().expect("lock poisoned").clone()
+        }
     }
 
     impl RateLimitStore for CountingRateLimitStore {
@@ -369,8 +390,11 @@ mod tests {
             Box::pin(async {})
         }
 
-        fn cleanup_old_attempts(&self, _max_age_seconds: i64) -> BoxFuture<'_, ()> {
-            *self.sweeps.lock().expect("lock poisoned") += 1;
+        fn cleanup_old_attempts(&self, max_age_seconds: i64) -> BoxFuture<'_, ()> {
+            self.sweeps
+                .lock()
+                .expect("lock poisoned")
+                .push(max_age_seconds);
             Box::pin(async {})
         }
     }
@@ -384,18 +408,55 @@ mod tests {
         let token = CancellationToken::new();
         let handle = tokio::spawn(login_attempt_cleanup_worker(store.clone(), token.clone()));
 
-        // The cleanup interval is an hour, so the worker must still be sleeping.
+        // The cleanup interval is a minute, so after its first sweep the
+        // worker must still be sleeping.
         let outcome = tokio::time::timeout(Duration::from_millis(200), handle).await;
         assert!(
             outcome.is_err(),
             "worker returned before it was cancelled — its loop is not waiting on the interval"
         );
         assert_eq!(
-            *store.sweeps.lock().expect("lock poisoned"),
-            0,
-            "worker swept before its first interval elapsed"
+            store.sweeps().len(),
+            1,
+            "worker did not sweep once at start and then wait for its interval"
         );
         token.cancel();
+    }
+
+    /// A login attempt record holds the name the caller sent, which can be a
+    /// password. The worker deletes records once the limiter's window has
+    /// passed: it sweeps when it starts (records an earlier release kept for
+    /// 24 hours go at once) and every minute, for records older than the
+    /// window plus a minute.
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_deletes_records_past_the_window_at_start_and_every_minute() {
+        let store = Arc::new(CountingRateLimitStore::default());
+        let token = CancellationToken::new();
+        let handle = tokio::spawn(login_attempt_cleanup_worker(store.clone(), token.clone()));
+
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let window = crate::rate_limit::WINDOW_SECONDS;
+        assert_eq!(
+            store.sweeps(),
+            vec![window + 60],
+            "the worker did not sweep at start for records past the window"
+        );
+
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert_eq!(
+            store.sweeps(),
+            vec![window + 60],
+            "the worker swept again before a minute had passed"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            store.sweeps(),
+            vec![window + 60, window + 60],
+            "the worker did not sweep again one minute later"
+        );
+
+        token.cancel();
+        handle.await.expect("worker panicked");
     }
 
     /// Cancelling the token must stop the worker at its next tick rather than
@@ -408,7 +469,7 @@ mod tests {
 
         token.cancel();
 
-        // The worker is mid-`sleep` on an hour-long interval; it may only return
+        // The worker is mid-`sleep` on a minute-long interval; it may only return
         // promptly because it also selects on the token.
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
