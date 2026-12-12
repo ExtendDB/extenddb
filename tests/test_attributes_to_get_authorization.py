@@ -137,17 +137,20 @@ def test_a_query_main_refused_before_the_iam_decision_is_still_refused_with_the_
         assert (code, message) == ("ValidationException", "Empty attribute name"), label
 
 
-def test_a_query_select_beside_a_name_gets_the_select_answer_before_iam(denied_client, table):
+def test_a_query_select_beside_a_name_gets_the_name_before_iam(denied_client, table):
     # refuse_duplicate_key_condition runs check_request ahead of the IAM
-    # decision for an invalid Select. The name is not the answer there: main
-    # gave the Select text, and the order of the name against Select is not
-    # on record.
+    # decision for an invalid Select. A bad name beside it is the answer, as
+    # the service answers (2026-12-12, us-east-1); a good list leaves the
+    # Select text.
     body = {"TableName": table, "KeyConditions": HASH_EQ, "Select": "bad"}
     code, plain = _answer(lambda: denied_client.query(**body))
     assert code == "ValidationException" and "'select'" in plain, plain
-    for names in (["a", "a"], [""], ["a", "b"]):
-        code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=names))
-        assert (code, message) == ("ValidationException", plain), f"{names}: {message}"
+    code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=["a", "a"]))
+    assert (code, message) == ("ValidationException", DUPLICATE), message
+    code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=[""]))
+    assert (code, message) == ("ValidationException", "Empty attribute name"), message
+    code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=["a", "b"]))
+    assert (code, message) == ("ValidationException", plain), message
     # With a good list and a valid Select nothing refuses ahead of the IAM
     # decision, and a repeated name alone stays AccessDeniedException.
     code, _ = _answer(lambda: denied_client.query(
