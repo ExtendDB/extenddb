@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::LIMIT_BELOW_ONE;
-use super::tests::validate_query_request_body;
+use super::tests::validate_query_request_body_and_names;
 use super::tests::{RCC_BAD, message, one_error};
 
 #[test]
@@ -27,12 +27,18 @@ fn repeated_attributes_to_get_name_is_reported_ahead_of_the_parameter_mix() {
         body
     };
     assert_eq!(
-        message(validate_query_request_body(&with(json!(["a", "a"])))).as_deref(),
+        message(validate_query_request_body_and_names(&with(json!([
+            "a", "a"
+        ]))))
+        .as_deref(),
         Some(duplicate)
     );
     // Distinct names still meet the mix check.
     assert_eq!(
-        message(validate_query_request_body(&with(json!(["a", "b"])))).as_deref(),
+        message(validate_query_request_body_and_names(&with(json!([
+            "a", "b"
+        ]))))
+        .as_deref(),
         Some(
             "Can not use both expression and non-expression parameters in the same request: \
              Non-expression parameters: {AttributesToGet} Expression parameters: {KeyConditionExpression}"
@@ -45,7 +51,7 @@ fn repeated_attributes_to_get_name_is_reported_ahead_of_the_parameter_mix() {
         "AttributesToGet": ["a", "a"],
     });
     assert_eq!(
-        message(validate_query_request_body(&legacy)).as_deref(),
+        message(validate_query_request_body_and_names(&legacy)).as_deref(),
         Some(duplicate)
     );
 }
@@ -55,7 +61,7 @@ fn a_bad_attributes_to_get_name_is_reported_ahead_of_every_parameter_mix() {
     // Recorded for the duplicate in the review of #2056 (Dec 2026): the
     // duplicate text, not the mix, for each row, also when the expression
     // does not parse. The empty and oversized names follow the same walk.
-    let message_of = |body: Value| message(validate_query_request_body(&body)).unwrap();
+    let message_of = |body: Value| message(validate_query_request_body_and_names(&body)).unwrap();
     let rows = [
         json!({"KeyConditionExpression": "pk = :k", "ProjectionExpression": "b",
                "ExpressionAttributeValues": {":k": {"S": "x"}}}),
@@ -113,7 +119,7 @@ fn an_unreadable_value_or_a_null_name_keeps_the_mix_ahead_of_a_repeat() {
                "AttributesToGet": ["a", "a"]}),
     ];
     for (i, body) in rows.iter().enumerate() {
-        let got = message(validate_query_request_body(body)).unwrap_or_default();
+        let got = message(validate_query_request_body_and_names(body)).unwrap_or_default();
         assert!(got.starts_with(mix_start), "row {i}: {got}");
     }
 }
@@ -132,18 +138,18 @@ fn limit_zero_and_a_bad_return_consumed_capacity_come_ahead_of_a_bad_name() {
     let mut limit = kce.clone();
     limit["Limit"] = json!(0);
     assert_eq!(
-        message(validate_query_request_body(&limit)).as_deref(),
+        message(validate_query_request_body_and_names(&limit)).as_deref(),
         Some(LIMIT_BELOW_ONE)
     );
     let mut rcc = kce.clone();
     rcc["ReturnConsumedCapacity"] = json!("bad");
     assert_eq!(
-        message(validate_query_request_body(&rcc)).as_deref(),
+        message(validate_query_request_body_and_names(&rcc)).as_deref(),
         Some(one_error(RCC_BAD).as_str())
     );
     // Without them the same body answers the duplicate.
     assert!(
-        message(validate_query_request_body(&kce))
+        message(validate_query_request_body_and_names(&kce))
             .unwrap_or_default()
             .ends_with("Duplicate value in attribute name: a")
     );
@@ -163,8 +169,8 @@ const DUPLICATE: &str =
 #[test]
 fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the_name() {
     // Each body is refused ahead of the IAM decision with a good list
-    // (main's answer). With the list the answer is the name, in the measured
-    // order: the name ahead of the mix and of the checks after it.
+    // (main's answer). With the list the answer is the name, as DynamoDB
+    // answers the name ahead of the mix.
     let k = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
     let bad_number =
         json!({"b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}});
@@ -229,7 +235,7 @@ fn a_body_whose_only_fault_is_the_name_is_left_to_the_handler() {
     // Nothing before the IAM decision; the handler's call answers the name.
     assert_eq!(before_iam(&legacy), None);
     assert_eq!(
-        message(validate_query_request_body(&legacy)).as_deref(),
+        message(validate_query_request_body_and_names(&legacy)).as_deref(),
         Some(DUPLICATE)
     );
     let mut empty_name = legacy.clone();
@@ -250,8 +256,9 @@ fn a_repeat_in_a_list_of_468_or_more_names_is_reported_ahead_of_the_mix() {
     // DynamoDB answered the duplicate for 468, 2001 and 5001 names (measured
     // in us-east-1, 2026-12-11 and 2026-12-12). The walk does not stop at the
     // length of the placeholder text.
-    for count in [468_usize, 2001, 5000] {
-        let mut names: Vec<String> = (0..count).map(|i| format!("n{i}")).collect();
+    for count in [468_usize, 2001, 5001] {
+        // `count - 1` names and the repeat of the first one: `count` in all.
+        let mut names: Vec<String> = (0..count - 1).map(|i| format!("n{i}")).collect();
         names.push("n0".to_owned());
         let body = json!({
             "TableName": "t",
@@ -260,7 +267,7 @@ fn a_repeat_in_a_list_of_468_or_more_names_is_reported_ahead_of_the_mix() {
             "AttributesToGet": names,
         });
         assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
+            message(validate_query_request_body_and_names(&body)).as_deref(),
             Some(
                 "One or more parameter values were invalid: Duplicate value in attribute name: n0"
             ),

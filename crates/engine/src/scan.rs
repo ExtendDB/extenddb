@@ -42,7 +42,6 @@ pub async fn handle_scan(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
     // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
     // enums with Select's clause ahead of ReturnConsumedCapacity's, the
     // opposite of Query on both counts (Query stops at the first, RCC-first).
@@ -54,34 +53,30 @@ pub async fn handle_scan(
     // list; the name check below then refuses the request. With both enums
     // invalid beside such a list DynamoDB answered the one
     // returnConsumedCapacity error (us-east-1, 2026-12-11 and 2026-12-12).
-    let bad_name = crate::attributes_to_get::check_raw(&body, &ctx.limits).is_err();
-    let select = crate::EnumField {
-        json_name: "Select",
-        valid: &[
-            "SPECIFIC_ATTRIBUTES",
-            "COUNT",
-            "ALL_ATTRIBUTES",
-            "ALL_PROJECTED_ATTRIBUTES",
+    let names = crate::attributes_to_get::check_raw(&body, &ctx.limits);
+    crate::expression_helpers::empty::defer_select(&mut body, names.is_err());
+    crate::validate_enum_fields(
+        &body,
+        &[
+            crate::EnumField {
+                json_name: "Select",
+                valid: &[
+                    "SPECIFIC_ATTRIBUTES",
+                    "COUNT",
+                    "ALL_ATTRIBUTES",
+                    "ALL_PROJECTED_ATTRIBUTES",
+                ],
+                clause: crate::EnumClause::Named("select"),
+            },
+            crate::EnumField {
+                json_name: "ReturnConsumedCapacity",
+                valid: &["INDEXES", "TOTAL", "NONE"],
+                clause: crate::EnumClause::Named("returnConsumedCapacity"),
+            },
         ],
-        clause: crate::EnumClause::Named("select"),
-    };
-    let return_consumed_capacity = crate::EnumField {
-        json_name: "ReturnConsumedCapacity",
-        valid: &["INDEXES", "TOTAL", "NONE"],
-        clause: crate::EnumClause::Named("returnConsumedCapacity"),
-    };
-    if bad_name {
-        crate::validate_enum_fields(&body, &[return_consumed_capacity])?;
-        if crate::validate_enum_fields(&body, &[select]).is_err()
-            && let Some(fields) = body.as_object_mut()
-        {
-            fields.remove("Select");
-        }
-    } else {
-        crate::validate_enum_fields(&body, &[select, return_consumed_capacity])?;
-    }
+    )?;
     // An empty ExpressionAttributeNames map waits for the name check below.
-    crate::attributes_to_get::defer_empty_names_map(&mut body, &ctx.limits);
+    crate::attributes_to_get::defer_empty_names_map(&mut body, names.is_err());
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // Limit and the Segment range checks come first, then the Filter and
@@ -146,9 +141,7 @@ pub async fn handle_scan(
     // of ConditionalOperator with ProjectionExpression, and of
     // ProjectionExpression with FilterExpression (us-east-1, 2026-12-11 and
     // 2026-12-12; the first rows in Dec 2026).
-    if let Some(attrs) = &input.attributes_to_get {
-        crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
-    }
+    names?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[

@@ -6,7 +6,7 @@
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
-use super::tests::validate_query_request_body;
+use super::tests::validate_query_request_body_and_names;
 use super::tests::{
     EMPTY, INVALID_KEY, INVALID_VALUE, LIMIT_ZERO, MIX, NULL, NUMERIC_BOB, RCC_BAD, SELECT_BAD,
     SEVERAL, body_with, message, one_error,
@@ -46,7 +46,7 @@ fn a_value_the_service_cannot_read_as_one_type_is_named_with_its_placeholder() {
     ] {
         let body = body_with(json!({":p": {"S": "x"}, ":z": value}), json!({}));
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(format!("{INVALID_VALUE}{reason} for key :z")),
             "{value}"
         );
@@ -127,7 +127,7 @@ fn a_number_fault_in_a_value_with_several_types_is_named_ahead_of_the_several_ty
     ] {
         let body = body_with(json!({":p": {"S": "x"}, ":z": value}), json!({}));
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(format!("{INVALID_VALUE}{reason} for key :z")),
             "{value}"
         );
@@ -138,7 +138,7 @@ fn a_number_fault_in_a_value_with_several_types_is_named_ahead_of_the_several_ty
         json!({"Limit": 0}),
     );
     assert_eq!(
-        message(validate_query_request_body(&body)),
+        message(validate_query_request_body_and_names(&body)),
         Some(one_error(LIMIT_ZERO))
     );
 }
@@ -176,7 +176,7 @@ fn numbers_beside_a_value_the_service_cannot_read_are_wrapped_and_echoed_as_sent
             json!({}),
         );
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(format!("{INVALID_VALUE}{reason} for key :u")),
             "{value}"
         );
@@ -185,7 +185,7 @@ fn numbers_beside_a_value_the_service_cannot_read_are_wrapped_and_echoed_as_sent
         json!({":p": {"S": "x"}, ":a": {"S": "a", "X": "1"}, ":u": {"N": "\u{ff11}"}}),
         json!({}),
     );
-    assert!(validate_query_request_body(&body).is_ok());
+    assert!(validate_query_request_body_and_names(&body).is_ok());
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn a_value_the_service_cannot_read_is_named_ahead_of_a_number_fault() {
             json!({}),
         );
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(format!("{INVALID_VALUE}{reason} for key :z")),
             "{value}"
         );
@@ -234,7 +234,7 @@ fn a_value_the_service_cannot_read_is_named_ahead_of_a_number_fault() {
             json!({}),
         );
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(format!("{INVALID_VALUE}{reason} for key :a")),
             "{value}"
         );
@@ -245,7 +245,7 @@ fn a_value_the_service_cannot_read_is_named_ahead_of_a_number_fault() {
     ] {
         let body = body_with(values.clone(), json!({}));
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(format!("{INVALID_VALUE}{NUMERIC_BOB} for key :u")),
             "{values}"
         );
@@ -282,7 +282,7 @@ fn beside_a_value_the_service_cannot_read_the_enums_and_limit_are_reported_toget
     ] {
         let body = body_with(values.clone(), extra.clone());
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(expected),
             "{extra}"
         );
@@ -293,7 +293,7 @@ fn beside_a_value_the_service_cannot_read_the_enums_and_limit_are_reported_toget
         json!({"Limit": 0, "ReturnConsumedCapacity": "bad"}),
     );
     assert_eq!(
-        message(validate_query_request_body(&body)),
+        message(validate_query_request_body_and_names(&body)),
         Some(format!(
             "2 validation errors detected: {RCC_BAD}; {LIMIT_ZERO}"
         ))
@@ -310,7 +310,7 @@ fn a_shape_fault_is_still_reported_ahead_of_a_value_the_service_cannot_read() {
             let body = body_with(json!({":p": {"S": "x"}, ":z": value}), extra.clone());
             assert!(
                 matches!(
-                    validate_query_request_body(&body),
+                    validate_query_request_body_and_names(&body),
                     Err(DynamoDbError::SerializationException(_))
                 ),
                 "{body}"
@@ -340,7 +340,7 @@ fn a_json_type_fault_inside_a_value_the_service_cannot_read_is_a_shape_fault() {
         let body = body_with(values, extra);
         assert!(
             matches!(
-                validate_query_request_body(&body),
+                validate_query_request_body_and_names(&body),
                 Err(DynamoDbError::SerializationException(_))
             ),
             "{body}"
@@ -352,7 +352,7 @@ fn a_json_type_fault_inside_a_value_the_service_cannot_read_is_a_shape_fault() {
         json!({"Limit": 0}),
     );
     assert_eq!(
-        message(validate_query_request_body(&body)),
+        message(validate_query_request_body_and_names(&body)),
         Some(one_error(LIMIT_ZERO))
     );
 }
@@ -405,7 +405,7 @@ fn a_type_descriptor_with_a_null_payload_counts_as_absent() {
     ] {
         let body = body_with(json!({":p": {"S": "x"}, ":v": value}), extra);
         assert_eq!(
-            message(validate_query_request_body(&body)),
+            message(validate_query_request_body_and_names(&body)),
             Some(expected),
             "{body}"
         );
@@ -416,5 +416,5 @@ fn a_type_descriptor_with_a_null_payload_counts_as_absent() {
         json!({":p": {"S": "x"}, ":v": {"S": null, "N": "1"}}),
         json!({"FilterExpression": "a = :v"}),
     );
-    assert!(validate_query_request_body(&body).is_ok());
+    assert!(validate_query_request_body_and_names(&body).is_ok());
 }

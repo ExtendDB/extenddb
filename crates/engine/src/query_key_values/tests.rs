@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 
 use super::{KEY_CONDITION_TYPE_MISMATCH, validate_key_condition_types};
 
-/// `validate_query_request_body` with the default limits.
-pub(super) fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
+/// `validate_query_request_body_and_names`, the function `handle_query` runs
+/// after the IAM decision, with the default limits.
+pub(super) fn validate_query_request_body_and_names(body: &Value) -> Result<(), DynamoDbError> {
     super::validate_query_request_body_and_names(
         body,
         &extenddb_core::limits::LimitsConfig::default(),
@@ -489,7 +490,7 @@ fn a_value_that_does_not_deserialize_does_not_stop_the_number_check_of_another()
             json!({}),
         );
         assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
+            message(validate_query_request_body_and_names(&body)).as_deref(),
             Some(NUMERIC_BOB),
             "{other}"
         );
@@ -499,7 +500,7 @@ fn a_value_that_does_not_deserialize_does_not_stop_the_number_check_of_another()
         json!({}),
     );
     assert!(matches!(
-        validate_query_request_body(&body),
+        validate_query_request_body_and_names(&body),
         Err(DynamoDbError::SerializationException(_))
     ));
 }

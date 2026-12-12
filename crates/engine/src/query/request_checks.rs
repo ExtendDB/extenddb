@@ -37,24 +37,11 @@ pub(super) struct CheckedRequest {
 
 /// Read a `Query` body and refuse its faults that come before the table is
 /// read, in the order the service reports them.
-///
-/// `refuse_names` says whether a bad `AttributesToGet` name whose body has no
-/// other fault is refused here: `handle_query` passes `true`, after the IAM
-/// decision. The call ahead of the IAM decision (see
-/// [`refuse_duplicate_key_condition`]) passes `false`: a bad name is then
-/// answered only where a check after it refuses the body, as in
-/// `validate_query_request_body`, and a denied principal gets the answer main
-/// gave for the rest.
 pub(super) fn check_request(
     mut body: Value,
     limits: &LimitsConfig,
-    refuse_names: bool,
 ) -> Result<CheckedRequest, DynamoDbError> {
-    if refuse_names {
-        crate::query_key_values::validate_query_request_body_and_names(&body, limits)?;
-    } else {
-        crate::query_key_values::validate_query_request_body(&body, limits)?;
-    }
+    crate::query_key_values::validate_query_request_body_and_names(&body, limits)?;
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for
@@ -318,7 +305,7 @@ pub fn refuse_duplicate_key_condition(
             .is_ok_and(|tokens| has_duplicate_key_condition(&tokens, names))
         });
     if duplicate || crate::query_key_values::validate_query_select(body).is_err() {
-        check_request(body.clone(), limits, true)?;
+        check_request(body.clone(), limits)?;
     }
     Ok(())
 }
@@ -472,5 +459,19 @@ mod tests {
                 if msg.ends_with("Duplicate value in attribute name: a")),
             "{got:?}"
         );
+    }
+
+    /// A bad `AttributesToGet` name that is the only fault of the body is not
+    /// refused ahead of the IAM decision: the handler refuses it after.
+    #[test]
+    fn a_bad_name_that_is_the_only_fault_is_left_to_the_handler() {
+        let legacy =
+            json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
+        for names in [json!(["a", "a"]), json!([""])] {
+            let body = json!({"TableName": "t", "KeyConditions": legacy, "AttributesToGet": names});
+            let got =
+                refuse_duplicate_key_condition(&body, &HashMap::new(), &LimitsConfig::default());
+            assert!(got.is_ok(), "{names}: {got:?}");
+        }
     }
 }

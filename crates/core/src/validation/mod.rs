@@ -1499,6 +1499,7 @@ pub fn validate_update_item(
 /// | `TransactWriteItems` `Put` item, `BatchWriteItem` `PutRequest` item | `Attribute name is too large, must be less than 65536 bytes` |
 /// | `TransactWriteItems` `Put`, `Update`, `Delete` or `ConditionCheck` `ExpressionAttributeNames` value | `ExpressionAttributeNames contains invalid value: Attribute name is too large, must be less than 65536 bytes for key #n` |
 /// | `TransactWriteItems` `Put` or `Update` map key inside an `ExpressionAttributeValues` value | `ExpressionAttributeValues contains invalid value: Attribute name is too large, must be less than 65536 bytes for key :v` |
+/// | `GetItem` `AttributesToGet` name (issue #1928, 2026-12-10) | `Attribute name is too large, must be less than 65536 bytes` |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttributeNameRequestForm {
     /// A standalone `PutItem`, `UpdateItem` or `DeleteItem` request.
@@ -1513,6 +1514,9 @@ pub enum AttributeNameRequestForm {
     /// detected: ` prefix (measured on DynamoDB 2026-11-24). Its callers pass
     /// no `ExpressionAttributeValues`.
     SearchRequest,
+    /// A name in the `AttributesToGet` list of a `GetItem`, `BatchGetItem`,
+    /// `Query` or `Scan` request, which has no expression maps.
+    AttributesToGet,
 }
 
 /// Validate that no attribute name exceeds the maximum allowed size (REQ-LIM-004).
@@ -1663,7 +1667,8 @@ fn attribute_name_too_large(limits: &LimitsConfig, form: AttributeNameRequestFor
         AttributeNameRequestForm::SingleItem => format!("1 validation error detected: {sentence}"),
         AttributeNameRequestForm::TransactionMember
         | AttributeNameRequestForm::BatchRequest
-        | AttributeNameRequestForm::SearchRequest => sentence,
+        | AttributeNameRequestForm::SearchRequest
+        | AttributeNameRequestForm::AttributesToGet => sentence,
     }
 }
 
@@ -1681,13 +1686,21 @@ fn expression_attribute_name_too_large(
         AttributeNameRequestForm::SingleItem | AttributeNameRequestForm::SearchRequest => {
             format!("{refusal} for key {placeholder}")
         }
-        AttributeNameRequestForm::TransactionMember | AttributeNameRequestForm::BatchRequest => {
+        AttributeNameRequestForm::TransactionMember
+        | AttributeNameRequestForm::BatchRequest
+        | AttributeNameRequestForm::AttributesToGet => {
             format!("{map} contains invalid value: {refusal} for key {placeholder}")
         }
     }
 }
 
-fn check_attribute_name_size(
+/// Refuse one attribute name over `max_attribute_name_bytes`, worded for
+/// the request form.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` when `name` is over the limit.
+pub fn check_attribute_name_size(
     name: &str,
     limits: &LimitsConfig,
     form: AttributeNameRequestForm,
@@ -3972,6 +3985,16 @@ mod tests {
     const SINGLE: AttributeNameRequestForm = AttributeNameRequestForm::SingleItem;
     const TRANSACTION: AttributeNameRequestForm = AttributeNameRequestForm::TransactionMember;
     const BATCH: AttributeNameRequestForm = AttributeNameRequestForm::BatchRequest;
+
+    #[test]
+    fn an_attributes_to_get_name_over_the_limit_uses_the_bare_sentence() {
+        let form = AttributeNameRequestForm::AttributesToGet;
+        let limits = short_name_limits();
+        assert!(check_attribute_name_size(&"a".repeat(10), &limits, form).is_ok());
+        let err = check_attribute_name_size(&"a".repeat(11), &limits, form).unwrap_err();
+        assert!(matches!(err, DynamoDbError::ValidationException(_)));
+        assert_eq!(err.to_string(), SHORT_TOO_LARGE_BARE);
+    }
 
     #[test]
     fn item_name_over_limit_in_transaction_and_batch_uses_the_bare_sentence() {

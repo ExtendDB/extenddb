@@ -58,7 +58,7 @@ pub async fn handle_query(
         key_condition_expression,
         extra_proj_names,
         compiled_projection,
-    } = request_checks::check_request(body, &ctx.limits, true)?;
+    } = request_checks::check_request(body, &ctx.limits)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx

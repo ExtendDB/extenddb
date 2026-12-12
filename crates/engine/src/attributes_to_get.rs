@@ -5,8 +5,9 @@
 //! and `Scan`.
 //!
 //! The service walks the list once, in list order, and refuses the first bad
-//! element: an empty name, a name of more than `max_attribute_name_bytes` of
-//! `[limits]` (65535 by default), or a name that came earlier in the list
+//! element: an empty name, a name of more than 65535 bytes (ExtendDB reads
+//! the limit from `max_attribute_name_bytes` of `[limits]`), or a name that
+//! came earlier in the list
 //! (measured in Dec 2026: `["", ""]`, `["", "a", "a"]` and `["a", "", "a"]`
 //! answer the empty text, `[<65536 bytes>, "a", "a"]` the size text, and
 //! `["a", "a", ""]` the duplicate text, on all four operations). The same
@@ -29,6 +30,7 @@ use serde_json::{Map, Value};
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
+use extenddb_core::validation::{AttributeNameRequestForm, check_attribute_name_size};
 
 /// Refuse the first bad name in an `AttributesToGet` list.
 ///
@@ -50,12 +52,7 @@ pub(crate) fn check_names<'a>(
                 "Empty attribute name".to_owned(),
             ));
         }
-        if name.len() > limits.max_attribute_name_bytes {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Attribute name is too large, must be less than {} bytes",
-                limits.max_attribute_name_bytes.saturating_add(1)
-            )));
-        }
+        check_attribute_name_size(name, limits, AttributeNameRequestForm::AttributesToGet)?;
         if !seen.insert(name) {
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: Duplicate value in attribute name: {name}"
@@ -83,8 +80,9 @@ pub(crate) fn check_raw(body: &Value, limits: &LimitsConfig) -> Result<(), Dynam
     check_names(names, limits)
 }
 
-/// Drop an empty `ExpressionAttributeNames` map from `request` when its
-/// `AttributesToGet` holds a bad name.
+/// Drop an empty `ExpressionAttributeNames` map from `request` when
+/// `bad_list` says its `AttributesToGet` holds a bad name (the caller's
+/// [`check_raw`] failed).
 ///
 /// The deserializer refuses an empty map (`ExpressionAttributeNames must not
 /// be empty`) before a handler runs, but the service answers the bad name
@@ -92,13 +90,13 @@ pub(crate) fn check_raw(body: &Value, limits: &LimitsConfig) -> Result<(), Dynam
 /// check runs on the same list and refuses the request, so dropping the map
 /// never lets it through. Beside a good list the map stays and keeps its
 /// refusal.
-pub(crate) fn defer_empty_names_map(request: &mut Value, limits: &LimitsConfig) {
+pub(crate) fn defer_empty_names_map(request: &mut Value, bad_list: bool) {
     let empty_map = request
         .get("ExpressionAttributeNames")
         .and_then(Value::as_object)
         .is_some_and(Map::is_empty);
     if empty_map
-        && check_raw(request, limits).is_err()
+        && bad_list
         && let Some(fields) = request.as_object_mut()
     {
         fields.remove("ExpressionAttributeNames");
@@ -192,7 +190,8 @@ mod tests {
     fn an_empty_names_map_is_dropped_only_beside_a_bad_list() {
         let limits = LimitsConfig::default();
         let defer = |mut body: Value| {
-            defer_empty_names_map(&mut body, &limits);
+            let bad_list = check_raw(&body, &limits).is_err();
+            defer_empty_names_map(&mut body, bad_list);
             body
         };
         let dropped = defer(json!({"ExpressionAttributeNames": {}, "AttributesToGet": ["a", "a"]}));

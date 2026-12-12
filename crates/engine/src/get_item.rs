@@ -35,7 +35,9 @@ pub async fn handle_get_item(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     // An empty ExpressionAttributeNames map waits for the name check below.
-    crate::attributes_to_get::defer_empty_names_map(&mut body, &ctx.limits);
+    // The list is walked once, here.
+    let names = crate::attributes_to_get::check_raw(&body, &ctx.limits);
+    crate::attributes_to_get::defer_empty_names_map(&mut body, names.is_err());
     let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // A number the service cannot read in the key is reported ahead of the
@@ -45,12 +47,11 @@ pub async fn handle_get_item(
 
     // An empty, oversized or repeated AttributesToGet name is refused after
     // the key number check and ahead of the ExpressionAttributeNames usage
-    // check, the ProjectionExpression mix and the table lookup (measured in
-    // Dec 2026; the table lookup row is in issue #1852). See
-    // `attributes_to_get`.
-    if let Some(attrs) = &input.attributes_to_get {
-        crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
-    }
+    // check and the ProjectionExpression mix (measured in Dec 2026). A
+    // repeated name is also refused ahead of the table lookup (issue #1852).
+    // No answer of DynamoDB is on record for an empty or oversized name
+    // beside a missing table. See `attributes_to_get`.
+    names?;
 
     // Validate the projection (and EAN usage) before the existence
     // check, so a missing table returns ValidationException, not

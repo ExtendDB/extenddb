@@ -40,7 +40,8 @@ pub async fn handle_batch_get_item(
     // AttributesToGet name waits for the name check below.
     if let Some(tables) = body.get_mut("RequestItems").and_then(Value::as_object_mut) {
         for table in tables.values_mut() {
-            crate::attributes_to_get::defer_empty_names_map(table, &ctx.limits);
+            let bad_list = crate::attributes_to_get::check_raw(table, &ctx.limits).is_err();
+            crate::attributes_to_get::defer_empty_names_map(table, bad_list);
         }
     }
     let input: BatchGetItemInput =
@@ -75,7 +76,7 @@ pub async fn handle_batch_get_item(
         ));
     }
 
-    refuse_repeated_attribute_names(&input.request_items, &ctx.limits)?;
+    refuse_bad_attributes_to_get_names(&input.request_items, &ctx.limits)?;
 
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
@@ -275,7 +276,7 @@ fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
 /// 2026-12-11 and 2026-12-12, twice out of twice each). With the key listed
 /// twice in another table, DynamoDB answers the duplicate keys or the name,
 /// one or the other from call to call; this pass answers the name.
-fn refuse_repeated_attribute_names(
+fn refuse_bad_attributes_to_get_names(
     request_items: &HashMap<String, KeysAndAttributes>,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
@@ -306,7 +307,7 @@ mod tests {
     }
 
     fn check(request_items: &HashMap<String, KeysAndAttributes>) -> Result<(), DynamoDbError> {
-        refuse_repeated_attribute_names(request_items, &LimitsConfig::default())
+        refuse_bad_attributes_to_get_names(request_items, &LimitsConfig::default())
     }
 
     fn answer(request_items: &HashMap<String, KeysAndAttributes>) -> String {
@@ -330,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_name_in_one_table_reports_the_first_table_in_name_order() {
+    fn faults_in_two_tables_report_the_first_table_in_name_order() {
         for _ in 0..200 {
             let items = tables(&[
                 ("tb", json!({"Keys": [], "AttributesToGet": ["b", "b"]})),

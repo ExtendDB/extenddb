@@ -4,9 +4,16 @@
 //! The `AttributesToGet` name checks of `GetItem`, `BatchGetItem`, `Query`
 //! and `Scan` (issues #1852 and #1928): an empty, oversized or repeated name
 //! is refused, ahead of the checks DynamoDB answers after it and behind the
-//! ones it answers before it. The orders were measured against DynamoDB in
+//! ones it answers before it. Each order was measured against DynamoDB in
 //! us-east-1 on 2026-12-11 and 2026-12-12 (raw signed requests, each sent at
-//! least twice).
+//! least twice) for the operations the upgrade note names: the
+//! `ReturnConsumedCapacity`, `Limit` and `TotalSegments` checks of Scan, the
+//! table name pattern of GetItem and Scan, the key number check of GetItem,
+//! the `ProjectionExpression` mix of BatchGetItem, and the two Query values
+//! the note names. The BatchGetItem table and key counts (the row for 101 keys
+//! in one table, #1924 for the total across tables), the Query `Limit` and
+//! `ReturnConsumedCapacity` rows and the table name pattern of Query and
+//! BatchGetItem keep ExtendDB's order, with no answer of DynamoDB on record.
 
 use std::collections::HashMap;
 
