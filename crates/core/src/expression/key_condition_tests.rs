@@ -1,8 +1,11 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use super::resolve_tests::key;
 use super::*;
 use crate::expression::tokenize;
+use crate::types::{AttributeValue, KeyType};
+use std::collections::HashMap;
 
 #[test]
 fn key_condition_redundant_parens_rejected_with_canonical_message() {
@@ -351,11 +354,7 @@ fn or_and_not_answer_the_invalid_operator_refusal() {
         "NOT pk = :p",
         "pk = :p AND NOT sk = :s",
     ] {
-        assert_eq!(
-            kce_msg(src),
-            "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression",
-            "{src}"
-        );
+        assert_eq!(kce_msg(src), INVALID_OPERATOR, "{src}");
     }
 }
 
@@ -369,4 +368,371 @@ fn other_key_condition_texts_are_unchanged() {
         kce_msg("pk = :v AND sk = sk2"),
         "Invalid KeyConditionExpression: key condition values must be expression attribute value placeholders"
     );
+}
+
+const TYPE_ERR: &str = "One or more parameter values were invalid: Condition parameter \
+                        type does not match schema type";
+
+/// No `ExpressionAttributeValues`.
+fn no_values() -> HashMap<String, AttributeValue> {
+    HashMap::new()
+}
+
+/// `ExpressionAttributeValues` that define every placeholder of `expr`,
+/// keyed without the leading `:`.
+fn values_of(expr: &str) -> HashMap<String, AttributeValue> {
+    tokenize(expr)
+        .unwrap()
+        .into_iter()
+        .filter_map(|token| match token {
+            Token::Placeholder(name) => Some((name, AttributeValue::S("v".to_owned()))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `ExpressionAttributeNames` from `(reference, attribute)` pairs, keyed
+/// without the leading `#`.
+fn names_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(reference, attr)| ((*reference).to_owned(), (*attr).to_owned()))
+        .collect()
+}
+
+/// Parse `expr` as the engine parses a request's key condition.
+fn parse_with(
+    expr: &str,
+    names: &HashMap<String, String>,
+    values: &HashMap<String, AttributeValue>,
+) -> Result<KeyCondition, DynamoDbError> {
+    let tokens = tokenize(expr).unwrap();
+    parse_key_condition_with_maps(
+        &tokens,
+        expr,
+        &ExpressionMaps::new(names.clone(), values.clone()),
+    )?
+}
+
+/// [`parse_with`] with every placeholder of `expr` defined.
+fn parse_request(
+    expr: &str,
+    names: &HashMap<String, String>,
+) -> Result<KeyCondition, DynamoDbError> {
+    parse_with(expr, names, &values_of(expr))
+}
+
+fn undefined_value(value: &str) -> String {
+    format!(
+        "Invalid KeyConditionExpression: An expression attribute value used in \
+         expression is not defined; attribute value: :{value}"
+    )
+}
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, DynamoDbError>, want: &str, expr: &str) {
+    match result {
+        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, want, "expr {expr}"),
+        other => panic!("expr {expr}: got {other:?}"),
+    }
+}
+
+/// A second condition on one key attribute, on the partition key or the
+/// sort key, written with plain names or through `#name` references and
+/// whatever the operators, answers the one-condition-per-key message; a
+/// nested path and redundant parentheses keep their own (measured
+/// 2026-10-24, us-east-1). The multi-attribute shapes are not measured.
+#[test]
+fn duplicate_condition_on_one_key_attribute_rejected() {
+    const REDUNDANT_PARENS: &str =
+        "Invalid KeyConditionExpression: The expression has redundant parentheses;";
+    let dup = ONE_CONDITION_PER_KEY_ERR;
+    // The expression, its `#name` definitions and the answer.
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    let cases: &[Case<'_>] = &[
+        ("pk = :a AND pk = :b", &[], dup),
+        ("pk = :a AND pk = :a", &[], dup),
+        ("pk = :a AND pk = :b AND sk = :c", &[], dup),
+        ("pk = :a AND pk > :b", &[], dup),
+        ("pk > :b AND pk = :a", &[], dup),
+        (":a = pk AND pk = :b", &[], dup),
+        ("(pk = :a) AND (pk = :b)", &[], dup),
+        ("pk = :a AND sk = :b AND sk = :c", &[], dup),
+        ("pk = :a AND sk = :b AND sk = :b", &[], dup),
+        ("pk = :a AND sk BETWEEN :b AND :c AND sk = :b", &[], dup),
+        (
+            "pk = :a AND sk BETWEEN :b AND :c AND begins_with(sk, :b)",
+            &[],
+            dup,
+        ),
+        ("pk = :a AND begins_with(sk, :b) AND sk = :c", &[], dup),
+        ("pk = :a AND sk > :b AND sk < :c", &[], dup),
+        (
+            "pk = :a AND begins_with(sk, :b) AND begins_with(sk, :c)",
+            &[],
+            dup,
+        ),
+        ("pk = :a AND pk = :b AND sk = :b AND sk = :c", &[], dup),
+        ("sk = :b AND sk = :c", &[], dup),
+        // `#p` and `pk` name one attribute once `#p` is resolved, on a
+        // single-attribute key schema and a multi-attribute one alike.
+        ("#p = :a AND pk = :b", &[("p", "pk")], dup),
+        ("#hh = :x AND h = :y AND a = :z", &[("hh", "h")], dup),
+        ("#p = :a AND #q = :b", &[("p", "pk"), ("q", "pk")], dup),
+        ("pk = :a AND #s = :b AND sk = :c", &[("s", "sk")], dup),
+        // The shapes of a multi-attribute key schema: `h` with the RANGE
+        // attributes `a, b, c, d`, and `h1, h2` with `r`. The check reads
+        // attribute names, so it needs no key schema.
+        ("h = :x AND h = :y", &[], dup),
+        ("h = :x AND h = :y AND a = :z", &[], dup),
+        ("h = :x AND a = :y AND a = :z", &[], dup),
+        ("h = :h AND a = :a AND a > :x", &[], dup),
+        ("h = :h AND a > :x AND a = :a", &[], dup),
+        ("h = :h AND a = :a AND b = :n AND b > :lo", &[], dup),
+        ("h = :h AND h > :x", &[], dup),
+        ("h = :h AND h = :y AND c = :c", &[], dup),
+        ("a = :a AND a = :y", &[], dup),
+        ("h1 = :x AND h1 = :y AND h2 = :z", &[], dup),
+        ("h1 = :x AND h1 = :y", &[], dup),
+        ("h1 = :x AND h2 = :n AND r = :r AND r > :y", &[], dup),
+        ("h1 = :x AND r = :r AND r = :y", &[], dup),
+        ("pk = :a AND pk.foo = :b", &[], NESTED_KEY_ERR),
+        ("((pk = :a)) AND (pk = :b)", &[], REDUNDANT_PARENS),
+    ];
+    for (expr, names, want) in cases {
+        assert_refused(parse_request(expr, &names_of(names)), want, expr);
+    }
+}
+
+/// The first undefined reference in the order the expression is written is
+/// reported, a `#name` or a `:value`, with or without a duplicate.
+/// Measured 2026-10-24 for `#u = :a AND #u = :b`, 2026-10-31 for the
+/// duplicates with `#u` the only undefined reference, and 2026-11-11 for
+/// the rest (us-east-1, two sends each). The multi-attribute form is not
+/// measured.
+#[test]
+fn first_undefined_reference_in_text_order_is_reported() {
+    let none = HashMap::new();
+    for (expr, values, want) in [
+        // Every placeholder defined, `#u` the only undefined reference.
+        (
+            "#u = :a AND #u = :b",
+            values_of("#u = :a AND #u = :b"),
+            "#u",
+        ),
+        (
+            "#u = :a AND #u > :b",
+            values_of("#u = :a AND #u > :b"),
+            "#u",
+        ),
+        (
+            "#u = :a AND sk = :b AND sk = :c",
+            values_of("#u = :a AND sk = :b AND sk = :c"),
+            "#u",
+        ),
+        (
+            "pk = :a AND pk = :b AND #u = :c",
+            values_of("pk = :a AND pk = :b AND #u = :c"),
+            "#u",
+        ),
+        (
+            "h = :a AND h = :b AND #u = :c",
+            values_of("h = :a AND h = :b AND #u = :c"),
+            "#u",
+        ),
+        // No maps, or only some values: the first in text order.
+        ("#u = :a AND #u = :b", no_values(), "#u"),
+        ("pk = :q AND #u = :c", no_values(), ":q"),
+        ("sk = :b AND pk = :a", no_values(), ":b"),
+        ("pk = :b AND pk = :a", no_values(), ":b"),
+        ("pk = :a AND pk = :b AND #u = :c", no_values(), ":a"),
+        ("pk = :q AND pk = :b AND #u = :c", values_of(":b :c"), ":q"),
+        ("pk = :a AND pk = :missing", values_of(":a"), ":missing"),
+        ("#k = :v", no_values(), "#k"),
+        ("pk = :v", no_values(), ":v"),
+    ] {
+        let want = match want.strip_prefix('#') {
+            Some(name) => format!(
+                "Invalid KeyConditionExpression: An expression attribute name used in the \
+                 document path is not defined; attribute name: #{name}"
+            ),
+            None => undefined_value(&want[1..]),
+        };
+        assert_refused(parse_with(expr, &none, &values), &want, expr);
+    }
+}
+/// The duplicate is reported by the parse, so it comes ahead of the key
+/// value type check that `resolve_key_schema_with` runs and of the engine's
+/// unused-value check, whichever way it is spelled (measured 2026-10-31:
+/// `pk = :a AND pk = :n`, `#p = :a AND pk = :n` and
+/// `pk = :a AND #s = :b AND sk = :n` with `:n` a number on an S key, and
+/// `pk = :a AND pk = :b` with an unused `:z`, answer the
+/// one-condition-per-key message; `pk = :n` alone answers the type).
+#[test]
+fn duplicate_reported_ahead_of_type_and_unused_value_checks() {
+    let schema = [key("pk", KeyType::Hash), key("sk", KeyType::Range)];
+    let names = names_of(&[("p", "pk"), ("s", "sk")]);
+    let values: HashMap<String, AttributeValue> = [
+        ("a", AttributeValue::S("alice".to_owned())),
+        ("b", AttributeValue::S("bob".to_owned())),
+        ("n", AttributeValue::N("1".to_owned())),
+        ("z", AttributeValue::S("zed".to_owned())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    for expr in [
+        "pk = :a AND pk = :n",
+        "#p = :a AND pk = :n",
+        "pk = :a AND #s = :b AND sk = :n",
+        "pk = :a AND pk = :b",
+    ] {
+        assert_refused(
+            parse_with(expr, &names, &values),
+            ONE_CONDITION_PER_KEY_ERR,
+            expr,
+        );
+    }
+    let mut kc = parse_with("pk = :n", &names, &values).unwrap();
+    assert_refused(
+        kc.resolve_key_schema_with(&schema, &names, |_, value| match value {
+            Expr::Placeholder(name) if name == "n" => Err(validation_err(TYPE_ERR)),
+            _ => Ok(()),
+        }),
+        TYPE_ERR,
+        "pk = :n",
+    );
+}
+
+/// The service's text for a `contains` call in a key condition (measured
+/// 2026-10-27 and 2026-11-11), and for an OR or a NOT (measured 2026-11-19).
+const INVALID_OPERATOR: &str =
+    "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression";
+
+/// `<>` and `contains` are refused after the duplicate check, and a
+/// `begins_with` operand that is not a string or a binary value before it
+/// (measured 2026-11-11, us-east-1, two sends each). Without a duplicate,
+/// `<>` keeps the message it had, and `contains` gets the service's text.
+#[test]
+fn operators_and_operands_around_the_duplicate_check() {
+    const BEGINS_WITH_N: &str = "Invalid KeyConditionExpression: Incorrect operand type \
+                                 for operator or function; operator or function: \
+                                 begins_with, operand type: N";
+    let mut values = values_of(":a :b :c");
+    values.insert("n".to_owned(), AttributeValue::N("1".to_owned()));
+    let none = HashMap::new();
+    for (expr, want) in [
+        ("pk = :a AND pk <> :b", ONE_CONDITION_PER_KEY_ERR),
+        ("pk = :a AND contains(pk, :b)", ONE_CONDITION_PER_KEY_ERR),
+        ("pk = :a AND begins_with(sk, :n) AND sk = :b", BEGINS_WITH_N),
+        ("pk = :a AND sk <> :b", NE_UNSUPPORTED),
+        ("pk = :a AND :b <> sk", NE_UNSUPPORTED),
+        ("pk = :a AND contains(sk, :b)", INVALID_OPERATOR),
+    ] {
+        assert_refused(parse_with(expr, &none, &values), want, expr);
+    }
+    // The map-less parse authorization reads refuses them too.
+    for expr in ["pk = :a AND pk <> :b", "pk = :a AND contains(pk, :b)"] {
+        let tokens = tokenize(expr).unwrap();
+        assert!(parse_key_condition(&tokens).is_err(), "expr {expr}");
+        assert!(
+            key_condition_clause_operands(&tokens).is_err(),
+            "expr {expr}"
+        );
+    }
+}
+
+/// Only `name <> :value`, `:value <> name` and `contains(name, :value)`,
+/// with one top-level attribute, wait for the duplicate check. Any other
+/// `<>` or `contains` clause is refused where the parser meets it, ahead
+/// of a duplicate: `<>` with the message it gave before, and `contains`
+/// with the text of the function refusal. The service's text for
+/// `pk = :a AND contains(sk)` names the operand count (measured
+/// 2026-11-11) and is not changed here.
+#[test]
+fn other_ne_and_contains_clauses_keep_their_refusal() {
+    let values = values_of(":a :b :c");
+    let none = HashMap::new();
+    for (expr, want) in [
+        ("pk = :a AND contains(sk)", INVALID_OPERATOR),
+        ("pk = :a AND contains(pk)", INVALID_OPERATOR),
+        ("pk = :a AND contains(sk, :b, :c)", INVALID_OPERATOR),
+        ("pk = :a AND contains(:b, sk)", INVALID_OPERATOR),
+        ("pk = :a AND contains(sk, sk)", INVALID_OPERATOR),
+        ("pk = :a AND contains(pk.x, :b)", INVALID_OPERATOR),
+        (
+            "pk = :a AND CONTAINS(pk, :b)",
+            "Invalid KeyConditionExpression: Invalid function name; function: CONTAINS",
+        ),
+        ("pk = :a AND pk <> pk", NE_UNSUPPORTED),
+        ("pk = :a AND pk.x <> :b", NE_UNSUPPORTED),
+        ("pk = :a AND :b <> pk.x", NE_UNSUPPORTED),
+        ("pk = :a AND :b <> :c", NE_UNSUPPORTED),
+    ] {
+        assert_refused(parse_with(expr, &none, &values), want, expr);
+    }
+    // A `<>` with nothing after it.
+    let tokens = tokenize("pk = :a AND pk <>").unwrap();
+    assert_refused(
+        parse_key_condition_with_maps(
+            &tokens,
+            "pk = :a AND pk <>",
+            &ExpressionMaps::new(none, values),
+        ),
+        NE_UNSUPPORTED,
+        "pk = :a AND pk <>",
+    );
+}
+
+/// A key condition whose only fault is its shape passes the checks, and
+/// its refusal comes inside `Ok`, for the engine to answer after the
+/// table checks.
+#[test]
+fn the_shape_is_refused_after_the_checks() {
+    let expr = "pk = :a AND sk > :b AND zz < :c";
+    let tokens = tokenize(expr).unwrap();
+    let maps = ExpressionMaps::new(HashMap::new(), values_of(expr));
+    let shape = parse_key_condition_with_maps(&tokens, expr, &maps)
+        .unwrap_or_else(|err| panic!("expr {expr} should pass the checks: {err:?}"));
+    assert_refused(
+        shape,
+        "Invalid KeyConditionExpression: at most one non-equality condition is allowed",
+        expr,
+    );
+}
+
+#[test]
+fn distinct_key_attributes_accepted_after_duplicate_check() {
+    // One condition per key attribute passes the check and resolves under
+    // the key schema the engine reads it with: the check is per attribute
+    // name, not per clause count.
+    let names = names_of(&[("p", "pk"), ("s", "sk")]);
+    let pk_sk = [key("pk", KeyType::Hash), key("sk", KeyType::Range)];
+    let two_hash = [
+        key("pk1", KeyType::Hash),
+        key("pk2", KeyType::Hash),
+        key("sk", KeyType::Range),
+    ];
+    let two_by_two = [
+        key("pk1", KeyType::Hash),
+        key("pk2", KeyType::Hash),
+        key("sk1", KeyType::Range),
+        key("sk2", KeyType::Range),
+    ];
+    for (schema, expr) in [
+        (&pk_sk[..], "pk = :a"),
+        (&pk_sk[..], "pk = :a AND sk = :b"),
+        (&pk_sk[..], "sk = :b AND pk = :a"),
+        (&pk_sk[..], "pk = :a AND sk BETWEEN :b AND :c"),
+        (&pk_sk[..], "pk = :a AND begins_with(sk, :b)"),
+        (&pk_sk[..], "#p = :a AND #s = :b"),
+        (&two_hash[..], "pk1 = :a AND pk2 = :b AND sk = :c"),
+        (
+            &two_by_two[..],
+            "pk1 = :a AND pk2 = :b AND sk1 = :c AND sk2 = :d",
+        ),
+    ] {
+        let mut kc = parse_request(expr, &names)
+            .unwrap_or_else(|err| panic!("expr {expr} should parse: {err:?}"));
+        kc.resolve_key_schema(schema, &names)
+            .unwrap_or_else(|err| panic!("expr {expr} should resolve: {err:?}"));
+    }
 }

@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use serde::de::{self, Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::types::AttributeValue;
+use crate::error::INVALID_START_KEY;
+use crate::types::{AttributeValue, EMPTY_ATTRIBUTE_VALUE, Item, MULTI_ATTRIBUTE_VALUE};
 
 /// Maximum placeholder key length in bytes, including the `#` / `:` prefix.
 const MAX_PLACEHOLDER_KEY_BYTES: usize = 255;
@@ -144,6 +145,68 @@ where
     )
 }
 
+/// The `AttributeValue` type descriptors ExtendDB recognizes.
+const KNOWN_DESCRIPTORS: &[&str] = &["S", "N", "B", "SS", "NS", "BS", "M", "L", "BOOL", "NULL"];
+
+/// Read one `ExclusiveStartKey` value, and each value nested in its `L` or
+/// `M`, as DynamoDB does when each payload is valid (measured 2026-12-01,
+/// us-east-1). Members that are not descriptors, and descriptors whose
+/// payload is null, are ignored. A value with no other descriptor is "empty"
+/// and one with several is "more than one datatypes set". These two refusals
+/// carry the starting-key sentence. When the one descriptor is an empty `NS`,
+/// an `SS` with duplicates or a `NULL` of false, its own text is kept with no
+/// prefix. Elements of an `L` are read in order, and the first element that
+/// this reader refuses decides the answer. The service reads each payload
+/// before it counts the descriptors, so a payload fault such as a bad number
+/// decides first there; this reader counts first (#720).
+fn start_key_value(value: Value) -> Result<AttributeValue, String> {
+    let Value::Object(object) = value else {
+        return serde_json::from_value(value).map_err(|e| e.to_string());
+    };
+    let mut known = object
+        .into_iter()
+        .filter(|(k, v)| !v.is_null() && KNOWN_DESCRIPTORS.contains(&k.as_str()));
+    let (key, value) = match (known.next(), known.next()) {
+        (None, _) => return Err(format!("{INVALID_START_KEY}: {EMPTY_ATTRIBUTE_VALUE}")),
+        (Some(_), Some(_)) => return Err(format!("{INVALID_START_KEY}: {MULTI_ATTRIBUTE_VALUE}")),
+        (Some(only), None) => only,
+    };
+    match (key.as_str(), value) {
+        ("L", Value::Array(elements)) => elements
+            .into_iter()
+            .map(start_key_value)
+            .collect::<Result<_, _>>()
+            .map(AttributeValue::L),
+        ("M", Value::Object(members)) => members
+            .into_iter()
+            .map(|(k, v)| start_key_value(v).map(|av| (k, av)))
+            .collect::<Result<_, _>>()
+            .map(AttributeValue::M),
+        (key, value) => crate::types::from_descriptor(key, value),
+    }
+}
+
+/// Deserialize `ExclusiveStartKey` (Query and Scan); see [`start_key_value`].
+/// A valid value deserializes as before.
+///
+/// # Errors
+///
+/// Returns the deserializer error type when a key value is malformed.
+pub fn deserialize_exclusive_start_key<'de, D>(deserializer: D) -> Result<Option<Item>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(raw) = Option::<serde_json::Map<String, Value>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut out = Item::new();
+    for (name, value) in raw {
+        let av = start_key_value(value).map_err(de::Error::custom)?;
+        out.insert(name, av);
+    }
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +234,112 @@ mod tests {
         serde_json::from_str::<TestValues>(json)
             .unwrap_err()
             .to_string()
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct TestStartKey {
+        #[serde(default, deserialize_with = "deserialize_exclusive_start_key")]
+        key: Option<Item>,
+    }
+
+    fn start_key_err(json: &str) -> String {
+        // Match the production path (serde_json::from_value), which does not
+        // append a position suffix to a custom error, unlike from_str.
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        serde_json::from_value::<TestStartKey>(value)
+            .unwrap_err()
+            .to_string()
+    }
+
+    const NS_EMPTY: &str =
+        "One or more parameter values were invalid: An number set  may not be empty";
+
+    /// Each `pk` value and DynamoDB's answer to a Scan with it as the whole
+    /// `ExclusiveStartKey` (us-east-1, 2026-12-01, each sent twice).
+    #[test]
+    fn start_key_value_shapes_answer_as_the_service() {
+        let empty = format!("{INVALID_START_KEY}: {EMPTY_ATTRIBUTE_VALUE}");
+        let multi = format!("{INVALID_START_KEY}: {MULTI_ATTRIBUTE_VALUE}");
+        let (empty, multi) = (empty.as_str(), multi.as_str());
+        let cases = [
+            (r#"{}"#, empty),
+            (r#"{"X":"1"}"#, empty),
+            (r#"{"X":"1","Y":"2"}"#, empty),
+            (r#"{"X":1}"#, empty),
+            (r#"{"s":"a"}"#, empty),
+            (r#"{"S":null}"#, empty),
+            (r#"{"S":null,"N":null}"#, empty),
+            (r#"{"L":null}"#, empty),
+            (r#"{"L":[{"S":null}]}"#, empty),
+            (r#"{"S":"a","N":"1"}"#, multi),
+            (r#"{"NULL":true,"BOOL":true}"#, multi),
+            (r#"{"L":[{}]}"#, empty),
+            (r#"{"L":[{"X":"1"}]}"#, empty),
+            (r#"{"L":[{"X":"1","Y":"2"}]}"#, empty),
+            (r#"{"L":[{"L":[{}]}]}"#, empty),
+            (r#"{"M":{"a":{}}}"#, empty),
+            (r#"{"M":{"a":{"X":"1"}}}"#, empty),
+            (r#"{"L":[{"S":"a","N":"1"}]}"#, multi),
+            (r#"{"NS":[]}"#, NS_EMPTY),
+            (
+                r#"{"NULL":false}"#,
+                "One or more parameter values were invalid: Null attribute value types must have the value of true",
+            ),
+            (r#"{"NS":[],"X":"1"}"#, NS_EMPTY),
+            (r#"{"L":[{"NS":[]}]}"#, NS_EMPTY),
+            (r#"{"L":[{"NS":[]},{}]}"#, NS_EMPTY),
+            (r#"{"L":[{},{"NS":[]}]}"#, empty),
+            (r#"{"L":[{"X":"1"},{"NS":[]}]}"#, empty),
+        ];
+        for (value, expected) in cases {
+            let json = format!(r#"{{"key":{{"pk":{value}}}}}"#);
+            assert_eq!(start_key_err(&json), expected, "pk = {value}");
+        }
+    }
+
+    /// A member that is not a type descriptor is ignored beside one that is.
+    #[test]
+    fn start_key_ignores_a_member_that_is_not_a_descriptor() {
+        for (value, expected) in [
+            (r#"{"S":"a","X":"1"}"#, AttributeValue::S("a".to_owned())),
+            (
+                r#"{"X":{"deep":1},"S":"a"}"#,
+                AttributeValue::S("a".to_owned()),
+            ),
+            (r#"{"NS":null,"S":"a"}"#, AttributeValue::S("a".to_owned())),
+            (
+                r#"{"L":[{"S":"a","X":"1"}]}"#,
+                AttributeValue::L(vec![AttributeValue::S("a".to_owned())]),
+            ),
+        ] {
+            let json = format!(r#"{{"key":{{"pk":{value}}}}}"#);
+            let parsed: TestStartKey = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.key.unwrap()["pk"], expected, "pk = {value}");
+        }
+    }
+
+    #[test]
+    fn start_key_set_member_text_is_not_mistaken_for_a_descriptor() {
+        // A recognized descriptor (SS) whose data contains "descriptor" must
+        // keep its own error, not the prefixed empty one.
+        let msg = start_key_err(
+            r#"{"key":{"pk":{"SS":["unknown AttributeValue type descriptor","unknown AttributeValue type descriptor"]}}}"#,
+        );
+        assert!(msg.contains("contains duplicates"), "{msg}");
+        assert!(!msg.contains("provided starting key"), "{msg}");
+    }
+
+    #[test]
+    fn start_key_valid_value_deserializes() {
+        let parsed: TestStartKey =
+            serde_json::from_str(r#"{"key":{"pk":{"S":"p0"},"sk":{"S":"x"}}}"#).unwrap();
+        assert_eq!(parsed.key.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn start_key_absent_is_none() {
+        let parsed: TestStartKey = serde_json::from_str("{}").unwrap();
+        assert!(parsed.key.is_none());
     }
 
     #[test]

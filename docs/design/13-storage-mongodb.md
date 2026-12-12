@@ -646,7 +646,7 @@ CREATING index don't run collection scans). A background
 `gsi_backfill_worker` (spawned in `MongoRuntimeHooks::spawn_workers`)
 runs every 5 seconds:
 
-1. `find { index_status: "CREATING", index_type: "GSI" }` on the
+1. `find { index_status: "CREATING", index_type: { $in: ["GSI", "LSI"] } }` on the
    `indexes` catalog collection.
 2. For each job, read the base collection in batches of 500 items
    (`backfill_gsi_batch`) starting from the row's persistent
@@ -657,6 +657,17 @@ runs every 5 seconds:
 5. When a batch returns fewer docs than the batch size (base fully
    scanned), flip the catalog row to
    `index_status: "ACTIVE"` and unset `backfill_cursor`.
+
+A restore target's indexes (`backfill_mode: "restore"`) take the same steps
+with three differences, since the target answers no read or write until it
+is `ACTIVE`. A batch also ends at 16 MiB of base documents. Its rows go to
+the index collection in one unordered `insert_many`, and a row the
+collection already holds (same `_id`, same content) is replaced by `_id`
+without an upsert. And the worker runs up to two restore jobs at once, over
+every restore in progress on the server, not per table: one restore's GSI
+and LSI fill side by side, and two restores running together share the two
+slots. A live job writes each row in its own claim transaction, one job at a
+time, after the cycle's restore jobs.
 
 Live writes during the backfill window continue to hit `sync_indexes_in_session`,
 which writes to CREATING indexes too: index-catalog membership, not
@@ -1080,8 +1091,11 @@ The backend implements every trait in `extenddb-storage`:
   from `CREATING` to `ACTIVE` once their `status_transition_at`
   passes. `create_table_impl` (and restore) write `CREATING` with a
   scheduled transition when `control_plane_delay_seconds` > 0, or
-  `ACTIVE` directly when it is 0. `delete_table_impl` remains inline
-  (no `DELETING` transient state).
+  `ACTIVE` directly when it is 0. `delete_table_impl` marks the
+  document `DELETING` and finishes the delete in the request, in a task
+  of its own that a client's timeout does not cancel; the same pass
+  finishes a delete whose document is still `DELETING` 60 s after the
+  mark (a step that failed, a process that died).
 - `ManagementStore`, `AdminStore`, `SettingsStore`, `MetricsStore`,
   `RateLimitStore`: the catalog trait surface.
 - `AuthorizationStore`: user/group/role/permissions-boundary/session
@@ -1098,7 +1112,8 @@ The backend implements every trait in `extenddb-storage`:
 - `gsi_backfill_worker`: drain `indexes` rows in `CREATING` state,
   scan the base collection with a persistent cursor, flip to ACTIVE.
 - `control_plane_worker`: flip `tables` rows from `CREATING` to
-  `ACTIVE` once their scheduled `status_transition_at` passes.
+  `ACTIVE` once their scheduled `status_transition_at` passes, and
+  finish the deletes left `DELETING` once theirs passes.
 
 ## 13. Testing Strategy
 

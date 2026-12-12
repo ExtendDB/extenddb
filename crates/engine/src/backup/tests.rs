@@ -43,6 +43,7 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 mod override_refusals;
+mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
@@ -3462,7 +3463,7 @@ impl DataEngine for Fake {
         &self,
         _: &[extenddb_storage::TransactWriteOp<'_>],
         _: Option<extenddb_storage::IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 
@@ -5265,6 +5266,42 @@ fn gsi2_entry(nka: Value, pt: Option<(i64, i64)>) -> Value {
     entry
 }
 
+/// A backup of a table whose GSI names one attribute in two key elements
+/// (`[a HASH, b HASH, a RANGE]`, which an UpdateTable GSI `Create` and three
+/// shapes of 1.0.0's CreateTable accepted before #1509) restores, because
+/// `validate_recorded_table` skips the repeated-name rule. Both restore
+/// paths validate the recorded table: the legacy one in `backup.rs` and the
+/// manifest one in `backup/restore.rs`.
+/// `restored_input` runs both and requires them to agree.
+#[tokio::test]
+async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema = vec![
+        key("a", KeyType::Hash),
+        key("b", KeyType::Hash),
+        key("a", KeyType::Range),
+    ];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("a"), attr("b"), attr("lsk")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    let names: Vec<&str> = input.global_secondary_indexes.as_ref().unwrap()[0]
+        .key_schema
+        .iter()
+        .map(|k| k.attribute_name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "a"]);
+    // CreateTable refuses the same input, so the restore is not simply
+    // running CreateTable's rules.
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m == extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE
+    ));
+}
+
 /// Measured on DynamoDB: an empty index override list
 /// restores no index of that kind. The attribute definitions only those
 /// indexes used go with them, or CreateTable's validation would refuse the
@@ -6000,20 +6037,22 @@ async fn one_hundred_projected_attributes_are_accepted() {
     assert_eq!(fake.restores().len(), 1);
 }
 
-/// A PROVISIONED table whose GSI has no throughput (CreateTable accepts one)
-/// or 0/0 (what UpdateTable to PROVISIONED leaves on an on-demand table's
-/// GSIs) restores with no override, the GSI taking the target table's
+/// A PROVISIONED table whose GSI has no throughput (one created before
+/// CreateTable refused that shape) or 0/0 (what UpdateTable to PROVISIONED
+/// leaves on an on-demand table's GSIs) restores with no override, the GSI
+/// taking the target table's
 /// throughput. With `BillingModeOverride` `PROVISIONED` and no GSI list it is
 /// refused like any backup with a GSI (the override, not the recorded
 /// throughput, decides); the list route restores it.
 #[tokio::test]
 async fn a_table_create_table_accepted_restores() {
-    // The CreateTable half: the shape is accepted there.
+    // CreateTable now refuses the shape, as the service does; a catalog
+    // can still hold such a table from an earlier release.
     let mut created = source(Some(definition("PROVISIONED")))
         .restore_input("Music", &RestoreTableOverrides::default());
     created.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput = None;
     extenddb_core::validation::validate_create_table(&created, &LimitsConfig::default())
-        .expect("CreateTable accepts a PROVISIONED GSI without throughput");
+        .expect_err("CreateTable refuses a PROVISIONED GSI without throughput");
 
     let provisioned = json!({
         "BillingModeOverride": "PROVISIONED",
@@ -7016,6 +7055,80 @@ async fn list_backups_limit_is_bounded() {
         let msg = validation_message(list(&fake, json!({ "Limit": bad })).await.unwrap_err());
         assert!(msg.contains("'limit'"), "{msg}");
     }
+    // A bad BackupType beside a bad Limit joins the service's two clauses,
+    // limit first (issue #1843). Both values are measured.
+    let enum_clause = "Value 'BAD' at 'backupType' failed to satisfy constraint: \
+                       Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]";
+    for (limit, clause) in [
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: Member must have value \
+             less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": "BAD", "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!("2 validation errors detected: {clause}; {enum_clause}")
+        );
+    }
+    // Every string outside the set joins the same way, and so do the other
+    // limits outside 1 to 100.
+    for (bad_type, limit, clause) in [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            2_147_483_647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: Member must have \
+             value less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": bad_type, "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "2 validation errors detected: {clause}; Value '{bad_type}' at 'backupType' \
+                 failed to satisfy constraint: Member must satisfy enum value set: \
+                 [ALL, AWS_BACKUP, USER, SYSTEM]"
+            ),
+            "BackupType {bad_type:?}, Limit {limit}"
+        );
+    }
+    // A valid BackupType adds no clause.
+    let msg = validation_message(
+        list(&fake, json!({ "BackupType": "USER", "Limit": 0 }))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        msg,
+        "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: \
+         Member must have value greater than or equal to 1"
+    );
     assert!(matches!(
         list(&fake, json!({ "Limit": "ten" })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -7307,16 +7420,17 @@ async fn list_backups_filters_on_backup_type() {
     let page = list(&fake, json!({})).await.unwrap();
     assert_eq!(arns(&page), vec![user.backup_arn.clone()]);
 
-    let msg = validation_message(
-        list(&fake, json!({ "BackupType": "user" }))
-            .await
-            .unwrap_err(),
-    );
-    assert_eq!(
-        msg,
-        "1 validation error detected: Value 'user' at 'backupType' failed to satisfy \
-         constraint: Member must satisfy enum value set: [USER, SYSTEM, AWS_BACKUP, ALL]"
-    );
+    // A value in the wrong case is refused too, and the message echoes it.
+    for bad in ["BAD", "user"] {
+        let msg = validation_message(list(&fake, json!({ "BackupType": bad })).await.unwrap_err());
+        assert_eq!(
+            msg,
+            format!(
+                "1 validation error detected: Value '{bad}' at 'backupType' failed to satisfy \
+                 constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
+        );
+    }
     assert!(matches!(
         list(&fake, json!({ "BackupType": 1 })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -27679,7 +27793,9 @@ async fn the_report_of_other_stores_names_status_entries_with_no_row() {
 
 /// The tombstone duty's removal names the store it listed the row with: a
 /// row a move rewrote to another store after the duty's fence is left for
-/// that store's duties.
+/// that store's duties. The prefix deletion before the removal runs in the
+/// configured store, the one the duty listed the row and its empty prefix
+/// in (the cycle's only store), once, under the row's own prefix.
 #[tokio::test]
 async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let mem = Arc::new(MemStore::default());
@@ -27699,6 +27815,7 @@ async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let cycle = cycle_on(&fake, &runtime).await;
     assert!(cycle.tombstones_removed.is_empty(), "{cycle:?}");
     assert_eq!(fake.rows.lock().unwrap()[&tombstone].store, old_store());
+    assert_eq!(*mem.deletes.lock().unwrap(), [prefix_of(&tombstone)]);
     assert_eq!(*fake.remove_attempts.lock().unwrap(), [tombstone]);
 }
 

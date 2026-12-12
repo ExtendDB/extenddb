@@ -36,8 +36,9 @@ mod update_parser;
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
-    KeyClauseOperand, KeyCondition, SortKeyCondition, key_condition_clause_operands,
-    parse_key_condition, parse_key_condition_from,
+    KeyClauseOperand, KeyCondition, SortKeyCondition, has_duplicate_key_condition,
+    key_condition_clause_operands, parse_key_condition, parse_key_condition_from,
+    parse_key_condition_with_maps,
 };
 pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
@@ -45,13 +46,15 @@ pub use parser::{
     ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,
     parse_condition_with_depth_limit,
 };
-pub use projection::{Projection, parse_projection, parse_projection_from};
+pub use projection::{
+    Projection, ResolvedElement, parse_projection, parse_projection_from, paths_meet_message,
+    paths_meeting, render_path,
+};
 pub use reserved_words::validate_no_reserved_words;
 pub use resolver::{
-    ExpressionMaps, attribute_type_code, collect_key_condition_refs, collect_value_placeholders,
-    resolve_element_name, resolve_name_ref, resolve_path, validate_begins_with_operands,
-    validate_expression_param_usage, validate_ordering_operand_types, validate_unused_attributes,
-    validate_update_paths_disjoint,
+    ExpressionMaps, attribute_type_code, collect_value_placeholders, resolve_element_name,
+    resolve_name_ref, resolve_path, validate_begins_with_operands, validate_expression_param_usage,
+    validate_ordering_operand_types, validate_unused_attributes, validate_update_paths,
 };
 pub use search_condition::{
     MAX_INLINE_FILTER_CONDITIONS, MAX_PARTITION_KEY_CONDITIONS, MAX_SEARCH_CONDITIONS,
@@ -64,3 +67,14 @@ pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
     ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
 };
+
+/// The refusal of a first operand that is repeated among the other operands
+/// of an operator or function, naming the operator (or function) and the
+/// printed first operand. The one text for the search filters, the
+/// `contains` condition function and the PartiQL parser.
+pub(crate) fn distinct_first_operand_text(operator: &str, first_operand: &str) -> String {
+    format!(
+        "The first operand must be distinct from the remaining operands for this \
+         operator or function; operator: {operator}, first operand: {first_operand}"
+    )
+}

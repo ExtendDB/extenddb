@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use super::ast::{CompareOp, Expr, PathElement};
-use super::key_condition::{KeyCondition, SortKeyCondition};
+use super::key_condition::{KeyCondition, SortKeyCondition, undefined_name_err};
 use crate::error::DynamoDbError;
 use crate::types::{
     KeySchemaElement, KeyType, hash_key_elements, is_multipart_key_schema, range_key_elements,
@@ -52,12 +52,10 @@ impl KeyCondition {
         let pk_name = match self.pk_path.first() {
             Some(PathElement::Attribute(name)) => {
                 if let Some(ref_name) = name.strip_prefix('#') {
-                    names.get(ref_name).map(String::as_str).ok_or_else(|| {
-                        DynamoDbError::ValidationException(format!(
-                            "Invalid KeyConditionExpression: An expression attribute name used in \
-                             the document path is not defined; attribute name: #{ref_name}"
-                        ))
-                    })?
+                    names
+                        .get(ref_name)
+                        .map(String::as_str)
+                        .ok_or_else(|| undefined_name_err(ref_name))?
                 } else {
                     name.as_str()
                 }
@@ -99,8 +97,6 @@ impl KeyCondition {
     ///
     /// The rules the service applies:
     ///
-    /// - Each key attribute may carry one condition; a second one is refused
-    ///   as `KeyConditionExpressions must only contain one condition per key`.
     /// - Every HASH attribute needs an equality condition. Every one without
     ///   it is named, in key-schema order, in `HASH key attributes ... must
     ///   have equality conditions specified in the query`.
@@ -142,8 +138,8 @@ impl KeyCondition {
 
     /// [`Self::resolve_multipart`] with a check on every clause's value,
     /// called with the clause's path and value after the structural rules
-    /// (one condition per key, condition count, HASH coverage, RANGE gap) and
-    /// before the non-key rule. That is where the service reports a value of
+    /// (condition count, HASH coverage, RANGE gap) and before the non-key
+    /// rule. That is where the service reports a value of
     /// the wrong type (measured 2026-10-21: a wrong-typed value loses to a
     /// duplicate, a count overflow, a missing HASH attribute and a RANGE gap,
     /// and wins over a condition on a non-key attribute).
@@ -212,22 +208,10 @@ impl KeyCondition {
             .as_deref()
             .and_then(|a| hash_attrs.iter().position(|h| *h == a));
 
-        // One condition per key attribute. A second condition on one HASH or
-        // RANGE attribute, equality or not, is refused before any coverage
-        // check (measured on the service, 2026-10-21).
+        // Key-schema order: the first HASH equality becomes `pk_path`, and the
+        // RANGE equalities keep this order below.
         hash_eqs.sort_by_key(|(pos, _, _)| *pos);
         range_eqs.sort_by_key(|(pos, _, _)| *pos);
-        let duplicated = hash_eqs.windows(2).any(|w| w[0].0 == w[1].0)
-            || range_eqs.windows(2).any(|w| w[0].0 == w[1].0)
-            || non_eq_pos.is_some_and(|p| range_eqs.iter().any(|(q, _, _)| *q == p))
-            || non_eq_hash_pos.is_some_and(|p| hash_eqs.iter().any(|(q, _, _)| *q == p));
-        if duplicated {
-            return Err(DynamoDbError::ValidationException(
-                "Invalid KeyConditionExpression: KeyConditionExpressions must only contain \
-                 one condition per key"
-                    .to_string(),
-            ));
-        }
 
         // More conditions than key attributes (measured 2026-10-21: the count
         // is reported ahead of which attribute is missing).
@@ -363,7 +347,10 @@ impl KeyCondition {
     /// authorization when it finds the partition key value for
     /// `dynamodb:LeadingKeys`, so both read the same clause as the partition
     /// key. On a multi-attribute key schema `pk_path` then names the first
-    /// HASH attribute.
+    /// HASH attribute. The engine parses with
+    /// [`parse_key_condition_with_maps`](super::parse_key_condition_with_maps),
+    /// which refuses a second condition on one key attribute before this runs,
+    /// so a duplicate is reported ahead of `value_check`.
     ///
     /// # Errors
     ///
@@ -444,12 +431,10 @@ fn resolve_path_attr(
     match path.first() {
         Some(PathElement::Attribute(name)) => {
             if let Some(ref_name) = name.strip_prefix('#') {
-                names.get(ref_name).cloned().ok_or_else(|| {
-                    DynamoDbError::ValidationException(format!(
-                        "Invalid KeyConditionExpression: An expression attribute name used in \
-                         the document path is not defined; attribute name: #{ref_name}"
-                    ))
-                })
+                names
+                    .get(ref_name)
+                    .cloned()
+                    .ok_or_else(|| undefined_name_err(ref_name))
             } else {
                 Ok(name.clone())
             }

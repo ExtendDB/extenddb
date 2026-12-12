@@ -27,6 +27,8 @@ ExtendDB always runs as a daemon. On startup it:
 7. Starts the HTTP server
 8. Spawns background tasks (log level polling, stream cleanup, TTL expiry)
 
+The `extenddb serve` that started the daemon returns once the daemon answers `GET /health`, and exits 1 when the daemon exits first. Before it answers, the daemon connects to its storage backend and runs its startup recovery, such as an index rebuild after a crash. A daemon that has not answered within 60 seconds is reported started with a warning, and it goes on starting. `extenddb healthcheck` reports when it answers. `serve --foreground` runs the server itself and does not wait.
+
 ### Checking Status
 
 ```bash
@@ -46,7 +48,7 @@ Or manually:
 kill <pid>
 ```
 
-ExtendDB handles SIGTERM and SIGINT gracefully: it drains active connections for up to 5 seconds (the TLS listener and the plain-HTTP listener of a dev-mode build alike), then waits up to 30 seconds for its running backup jobs to end (a job the stop cancels runs its failure path, which marks its row FAILED and deletes what it wrote to the store; on a large S3 prefix that takes longer than the other bounds), then up to 10 seconds for its registration supervisor to return, up to 16 seconds to stop its background workers (5 seconds for them to return, 1 second for the ones then aborted, and 10 seconds more behind a stop the supervisor was still running), up to 10 seconds to give up its serving registration (kept, to expire by itself, while a background worker or a backup job may still run), and 5 seconds for its runtime's blocking threads, and exits. With no backup job running the job wait ends at once, and in an ordinary stop the supervisor, the workers and the release each take moments. A `CreateBackup` that is still waiting in its snapshot open or row insert when the stop begins writes no row, and its client sees the connection closed by the drain (measured: 8.2 s after the request was sent): the jobs' token, which turns such a request into `ServiceUnavailable` "The server is shutting down. Retry the request.", is cancelled after the drain, so that answer reaches a client only after a registration loss, when the token is cancelled while the listener still serves. `extenddb stop` waits up to 76 seconds, the sum of these bounds, before it reports that the server did not exit.
+ExtendDB handles SIGTERM and SIGINT gracefully: it drains active connections for up to 5 seconds (the TLS listener and the plain-HTTP listener of a dev-mode build alike), then waits up to 30 seconds for the requests still running (a request runs to its end even after its connection closed; while one may still run, the serving registration is kept, to expire by itself), then waits up to 30 seconds for its running backup jobs to end (a job the stop cancels runs its failure path, which marks its row FAILED and deletes what it wrote to the store; on a large S3 prefix that takes longer than the other bounds), then up to 10 seconds for its registration supervisor to return, up to 16 seconds to stop its background workers (5 seconds for them to return, 1 second for the ones then aborted, and 10 seconds more behind a stop the supervisor was still running), up to 10 seconds to give up its serving registration (kept, to expire by itself, while a background worker or a backup job may still run), and 5 seconds for its runtime's blocking threads, and exits. With no backup job running the job wait ends at once, and in an ordinary stop the supervisor, the workers and the release each take moments. A `CreateBackup` that is still waiting in its snapshot open or row insert when the stop begins runs on after the drain, for up to 30 seconds more, while its client sees the connection closed by the drain. If the open returns in that time, the request writes its row: an in-catalog backup is copied and becomes `AVAILABLE` (measured on PostgreSQL: an open released 10 s after SIGTERM left an `AVAILABLE` backup, 2 of 2 runs), and a store-backed backup's job is then stopped by the job drain, which marks it `FAILED` with reason `shutdown` and deletes its objects (measured on SQLite, 2 of 2 runs); if it is still waiting when the 30 seconds end, the server exits with no row written and keeps its serving registration, to expire by itself (measured: the server exited 35.0 s after SIGTERM, 6 runs). The jobs' token, which turns such a request into `ServiceUnavailable` "The server is shutting down. Retry the request.", is cancelled after these waits, so that answer reaches a client only after a registration loss, when the token is cancelled while the listener still serves. `extenddb stop` waits up to 106 seconds, the sum of these bounds, before it reports that the server did not exit.
 
 Note that `extenddb stop` reads the PID file, which a server started with
 `serve --foreground` does not write by default. Stop a foreground server through
@@ -54,6 +56,8 @@ whatever supervises it (container runtime, systemd, your shell) or send it
 SIGTERM directly. Alternatively start it with
 `serve --foreground --write-pid-file`, which writes the PID file to the usual
 `run_dir` path so `stop` and `status` work as they do in daemon mode.
+`stop`, `status` and `catalog-check` resolve a relative `run_dir` against the
+directory they run in, so run them in the directory `serve` was started in.
 
 ### Health Check
 
@@ -115,6 +119,8 @@ for backend failures.
 ### extenddb.toml: Static Configuration
 
 Every key of `extenddb.toml`, its default and what it controls is listed on the [Configuration](../configuration.md) page, which is generated from `extenddb.sample.toml` and checked against the configuration structs by the test suite. These settings take effect at the next server start. Scalar keys, the numeric keys of `[storage.sqlite]` and `[storage.cassandra]` included, can also be set through an environment variable. Its name takes the `EXTENDDB__` prefix and `__` between levels (`EXTENDDB__SERVER__PORT=9000`). A list key (`import.paths`, `export.paths`, `storage.cassandra.contact_points`) takes one comma-delimited string (`EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"`). Precedence, highest first, is environment variables, the configuration file, then the built-in defaults; `extenddb serve --port` overrides `server.port` on top of all three.
+
+When the name or value of an `EXTENDDB__` variable is not UTF-8, `extenddb serve` and the other commands that load the configuration stop with an error that names the variable. `extenddb stop` and `extenddb status --port` show no error in that case, as for any other configuration error. `stop` then uses port 18443 unless `--port` gives another, and signals the process named in the default PID file of that port. `status --port`, when that port is in use, reads the default PID file of that port.
 
 #### PostgreSQL connection budget and restores
 
@@ -337,7 +343,7 @@ The management API is available at `/management/*` on the running ExtendDB serve
 
 Admin commands require admin credentials (the username and password printed during `extenddb init`). IAM user self-service commands accept `account_id/user_name` as the `--user` value.
 
-**Note:** The `--password` flag is visible in process listings (`ps aux`) and shell history. For sensitive environments, leave out `--password` and set the `EXTENDDB_PASSWORD` environment variable instead, with `read -rs EXTENDDB_PASSWORD && export EXTENDDB_PASSWORD`, which keeps the password out of shell history. `extenddb manage` reads the password from `EXTENDDB_PASSWORD`, and it prints a warning on stderr when it gets `--password`. `--admin-password`, `--new-password`, `--user-password` and `--secret-access-key` have no environment variable.
+**Note:** The `--password` flag is visible in process listings (`ps aux`) and shell history. For sensitive environments, leave out `--password` and set the `EXTENDDB_PASSWORD` environment variable instead, with `read -rs EXTENDDB_PASSWORD && export EXTENDDB_PASSWORD`, which keeps the password out of shell history. `extenddb manage` reads the password from `EXTENDDB_PASSWORD`, and it prints a warning on stderr when it gets `--password`. An empty `EXTENDDB_PASSWORD` counts as unset: with no `--password`, the command stops with "No password provided" and sends nothing. `--admin-password`, `--new-password`, `--user-password` and `--secret-access-key` have no environment variable.
 
 ### Using a custom endpoint
 
@@ -842,7 +848,7 @@ DynamoDB. The `Resource` element of a policy is matched field by field, and a
 | GetRecords | the stream the shard iterator reads |
 | ListStreams | `table/<name>/stream/*` when a table is named, else `table/*/stream/*` |
 | DescribeBackup, DeleteBackup | the `BackupArn` |
-| CreateBackup, DescribeContinuousBackups, UpdateContinuousBackups | `table/<name>` (an `UpdateContinuousBackups` that enables point-in-time recovery is refused before authorization) |
+| CreateBackup, DescribeContinuousBackups, UpdateContinuousBackups | `table/<name>` |
 | ExportTableToPointInTime | the source `table/<name>` |
 | ImportTable | the new `table/<name>` |
 | RestoreTableFromBackup | the backup ARN, plus Scan, Query, GetItem, PutItem, UpdateItem, DeleteItem and BatchWriteItem on the target `table/<name>` |
@@ -1276,7 +1282,7 @@ rm conn.txt
 
 The server keeps the key that opens stored secrets and the cached SigV4 signing keys in the locked key store: memory that stays out of swap and out of core dumps. On Linux it uses `memfd_secret` where the kernel offers it (enabled by default since Linux 6.5) and the memlock limit covers its pages. Otherwise it uses an anonymous mapping locked with `mlock` and marked `MADV_DONTDUMP` and `MADV_WIPEONFORK`. `memfd_secret` also needs `/dev/zero` readable at startup. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. The store's size follows `[auth.cache] max_entries`: two 32-byte slots per entry, so the default 10,000 entries need 640,000 bytes, plus one 32-byte buffer per runtime worker thread.
 
-The kernel's default memlock limit is 8 MiB on kernel 5.16 and later, and 64 KiB before. Hosts on an older kernel, for example RHEL 9 and Amazon Linux 2, need `LimitMEMLOCK=16M` in the unit, `--ulimit memlock=` in Docker, or a smaller `max_entries`. When locking fails under a configuration that sets `key_file`, startup refuses, names the limit it needs and both fixes; `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. Without `key_file` the server warns and starts.
+The kernel's default memlock limit is 8 MiB on kernel 5.16 and later, and 64 KiB before. Hosts on an older kernel, for example RHEL 9 and Amazon Linux 2, need `LimitMEMLOCK=16M` in the unit, `--ulimit memlock=` in Docker, or a smaller `max_entries`. When locking fails under a configuration that sets `key_file`, startup refuses, names the limit it needs and both fixes; `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. Without `key_file` the server warns and starts. A store that does not fit in the address space, or that the machine cannot allocate in locked or in ordinary memory, is refused whatever `require_locked_memory` says; the message names `[auth.cache] max_entries`.
 
 The change "mm/secretmem: properly account locked pages" (upstream commit 97d34aa65c29) is in Linux 7.3, and stable and distribution kernels carry it as a backport. Kernels with it count `memfd_secret` pages per user. The stores of one user's processes add up, and the limit of the process that touches a page applies. `CAP_IPC_LOCK` does not lift that limit. Containers of one uid on one host without a user namespace count as one user. When the total would exceed the limit, the store uses locked pages (`key_store=locked pages`), which count per process. To keep `memfd_secret`, set each process's memlock limit to at least the sum of that user's stores on the host.
 
@@ -1434,7 +1440,7 @@ Check that PostgreSQL is running and the connection string in `extenddb.toml` is
 
 **The catalog has pending migrations, or is ahead of the binary:**
 
-On PostgreSQL, SQLite, Cassandra and MongoDB, `serve` reads the catalog's migration status before it opens the engine and refuses a catalog it cannot serve, printing the status and the command that resolves it. A catalog with pending migrations exits 3, for example `the catalog is at migration 11, and ExtendDB <release> needs migration 12`, followed by the pending migrations and `extenddb migrate --config extenddb.toml --yes`. A catalog that a newer release migrated with a breaking migration exits 4 and names that release's migrations; upgrade the binary rather than the catalog. The [Upgrade Manual](07-upgrade-manual.md#the-catalog-status) lists every status with its exit code and the stop / migrate / start sequence.
+On PostgreSQL, SQLite, Cassandra and MongoDB, `serve` reads the catalog's migration status before it opens the engine and refuses a catalog it cannot serve, printing the status and the command that resolves it. A catalog with pending migrations exits 3, for example `the catalog is at migration 11, and ExtendDB <release> needs migration 12`, followed by the pending migrations, `extenddb migrate --config extenddb.toml --yes` and `or start this server with --migrate`. Under `[server] catalog_upgrade = "apply"`, or started with `--migrate`, the server applies the pending migrations and serves. A catalog that a newer release migrated with a breaking migration exits 4 and names that release's migrations; upgrade the binary rather than the catalog. The [Upgrade Manual](07-upgrade-manual.md#the-catalog-status) lists every status with its exit code and the stop / migrate / start sequence.
 
 ### Authentication Errors
 
@@ -1471,6 +1477,59 @@ Table backups (`CreateBackup`) hold one table's items and definition; they do no
 | MongoDB | `extenddb_catalog` and `extenddb_data`, fixed names |
 | Cassandra | The catalog keyspace `<keyspace_prefix>_catalog` and one keyspace per account, `<keyspace_prefix>_account_<account id>` (`keyspace_prefix` defaults to `extenddb`) |
 
+Where a step in this entry needs the server stopped, confirm the stop before the step touches a file or a database. `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file that it can read, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config /path/to/extenddb.toml`. Start it again the same way at the end of the procedure. `extenddb status` sees only the listener. The server closes its listener when its shutdown starts. It then keeps its database open for up to 76 s while it drains requests, backup jobs and workers. So go on only when the command below exits 0 and the SQLite or PostgreSQL command further below also exits 0. The command below exits 0 only when `extenddb status` reports that nothing listens on the port:
+
+```bash
+# Confirm the stop: exits 0 only when nothing listens on the port
+{ extenddb status --config /path/to/extenddb.toml || true; } | grep 'is not running' >/dev/null
+```
+
+Give the config file as an absolute path: a relative path names another file when the command runs from another directory. `extenddb status` connects to 127.0.0.1 on the port that the config file and the `EXTENDDB__` variables of your shell give. It reports `is not running` for a server that listens on another port. Such a server can be one started with `--port`, one whose `EXTENDDB__SERVER__PORT` variable your shell does not have, or a container that publishes another port. Run `extenddb status` in the server's environment, or give the server's port with `--port`, which `extenddb stop` and `extenddb status` both take. For a server whose `bind_addr` is another address, also confirm the stop through whatever runs the server.
+
+On SQLite, a running server holds an exclusive lock on the file `<database>.lock` beside the database, whatever its port, and `migrate --yes` holds the same lock. A server creates the file when it first starts and leaves it in place. On Linux, the command below waits up to 90 s for the lock and exits 0 once no ExtendDB process holds it. It exits 1 when the wait ends with the lock still held, and when the path names no lock file: check the path then.
+
+```bash
+# On SQLite: exits 0 once the lock file exists and no ExtendDB process holds its lock
+test -e /path/to/extenddb.sqlite.lock && flock -w 90 /path/to/extenddb.sqlite.lock true
+```
+
+On PostgreSQL, the query below counts the sessions of the application role on either database. This count covers servers on other hosts and servers that `extenddb status` cannot see. The block repeats it for up to 90 s. It exits 1 at once when `psql` fails, and after 90 s unless the count reaches `0`. Go on only when it exits 0. The query names the default databases and role. Put in the catalog database and the role that the config file's `[storage.postgres] connection_string` names, and the data database that the catalog's `data_database_name` setting names (the table above):
+
+```bash
+# The default names: the catalog database, the data database, the application role
+(
+n=; for i in $(seq 90); do
+  n=$(psql -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('extenddb_catalog', 'extenddb') AND usename = 'extenddb'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
+)
+```
+
+On SQLite, `VACUUM INTO` copies the database while the server runs. It reads the database in one read transaction and writes a new database file with no `-wal` or `-shm` file. The copy holds the writes committed before its read transaction began, a few milliseconds after the command starts, and the server keeps serving reads and writes while it runs: on a 284 MB database the copy took 2.0 s, with a client making about 100 writes a second. `.timeout 5000` sets the shell's busy timeout (its help reads `Try opening locked tables for MS milliseconds`), so the command waits for a lock instead of failing at once. On SQLite the catalog is the database file, so keep the copy readable by its owner alone: under umask 022 `VACUUM INTO` creates a file with mode 0644, which every local user can read, and under `umask 077` with mode 0600. The commands keep each copy in a directory of its own under `/path/to/copies`, in a file named `extenddb.sqlite` like the database:
+
+```bash
+# Copy while the server runs
+umask 077
+d=/path/to/copies/$(date +%Y%m%d%H%M%S)
+mkdir -p "$d"
+sqlite3 -cmd ".timeout 5000" /path/to/extenddb.sqlite "VACUUM INTO '$d/extenddb.sqlite'"
+```
+
+SQLite's release history dates `VACUUM INTO` to version 3.27.0; the commands here were run with sqlite3 3.46.0, and the sqlite3 3.7.17 shell rejects it (`Error: near "INTO": syntax error`). Do not use the sqlite3 `.backup` command while the server takes writes. The shell copies 100 pages at a time through SQLite's online backup API, which the SQLite documentation says starts again from the first page when another connection writes to the database between two steps: with the client making about 100 writes a second to the 284 MB database, `.backup` had not finished after 300 s.
+
+A copy of the database holds the catalog's records of the table backups (`CreateBackup`) that a backup store holds. With no `[backup.store]` section, a SQLite server keeps those backups in the `backups` directory beside the database, so copy that directory with the database. A copy restored in another directory lists those backups and refuses to restore them, with `Backup <arn> is in a backup store other than the one this server is configured with`. For that case, see [Moving a store to a new root](14-backup-and-restore.md#moving-a-store-to-a-new-root).
+
+Before the copied files go in place (the SQLite row above), copy them into a work directory beside the database and check them there with `PRAGMA integrity_check`. The check reads the structure of the file's pages. It does not find writes that are missing from a copy. A database file copied without its `-wal` file can print `ok` and still lack the writes that only the `-wal` file held. So copy the database file with its `-wal` and `-shm` files, with the server stopped, or take the `VACUUM INTO` copy above, which is one file. The check writes a copied `-wal` file into the database file and removes it. So a copy taken with the server stopped goes into place as one file. Put the files in place only when the check prints `ok`:
+
+```bash
+# Check a copy before it goes in place
+mkdir /path/to/restore-new
+cp -p /path/to/copies/<copy>/extenddb.sqlite* /path/to/restore-new/
+sqlite3 /path/to/restore-new/extenddb.sqlite 'PRAGMA integrity_check'
+# ok
+```
+
 On PostgreSQL the catalog and data databases are one copy: dump both with every server of the catalog stopped, or, to back up without stopping the server, take a base backup (`pg_basebackup`) of the PostgreSQL server that holds both. Each `pg_dump` takes its own snapshot of one database, so two dumps taken while a server runs disagree when a table is created or deleted between them. Without `[auth.encryption] key_file`, the catalog dump holds the encryption key and the application role's password (in the `data_database_connection_string` setting); with a KEK file, it holds the wrapped data encryption key and that row encrypted, which open only with the KEK (the [Encryption Key](#encryption-key) section). In either case create both files readable by their owner alone, with `umask 077`. With the default names:
 
 ```bash
@@ -1497,6 +1556,36 @@ psql -c 'DROP DATABASE extenddb_catalog_before_restore' -c 'DROP DATABASE extend
 ```
 
 On a new PostgreSQL server (the old one lost with its databases) create the application role first: a dump holds no roles, and without it `createdb -O extenddb` fails, `role "extenddb" does not exist`. Give it the password that the catalog dump's `data_database_connection_string` row carries (`postgresql://extenddb:<password>@<host>:<port>/extenddb`), the one the config file's `[storage.postgres] connection_string` names as well: `psql -c "CREATE USER extenddb WITH PASSWORD '<password>'" postgres`. In a catalog with a key ring that row is encrypted and the dump no longer gives the password; take it from the config file's `connection_string`, which names the same role. That row also records the data database's host and port, and the server connects to the data database there. On a server at another address, point the config file's `connection_string` at it and, after the restore and before the server starts, set the row. For a catalog without a key ring (no `[auth.encryption] key_file`): `psql -c "UPDATE settings SET value = 'postgresql://extenddb:<password>@<new host>:<new port>/extenddb' WHERE key = 'data_database_connection_string'" extenddb_catalog`. For a catalog with a key ring, the row is encrypted under the data encryption key, so write it with `extenddb encryption-key set-data-connection`, which reads the new string on standard input and needs the KEK file on the new host (the [Encryption Key](#encryption-key) section). Without that the server connects to the old address: it fails to start once nothing answers there, and while the old server still answers, the tables created then keep their items in the old server's data database while the new catalog lists them.
+
+The base backup steps below cover a PostgreSQL server whose only tablespaces are `pg_default` and `pg_global`, the two that every server has. Before the backup, run `psql -At -c 'SELECT spcname FROM pg_tablespace' postgres`. Go on only when it prints those two names and no other. For each other tablespace, `pg_basebackup -Ft` writes one more tar, named after the tablespace's object identifier (OID), and the restore below extracts only `base.tar`. The restored server links each other tablespace to its directory at the time of the backup. Where that directory is gone, its databases and tables do not come back. Where that directory remains, the server opens the files in it as they are now. On a server with another tablespace, use the dumps above, or follow PostgreSQL's own procedure, which extracts each tar into its tablespace's directory.
+
+To back up without stopping the server, take a base backup. `init` creates both databases on one PostgreSQL server, and `pg_basebackup` copies that server as of one instant, so the two databases in the copy agree. The archive holds every database and role of that PostgreSQL server, with the write-ahead log that makes them consistent. It also holds the configuration files in the server's data directory: `postgresql.conf`, `postgresql.auto.conf`, `pg_hba.conf` and `pg_ident.conf`. A 147 MB archive took 3.0 s while a client wrote. The archive holds the catalog, so create it readable by its owner alone. The command writes `base.tar` and `backup_manifest` into a new directory. Go on only when it exits 0: a refused backup exits 1 and leaves no directory.
+
+```bash
+# Base backup, while the server runs, as a role with the REPLICATION attribute
+umask 077
+pg_basebackup -D /path/to/base-backups/$(date +%Y%m%d%H%M%S) -Ft -X fetch -c fast
+```
+
+To restore it, replace the data directory of the PostgreSQL server with the archive. This replaces every database and role of that server, and the configuration files in its data directory. Choose it only when you want all of them back. Stop the ExtendDB server and then the PostgreSQL server. Run the commands below as the operating-system user that runs PostgreSQL, on a PostgreSQL server of the same major version:
+
+```bash
+# Restore a base backup, with the ExtendDB server and the PostgreSQL server stopped
+mv /path/to/pgdata /path/to/pgdata.before-restore
+mkdir -m 0700 /path/to/pgdata
+tar -xf /path/to/base-backups/<backup>/base.tar -C /path/to/pgdata
+# Start PostgreSQL, then the ExtendDB server, and read every table
+```
+
+`/path/to/pgdata` is the server's data directory (`SHOW data_directory`). At its start PostgreSQL replays the write-ahead log of the archive, logs `consistent recovery state reached`, and accepts connections. Keep `/path/to/pgdata.before-restore` until the restored server has read every table.
+
+The PostgreSQL documentation for `pg_basebackup` sets these requirements:
+
+- The role that runs it is a superuser or has the `REPLICATION` attribute.
+- The server's `wal_level` is `replica` (the default) or `logical`.
+- `max_wal_senders` leaves a WAL sender free for the backup. The default is 10.
+- `pg_hba.conf` allows a replication connection from your host. A line for database `all` does not match a replication connection; it needs `replication` in the database column. The `pgvector/pgvector:pg16` image allows replication connections from the loopback address only: a connection from the container's own non-loopback address failed with `no pg_hba.conf entry for replication connection from host`, and worked once a `host replication all <address>/32 scram-sha-256` line was added and the server reloaded its configuration.
+- With `-X fetch`, the server must still hold all the write-ahead log written during the backup when the backup ends, or the backup fails and is unusable. Set `wal_keep_size` high enough for the log the server writes while the backup runs.
 
 ---
 

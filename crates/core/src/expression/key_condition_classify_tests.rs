@@ -228,41 +228,6 @@ fn two_hash_missing_hash_names_every_missing_attribute() {
 }
 
 #[test]
-fn a_second_condition_on_one_key_attribute_is_refused() {
-    const WANT: &str = "Invalid KeyConditionExpression: KeyConditionExpressions must only \
-                        contain one condition per key";
-    for expr in [
-        "h = :x AND h = :y",
-        "h = :x AND h = :y AND a = :z",
-        "h = :x AND a = :y AND a = :z",
-        "h = :h AND a = :a AND a > :x",
-        "h = :h AND a > :x AND a = :a",
-        "h = :h AND a = :a AND b = :n AND b > :lo",
-        "h = :h AND h > :x",
-        "h = :h AND h = :y AND c = :c",
-        "a = :a AND a = :y",
-    ] {
-        let err = classify_one_hash(expr).unwrap_err();
-        assert!(
-            matches!(&err, DynamoDbError::ValidationException(msg) if msg == WANT),
-            "expr {expr}: got {err:?}"
-        );
-    }
-    for expr in [
-        "h1 = :x AND h1 = :y AND h2 = :z",
-        "h1 = :x AND h1 = :y",
-        "h1 = :x AND h2 = :n AND r = :r AND r > :y",
-        "h1 = :x AND r = :r AND r = :y",
-    ] {
-        let err = classify_two_hash(expr).unwrap_err();
-        assert!(
-            matches!(&err, DynamoDbError::ValidationException(msg) if msg == WANT),
-            "expr {expr}: got {err:?}"
-        );
-    }
-}
-
-#[test]
 fn a_condition_on_a_non_key_attribute_names_the_first_uncovered_range_attribute() {
     for (expr, missing) in [
         ("h = :h AND z = :z", "a"),

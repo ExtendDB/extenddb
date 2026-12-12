@@ -6,7 +6,7 @@
 use super::*;
 use crate::partiql::ast::Statement;
 use crate::partiql::parse;
-use crate::partiql::values::{check_condition_values, check_written_values};
+use crate::partiql::values::{check_condition_values_in, check_written_values};
 
 fn problem(text: &str) -> Option<NumberProblem> {
     check_number(text).err()
@@ -146,7 +146,7 @@ fn parameter_messages_echo_the_text_unless_empty() {
 /// The literals of a parsed statement against the rules, by the walks the
 /// server runs: the condition's literals, then the written values.
 fn walks(stmt: &Statement, sql: &str) -> Result<(), String> {
-    check_condition_values(stmt)?;
+    check_condition_values_in(stmt, sql)?;
     check_written_values(stmt, sql)
 }
 

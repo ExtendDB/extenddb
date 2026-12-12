@@ -16,9 +16,12 @@
 use super::ast::{CompareOp, Expr, PathElement};
 use super::kind::ExpressionKind;
 use super::parser_common;
+use super::resolver::{ExpressionMaps, check_begins_with_operand};
 use super::syntax_error::{is_operator_or_keyword, syntax_error};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
+
+mod no_hash_equality;
 
 /// Parsed key condition: partition key value expression(s) and optional sort key condition.
 ///
@@ -29,7 +32,10 @@ use crate::error::DynamoDbError;
 /// `extra_pk_conditions` holds additional PK equality conditions.
 #[derive(Debug, Clone)]
 pub struct KeyCondition {
-    /// First partition key attribute path (resolved name).
+    /// First partition key attribute path (resolved name). Empty when the
+    /// expression held one or two clauses and none is an equality; they are
+    /// then `sk_condition` and `extra_sk_conditions`, and
+    /// [`KeyCondition::refuse_without_hash_equality`] refuses them.
     pub pk_path: Vec<PathElement>,
     /// First partition key value expression (placeholder or literal).
     pub pk_value: Expr,
@@ -39,6 +45,87 @@ pub struct KeyCondition {
     pub sk_condition: Option<SortKeyCondition>,
     /// Additional RANGE key equality conditions for multi-RANGE key schemas.
     pub extra_sk_conditions: Vec<(Vec<PathElement>, Expr)>,
+}
+
+/// The service's message when a `KeyConditionExpression` carries more than one
+/// condition on the same key attribute. Measured 2026-10-24 (us-east-1).
+const ONE_CONDITION_PER_KEY_ERR: &str = "Invalid KeyConditionExpression: KeyConditionExpressions must only contain one condition per key";
+
+/// The service's message for a `#name` reference that
+/// `ExpressionAttributeNames` does not define.
+pub(super) fn undefined_name_err(reference: &str) -> DynamoDbError {
+    validation_err(&format!(
+        "Invalid KeyConditionExpression: An expression attribute name used in the document \
+         path is not defined; attribute name: #{reference}"
+    ))
+}
+
+/// Refuse the first `#name` or `:value` reference that `maps` does not define,
+/// in the order the expression is written, names and values alike.
+///
+/// Measured 2026-11-10 and 2026-11-11 (us-east-1): the service names the
+/// first undefined reference in text order (`pk = :q AND #u = :c` with no
+/// maps answers `:q`; `#u = :a AND #u = :b` answers `#u`), with or without a
+/// second condition on one key attribute, and ahead of an unused name or
+/// value.
+fn check_references(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), DynamoDbError> {
+    for token in tokens {
+        match token {
+            Token::NameRef(name) if !maps.names.contains_key(name) => {
+                return Err(undefined_name_err(name));
+            }
+            Token::Placeholder(placeholder) => {
+                maps.resolve_value_for(placeholder, "KeyConditionExpression")?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a `begins_with` operand that is not a string or a binary value.
+///
+/// Measured 2026-11-11 (us-east-1): `pk = :a AND begins_with(sk, :n) AND
+/// sk = :b` with `:n` a number answers this ahead of the one-condition-per-key
+/// message.
+fn check_begins_with_operands(
+    clauses: &[Clause],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    for clause in clauses {
+        if let Clause::Supported(RawClause::BeginsWith(_, operand)) = clause {
+            check_begins_with_operand(operand, maps, "Invalid KeyConditionExpression: ")?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a key condition with more than one condition on one key attribute.
+///
+/// Two clauses name the same attribute when their paths resolve to the same
+/// name through `names`, whether each is written as a plain name or as a
+/// `#name` reference. DynamoDB allows one condition per key attribute, on the
+/// partition key and on the sort key alike, whatever the operators are
+/// (measured 2026-10-24, and 2026-11-11 for `<>` and `contains`).
+fn reject_duplicate_key_attrs(
+    clauses: &[Clause],
+    names: &std::collections::HashMap<String, String>,
+) -> Result<(), DynamoDbError> {
+    let mut seen: Vec<&str> = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let Some(PathElement::Attribute(name)) = raw_clause_path(clause).first() else {
+            continue;
+        };
+        let attr = match name.strip_prefix('#') {
+            Some(reference) => names.get(reference).map_or(name.as_str(), String::as_str),
+            None => name.as_str(),
+        };
+        if seen.contains(&attr) {
+            return Err(validation_err(ONE_CONDITION_PER_KEY_ERR));
+        }
+        seen.push(attr);
+    }
+    Ok(())
 }
 
 /// Sort key condition variants.
@@ -81,6 +168,13 @@ impl SortKeyCondition {
 /// Supports multi-part keys: up to 8 AND-ed clauses (4 HASH + 4 RANGE).
 /// Rejects OR, NOT, and unsupported functions.
 ///
+/// This does not refuse a second condition on one key attribute, which needs
+/// the request's `ExpressionAttributeNames` and `ExpressionAttributeValues`.
+/// The engine parses a request's key condition with
+/// [`parse_key_condition_with_maps`]. Authorization refuses a second condition
+/// on one key attribute first ([`has_duplicate_key_condition`]), and parses
+/// with this when it finds the partition key value for `dynamodb:LeadingKeys`.
+///
 /// # Errors
 ///
 /// Returns `ValidationException` for syntax errors or unsupported constructs.
@@ -101,13 +195,70 @@ pub fn parse_key_condition_from(
     tokens: &[Token],
     source: &str,
 ) -> Result<KeyCondition, DynamoDbError> {
-    let mut clauses = parse_clauses(tokens, source)?;
+    classify_clauses(refuse_unsupported_clauses(parse_clauses(tokens, source)?)?)
+}
 
+/// Whether the key condition in `tokens` names one attribute twice, reading
+/// `#name` references through `names`. `false` when the clauses do not parse.
+#[must_use]
+pub fn has_duplicate_key_condition(
+    tokens: &[Token],
+    names: &std::collections::HashMap<String, String>,
+) -> bool {
+    parse_clauses(tokens, "")
+        .is_ok_and(|clauses| reject_duplicate_key_attrs(&clauses, names).is_err())
+}
+
+/// [`parse_key_condition_from`] with the request's `ExpressionAttributeNames`
+/// and `ExpressionAttributeValues`.
+///
+/// After the parser's own checks, and before any clause is read as the
+/// partition or the sort key condition, this refuses, in this order: the first
+/// undefined `#name` or `:value` reference in the order the expression is
+/// written, a `begins_with` operand that is not a string or a binary value,
+/// and a key condition with more than one condition on one key attribute,
+/// written with plain names or through `#name` references. An operator a key
+/// condition does not support (`<>`, `contains`) is refused after these. The
+/// engine reads a `Query` key condition through this.
+///
+/// # Errors
+///
+/// As [`parse_key_condition_from`], plus `ValidationException` for each of the
+/// faults above. A fault in the key condition's shape, such as two
+/// non-equality clauses beside an equality, is the `Err` inside `Ok`, for the
+/// engine to answer after the table checks. A key condition with no equality
+/// clause parses, and the engine refuses it once it knows the key schema.
+pub fn parse_key_condition_with_maps(
+    tokens: &[Token],
+    source: &str,
+    maps: &ExpressionMaps,
+) -> Result<Result<KeyCondition, DynamoDbError>, DynamoDbError> {
+    let clauses = parse_clauses(tokens, source)?;
+    check_references(tokens, maps)?;
+    check_begins_with_operands(&clauses, maps)?;
+    reject_duplicate_key_attrs(&clauses, &maps.names)?;
+    Ok(classify_clauses(refuse_unsupported_clauses(clauses)?))
+}
+
+/// Read the clauses as a partition key condition and sort key conditions.
+fn classify_clauses(mut clauses: Vec<RawClause>) -> Result<KeyCondition, DynamoDbError> {
     match clauses.len() {
         1 => classify_single(clauses.remove(0)),
         2 => classify_pair(clauses.remove(0), clauses.remove(0)),
         _ => classify_multi(clauses),
     }
+}
+
+/// Refuse the first clause whose operator a key condition does not support,
+/// with its message, or return the clauses.
+fn refuse_unsupported_clauses(clauses: Vec<Clause>) -> Result<Vec<RawClause>, DynamoDbError> {
+    clauses
+        .into_iter()
+        .map(|clause| match clause {
+            Clause::Supported(raw) => Ok(raw),
+            Clause::Unsupported(_, refusal) => Err(refusal),
+        })
+        .collect()
 }
 
 /// The attribute path and single value operand of each clause of a
@@ -119,6 +270,10 @@ pub fn parse_key_condition_from(
 /// it cannot read. A `BETWEEN` clause carries two operands and is left out,
 /// since it names no single value for the attribute.
 ///
+/// Like [`parse_key_condition`], this does not refuse a second condition on
+/// one key attribute. Authorization refuses such a condition before it reads
+/// this ([`has_duplicate_key_condition`]).
+///
 /// # Errors
 ///
 /// Returns `ValidationException` for the same syntax errors and unsupported
@@ -126,7 +281,7 @@ pub fn parse_key_condition_from(
 pub fn key_condition_clause_operands(
     tokens: &[Token],
 ) -> Result<Vec<KeyClauseOperand>, DynamoDbError> {
-    Ok(parse_clauses(tokens, "")?
+    Ok(refuse_unsupported_clauses(parse_clauses(tokens, "")?)?
         .into_iter()
         .filter_map(|clause| match clause {
             RawClause::Eq(path, value) => Some(KeyClauseOperand {
@@ -162,7 +317,7 @@ pub struct KeyClauseOperand {
 /// before any of them is read as the partition or the sort key condition.
 /// A syntax error quotes `source`, the text the tokens came from; an empty
 /// `source` joins the token texts instead.
-fn parse_clauses(tokens: &[Token], source: &str) -> Result<Vec<RawClause>, DynamoDbError> {
+fn parse_clauses(tokens: &[Token], source: &str) -> Result<Vec<Clause>, DynamoDbError> {
     parser_common::check_redundant_parens(tokens)
         .map_err(|body| validation_err(&format!("Invalid KeyConditionExpression: {body}")))?;
 
@@ -243,12 +398,15 @@ impl Source<'_> {
 }
 
 /// The attribute-side path of a raw clause.
-fn raw_clause_path(clause: &RawClause) -> &[PathElement] {
+fn raw_clause_path(clause: &Clause) -> &[PathElement] {
     match clause {
-        RawClause::Eq(path, _)
-        | RawClause::Compare(path, _, _)
-        | RawClause::Between(path, _, _)
-        | RawClause::BeginsWith(path, _) => path,
+        Clause::Supported(
+            RawClause::Eq(path, _)
+            | RawClause::Compare(path, _, _)
+            | RawClause::Between(path, _, _)
+            | RawClause::BeginsWith(path, _),
+        )
+        | Clause::Unsupported(path, _) => path,
     }
 }
 
@@ -274,6 +432,15 @@ enum RawClause {
     BeginsWith(Vec<PathElement>, Expr),
 }
 
+/// A parsed clause. A clause whose operator a key condition does not support
+/// keeps its path and the error it is refused with until a second
+/// condition on its attribute has been looked for, which the service reports
+/// first.
+enum Clause {
+    Supported(RawClause),
+    Unsupported(Vec<PathElement>, DynamoDbError),
+}
+
 enum KeyOperand {
     Path(Vec<PathElement>),
     Value(Expr),
@@ -288,9 +455,9 @@ fn classify_single(clause: RawClause) -> Result<KeyCondition, DynamoDbError> {
             sk_condition: None,
             extra_sk_conditions: Vec::new(),
         }),
-        _ => Err(validation_err(
-            "Invalid KeyConditionExpression: partition key condition must use equality (=)",
-        )),
+        // The wording of the refusal depends on the key schema, which is not
+        // known here. See `KeyCondition::refuse_without_hash_equality`.
+        other => Ok(KeyCondition::without_equality(raw_to_sk(other), None)),
     }
 }
 
@@ -298,7 +465,7 @@ fn classify_pair(a: RawClause, b: RawClause) -> Result<KeyCondition, DynamoDbErr
     // When both clauses are Eq, we assign the first as PK and second as SK.
     // The caller must call `resolve_pk_sk()` after parsing to correct the
     // assignment using the table's key schema (REQ-QUERY-002).
-    // One must be EQ (the PK), the other is the SK condition
+    // One is EQ (the PK) and the other is the SK condition
     match (a, b) {
         (RawClause::Eq(pk_path, pk_value), sk) | (sk, RawClause::Eq(pk_path, pk_value)) => {
             Ok(KeyCondition {
@@ -309,8 +476,11 @@ fn classify_pair(a: RawClause, b: RawClause) -> Result<KeyCondition, DynamoDbErr
                 extra_sk_conditions: Vec::new(),
             })
         }
-        _ => Err(validation_err(
-            "Invalid KeyConditionExpression: one condition must be an equality on the partition key",
+        // Neither clause is an equality. As for a single clause, the key
+        // schema decides the wording. See `KeyCondition::refuse_without_hash_equality`.
+        (a, b) => Ok(KeyCondition::without_equality(
+            raw_to_sk(a),
+            Some(raw_to_sk(b)),
         )),
     }
 }
@@ -388,7 +558,7 @@ fn parse_key_clause(
     tokens: &[Token],
     src: &Source<'_>,
     pos: &mut usize,
-) -> Result<RawClause, DynamoDbError> {
+) -> Result<Clause, DynamoDbError> {
     if *pos >= tokens.len() {
         if tokens.is_empty() {
             return Err(validation_err(
@@ -419,7 +589,7 @@ fn parse_key_clause_inner(
     tokens: &[Token],
     src: &Source<'_>,
     pos: &mut usize,
-) -> Result<RawClause, DynamoDbError> {
+) -> Result<Clause, DynamoDbError> {
     if *pos >= tokens.len() {
         return Err(src.syntax_error(*pos));
     }
@@ -427,15 +597,27 @@ fn parse_key_clause_inner(
     // begins_with(path, :val). The name is matched as written. Any other
     // identifier followed by `(` is refused with the text the service gives
     // it, which depends on the name (see `key_condition_function_refusal`).
+    // `contains(name, :val)`, with one top-level attribute and one value, is
+    // refused once a second condition on that attribute has been looked for
+    // (measured 2026-11-11 for that spelling).
     if let Token::Ident(name) = &tokens[*pos]
         && *pos + 1 < tokens.len()
         && tokens[*pos + 1] == Token::LParen
     {
         if name != "begins_with" {
-            return Err(validation_err(&format!(
+            let refusal = validation_err(&format!(
                 "Invalid KeyConditionExpression: {}",
                 super::semantics::key_condition_function_refusal(name)
-            )));
+            ));
+            if name == "contains"
+                && let Some([attr, Token::Comma, Token::Placeholder(_), Token::RParen]) =
+                    tokens.get(*pos + 2..*pos + 6)
+                && let Some(path) = single_attribute_path(attr)
+            {
+                *pos += 6;
+                return Ok(Clause::Unsupported(path, refusal));
+            }
+            return Err(refusal);
         }
         *pos += 1; // skip function name
         parser_common::expect_token(tokens, pos, &Token::LParen, "(", "KeyConditionExpression")?;
@@ -443,7 +625,7 @@ fn parse_key_clause_inner(
         parser_common::expect_token(tokens, pos, &Token::Comma, ",", "KeyConditionExpression")?;
         let prefix = parse_key_value(tokens, src, pos)?;
         parser_common::expect_token(tokens, pos, &Token::RParen, ")", "KeyConditionExpression")?;
-        return Ok(RawClause::BeginsWith(path, prefix));
+        return Ok(Clause::Supported(RawClause::BeginsWith(path, prefix)));
     }
 
     // path op :value | :value op path | path BETWEEN :lo AND :hi
@@ -458,27 +640,30 @@ fn parse_key_clause_inner(
     let path = match left {
         KeyOperand::Path(path) => path,
         KeyOperand::Value(value) => {
-            let op = try_comparator(&tokens[*pos]).ok_or_else(|| {
-                validation_err("Invalid KeyConditionExpression: expected comparison operator")
-            })?;
-            // DynamoDB rejects <> in KeyConditionExpression — only =, <, <=, >, >=
-            // are valid key condition operators.
-            if op == CompareOp::Ne {
-                return Err(validation_err(
-                    "Invalid KeyConditionExpression: Unsupported operator on KeyCondition: NE",
-                ));
-            }
+            let op = try_comparator(&tokens[*pos])
+                .ok_or_else(|| validation_err(EXPECTED_COMPARISON_OPERATOR))?;
             *pos += 1;
 
+            // `:value <> name` with one top-level attribute is refused once a
+            // second condition on that attribute has been looked for. Any
+            // other `<>` clause is refused here, as before.
+            if op == CompareOp::Ne {
+                return match parse_key_operand_path(tokens, src, pos) {
+                    Ok(path) if path.len() == 1 => {
+                        Ok(Clause::Unsupported(path, validation_err(NE_UNSUPPORTED)))
+                    }
+                    _ => Err(validation_err(NE_UNSUPPORTED)),
+                };
+            }
             let path = parse_key_operand_path(tokens, src, pos)?;
             // Key conditions are stored path-first, so reverse the operator when
             // the source expression puts the value placeholder on the left.
             let op = reverse_comparator(op);
 
             return if op == CompareOp::Eq {
-                Ok(RawClause::Eq(path, value))
+                Ok(Clause::Supported(RawClause::Eq(path, value)))
             } else {
-                Ok(RawClause::Compare(path, op, value))
+                Ok(Clause::Supported(RawClause::Compare(path, op, value)))
             };
         }
     };
@@ -489,30 +674,56 @@ fn parse_key_clause_inner(
         let low = parse_key_value(tokens, src, pos)?;
         parser_common::expect_token(tokens, pos, &Token::And, "AND", "KeyConditionExpression")?;
         let high = parse_key_value(tokens, src, pos)?;
-        return Ok(RawClause::Between(path, low, high));
+        return Ok(Clause::Supported(RawClause::Between(path, low, high)));
     }
 
     // Comparison operator
-    let op = try_comparator(&tokens[*pos]).ok_or_else(|| {
-        validation_err("Invalid KeyConditionExpression: expected comparison operator")
-    })?;
-    // DynamoDB rejects <> in KeyConditionExpression — only =, <, <=, >, >=
-    // are valid key condition operators.
-    if op == CompareOp::Ne {
-        return Err(validation_err(
-            "Invalid KeyConditionExpression: Unsupported operator on KeyCondition: NE",
-        ));
-    }
+    let op = try_comparator(&tokens[*pos])
+        .ok_or_else(|| validation_err(EXPECTED_COMPARISON_OPERATOR))?;
     *pos += 1;
+
+    // `name <> :value` with one top-level attribute is refused once a second
+    // condition on that attribute has been looked for. Any other `<>` clause
+    // is refused here, as before.
+    if op == CompareOp::Ne {
+        return match tokens.get(*pos) {
+            Some(Token::Placeholder(_)) if path.len() == 1 => {
+                *pos += 1;
+                Ok(Clause::Unsupported(path, validation_err(NE_UNSUPPORTED)))
+            }
+            _ => Err(validation_err(NE_UNSUPPORTED)),
+        };
+    }
 
     let value = parse_key_value(tokens, src, pos)?;
 
     if op == CompareOp::Eq {
-        Ok(RawClause::Eq(path, value))
+        Ok(Clause::Supported(RawClause::Eq(path, value)))
     } else {
-        Ok(RawClause::Compare(path, op, value))
+        Ok(Clause::Supported(RawClause::Compare(path, op, value)))
     }
 }
+
+/// The path of a `#name` or plain attribute token, or `None` for any other
+/// token.
+fn single_attribute_path(token: &Token) -> Option<Vec<PathElement>> {
+    match token {
+        Token::Ident(name) => Some(vec![PathElement::Attribute(name.clone())]),
+        Token::NameRef(name) => Some(vec![PathElement::Attribute(format!("#{name}"))]),
+        _ => None,
+    }
+}
+
+/// A key condition allows `=`, `<`, `<=`, `>` and `>=`, and refuses `<>` with
+/// this. A second condition on the same attribute is reported first
+/// (measured 2026-11-11: `pk = :a AND pk <> :b` answers the
+/// one-condition-per-key message).
+const NE_UNSUPPORTED: &str =
+    "Invalid KeyConditionExpression: Unsupported operator on KeyCondition: NE";
+
+/// The refusal of a clause with no comparison operator.
+const EXPECTED_COMPARISON_OPERATOR: &str =
+    "Invalid KeyConditionExpression: expected comparison operator";
 
 fn parse_key_operand(
     tokens: &[Token],

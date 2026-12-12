@@ -20,8 +20,9 @@ pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
-    check_configured_store, check_configured_store_read_only, maintenance, migrate_legacy,
-    read_identity_bounded, reconciler, store_identity, store_maintenance, sync,
+    check_configured_store, check_configured_store_read_only, check_restore_override_kinds,
+    maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
+    store_maintenance, sync,
 };
 mod backup_requests;
 pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
@@ -36,8 +37,13 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+// The export file writer of `import_export`'s file I/O, which the WebAssembly
+// build does not compile.
+#[cfg(not(target_arch = "wasm32"))]
+mod export_file;
 mod expression_helpers;
 mod get_item;
+mod gsi_create_keys;
 mod gsi_updates;
 mod import_export;
 // The filesystem helpers of import/export; the WebAssembly build has no
@@ -45,8 +51,11 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+#[cfg(test)]
+mod index_read_stale_key_info_tests;
 mod int32_member;
 mod item_authorizer;
+mod java_hash_order;
 mod legacy_filter;
 mod list_tables;
 #[cfg(feature = "partiql")]
@@ -76,6 +85,7 @@ mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod table_lifecycle;
 mod tagging;
 mod transact_get_items;
 mod transact_write_helpers;
@@ -98,16 +108,16 @@ pub use describe_endpoints::handle_describe_endpoints;
 pub use describe_limits::handle_describe_limits;
 pub use describe_table::handle_describe_table;
 pub use get_item::handle_get_item;
-pub use import_export::{handle_export_table, handle_import_table};
+pub use import_export::{check_import_table_name, handle_export_table, handle_import_table};
 pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
-pub use query::handle_query;
+pub use query::{handle_query, refuse_duplicate_key_condition};
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
     CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
-    handle_search_vectors,
+    handle_search_vectors, search_vectors_lacks_required_member,
 };
 #[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
 pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
@@ -323,8 +333,20 @@ pub(crate) fn validate_enum_fields(
     body: &serde_json::Value,
     fields: &[EnumField<'_>],
 ) -> Result<(), DynamoDbError> {
-    let Some(obj) = body.as_object() else {
+    let errors = enum_clauses(body, fields);
+    if errors.is_empty() {
         return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        extenddb_core::error::validation_errors_detected(&errors),
+    ))
+}
+
+/// The violation clauses of [`validate_enum_fields`], in the order of
+/// `fields`, for a caller that joins them with the clauses of other members.
+pub(crate) fn enum_clauses(body: &serde_json::Value, fields: &[EnumField<'_>]) -> Vec<String> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
     };
     let mut errors: Vec<String> = Vec::new();
     for field in fields {
@@ -342,12 +364,7 @@ pub(crate) fn validate_enum_fields(
             });
         }
     }
-    if errors.is_empty() {
-        return Ok(());
-    }
-    Err(DynamoDbError::ValidationException(
-        extenddb_core::error::validation_errors_detected(&errors),
-    ))
+    errors
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept

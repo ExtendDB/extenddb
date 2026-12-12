@@ -79,6 +79,23 @@ fn update_refs_in_expression_order() {
             "{U}An expression attribute name used in the document path is not defined; attribute name: #n"
         )
     );
+    // us-east-1, 2026-12-01 and 2026-12-09, each sent twice, on UpdateItem and
+    // TransactWriteItems: an undefined reference comes ahead of a path conflict,
+    // and a path's name ahead of a later value or of its own value.
+    let value = |v: &str| {
+        format!(
+            "{U}An expression attribute value used in expression is not defined; attribute value: :{v}"
+        )
+    };
+    let name = |v: &str| {
+        format!(
+            "{U}An expression attribute name used in the document path is not defined; attribute name: #{v}"
+        )
+    };
+    assert_eq!(update_err("SET a.b = :q, a[0] = :v", &m), value("q"));
+    assert_eq!(update_err("SET #u = :v, y = :q", &m), name("u"));
+    assert_eq!(update_err("SET #u = #z", &m), name("u"));
+    assert_eq!(update_err("SET x = :q + #z", &m), value("q"));
 }
 
 #[test]

@@ -119,10 +119,49 @@
 # waits for its next request, so SDK connection pools see idle connections
 # closed after it (they reopen transparently), and it is the HTTP/2 keep-alive
 # PING interval and timeout, so a stalled HTTP/2 connection is closed within
-# twice the value. Must be at least 1 and at most 86400 (a day); the server
-# refuses a larger value at startup, because the per-connection timers add it
-# to the current instant and a value near `u64::MAX` overflows that addition.
+# twice the value. The server runs up to 4096 requests at once, and the same
+# value bounds how long a request beyond those waits for a slot before it is
+# answered HTTP 503 ServiceUnavailable without running. Must be at least 1 and
+# at most 86400 (a day); the server refuses a larger value at startup, because
+# the per-connection timers add it to the current instant and a value near
+# `u64::MAX` overflows that addition.
 # request_timeout_secs = 30
+
+# What `serve` does with a catalog behind the binary: `refuse` exits 3 and
+# names the pending migrations, and `apply` runs them at startup as
+# `migrate --yes` does. A dev-mode build defaults to `apply`.
+# `serve --migrate` sets `apply` for one run. Under both values `serve`
+# refuses a catalog that is NeedsAttention, Changed, WrittenByOlderRelease,
+# AheadIncompatible or Uninitialized, except that a dev-mode build creates a
+# catalog in a missing or empty database file; see the
+# [upgrade manual](./manuals/07-upgrade-manual.md#applying-migrations-at-startup).
+# catalog_upgrade = "refuse"
+
+# Under `apply`, the seconds a `serve` run may spend in all its waits together
+# (for the migration lock, for running servers, and on PostgreSQL for an
+# earlier migrator's statements) before it exits 6; 0 makes one attempt; at
+# most 86400.
+# catalog_upgrade_lock_timeout = 60
+
+# Developer-mode builds only. A single string of comma-separated bare host
+# names (no port, scheme or wildcard) a browser request may use, beyond an IP
+# address, `localhost` and any `.localhost` name. A dev-mode server refuses a
+# browser request (one carrying an `Origin` or `Sec-Fetch-Site` header) whose
+# host is none of these, and checks every request to `/management` and
+# `/metrics` the same way whether or not it carries either header. This keeps
+# a page whose name resolves to the loopback address from driving the local
+# server. A listed name is trusted for browser requests as `localhost` is.
+# List a name that resolves to the loopback address only when you control
+# that resolution where the browser runs, such as a hosts-file entry, and do
+# not list a single-label Compose service name for a browser on the host. A
+# client in another container needs no listed name for the management routes
+# or `/metrics` if it uses an IP address, such as the dev container's
+# address, or runs `extenddb manage --endpoint http://127.0.0.1:18080` in the
+# dev container with `docker exec`. Entries that are not bare host names are
+# dropped with a startup warning. A production build does not use the value,
+# but an array or a table still stops it at startup. Environment override:
+# `EXTENDDB__SERVER__DEV_ALLOWED_HOSTS`. No default.
+# dev_allowed_hosts = "app.test,api.test"
 
 [server.tls]
 # Transport Layer Security (TLS) is mandatory. `extenddb init` generates a
@@ -400,8 +439,8 @@
 # settings row with the KEK in this file. Set it only after
 # `extenddb encryption-key switch --yes` completes. A leading `~` expands as
 # in the TLS key path. The configuration refuses a path that is relative
-# after that expansion, because `serve` changes its working directory to `/`
-# when it detaches. An in-memory SQLite catalog refuses this key. No default.
+# after that expansion. An in-memory SQLite catalog refuses this key. No
+# default.
 # key_file = "/etc/extenddb/kek"
 
 # With `key_file` set, refuse to start when the locked key store that holds
@@ -705,8 +744,7 @@
 # user with mode 0700, and sit under directories owned by root or by that
 # user which others cannot write to; the server refuses anything else at
 # startup. A relative path, like a relative `spool_path`, is resolved against
-# the working directory the server was started from (the daemon's own working
-# directory is `/`). No default.
+# the working directory the server was started from. No default.
 # path = "/var/lib/extenddb/backups"
 
 # [backup.store.s3]

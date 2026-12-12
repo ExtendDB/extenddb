@@ -119,6 +119,7 @@ pub trait CredentialStore: Send + Sync {
 /// cache's region, which is this server's region.
 pub struct BuiltinAuthProvider {
     credentials: CachedCredentialStore,
+    ignore_clock_skew: bool,
 }
 
 impl BuiltinAuthProvider {
@@ -127,7 +128,18 @@ impl BuiltinAuthProvider {
     /// the service rejects a scope for a region other than the endpoint's.
     #[must_use]
     pub fn new(credentials: CachedCredentialStore) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            ignore_clock_skew: false,
+        }
+    }
+
+    /// Skip the ±15 minute `X-Amz-Date` check; the signature is still verified.
+    /// A captured request can then be replayed at any time: dev-mode only.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
+        self
     }
 }
 
@@ -144,8 +156,31 @@ impl AuthProvider for BuiltinAuthProvider {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(DynamoDbError::missing_authentication_token)?;
 
-        // Parse Authorization header
-        let parsed = sigv4::parse::parse_authorization(auth_header)?;
+        // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
+        // DynamoDB reads the parts by position on these operations when the
+        // body is a valid request for the operation, and by key otherwise and
+        // on the other operations. The body is not checked here, so these
+        // operations read the parts by position whatever the body holds (see
+        // docs/differences-from-dynamodb.md).
+        let by_position = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+            .is_some_and(|operation| {
+                matches!(
+                    operation,
+                    "PutItem"
+                        | "GetItem"
+                        | "DeleteItem"
+                        | "UpdateItem"
+                        | "Query"
+                        | "Scan"
+                        | "BatchGetItem"
+                        | "TransactGetItems"
+                        | "TransactWriteItems"
+                )
+            });
+        let parsed = sigv4::parse::parse_authorization(auth_header, by_position)?;
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key
@@ -158,7 +193,7 @@ impl AuthProvider for BuiltinAuthProvider {
         //
         // Validate timestamp (within 15 minutes). The X-Amz-Date value it
         // returns is what the scope date is compared against.
-        let timestamp = sigv4::verify::validate_timestamp(headers)?;
+        let timestamp = sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew)?;
 
         // The credential scope must name this server's region, the dynamodb
         // service and the date of X-Amz-Date; the service reports every

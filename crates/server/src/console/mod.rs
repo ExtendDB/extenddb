@@ -19,6 +19,8 @@ pub mod docs_embed;
 mod html;
 mod pages;
 pub mod session;
+#[cfg(test)]
+mod style_tests;
 
 use std::sync::Arc;
 
@@ -32,12 +34,36 @@ use session::SessionStore;
 /// The Content-Security-Policy of the console's HTML pages. Scripts run only
 /// from the server's own origin, and an inline script, an event handler
 /// attribute or a `javascript:` URL does not run. The console's scripts are
-/// the two files under `/console/assets/`. Styles can still be inline,
-/// because the pages use `style` attributes. Forms post to the server's own
+/// two of the files under `/console/assets/`. Styles load only from its
+/// third file, `console.css`, so an inline style attribute or a style
+/// element has no effect. A script may still set a style through `element.style`,
+/// which this policy does not govern. Forms post to the server's own
 /// origin, and no page loads a plugin or shows in a frame.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
-     style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
+     style-src 'self'; img-src 'self' data:; connect-src 'self'; \
      base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// Render a standalone 403 page for a browser request the dev-mode host guard
+/// refused before any session exists. `message` is the guard's own text, which
+/// names the host and the setting; it is HTML-escaped here.
+pub(crate) fn host_refused_page(message: &str) -> String {
+    let content = format!(
+        r#"<div class="con-box-refused">
+<div class="card">
+<h1>Request refused</h1>
+{alert}
+</div>
+</div>"#,
+        alert = html::alert_error(message),
+    );
+    html::layout_full(
+        "Request refused",
+        r#"<nav><span class="brand">extenddb Console</span></nav>"#,
+        &content,
+        None,
+        None,
+    )
+}
 
 /// Shared state for console handlers.
 pub struct ConsoleState {
@@ -183,7 +209,8 @@ pub fn router() -> Router<Arc<ConsoleState>> {
             "/accounts/{id}/roles/{name}/policies/{policy}/delete",
             post(pages::delete_role_policy),
         )
-        // Scripts (accessible without login: the files are the repository's)
+        // Scripts and the stylesheet (accessible without login: the files are
+        // the repository's)
         .route(
             "/assets/console.js",
             get(|| async { script(include_str!("assets/console.js")) }),
@@ -191,6 +218,10 @@ pub fn router() -> Router<Arc<ConsoleState>> {
         .route(
             "/assets/metrics.js",
             get(|| async { script(include_str!("assets/metrics.js")) }),
+        )
+        .route(
+            "/assets/console.css",
+            get(|| async { stylesheet(include_str!("assets/console.css")) }),
         )
 }
 
@@ -201,6 +232,18 @@ fn script(body: &'static str) -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// The stylesheet of the console, cached the same way as a script.
+fn stylesheet(body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
         ],
         body,
@@ -245,10 +288,26 @@ mod tests {
         }
         assert_eq!(
             CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+            "default-src 'none'; script-src 'self'; style-src 'self'; \
              img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; \
              frame-ancestors 'none'"
         );
+    }
+
+    /// The stylesheet is served as CSS and is not an HTML page, so it gets no
+    /// policy header, like a script.
+    #[test]
+    fn the_stylesheet_is_css_and_gets_no_policy() {
+        let response = stylesheet(include_str!("assets/console.css"));
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        assert!(html_policy(&response).is_none());
     }
 
     /// The scripts read the names that the pages and the server write: the
