@@ -3399,6 +3399,8 @@ impl MongoEngine {
             .and_then(|d| d.get("_id").ok().flatten())
             .and_then(|id| bson::Bson::try_from(id.to_raw_bson()).ok());
 
+        restore_backfill::test_hold(context.index_id, restore_backfill::HoldPoint::Read).await;
+
         // The test gate is outside any transaction. It lets an API test commit
         // a DeleteItem after this batch has been read but before the per-item
         // claim transaction begins, without consuming transaction lifetime.
@@ -3408,7 +3410,7 @@ impl MongoEngine {
         }
 
         let mut skipped_items = 0usize;
-        let mut restore_rows = restore_backfill::RestoreRows::new(&self.data_db, &idx_coll_name);
+        let mut restore_rows = restore_backfill::RestoreRows::new(self, context.index_id);
         for (n, raw) in docs.iter().enumerate() {
             restore_backfill::pace(restore, n).await;
             // A stored document that does not decode fails the batch, as a
