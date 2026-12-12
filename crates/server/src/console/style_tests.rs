@@ -271,6 +271,7 @@ async fn the_router_serves_the_stylesheet_without_a_session() {
         docs_store: None,
         auth_cache: f.auth_cache.clone(),
         metrics: Arc::new(MetricsCollector::new()),
+        max_policy_document_bytes: extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
         secure_cookies: false,
     });
     let app = Router::new().nest("/console", super::router().with_state(state));

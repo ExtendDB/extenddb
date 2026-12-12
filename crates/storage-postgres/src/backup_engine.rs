@@ -39,10 +39,11 @@ use futures::future::BoxFuture;
 use crate::PostgresEngine;
 use crate::catalog_json::{escape_json, from_catalog_json, to_catalog_json, unescape_json};
 use crate::create_table::{RestoreRegistration, RestoreSource};
-use crate::data::key_text::{composite_pk_to_text, holds_nul_key, parse_sk};
+use crate::data::gsi_build::indexable;
+use crate::data::key_text::{composite_pk_to_text, parse_sk};
 use crate::data::{
-    all_sort_key_info, data_table_name, index_table_name, insert_index_rows_multi,
-    item_has_index_keys, json_to_item, project_item_for_index, table_storage_relations,
+    all_sort_key_info, data_table_name, index_table_name, insert_index_rows_multi, json_to_item,
+    project_item_for_index, table_storage_relations,
 };
 
 /// Convert a `PostgreSQL` `TIMESTAMPTZ` to epoch seconds as `f64`, keeping the
@@ -242,13 +243,12 @@ pub(crate) async fn insert_restore_rows(
 
     for idx in indexes {
         let idx_sks = all_sort_key_info(&idx.key_schema, attribute_definitions);
-        // An item whose key for the index holds U+0000 is left out of it, as
-        // the backfill leaves it out (`gsi_build::indexable`).
+        // An item whose key for the index is missing, empty, of another type
+        // than declared or holds U+0000 is left out of it, as the backfill
+        // leaves it out.
         let projected: Vec<(&Item, Item)> = batch
             .iter()
-            .filter(|(item, _)| {
-                item_has_index_keys(item, &idx.key_schema) && !holds_nul_key(item, &idx.key_schema)
-            })
+            .filter(|(item, _)| indexable(item, &idx.key_schema, attribute_definitions))
             .map(|(item, _)| {
                 (
                     item,
