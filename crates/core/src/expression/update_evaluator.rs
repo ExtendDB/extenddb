@@ -32,11 +32,25 @@ pub(crate) fn apply_update(
     // then applies the results. This means `SET a = :v, b = a` assigns `b`
     // the *original* value of `a`, not the value just written by the first clause.
     let snapshot = item.clone();
+    // A SET of an index past the end of a list appends. The service appends
+    // the values for one list in index order, whatever the clause order, and
+    // reads every SET path in the list as it was: `SET l[7] = :x, l[5] = :y`
+    // on a list of five stores `[a, b, c, d, e, Y, X]`, and
+    // `SET l[7] = :m, l[5].a = :y` is refused (measured 2026-12-12). So those
+    // clauses are applied after the other SET clauses, in index order.
+    let mut appends = Vec::new();
     for action in actions {
         if let UpdateAction::Set { path, value } = action {
             let resolved_value = evaluate_set_value(value, &snapshot, maps)?;
-            set_path(item, path, resolved_value, maps)?;
+            match index_past_the_end(path, &snapshot, maps)? {
+                Some(index) => appends.push((index, path, resolved_value)),
+                None => set_path(item, path, resolved_value, maps)?,
+            }
         }
+    }
+    appends.sort_by_key(|(index, ..)| *index);
+    for (_, path, value) in appends {
+        set_path(item, path, value, maps)?;
     }
     for action in actions {
         if let UpdateAction::Remove { path } = action {
@@ -485,6 +499,22 @@ fn navigate_to_parent_map<'a>(
         AttributeValue::M(map) => Ok(Some(map)),
         _ => Ok(None),
     }
+}
+
+/// The index that `path` ends in, when it is past the end of the list that
+/// `snapshot` holds at the parent of `path`.
+fn index_past_the_end(
+    path: &[PathElement],
+    snapshot: &BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+) -> Result<Option<usize>, DynamoDbError> {
+    let Some((PathElement::Index(index), parent)) = path.split_last() else {
+        return Ok(None);
+    };
+    Ok(match resolve_path_to_value(parent, snapshot, maps)? {
+        Some(AttributeValue::L(list)) if *index >= list.len() => Some(*index),
+        _ => None,
+    })
 }
 
 /// Set a value at a document path, creating intermediate maps as needed.
