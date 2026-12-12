@@ -6,10 +6,10 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::expression::PathElement;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, tokenize_for};
 use extenddb_core::types::{
-    IndexType, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
+    IndexType, KeyType, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
 use extenddb_storage::error::StorageError;
 
@@ -18,7 +18,7 @@ use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
-    unresolved_index_error, validate_query_select_index_support,
+    index_read_result, unresolved_index_error, validate_query_select_index_support,
 };
 use crate::legacy_filter::{
     desugar_key_conditions, reject_empty_key_values, reject_query_filter_on_key,
@@ -61,19 +61,10 @@ pub async fn handle_query(
     } = request_checks::check_request(body, &ctx.limits)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
-    // The checks above run ahead of the lookup, but the filter check skips an
-    // empty FilterExpression. On a table that does not exist, Amazon DynamoDB
-    // answers an empty filter with the empty-expression error (measured
-    // 2026-12-03), which the tokenizer gives.
-    let key_info = match ctx.table_key_info(&input.table_name).await {
-        Ok(key_info) => key_info,
-        Err(err) => {
-            if input.filter_expression.as_deref() == Some("") {
-                tokenize_for("", ctx.limits.max_expression_tokens, ExpressionKind::Filter)?;
-            }
-            return Err(storage_err_to_dynamo(err));
-        }
-    };
+    let key_info = ctx
+        .table_key_info(&input.table_name)
+        .await
+        .map_err(storage_err_to_dynamo)?;
 
     // GSI/LSI: resolve index metadata if querying a secondary index.
     // Uses table_id from pre-fetched key_info to skip redundant table lookup (P118 #4).
@@ -95,7 +86,9 @@ pub async fn handle_query(
                 Err(err @ StorageError::IndexNotFound(_)) => {
                     match classify_unresolved_index_read(ctx, &key_info, idx_name).await? {
                         VectorIndexReadRefusal::NotFound => {
-                            return Err(unresolved_index_error(ctx, &key_info, err).await);
+                            return Err(storage_err_to_dynamo(
+                                unresolved_index_error(ctx, &key_info, err).await,
+                            ));
                         }
                         // Query refuses a backfilling vector index with the same
                         // message as an active one (measured 2026-08-20; Scan
@@ -146,13 +139,24 @@ pub async fn handle_query(
         key_info.clone()
     };
 
+    // A key condition with no equality on the HASH attribute of the key schema
+    // queried skips the classification below, and `refuse_without_hash_equality`
+    // refuses it. Legacy KeyConditions always has that equality, or its desugar
+    // below refuses it.
+    let lacks_hash_equality = matches!(
+        &key_condition_expression,
+        Some(Ok(kc)) if kc.lacks_hash_equality(&query_key_info.key_schema, &maps.names)
+    );
+
     // The key condition: parsed above from KeyConditionExpression, or
     // desugared here from legacy KeyConditions, which needs the key schema
     // and the attribute types of the queried table or index.
     let (mut key_condition, legacy_kc_maps) = match key_condition_expression {
         // Parsed and checked above. A fault in its shape answers here, after
-        // the table checks (measured 2026-11-23: `pk > :a` on a table that does
-        // not exist answers ResourceNotFoundException).
+        // the table checks. A key condition with no equality on the HASH
+        // attribute is refused below, also after the table checks (measured
+        // 2026-11-23: `pk > :a` on a table that does not exist answers
+        // ResourceNotFoundException).
         Some(parsed) => (parsed?, None),
         None => {
             let Some(ref kc) = input.key_conditions else {
@@ -240,26 +244,38 @@ pub async fn handle_query(
         &query_key_info.attribute_definitions
     };
     let check_types_here = multipart || legacy_kc_maps.is_some();
-    key_condition.resolve_key_schema_with(
-        &query_key_info.key_schema,
-        &effective_maps.names,
-        |path, value| {
-            if check_types_here {
-                check_key_value_type(path, value, type_definitions, effective_maps)
-            } else {
-                Ok(())
+    // A key condition with no equality clause, and on a schema with one HASH
+    // attribute an equality on another attribute paired with a non-equality
+    // on the HASH attribute (`sk = :x AND pk > :y`), has no partition key
+    // clause to assign or check. It skips the classification and the value
+    // checks here and is refused after the expression validations below,
+    // where the key schema picks the wording (measured 2026-10-23: an unused
+    // value, an invalid FilterExpression or ProjectionExpression and an
+    // invalid Select are reported ahead of it, and an unused value and an
+    // invalid FilterExpression ahead of a wrong-typed value in its clause on
+    // the HASH attribute). See `refuse_without_hash_equality`.
+    if !lacks_hash_equality {
+        key_condition.resolve_key_schema_with(
+            &query_key_info.key_schema,
+            &effective_maps.names,
+            |path, value| {
+                if check_types_here {
+                    check_key_value_type(path, value, type_definitions, effective_maps)
+                } else {
+                    Ok(())
+                }
+            },
+        )?;
+        // On a single-attribute key schema, validate that the partition key is
+        // referenced in the condition. The classifier has already required an
+        // equality on every HASH attribute of a multi-attribute one.
+        if !multipart {
+            let pk_resolved = resolve_path_attr_name(&key_condition.pk_path, &effective_maps.names);
+            if pk_resolved.as_deref() != Some(pk_attr.as_str()) {
+                return Err(DynamoDbError::ValidationException(
+                    extenddb_core::error::missed_key_schema_element(pk_attr),
+                ));
             }
-        },
-    )?;
-    // On a single-attribute key schema, validate that the partition key is
-    // actually referenced in the condition. The classifier has already required
-    // an equality on every HASH attribute of a multi-attribute one.
-    if !multipart {
-        let pk_resolved = resolve_path_attr_name(&key_condition.pk_path, &effective_maps.names);
-        if pk_resolved.as_deref() != Some(pk_attr.as_str()) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Query condition missed key schema element: {pk_attr}"
-            )));
         }
     }
 
@@ -278,6 +294,20 @@ pub async fn handle_query(
         input.index_name.is_some(),
         extenddb_core::validation::IS_QUERY,
     )?;
+
+    // A key condition that skipped the classification above is refused here,
+    // the key schema of the table or index queried picking the wording. An
+    // ExclusiveStartKey or a key value size is checked after it (measured
+    // 2026-10-23). Legacy KeyConditions is desugared above with an equality
+    // clause, or refused there, so it never lacks the HASH equality.
+    if lacks_hash_equality {
+        refuse_without_hash_equality(
+            &key_condition,
+            &query_key_info.key_schema,
+            &query_key_info.attribute_definitions,
+            effective_maps,
+        )?;
+    }
 
     // An empty legacy KeyConditions key value, then a legacy QueryFilter on a
     // key of the queried table or index. The service reports both after the
@@ -390,7 +420,7 @@ pub async fn handle_query(
         input.exclusive_start_key.as_ref(),
         &post,
         |cursor, count| {
-            ctx.storage.query(
+            let read = ctx.storage.query_rows(
                 &query_key_info,
                 &key_condition,
                 &combined_maps,
@@ -398,7 +428,9 @@ pub async fn handle_query(
                 Some(count),
                 cursor,
                 input.index_name.as_deref(),
-            )
+            );
+            let key_info = &key_info;
+            Box::pin(async move { index_read_result(ctx, key_info, read.await).await })
         },
     )
     .await?;
@@ -534,6 +566,33 @@ pub(crate) fn check_key_value_type(
     }
 }
 
+/// Refuse a key condition with no equality on the HASH attribute, which
+/// `handle_query` passes here after the expression validations, in the
+/// service's two steps:
+///
+/// 1. On a key schema with one HASH and at most one RANGE attribute, a value
+///    in a clause on the HASH attribute whose type differs from the
+///    attribute's definition. The parse refused a `begins_with` value that is
+///    not a string or a binary value.
+/// 2. The key schema's wording (`KeyCondition::refuse_without_hash_equality`).
+///
+/// `tests/python/test_query_lone_non_equality.py` lists the measured rows.
+fn refuse_without_hash_equality(
+    key_condition: &extenddb_core::expression::KeyCondition,
+    key_schema: &[extenddb_core::types::KeySchemaElement],
+    attribute_definitions: &[extenddb_core::types::AttributeDefinition],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    if !extenddb_core::types::is_multipart_key_schema(key_schema)
+        && let Some(hash) = key_schema.iter().find(|ks| ks.key_type == KeyType::Hash)
+    {
+        for (path, value) in key_condition.operands_naming(&hash.attribute_name, &maps.names) {
+            check_key_value_type(path, value, attribute_definitions, maps)?;
+        }
+    }
+    key_condition.refuse_without_hash_equality(key_schema, &maps.names)
+}
+
 /// Reject an explicitly empty `KeyConditionExpression` with DynamoDB's exact
 /// message. An absent expression (`None`) is allowed here; required-ness is
 /// enforced later. Only the empty-string case (`Some("")`) is rejected, and it
@@ -580,9 +639,91 @@ mod empty_key_condition_tests {
 }
 
 #[cfg(test)]
+mod no_hash_equality_tests;
+
+#[cfg(test)]
 #[path = "query_begins_with_tests.rs"]
 mod begins_with_tests;
 
 #[cfg(test)]
 #[path = "query_gate_tests.rs"]
 mod gate_tests;
+
+#[cfg(test)]
+mod exclusive_start_key_tests {
+    use extenddb_core::error::{DynamoDbError, INVALID_START_KEY};
+    use extenddb_core::types::{MULTI_ATTRIBUTE_VALUE, QueryInput, ScanInput};
+    use serde_json::json;
+
+    // The production deserialize path (serde_json::from_value + deserialize_error),
+    // exactly as query.rs and scan.rs run it.
+    fn query_err(esk: serde_json::Value) -> DynamoDbError {
+        serde_json::from_value::<QueryInput>(json!({
+            "TableName": "T",
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "p0"}},
+            "ExclusiveStartKey": esk,
+        }))
+        .map_err(crate::deserialize_error)
+        .unwrap_err()
+    }
+    fn scan_err(esk: serde_json::Value) -> DynamoDbError {
+        serde_json::from_value::<ScanInput>(json!({ "TableName": "T", "ExclusiveStartKey": esk }))
+            .map_err(crate::deserialize_error)
+            .unwrap_err()
+    }
+
+    /// The engine maps the descriptor count refusals and an empty `NS` to a
+    /// `ValidationException`, on Query and Scan. The core table pins the full
+    /// set of shapes.
+    #[test]
+    fn start_key_refusals_are_validation_exceptions() {
+        let multi = format!("{INVALID_START_KEY}: {MULTI_ATTRIBUTE_VALUE}");
+        for (esk, text) in [
+            (
+                json!({"pk": {"L": [{"X": "1"}]}}),
+                "The provided starting key is invalid: Supplied AttributeValue is empty, \
+                 must contain exactly one of the supported datatypes",
+            ),
+            (json!({"pk": {"S": "a", "N": "1"}}), multi.as_str()),
+            (
+                json!({"pk": {"NS": []}}),
+                "One or more parameter values were invalid: An number set  may not be empty",
+            ),
+        ] {
+            for err in [query_err(esk.clone()), scan_err(esk.clone())] {
+                match err {
+                    DynamoDbError::ValidationException(m) => assert_eq!(m, text, "{esk}"),
+                    other => panic!("expected ValidationException for {esk}, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_and_absent_start_keys_deserialize() {
+        use extenddb_core::types::AttributeValue;
+        let q: QueryInput = serde_json::from_value(json!({
+            "TableName": "T",
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "p0"}},
+            "ExclusiveStartKey": {"pk": {"S": "k"}},
+        }))
+        .unwrap();
+        assert_eq!(
+            q.exclusive_start_key.unwrap().get("pk"),
+            Some(&AttributeValue::S("k".to_owned()))
+        );
+        // Absent and explicit null both deserialize to None, for Query and Scan.
+        let q2: QueryInput = serde_json::from_value(json!({
+            "TableName": "T",
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "p0"}},
+        }))
+        .unwrap();
+        assert!(q2.exclusive_start_key.is_none());
+        let s: ScanInput =
+            serde_json::from_value(json!({ "TableName": "T", "ExclusiveStartKey": null })).unwrap();
+        assert!(s.exclusive_start_key.is_none());
+    }
+}
