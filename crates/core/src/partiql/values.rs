@@ -254,7 +254,9 @@ fn number_set(members: &BTreeSet<String>, path: &str, sets: Written) -> Result<(
     let mut values = HashSet::with_capacity(members.len());
     // A zero past the scale is `0` in PartiQL; the parser leaves one as
     // written when its set holds two zeros, so it is listed as written.
-    let repeated = members.iter().any(|text| !values.insert(member_value(text)));
+    let repeated = members
+        .iter()
+        .any(|text| !values.insert(member_value(text)));
     if !repeated {
         return Ok(());
     }

@@ -439,7 +439,12 @@ fn a_negative_zero_decimal_comes_in_statement_order_with_the_number_rules() {
 
 #[test]
 fn a_member_reads_as_zero_past_the_scale_and_as_its_normalized_text_otherwise() {
-    for zero in ["0", "00000000000000E-131", "0.0", &format!("0.{}", "0".repeat(131))] {
+    for zero in [
+        "0",
+        "00000000000000E-131",
+        "0.0",
+        &format!("0.{}", "0".repeat(131)),
+    ] {
         assert_eq!(member_value(zero), "0", "{zero}");
     }
     assert_eq!(member_value("1.50"), "1.5");
