@@ -94,7 +94,7 @@ pub const LIST_STREAMS_START_ARN_MIN_LEN: usize = 37;
 /// Longest `ExclusiveStartStreamArn` of `ListStreams` the service accepts.
 /// A value of 1025 characters is refused (measured 2026-11-21 in us-east-1);
 /// a value of exactly 1024 was not sent.
-const LIST_STREAMS_START_ARN_MAX_LEN: usize = 1024;
+pub const LIST_STREAMS_START_ARN_MAX_LEN: usize = 1024;
 
 /// The member constraint faults of a `ListStreams` request, `limit` first.
 /// The service lists every one under one `N validation errors detected`

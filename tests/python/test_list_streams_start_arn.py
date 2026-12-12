@@ -9,7 +9,9 @@ A value of 37 to 1024 characters that is not a stream ARN is `Invalid
 StreamArn` (1024 itself was not sent); under 37 characters it gets the
 model's length sentence whatever its shape, including a table segment that
 fails the pattern or carries U+0000; over 1024 characters it gets the maximum
-length sentence, for any shape. `Limit` 0 beside a start ARN under 37
+length sentence, for any shape (measured for a table ARN padded to 1025
+characters; the shapes with a bad table segment or U+0000 follow the same rule
+here and were not sent). `Limit` 0 beside a start ARN under 37
 characters is answered with both sentences, `limit` first, under `2
 validation errors detected`; beside a table ARN it is answered alone.
 U+0000 inside a stream ARN of 37 characters or more (table segment or
@@ -101,6 +103,9 @@ REFUSED = [
     ("35 characters, blank table segment, with TableName", "arn:aws:dynamodb:::table/ /stream/x", {"TableName": "{name}"}, LENGTH_37),
     ("1025 characters, not an arn", "x" * 1025, {}, LENGTH_1024),
     ("3000 characters, not an arn", "x" * 3000, {}, LENGTH_1024),
+    ("over 1024 characters, spaces in the table segment", "{prefix}" + " " * 1000 + "/stream/{label}", {}, LENGTH_1024),
+    ("over 1024 characters, nul in the label", "{stream}" + NUL + "x" * 1000, {}, LENGTH_1024),
+    ("over 1024 characters, nul in the table segment", "{prefix}a" + NUL + "b" + "x" * 1000 + "/stream/{label}", {}, LENGTH_1024),
 ]
 
 ACCEPTED = [
