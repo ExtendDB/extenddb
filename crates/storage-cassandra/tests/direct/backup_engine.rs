@@ -2128,7 +2128,7 @@ async fn test_restore_heartbeat_runs_during_target_ddl() {
 
 /// A store identity no other test's rows carry, so a store-scoped listing
 /// in the shared catalog keyspace sees only this test's rows.
-fn unique_store() -> StoreIdentity {
+pub(crate) fn unique_store() -> StoreIdentity {
     StoreIdentity {
         store_kind: StoreKind::Filesystem,
         store_root: format!(
@@ -8353,7 +8353,7 @@ async fn test_the_registrations_sweep_removes_stale_entries_and_keeps_a_live_one
 
 /// An AVAILABLE catalog-index backup row (`store_kind` set) for `table`, the
 /// row a store-backed restore registers against.
-async fn available_index_backup(
+pub(crate) async fn available_index_backup(
     engine: &CassandraEngine,
     account_id: &str,
     table: &str,

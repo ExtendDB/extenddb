@@ -50,6 +50,38 @@ mod index_delay_reads;
 mod index_propagation_setting;
 #[path = "direct/keyspace_migrations.rs"]
 mod keyspace_migrations;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_claimed_clock.rs"]
+mod large_item_claimed_clock;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_claim.rs"]
+mod large_item_delete_claim;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_hold_insert.rs"]
+mod large_item_delete_hold_insert;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_hold_lost.rs"]
+mod large_item_delete_hold_lost;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_outcomes.rs"]
+mod large_item_delete_outcomes;
+#[path = "direct/large_item_deletes.rs"]
+mod large_item_deletes;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_fence_race.rs"]
+mod large_item_fence_race;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_pauses.rs"]
+mod large_item_pauses;
+#[path = "direct/large_item_restore.rs"]
+mod large_item_restore;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_split_faults.rs"]
+mod large_item_split_faults;
+#[path = "direct/large_item_support.rs"]
+mod large_item_support;
+#[path = "direct/large_item_writes.rs"]
+mod large_item_writes;
 #[path = "direct/metadata_engine.rs"]
 mod metadata_engine;
 #[path = "direct/metrics_store.rs"]
@@ -92,6 +124,12 @@ mod stream_disable;
 mod stream_endings;
 #[path = "direct/stream_ownership.rs"]
 mod stream_ownership;
+#[path = "direct/stream_split_record_batch.rs"]
+#[cfg(feature = "test-hooks")]
+mod stream_split_record_batch;
+#[path = "direct/stream_unstored_number.rs"]
+#[cfg(feature = "test-hooks")]
+mod stream_unstored_number;
 #[path = "direct/streams.rs"]
 mod streams;
 #[path = "direct/table_engine.rs"]

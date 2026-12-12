@@ -15,7 +15,7 @@ use super::ddl::data_table_name;
 use super::index::fetch_indexes_for_table;
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
-use crate::cassandra_util::{Stmt, batch};
+use crate::cassandra_util::Stmt;
 use crate::stream_util::stream_record_statement;
 
 /// Lifetime of the base-row claim an ordinary request holds while it commits
@@ -62,7 +62,7 @@ pub(crate) async fn ttl_claim_backoff(attempt: u32) {
     sleep_below(ttl_claim_window_ms(attempt)).await;
 }
 
-/// The claim of a put or update, from the moment its batch answers until its
+/// The claim of a put or update, from the moment its batches answer until its
 /// release answers ([`CassandraEngine::hold_ttl_claim`]).
 pub(crate) struct HeldTtlClaim<'a> {
     engine: &'a CassandraEngine,
@@ -105,10 +105,12 @@ impl Drop for HeldTtlClaim<'_> {
 /// again. Only after those retries is the conflict surfaced, as DynamoDB's
 /// `TransactionConflictException` (RFC-0003 §4.3).
 ///
-/// Without TTL the only possible owner is a real transaction, and the existing
-/// `TransactionCanceledException` behaviour is preserved.
-pub(crate) fn concurrent_owner_error(ttl_enabled: bool) -> StorageError {
-    if ttl_enabled {
+/// Without TTL the owner is a transaction, which keeps the existing
+/// `TransactionCanceledException` behaviour, or a large delete's hold
+/// ([`delete_hold_id`]), which is as short-lived as a TTL claim and answers
+/// the same retryable conflict.
+pub(crate) fn concurrent_owner_error(ttl_enabled: bool, owner: uuid::Uuid) -> StorageError {
+    if ttl_enabled || is_delete_hold(owner) {
         return StorageError::TransactionConflict(
             "Item is being modified by a concurrent operation".to_owned(),
         );
@@ -118,6 +120,18 @@ pub(crate) fn concurrent_owner_error(ttl_enabled: bool) -> StorageError {
         message: Some("Item is being modified by a concurrent transaction".to_owned()),
         item: None,
     }])
+}
+
+/// The owner a large delete on a table without TTL writes while it holds the
+/// row: a UUID of version 8, which no transaction and no TTL claim takes (both
+/// are version 4), so another writer that meets it retries.
+pub(crate) fn delete_hold_id() -> uuid::Uuid {
+    uuid::Builder::from_custom_bytes(rand::random::<[u8; 16]>()).into_uuid()
+}
+
+/// Whether `owner` is a large delete's hold ([`delete_hold_id`]).
+pub(crate) fn is_delete_hold(owner: uuid::Uuid) -> bool {
+    owner.get_version_num() == 8
 }
 
 impl CassandraEngine {
@@ -184,19 +198,17 @@ impl CassandraEngine {
         expected_item: Option<&Item>,
     ) -> Result<Option<uuid::Uuid>, StorageError> {
         let claim = uuid::Uuid::new_v4();
+        let seconds = super::write_batches::fault::hold_seconds(
+            &self.account_keyspace(&key_info.account_id),
+            TTL_REQUEST_CLAIM_SECONDS,
+        );
         let applied = match expected_item {
             Some(expected_item) => {
-                self.claim_ttl_item(
-                    key_info,
-                    key,
-                    expected_item,
-                    claim,
-                    Some(TTL_REQUEST_CLAIM_SECONDS),
-                )
-                .await?
+                self.claim_ttl_item(key_info, key, expected_item, claim, Some(seconds))
+                    .await?
             }
             None => {
-                self.claim_absent_ttl_item(key_info, key, claim, Some(TTL_REQUEST_CLAIM_SECONDS))
+                self.claim_absent_ttl_item(key_info, key, claim, Some(seconds))
                     .await?
             }
         };
@@ -339,8 +351,8 @@ impl CassandraEngine {
                 {
                     return Err(StorageError::ConditionFailed(old_item_opt));
                 }
-            } else if prepared_txn_id_opt.is_some() {
-                return Err(concurrent_owner_error(ttl_config.is_some()));
+            } else if let Some(owner) = prepared_txn_id_opt {
+                return Err(concurrent_owner_error(ttl_config.is_some(), owner));
             }
 
             // Evaluate condition against existing item (or empty if doesn't exist)
@@ -402,47 +414,54 @@ impl CassandraEngine {
                     }
                     return Ok(None);
                 };
-                // Taken from the version read above, before the fence, so a
-                // create of this key that commits after the delete stamps its
-                // index rows above these tombstones (`version::delete_stamp`).
-                let stamp = super::version::delete_stamp(version)?;
+                // The tombstones are stamped from the version read above, not
+                // from a clock read after the base row's delete, so a create of
+                // this key that commits after the delete stamps its index rows
+                // above them (`version::delete_stamp`). Refused here, before
+                // any write, when that version is the largest bigint.
+                super::version::delete_stamp(version)?;
                 self.update_partition_max_delete_timestamp_at(
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
-                    chrono::Utc::now().timestamp_millis(),
+                    super::version::now_micros() / 1_000,
                 )
                 .await?;
                 let fence_cql = format!(
                     "DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ? \
                      IF version = ? AND prepared_txn_id = null"
                 );
-                let fence_applied = self
-                    .occ_delete_lwt(&fence_cql, pk_text.as_ref(), Some(&sk), version)
-                    .await?;
-                if !fence_applied {
+                let delete = super::delete_effects::UnclaimedDelete {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    key,
+                    old_item: &old_item,
+                    sys_delay,
+                    version,
+                    stream,
+                };
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: Some((&sk, sk_col)),
+                };
+                let fence = self.occ_delete_lwt(&fence_cql, pk_text.as_ref(), Some(&sk), version);
+                let Some(enqueued) = self.run_unclaimed_delete(&delete, &row, fence).await? else {
                     // The row moved between the read and the fence. Re-read and
                     // re-evaluate (including any condition) rather than answer
                     // from the stale image.
                     return Err(StorageError::TransactionConflict(
                         "delete_item lost OCC race (sort key)".to_owned(),
                     ));
-                }
-                if !indexes.is_empty() || stream.is_some() {
-                    self.delete_item_secondary_effects(
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        Some(&old_item),
-                        stream,
-                        sys_delay,
-                        stamp,
-                    )
-                    .await?;
+                };
+                if enqueued > 0 {
+                    self.gsi_queue.notify_workers();
                 }
                 return Ok(if return_old { Some(old_item) } else { None });
             };
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros();
+            let mutation_timestamp = super::version::now_micros();
 
             // Delete the item (with index updates if needed).
             let delete_cql =
@@ -496,15 +515,18 @@ impl CassandraEngine {
                 )
                 .await?;
             } else {
-                use super::index::sk_to_value;
-                let delete_qv = cdrs_tokio::query::QueryValues::SimpleValues(vec![
-                    cdrs_tokio::types::value::Value::from(pk_text.as_str()),
-                    sk_to_value(&sk),
-                ]);
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: Some((&sk, sk_col)),
+                };
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch stays at the pinned mutation
-                // timestamp for the same reason as the claimed write path; the
-                // queue entries carry the version-domain stamp for the worker.
+                // took the fence above). Within the budget the batch stays at
+                // the pinned mutation timestamp for the same reason as the
+                // claimed write path; past it the batches carry the claim's
+                // write time (`held_at`). The queue entries carry the
+                // version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -514,92 +536,36 @@ impl CassandraEngine {
                             return Err(error);
                         }
                     };
-                let mut batch = batch().with_timestamp(mutation_timestamp);
-                batch = batch.add_query(delete_cql, delete_qv);
-
-                if !indexes.is_empty()
-                    && let Err(error) = super::index::sync_indexes(
-                        &mut batch,
-                        &data_keyspace,
-                        &key_info.key_schema,
-                        &key_info.attribute_definitions,
-                        &indexes,
-                        old_item_opt.as_ref(),
-                        None,
-                        sys_delay,
-                    )
-                {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
-                    return Err(error);
-                }
-
-                let async_enqueued = if indexes.is_empty() {
-                    0
-                } else {
-                    match super::index::enqueue_async_indexes(
-                        &self.session,
-                        &mut batch,
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        old_item_opt.as_ref(),
-                        None,
-                        sys_delay,
-                        delete_stamp,
-                    )
-                    .await
-                    {
-                        Ok(enqueued) => enqueued,
-                        Err(error) => {
-                            self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                                .await;
-                            return Err(error);
-                        }
-                    }
+                let ttl = ttl_config
+                    .as_ref()
+                    .map(|config| (config.attribute.as_str(), config.generation));
+                let effects = super::delete_effects::DeleteEffects {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    old_item: old_item_opt.as_ref(),
+                    sys_delay,
+                    index_stamp: None,
+                    queue_stamp: delete_stamp,
+                    ttl,
                 };
-
-                if let Some(config) = ttl_config.as_ref()
-                    && let Err(error) = super::ttl::add_ttl_queue_mutations(
-                        &mut batch,
-                        &data_keyspace,
-                        key_info,
-                        &config.attribute,
-                        config.generation,
-                        old_item_opt.as_ref(),
-                        None,
+                let result = self
+                    .run_claimed_delete(
+                        &row,
+                        &effects,
+                        stream_stmt.zip(stream_unstored),
+                        mutation_timestamp,
+                        ttl_claim,
                     )
-                {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
-                    return Err(error);
-                }
-
-                if let Some(stmt) = stream_stmt {
-                    batch =
-                        batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-                }
-
-                let built = match batch.build() {
-                    Ok(built) => built,
+                    .await;
+                let async_enqueued = match result {
+                    Ok(enqueued) => enqueued,
                     Err(error) => {
                         self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                             .await;
-                        return Err(StorageError::Internal(error.to_string()));
+                        return Err(error);
                     }
                 };
-                if let Err(error) = crate::stream_util::run_record_batches(
-                    &self.session,
-                    vec![built],
-                    stream_unstored,
-                    &key_info.account_id,
-                )
-                .await
-                {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
-                    return Err(StorageError::Internal(format!("Batch execution: {error}")));
-                }
                 // The row tombstone carries the pinned timestamp, which
                 // releases the claim whenever the local clock is not behind the
                 // coordinator's; the detached exact release covers the residue.
@@ -647,8 +613,8 @@ impl CassandraEngine {
                 {
                     return Err(StorageError::ConditionFailed(old_item_opt));
                 }
-            } else if prepared_txn_id_opt.is_some() {
-                return Err(concurrent_owner_error(ttl_config.is_some()));
+            } else if let Some(owner) = prepared_txn_id_opt {
+                return Err(concurrent_owner_error(ttl_config.is_some(), owner));
             }
 
             // Evaluate condition against existing item (or empty if doesn't exist)
@@ -700,37 +666,42 @@ impl CassandraEngine {
                     }
                     return Ok(None);
                 };
-                let stamp = super::version::delete_stamp(version)?;
+                super::version::delete_stamp(version)?;
                 self.update_partition_max_delete_timestamp_at(
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
-                    chrono::Utc::now().timestamp_millis(),
+                    super::version::now_micros() / 1_000,
                 )
                 .await?;
                 let fence_cql = format!(
                     "DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ? \
                      IF version = ? AND prepared_txn_id = null"
                 );
-                let fence_applied = self
-                    .occ_delete_lwt(&fence_cql, pk_text.as_ref(), None, version)
-                    .await?;
-                if !fence_applied {
+                let delete = super::delete_effects::UnclaimedDelete {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    key,
+                    old_item: &old_item,
+                    sys_delay,
+                    version,
+                    stream,
+                };
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: None,
+                };
+                let fence = self.occ_delete_lwt(&fence_cql, pk_text.as_ref(), None, version);
+                let Some(enqueued) = self.run_unclaimed_delete(&delete, &row, fence).await? else {
                     return Err(StorageError::TransactionConflict(
                         "delete_item lost OCC race (pk only)".to_owned(),
                     ));
-                }
-                if !indexes.is_empty() || stream.is_some() {
-                    self.delete_item_secondary_effects(
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        Some(&old_item),
-                        stream,
-                        sys_delay,
-                        stamp,
-                    )
-                    .await?;
+                };
+                if enqueued > 0 {
+                    self.gsi_queue.notify_workers();
                 }
                 return Ok(if return_old { Some(old_item) } else { None });
             };
@@ -739,7 +710,7 @@ impl CassandraEngine {
             // yet strictly older than anything a later owner commits. A request
             // suspended past its claim lifetime therefore loses to that later
             // owner instead of overwriting it.
-            let mutation_timestamp = chrono::Utc::now().timestamp_micros();
+            let mutation_timestamp = super::version::now_micros();
 
             // Delete the item (with index updates if needed).
             let delete_cql = format!("DELETE FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
@@ -792,13 +763,18 @@ impl CassandraEngine {
                     .await
                     .map_err(|e| StorageError::Internal(format!("Delete failed: {e}")))?;
             } else {
-                let delete_qv = cdrs_tokio::query::QueryValues::SimpleValues(vec![
-                    cdrs_tokio::types::value::Value::from(pk_text.as_str()),
-                ]);
+                let row = super::delete_effects::ClaimedRow {
+                    keyspace: &data_keyspace,
+                    table: &ddb_table,
+                    pk_text: &pk_text,
+                    sk: None,
+                };
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch stays at the pinned mutation
-                // timestamp for the same reason as the claimed write path; the
-                // queue entries carry the version-domain stamp for the worker.
+                // took the fence above). Within the budget the batch stays at
+                // the pinned mutation timestamp for the same reason as the
+                // claimed write path; past it the batches carry the claim's
+                // write time (`held_at`). The queue entries carry the
+                // version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -808,92 +784,36 @@ impl CassandraEngine {
                             return Err(error);
                         }
                     };
-                let mut batch = batch().with_timestamp(mutation_timestamp);
-                batch = batch.add_query(delete_cql, delete_qv);
-
-                if !indexes.is_empty()
-                    && let Err(error) = super::index::sync_indexes(
-                        &mut batch,
-                        &data_keyspace,
-                        &key_info.key_schema,
-                        &key_info.attribute_definitions,
-                        &indexes,
-                        old_item_opt.as_ref(),
-                        None,
-                        sys_delay,
-                    )
-                {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
-                    return Err(error);
-                }
-
-                let async_enqueued = if indexes.is_empty() {
-                    0
-                } else {
-                    match super::index::enqueue_async_indexes(
-                        &self.session,
-                        &mut batch,
-                        &data_keyspace,
-                        key_info,
-                        &indexes,
-                        old_item_opt.as_ref(),
-                        None,
-                        sys_delay,
-                        delete_stamp,
-                    )
-                    .await
-                    {
-                        Ok(enqueued) => enqueued,
-                        Err(error) => {
-                            self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                                .await;
-                            return Err(error);
-                        }
-                    }
+                let ttl = ttl_config
+                    .as_ref()
+                    .map(|config| (config.attribute.as_str(), config.generation));
+                let effects = super::delete_effects::DeleteEffects {
+                    keyspace: &data_keyspace,
+                    key_info,
+                    indexes: &indexes,
+                    old_item: old_item_opt.as_ref(),
+                    sys_delay,
+                    index_stamp: None,
+                    queue_stamp: delete_stamp,
+                    ttl,
                 };
-
-                if let Some(config) = ttl_config.as_ref()
-                    && let Err(error) = super::ttl::add_ttl_queue_mutations(
-                        &mut batch,
-                        &data_keyspace,
-                        key_info,
-                        &config.attribute,
-                        config.generation,
-                        old_item_opt.as_ref(),
-                        None,
+                let result = self
+                    .run_claimed_delete(
+                        &row,
+                        &effects,
+                        stream_stmt.zip(stream_unstored),
+                        mutation_timestamp,
+                        ttl_claim,
                     )
-                {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
-                    return Err(error);
-                }
-
-                if let Some(stmt) = stream_stmt {
-                    batch =
-                        batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-                }
-
-                let built = match batch.build() {
-                    Ok(built) => built,
+                    .await;
+                let async_enqueued = match result {
+                    Ok(enqueued) => enqueued,
                     Err(error) => {
                         self.release_ttl_mutation_claim(key_info, key, ttl_claim)
                             .await;
-                        return Err(StorageError::Internal(error.to_string()));
+                        return Err(error);
                     }
                 };
-                if let Err(error) = crate::stream_util::run_record_batches(
-                    &self.session,
-                    vec![built],
-                    stream_unstored,
-                    &key_info.account_id,
-                )
-                .await
-                {
-                    self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                        .await;
-                    return Err(StorageError::Internal(format!("Batch execution: {error}")));
-                }
                 // The row tombstone carries the pinned timestamp, which
                 // releases the claim whenever the local clock is not behind the
                 // coordinator's; the detached exact release covers the residue.
@@ -1126,10 +1046,12 @@ impl CassandraEngine {
         // with now-derived micros keeps it also above any older write.
         let restore_timestamp =
             (effects_timestamp_ms * 1_000 + 1).max(chrono::Utc::now().timestamp_micros());
-        let mut batch = batch().with_timestamp(restore_timestamp);
-        // old = None: this is a pure re-upsert of the current image's rows.
-        super::index::sync_indexes(
-            &mut batch,
+        // old = None: this is a pure re-upsert of the current image's rows,
+        // as several batches for a large item (`data::write_batches`); every
+        // batch is idempotent at the one timestamp, so a retry repairs a
+        // partial one.
+        let mut units = super::write_batches::Units::default();
+        units.push_index_rows(
             &account_keyspace,
             &key_info.key_schema,
             &key_info.attribute_definitions,
@@ -1137,10 +1059,12 @@ impl CassandraEngine {
             None,
             Some(item),
             default_delay,
+            None,
         )?;
+        let mut queue = crate::cassandra_util::batch();
         super::index::enqueue_async_indexes(
             &self.session,
-            &mut batch,
+            &mut queue,
             &account_keyspace,
             key_info,
             &indexes,
@@ -1150,13 +1074,10 @@ impl CassandraEngine {
             restore_timestamp,
         )
         .await?;
-        let built = batch
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session
-            .run_batch(built)
-            .await
-            .map_err(|error| StorageError::Internal(format!("Restore sync indexes: {error}")))?;
+        units.push_each(queue)?;
+        let context = "Restore sync indexes";
+        self.run_units(&account_keyspace, units, Some(restore_timestamp), context)
+            .await?;
         self.gsi_queue.notify_workers();
         Ok(())
     }
@@ -1192,32 +1113,22 @@ impl CassandraEngine {
         // identical cells at an identical timestamp, and so restoration (which
         // stamps strictly above this) beats these tombstones by construction
         // rather than by cross-coordinator clock luck.
-        let mut batch = batch().with_timestamp(delete_timestamp_ms * 1_000);
-        let mut has_effects = !indexes.is_empty();
-        if !indexes.is_empty() {
-            super::index::sync_indexes(
-                &mut batch,
-                &account_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
-                &indexes,
-                Some(old_item),
-                None,
-                default_delay,
-            )?;
-            super::index::enqueue_async_indexes(
-                &self.session,
-                &mut batch,
+        // A large item's effects run as several batches (`data::write_batches`),
+        // each a replay of identical cells, and the base row is deleted after
+        // all of them, so a pass that fails part way is finished by the next.
+        let (mut units, _) = self
+            .delete_effect_units(
                 &account_keyspace,
                 key_info,
                 &indexes,
                 Some(old_item),
-                None,
                 default_delay,
+                None,
                 delete_timestamp_ms * 1_000,
+                None,
+                super::index::QueueRead::AfterItemWrite,
             )
             .await?;
-        }
 
         if let Some(plan) = stream_plan {
             let capture = extenddb_storage::StreamCapture {
@@ -1243,26 +1154,17 @@ impl CassandraEngine {
                 &identity,
                 self.stream_retention_seconds,
             ) {
-                batch = batch.add_query(
-                    statement,
-                    cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
-                );
-                has_effects = true;
-                crate::test_hooks::before_stream_record_batch(&key_info.account_id).await;
+                // The sweep keeps the record's number (`keep_sequence`), so
+                // the record holds no number of its own here.
+                units.push_record(statement, None, &key_info.account_id);
             }
         }
 
-        if has_effects {
-            let built = batch
-                .build()
-                .map_err(|error| StorageError::Internal(error.to_string()))?;
-            self.session
-                .run_batch(built)
-                .await
-                .map_err(|error| StorageError::Internal(format!("TTL side effects: {error}")))?;
-            if !indexes.is_empty() {
-                self.gsi_queue.notify_workers();
-            }
+        let timestamp = Some(delete_timestamp_ms * 1_000);
+        self.run_units(&account_keyspace, units, timestamp, "TTL side effects")
+            .await?;
+        if !indexes.is_empty() {
+            self.gsi_queue.notify_workers();
         }
         let _ = work_id;
         Ok(())
@@ -1703,90 +1605,5 @@ impl CassandraEngine {
             crate::cassandra_util::query_lwt(&self.session, cql, qv).await?
         };
         crate::cassandra_util::lwt_applied(&result)
-    }
-
-    /// Run the secondary-effects LOGGED BATCH (index removals + stream record)
-    /// after an OCC LWT has already deleted the base row.
-    ///
-    /// `stamp` is the write timestamp of the batch's index statements, from
-    /// [`super::version::delete_stamp`]: above every index row the deleted
-    /// item wrote, so the tombstones win however late they arrive, and below
-    /// the index rows of a create that commits after the delete. The queue
-    /// rows and the stream record keep Cassandra's timestamp.
-    ///
-    /// Only called when `!indexes.is_empty() || stream.is_some()`.
-    #[allow(clippy::too_many_arguments)]
-    async fn delete_item_secondary_effects(
-        &self,
-        data_keyspace: &str,
-        key_info: &extenddb_core::types::TableKeyInfo,
-        indexes: &[super::index::IndexMeta],
-        old_item: Option<&extenddb_core::types::Item>,
-        stream: Option<&extenddb_storage::StreamCapture>,
-        sys_delay: u64,
-        stamp: i64,
-    ) -> Result<(), StorageError> {
-        let mut batch = batch();
-
-        if !indexes.is_empty() {
-            super::index::sync_indexes_at(
-                &mut batch,
-                data_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
-                indexes,
-                old_item,
-                None,
-                sys_delay,
-                Some(stamp),
-            )?;
-            super::index::enqueue_async_indexes(
-                &self.session,
-                &mut batch,
-                data_keyspace,
-                key_info,
-                indexes,
-                old_item,
-                None,
-                sys_delay,
-                stamp,
-            )
-            .await?;
-        }
-
-        let (stream_stmt, stream_unstored) = stream
-            .and_then(|cap| {
-                crate::stream_util::stream_record_statement(
-                    data_keyspace,
-                    &key_info.table_id,
-                    key_info,
-                    old_item,
-                    None,
-                    cap,
-                    &self.hlc,
-                    self.stream_retention_seconds,
-                )
-            })
-            .unzip();
-        if let Some(stmt) = stream_stmt {
-            batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-        }
-
-        let built = batch
-            .build()
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        crate::stream_util::run_record_batches(
-            &self.session,
-            vec![built],
-            stream_unstored,
-            &key_info.account_id,
-        )
-        .await
-        .map_err(|e| StorageError::Internal(format!("delete secondary effects: {e}")))?;
-
-        if !indexes.is_empty() {
-            self.gsi_queue.notify_workers();
-        }
-        Ok(())
     }
 }

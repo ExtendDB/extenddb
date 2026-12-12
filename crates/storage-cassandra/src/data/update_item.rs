@@ -15,7 +15,7 @@ use super::ddl::data_table_name;
 use super::delete_item::{ttl_claim_backoff, ttl_claim_window_ms};
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
-use crate::cassandra_util::{Stmt, batch};
+use crate::cassandra_util::Stmt;
 use crate::stream_util::stream_record_statement;
 
 // 400 KB limit from DynamoDB specification
@@ -261,9 +261,13 @@ impl CassandraEngine {
                 )
                 .await
             };
-            // The batch leaves the claim in place (`occ_write`), so the request
-            // releases it through Paxos before it answers, whether the write
-            // landed or not.
+            // The batches leave the claim in place (`occ_write`), so the
+            // request releases it through Paxos before it answers, whether the
+            // write landed or not. The guard is taken only once the batches
+            // answered: a request dropped with a batch in flight keeps its
+            // claim until it expires, since a release that reached Cassandra
+            // before that batch would let the next writer start from the
+            // image the batch replaces.
             let held = self.hold_ttl_claim(key_info, key, ttl_claim);
             held.release().await;
             let applied = write_result?;
@@ -330,8 +334,11 @@ impl CassandraEngine {
         };
 
         let prepared_txn_id: Option<uuid::Uuid> = row.get_by_name("prepared_txn_id").ok().flatten();
-        if prepared_txn_id.is_some() {
-            return Err(super::delete_item::concurrent_owner_error(ttl_enabled));
+        if let Some(owner) = prepared_txn_id {
+            return Err(super::delete_item::concurrent_owner_error(
+                ttl_enabled,
+                owner,
+            ));
         }
 
         // Static partition metadata can produce a physical row with no logical item.
@@ -461,121 +468,74 @@ impl CassandraEngine {
         }
 
         // Cassandra cannot mix an LWT with non-LWT statements in one batch. For a
-        // claimed row, the exact claim is the fence and the base write joins this
-        // LOGGED BATCH at the pinned mutation timestamp, so a request that
-        // resumes after its claim expired lands below any owner that committed
-        // in the meantime. The batch leaves the claim columns alone: Cassandra
-        // stamps a Paxos write at millisecond precision, so a null this batch
-        // wrote at the microsecond application clock could sit above the next
-        // writer's claim and hide it, and two writers then hold the row (#1541).
-        // The caller releases the claim through Paxos once the batch is in.
-        // For an unclaimed row, the LWT above commits first and this batch
-        // durably records all secondary effects and reconciliation work. Its
-        // index statements carry the version that LWT stored, so index rows
-        // resolve in base-row commit order, and its queue rows and stream
-        // record keep Cassandra's timestamp (`data::version`).
-        let mut batch = batch();
-        if let Some(timestamp) = mutation_timestamp {
-            batch = batch.with_timestamp(timestamp);
-        }
+        // claimed row, the exact claim is the fence and the base write joins the
+        // claimed write's batches at the pinned mutation timestamp, so a
+        // request that resumes after its claim expired lands below any owner
+        // that committed in the meantime (`run_claimed_write`). The batches
+        // leave the claim columns alone: Cassandra stamps a Paxos write at
+        // millisecond precision, so a null they wrote at the microsecond
+        // application clock could sit above the next writer's claim and hide
+        // it (#1541). The caller releases the claim through Paxos once the
+        // last batch is in. For an unclaimed row, the LWT above
+        // commits first and the batches after it record all secondary effects.
+        // Their index statements carry the version that LWT stored, so index
+        // rows resolve in base-row commit order, and their queue rows and
+        // stream record keep Cassandra's timestamp (`data::version`). A large
+        // item's effects run as several batches (`data::write_batches`); a
+        // failure between two leaves the later effects unwritten, as a failure
+        // after the LWT leaves all of them.
         let index_stamp = mutation_timestamp.is_none().then_some(next_version);
-
-        if ttl_claim.is_some() {
-            let (update_cql, update_qv) = if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
-                let cql = format!(
-                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ? \
-                     WHERE pk = ? AND {sk_col} = ?"
-                );
-                let vals = vec![
-                    item_json_str.into(),
-                    next_version.into(),
-                    cdrs_tokio::types::value::Value::from(pk_text),
-                    super::index::sk_to_value(sk),
-                ];
-                (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
-            } else {
-                let cql = format!(
-                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ? \
-                     WHERE pk = ?"
-                );
-                let vals = vec![
-                    item_json_str.into(),
-                    next_version.into(),
-                    cdrs_tokio::types::value::Value::from(pk_text),
-                ];
-                (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
-            };
-            batch = batch.add_query(update_cql, update_qv);
-        }
-
-        if !indexes.is_empty() {
-            super::index::sync_indexes_at(
-                &mut batch,
+        let ttl = ttl_attribute.map(|attribute| super::write_effects::TtlWrite {
+            attribute,
+            generation: ttl_generation,
+            reconcile: ttl_claim.is_some(),
+        });
+        let (effects, async_enqueued) = self
+            .write_effect_units(
                 data_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
+                key_info,
                 indexes,
                 pre_mutation_item,
-                Some(new_item),
+                new_item,
                 sys_delay,
                 index_stamp,
-            )?;
-        }
-
-        let async_enqueued = if indexes.is_empty() {
-            0
-        } else {
-            super::index::enqueue_async_indexes(
-                &self.session,
-                &mut batch,
-                data_keyspace,
-                key_info,
-                indexes,
-                pre_mutation_item,
-                Some(new_item),
-                sys_delay,
                 next_version,
+                ttl,
+                stream_stmt.zip(stream_unstored),
             )
-            .await?
-        };
+            .await?;
 
-        if let (Some(_), Some(attribute)) = (ttl_claim, ttl_attribute) {
-            super::ttl::add_ttl_reconciliation_mutation(
-                &mut batch,
-                data_keyspace,
-                key_info,
-                attribute,
-                new_item,
-            )?;
+        match (ttl_claim, mutation_timestamp) {
+            (Some(_), Some(timestamp)) => {
+                let base = super::write_effects::ClaimedBase {
+                    keyspace: data_keyspace,
+                    table: ddb_table,
+                    pk_text,
+                    sk: sk.zip(sk_col),
+                    item_json: item_json_str,
+                    version: next_version,
+                };
+                self.run_claimed_write(
+                    &base,
+                    effects,
+                    key_info,
+                    new_item,
+                    ttl_attribute,
+                    ttl_generation,
+                    timestamp,
+                )
+                .await?;
+            }
+            (Some(_), None) => {
+                return Err(StorageError::Internal(
+                    "occ_write: a claimed write carries no mutation timestamp".to_owned(),
+                ));
+            }
+            (None, timestamp) => {
+                self.run_units(data_keyspace, effects, timestamp, "occ_write batch")
+                    .await?;
+            }
         }
-
-        if let (Some(attribute), Some(generation)) = (ttl_attribute, ttl_generation) {
-            super::ttl::add_ttl_queue_mutations(
-                &mut batch,
-                data_keyspace,
-                key_info,
-                attribute,
-                generation,
-                pre_mutation_item,
-                Some(new_item),
-            )?;
-        }
-
-        if let Some(stmt) = stream_stmt {
-            batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-        }
-
-        let built = batch
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        crate::stream_util::run_record_batches(
-            &self.session,
-            vec![built],
-            stream_unstored,
-            &key_info.account_id,
-        )
-        .await
-        .map_err(|error| StorageError::Internal(format!("occ_write batch: {error}")))?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();

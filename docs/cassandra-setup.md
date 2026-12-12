@@ -475,6 +475,19 @@ backend is experimental rather than production-ready.
   backfill complete.
 - **Clock synchronization.** Keep Cassandra coordinators and ExtendDB hosts
   time-synchronized; request batches use explicit timestamps.
+- **Batch size threshold.** Cassandra refuses a logged batch that writes more
+  than one partition once its data passes `batch_size_fail_threshold` in
+  `cassandra.yaml`, 50 KiB by default. PutItem, UpdateItem, DeleteItem (and the
+  BatchWriteItem, PartiQL and ImportTable writes that go through them), the TTL
+  sweep, the GSI queue worker and restores keep each such batch at or under
+  24,000 bytes and run a larger item's rows as several batches, so they work on
+  the default. TransactWriteItems, PartiQL ExecuteTransaction and the GSI
+  backfill of UpdateTable still send an item's index rows in one batch and fail
+  past the threshold; a higher threshold lets them commit larger items. Below
+  24,000 bytes, Cassandra can refuse a batch ExtendDB keeps within its budget,
+  and the request answers `InternalServerError`. A failure between two of an
+  item's batches leaves the item written with its later index rows and stream
+  record missing; see [ADR-0033](adr/0033-cassandra-large-write-batches.md).
 - **No vector search.** The Cassandra backend does not implement vector indexes
   or `SearchVectors`; every vector operation is refused.
 

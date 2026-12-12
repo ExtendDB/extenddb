@@ -2447,14 +2447,14 @@ impl CassandraEngine {
         let index_batch = batch
             .build()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        crate::stream_util::run_record_batches(
-            &self.session,
+        self.run_record_batches(
+            &data_keyspace,
             secondary_effect_batches(index_batch, stream_stmt),
             stream_unstored,
             &key_info.account_id,
+            "commit_secondary_effects batch",
         )
-        .await
-        .map_err(|e| StorageError::Internal(format!("commit_secondary_effects batch: {e}")))?;
+        .await?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();
