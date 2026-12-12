@@ -76,7 +76,9 @@ const SELECT: &[&str] = &[
 /// The `Query` checks that run on the request body alone, before the body is
 /// deserialized and before the table is looked up, in the service's order:
 /// `Limit`, the `ReturnConsumedCapacity` enum, the expression and
-/// non-expression parameter mix, the `ExpressionAttributeNames` map (see
+/// non-expression parameter mix (an empty, oversized or repeated
+/// `AttributesToGet` name comes ahead of it, see
+/// [`validate_query_request_body_and_names`]), the `ExpressionAttributeNames` map (see
 /// `validate_names`), every number in `ExpressionAttributeValues`, then the
 /// numbers of the `QueryFilter` and then the `KeyConditions` values, unless
 /// the request fails a check that the service makes ahead of them (see
@@ -118,7 +120,14 @@ const SELECT: &[&str] = &[
 /// whose `dynamodb:LeadingKeys` fence cannot bind a number that does not parse
 /// gets the request's `ValidationException` rather than
 /// `AccessDeniedException`. That call goes through this function too, so it
-/// answers the shape fault first as well. It comes after the server's
+/// answers the shape fault first as well. It stops without an answer at a bad
+/// `AttributesToGet` name, leaving the name and the checks after it (the
+/// parameter mix for one) to `handle_query`, which runs
+/// [`validate_query_request_body_and_names`] after the IAM decision. A
+/// principal with no policy therefore gets `AccessDeniedException` for a
+/// request with such a name, where main answered the mix ahead of the IAM
+/// decision; the order of a bad name against the IAM decision is not on
+/// record. It comes after the server's
 /// cross-account refusal, so a `Query` that names a table ARN in another
 /// account answers `AccessDeniedException` without these checks, where the
 /// service makes them first for a body it can read (measured 2026-11-12: with
@@ -133,7 +142,35 @@ pub fn validate_query_request_body(
     body: &Value,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    shape_fault_ahead_of(body, query_request_checks(body, limits))
+    shape_fault_ahead_of(body, query_request_checks(body, limits, NameFault::Defer))
+}
+
+/// [`validate_query_request_body`] as `handle_query` runs it, after the IAM
+/// decision: an empty, oversized or repeated `AttributesToGet` name is
+/// refused too, ahead of the parameter mix.
+///
+/// # Errors
+///
+/// As [`validate_query_request_body`], and the name refusal of
+/// [`crate::attributes_to_get::check_names`].
+pub fn validate_query_request_body_and_names(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    shape_fault_ahead_of(body, query_request_checks(body, limits, NameFault::Refuse))
+}
+
+/// What the `Query` checks do with a bad `AttributesToGet` name.
+#[derive(Clone, Copy)]
+enum NameFault {
+    /// Refuse the request with the name's text.
+    Refuse,
+    /// Stop without an answer, so the checks after the name (the parameter
+    /// mix and the rest) wait for the handler. The call ahead of the IAM
+    /// decision does this: DynamoDB's order of the name against the IAM
+    /// decision is not on record, so a principal with no policy keeps
+    /// `AccessDeniedException` for a request that has a bad name, as on main.
+    Defer,
 }
 
 /// The `Select` enum check, with the shape fault rule of
@@ -296,7 +333,11 @@ const UNKNOWN_TYPE_DESCRIPTOR: &str = "unknown AttributeValue type descriptor";
 
 /// The `Query` checks in the service's order; see
 /// [`validate_query_request_body`].
-fn query_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+fn query_request_checks(
+    body: &Value,
+    limits: &LimitsConfig,
+    names: NameFault,
+) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
@@ -325,10 +366,18 @@ fn query_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), Dynam
     )?;
 
     // An empty, oversized or repeated AttributesToGet name comes after the
-    // Limit and ReturnConsumedCapacity checks and ahead of the parameter mix,
-    // for every mix (measured in Dec 2026). An unreadable value or a null
-    // name, checked above, still answers the mix first.
-    crate::attributes_to_get::check_raw(body, limits)?;
+    // Limit and ReturnConsumedCapacity checks and ahead of the parameter mix.
+    // DynamoDB answers the name for a `KeyConditionExpression` or `KeyConditions`
+    // Query beside a `ProjectionExpression`, `FilterExpression`, `QueryFilter`,
+    // `ConditionalOperator` or, for `KeyConditionExpression`, `KeyConditions`
+    // (Dec 2026, issue #1852 and the review of #2056). An unreadable value or a
+    // null name, checked above, still answers the mix first.
+    if let Err(fault) = crate::attributes_to_get::check_raw(body, limits) {
+        return match names {
+            NameFault::Refuse => Err(fault),
+            NameFault::Defer => Ok(()),
+        };
+    }
     validate_no_parameter_mix(body)?;
     validate_names(body)?;
 
@@ -688,3 +737,6 @@ mod unreadable_tests;
 
 #[cfg(test)]
 mod names_tests;
+
+#[cfg(test)]
+mod attributes_to_get_order_tests;

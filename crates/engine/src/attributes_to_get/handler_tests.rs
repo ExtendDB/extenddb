@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The name check against `ExpressionAttributeNames` on the `GetItem`,
-//! `Scan` and `BatchGetItem` handlers. Each request is refused before any
+//! `Scan` and `BatchGetItem` handlers. `BatchGetItem` keeps the refusal of
+//! an empty map, as no answer of DynamoDB is on record for it beside a bad
+//! list in the same table. Each request is refused before any
 //! table is read, so the tables do not exist.
 
 use serde_json::{Value, json};
@@ -38,11 +40,14 @@ async fn answers(request: Value) -> [String; 3] {
 
 #[tokio::test]
 async fn a_bad_list_is_reported_ahead_of_an_empty_names_map() {
-    // Measured in Dec 2026 on GetItem and Scan: the duplicate text.
+    // DynamoDB answered the duplicate on GetItem and Scan (Dec 2026).
     let got = answers(json!({"AttributesToGet": ["a", "a"], "ExpressionAttributeNames": {}})).await;
-    assert_eq!(got, [DUPLICATE, DUPLICATE, DUPLICATE]);
+    assert_eq!(got, [DUPLICATE, DUPLICATE, EMPTY_MAP]);
     let got = answers(json!({"AttributesToGet": [""], "ExpressionAttributeNames": {}})).await;
-    assert_eq!(got, ["Empty attribute name"; 3]);
+    assert_eq!(
+        got,
+        ["Empty attribute name", "Empty attribute name", EMPTY_MAP]
+    );
 }
 
 #[tokio::test]

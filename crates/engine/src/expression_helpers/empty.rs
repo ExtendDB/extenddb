@@ -64,20 +64,24 @@ pub fn refuse_empty_update_condition(input: &UpdateItemInput) -> Result<(), Dyna
 }
 
 /// Leave the `Select` of a `Scan` body out when its `FilterExpression` is
-/// empty, so the empty filter is reported ahead of an invalid `Select`, as the
-/// service does (measured 2026-12-09: `Select: "BOGUS"` beside an empty filter
-/// answers the empty filter, and beside an invalid `ReturnConsumedCapacity`
-/// only `ReturnConsumedCapacity`). `Query` checks `Select` after its
-/// expressions, so it needs no deferral. The empty filter is refused before any check
-/// that reads `Select`, so the request answers the same either way.
+/// empty, or when `bad_name` says its `AttributesToGet` holds a name the
+/// request is refused for, so that refusal is reported ahead of an invalid
+/// `Select`, as the service does. For an empty filter (measured 2026-12-09)
+/// `Select: "BOGUS"` beside the filter answers the empty filter, and beside an
+/// invalid `ReturnConsumedCapacity` only `ReturnConsumedCapacity`. For a bad
+/// name (Dec 2026) `Select: "bad"` answers the name. The caller passes
+/// `bad_name` only when `ReturnConsumedCapacity` is valid: no answer is on
+/// record for both invalid beside a bad name. `Query` checks `Select` after
+/// its expressions, so it needs no deferral. The refusal is made before any
+/// check that reads `Select`, so the request answers the same either way.
 ///
 /// The body keeps `Select` when it is not a string, which the deserializer
 /// reports as a shape fault ahead of every check, and when an
 /// `ExpressionAttributeValues` entry is one the service cannot read as one
 /// type: such a body reports an invalid `Select` ahead of the filter
 /// (measured 2026-12-09).
-pub fn defer_select_to_empty_filter(body: &mut Value) {
-    if select_waits_for_empty_filter(body)
+pub fn defer_select(body: &mut Value, bad_name: bool) {
+    if select_waits(body, bad_name)
         && let Some(fields) = body.as_object_mut()
     {
         fields.remove("Select");
@@ -108,8 +112,8 @@ pub fn filter_ahead_of(
     checked
 }
 
-fn select_waits_for_empty_filter(body: &Value) -> bool {
-    body.get("FilterExpression").and_then(Value::as_str) == Some("")
+fn select_waits(body: &Value, bad_name: bool) -> bool {
+    (bad_name || body.get("FilterExpression").and_then(Value::as_str) == Some(""))
         && body.get("Select").is_some_and(Value::is_string)
         && !body
             .get("ExpressionAttributeValues")
@@ -140,9 +144,22 @@ mod tests {
     }
 
     #[test]
+    fn select_waits_for_a_bad_name_when_the_caller_says_so() {
+        let deferred = |mut body: Value, bad_name: bool| {
+            defer_select(&mut body, bad_name);
+            body.get("Select").cloned()
+        };
+        assert_eq!(deferred(json!({"Select": "bad"}), true), None);
+        assert!(deferred(json!({"Select": "bad"}), false).is_some());
+        assert!(deferred(json!({"Select": 5}), true).is_some());
+        let unreadable = json!({"Select": "bad", "ExpressionAttributeValues": {":x": {"X": "1"}}});
+        assert!(deferred(unreadable, true).is_some());
+    }
+
+    #[test]
     fn select_waits_only_for_an_empty_filter() {
         let deferred = |mut body: Value| {
-            defer_select_to_empty_filter(&mut body);
+            defer_select(&mut body, false);
             body.get("Select").cloned()
         };
         assert_eq!(

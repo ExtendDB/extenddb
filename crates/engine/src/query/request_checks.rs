@@ -41,7 +41,7 @@ pub(super) fn check_request(
     mut body: Value,
     limits: &LimitsConfig,
 ) -> Result<CheckedRequest, DynamoDbError> {
-    crate::query_key_values::validate_query_request_body(&body, limits)?;
+    crate::query_key_values::validate_query_request_body_and_names(&body, limits)?;
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for

@@ -29,6 +29,26 @@ use crate::serialize_output;
 use crate::start_key::validate_scan_exclusive_start_key;
 use crate::{DispatchMetrics, DispatchResult};
 
+/// The values of `ReturnConsumedCapacity`.
+const RETURN_CONSUMED_CAPACITY: [&str; 3] = ["INDEXES", "TOTAL", "NONE"];
+
+/// Whether a bad `AttributesToGet` name is answered ahead of the parameter mix
+/// of `body`.
+///
+/// DynamoDB's answer is on record for the name beside a `ProjectionExpression`
+/// (Dec 2026). For a body that mixes a `FilterExpression`, or a `ScanFilter` or
+/// `ConditionalOperator` with a `ProjectionExpression`, no answer is on
+/// record, and the mix refusal answers first, as on main.
+fn names_ahead_of_the_mix(body: &Value) -> bool {
+    let has = |member: &str| body.get(member).is_some_and(|value| !value.is_null());
+    let has_scan_filter = body
+        .get("ScanFilter")
+        .and_then(Value::as_object)
+        .is_some_and(|conditions| !conditions.is_empty());
+    !has("FilterExpression")
+        && !(has("ProjectionExpression") && (has_scan_filter || has("ConditionalOperator")))
+}
+
 /// Handle a `Scan` request.
 ///
 /// Reads all items from the table (or segment), applies `FilterExpression`
@@ -42,44 +62,54 @@ pub async fn handle_scan(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
+    // A bad AttributesToGet name is answered ahead of the parameter mix only
+    // where DynamoDB's order is on record (see `names_ahead_of_the_mix`). The
+    // walk runs once; its result is used below.
+    let names = if names_ahead_of_the_mix(&body) {
+        crate::attributes_to_get::check_raw(&body, &ctx.limits)
+    } else {
+        Ok(())
+    };
+    // A bad name is answered ahead of an invalid Select (DynamoDB, Dec 2026)
+    // and after an invalid ReturnConsumedCapacity. No answer is on record for
+    // both enums invalid beside a bad name, so that request answers as on main.
+    let rcc_valid = body
+        .get("ReturnConsumedCapacity")
+        .and_then(Value::as_str)
+        .is_none_or(|value| RETURN_CONSUMED_CAPACITY.contains(&value));
+    crate::expression_helpers::empty::defer_select(&mut body, names.is_err() && rcc_valid);
     // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
     // enums with Select's clause ahead of ReturnConsumedCapacity's, the
     // opposite of Query on both counts (Query stops at the first, RCC-first).
     // Measured 2026-08-24 (us-east-1): both invalid answers "2 validation
     // errors detected: ... 'select' ...; ... 'returnConsumedCapacity' ...".
-    // An empty, oversized or repeated AttributesToGet name comes ahead of an
-    // invalid Select and after an invalid ReturnConsumedCapacity (measured in
-    // Dec 2026), so an invalid Select is dropped from the body for such a
-    // list; the name check below then refuses the request.
-    let bad_name = crate::attributes_to_get::check_raw(&body, &ctx.limits).is_err();
-    let select = crate::EnumField {
-        json_name: "Select",
-        valid: &[
-            "SPECIFIC_ATTRIBUTES",
-            "COUNT",
-            "ALL_ATTRIBUTES",
-            "ALL_PROJECTED_ATTRIBUTES",
+    crate::validate_enum_fields(
+        &body,
+        &[
+            crate::EnumField {
+                json_name: "Select",
+                valid: &[
+                    "SPECIFIC_ATTRIBUTES",
+                    "COUNT",
+                    "ALL_ATTRIBUTES",
+                    "ALL_PROJECTED_ATTRIBUTES",
+                ],
+                clause: crate::EnumClause::Named("select"),
+            },
+            crate::EnumField {
+                json_name: "ReturnConsumedCapacity",
+                valid: &RETURN_CONSUMED_CAPACITY,
+                clause: crate::EnumClause::Named("returnConsumedCapacity"),
+            },
         ],
-        clause: crate::EnumClause::Named("select"),
+    )?;
+    // An empty ExpressionAttributeNames map waits for the name check below,
+    // as DynamoDB answers the name first (Dec 2026). A range refusal ahead of
+    // the name check keeps the map's refusal in front of it, as on main.
+    let dropped_map = crate::attributes_to_get::defer_empty_names_map(&mut body, names.is_err());
+    let ahead = |error| {
+        crate::attributes_to_get::refusal_ahead_of::<ScanInput>(dropped_map.as_ref(), error)
     };
-    let return_consumed_capacity = crate::EnumField {
-        json_name: "ReturnConsumedCapacity",
-        valid: &["INDEXES", "TOTAL", "NONE"],
-        clause: crate::EnumClause::Named("returnConsumedCapacity"),
-    };
-    if bad_name {
-        crate::validate_enum_fields(&body, &[return_consumed_capacity])?;
-        if crate::validate_enum_fields(&body, &[select]).is_err()
-            && let Some(fields) = body.as_object_mut()
-        {
-            fields.remove("Select");
-        }
-    } else {
-        crate::validate_enum_fields(&body, &[select, return_consumed_capacity])?;
-    }
-    // An empty ExpressionAttributeNames map waits for the name check below.
-    crate::attributes_to_get::defer_empty_names_map(&mut body, &ctx.limits);
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // Limit and the Segment range checks come first, then the Filter and
@@ -104,24 +134,24 @@ pub async fn handle_scan(
     // TotalSegments, is checked after the expressions (see below).
     if let (Some(seg), Some(total)) = (input.segment, input.total_segments) {
         if total < 1 {
-            return Err(DynamoDbError::ValidationException(
+            return Err(ahead(DynamoDbError::ValidationException(
                 "The parameter TotalSegments should be greater than or equal to 1".to_owned(),
-            ));
+            )));
         }
         if total > 1_000_000 {
-            return Err(DynamoDbError::ValidationException(format!(
+            return Err(ahead(DynamoDbError::ValidationException(format!(
                 "1 validation error detected: Value '{total}' at 'totalSegments' failed to satisfy constraint: Member must have value less than or equal to 1000000"
-            )));
+            ))));
         }
         if seg < 0 {
-            return Err(DynamoDbError::ValidationException(format!(
+            return Err(ahead(DynamoDbError::ValidationException(format!(
                 "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value greater than or equal to 0"
-            )));
+            ))));
         }
         if seg > 999_999 {
-            return Err(DynamoDbError::ValidationException(format!(
+            return Err(ahead(DynamoDbError::ValidationException(format!(
                 "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value less than or equal to 999999"
-            )));
+            ))));
         }
     }
 
@@ -130,23 +160,20 @@ pub async fn handle_scan(
     if let Some(limit) = input.limit
         && limit < 1
     {
-        return Err(DynamoDbError::ValidationException(
+        return Err(ahead(DynamoDbError::ValidationException(
             "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
-        ));
+        )));
     }
 
-    // An empty, oversized or repeated AttributesToGet name comes after the
-    // Limit and Segment range checks and ahead of the parameter mix, the
-    // ExpressionAttributeNames and ExpressionAttributeValues usage checks and
-    // both ConditionalOperator checks (measured in Dec 2026). Of the mix
-    // rows, only AttributesToGet with ProjectionExpression is measured for
-    // Scan. The same place also puts the name check ahead of these, not
-    // measured for Scan: a FilterExpression (valid, not parsing, with an
-    // undefined value, or empty), ScanFilter with ProjectionExpression or
-    // FilterExpression, and ProjectionExpression with FilterExpression.
-    if let Some(attrs) = &input.attributes_to_get {
-        crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
-    }
+    // An empty, oversized or repeated AttributesToGet name comes after
+    // `Limit` 0 and `TotalSegments` 0, which DynamoDB answers first (Dec 2026),
+    // and so after the other range checks above, which keep their place as on
+    // main. It comes ahead of the parameter mix, the ExpressionAttributeNames
+    // and ExpressionAttributeValues usage checks and both ConditionalOperator
+    // checks (DynamoDB, Dec 2026). The mix is answered first, as on main, when
+    // the request mixes a FilterExpression, or a ScanFilter or
+    // ConditionalOperator with a ProjectionExpression: `names` is Ok then.
+    names?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
