@@ -29,8 +29,13 @@ use super::index::db_error;
 /// `pg_locks` once for the backend that holds it and the request locks
 /// that backend holds. A request lock of this send means the request in
 /// flight is this one (`TransactionInProgress`); a request lock of another
-/// fingerprint means it is another (`IdempotentMismatch`). A backend that
-/// holds the token lock and no request lock is ending its transaction:
+/// fingerprint means it is another (`IdempotentMismatch`). Before it
+/// answers from the holder, the send reads the committed row again: a
+/// backend that took the token after the first send committed holds it
+/// only to read that row, and the row is visible before the first send
+/// released the token, so the second read finds it and answers from it.
+/// A backend that holds the token lock and no request lock is ending its
+/// transaction:
 /// PostgreSQL's `LockReleaseAll` releases a backend's locks one lock
 /// partition at a time, each under that partition's lock, while
 /// `pg_locks` reads every partition at one instant, so a read can fall
@@ -53,13 +58,9 @@ pub(super) async fn check_idempotency_token_in_tx(
 ) -> Result<(), StorageError> {
     let (request_key, token_key) = token_lock_keys(account_id, token, fingerprint);
     for _ in 0..HOLDER_PASSES {
-        if let Some(stored) = committed_fingerprint(tx, account_id, token).await? {
-            return Err(if stored == fingerprint {
-                StorageError::IdempotentReplay
-            } else {
-                StorageError::IdempotentMismatch
-            });
-        }
+        committed_answer(tx, account_id, token, fingerprint).await?;
+        #[cfg(test)]
+        test_pause::after_committed_read(token).await;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, $2))")
             .bind(&request_key)
             .bind(TOKEN_LOCK_SEED)
@@ -76,7 +77,13 @@ pub(super) async fn check_idempotency_token_in_tx(
         if taken {
             return check_idempotency_token_passes(tx, account_id, token, fingerprint, 3).await;
         }
-        match token_holder(tx, &token_key, &request_key).await? {
+        let holder = token_holder(tx, &token_key, &request_key).await?;
+        // The holder read may be one that took the token after the first
+        // send committed, only to read the committed row. The row is
+        // visible before that send released the token, so a read after the
+        // holder read finds it and answers from it.
+        committed_answer(tx, account_id, token, fingerprint).await?;
+        match holder {
             Some(Holder::ThisRequest) => return Err(StorageError::TransactionInProgress),
             Some(Holder::OtherRequest) => return Err(StorageError::IdempotentMismatch),
             Some(Holder::Ending) | None => {}
@@ -85,10 +92,67 @@ pub(super) async fn check_idempotency_token_in_tx(
     Err(StorageError::TransactionInProgress)
 }
 
+/// A pause a test arms for one token, taken by the next check of the token
+/// right after its read of the committed row.
+#[cfg(test)]
+pub(super) mod test_pause {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use tokio::sync::Notify;
+
+    /// Signalled when the check reaches the pause; the check then waits
+    /// for `release`.
+    #[derive(Default)]
+    pub(in super::super) struct Pause {
+        pub(in super::super) reached: Notify,
+        pub(in super::super) release: Notify,
+    }
+
+    static PAUSES: LazyLock<Mutex<HashMap<String, Arc<Pause>>>> = LazyLock::new(Mutex::default);
+
+    /// Arm the pause for the next check of `token`.
+    pub(in super::super) fn arm(token: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(token.to_owned(), Arc::clone(&pause));
+        pause
+    }
+
+    pub(super) async fn after_committed_read(token: &str) {
+        let pause = PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(token);
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
+}
+
 /// How many passes a send that lost the token lock makes while the holder
 /// it reads in `pg_locks` is ending (no request lock) or gone (its
 /// transaction ended before the read).
 const HOLDER_PASSES: usize = 4;
+
+/// The answer for a committed row of the token: `IdempotentReplay` for the
+/// same fingerprint, `IdempotentMismatch` for another; `Ok(())` when the
+/// token has no committed row in the idempotency window.
+async fn committed_answer(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+    token: &str,
+    fingerprint: &str,
+) -> Result<(), StorageError> {
+    match committed_fingerprint(tx, account_id, token).await? {
+        Some(stored) if stored == fingerprint => Err(StorageError::IdempotentReplay),
+        Some(_) => Err(StorageError::IdempotentMismatch),
+        None => Ok(()),
+    }
+}
 
 /// The fingerprint of the committed row of the token, if one is in the
 /// idempotency window.

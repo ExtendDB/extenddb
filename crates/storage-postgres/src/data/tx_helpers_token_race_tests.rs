@@ -236,3 +236,54 @@ async fn sends_of_one_request_never_answer_mismatch_while_holders_end() {
     }
     drop_schema(pool, &schema).await;
 }
+
+/// Seven sends of another request start while the first send holds the
+/// token and commits, 1000 times. Each answers IdempotentMismatch, never
+/// TransactionInProgress: before the commit the holder carries the first
+/// request, and after it the committed row does. A send of the other
+/// request that takes the token after the commit only reads that row; it
+/// carries no request in flight.
+#[tokio::test]
+async fn sends_of_another_request_around_the_commit_answer_mismatch() {
+    let Some((pool, schema)) = scratch("commit").await else {
+        return;
+    };
+    for round in 0..1000 {
+        let token = format!("tok-{schema}-{round}");
+        let mut holder = pool.begin().await.expect("begin the holder");
+        check_idempotency_token_in_tx(&mut holder, ACCOUNT, &token, FP_A)
+            .await
+            .expect("the holder takes the token");
+        let start = Arc::new(tokio::sync::Barrier::new(8));
+        let sends: Vec<_> = (0..7u64)
+            .map(|i| {
+                let (pool, token, start) = (pool.clone(), token.clone(), start.clone());
+                tokio::spawn(async move {
+                    let mut tx = pool.begin().await.expect("begin");
+                    start.wait().await;
+                    // Spread the sends over the moment of the commit.
+                    tokio::time::sleep(Duration::from_micros(300 * i)).await;
+                    let answer = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        check_idempotency_token_in_tx(&mut tx, ACCOUNT, &token, FP_B),
+                    )
+                    .await
+                    .expect("the check waited on another send");
+                    tx.rollback().await.expect("rollback");
+                    answer
+                })
+            })
+            .collect();
+        start.wait().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        holder.commit().await.expect("commit the holder");
+        for (i, send) in sends.into_iter().enumerate() {
+            let answer = send.await.expect("join");
+            assert!(
+                matches!(answer, Err(StorageError::IdempotentMismatch)),
+                "round {round}, send {i}: {answer:?}"
+            );
+        }
+    }
+    drop_schema(pool, &schema).await;
+}

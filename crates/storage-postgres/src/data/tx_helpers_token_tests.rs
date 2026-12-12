@@ -16,8 +16,8 @@ use extenddb_storage::error::StorageError;
 use sqlx::postgres::PgPoolOptions;
 
 use super::tx_token::{
-    TOKEN_LOCK_SEED, check_idempotency_token_in_tx, check_idempotency_token_passes, token_holder,
-    token_lock_keys,
+    TOKEN_LOCK_SEED, check_idempotency_token_in_tx, check_idempotency_token_passes, test_pause,
+    token_holder, token_lock_keys,
 };
 
 /// A pool on the server's maintenance database whose sessions use the
@@ -347,5 +347,57 @@ async fn a_holder_in_another_database_is_no_holder_here() {
         .execute(&pool)
         .await
         .expect("drop the other database");
+    drop_schema(pool, &schema).await;
+}
+
+/// A send of another request reads no committed row while the first send
+/// holds the token; the first send then commits, and a third send of the
+/// other request takes the token only to read the committed row. The
+/// paused send, which finds that third send holding the token with a lock
+/// of its own request, answers IdempotentMismatch from the committed row,
+/// not TransactionInProgress.
+#[tokio::test]
+async fn a_send_after_the_commit_answers_from_the_row_not_from_a_later_holder() {
+    let Some((pool, schema)) = scratch("later").await else {
+        return;
+    };
+    let token = format!("tok-{schema}");
+    let mut first = pool.begin().await.expect("begin the first send");
+    check_idempotency_token_in_tx(&mut first, ACCOUNT, &token, FP_A)
+        .await
+        .expect("the first send takes the token");
+    let pause = test_pause::arm(&token);
+    let paused = {
+        let (pool, token) = (pool.clone(), token.clone());
+        tokio::spawn(async move { send(&pool, ACCOUNT, &token, FP_B, Duration::ZERO).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+        .await
+        .expect("the send reached its pause");
+    first.commit().await.expect("commit the first send");
+    // A send of the other request that took the token after the commit:
+    // its own request lock, then the token lock.
+    let (request_b, token_key) = token_lock_keys(ACCOUNT, &token, FP_B);
+    let mut later = pool.begin().await.expect("begin the later send");
+    for (key, lock) in [
+        (&request_b, "pg_advisory_xact_lock_shared"),
+        (&token_key, "pg_advisory_xact_lock"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {lock}(hashtextextended($1, $2))"
+        )))
+        .bind(key)
+        .bind(TOKEN_LOCK_SEED)
+        .execute(&mut *later)
+        .await
+        .expect("lock as the later send");
+    }
+    pause.release.notify_one();
+    let answer = paused.await.expect("join");
+    assert!(
+        matches!(answer, Err(StorageError::IdempotentMismatch)),
+        "{answer:?}"
+    );
+    later.rollback().await.expect("rollback the later send");
     drop_schema(pool, &schema).await;
 }
