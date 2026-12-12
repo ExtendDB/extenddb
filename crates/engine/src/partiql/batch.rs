@@ -104,8 +104,7 @@ pub(super) async fn run(
             Err(super::request_checks::EMPTY_BATCH_STATEMENT.to_owned())
         } else {
             parameters.and_then(|()| {
-                parse_for_execute_statement(&req.statement, req.parameters.len())
-                    .map_err(|e| e.message)
+                parse_for_execute_statement(&req.statement, &req.parameters).map_err(|e| e.message)
             })
         };
         let projected_call = match &statement {
@@ -306,14 +305,9 @@ async fn projected_call_error(
     };
     let schema = match &from.index {
         None => key_info.key_schema,
-        Some(index) => match ctx
-            .storage
-            .index_info_by_table_id(&key_info.table_id, index)
-            .await
-        {
-            Ok(info) => info.key_schema,
-            Err(StorageError::IndexNotFound(_)) => return Ok(message),
-            Err(e) => return Err(storage_err_to_dynamo(e)),
+        Some(index) => match common::statement_index(ctx, &key_info.table_id, index).await? {
+            Some(info) => info.key_schema,
+            None => return Ok(message),
         },
     };
     Ok(match common::ensure_single_attribute_keys(&schema) {
@@ -363,22 +357,28 @@ async fn check_read(
             .iter()
             .any(|v| &v.index_name == index_name);
         if !is_vector {
-            match ctx
-                .storage
-                .index_info_by_table_id(&key_info.table_id, index_name)
-                .await
-            {
-                Ok(info) => {
+            match common::statement_index(ctx, &key_info.table_id, index_name).await? {
+                Some(info) => {
                     if let Err(e) = common::ensure_single_attribute_keys(&info.key_schema) {
                         return untranslated(e);
                     }
                 }
-                Err(StorageError::IndexNotFound(_)) => {
-                    return untranslated(DynamoDbError::ValidationException(
-                        "The table does not have the specified index".to_owned(),
-                    ));
+                None => {
+                    let missing = StorageError::IndexNotFound(index_name.clone());
+                    return untranslated(
+                        match crate::index_helpers::unresolved_index_error(ctx, key_info, missing)
+                            .await
+                        {
+                            StorageError::IndexNotFound(_) => DynamoDbError::ValidationException(
+                                "The table does not have the specified index".to_owned(),
+                            ),
+                            StorageError::TableNotFound(_) => {
+                                DynamoDbError::ResourceNotFoundException(String::new())
+                            }
+                            e => return Err(storage_err_to_dynamo(e)),
+                        },
+                    );
                 }
-                Err(e) => return Err(storage_err_to_dynamo(e)),
             }
         }
         return primary_key_required();

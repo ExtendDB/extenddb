@@ -128,6 +128,11 @@ mod tests {
                 cassandra_util::ddl::<StorageError>(&session, &cql, "set up")
                     .await
                     .expect("set up the keyspace");
+                // On more than one node, the next statement may reach a node
+                // that has not applied this one yet.
+                extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session)
+                    .await
+                    .expect("wait for schema agreement");
             }
             Self { session, keyspace }
         }
@@ -573,6 +578,9 @@ mod tests {
         )
         .await
         .expect("raise the catalog's replication");
+        extenddb_storage_cassandra::migrations::wait_for_schema_agreement(&session)
+            .await
+            .expect("wait for schema agreement");
         let store = extenddb_storage_cassandra::CassandraCatalogStore::catalog_only(
             Arc::clone(&session),
             isolated.config.keyspace_prefix.clone(),
@@ -608,6 +616,413 @@ mod tests {
             let error = result.expect_err(method);
             assert_eq!(level_in(error.message()), Consistency::All, "{method}");
         }
+
+        drop(isolated);
+        crate::helpers::flush_pending_drops(&session).await;
+    }
+
+    /// The input of a test table `name` with the hash key `id` (S), and the
+    /// sort key `sort` (S) if `sorted`.
+    fn table_input(name: &str, sorted: bool) -> extenddb_core::types::CreateTableInput {
+        use extenddb_core::types::{
+            AttributeDefinition, CreateTableInput, KeySchemaElement, KeyType, ScalarAttributeType,
+        };
+
+        let keys: &[(&str, KeyType)] = if sorted {
+            &[("id", KeyType::Hash), ("sort", KeyType::Range)]
+        } else {
+            &[("id", KeyType::Hash)]
+        };
+        CreateTableInput {
+            table_name: name.to_owned(),
+            key_schema: keys
+                .iter()
+                .map(|&(attribute_name, key_type)| KeySchemaElement {
+                    attribute_name: attribute_name.to_owned(),
+                    key_type,
+                })
+                .collect(),
+            attribute_definitions: keys
+                .iter()
+                .map(|&(attribute_name, _)| AttributeDefinition {
+                    attribute_name: attribute_name.to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                })
+                .collect(),
+            ..CreateTableInput::default()
+        }
+    }
+
+    /// Wait until every node has the schema `session` changed, so a test
+    /// passes on more than one node.
+    async fn agreed(session: &CassandraSession) {
+        extenddb_storage_cassandra::migrations::wait_for_schema_agreement(session)
+            .await
+            .expect("wait for schema agreement");
+    }
+
+    /// A request whose first read no replica can run fails with an error that
+    /// the client can retry (#593): `Transient`, which the engine answers with
+    /// 503, and 503 from the credential lookup. The test gives the account
+    /// keyspaces, and then the catalog, the replication of
+    /// [`TestKeyspace::under_replicated`]. They are on a prefix of their own,
+    /// so the GSI workers of other tests do not read them.
+    /// TransactWriteItems writes its ledger row first, with a lightweight
+    /// transaction, and an Unavailable error does not tell whether a Paxos
+    /// round committed, so that error stays `Internal`. BatchGetItem and
+    /// BatchWriteItem send one GetItem, PutItem or DeleteItem per request.
+    #[tokio::test]
+    async fn a_request_that_no_replica_can_read_can_be_retried() {
+        use extenddb_auth::CredentialStore as _;
+        use extenddb_core::error::DynamoDbError;
+        use extenddb_core::expression::{
+            Expr, ExpressionMaps, KeyCondition, PathElement, UpdateAction,
+        };
+        use extenddb_core::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
+        use extenddb_storage::{DataEngine as _, ReadOptions, TransactGetOp, TransactWriteOp};
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("unavailable").await;
+        let engine = &isolated.engine;
+        let account =
+            crate::helpers::isolated_account(&isolated, table_input("Unavailable", false)).await;
+        let sorted =
+            crate::helpers::isolated_account(&isolated, table_input("UnavailableSort", true)).await;
+        let session = engine.session_arc();
+        agreed(&session).await;
+        let replicas = no_quorum_replicas(&session).await;
+        let without_quorum = |keyspace: String| {
+            let session = Arc::clone(&session);
+            async move {
+                cassandra_util::ddl::<StorageError>(
+                    &session,
+                    &format!(
+                        "ALTER KEYSPACE {keyspace} WITH replication = {}",
+                        replication(replicas)
+                    ),
+                    "raise the replication",
+                )
+                .await
+                .expect("raise the replication");
+                agreed(&session).await;
+            }
+        };
+        without_quorum(account.keyspace.clone()).await;
+        without_quorum(sorted.keyspace.clone()).await;
+
+        let key = crate::helpers::key("a", None);
+        let mut maps = ExpressionMaps::default();
+        maps.values
+            .insert(":v".to_owned(), AttributeValue::S("y".to_owned()));
+        let item = {
+            let mut item = key.clone();
+            item.insert("v".to_owned(), AttributeValue::S("z".to_owned()));
+            item
+        };
+        let set_v = [UpdateAction::Set {
+            path: vec![PathElement::Attribute("v".to_owned())],
+            value: Expr::Placeholder(":v".to_owned()),
+        }];
+        let partition = KeyCondition {
+            pk_path: vec![PathElement::Attribute("id".to_owned())],
+            pk_value: Expr::Placeholder(":v".to_owned()),
+            sk_condition: None,
+            extra_pk_conditions: vec![],
+            extra_sk_conditions: vec![],
+        };
+        let put = [TransactWriteOp::Put {
+            key_info: &account.key_info,
+            item: &item,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        let k = &account.key_info;
+        let sorted_key = crate::helpers::key("a", Some(AttributeValue::S("b".to_owned())));
+        for (operation, result, class) in [
+            (
+                "GetItem",
+                engine
+                    .get_item(k, &key, ReadOptions::default())
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "GetItem with a sort key",
+                engine
+                    .get_item(&sorted.key_info, &sorted_key, ReadOptions::default())
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "TransactGetItems",
+                engine
+                    .transact_get_items(&[TransactGetOp {
+                        key_info: k,
+                        key: &key,
+                    }])
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "Scan",
+                engine
+                    .scan(k, None, None, None, None, None, ReadOptions::default())
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "PutItem",
+                engine
+                    .put_item(k, item.clone(), false, None, &maps, None)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "UpdateItem",
+                engine
+                    .update_item(k, &key, &set_v, false, false, None, &maps, None)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "DeleteItem",
+                engine
+                    .delete_item(k, &key, false, None, &maps, None)
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "Query",
+                engine
+                    .query(
+                        k,
+                        &partition,
+                        &maps,
+                        true,
+                        None,
+                        None,
+                        None,
+                        ReadOptions::default(),
+                    )
+                    .await
+                    .map(drop),
+                "Transient",
+            ),
+            (
+                "TransactWriteItems",
+                engine.transact_write_items(&put, None).await.map(drop),
+                "Internal",
+            ),
+        ] {
+            let error = result.expect_err(operation);
+            let found = match &error {
+                StorageError::Transient(_) => "Transient",
+                StorageError::Internal(_) => "Internal",
+                _ => "another class",
+            };
+            assert_eq!(found, class, "{operation}: {error:?}");
+        }
+
+        without_quorum(engine.catalog_keyspace()).await;
+        let credentials = extenddb_storage_cassandra::CassandraCredentialStore::new(
+            engine.session_arc(),
+            isolated.config.keyspace_prefix.clone(),
+            None,
+        );
+        for (lookup, access_key_id) in [
+            ("long-term key", "AKIAEXTENDDBUNAVAIL1"),
+            ("session key", "ASIAEXTENDDBUNAVAIL1"),
+        ] {
+            let error = credentials.lookup_credential(access_key_id).await.err();
+            assert!(
+                matches!(error, Some(DynamoDbError::ServiceUnavailable(_))),
+                "{lookup}: {error:?}"
+            );
+        }
+
+        drop(isolated);
+        crate::helpers::flush_pending_drops(&session).await;
+    }
+
+    /// A request that has written keeps `Internal` when a read after its
+    /// write fails as one that no replica ran, because the write can have
+    /// applied. PutItem, UpdateItem and DeleteItem, the requests BatchWriteItem
+    /// sends, read `gsi_pending` after the base row committed. A
+    /// TransactWriteItems whose ledger row is COMMITTING is committed by the
+    /// recovery worker. The hook fails the first such read of each request.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_request_that_wrote_keeps_its_error() {
+        use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction};
+        use extenddb_core::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
+        use extenddb_storage::management_store::SettingsStore as _;
+        use extenddb_storage::{DataEngine as _, ReadOptions, TransactWriteOp};
+        use extenddb_storage_cassandra::test_hooks;
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("wrote").await;
+        let engine = &isolated.engine;
+        let account =
+            crate::helpers::isolated_gsi_account(&isolated, "Wrote", "WroteIdx", "gpk").await;
+        let session = engine.session_arc();
+        agreed(&session).await;
+        // Index updates are queued, so every write reads `gsi_pending`.
+        isolated
+            .settings()
+            .set_setting("index_propagation_delay_ms", "60000")
+            .await
+            .expect("queue the index updates");
+        let k = &account.key_info;
+        let mut maps = ExpressionMaps::default();
+        maps.values
+            .insert(":v".to_owned(), AttributeValue::S("y".to_owned()));
+        let item = |id: &str| {
+            let mut item = crate::helpers::key(id, None);
+            item.insert("gpk".to_owned(), AttributeValue::S("g".to_owned()));
+            item
+        };
+        for id in ["updated", "deleted"] {
+            engine
+                .put_item(k, item(id), false, None, &maps, None)
+                .await
+                .expect("put an item");
+        }
+        let set_v = [UpdateAction::Set {
+            path: vec![PathElement::Attribute("v".to_owned())],
+            value: Expr::Placeholder(":v".to_owned()),
+        }];
+        let transacted = item("transacted");
+        let put = [TransactWriteOp::Put {
+            key_info: k,
+            item: &transacted,
+            condition: None,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+            stream: None,
+        }];
+        let key = |id: &str| crate::helpers::key(id, None);
+
+        let keyspace = engine.account_keyspace(&k.account_id);
+        test_hooks::fail_reads_after_write(&keyspace, 4);
+        for (operation, result) in [
+            (
+                "PutItem",
+                engine
+                    .put_item(k, item("put"), false, None, &maps, None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "UpdateItem",
+                engine
+                    .update_item(k, &key("updated"), &set_v, false, false, None, &maps, None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "DeleteItem",
+                engine
+                    .delete_item(k, &key("deleted"), false, None, &maps, None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "TransactWriteItems",
+                engine.transact_write_items(&put, None).await.map(drop),
+            ),
+        ] {
+            let error = result.expect_err(operation);
+            assert!(
+                matches!(error, StorageError::Internal(_)),
+                "{operation}: {error:?}"
+            );
+        }
+        test_hooks::fail_reads_after_write(&keyspace, 0);
+
+        let read = |id: &'static str| async move {
+            engine
+                .get_item(k, &key(id), ReadOptions::default())
+                .await
+                .expect("read an item")
+        };
+        assert!(read("put").await.is_some(), "PutItem did not apply");
+        assert_eq!(
+            read("updated")
+                .await
+                .and_then(|item| item.get("v").cloned()),
+            Some(AttributeValue::S("y".to_owned())),
+            "UpdateItem did not apply"
+        );
+        assert!(read("deleted").await.is_none(), "DeleteItem did not apply");
+
+        drop(isolated);
+        crate::helpers::flush_pending_drops(&session).await;
+    }
+
+    /// The TTL audit skips an item whose repair answers `Transient`, the error
+    /// of expiration work that holds the entry. A repair whose read fails
+    /// after it wrote the bucket registration ends the pass with `Internal`
+    /// instead, so the worker logs that the audit failed. The item is written
+    /// before TTL is enabled and the backfill does not run, so the audit
+    /// repairs it.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_ttl_audit_whose_read_after_a_write_fails_reports_the_error() {
+        use extenddb_core::expression::ExpressionMaps;
+        use extenddb_core::types::AttributeValue;
+        use extenddb_storage::{DataEngine as _, MetadataEngine as _};
+        use extenddb_storage_cassandra::test_hooks;
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let isolated = crate::helpers::isolated_engine("ttlaudit").await;
+        let engine = &isolated.engine;
+        let account =
+            crate::helpers::isolated_account(&isolated, table_input("TtlAudit", false)).await;
+        let session = engine.session_arc();
+        agreed(&session).await;
+        crate::stream_disable::activate(engine).await;
+        let k = &account.key_info;
+        let mut item = crate::helpers::key("expiring", None);
+        let tomorrow = chrono::Utc::now().timestamp() + 86_400;
+        item.insert(
+            "expires_at".to_owned(),
+            AttributeValue::N(tomorrow.to_string()),
+        );
+        engine
+            .put_item(k, item, false, None, &ExpressionMaps::default(), None)
+            .await
+            .expect("put an item");
+        engine
+            .update_ttl(&k.account_id, &k.table_name, "expires_at", true)
+            .await
+            .expect("enable TTL");
+
+        let keyspace = engine.account_keyspace(&k.account_id);
+        test_hooks::fail_reads_after_write(&keyspace, 1);
+        let metrics = extenddb_core::metrics::MetricsCollector::new();
+        let audit = engine
+            .audit_ttl_queue_for_table(&k.account_id, &k.table_name, "expires_at", &metrics)
+            .await;
+        test_hooks::fail_reads_after_write(&keyspace, 0);
+        assert!(
+            matches!(audit, Err(StorageError::Internal(_))),
+            "the audit: {audit:?}"
+        );
 
         drop(isolated);
         crate::helpers::flush_pending_drops(&session).await;

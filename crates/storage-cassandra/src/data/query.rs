@@ -24,14 +24,20 @@ impl SortKeyValueExt for SortKeyValue {
 }
 
 use super::ddl::data_table_name;
+use super::index::sk_to_value;
 use super::query_helpers::{
     query_with_pk_pk_sk, query_with_pk_sk_pk, query_with_pk_sk_pk_sk, query_with_pk_sk_sk,
     query_with_pk_sks,
 };
+use super::resolve_expr_to_av;
+use super::rows::{
+    PLANTED_COLUMNS, RUN_READ_ROWS, marked_items, read_halving, read_row_item, row_sort_key,
+    row_written, rows_of,
+};
 use super::sk_range::SkRange;
-use super::{json_to_item, resolve_expr_to_av};
 use crate::CassandraEngine;
 use crate::cassandra_util;
+use cdrs_tokio::types::value::Value;
 
 /// Extra pagination bind values for index queries.
 ///
@@ -92,7 +98,7 @@ impl CassandraEngine {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
         index_name: Option<&str>,
-    ) -> Result<(Vec<Item>, Option<Item>), StorageError> {
+    ) -> extenddb_storage::ReadRowsResult {
         // Determine table to query (base or index)
         let (table_name, query_key_schema, is_lsi) = if let Some(idx_name) = index_name {
             let catalog_keyspace = self.catalog_keyspace();
@@ -142,12 +148,28 @@ impl CassandraEngine {
 
         // Step 2: Determine if there's a sort key condition
         let sk_info_opt = sk_info(&query_key_schema, &key_info.attribute_definitions);
+        // A base-table read also selects the sort key, so that a read whose
+        // rows all hold no item can go on after its last row.
+        let read_on_sk = sk_info_opt
+            .filter(|_| index_name.is_none())
+            .map(|(_, sk_type)| sk_type);
 
         // Step 3: Build query
         let account_keyspace = self.account_keyspace(&key_info.account_id);
 
-        let mut query =
-            format!("SELECT item_data FROM {account_keyspace}.{table_name} WHERE pk = ?");
+        // A base-table read also selects the columns that tell a row a
+        // transaction's PREPARE planted (`rows::planted_by_prepare`).
+        let planted = if index_name.is_none() {
+            format!(", {PLANTED_COLUMNS}")
+        } else {
+            String::new()
+        };
+        let sk_select = read_on_sk
+            .map(|sk_type| format!(", {}", sk_column(sk_type)))
+            .unwrap_or_default();
+        let mut query = format!(
+            "SELECT item_data{planted}{sk_select} FROM {account_keyspace}.{table_name} WHERE pk = ?"
+        );
 
         // Step 4: the sort key range the key condition asks for.
         let mut sk_range = match (&key_condition.sk_condition, sk_info_opt) {
@@ -197,9 +219,10 @@ impl CassandraEngine {
         // The start key's sort value, kept for the two-query path; the single
         // query folds it into `sk_range` here.
         let pagination_sk_opt = if let Some(start_key) = exclusive_start_key {
-            if let Some((_, sk_type)) = sk_info_opt {
-                // Table/index has sort key
-                let sk_name = &query_key_schema[1].attribute_name;
+            if let Some((sk_name, sk_type)) = sk_info_opt {
+                // Table/index has a sort key: the RANGE attribute, which on an
+                // index with several HASH attributes is not the second key
+                // schema element (issue #673).
                 if let Some(start_sk_val) = start_key.get(sk_name) {
                     let sk_val = parse_sk(start_sk_val, sk_type)?;
                     if needs_two_query_pagination {
@@ -232,7 +255,15 @@ impl CassandraEngine {
         };
 
         // Single query: the sort key clauses and their binds, in order. The
-        // two-query path renders the range per sub-query below.
+        // two-query path renders the range per sub-query below. A read that
+        // goes on after a row keeps the key condition's bound on the far side.
+        let far_bound = read_on_sk
+            .and(if forward {
+                sk_range.upper.as_ref()
+            } else {
+                sk_range.lower.as_ref()
+            })
+            .map(|(op, value)| (*op, sk_to_value(value)));
         let sk_binds = match sk_info_opt {
             Some((_, sk_type)) if !needs_two_query_pagination => {
                 let (clause, binds) = sk_range.render(sk_column(sk_type));
@@ -635,28 +666,106 @@ impl CassandraEngine {
             }
         };
 
-        // Step 8: Parse results
-        let items: Vec<Item> = rows
-            .into_iter()
-            .map(|row| {
-                let json_str: String =
-                    cassandra_util::get_column(&row, "item_data", "query parse")?;
-                json_to_item(json_str)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        // Step 9: Enforce limit and detect pagination
+        // Step 8: Parse results. A row without `item_data` holds no item: the
+        // static-only row of a partition whose items have all been deleted
+        // (on a table with a sort key), the row a TTL claim on an absent key
+        // writes (`prepared_txn_id` and `prepared_txn_timestamp` only), and
+        // the row a transaction prepare leaves when its `UPDATE ... IF
+        // prepared_txn_id = null` lands on an item deleted after the
+        // transaction read it. When every row of a full base-table read holds
+        // no item, the read goes on after the last row's sort key, with the
+        // key condition's bound on the far side, and selects only the sort
+        // key and the write time of `item_data`. Each such read takes up to
+        // twice as many rows and at most `max(RUN_READ_ROWS, LIMIT + 1)`. From
+        // the first row with a write time, a read of `item_data` takes LIMIT +
+        // 1 rows, as the first read does. Each read after the first is read
+        // again with half the rows when Cassandra refuses it.
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         let actual_limit = limit.map_or(1_000_000_usize, |l| l.max(0) as usize);
-        let has_more = items.len() > actual_limit;
+        let fetch_limit = actual_limit + 1;
+        let session = self.session_arc();
+        let mut rows = rows;
+        let mut read_limit = fetch_limit;
+        let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
+        let mut timeouts = 0;
+        // A base-table row under a transaction's marker reads as
+        // `marked_rows` says; a key the transaction holds is a held row.
+        let mut marked = super::marked_rows::MarkedRows::new(self);
+        // Whether `rows` holds only sort keys and write times.
+        let mut passing = false;
+        let (items, full) = loop {
+            let full = rows.len() >= read_limit;
+            // The row to read on from, and whether to read the items from it.
+            let (items, next) = if passing {
+                let first = rows
+                    .iter()
+                    .map(|row| Ok(row_written(row)?.then_some((row, true))))
+                    .find_map(Result::transpose)
+                    .transpose()?;
+                (Vec::new(), first)
+            } else {
+                let marked = index_name.is_none().then_some((&mut marked, key_info));
+                (marked_items(&rows, marked, "query").await?, None)
+            };
+            let next = next.or(rows
+                .last()
+                .filter(|_| full && items.is_empty())
+                .map(|row| (row, false)));
+            let (Some(sk_type), Some((row, take))) = (read_on_sk, next) else {
+                break (items, full);
+            };
+            // A static-only row has no sort key: its partition holds no
+            // other row, so nothing follows it.
+            let Some(from) = row_sort_key(row, sk_type)? else {
+                break (items, full);
+            };
+            let col = sk_column(sk_type);
+            let (cmp, dir) = if forward { (">", "ASC") } else { ("<", "DESC") };
+            let (select, eq, wanted) = if take {
+                (format!("item_data{planted}"), "=", fetch_limit)
+            } else {
+                (
+                    "writetime(item_data) AS written".to_owned(),
+                    "",
+                    read_limit.saturating_mul(2),
+                )
+            };
+            let far_clause = far_bound
+                .as_ref()
+                .map(|(op, _)| format!(" AND {col} {op} ?"))
+                .unwrap_or_default();
+            let read_on = format!(
+                "SELECT {select}, {col} FROM {account_keyspace}.{table_name} \
+                 WHERE pk = ? AND {col} {cmp}{eq} ?{far_clause} ORDER BY {col} {dir}"
+            );
+            let mut values = vec![Value::from(pk_text.as_str()), from];
+            values.extend(far_bound.iter().map(|(_, value)| value.clone()));
+            read_limit = wanted.min(ceiling);
+            passing = !take;
+            let (session, read_on, values) = (&session, &read_on, &values);
+            rows = read_halving(&mut read_limit, &mut ceiling, &mut timeouts, move |limit| {
+                let values = values.clone();
+                async move {
+                    let cql = format!("{read_on} LIMIT {limit}");
+                    rows_of(session, &cql, values, "query_read_on").await
+                }
+            })
+            .await?;
+        };
 
-        let final_items: Vec<Item> = items.into_iter().take(actual_limit).collect();
+        // Step 9: Enforce limit and detect pagination. A read that filled its
+        // LIMIT may have items after it, even when rows without an item leave
+        // this page short; the caller reads on from the last item.
+        let has_more = full || items.len() > actual_limit;
+
+        let final_items: Vec<extenddb_storage::ReadRow> =
+            items.into_iter().take(actual_limit).collect();
 
         let last_key = if has_more {
-            // Build LastEvaluatedKey from the last returned item
-            final_items
-                .last()
-                .map(|item| extenddb_core::types::extract_key(item, &key_info.key_schema))
+            // Build LastEvaluatedKey from the last returned row
+            final_items.last().map(|row| {
+                extenddb_core::types::extract_key(read_row_item(row), &key_info.key_schema)
+            })
         } else {
             None
         };

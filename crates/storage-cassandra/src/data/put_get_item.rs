@@ -12,20 +12,11 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info};
 
 use super::ddl::data_table_name;
+use super::rows::PLANTED_COLUMNS;
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
 use crate::cassandra_util::{Stmt, batch};
 use crate::stream_util::stream_record_statement;
-
-/// How a put maintains GSIs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IndexWrites {
-    /// Each GSI by its propagation delay: synchronous at 0, otherwise through
-    /// the `gsi_pending` queue.
-    AsConfigured,
-    /// Every GSI in the item's own batch, as with a 0 delay.
-    AllSynchronous,
-}
 
 impl CassandraEngine {
     /// Implementation of `DataEngine::put_item`.
@@ -43,41 +34,45 @@ impl CassandraEngine {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
     ) -> Result<Option<Item>, StorageError> {
-        self.put_item_with_retry(
-            key_info,
-            item,
-            return_old,
-            condition,
-            maps,
-            stream,
-            IndexWrites::AsConfigured,
-        )
-        .await
-    }
+        use super::delete_item::TTL_CLAIM_MAX_RETRIES;
 
-    /// The write a restore copy makes for one backup item: the ordinary put
-    /// path (same base-row write, same index maintenance helpers, same
-    /// projection), with every GSI written in the item's own logged batch as
-    /// LSIs always are, instead of through the asynchronous propagation queue.
-    /// A restore target becomes ACTIVE only after its last item is written,
-    /// and DynamoDB reports a restored table's indexes as complete at ACTIVE;
-    /// queueing the rows would let ACTIVE precede them.
-    pub(crate) async fn put_restored_item(
-        &self,
-        key_info: &TableKeyInfo,
-        item: Item,
-    ) -> Result<(), StorageError> {
-        self.put_item_with_retry(
-            key_info,
-            item,
-            false,
-            None,
-            &ExpressionMaps::default(),
-            None,
-            IndexWrites::AllSynchronous,
-        )
-        .await
-        .map(|_| ())
+        // The system delay, read at most once for all attempts.
+        let sys_delay_read = tokio::sync::OnceCell::new();
+        for attempt in 0..=TTL_CLAIM_MAX_RETRIES {
+            match self
+                .put_item_impl_inner(
+                    key_info,
+                    item.clone(),
+                    return_old,
+                    condition,
+                    maps,
+                    stream,
+                    &sys_delay_read,
+                )
+                .await
+            {
+                // An answer the attempt marked final, a conflict included.
+                Ok(answer) => return answer,
+                Err(StorageError::TransactionConflict(message))
+                    if attempt == TTL_CLAIM_MAX_RETRIES =>
+                {
+                    return Err(StorageError::TransactionConflict(message));
+                }
+                // A lost OCC race (another writer committed between our read and
+                // write) surfaces as TransactionConflict from the inner call, for
+                // both conditional and unconditional puts. Retry against the new
+                // version: the inner call re-reads the current item and
+                // re-evaluates any condition against it. After exhausting retries,
+                // surface as TransactionConflict (DynamoDB's behaviour for
+                // persistent write contention). A genuine condition failure is
+                // returned as ConditionFailed *before* the write and is not retried.
+                Err(StorageError::TransactionConflict(_)) => {
+                    super::update_item::occ_backoff(&key_info.account_id, attempt).await;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        unreachable!("loop returns on the final attempt")
     }
 
     /// The write a store-backed restore makes for one backup item, at the
@@ -88,14 +83,19 @@ impl CassandraEngine {
     /// writer but its restore job, whose writes are idempotent upserts of the
     /// backup's items, so the put path's version fence has nothing to
     /// serialize against; what the timestamp buys is the fence the restore
-    /// needs instead (`restore_engine`'s module doc): a job reads `stamp`
-    /// before it checks its claim, so a batch it lands late, after a takeover,
-    /// carries a timestamp below every write and delete the successor made,
-    /// and Cassandra keeps the later cell. `version` is set to `stamp`, so a
-    /// later ordinary write's `next_row_version` is above it and its index
-    /// rows resolve in order (`data::version`). `indexes` are the target's,
-    /// read once per data file by the caller, each with its propagation delay
-    /// zeroed so every GSI is written in the batch as LSIs always are.
+    /// needs instead (`restore_engine`'s module doc): the store-backed job
+    /// reads `stamp` before it checks its claim, so a batch it lands late,
+    /// after a takeover, carries a timestamp below every write and delete the
+    /// successor made, and Cassandra keeps the later cell. `version` is set to
+    /// `stamp`, so a later ordinary write's `next_row_version` is above it and
+    /// its index rows resolve in order (`data::version`). `indexes` are the
+    /// target's, read once per data file by the caller, each with its
+    /// propagation delay zeroed so every GSI is written in the batch as LSIs
+    /// always are. The legacy copy (`backup_engine`) writes each item through
+    /// this too, with the indexes read once per copy and one `stamp` for the
+    /// whole copy, read before its first claim check and its first write: a
+    /// legacy restore is never resumed, so its stamp only has to sort below
+    /// the writes made through the ACTIVE target.
     pub(crate) async fn put_restored_item_at(
         &self,
         key_info: &TableKeyInfo,
@@ -176,55 +176,8 @@ impl CassandraEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn put_item_with_retry(
-        &self,
-        key_info: &TableKeyInfo,
-        item: Item,
-        return_old: bool,
-        condition: Option<&Expr>,
-        maps: &ExpressionMaps,
-        stream: Option<&StreamCapture>,
-        index_writes: IndexWrites,
-    ) -> Result<Option<Item>, StorageError> {
-        use super::delete_item::{TTL_CLAIM_MAX_RETRIES, ttl_claim_backoff};
-
-        // The system delay, read at most once for all attempts.
-        let sys_delay_read = tokio::sync::OnceCell::new();
-        for attempt in 0..=TTL_CLAIM_MAX_RETRIES {
-            match self
-                .put_item_impl_inner(
-                    key_info,
-                    item.clone(),
-                    return_old,
-                    condition,
-                    maps,
-                    stream,
-                    index_writes,
-                    &sys_delay_read,
-                )
-                .await
-            {
-                Err(StorageError::TransactionConflict(message))
-                    if attempt == TTL_CLAIM_MAX_RETRIES =>
-                {
-                    return Err(StorageError::TransactionConflict(message));
-                }
-                // A lost OCC race (another writer committed between our read and
-                // write) surfaces as TransactionConflict from the inner call, for
-                // both conditional and unconditional puts. Retry against the new
-                // version: the inner call re-reads the current item and
-                // re-evaluates any condition against it. After exhausting retries,
-                // surface as TransactionConflict (DynamoDB's behaviour for
-                // persistent write contention). A genuine condition failure is
-                // returned as ConditionFailed *before* the write and is not retried.
-                Err(StorageError::TransactionConflict(_)) => ttl_claim_backoff(attempt).await,
-                other => return other,
-            }
-        }
-        unreachable!("loop returns on the final attempt")
-    }
-
+    /// One attempt of `put_item_impl`. An `Err` answer is retried by the loop
+    /// when it is a `TransactionConflict`; an `Ok` answer is sent as it is.
     #[allow(clippy::too_many_arguments)]
     async fn put_item_impl_inner(
         &self,
@@ -234,9 +187,8 @@ impl CassandraEngine {
         condition: Option<&Expr>,
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
-        index_writes: IndexWrites,
         sys_delay_read: &tokio::sync::OnceCell<u64>,
-    ) -> Result<Option<Item>, StorageError> {
+    ) -> Result<Result<Option<Item>, StorageError>, StorageError> {
         let data_keyspace = self.account_keyspace(&key_info.account_id);
         let catalog_keyspace = self.catalog_keyspace();
         let ddb_table = data_table_name(&key_info.table_id);
@@ -249,7 +201,7 @@ impl CassandraEngine {
 
         // Fetch indexes for GSI/LSI updates
         // Both are catalog reads with no data dependency; overlap them.
-        let (mut indexes, ttl_config) = futures::try_join!(
+        let (indexes, ttl_config) = futures::try_join!(
             super::index::fetch_indexes_for_table(
                 &key_info.table_id,
                 &self.session,
@@ -267,14 +219,8 @@ impl CassandraEngine {
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
         }
-        if index_writes == IndexWrites::AllSynchronous {
-            for index in &mut indexes {
-                index.propagation_delay_ms = Some(0);
-            }
-        }
         // Read live, once per write call however often it retries, and only
-        // when some GSI follows the system setting. `AllSynchronous` set
-        // every index's delay to 0 above, so it reads nothing.
+        // when some GSI follows the system setting.
         let sys_delay = self.system_index_delay_once(&indexes, sys_delay_read).await;
 
         // Always use read-then-write path to check prepared_txn_id for transaction safety.
@@ -292,8 +238,11 @@ impl CassandraEngine {
 
         let key_not_exists_condition =
             is_attribute_not_exists_key(condition, &key_attr_names, maps);
+        // Its answer is final: the conditional insert either applied or found
+        // the key taken, and a key a transaction holds answers a conflict at
+        // once, as the service does.
         if key_not_exists_condition && ttl_config.is_none() {
-            return self
+            return Ok(self
                 .put_item_if_not_exists(
                     key_info,
                     item,
@@ -305,7 +254,7 @@ impl CassandraEngine {
                     &indexes,
                     sys_delay,
                 )
-                .await;
+                .await);
         }
 
         if let Some((sk_name, sk_type)) =
@@ -391,7 +340,10 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
             let write_result = self
                 .occ_write(
@@ -415,12 +367,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
+            held.release().await;
             let applied = write_result?;
 
             if !applied {
@@ -433,7 +381,7 @@ impl CassandraEngine {
                 ));
             }
 
-            Ok(if return_old { old_item_opt } else { None })
+            Ok(Ok(if return_old { old_item_opt } else { None }))
         } else {
             // PK-only table (no sort key)
 
@@ -501,7 +449,10 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
             let write_result = self
                 .occ_write(
@@ -525,12 +476,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, &item, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, &item, ttl_claim);
-            }
+            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
+            held.release().await;
             let applied = write_result?;
 
             if !applied {
@@ -543,7 +490,7 @@ impl CassandraEngine {
                 ));
             }
 
-            Ok(if return_old { old_item_opt } else { None })
+            Ok(Ok(if return_old { old_item_opt } else { None }))
         }
     }
 
@@ -629,7 +576,22 @@ impl CassandraEngine {
             .unwrap_or(true);
 
         if !applied {
-            // The LWT response includes the existing row — parse item_data from it.
+            // The LWT response includes the existing row's item_data and
+            // prepared_txn_id. A row under a transaction's marker is a key a
+            // transaction holds, and its item is not this request's old image.
+            // The service answers TransactionConflictException "Transaction is
+            // ongoing for the item" there (measured 2026-12-10).
+            let held = row.as_ref().is_some_and(|r| {
+                use cdrs_tokio::types::IntoRustByName as _;
+                let marker: Option<uuid::Uuid> = r.get_by_name("prepared_txn_id").ok().flatten();
+                marker.is_some()
+            });
+            if held {
+                let reason = extenddb_core::types::CancellationReason::transaction_conflict();
+                return Err(StorageError::TransactionConflict(
+                    reason.message.unwrap_or_default(),
+                ));
+            }
             let existing = row
                 .as_ref()
                 .and_then(|r| {
@@ -642,18 +604,20 @@ impl CassandraEngine {
 
         // The LWT linearizes the insert. Persist every secondary effect and a
         // durable TTL reconciliation outbox entry in the following LOGGED BATCH.
-        let stream_stmt = stream.and_then(|cap| {
-            stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                None,
-                Some(&item),
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        });
+        let (stream_stmt, stream_unstored) = stream
+            .and_then(|cap| {
+                stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    None,
+                    Some(&item),
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
         if indexes.is_empty() && stream_stmt.is_none() {
             return Ok(None);
         }
@@ -699,7 +663,14 @@ impl CassandraEngine {
         let built = batch
             .build()
             .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session.run_batch(built).await.map_err(|error| {
+        crate::stream_util::run_record_batches(
+            &self.session,
+            vec![built],
+            stream_unstored,
+            &key_info.account_id,
+        )
+        .await
+        .map_err(|error| {
             StorageError::Internal(format!("put_item_if_not_exists batch: {error}"))
         })?;
 
@@ -761,7 +732,8 @@ impl CassandraEngine {
         item_data.map(json_to_item).transpose()
     }
 
-    /// Implementation of `DataEngine::get_item`, at `LOCAL_QUORUM`.
+    /// Implementation of `DataEngine::get_item`, at `LOCAL_QUORUM`. A row under
+    /// a transaction's marker reads as `marked_rows` says.
     pub(crate) async fn get_item_impl(
         &self,
         key_info: &TableKeyInfo,
@@ -787,7 +759,7 @@ impl CassandraEngine {
             let sk_col = sk_column(sk_type);
 
             let query = format!(
-                "SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
+                "SELECT item_data, {PLANTED_COLUMNS} FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
             );
 
             let result =
@@ -800,24 +772,31 @@ impl CassandraEngine {
             if let Some(rows) = body.into_rows()
                 && let Some(row) = rows.into_iter().next()
             {
-                let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-                return item_data.map(json_to_item).transpose();
+                return Ok(
+                    match super::marked_rows::MarkedRows::new(self)
+                        .read(key_info, &row)
+                        .await?
+                    {
+                        super::marked_rows::RowRead::Item(item) => Some(item),
+                        _ => None,
+                    },
+                );
             }
 
             Ok(None)
         } else {
             // PK-only table
-            let query = format!("SELECT item_data FROM {data_keyspace}.{ddb_table} WHERE pk = ?");
+            let query = format!(
+                "SELECT item_data, {PLANTED_COLUMNS} FROM {data_keyspace}.{ddb_table} WHERE pk = ?"
+            );
 
-            let result = self
-                .session
-                .run(
-                    Stmt::Read,
-                    &query,
-                    cdrs_tokio::query_values!(pk_text.as_ref() as &str),
-                )
-                .await
-                .map_err(|e| StorageError::Internal(format!("Get item: {e}")))?;
+            let result = super::run(
+                &self.session,
+                &query,
+                Stmt::Read,
+                cdrs_tokio::query_values!(pk_text.as_ref() as &str),
+            )
+            .await?;
 
             let body = result
                 .response_body()
@@ -826,8 +805,15 @@ impl CassandraEngine {
             if let Some(rows) = body.into_rows()
                 && let Some(row) = rows.into_iter().next()
             {
-                let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-                return item_data.map(json_to_item).transpose();
+                return Ok(
+                    match super::marked_rows::MarkedRows::new(self)
+                        .read(key_info, &row)
+                        .await?
+                    {
+                        super::marked_rows::RowRead::Item(item) => Some(item),
+                        _ => None,
+                    },
+                );
             }
 
             Ok(None)

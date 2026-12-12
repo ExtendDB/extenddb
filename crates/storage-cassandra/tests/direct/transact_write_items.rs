@@ -583,3 +583,98 @@ async fn test_idempotency_token_is_scoped_to_account() {
         .await
         .expect("the same token in another account must not replay");
 }
+
+/// The rollback continues past a key whose row another transaction holds,
+/// and past a key whose rollback fails. `held` holds a marker that
+/// `claim_row` writes, the rollback write of `failing` fails through a test
+/// hook, and the other keys are new. The transaction is cancelled, and the
+/// other new keys must not keep its placeholder: GetItem of each finds no item
+/// and a PutItem of each succeeds. The rollback of `held` has nothing to clear
+/// and does not wait on the other marker. The ledger entry goes when every op
+/// rolls back, and stays in CANCELLING for the recovery worker when the
+/// rollback of `failing` fails. Each case runs on a table without a sort key
+/// and on a table with one.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn test_transact_write_rollback_continues_past_a_held_key() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use crate::helpers::{claim_row, key};
+    use extenddb_storage::error::StorageError;
+
+    let engine = setup_engine().await;
+    let maps = ExpressionMaps::default();
+    // The keys of each case in request order.
+    for keys in [
+        &["held", "free"][..],
+        &["free1", "held", "free2"],
+        &["free1", "failing", "free2", "held"],
+    ] {
+        for has_sort_key in [false, true] {
+            let case = format!("{keys:?}, sort key {has_sort_key}");
+            let table = TestTable::new(&engine, "TxnRollbackHeldKey", has_sort_key).await;
+            let sort = has_sort_key.then(|| AttributeValue::S("s".to_owned()));
+            claim_row(&engine, &table, "held", has_sort_key.then(|| "s".into())).await;
+            let failing = keys.contains(&"failing");
+            if failing {
+                extenddb_storage_cassandra::test_hooks::fail_rollback_write(
+                    &table.key_info.account_id,
+                    "failing",
+                );
+            }
+            let items: Vec<_> = keys.iter().map(|id| key(id, sort.clone())).collect();
+            let ops: Vec<_> = items
+                .iter()
+                .map(|item| TransactWriteOp::Put {
+                    key_info: &table.key_info,
+                    item,
+                    condition: None,
+                    maps: &maps,
+                    return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+                    stream: None,
+                })
+                .collect();
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|id| {
+                    if *id == "held" {
+                        "TransactionConflict"
+                    } else {
+                        "None"
+                    }
+                })
+                .collect();
+            match engine.transact_write_items(&ops, None).await {
+                Err(StorageError::TransactionCanceled(reasons)) => {
+                    let codes: Vec<_> = reasons.iter().map(|r| r.code.as_str()).collect();
+                    assert_eq!(codes, expected, "{case}");
+                }
+                other => panic!("{case}: expected a cancellation, got {other:?}"),
+            }
+            for (id, item) in keys.iter().zip(&items) {
+                if matches!(*id, "held" | "failing") {
+                    continue;
+                }
+                let found = engine
+                    .get_item(&table.key_info, item, ReadOptions::default())
+                    .await;
+                assert_eq!(found.expect("get_item"), None, "{case}: GetItem of {id}");
+                engine
+                    .put_item(&table.key_info, item.clone(), false, None, &maps, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: PutItem of {id}: {e:?}"));
+            }
+            let keyspace = engine.account_keyspace(&table.key_info.account_id);
+            let states: Vec<_> = engine
+                .scan_old_transactions(&keyspace, i64::MAX)
+                .await
+                .expect("scan the ledger")
+                .into_iter()
+                .map(|entry| entry.state)
+                .collect();
+            let left: &[&str] = if failing { &["CANCELLING"] } else { &[] };
+            assert_eq!(states, left, "{case}: ledger entries");
+        }
+    }
+}

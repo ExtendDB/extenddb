@@ -445,6 +445,11 @@ pub(crate) async fn try_claim_with(
             tracing::warn!("could not open the claim connection for {key}: {e}");
             lock_connection_error(&e)
         })?;
+    // Opened outside the pool, so the pool's setting does not reach it; the
+    // job's conditional writes and heartbeats run on it.
+    crate::pin_read_committed(&mut conn)
+        .await
+        .map_err(|e| lock_connection_error(&e))?;
     // A server-side idle_session_timeout would end this session between
     // heartbeats if it were shorter than the heartbeat period; disable it for
     // this session when the server permits. Some managed PostgreSQL services
@@ -751,7 +756,6 @@ impl PostgresEngine {
     ) -> Result<(), StorageError> {
         use futures::TryStreamExt;
 
-        let ddb_table = data_table_name(&desc.table_id);
         let target = RestoreTarget::load(
             &self.pool,
             &desc.table_id,
@@ -792,7 +796,6 @@ impl PostgresEngine {
         .fetch(&mut *snapshot);
         let mut batch: Vec<(Item, String)> = Vec::with_capacity(COPY_BATCH_ITEMS);
         let mut batch_bytes: usize = 0;
-        let mut item_count: i64 = 0;
         while let Some(item_json) = rows.try_next().await.map_err(db_err)? {
             // The stored text carries the control-character escape; it is
             // copied into the target's `item_data` as it is, and decoded here
@@ -808,7 +811,6 @@ impl PostgresEngine {
             batch.push((item, item_json));
             if batch.len() == COPY_BATCH_ITEMS || batch_bytes >= COPY_BATCH_BYTES {
                 self.write_restore_batch(&target, &batch).await?;
-                item_count += i64::try_from(batch.len()).unwrap_or(i64::MAX);
                 batch.clear();
                 batch_bytes = 0;
             }
@@ -817,22 +819,17 @@ impl PostgresEngine {
         snapshot.commit().await.map_err(db_err)?;
         if !batch.is_empty() {
             self.write_restore_batch(&target, &batch).await?;
-            item_count += i64::try_from(batch.len()).unwrap_or(i64::MAX);
         }
-
-        let (table_size,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT COALESCE(pg_total_relation_size('{ddb_table}'), 0)"
-        )))
-        .fetch_one(&self.data_pool)
-        .await
-        .map_err(db_err)?;
 
         // Mark the restored table ACTIVE now that every batch has committed,
         // and its job record DONE, in one catalog transaction. The table was
         // created with the transition deferred, so this is the first point it
-        // can become ACTIVE, by ordering rather than by timing.
+        // can become ACTIVE, by ordering rather than by timing. ItemCount and
+        // TableSizeBytes are 0 at ACTIVE, as the service reports a restored
+        // table and as the store-backed restore writes them; the size refresh
+        // worker rewrites both from the restored rows.
         if !self
-            .activate_restore_target(&desc.table_id, generation, item_count, table_size)
+            .activate_restore_target(&desc.table_id, generation, 0, 0)
             .await?
         {
             // The target was claimed for removal while the copy ran, or the
@@ -968,6 +965,11 @@ impl PostgresEngine {
     /// exactly one wins. The claim also schedules the row for the ordinary
     /// DELETING removal, so if a drop below fails, the row stays DELETING with
     /// its index rows and the control plane finishes the job later.
+    ///
+    /// The data plane serves a table `DeleteTable` marked until it is gone,
+    /// and reads a claimed target as the restore target it was, which it never
+    /// served: its `table_restores` row is not `DONE` (`DATA_PLANE_STATUS` in
+    /// `data/ddl.rs`).
     ///
     /// The relations dropped are the ones `DeleteTable` drops
     /// (`table_storage_relations`): the data table, every secondary index's

@@ -43,7 +43,7 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import ENABLE_REFUSED, RESTORE_REFUSED, wait_for_active
+from conftest import RESTORE_REFUSED, wait_for_active
 from management_helpers import ManagementClient
 
 ALLOW_ALL = {
@@ -177,9 +177,9 @@ def _requests(t: str, table: dict) -> list[tuple[str, str, str, str, Any]]:
     the same denial and "The caller is not authorized ..."; "owner" answers
     the owner-only ValidationException and "Access is denied"; "pitr" answers
     the point-in-time recovery refusal for both, which ExtendDB gives before
-    authorization (the service answers the owner-only ValidationException);
-    "enable" is an UpdateContinuousBackups enable, which ExtendDB refuses the
-    same way.
+    authorization (the service answers the owner-only ValidationException).
+    An UpdateContinuousBackups enable is "owner", as a disable is: ExtendDB
+    refuses an enable only once its table is found.
     """
     stream = f"{t}/stream/{table['stream_label']}"
     backup = f"{t}/backup/{table['backup_id']}"
@@ -238,6 +238,12 @@ def _requests(t: str, table: dict) -> list[tuple[str, str, str, str, Any]]:
         ("RestoreTableFromBackup", "owner", "", "",
          lambda c: c["dynamodb"].restore_table_from_backup(
              BackupArn=backup, TargetTableName=f"r{uuid.uuid4().hex[:8]}")),
+        # A TargetTableName outside the pattern gets the same answers: the
+        # account comes before the name (measured on DynamoDB on 3 Dec 2026,
+        # with an account that exists and one that does not).
+        ("RestoreTableFromBackup refused name", "owner", "", "",
+         lambda c: c["dynamodb"].restore_table_from_backup(
+             BackupArn=backup, TargetTableName="a b")),
         ("CreateBackup", "owner", "", "",
          lambda c: c["dynamodb"].create_backup(TableName=t, BackupName="xbk")),
         ("ListBackups", "owner", "", "",
@@ -257,7 +263,7 @@ def _requests(t: str, table: dict) -> list[tuple[str, str, str, str, Any]]:
          lambda c: c["dynamodb"].update_continuous_backups(
              TableName=t,
              PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": False})),
-        ("UpdateContinuousBackups enable", "enable", "", "",
+        ("UpdateContinuousBackups enable", "owner", "", "",
          lambda c: c["dynamodb"].update_continuous_backups(
              TableName=t,
              PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": True})),
@@ -275,8 +281,6 @@ def test_other_account_answer_depends_on_operation_and_account(env, table, polic
             where = (label, "known" if known else "unknown", code, msg)
             if family == "pitr":
                 assert (code, msg) == RESTORE_REFUSED, where
-            elif family == "enable":
-                assert (code, msg) == ENABLE_REFUSED, where
             elif family == "owner" and known:
                 assert (code, msg) == OWNER_ONLY, where
             elif known:
@@ -481,6 +485,28 @@ def test_tag_operations_match_the_arn_as_written(env, table):
                 f"dynamodb:{op} on resource: {spelled} because no identity-based "
                 f"policy allows the dynamodb:{op} action"
             ), (op, spelled, msg)
+
+
+def test_list_streams_refuses_a_table_arn_as_its_table_name(env, table):
+    # Measured 2026-11-03 and 2026-12-08 (#796): ListStreams answers a table ARN
+    # in TableName with the table name length text, before the IAM decision.
+    # These are the rows measured on both days: an admin with another account
+    # that exists or one that does not, and a caller with no policy with either
+    # of those or its own account. tests/test_dev_mode_authorization.py checks
+    # the refusal on a dev-mode server.
+    message = "TableName must be at least 3 characters long and at most 255 characters long"
+    rows = [
+        (ALLOW_ALL, env["known"]),
+        (ALLOW_ALL, env["unknown"]),
+        (NO_POLICY, env["known"]),
+        (NO_POLICY, env["unknown"]),
+        (NO_POLICY, env["caller"]),
+    ]
+    for policy, account in rows:
+        streams = _principal(env, policy)["dynamodbstreams"]
+        value = f"arn:aws:dynamodb:{env['region']}:{account}:table/{table['name']}"
+        code, msg = _error(lambda: streams.list_streams(TableName=value))
+        assert (code, msg) == ("ValidationException", message), (policy, account, code, msg)
 
 
 def test_import_table_name_is_read_as_a_name(env, table):

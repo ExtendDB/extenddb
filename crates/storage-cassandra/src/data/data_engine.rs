@@ -142,6 +142,39 @@ impl DataEngine for CassandraEngine {
         let exclusive_start_key = exclusive_start_key.cloned();
         let index_name = index_name.map(ToOwned::to_owned);
         Box::pin(async move {
+            let (rows, last_key) = self
+                .query_impl(
+                    &key_info,
+                    &key_condition,
+                    &maps,
+                    forward,
+                    limit,
+                    exclusive_start_key.as_ref(),
+                    index_name.as_deref(),
+                )
+                .await?;
+            Ok((extenddb_storage::read_rows::items_of(rows), last_key))
+        })
+    }
+
+    /// `_opts`: see `get_item`.
+    fn query_rows(
+        &self,
+        key_info: &TableKeyInfo,
+        key_condition: &KeyCondition,
+        maps: &ExpressionMaps,
+        forward: bool,
+        limit: Option<i64>,
+        exclusive_start_key: Option<&Item>,
+        index_name: Option<&str>,
+        _opts: ReadOptions,
+    ) -> BoxFuture<'_, extenddb_storage::ReadRowsResult> {
+        let key_info = key_info.clone();
+        let key_condition = key_condition.clone();
+        let maps = maps.clone();
+        let exclusive_start_key = exclusive_start_key.cloned();
+        let index_name = index_name.map(ToOwned::to_owned);
+        Box::pin(async move {
             self.query_impl(
                 &key_info,
                 &key_condition,
@@ -171,6 +204,33 @@ impl DataEngine for CassandraEngine {
         let index_name = index_name.map(ToOwned::to_owned);
         Box::pin(async move {
             self.scan_impl(
+                &key_info,
+                limit,
+                exclusive_start_key.as_ref(),
+                segment,
+                total_segments,
+                index_name.as_deref(),
+            )
+            .await
+        })
+    }
+
+    /// `_opts`: see `get_item`.
+    fn scan_rows(
+        &self,
+        key_info: &TableKeyInfo,
+        limit: Option<i64>,
+        exclusive_start_key: Option<&Item>,
+        segment: Option<i64>,
+        total_segments: Option<i64>,
+        index_name: Option<&str>,
+        _opts: ReadOptions,
+    ) -> BoxFuture<'_, extenddb_storage::ReadRowsResult> {
+        let key_info = key_info.clone();
+        let exclusive_start_key = exclusive_start_key.cloned();
+        let index_name = index_name.map(ToOwned::to_owned);
+        Box::pin(async move {
+            self.scan_rows_impl(
                 &key_info,
                 limit,
                 exclusive_start_key.as_ref(),
@@ -226,7 +286,7 @@ impl DataEngine for CassandraEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         let owned_ops: Vec<_> = ops
             .iter()
             .map(|op| match op {

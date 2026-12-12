@@ -35,7 +35,7 @@ pub async fn docs_page(State(state): State<Arc<ConsoleState>>) -> Response {
     let mut content = String::with_capacity(4096);
     content.push_str(r#"<h1>Documentation</h1>
 <div class="card card-warning">
-<p style="margin:0;font-size:0.9rem"><strong>ExtendDB is not Amazon DynamoDB.</strong> It is a clean-room implementation that speaks the DynamoDB wire protocol. ExtendDB is an open source project maintained by AWS. It is not an AWS service. &ldquo;DynamoDB&rdquo; is a trademark of Amazon.com, Inc. or its affiliates.</p>
+<p class="con-disclaimer"><strong>ExtendDB is not Amazon DynamoDB.</strong> It is a clean-room implementation that speaks the DynamoDB wire protocol. ExtendDB is an open source project maintained by AWS. It is not an AWS service. &ldquo;DynamoDB&rdquo; is a trademark of Amazon.com, Inc. or its affiliates.</p>
 </div>"#);
 
     let categories = [
@@ -58,7 +58,7 @@ pub async fn docs_page(State(state): State<Arc<ConsoleState>>) -> Response {
         for doc in docs_in_cat {
             let _ = write!(
                 content,
-                r#"<li><a href="/console/docs/{slug}">{title}</a> · <a href="/console/docs/{slug}/pdf" style="font-size:0.85rem;color:#666">PDF</a></li>"#,
+                r#"<li><a href="/console/docs/{slug}">{title}</a> · <a href="/console/docs/{slug}/pdf" class="con-note">PDF</a></li>"#,
                 slug = html::escape(&doc.slug),
                 title = html::escape(&doc.title),
             );
@@ -94,7 +94,7 @@ pub async fn docs_view(
     let mut content = String::with_capacity(html_content.len() + 256);
     let _ = write!(
         content,
-        r#"<div style="margin-bottom:1rem"><a href="/console/docs">&larr; All Documents</a> · <a href="/console/docs/{slug}/pdf">Download PDF</a></div>"#,
+        r#"<div class="con-mb-1"><a href="/console/docs">&larr; All Documents</a> · <a href="/console/docs/{slug}/pdf">Download PDF</a></div>"#,
         slug = html::escape(&entry.slug),
     );
     content.push_str(r#"<div class="card">"#);

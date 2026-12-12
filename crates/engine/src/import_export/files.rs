@@ -31,6 +31,9 @@ use extenddb_core::validation::{
     validate_item_size, validate_key_sizes,
 };
 
+mod creation_parameters;
+use creation_parameters::validate_table_creation_parameters;
+
 /// The `ImportTable` work after the enabled check: create the table from
 /// `TableCreationParameters`, then read the items from the local file named by
 /// `FileSource` and insert them.
@@ -42,6 +45,12 @@ pub(super) async fn import_table(
 
     let start_time = epoch_seconds();
     let tcp = &input.table_creation_parameters;
+    let create_input = create_table_input_from_params(tcp);
+
+    // The service refuses parameters CreateTable would refuse before it reads
+    // the source: a bad name with an S3 bucket that does not exist is the
+    // name's refusal (measured 2026-11-02 and 2026-12-04).
+    validate_table_creation_parameters(&create_input, &ctx.limits)?;
 
     // Validate and canonicalize the source path before creating anything. Files
     // are namespaced per account, so a caller can only read beneath its own
@@ -49,12 +58,11 @@ pub(super) async fn import_table(
     // orphaned destination table behind.
     let source_path = validate_path(&input.file_source.path, &ctx.import_paths, &ctx.account_id)?;
 
-    tracing::info!(
-        account_id = %ctx.account_id,
-        operation = "ImportTable",
-        table_name = %tcp.table_name,
-        resolved_path = %source_path.display(),
-        "import/export file access"
+    log_file_access(
+        &ctx.account_id,
+        "ImportTable",
+        &tcp.table_name,
+        &source_path,
     );
 
     // Check file size against limit.
@@ -68,8 +76,6 @@ pub(super) async fn import_table(
             ctx.limits.max_import_file_bytes
         )));
     }
-
-    let create_input = create_table_input_from_params(tcp);
 
     let table_desc = ctx
         .storage
@@ -100,7 +106,7 @@ pub(super) async fn import_table(
     let format = input.input_format;
     let format_options = input.input_format_options.clone();
     let max_items = ctx.limits.max_import_item_count;
-    let items = tokio::task::spawn_blocking(move || {
+    let read = tokio::task::spawn_blocking(move || {
         read_items(&source_path, format, format_options.as_ref(), max_items)
     })
     .await
@@ -117,8 +123,26 @@ pub(super) async fn import_table(
     let import_arn = format!("{}:import/{}", table_arn, uuid::Uuid::new_v4());
     let table_name = tcp.table_name.as_str();
 
-    for item in items {
+    // The line the reader could not read follows the items before it, so a
+    // file that ends earlier at a value that is not a number never reaches
+    // it, as on the service.
+    let rows = read.items.into_iter().map(Ok).chain(read.unread.map(Err));
+    for row in rows {
         processed_count += 1;
+        let item = match row {
+            Ok(item) => item,
+            Err((line, fault)) => {
+                tracing::warn!(
+                    import_arn = ?import_arn,
+                    table_name = ?table_name,
+                    line,
+                    error = fault,
+                    "import: a line cannot be read; the rest of the file is not imported"
+                );
+                error_count += 1;
+                break;
+            }
+        };
         // Numbers before the other checks: a row holding a value that is not
         // a number ends the import of the file whatever else the row holds,
         // and a row holding a number out of range is skipped (see
@@ -221,7 +245,8 @@ pub(super) async fn import_table(
 
     // An import that refused any row is FAILED with `ItemValidationError`,
     // and the rows it accepted stay in the table (measured 2026-11-03 with
-    // number rows, and 2026-11-11 with a row whose key has the wrong type).
+    // number rows, 2026-11-11 with a row whose key has the wrong type, and
+    // 2026-11-22 with lines the import cannot read).
     // The service's message sends the reader to its error log in CloudWatch;
     // ExtendDB writes each refused row to the server log instead.
     let (import_status, failure_code, failure_message) = if error_count > 0 {
@@ -312,63 +337,46 @@ pub(super) async fn export_table(
         })?;
     }
 
-    tracing::info!(
-        account_id = %ctx.account_id,
-        operation = "ExportTableToPointInTime",
-        table_name = %table_name,
-        resolved_path = %output_path.display(),
-        "import/export file access"
+    log_file_access(
+        &ctx.account_id,
+        "ExportTableToPointInTime",
+        &table_name,
+        &output_path,
     );
 
     let mut file = create_export_file(&output_path).await?;
 
-    let mut item_count: i64 = 0;
-    let max_export_items = ctx.limits.max_export_item_count;
-    let mut exclusive_start_key: Option<Item> = None;
-    loop {
-        // An export reflects every write acknowledged before the export time,
-        // so its pages are read consistent; a backend that serves eventually
-        // consistent reads from a replica must not serve these from it.
-        let (items, last_key) = ctx
-            .storage
-            .scan(
-                &key_info,
-                Some(1000),
-                exclusive_start_key.as_ref(),
-                None,
-                None,
-                None,
-                extenddb_storage::ReadOptions::new(true),
-            )
-            .await
-            .map_err(storage_err_to_dynamo)?;
-
-        item_count += i64::from(u16::try_from(items.len()).unwrap_or(u16::MAX));
-
-        if u64::try_from(item_count).unwrap_or(u64::MAX) > max_export_items {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Export item count exceeds maximum ({max_export_items})"
-            )));
-        }
-
-        for item in &items {
-            // One encoding for the export line and the backup data file.
-            let line = extenddb_core::backup_format::encode_item_line(item).map_err(|e| {
-                tracing::error!(internal_error = %e, "failed to serialize export item");
-                DynamoDbError::InternalServerError("Internal server error".to_owned())
-            })?;
-            tokio::io::AsyncWriteExt::write_all(&mut file, &line)
-                .await
-                .map_err(|_| {
-                    DynamoDbError::ValidationException("Cannot write export file".to_owned())
-                })?;
-        }
-
-        if last_key.is_none() {
-            break;
-        }
-        exclusive_start_key = last_key;
-    }
+    // The file at `output_path` is this export's own: `create_new` made it.
+    // `write_export_file` answers once every line is flushed and synced, and
+    // on any error or a dropped future removes the file while `output_path`
+    // still names it.
+    let item_count = crate::export_file::write_export_file(
+        &mut file,
+        &output_path,
+        ctx.limits.max_export_item_count,
+        |exclusive_start_key: Option<Item>| {
+            let (storage, key_info) = (&ctx.storage, &key_info);
+            async move {
+                // An export reflects every write acknowledged before the
+                // export time, so its pages are read consistent; a backend
+                // that serves eventually consistent reads from a replica must
+                // not serve these from it.
+                storage
+                    .scan(
+                        key_info,
+                        Some(1000),
+                        exclusive_start_key.as_ref(),
+                        None,
+                        None,
+                        None,
+                        extenddb_storage::ReadOptions::new(true),
+                    )
+                    .await
+                    .map_err(storage_err_to_dynamo)
+            }
+        },
+    )
+    .await?;
 
     let end_time = epoch_seconds();
     let export_arn = format!("{}:export/{}", input.table_arn, uuid::Uuid::new_v4());
@@ -421,9 +429,8 @@ fn create_table_input_from_params(tcp: &TableCreationParameters) -> CreateTableI
         table_throughput_mode: None,
         provisioned_throughput: tcp.provisioned_throughput.clone(),
         // TableCreationParameters has no table-level WarmThroughput, and an
-        // imported index's is cleared the same way: ImportTable does not run
-        // CreateTable's validation, so a value kept here would be stored
-        // unchecked. Imported tables and indexes report the defaults.
+        // imported index's is cleared the same way. Imported tables and
+        // indexes report the defaults.
         global_secondary_indexes: tcp.global_secondary_indexes.clone().map(|gsis| {
             gsis.into_iter()
                 .map(|gsi| extenddb_core::types::GsiInput {
@@ -471,6 +478,23 @@ async fn wait_for_table_active(
     )))
 }
 
+/// Log the file an import reads or an export writes. The table name and the
+/// path are Debug fields, which escape control characters, so a value that
+/// holds a line break or a terminal escape sequence stays inside this one log
+/// line. Both come from the request. Through the server only the path can hold
+/// control characters, since the server checks the table name before the
+/// handler runs (#830). The escape of the table name covers a caller that
+/// reaches the handler without that check.
+fn log_file_access(account_id: &str, operation: &str, table_name: &str, path: &Path) {
+    tracing::info!(
+        account_id = %account_id,
+        operation,
+        table_name = ?table_name,
+        resolved_path = ?path,
+        "import/export file access"
+    );
+}
+
 fn epoch_seconds() -> f64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -479,7 +503,7 @@ fn epoch_seconds() -> f64 {
 }
 
 #[cfg(test)]
-mod import_warm_throughput_tests {
+mod import_table_tests {
     use super::*;
 
     /// An imported index's WarmThroughput is not stored, as the table's is
@@ -511,5 +535,122 @@ mod import_warm_throughput_tests {
         assert_eq!(gsis[0].index_name, "gsi");
         assert_eq!(gsis[0].warm_throughput, None);
         assert!(gsis[0].provisioned_throughput.is_some());
+    }
+}
+
+#[cfg(test)]
+mod file_access_log_tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use tracing::instrument::WithSubscriber;
+
+    use crate::{handle_create_table, handle_export_table, handle_import_table};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A line feed, a forged log line, a carriage return and escape sequences.
+    const FORGED: &str = "x\n2026-10-31T23:59:59.000000Z  INFO forged line\r\n\x1b[31mred\x1b[0m";
+
+    /// The answer of `request` and what it logs, in the text format `serve`
+    /// uses, without colours.
+    async fn logged<F: std::future::Future>(request: F) -> (F::Output, String) {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let answer = request.with_subscriber(subscriber).await;
+        let log = String::from_utf8(capture.0.lock().expect("capture lock").clone());
+        (answer, log.expect("a UTF-8 log"))
+    }
+
+    /// The access record of `log`. A field logged with Display would end the
+    /// record at the forged line feed, and the forged line, the carriage
+    /// return and the escapes would reach the log.
+    fn access_record(log: &str) -> &str {
+        assert!(!log.contains('\r') && !log.contains('\x1b'), "{log:?}");
+        let forged: Vec<&str> = log.lines().filter(|l| l.contains("forged line")).collect();
+        assert_eq!(forged.len(), 1, "the lines with the forged text: {log:?}");
+        assert!(forged[0].contains("import/export file access"), "{log:?}");
+        forged[0]
+    }
+
+    /// `ImportTable` logs the table name and the path of the request.
+    #[tokio::test]
+    async fn the_import_handler_keeps_its_access_record_on_one_line() {
+        let dir = tempfile::TempDir::new().expect("a scratch directory");
+        let mut ctx = crate::test_context::catalog_context(&dir).await;
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("the scratch path")
+            .join("imports");
+        let file = root.join(&*ctx.account_id).join(format!("{FORGED}.json"));
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("the account directory");
+        std::fs::write(&file, "").expect("the import file");
+        ctx.import_paths = Arc::from(vec![Arc::new(root)]);
+        let request = json!({
+            "FileSource": {"Path": file.display().to_string()},
+            "InputFormat": "DYNAMODB_JSON",
+            "TableCreationParameters": {
+                "TableName": "orders",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }
+        });
+        let (_, log) = logged(handle_import_table(request, &ctx)).await;
+        let record = access_record(&log);
+        assert!(record.contains(r#"table_name="orders""#), "{record}");
+        assert!(record.contains(r"/x\n2026-10-31"), "{record}");
+    }
+
+    /// `ExportTableToPointInTime` logs the path of the request.
+    #[tokio::test]
+    async fn the_export_handler_keeps_its_access_record_on_one_line() {
+        let dir = tempfile::TempDir::new().expect("a scratch directory");
+        let mut ctx = crate::test_context::catalog_context(&dir).await;
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("the scratch path")
+            .join("exports");
+        std::fs::create_dir(&root).expect("the export root");
+        ctx.export_paths = Arc::from(vec![Arc::new(root.clone())]);
+        handle_create_table(
+            json!({
+                "TableName": "orders",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+            &ctx,
+        )
+        .await
+        .expect("CreateTable");
+        let file = root.join(&*ctx.account_id).join(format!("{FORGED}.json"));
+        let request = json!({
+            "TableArn": format!("arn:aws:dynamodb:{}:{}:table/orders", ctx.region, ctx.account_id),
+            "FilePath": file.display().to_string(),
+        });
+        let (answer, log) = logged(handle_export_table(request, &ctx)).await;
+        answer.expect("ExportTableToPointInTime");
+        let record = access_record(&log);
+        assert!(record.contains(r#"table_name="orders""#), "{record}");
+        assert!(record.contains(r"/x\n2026-10-31"), "{record}");
     }
 }

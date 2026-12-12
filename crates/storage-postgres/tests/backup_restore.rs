@@ -530,11 +530,10 @@ async fn legacy_composite_backup_restores_with_sort_keys() {
         )
         .await
         .expect("describe the restored table");
-    assert_eq!(desc.item_count, 12);
-    assert!(
-        desc.table_size_bytes > 0,
-        "a restored table reports its size as soon as it is ACTIVE"
-    );
+    // 0 and 0 at ACTIVE, as the service reports a restored table; the
+    // items are counted below from the data table.
+    assert_eq!((desc.item_count, desc.table_size_bytes), (0, 0));
+    assert_eq!(data_rows(&s, &desc.table_id).await, 12);
     let key_info = TableKeyInfo {
         table_name: "legacy_dst".to_owned(),
         account_id: ACCOUNT.to_owned(),
@@ -2323,7 +2322,7 @@ async fn restore_returns_creating_and_the_detached_copy_finishes() {
         )
         .await
         .expect("describe");
-    assert_eq!(restored.item_count, 1_230);
+    assert_eq!((restored.item_count, restored.table_size_bytes), (0, 0));
 
     // 1,230 items at 500 per batch is three batches, each committed on its
     // own; every index row was written in its batch's transaction.

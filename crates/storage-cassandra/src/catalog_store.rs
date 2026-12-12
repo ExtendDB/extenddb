@@ -692,7 +692,9 @@ impl RateLimitStore for CassandraCatalogStore {
                     )
                     .await
                 {
-                    tracing::error!("cleanup_old_attempts delete for {principal}: {e}");
+                    // The principal is not logged: it is the text a client sent
+                    // as a login name, which can be a password.
+                    tracing::error!("cleanup_old_attempts delete: {e}");
                 }
             }
         })
