@@ -15,6 +15,51 @@ fn duplicate_bag_members_are_named() {
     );
 }
 
+#[test]
+fn a_number_set_with_a_member_written_twice_is_refused_at_its_path() {
+    for (sql, list, path) in [
+        (
+            "UPDATE \"t\" SET v = <<1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<+1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1, 1>>}",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','m':{'v':<<1, 1>>}}",
+            "1, 1",
+            "root.v",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':[<<2, 1, 1>>]}",
+            "2, 1, 1",
+            "root[0]",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1e2, 1e2>>}",
+            "1E+2, 1E+2",
+            "root",
+        ),
+    ] {
+        assert_eq!(
+            err(sql),
+            format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under {path}"
+            ),
+            "{sql}"
+        );
+    }
+}
+
 /// The refusal of the first `?` inside a literal, at its column.
 fn parameter_in_literal(sql: &str, path: &str) -> String {
     let column = sql.find('?').unwrap() + 1;

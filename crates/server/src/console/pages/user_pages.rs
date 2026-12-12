@@ -21,7 +21,7 @@ use crate::management::CallerIdentity;
 use super::account_scope::{require_account_session, require_user_session};
 use super::{CsrfOnly, SessionData, identity_label, is_admin, op_error_message, require_csrf};
 
-/// GET /console/accounts/{id}/users/new
+/// GET /console/accounts/{id}/new-user
 pub async fn new_user_form(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
@@ -47,12 +47,12 @@ pub async fn new_user_form(
     let content = format!(
         r#"{crumbs}<h1>Create User</h1>
 <div class="card">
-<form method="post" action="/console/accounts/{eid}/users/new">
+<form method="post" action="/console/accounts/{eid}/new-user">
 <label for="user_name">User Name</label>
 <input id="user_name" name="user_name" type="text" required>
 <label for="password">Console Password (optional)</label>
 <input id="password" name="password" type="password" autocomplete="new-password">
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -69,7 +69,7 @@ pub async fn new_user_form(
     .into_response()
 }
 
-/// POST /console/accounts/{id}/users/new
+/// POST /console/accounts/{id}/new-user
 #[derive(Deserialize)]
 pub struct CreateUserForm {
     #[serde(rename = "_csrf", default)]
@@ -96,12 +96,12 @@ pub async fn create_user(
     }
 
     // Validation stays in the server layer.
-    if !crate::management::is_valid_iam_name(&form.user_name) {
+    if !crate::management::is_valid_path_name(&form.user_name) {
         let nav = html::nav_bar(&identity_label(&session.identity));
         let content = format!(
             "<h1>Create User</h1>{}",
             html::alert_error(
-                "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at"
+                "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or .."
             )
         );
         return Html(html::layout_csrf(
@@ -154,11 +154,22 @@ pub async fn create_user(
         None => None,
     };
 
-    match state
+    let result = state
         .catalog_store
         .create_user(&account_id, &form.user_name, password_hash.as_deref())
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such user" left by a request signed before a
+    // delete would otherwise hide the new user's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_user_created_at(&account_id, &form.user_name)
+        .await;
+    match result {
         Ok(()) => Redirect::to(&format!(
             "/console/accounts/{}/users/{}",
             account_id, form.user_name
@@ -272,7 +283,7 @@ fn render_user_page(
         let _ = write!(
             content,
             r#"<form class="inline" method="post" action="/console/accounts/{eid}/users/{eun}/delete"
-                onsubmit="return confirm('Delete user {eun}?')">
+                data-confirm="Delete user {eun}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete User</button>
 </form>"#
         );
@@ -296,7 +307,7 @@ fn render_user_page(
             content,
             r#"<tr><td><code>{ekid}</code></td><td>{status}</td><td>
 <form class="inline" method="post" action="/console/accounts/{eid}/users/{eun}/access-keys/{ekid}/delete"
-      onsubmit="return confirm('Delete key {ekid}?')">
+      data-confirm="Delete key {ekid}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete</button>
 </form></td></tr>"#
         );
@@ -318,18 +329,13 @@ fn render_user_page(
     let _ = write!(content, "<h2>Policies ({})</h2>", detail.policies.len());
     let _ = write!(
         content,
-        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
     );
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");
     for pname in &detail.policies {
         let ep = html::escape(pname);
-        let _ = write!(
-            content,
-            r#"<tr><td>{ep}</td><td><form class="inline" method="post" action="/console/accounts/{eid}/users/{eun}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form></td></tr>"#
-        );
+        let delete_form = super::policy_delete_form("user", &eid, &eun, pname);
+        let _ = write!(content, "<tr><td>{ep}</td><td>{delete_form}</td></tr>");
     }
     content.push_str("</tbody></table>");
 
@@ -431,6 +437,13 @@ pub async fn delete_user(
             state
                 .auth_cache
                 .invalidate_user_tags(&account_id, &user_name)
+                .await;
+            // The creation time is an input to the user's aws:userid. A user
+            // created again under this name must not get the deleted user's
+            // (#787), as in management::iam_user::delete_user.
+            state
+                .auth_cache
+                .invalidate_user_created_at(&account_id, &user_name)
                 .await;
             Redirect::to(&format!("/console/accounts/{account_id}")).into_response()
         }

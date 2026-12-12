@@ -2,17 +2,18 @@
 # container image to Docker Hub, for linux/amd64 and linux/arm64.
 #
 # This workflow never creates the version tag or `latest` (promotion is
-# promote-image's job, separately approved), but it carries the candidate all
-# the way to signed-and-mirrored: publish + sign under the dockerhub
-# environment approval, then propagation to GHCR + ECR under the ghcr
-# environment approval. Any defect's blast radius stays a tag no user
-# consumes.
+# promote-image's job), but it carries the candidate all the way to
+# signed-and-mirrored: publish + sign in the dockerhub environment, then
+# propagation to GHCR + ECR in the ghcr environment. A run that a person
+# dispatches waits first for one approval (the approval job). Any defect's
+# blast radius stays a tag no user consumes.
 #
 # With the `dry_run` input the run ends after the build jobs: the gates and
 # both builds, smoke tests, scans and SBOMs run as for a release, and nothing
-# is published, signed or attested. A release rehearsal dispatches the three
+# is published, signed or attested. release-rehearsal.yml calls the three
 # publish workflows (this one per image, release-dev-image, npm-publish) this
-# way against the tag first, then again for real. Dry runs have a
+# way on the release PR's head, with the commit input, before the tag
+# exists. Dry runs have a
 # concurrency group of their own, so a dry run never cancels a pending
 # release. devtools/release-dry-run runs the same gate and build steps on
 # a developer's machine, for the host's architecture.
@@ -42,29 +43,41 @@
 #             tag ANONYMOUSLY, then signs the index digest (keyless via
 #             OIDC, Rekor, tag-based .sig).
 #
-#   propagate Second approval (ghcr environment): copies image + signature to
-#             GHCR and ECR Public via the copy-artifact composite action —
-#             idempotent, fail-closed, digest-asserted. GHCR writes are gated
-#             by the ghcr environment's own reviewers; the ECR role's OIDC
-#             trust covers both protected environments.
+#   propagate In the ghcr environment: copies image + signature to GHCR and
+#             ECR Public via the copy-artifact composite action (idempotent,
+#             fail-closed, digest-asserted). The ECR role's OIDC trust covers
+#             both environments.
 #
 #   attest    After publish, alongside propagate: GitHub artifact attestations
 #             of the build provenance (the index and both architectures) and
 #             of each architecture's SBOM. No registry credential and no
-#             approval of its own; it runs only first-party pinned actions,
+#             environment; it runs only first-party pinned actions,
 #             because its OIDC token can sign as this workflow.
 #
-# Trigger: manual workflow_dispatch only. There is intentionally no
-# `push: tags:` trigger: a tag-triggered run executes the workflow definition
+# Trigger: workflow_dispatch, or workflow_call from another workflow in
+# this repository (below). There is intentionally no `push: tags:`
+# trigger: a tag-triggered run executes the workflow definition
 # from the tagged revision, which may be older than the reviewed workflow on
 # protected main. Dispatching from main runs the current definition against an
 # existing, validated tag.
+#
+# Another workflow can call this one (workflow_call) with the same inputs:
+# release-rehearsal.yml runs it with dry_run on the release PR's head
+# commit, which has no tag yet, by passing the commit input. The gate
+# accepts a commit only with dry_run and only if it is on main or is the
+# head of the release PR's branch; it then skips the tag checks, and the
+# publish jobs never run. A called run executes this file as it is in the
+# caller's commit and runs in the caller's repository. Any public
+# repository can call this file, and a signature made there would name
+# this file in its certificate, so the gate's first step refuses to run in
+# any repository other than ExtendDB/extenddb.
 #
 # One-time setup (Settings -> Environments -> dockerhub):
 #   Deployment branches: Selected, rule `branch: main` (migrated from the old
 #     `tag: v*` rule when the tag trigger was removed). A dispatch from any
 #     other ref cannot read the token at all.
-#   Required reviewers: the candidate push must be approved before it happens.
+#   Required reviewers: none. A dispatched run waits for the approval job's
+#     release-approval environment instead, once, before the gate.
 #   Secrets: none. The Docker Hub credential is read at run time from AWS
 #     Secrets Manager (extenddb/dockerhub-publish) through the OIDC role
 #     ExtendDBDockerHubPublisher, authorized by the dockerhub environment's
@@ -94,6 +107,41 @@ on:
         description: 'Rehearse only: run the gates and both builds with their smoke tests, scans and SBOMs; publish, sign, mirror and attest nothing'
         type: boolean
         default: false
+      commit:
+        description: 'With dry_run only: rehearse this commit (full SHA) before it is tagged. It must be on main or be the head of the release PR. The tag is the one it will get.'
+        default: ''
+  # release-publish.yml and release-rehearsal.yml call this workflow with
+  # the same inputs. The image is a string here (workflow_call has no
+  # choice type); the gate's allowlist is what enforces it either way.
+  workflow_call:
+    inputs:
+      called:
+        description: 'Set by release-publish.yml and release-rehearsal.yml. A dispatch cannot set it, so a dispatched run always takes the approval job.'
+        type: boolean
+        default: false
+      tag:
+        type: string
+        required: true
+      image:
+        type: string
+        required: true
+      dry_run:
+        type: boolean
+        default: false
+      commit:
+        type: string
+        default: ''
+    # release-publish.yml verifies and promotes the candidate with these.
+    outputs:
+      digest:
+        description: 'Index digest of the published candidate (empty for a dry run)'
+        value: ${{ jobs.publish-candidate.outputs.digest }}
+      candidate:
+        description: 'The candidate tag, sha-<commit> (empty for a dry run)'
+        value: ${{ jobs.publish-candidate.outputs.candidate }}
+      sha:
+        description: 'The commit the candidate was built from'
+        value: ${{ jobs.gate.outputs.sha }}
 
 # Nothing is committed, so no write scope on the repo is needed.
 permissions:
@@ -102,7 +150,7 @@ permissions:
 # Two releases must never race. The group names the image, so a future second
 # backend does not serialise behind this one for no reason.
 concurrency:
-  group: release-image-${{ inputs.image }}${{ inputs.dry_run && '-dry' || '' }}
+  group: release-image-${{ inputs.image }}${{ inputs.dry_run && format('-dry-{0}', github.workflow) || '' }}
   cancel-in-progress: false
 
 env:
@@ -114,7 +162,33 @@ env:
   AWSCLI_SHA256_AARCH64: 517dec4ce83fabe7ace6164bb6189cdb686ef816332ccf83e81999e3fb57cad5
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that release-publish or release-
+  # rehearsal calls, and a dry run, need none. The job always runs, in
+  # release-auto (no protection rules) when no approval is needed, because a
+  # skipped job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (!inputs.called && !inputs.dry_run) && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: ./.github/actions/second-person-approval
+
   gate:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -128,10 +202,25 @@ jobs:
       smoke_script: ${{ steps.meta.outputs.smoke_script }}
       smoke_env: ${{ steps.meta.outputs.smoke_env }}
     steps:
+      # A called workflow runs in the caller's repository, and any public
+      # repository can call this one; refuse before any other step.
+      - name: Refuse to run outside ExtendDB/extenddb
+        run: |
+          [[ "$GITHUB_REPOSITORY" == "ExtendDB/extenddb" ]] \
+            || { echo "::error::this workflow publishes ExtendDB only; it does not run in ${GITHUB_REPOSITORY}"; exit 1; }
+
       - name: Check out main (the reviewed workflow's own ref)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0         # tag resolution and the ancestry gate need history
+
+      - name: Resolve the commit to build
+        id: commit
+        uses: ./.github/actions/resolve-release-commit
+        with:
+          tag: ${{ inputs.tag }}
+          commit: ${{ inputs.commit }}
+          dry-run: ${{ inputs.dry_run }}
 
       - name: Gate - the tag must identify released code
         id: meta
@@ -140,16 +229,12 @@ jobs:
           # environment, never by interpolation into the script source.
           RAW_TAG: ${{ inputs.tag }}
           RAW_IMAGE: ${{ inputs.image }}
+          # resolve-release-commit has checked the tag's shape and resolved
+          # the commit; VERSION is the tag without its v.
+          RESOLVED_SHA: ${{ steps.commit.outputs.sha }}
+          VERSION: ${{ steps.commit.outputs.version }}
         run: |
           set -euo pipefail
-
-          # 1. Strict shape first: anything else cannot be a release tag and
-          #    must not reach git commands as a ref expression.
-          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::input '$RAW_TAG' is not a strict semantic version tag (vMAJOR.MINOR.PATCH)"
-            exit 1
-          fi
-          VERSION="${RAW_TAG#v}"
 
           case "$RAW_IMAGE" in
             extenddb-postgres)
@@ -179,29 +264,18 @@ jobs:
               ;;
           esac
 
-          # 2. The tag must already exist; this workflow never creates tags.
-          git fetch --no-tags origin "refs/tags/${RAW_TAG}:refs/tags/${RAW_TAG}" \
-            || { echo "::error::tag ${RAW_TAG} does not exist on origin"; exit 1; }
-          SHA=$(git rev-list -n 1 "refs/tags/${RAW_TAG}")
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "::error::could not resolve ${RAW_TAG} to a full commit SHA"; exit 1; }
+          # The commit: the tag's, or a rehearsal commit
+          # (.github/actions/resolve-release-commit).
+          SHA="$RESOLVED_SHA"
 
-          # 3. The tagged commit must be on main, so a tag pushed on an
-          #    unmerged branch cannot publish unreviewed code publicly.
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "::error::${RAW_TAG} (${SHA}) is not contained in origin/main"
-            exit 1
-          fi
-
-          # 4. The tag and the workspace version at that commit must agree.
+          # 1. The tag and the workspace version at that commit must agree.
           CARGO_VERSION=$(git show "${SHA}:Cargo.toml" | grep -m1 '^version' | sed 's/.*"\(.*\)".*/\1/')
           if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
             echo "::error::tag ${RAW_TAG} implies ${VERSION} but Cargo.toml at ${SHA} says ${CARGO_VERSION}"
             exit 1
           fi
 
-          # 5. Deterministic metadata: the build date is the tagged commit's
+          # 2. Deterministic metadata: the build date is the tagged commit's
           #    own timestamp, so the image label and the binary's build time
           #    are the same in every run of the release.
           BUILD_DATE=$(TZ=UTC git show -s --date=format-local:'%Y-%m-%dT%H:%M:%SZ' --format=%cd "$SHA")
@@ -423,17 +497,20 @@ jobs:
             || { echo "::error::tagged commit has no devtools/check-image-sbom; use a tag created after it was merged"; exit 1; }
           devtools/check-image-sbom "sbom/sbom-${ARCH}.cdx.json" "$DOCKERFILE"
 
+      # The artifact names carry the image. release-rehearsal.yml calls this
+      # workflow once per image in one run, and the artifacts of a run share
+      # one set of names, so each download names its own image.
       - name: Upload the SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: sbom-${{ matrix.arch }}
+          name: sbom-${{ needs.gate.outputs.image }}-${{ matrix.arch }}
           path: sbom/
           retention-days: 7      # a failed attest job can be re-run for a week
 
       - name: Upload the image artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: image-${{ matrix.arch }}
+          name: image-${{ needs.gate.outputs.image }}-${{ matrix.arch }}
           path: image-${{ matrix.arch }}.tar.gz
           retention-days: 1
           compression-level: 0   # already gzipped
@@ -463,14 +540,15 @@ jobs:
 
   publish-candidate:
     needs: [gate, build]
-    if: ${{ !inputs.dry_run }}
+    # The gate refuses a commit without dry_run; this is the second check.
+    if: ${{ !inputs.dry_run && inputs.commit == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: dockerhub       # approval 1: publish + sign (the only job with Docker Hub secrets)
+    environment: dockerhub       # publish + sign (the only job with Docker Hub secrets)
     env:
       IMAGE_REPO: ${{ needs.gate.outputs.image_repo }}
-    # Signing rides the publish approval (release owner decision 2026-08-18);
-    # propagation is the next job, under the ghcr environment's own gate.
+    # Signing runs in the publish job (release owner decision 2026-08-18);
+    # propagation is the next job, in the ghcr environment.
     outputs:
       digest: ${{ steps.push.outputs.digest }}
       candidate: ${{ steps.push.outputs.candidate }}
@@ -487,7 +565,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: images
-          pattern: image-*
+          pattern: image-${{ needs.gate.outputs.image }}-*
           merge-multiple: true
 
       - name: Load both images
@@ -602,6 +680,16 @@ jobs:
           image-repo: ${{ needs.gate.outputs.image_repo }}
           digest: ${{ steps.push.outputs.digest }}
           release-tag: v${{ needs.gate.outputs.version }}
+          signer-workflow: release-image
+
+      # Docker Hub lists repositories by last push, newest first, so the pushes
+      # above moved this image to the top. ci/dockerhub-order.py puts the list
+      # back in its fixed order by pushing existing manifests again: no tag
+      # changes digest. A failure here only warns.
+      - name: Restore the Docker Hub listing order
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python3 ci/dockerhub-order.py --apply --warn-only
 
       - name: Summarise for the release checklist
         if: always()
@@ -620,15 +708,14 @@ jobs:
             echo "| signature | \`${{ steps.sign.outputs.sig-tag }}\` (Rekor logged) |"
             echo ""
             echo "Published and signed on Docker Hub. Next: the propagate job"
-            echo "(ghcr environment approval) copies image + signature to GHCR"
-            echo "and ECR; after that, dispatch promote-image with this digest"
-            echo "to create the version tag and \`latest\`."
+            echo "copies image + signature to GHCR and ECR; after that,"
+            echo "release-publish (or a dispatch of promote-image with this"
+            echo "digest) creates the version tag and \`latest\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Approval 2 (ghcr environment): propagate image + signature to the mirror
-  # registries, only after publish + sign completed. GHCR writes are gated by
-  # the ghcr environment's own reviewers; the ECR role's OIDC trust covers
-  # both protected environments. All copies go through the copy-artifact
+  # The ghcr environment: propagate image + signature to the mirror
+  # registries, only after publish + sign completed. The ECR role's OIDC trust
+  # covers both environments. All copies go through the copy-artifact
   # composite action: idempotent, fail-closed probes, digest-asserted.
   propagate:
     needs: [gate, publish-candidate]
@@ -744,7 +831,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: sbom
-          pattern: sbom-*
+          pattern: sbom-${{ needs.gate.outputs.image }}-*
           merge-multiple: true
 
       - name: Resolve the subjects; refuse images this run did not build
@@ -814,8 +901,8 @@ jobs:
 
 # Deliberate omissions, and what closing them would cost.
 #
-# No version tag or `latest`: promotion is promote-image's job — a separate
-# human decision (soak time), one approved dispatch, all three registries.
+# No version tag or `latest`: promotion is promote-image's job, which
+# release-publish calls after the verify job, or one approved dispatch.
 #
 # Neither the smoke test nor the licence check runs on pull requests. This
 # gates releases, not merges.
