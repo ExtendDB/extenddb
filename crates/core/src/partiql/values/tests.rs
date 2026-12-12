@@ -6,12 +6,15 @@ use crate::partiql::parse;
 
 const NOT_ALLOWED: &str = "The function is not allowed in an update expression; function: ";
 
+// An empty bag in the WHERE condition is refused by the parser's walk.
 fn written(sql: &str) -> Result<(), String> {
-    check_written_values(&parse(sql).expect("the statement parses"), sql)
+    let stmt = parse(sql).map_err(|e| e.message)?;
+    check_written_values(&stmt, sql)
 }
 
 fn condition_values(sql: &str) -> Result<(), String> {
-    check_condition_values_in(&parse(sql).expect("the statement parses"), sql)
+    let stmt = parse(sql).map_err(|e| e.message)?;
+    check_condition_values_in(&stmt, sql)
 }
 
 /// An UPDATE that sets `a` to `value`, which starts at column 22.
@@ -330,6 +333,7 @@ fn an_empty_bag_is_refused_wherever_it_is_written() {
 fn the_condition_and_the_written_values_are_checked_apart() {
     let sql = "UPDATE \"tbl\" SET a = size(m) WHERE pk = 'h' AND v = <<>>";
     assert_eq!(condition_values(sql), Err(EMPTY_BAG.to_owned()));
+    let sql = "UPDATE \"tbl\" SET a = size(m) WHERE pk = 'h'";
     assert_eq!(written(sql), Err(format!("{NOT_ALLOWED}size")));
     let sql = "UPDATE \"tbl\" SET v = <<>> WHERE pk = 'h' AND w = <<1, 1.0>>";
     assert!(

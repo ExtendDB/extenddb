@@ -1,0 +1,5 @@
+### A PartiQL statement with two faults reports the first empty bag or SET call in written order
+
+**What changed.** An empty bag in a `SET` value, an `INSERT` value or a `WHERE` condition, and a call in a `SET` value, are now reported ahead of the other refusals the parser keeps until the end of the statement or raises while it reads: a sign before a path, a negative zero decimal written after them, an `IS` test in a `SET` value, a map literal with a key twice, a `?` inside a literal, a bag with a member twice or two member types, and a call as an `INSERT` value. In a `WHERE` condition an empty bag is reported ahead of a number that breaks an item number rule, an arithmetic operator and an unknown function written after it. Before, ExtendDB reported the other refusal. DynamoDB reports the bag or the call (measured 2026-11-06 with `ExecuteStatement`). `BatchExecuteStatement` and `ExecuteTransaction` were not measured for these statements and take the same path.
+
+**Who is affected.** A client that matches on the text of a `ValidationException` from a statement with two faults. A statement with one fault gets the same answer as before.

@@ -491,3 +491,38 @@ fn other_contents_of_brackets_are_refused() {
         "Unexpected path component at 1:40:1"
     );
 }
+
+#[test]
+fn an_empty_bag_is_refused_ahead_of_a_later_fault() {
+    let bag = "Empty bags are not supported";
+    let key = "WHERE pk = 'h'";
+    for sql in [
+        format!("UPDATE \"t\" SET v = <<>>, w = -b {key}"),
+        format!("UPDATE \"t\" SET w = -b, v = <<>> {key}"),
+        format!("UPDATE \"t\" SET v = {{'x': <<>>, 'x': 1}} {key}"),
+        format!("UPDATE \"t\" SET a = 1 {key} AND v = <<>> AND x = 1e126"),
+        "INSERT INTO \"t\" VALUE {'pk': 'i', 'v': <<>>, 'w': size(m)}".to_owned(),
+    ] {
+        assert_eq!(err(&sql), bag, "{sql}");
+    }
+}
+
+#[test]
+fn a_set_call_is_refused_ahead_of_a_later_hard_refusal() {
+    assert_eq!(
+        err("UPDATE \"t\" SET a = size(m), w = <<'a','a'>> WHERE pk = 'h'"),
+        "The function is not allowed in an update expression; function: size"
+    );
+    assert_eq!(
+        err("UPDATE \"t\" SET w = -b, a = size(m) WHERE pk = 'h'"),
+        "The function is not allowed in an update expression; function: size"
+    );
+}
+
+#[test]
+fn a_fault_written_before_an_empty_bag_keeps_its_place() {
+    assert_eq!(
+        err("UPDATE \"t\" SET w = -0.0, v = <<>> WHERE pk = 'h'"),
+        "Negative zero decimal is not supported under key root at 1:21:3"
+    );
+}
